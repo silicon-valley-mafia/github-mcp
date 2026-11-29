@@ -1,0 +1,20 @@
+# custom GitHub MCP front door. Deployed by .github/workflows/deploy.yml (environment custom-github-mcp).
+# The KV id below is a placeholder: the deploy job finds (or creates) the namespace "custom-github-mcp-state"
+# through the Cloudflare API and writes its id here before `wrangler deploy`. Secrets (MCP_KEY, RUNNER_KEY,
+# MCP_GH_PAT) are uploaded by the same job, never committed. GH_REPO (owner/repo) is passed at deploy time from the
+# repository the workflow runs in, so a copy of this repo works unchanged.
+name = "github-mcp"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "__KV_ID__"
+
+[vars]
+RUNNER_WORKFLOW = "runner.yml"
+RUNNER_REF = "main"
+WAKE_WAIT_MS = "40000"
+WAKE_POLL_MS = "3000"
+FORWARD_TIMEOUT_MS = "110000"

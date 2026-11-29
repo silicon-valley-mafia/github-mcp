@@ -1,0 +1,119 @@
+name: "custom GitHub MCP - test and deploy Worker"
+# Tests the Worker and the runner server, then deploys the Worker (name in worker/wrangler.toml) to the Cloudflare
+# account in the secrets, with GH_REPO = this repository. All secrets live in the environment custom-github-mcp.
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
+  pull_request:
+    paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: "Syntax"
+        run: |
+          node --check worker/src/index.js
+          node --check runner/aggregator.mjs
+          bash -n runner/run.sh
+          bash -n runner/e2e.sh
+          bash -n scripts/worker-url.sh
+      - name: "Tests"
+        run: node --test "worker/test/*.test.mjs" "runner/test/*.test.mjs"
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HAS_MCP_KEY: ${{ secrets.MCP_KEY != '' }}
+      HAS_RUNNER_KEY: ${{ secrets.RUNNER_KEY != '' }}
+      HAS_PAT: ${{ secrets.MCP_GH_PAT != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: "Check secrets (names only)"
+        run: |
+          miss=""
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || miss="$miss CLOUDFLARE_API_TOKEN"
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || miss="$miss CLOUDFLARE_ACCOUNT_ID"
+          [ "$HAS_MCP_KEY" = "true" ] || miss="$miss MCP_KEY"
+          [ "$HAS_RUNNER_KEY" = "true" ] || miss="$miss RUNNER_KEY"
+          [ "$HAS_PAT" = "true" ] || miss="$miss MCP_GH_PAT"
+          if [ -n "$miss" ]; then echo "Missing in environment custom-github-mcp:$miss (see docs/SETUP.md)"; exit 1; fi
+          echo "All 5 secrets present."
+      - name: "Cloudflare token check"
+        run: |
+          r=$(curl -sS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          if [ "$(echo "$r" | jq -r '.success')" != "true" ]; then
+            r=$(curl -sS "https://api.cloudflare.com/client/v4/user/tokens/verify" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          fi
+          echo "token verify: success=$(echo "$r" | jq -r '.success') status=$(echo "$r" | jq -r '.result.status // empty') errors=$(echo "$r" | jq -c '[.errors[]?.message]')"
+          [ "$(echo "$r" | jq -r '.success')" = "true" ] || exit 1
+      - name: "KV namespace (find or create custom-github-mcp-state)"
+        run: |
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
+          list=$(curl -sS "$api?per_page=100" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          [ "$(echo "$list" | jq -r '.success')" = "true" ] || { echo "KV list failed: $(echo "$list" | jq -c '[.errors[]?.message]')"; exit 1; }
+          id=$(echo "$list" | jq -r '.result[] | select(.title=="custom-github-mcp-state") | .id' | head -1)
+          if [ -z "$id" ]; then
+            made=$(curl -sS -X POST "$api" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data '{"title":"custom-github-mcp-state"}')
+            id=$(echo "$made" | jq -r '.result.id // empty')
+            [ -n "$id" ] || { echo "KV create failed: $(echo "$made" | jq -c '[.errors[]?.message]')"; exit 1; }
+            echo "created KV namespace"
+          else
+            echo "KV namespace exists"
+          fi
+          sed -i "s/__KV_ID__/$id/" worker/wrangler.toml
+          grep -q "__KV_ID__" worker/wrangler.toml && exit 1 || true
+      - name: "Deploy Worker"
+        working-directory: worker
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
+          # with every *.workers.dev address replaced.
+          pre=$(bash ../scripts/worker-url.sh 2>/dev/null || true)
+          [ -z "$pre" ] || echo "::add-mask::$pre"
+          rc=0
+          npx --yes wrangler@4 deploy --var "GH_REPO:$GH_REPO" > deploy.log 2>&1 || rc=$?
+          sed -E 's#https://[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
+          [ "$rc" = 0 ] || exit "$rc"
+          url=$(grep -o 'https://[a-z0-9.-]*\.workers\.dev' deploy.log | head -1)
+          [ -n "$url" ] || url="$pre"
+          [ -n "$url" ] || url=$(bash ../scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          rm -f deploy.log
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+          echo "Worker deployed; its address is shown in the Cloudflare dashboard (Workers & Pages) and in docs/SETUP.md step 5."
+      - name: "Upload Worker secrets"
+        working-directory: worker
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+        run: |
+          printf '%s' "$MCP_KEY" | npx --yes wrangler@4 secret put MCP_KEY
+          printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4 secret put RUNNER_KEY
+          printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4 secret put MCP_GH_PAT
+      - name: "Health check"
+        run: |
+          sleep 5
+          h=$(curl -sS "$WORKER_URL/health")
+          echo "$h" | jq '{ok, version, runner, tools_cached, configured}'
+          [ "$(echo "$h" | jq -r '.configured.mcp_key and .configured.runner_key and .configured.gh_pat and .configured.kv')" = "true" ]
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/mcp" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+          echo "unauthenticated /mcp -> $code (expected 401)"
+          [ "$code" = "401" ]

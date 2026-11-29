@@ -1,0 +1,50 @@
+# GitHub token (`MCP_GH_PAT`) permissions
+
+Fine-grained personal access token (GitHub -> Settings -> Developer settings -> Personal access tokens ->
+Fine-grained tokens). Resource owner: you (or your organization). Repository access: All repositories (simplest), or
+Selected repositories that include **this repository** and every repository your agents use.
+Sources: official README of github-mcp-server (classic scope per tool) and GitHub's REST docs (fine-grained permissions).
+
+## A. What the official server needs (per toolset; all are on)
+
+| Toolset (tools) | Classic scope (README) | Fine-grained permission |
+|---|---|---|
+| context, users | none / `read:org` | Metadata read (always on); teams only for organization members |
+| repos | `repo` | Contents RW; Administration RW only for create / delete repository; Workflows RW only to change `.github/workflows/` files |
+| issues, labels | `repo` | Issues RW |
+| pull_requests | `repo` | Pull requests RW (+ Contents RW for update branch / merge) |
+| actions | `repo` | Actions RW (trigger / re-run / cancel need write) |
+| git | `repo` | Contents read |
+| discussions | `repo` | Discussions RW |
+| code_security, code_quality | `security_events` / `repo` | Code scanning alerts RW |
+| dependabot | `security_events` | Dependabot alerts RW |
+| secret_protection | `security_events` | Secret scanning alerts RW |
+| security_advisories | `security_events` | Repository security advisories read (global advisories need none) |
+| governance | `repo`, `admin:org` | Administration RW (repository rulesets); custom properties are organization-only |
+| projects | `project` | Account permission Projects RW |
+| gists | `gist` | Account permission Gists RW |
+| stargazers | `repo` | Account permission Starring RW |
+| copilot | `repo` | Issues + Pull requests RW, and a Copilot plan with the coding agent |
+| orgs | `read:org` | none for public organizations |
+| notifications | `notifications` | **not possible**: GitHub's notifications API accepts classic tokens only |
+
+Tools whose permission is missing still appear (fine-grained tokens are not filtered) and fail with 403 when called.
+Hosted-only tools (bridged) use the same token; Copilot Spaces need the Copilot Spaces permission for organization spaces.
+
+## B. What this project needs on top
+
+| Need | Permission |
+|---|---|
+| The Worker starts the runner (`workflow_dispatch` of `runner.yml`) | Actions RW on **this repository** |
+| Our binary tools (git blobs / trees / commits / refs, raw read) | Contents RW on the target repositories (same as repos in A) |
+| The end-to-end test | Contents RW on this repository (branch `e2e-test` only) |
+
+Our tools refuse `.github/workflows/` paths, so they never need Workflows.
+
+## Recommended set
+
+Repository: Metadata R, Contents RW, Issues RW, Pull requests RW, Actions RW, Discussions RW, Code scanning alerts RW,
+Dependabot alerts RW, Secret scanning alerts RW, Repository security advisories R.
+Account: Gists RW, Starring RW, Projects RW.
+Optional (higher risk, your choice): Administration RW (create / delete repositories, rulesets), Workflows RW (agents
+editing workflow files).

@@ -1,0 +1,634 @@
+// custom GitHub MCP - runner-side MCP server (Node 22, no dependencies).
+// One endpoint (POST /mcp) that offers:
+//   * every tool of the official github-mcp-server (forwarded to it on 127.0.0.1), and
+//   * every tool that exists only on GitHub's hosted MCP server (bridged with the same token, see makeRemote), and
+//   * our own exact binary / large-file tools (see CUSTOM_TOOLS), done through the GitHub REST API.
+// Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
+// the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
+
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const VERSION = "0.2.1";
+const API = "https://api.github.com";
+const MAX_FILE = 100 * 1024 * 1024; // GitHub hard limit per file
+const DEFAULT_INLINE = 30000;
+const MAX_INLINE = 200000;
+const UPLOAD_DIR = process.env.UPLOAD_DIR || "/tmp/custom-mcp-uploads";
+
+// ---------- helpers ----------
+export const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+export const gitBlobSha = (buf) =>
+  crypto.createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest("hex");
+
+function keyEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const x = crypto.createHash("sha256").update(a).digest();
+  const y = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+
+const MIME = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
+  pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", tgz: "application/gzip", tar: "application/x-tar",
+  "7z": "application/x-7z-compressed", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", csv: "text/csv", md: "text/markdown",
+  txt: "text/plain", json: "application/json", yml: "application/yaml", yaml: "application/yaml", html: "text/html",
+  js: "text/javascript", mjs: "text/javascript", py: "text/x-python", v: "text/x-verilog", sv: "text/x-systemverilog",
+  vhd: "text/x-vhdl", tcl: "text/x-tcl", sh: "text/x-shellscript", mp4: "video/mp4", mp3: "audio/mpeg", wav: "audio/wav",
+};
+export function mimeOf(p) {
+  const m = /\.([a-z0-9]+)$/i.exec(p || "");
+  return (m && MIME[m[1].toLowerCase()]) || "application/octet-stream";
+}
+
+function isUtf8Text(buf) {
+  if (buf.includes(0)) return false;
+  try { new TextDecoder("utf-8", { fatal: true }).decode(buf); return true; } catch { return false; }
+}
+
+const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
+const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+export function checkRepo(owner, repo) {
+  if (!OWNER_RE.test(owner || "")) throw new Error("bad owner");
+  if (!REPO_RE.test(repo || "") || repo === "." || repo === "..") throw new Error("bad repo");
+  // Set by runner.yml (repository variable ALLOWED_OWNERS, else the owner of the repo it runs in). Unset = refuse.
+  const allowed = String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
+  if (!allowed.length) throw new Error("ALLOWED_OWNERS is not set; the custom tools refuse every repository");
+  if (!allowed.map((a) => a.toLowerCase()).includes(owner.toLowerCase())) {
+    throw new Error(`owner "${owner}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
+  }
+}
+// Write paths: no absolute paths, no "..", no empty segments, nothing under .git/ or .github/workflows/.
+export function checkWritePath(p) {
+  if (typeof p !== "string" || !p || p.length > 1000) throw new Error("bad path");
+  if (p.startsWith("/") || p.includes("\\") || p.includes("\0")) throw new Error(`refused path "${p}"`);
+  const parts = p.split("/");
+  if (parts.some((s) => s === "" || s === "." || s === "..")) throw new Error(`refused path "${p}"`);
+  const low = p.toLowerCase();
+  if (low.startsWith(".git/") || low === ".git" || low.startsWith(".github/workflows/")) {
+    throw new Error(`refused path "${p}" (workflows and .git are off limits)`);
+  }
+}
+export function checkReadPath(p) {
+  if (typeof p !== "string" || p.length > 1000 || p.split("/").some((s) => s === "..")) throw new Error("bad path");
+}
+const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
+
+// ---------- GitHub API ----------
+export function makeGh(token, fetchImpl = fetch) {
+  return async function gh(method, url, body, opts = {}) {
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: opts.accept || "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "custom-github-mcp",
+    };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await fetchImpl(url.startsWith("http") ? url : API + url, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (opts.raw) {
+      if (!res.ok) throw ghError(res.status, await res.text().catch(() => ""));
+      return Buffer.from(await res.arrayBuffer());
+    }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok && !opts.allow?.includes(res.status)) throw ghError(res.status, data);
+    return { status: res.status, data };
+  };
+}
+function ghError(status, data) {
+  const msg = (data && (data.message || data)) || "";
+  const e = new Error(`GitHub API ${status}: ${String(msg).slice(0, 300)}`);
+  e.status = status;
+  return e;
+}
+
+// Atomic multi-file commit with retry when the branch moved (never forced).
+// build(headSha) -> [{path, bytes: Buffer} | {path, delete: true}] (re-run on every attempt, so appends stay correct).
+export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4 }) {
+  if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
+  if (!message) throw new Error("message is required");
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    const ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`);
+    const head = ref.data.object.sha;
+    if (expectedHead && head !== expectedHead) {
+      throw new Error(`branch ${branch} is at ${head}, not the expected ${expectedHead}; nothing written`);
+    }
+    const commit = await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`);
+    const files = await build(head);
+    const tree = [];
+    const blobs = {};
+    const deleted = [];
+    const notFound = [];
+    for (const f of files) {
+      checkWritePath(f.path);
+      if (f.delete) {
+        // GitHub answers 422 BadObjectState when a deleted path does not exist: skip and report those instead.
+        const kind = await pathKind(gh, owner, repo, f.path, head);
+        if (kind === "dir") throw new Error(`${f.path} is a folder; delete its files one by one`);
+        if (kind === "none") { notFound.push(f.path); continue; }
+        tree.push({ path: f.path, mode: "100644", type: "blob", sha: null });
+        deleted.push(f.path);
+        continue;
+      }
+      if (f.bytes.length > MAX_FILE) throw new Error(`${f.path}: ${f.bytes.length} bytes is over GitHub's 100 MB file limit`);
+      const b = await gh("POST", `/repos/${owner}/${repo}/git/blobs`, { content: f.bytes.toString("base64"), encoding: "base64" });
+      if (b.data.sha !== gitBlobSha(f.bytes)) throw new Error(`${f.path}: blob sha mismatch after upload`);
+      blobs[f.path] = { blob_sha: b.data.sha, bytes: f.bytes.length, sha256: sha256(f.bytes) };
+      tree.push({ path: f.path, mode: "100644", type: "blob", sha: b.data.sha });
+    }
+    if (!tree.length) {
+      if (notFound.length) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true };
+      throw new Error("no files to commit");
+    }
+    const t = await gh("POST", `/repos/${owner}/${repo}/git/trees`, { base_tree: commit.data.tree.sha, tree });
+    const c = await gh("POST", `/repos/${owner}/${repo}/git/commits`, { message, tree: t.data.sha, parents: [head] });
+    try {
+      const u = await gh("PATCH", `/repos/${owner}/${repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
+      if (u.status === 200) return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+      lastErr = new Error(`branch ${branch} moved while writing (GitHub ${u.status})`);
+      if (expectedHead) throw lastErr;
+    } catch (e) {
+      // Transport failure: check whether the ref actually moved to our commit (report the real outcome).
+      if (e.status === undefined) {
+        const now = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`).catch(() => null);
+        if (now && now.data.object.sha === c.data.sha) return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+      }
+      throw e;
+    }
+  }
+  throw lastErr || new Error("could not update the branch");
+}
+
+// "file" | "dir" | "none" for a path at a commit, via the parent folder listing (does not download the file).
+export async function pathKind(gh, owner, repo, p, ref) {
+  const cut = p.lastIndexOf("/");
+  const dir = cut < 0 ? "" : p.slice(0, cut);
+  const name = p.slice(cut + 1);
+  const url = `/repos/${owner}/${repo}/contents${dir ? "/" + encPath(dir) : ""}?ref=${encodeURIComponent(ref)}`;
+  const r = await gh("GET", url, undefined, { allow: [404] });
+  if (r.status === 404 || !Array.isArray(r.data)) return "none";
+  const e = r.data.find((x) => x.name === name);
+  if (e) return e.type === "dir" ? "dir" : "file";
+  return r.data.length >= 1000 ? "file" : "none"; // listing capped at 1,000 entries: let GitHub decide
+}
+
+async function readRaw(gh, owner, repo, p, ref) {
+  const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+  return gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+}
+
+// GitHub's own blob sha for a file, from its folder listing (null if it can't be found).
+async function githubBlobSha(gh, owner, repo, p, ref) {
+  try {
+    const i = p.lastIndexOf("/"); const dir = i < 0 ? "" : p.slice(0, i); const name = p.slice(i + 1);
+    const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+    const r = await gh("GET", `/repos/${owner}/${repo}/contents${dir ? "/" + encPath(dir) : ""}${q}`);
+    const e = Array.isArray(r && r.data) ? r.data.find((x) => x.name === name && x.type === "file") : null;
+    return e && e.sha ? e.sha : null;
+  } catch { return null; }
+}
+
+// ---------- uploads (chunked, for clients that can only send small arguments) ----------
+function uploadDir(id) {
+  if (!/^[a-f0-9]{16,64}$/.test(id || "")) throw new Error("bad upload_id");
+  return path.join(UPLOAD_DIR, id);
+}
+export function readUpload(id) {
+  const dir = uploadDir(id);
+  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up)`);
+  const names = fs.readdirSync(dir).filter((n) => /^\d{6}$/.test(n)).sort();
+  names.forEach((n, i) => { if (Number(n) !== i) throw new Error(`upload ${id}: chunk ${i} is missing`); });
+  return Buffer.concat(names.map((n) => fs.readFileSync(path.join(dir, n))));
+}
+
+function decodeBase64Strict(s, what) {
+  const clean = String(s || "").replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 !== 0) throw new Error(`${what} is not valid base64`);
+  return Buffer.from(clean, "base64");
+}
+
+async function fetchUrl(url, maxBytes, fetchImpl = fetch) {
+  if (!/^https:\/\//i.test(url || "")) throw new Error("url must start with https://");
+  const res = await fetchImpl(url, { redirect: "follow", headers: { "user-agent": "custom-github-mcp" } });
+  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+  const len = Number(res.headers.get("content-length") || 0);
+  if (len && len > maxBytes) throw new Error(`download is ${len} bytes, over max_bytes ${maxBytes}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) throw new Error(`download is ${buf.length} bytes, over max_bytes ${maxBytes}`);
+  return buf;
+}
+
+async function sourceBytes(args, fetchImpl) {
+  const given = ["content_base64", "url", "upload_id"].filter((k) => args[k] !== undefined && args[k] !== null && args[k] !== "");
+  if (given.length !== 1) throw new Error("give exactly one of content_base64, url, upload_id");
+  if (args.content_base64 !== undefined && given[0] === "content_base64") return decodeBase64Strict(args.content_base64, "content_base64");
+  if (given[0] === "url") return fetchUrl(args.url, Math.min(Number(args.max_bytes) || MAX_FILE, MAX_FILE), fetchImpl);
+  return readUpload(args.upload_id);
+}
+
+// ---------- custom tools ----------
+const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
+const str = (description) => ({ type: "string", description });
+const num = (description) => ({ type: "integer", description });
+const OWNER = str("Repository owner (user or organization), e.g. octocat");
+const REPO = str("Repository name");
+
+export const CUSTOM_TOOLS = [
+  {
+    name: "read_file_any_size",
+    description:
+      "Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob " +
+      "sha, type and whether the bytes match GitHub's blob sha. Content is included only when the requested slice is " +
+      "small (max_inline_bytes, default 30000): text as text, binary as base64. Use offset/length to read big files in " +
+      "slices, or as=\"none\" to get only the facts (e.g. to verify a checksum).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
+      offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
+      max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
+      as: { type: "string", enum: ["auto", "text", "base64", "none"], description: "auto (default): text if UTF-8, else base64" },
+    }, ["owner", "repo", "path"]),
+  },
+  {
+    name: "write_binary",
+    description:
+      "Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, never forced. Source: content_base64 " +
+      "(small files), url (the runner downloads an https link), or upload_id (from upload_chunk, for big files sent in " +
+      "pieces). If expected_sha256 is given and the bytes differ, nothing is written. Returns commit, blob sha, size, SHA-256.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("Destination path"), branch: str("Branch to commit to"), message: str("Commit message"),
+      content_base64: str("File bytes as base64"), url: str("https link to download"), upload_id: str("id returned by upload_chunk"),
+      expected_sha256: str("SHA-256 (hex) the bytes must have"), max_bytes: num("Download size limit for url (default 100 MB)"),
+    }, ["owner", "repo", "path", "branch", "message"]),
+  },
+  {
+    name: "upload_chunk",
+    description:
+      "Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call " +
+      "with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary or " +
+      "commit_files with that upload_id. Pieces are kept only while this runner is up (15 idle minutes).",
+    inputSchema: S({
+      upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
+      data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),
+    }, ["seq", "data_base64"]),
+  },
+  {
+    name: "commit_files",
+    description:
+      "One atomic commit with many files (text, base64 binary, uploads, deletions). Retries by itself if someone else " +
+      "pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, branch: str("Branch to commit to"), message: str("Commit message"),
+      expected_head_sha: str("Optional: only commit if the branch is exactly at this commit"),
+      files: {
+        type: "array", minItems: 1, maxItems: 200,
+        items: S({
+          path: str("File path"), text: str("New content as text (UTF-8)"), content_base64: str("New content as base64"),
+          upload_id: str("Content from upload_chunk"), delete: { type: "boolean", description: "Delete this path" },
+        }, ["path"]),
+      },
+    }, ["owner", "repo", "branch", "message", "files"]),
+  },
+  {
+    name: "append_text",
+    description:
+      "Append text to the end of a file on the server side (the old content never passes through you). Creates the file " +
+      "if missing. Adds a newline first if the file does not end with one. Safe with parallel writers (re-applied on retry).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
+      text: str("Text to append"), expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
+    }, ["owner", "repo", "path", "branch", "message", "text"]),
+  },
+  {
+    name: "list_files",
+    description:
+      "List files under a folder with size, git blob sha, type and an over-1-MiB flag (from the git tree; no content). " +
+      "Use read_file_any_size with as=\"none\" for a file's SHA-256.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("Folder (default: repo root)"), ref: str("Branch, tag or commit (default: default branch)"),
+      recursive: { type: "boolean", description: "Include sub-folders (default true)" },
+      limit: num("Max entries returned (default 500, max 2000)"),
+    }, ["owner", "repo"]),
+  },
+];
+
+export function makeTools({ gh, fetchImpl = fetch }) {
+  return {
+    async read_file_any_size(a) {
+      checkRepo(a.owner, a.repo); checkReadPath(a.path);
+      const ghSha = await githubBlobSha(gh, a.owner, a.repo, a.path, a.ref);
+      const buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref);
+      const offset = Math.max(0, Number(a.offset) || 0);
+      const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
+      const slice = buf.subarray(Math.min(offset, buf.length), end);
+      const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
+      const out = {
+        path: a.path, ref: a.ref || "(default branch)", size: buf.length, sha256: sha256(buf), git_blob_sha: gitBlobSha(buf),
+        github_blob_sha: ghSha, matches_github: ghSha ? ghSha === gitBlobSha(buf) : null,
+        mime: mimeOf(a.path), is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))), over_1mib: buf.length > 1048576,
+        slice: { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) },
+      };
+      const as = a.as || "auto";
+      if (as === "none") out.content_note = "content not requested";
+      else if (slice.length > maxInline) {
+        out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length`;
+      } else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) {
+        out.content_base64 = slice.toString("base64");
+      } else if (!isUtf8Text(slice)) {
+        out.content_note = "slice is not valid UTF-8 text (it may cut a character, or the file is binary); use as=base64";
+      } else {
+        out.text = slice.toString("utf8");
+      }
+      return out;
+    },
+
+    async write_binary(a) {
+      checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      const bytes = await sourceBytes(a, fetchImpl);
+      const h = sha256(bytes);
+      if (a.expected_sha256 && a.expected_sha256.toLowerCase() !== h) {
+        return { written: false, reason: "sha256 mismatch, nothing written", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
+      }
+      const r = await commitChanges(gh, { owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, build: async () => [{ path: a.path, bytes }] });
+      return {
+        written: true, commit: r.commit, branch: a.branch, path: a.path, bytes: bytes.length, sha256: h,
+        sha256_match: a.expected_sha256 ? true : null, git_blob_sha: r.files[a.path].blob_sha, attempts: r.attempts,
+        html_url: `https://github.com/${a.owner}/${a.repo}/blob/${encodeURIComponent(a.branch)}/${encPath(a.path)}`,
+      };
+    },
+
+    async upload_chunk(a) {
+      const id = a.upload_id || crypto.randomBytes(16).toString("hex");
+      const dir = uploadDir(id);
+      const seq = Number(a.seq);
+      if (!Number.isInteger(seq) || seq < 0 || seq > 99999) throw new Error("seq must be an integer from 0");
+      if (!a.upload_id && seq !== 0) throw new Error("start a new upload with seq 0 and no upload_id");
+      const bytes = decodeBase64Strict(a.data_base64, "data_base64");
+      if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
+        return { stored: false, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const total = fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))
+        .reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0) + bytes.length;
+      if (total > MAX_FILE) throw new Error("upload would be over 100 MB");
+      fs.writeFileSync(path.join(dir, String(seq).padStart(6, "0")), bytes);
+      const names = fs.readdirSync(dir).sort();
+      return { stored: true, upload_id: id, seq, chunk_bytes: bytes.length, chunk_sha256: sha256(bytes), pieces: names.length, total_bytes: total };
+    },
+
+    async commit_files(a) {
+      checkRepo(a.owner, a.repo);
+      if (!Array.isArray(a.files) || !a.files.length) throw new Error("files is empty");
+      const files = a.files.map((f) => {
+        checkWritePath(f.path);
+        const src = ["text", "content_base64", "upload_id"].filter((k) => f[k] !== undefined && f[k] !== null);
+        if (f.delete) { if (src.length) throw new Error(`${f.path}: delete cannot have content`); return { path: f.path, delete: true }; }
+        if (src.length !== 1) throw new Error(`${f.path}: give exactly one of text, content_base64, upload_id`);
+        const bytes = src[0] === "text" ? Buffer.from(String(f.text), "utf8")
+          : src[0] === "content_base64" ? decodeBase64Strict(f.content_base64, `${f.path} content_base64`) : readUpload(f.upload_id);
+        return { path: f.path, bytes };
+      });
+      const r = await commitChanges(gh, {
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files,
+      });
+      return {
+        written: !r.nothing_to_do, commit: r.commit, parent: r.parent, branch: a.branch, files: r.files,
+        deleted: r.deleted, not_found: r.not_found, attempts: r.attempts,
+        ...(r.nothing_to_do ? { note: "nothing to commit: every path to delete was already absent" } : {}),
+      };
+    },
+
+    async append_text(a) {
+      checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      let before = 0;
+      const r = await commitChanges(gh, {
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
+        build: async (head) => {
+          let old = Buffer.alloc(0);
+          try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) { if (e.status !== 404) throw e; }
+          if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
+            throw new Error(`file changed: blob sha is ${gitBlobSha(old)}, not ${a.expected_blob_sha}; nothing written`);
+          }
+          before = old.length;
+          const sep = old.length && old[old.length - 1] !== 0x0a ? "\n" : "";
+          return [{ path: a.path, bytes: Buffer.concat([old, Buffer.from(sep + String(a.text), "utf8")]) }];
+        },
+      });
+      return { written: true, commit: r.commit, path: a.path, bytes_before: before, bytes_after: r.files[a.path].bytes, sha256: r.files[a.path].sha256, attempts: r.attempts };
+    },
+
+    async list_files(a) {
+      checkRepo(a.owner, a.repo);
+      const prefix = String(a.path || "").replace(/^\/+|\/+$/g, "");
+      if (prefix) checkReadPath(prefix);
+      let ref = a.ref;
+      if (!ref) ref = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data.default_branch;
+      const recursive = a.recursive !== false;
+      const t = await gh("GET", `/repos/${a.owner}/${a.repo}/git/trees/${encodeURIComponent(ref)}${recursive ? "?recursive=1" : ""}`);
+      let entries = t.data.tree;
+      if (prefix && !recursive) {
+        const sub = entries.find((e) => e.path === prefix && e.type === "tree");
+        if (!sub) throw new Error(`folder ${prefix} not found`);
+        entries = (await gh("GET", `/repos/${a.owner}/${a.repo}/git/trees/${sub.sha}`)).data.tree.map((e) => ({ ...e, path: `${prefix}/${e.path}` }));
+      } else if (prefix) {
+        entries = entries.filter((e) => e.path.startsWith(prefix + "/"));
+      }
+      const limit = Math.min(2000, Math.max(1, Number(a.limit) || 500));
+      const files = entries.slice(0, limit).map((e) => (e.type === "blob"
+        ? { path: e.path, type: e.mode === "120000" ? "symlink" : "file", size: e.size, git_blob_sha: e.sha, mime: mimeOf(e.path), over_1mib: e.size > 1048576 }
+        : { path: e.path, type: e.type === "tree" ? "folder" : e.type }));
+      return { ref, path: prefix || "/", count: entries.length, returned: files.length, truncated_by_limit: entries.length > limit, github_tree_truncated: !!t.data.truncated, files };
+    },
+  };
+}
+
+// ---------- MCP plumbing ----------
+async function callOfficial(gmsUrl, token, body) {
+  const res = await fetch(gmsUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`, "mcp-protocol-version": "2025-06-18",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(110000),
+  });
+  const text = await res.text();
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("text/event-stream")) {
+    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+    for (let i = datas.length - 1; i >= 0; i--) {
+      try { const m = JSON.parse(datas[i]); if (m && (m.result !== undefined || m.error !== undefined)) return m; } catch {}
+    }
+    throw new Error(`official server: no result in event stream (HTTP ${res.status})`);
+  }
+  try { return JSON.parse(text); } catch { throw new Error(`official server: HTTP ${res.status}`); }
+}
+
+// One MCP reply from a fetch Response (JSON or event stream).
+async function readMcpReply(res, who) {
+  const text = await res.text();
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("text/event-stream")) {
+    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+    for (let i = datas.length - 1; i >= 0; i--) {
+      try { const m = JSON.parse(datas[i]); if (m && (m.result !== undefined || m.error !== undefined)) return m; } catch {}
+    }
+    throw new Error(`${who}: no result in event stream (HTTP ${res.status})`);
+  }
+  try { return JSON.parse(text); } catch { throw new Error(`${who}: HTTP ${res.status}`); }
+}
+
+// GitHub's hosted MCP server (api.githubcopilot.com). It is built from the same code plus GitHub-internal parts, so
+// it has tools the open-source binary cannot have (create_pull_request_with_copilot, Copilot Spaces, support docs
+// search). We bridge to it with the same PAT for every tool the local server lacks, so ours is never a subset.
+export const REMOTE_URL = process.env.REMOTE_MCP_URL || "https://api.githubcopilot.com/mcp/";
+export const REMOTE_TOOLSETS = process.env.REMOTE_TOOLSETS || "all,copilot,copilot_spaces,github_support_docs_search";
+export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
+  let session; // undefined = not initialized; null = server is stateless
+  const post = (body, sid) => fetchImpl(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+      authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18",
+      "x-mcp-toolsets": toolsets, "x-mcp-features": "mcp_apps_disable_form_deferral",
+      ...(sid ? { "mcp-session-id": sid } : {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(110000),
+  });
+  async function init() {
+    const res = await post({ jsonrpc: "2.0", id: "init", method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } });
+    if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
+    session = res.headers.get("mcp-session-id") || null;
+    await readMcpReply(res, "hosted GitHub MCP");
+    const n = await post({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
+    await n.text().catch(() => {});
+  }
+  return {
+    async call(msg) {
+      if (session === undefined) await init();
+      let res = await post(msg, session);
+      if (session && (res.status === 404 || res.status === 400)) { // session expired: start a new one once
+        await res.text().catch(() => {});
+        await init();
+        res = await post(msg, session);
+      }
+      if (res.status === 401 || res.status === 403) {
+        await res.text().catch(() => {});
+        throw new Error(`hosted GitHub MCP refused the token (HTTP ${res.status})`);
+      }
+      return readMcpReply(res, "hosted GitHub MCP");
+    },
+  };
+}
+
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null }) {
+  const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
+  const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
+
+  async function officialTools() {
+    if (state.officialTools) return state.officialTools;
+    const r = await callOfficialImpl(gmsUrl, token, { jsonrpc: "2.0", id: "list", method: "tools/list", params: {} });
+    const list = ((r.result && r.result.tools) || []).filter((t) => !custom.has(t.name));
+    // Add every hosted-only tool (local copies win: same code, no extra hop).
+    if (remote) {
+      try {
+        const rr = await remote.call({ jsonrpc: "2.0", id: "rlist", method: "tools/list", params: {} });
+        const have = new Set(list.map((t) => t.name));
+        const extra = ((rr.result && rr.result.tools) || []).filter((t) => !have.has(t.name) && !custom.has(t.name));
+        for (const t of extra) { state.remoteNames.add(t.name); list.push(t); }
+        state.remoteNote = `ok: ${extra.length} hosted-only tools`;
+      } catch (e) {
+        state.remoteNote = `hosted server unavailable: ${String(e.message || e).slice(0, 120)}`;
+      }
+    }
+    state.officialTools = list;
+    return state.officialTools;
+  }
+
+  async function handle(msg) {
+    const { id, method, params } = msg;
+    if (method === "initialize") {
+      return { jsonrpc: "2.0", id, result: {
+        protocolVersion: (params && params.protocolVersion) || "2025-06-18",
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "custom-github-mcp-runner", version: VERSION },
+      } };
+    }
+    if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [...(await officialTools()), ...CUSTOM_TOOLS] } };
+    if (method === "tools/call" && params && custom.has(params.name)) {
+      try {
+        const out = await tools[params.name](params.arguments || {});
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false } };
+      } catch (e) {
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
+      }
+    }
+    if (method === "tools/call" && params && state.remoteNames.has(params.name)) {
+      try {
+        return await remote.call(msg);
+      } catch (e) {
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
+      }
+    }
+    return callOfficialImpl(gmsUrl, token, msg);
+  }
+
+  return {
+    state,
+    async http(req, res) {
+      const send = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(obj === undefined ? "" : JSON.stringify(obj));
+      };
+      if (!keyEqual(req.headers["x-runner-key"] || "", runnerKey)) return send(401, { error: "unauthorized" });
+      const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
+      if (req.method === "GET" && url === "/status") {
+        return send(200, { idle_seconds: Math.round((Date.now() - state.last) / 1000), requests: state.requests, hosted: state.remoteNote });
+      }
+      if (url !== "/mcp" || req.method !== "POST") return send(405, { error: "POST /mcp only" });
+      state.last = Date.now();
+      state.requests++;
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      let msg;
+      try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
+      if (!msg || typeof msg.method !== "string") return send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      if (msg.id === undefined || msg.id === null) return send(202);
+      try {
+        const out = await handle(msg);
+        state.last = Date.now();
+        return send(200, out);
+      } catch (e) {
+        return send(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: String(e.message || e).slice(0, 300) } });
+      }
+    },
+  };
+}
+
+// ---------- main ----------
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const runnerKey = process.env.RUNNER_KEY;
+  const token = process.env.MCP_GH_PAT;
+  if (!runnerKey || runnerKey.length < 16 || !token) {
+    console.error("RUNNER_KEY (>= 16 chars) and MCP_GH_PAT are required");
+    process.exit(1);
+  }
+  const gh = makeGh(token);
+  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token });
+  const h = createHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", tools: makeTools({ gh }), remote });
+  const port = Number(process.env.PORT || 8090);
+  http.createServer((req, res) => { h.http(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
+    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner listening on 127.0.0.1:${port}`));
+}

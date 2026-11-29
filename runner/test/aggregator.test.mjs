@@ -1,0 +1,296 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+
+process.env.UPLOAD_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-up-"));
+process.env.ALLOWED_OWNERS = "example-owner";
+const A = await import("../aggregator.mjs");
+
+// A tiny fake GitHub (git data API + raw contents) kept in memory.
+function fakeGitHub({ files = {}, raceOnce = false } = {}) {
+  const blobs = new Map(); const trees = new Map(); const commits = new Map();
+  const put = (buf) => { const sha = A.gitBlobSha(buf); blobs.set(sha, buf); return sha; };
+  const rootTree = {}; for (const [p, c] of Object.entries(files)) rootTree[p] = put(Buffer.from(c));
+  trees.set("t0", rootTree); commits.set("c0", { tree: "t0" });
+  const refs = { main: "c0" };
+  let n = 0; let raced = !raceOnce; const log = [];
+  const gh = async (method, url, body, opts = {}) => {
+    log.push(`${method} ${url}`);
+    let m;
+    if (method === "GET" && (m = /git\/ref\/heads\/(.+)$/.exec(url))) {
+      if (!refs[m[1]]) { const e = new Error("GitHub API 404"); e.status = 404; throw e; }
+      return { status: 200, data: { object: { sha: refs[m[1]] } } };
+    }
+    if (method === "GET" && (m = /git\/commits\/(\w+)$/.exec(url))) return { status: 200, data: { tree: { sha: commits.get(m[1]).tree } } };
+    if (method === "POST" && url.endsWith("/git/blobs")) return { status: 201, data: { sha: put(Buffer.from(body.content, "base64")) } };
+    if (method === "POST" && url.endsWith("/git/trees")) {
+      const t = { ...trees.get(body.base_tree) };
+      for (const e of body.tree) { if (e.sha === null) delete t[e.path]; else t[e.path] = e.sha; }
+      const id = `t${++n}`; trees.set(id, t); return { status: 201, data: { sha: id } };
+    }
+    if (method === "POST" && url.endsWith("/git/commits")) { const id = `c${++n}`; commits.set(id, { tree: body.tree, parent: body.parents[0] }); return { status: 201, data: { sha: id } }; }
+    if (method === "PATCH" && (m = /git\/refs\/heads\/(.+)$/.exec(url))) {
+      assert.equal(body.force, false, "never force");
+      if (!raced) { raced = true; const t = { ...trees.get(commits.get(refs.main).tree), "other.txt": put(Buffer.from("someone else")) }; trees.set("tR", t); commits.set("cR", { tree: "tR" }); refs.main = "cR"; return { status: 422, data: { message: "Update is not a fast forward" } }; }
+      if (commits.get(body.sha).parent !== refs[m[1]]) return { status: 422, data: { message: "Update is not a fast forward" } };
+      refs[m[1]] = body.sha; return { status: 200, data: {} };
+    }
+    if (method === "GET" && !opts.raw && (m = /\/contents(?:\/([^?]*))?(?:\?ref=(.+))?$/.exec(url))) {
+      const ref = m[2] ? decodeURIComponent(m[2]) : "main"; const c = refs[ref] || ref; const t = trees.get(commits.get(c).tree);
+      const dir = m[1] ? decodeURIComponent(m[1]) : ""; const pre = dir ? dir + "/" : "";
+      const seen = new Map();
+      for (const p of Object.keys(t)) {
+        if (!p.startsWith(pre)) continue;
+        const rest = p.slice(pre.length); const i = rest.indexOf("/");
+        seen.set(i < 0 ? rest : rest.slice(0, i), i < 0 ? { type: "file", sha: t[p] } : { type: "dir" });
+      }
+      if (!seen.size) return { status: 404, data: { message: "Not Found" } };
+      return { status: 200, data: [...seen].map(([name, v]) => ({ name, ...v })) };
+    }
+    if (method === "GET" && (m = /\/contents\/(.+?)(\?ref=(.+))?$/.exec(url)) && opts.raw) {
+      const ref = m[3] ? decodeURIComponent(m[3]) : "main";
+      const c = refs[ref] || ref; const t = trees.get(commits.get(c).tree); const p = decodeURIComponent(m[1]);
+      if (!t[p]) { const e = new Error("GitHub API 404"); e.status = 404; throw e; }
+      return blobs.get(t[p]);
+    }
+    if (method === "GET" && /\/repos\/[^/]+\/[^/]+$/.test(url)) return { status: 200, data: { default_branch: "main" } };
+    if (method === "GET" && (m = /git\/trees\/([^?]+)/.exec(url))) {
+      const c = refs[decodeURIComponent(m[1])]; const t = trees.get(commits.get(c).tree);
+      return { status: 200, data: { truncated: false, tree: Object.entries(t).map(([p, s]) => ({ path: p, type: "blob", mode: "100644", sha: s, size: blobs.get(s).length })) } };
+    }
+    throw new Error(`fake GitHub: unhandled ${method} ${url}`);
+  };
+  const fileAt = (p) => { const t = trees.get(commits.get(refs.main).tree); return t[p] ? blobs.get(t[p]) : undefined; };
+  return { gh, refs, fileAt, log };
+}
+const base = { owner: "example-owner", repo: "artifacts-1", branch: "main", message: "test" };
+
+test("path and owner guards", () => {
+  for (const bad of ["/etc/passwd", "a/../b", "a//b", ".github/workflows/x.yml", ".GITHUB/Workflows/x.yml", ".git/config", "a\\b"]) {
+    assert.throws(() => A.checkWritePath(bad), undefined, bad);
+  }
+  A.checkWritePath("images/a.png");
+  assert.throws(() => A.checkRepo("someone-else", "x"), /not allowed/);
+  A.checkRepo("Example-Owner", "github-mcp");
+  const saved = process.env.ALLOWED_OWNERS;
+  delete process.env.ALLOWED_OWNERS;
+  assert.throws(() => A.checkRepo("example-owner", "x"), /ALLOWED_OWNERS is not set/);
+  process.env.ALLOWED_OWNERS = saved;
+});
+
+test("git blob sha matches git's", () => {
+  assert.equal(A.gitBlobSha(Buffer.from("hello\n")), "ce013625030ba8dba906f756967f9e9ca394464a");
+});
+
+test("write_binary commits exact bytes (incl. NUL and high bytes)", async () => {
+  const g = fakeGitHub();
+  const tools = A.makeTools({ gh: g.gh });
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0a, 0xff, 0x00]);
+  const r = await tools.write_binary({ ...base, path: "img/x.png", content_base64: bytes.toString("base64"), expected_sha256: A.sha256(bytes) });
+  assert.equal(r.written, true);
+  assert.equal(r.sha256_match, true);
+  assert.ok(g.fileAt("img/x.png").equals(bytes));
+});
+
+test("write_binary refuses on sha256 mismatch and writes nothing", async () => {
+  const g = fakeGitHub();
+  const r = await A.makeTools({ gh: g.gh }).write_binary({ ...base, path: "x.bin", content_base64: "AAEC", expected_sha256: "00".repeat(32) });
+  assert.equal(r.written, false);
+  assert.equal(g.refs.main, "c0");
+});
+
+test("write_binary rejects bad base64 and two sources", async () => {
+  const t = A.makeTools({ gh: fakeGitHub().gh });
+  await assert.rejects(t.write_binary({ ...base, path: "x", content_base64: "not base64!!" }), /base64/);
+  await assert.rejects(t.write_binary({ ...base, path: "x", content_base64: "AAAA", url: "https://x" }), /exactly one/);
+});
+
+test("write_binary from url", async () => {
+  const g = fakeGitHub();
+  const bytes = crypto.randomBytes(5000);
+  const fetchImpl = async () => new Response(bytes, { headers: { "content-length": String(bytes.length) } });
+  const r = await A.makeTools({ gh: g.gh, fetchImpl }).write_binary({ ...base, path: "dl/file.pdf", url: "https://example.com/f.pdf" });
+  assert.equal(r.bytes, 5000);
+  assert.ok(g.fileAt("dl/file.pdf").equals(bytes));
+  await assert.rejects(A.makeTools({ gh: g.gh, fetchImpl }).write_binary({ ...base, path: "x", url: "http://insecure" }), /https/);
+});
+
+test("upload_chunk + write_binary reassembles in order with checks", async () => {
+  const g = fakeGitHub();
+  const t = A.makeTools({ gh: g.gh });
+  const bytes = crypto.randomBytes(10000);
+  const parts = [bytes.subarray(0, 2700), bytes.subarray(2700, 5400), bytes.subarray(5400)];
+  const first = await t.upload_chunk({ seq: 0, data_base64: parts[0].toString("base64"), chunk_sha256: A.sha256(parts[0]) });
+  const bad = await t.upload_chunk({ upload_id: first.upload_id, seq: 1, data_base64: parts[1].toString("base64"), chunk_sha256: "ff".repeat(32) });
+  assert.equal(bad.stored, false);
+  await t.upload_chunk({ upload_id: first.upload_id, seq: 2, data_base64: parts[2].toString("base64") });
+  await assert.rejects(t.write_binary({ ...base, path: "big.zip", upload_id: first.upload_id }), /chunk 1 is missing/);
+  await t.upload_chunk({ upload_id: first.upload_id, seq: 1, data_base64: parts[1].toString("base64") });
+  const r = await t.write_binary({ ...base, path: "big.zip", upload_id: first.upload_id, expected_sha256: A.sha256(bytes) });
+  assert.equal(r.written, true);
+  assert.ok(g.fileAt("big.zip").equals(bytes));
+});
+
+test("commit_files: text + binary + delete in one commit, retries after a race", async () => {
+  const g = fakeGitHub({ files: { "old.txt": "x" }, raceOnce: true });
+  const r = await A.makeTools({ gh: g.gh }).commit_files({ ...base, files: [
+    { path: "a.md", text: "hello" }, { path: "b.bin", content_base64: Buffer.from([0, 1, 2]).toString("base64") }, { path: "old.txt", delete: true },
+  ] });
+  assert.equal(r.attempts, 2);
+  assert.equal(g.fileAt("a.md").toString(), "hello");
+  assert.deepEqual([...g.fileAt("b.bin")], [0, 1, 2]);
+  assert.equal(g.fileAt("old.txt"), undefined);
+  assert.equal(g.fileAt("other.txt").toString(), "someone else", "the other writer's file survives");
+});
+
+test("commit_files: deleting a missing path is skipped and reported (no 422), folders refused", async () => {
+  const g = fakeGitHub({ files: { "e2e/big.bin": "B", "e2e/keep.md": "k" } });
+  const t = A.makeTools({ gh: g.gh });
+  const r = await t.commit_files({ ...base, files: [
+    { path: "e2e/note.md", text: "ok" }, { path: "e2e/big.bin", delete: true }, { path: "e2e/gone.bin", delete: true }, { path: "nodir/x", delete: true },
+  ] });
+  assert.equal(r.written, true);
+  assert.deepEqual(r.deleted, ["e2e/big.bin"]);
+  assert.deepEqual(r.not_found, ["e2e/gone.bin", "nodir/x"]);
+  assert.equal(g.fileAt("e2e/big.bin"), undefined);
+  assert.equal(g.fileAt("e2e/keep.md").toString(), "k");
+  const only = await t.commit_files({ ...base, files: [{ path: "e2e/gone.bin", delete: true }] });
+  assert.equal(only.written, false);
+  assert.equal(only.commit, null);
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "e2e", delete: true }] }), /is a folder/);
+});
+
+test("commit_files with expected_head_sha refuses instead of retrying", async () => {
+  const g = fakeGitHub();
+  await assert.rejects(A.makeTools({ gh: g.gh }).commit_files({ ...base, expected_head_sha: "zzz", files: [{ path: "a", text: "1" }] }), /not the expected/);
+});
+
+test("append_text appends server-side, adds a newline, survives a race", async () => {
+  const g = fakeGitHub({ files: { "log.md": "line 1" }, raceOnce: true });
+  const t = A.makeTools({ gh: g.gh });
+  const r = await t.append_text({ ...base, path: "log.md", text: "line 2\n" });
+  assert.equal(g.fileAt("log.md").toString(), "line 1\nline 2\n");
+  assert.equal(r.bytes_before, 6);
+  await t.append_text({ ...base, path: "new.md", text: "first\n" });
+  assert.equal(g.fileAt("new.md").toString(), "first\n");
+  await assert.rejects(t.append_text({ ...base, path: "log.md", text: "x", expected_blob_sha: "abc" }), /file changed/);
+});
+
+test("read_file_any_size: facts, slices, text vs base64, inline limit", async () => {
+  const big = Buffer.alloc(1200000, 0x41);
+  const g = fakeGitHub({ files: { "a.txt": "héllo", "big.txt": big.toString() } });
+  const t = A.makeTools({ gh: g.gh });
+  let r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "a.txt" });
+  assert.equal(r.text, "héllo");
+  assert.equal(r.sha256, A.sha256(Buffer.from("héllo")));
+  assert.equal(r.github_blob_sha, A.gitBlobSha(Buffer.from("héllo")));
+  assert.equal(r.matches_github, true);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt" });
+  assert.equal(r.size, 1200000);
+  assert.equal(r.over_1mib, true);
+  assert.equal(r.text, undefined);
+  assert.match(r.content_note, /slices/);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 1199990, length: 50 });
+  assert.equal(r.slice.length, 10);
+  assert.equal(r.text, "AAAAAAAAAA");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "a.txt", as: "base64" });
+  assert.equal(Buffer.from(r.content_base64, "base64").toString(), "héllo");
+});
+
+test("list_files", async () => {
+  const g = fakeGitHub({ files: { "docs/a.md": "1", "docs/b.png": "22", "x.txt": "3" } });
+  const r = await A.makeTools({ gh: g.gh }).list_files({ owner: base.owner, repo: base.repo, path: "docs" });
+  assert.deepEqual(r.files.map((f) => f.path).sort(), ["docs/a.md", "docs/b.png"]);
+  assert.equal(r.files.find((f) => f.path === "docs/b.png").mime, "image/png");
+});
+
+test("hosted bridge: session kept, re-initialized after 404, token sent, event stream parsed", async () => {
+  const seen = []; let sessions = 0; let expireNext = false;
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body); const h = init.headers;
+    seen.push({ method: body.method, sid: h["mcp-session-id"], auth: h.authorization, toolsets: h["x-mcp-toolsets"] });
+    if (body.method === "initialize") { sessions++; return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), { headers: { "content-type": "application/json", "mcp-session-id": `s${sessions}` } }); }
+    if (!body.id) return new Response(null, { status: 202 });
+    if (expireNext) { expireNext = false; return new Response("gone", { status: 404 }); }
+    return new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { ok: h["mcp-session-id"] } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  };
+  const r = A.makeRemote({ token: "pat-x", url: "https://hosted/mcp/", toolsets: "all", fetchImpl });
+  assert.equal((await r.call({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.ok, "s1");
+  expireNext = true;
+  assert.equal((await r.call({ jsonrpc: "2.0", id: 2, method: "tools/list" })).result.ok, "s2");
+  assert.equal(sessions, 2);
+  assert.ok(seen.every((s) => s.auth === "Bearer pat-x" && s.toolsets === "all"));
+  assert.deepEqual(seen.slice(0, 3).map((s) => s.method), ["initialize", "notifications/initialized", "tools/list"]);
+});
+
+test("handler: hosted-only tools are added and routed to the hosted server; local wins on duplicates", async () => {
+  const remoteCalls = [];
+  const remote = { call: async (msg) => {
+    remoteCalls.push(msg.method === "tools/call" ? msg.params.name : msg.method);
+    if (msg.method === "tools/list") return { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_me" }, { name: "create_pull_request_with_copilot" }, { name: "github_support_docs_search" }, { name: "write_binary" }] } };
+    return { jsonrpc: "2.0", id: msg.id, result: { from: "hosted" } };
+  } };
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x", tools: {}, remote,
+    callOfficialImpl: async (_u, _t, msg) => msg.method === "tools/list" ? { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_me" }] } } : { jsonrpc: "2.0", id: msg.id, result: { from: "local" } },
+  });
+  const call = async (body) => {
+    let out = "";
+    const req = (async function* () { yield Buffer.from(JSON.stringify(body)); })();
+    req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+    await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+    return JSON.parse(out);
+  };
+  const names = (await call({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.tools.map((t) => t.name);
+  assert.equal(names.filter((n) => n === "get_me").length, 1);
+  assert.equal(names.filter((n) => n === "write_binary").length, 1, "our tool, not a hosted copy");
+  assert.ok(names.includes("create_pull_request_with_copilot") && names.includes("github_support_docs_search"));
+  assert.equal((await call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "github_support_docs_search", arguments: { query: "x" } } })).result.from, "hosted");
+  assert.equal((await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_me" } })).result.from, "local");
+  assert.match(h.state.remoteNote, /ok: 2 hosted-only/);
+});
+
+test("handler: hosted server down -> local tools still served", async () => {
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x", tools: {},
+    remote: { call: async () => { throw new Error("HTTP 503"); } },
+    callOfficialImpl: async (_u, _t, msg) => ({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_me" }] } }),
+  });
+  let out = "";
+  const req = (async function* () { yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })); })();
+  req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+  await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+  assert.ok(JSON.parse(out).result.tools.some((t) => t.name === "get_me"));
+  assert.match(h.state.remoteNote, /unavailable/);
+});
+
+test("handler: runner key required, tools merged, custom call, forward, errors", async () => {
+  const official = [{ name: "get_me" }, { name: "write_binary" }];
+  const forwarded = [];
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x",
+    tools: { write_binary: async () => ({ ok: 1 }), read_file_any_size: async () => { throw new Error("boom"); } },
+    callOfficialImpl: async (_u, _t, msg) => { forwarded.push(msg.method); return msg.method === "tools/list" ? { jsonrpc: "2.0", id: msg.id, result: { tools: official } } : { jsonrpc: "2.0", id: msg.id, result: { from: "official" } }; },
+  });
+  const call = async (body, key = "rk-123456789012345") => {
+    let status, out = "";
+    const req = (async function* () { yield Buffer.from(JSON.stringify(body)); })();
+    req.headers = { "x-runner-key": key }; req.method = "POST"; req.url = "/mcp";
+    await h.http(req, { writeHead: (s) => { status = s; }, end: (b) => { out = b; } });
+    return { status, body: out ? JSON.parse(out) : null };
+  };
+  assert.equal((await call({ jsonrpc: "2.0", id: 1, method: "ping" }, "wrong")).status, 401);
+  const list = await call({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const names = list.body.result.tools.map((t) => t.name);
+  assert.equal(names.filter((n) => n === "write_binary").length, 1, "custom tool replaces a same-named official one");
+  assert.ok(names.includes("get_me") && names.includes("upload_chunk"));
+  assert.deepEqual((await call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "write_binary", arguments: {} } })).body.result.isError, false);
+  const err = await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_file_any_size", arguments: {} } });
+  assert.equal(err.body.result.isError, true);
+  assert.match(err.body.result.content[0].text, /boom/);
+  assert.equal((await call({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "get_me" } })).body.result.from, "official");
+  assert.equal((await call({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
+});

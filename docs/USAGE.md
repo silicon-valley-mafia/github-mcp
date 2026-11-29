@@ -1,0 +1,70 @@
+# Using the custom GitHub MCP
+
+For any MCP client (Copilot Studio agents, VS Code, Claude, scripts). Set up your own copy first: [SETUP.md](SETUP.md).
+
+## Connection
+
+| Field | Value |
+|---|---|
+| Server URL | `https://github-mcp.<your-account-subdomain>.workers.dev/mcp` |
+| Transport | Streamable HTTP (POST only; JSON replies) |
+| Authentication | **API key** |
+| Parameter type | **Header** |
+| Header name | `Authorization` |
+| Key value | `Bearer <one of the keys in MCP_KEY>` (the word `Bearer` and one space are part of the value) |
+
+Copilot Studio: agent -> Tools -> Add a tool -> New tool -> Model Context Protocol -> fill the table above -> Create
+-> create the connection (paste the key value) -> Add to agent.
+
+Give each agent or platform its own key (comma separated in `MCP_KEY`), so one can be removed alone.
+
+## What happens on the first call
+
+The tools run on a GitHub Actions job that sleeps when nobody uses it.
+
+- `initialize`, `tools/list`, `ping` are answered at once by the Worker, even while the runner sleeps (`initialize`
+  also starts the runner in the background).
+- A tool call while the runner sleeps returns: *"the runner ... is starting. Wait about 60 seconds, then call the same
+  tool again with the same arguments. Nothing was changed by this call."*
+- Typical start: 1-2 minutes from the first call. After that every call is forwarded directly.
+- The runner stops after **15 minutes** without requests (at most 345 minutes per run; the next call starts a new one).
+- `wake_runner` tool: start it ahead of time (for example at the start of a conversation).
+
+Agent instruction that works well: *"If a custom GitHub MCP tool says it is starting, wait about a minute and call the
+same tool again with the same arguments."*
+
+## Tools
+
+1. **Every official tool**: github-mcp-server (pinned version, see `runner/run.sh`) with all toolsets on, write tools
+   running directly (no interactive forms).
+2. **Every tool that exists only on GitHub's hosted MCP server** (`api.githubcopilot.com/mcp/`), e.g. Copilot Spaces
+   and `github_support_docs_search`: bridged with the same token. Tools the hosted server shows only to some accounts
+   (e.g. `create_pull_request_with_copilot`, which needs the Copilot coding agent) appear when your account has them.
+3. **Exact binary / large-file tools** (ours):
+
+| Tool | Use |
+|---|---|
+| `read_file_any_size` | any file up to 100 MB, exact bytes; always size, SHA-256, git blob sha; content inline when the slice is at most `max_inline_bytes` (default 30000, max 200000); `offset` / `length` for slices; `as`: auto / text / base64 / none |
+| `write_binary` | one file with exact bytes; source `content_base64`, `url` (https, the runner downloads it) or `upload_id`; `expected_sha256` refuses on mismatch; never forced |
+| `upload_chunk` | big files in small pieces (e.g. 3,600 base64 characters); start with `seq` 0 and no `upload_id`; pieces live only while the runner is up |
+| `commit_files` | many files in one atomic commit (text, base64, upload_id, delete); retries if the branch moved, unless `expected_head_sha` is given; deleting a path that is not there is skipped and listed in `not_found` |
+| `append_text` | append on the server side (old content never passes through the client); safe with parallel writers |
+| `list_files` | files under a folder with size, blob sha, MIME type, over-1-MiB flag |
+
+4. **`wake_runner`** (Worker).
+
+Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of your repository); writes refuse
+`.github/workflows/`, `.git/`, absolute paths, `..`, empty segments and backslashes.
+
+## Limits
+
+- GitHub: 100 MB per file.
+- Cloudflare free plan: 100,000 Worker requests per day (each MCP message is one request), 1,000 KV writes per day
+  (only wake / register / unregister write).
+- Each client has its own limit on tool argument size; use `upload_chunk` when a file does not fit in one call.
+- Notifications tools need a classic token (GitHub does not accept fine-grained tokens there).
+
+## Health
+
+`GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
+`sleeping`; `tools_cached`; which secrets are set (true/false only).

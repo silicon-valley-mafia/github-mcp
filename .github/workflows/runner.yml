@@ -1,0 +1,54 @@
+name: "custom GitHub MCP - runner"
+# Started on demand by the Worker (workflow_dispatch, reason=wake) or by hand ("Run workflow"). Runs the official
+# github-mcp-server + our tools behind a Quick Tunnel, registers with the Worker, and stops after 15 idle minutes.
+# Public logs: the Worker address is never passed as an input or variable (those are printed); it comes from the
+# optional secret WORKER_URL or from Cloudflare and is masked at once. run.sh never prints the tunnel URL, tokens or
+# file contents.
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "wake (sent by the Worker; exits if no longer needed) or manual"
+        required: false
+        default: "manual"
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-runner
+  cancel-in-progress: false
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    environment: custom-github-mcp
+    env:
+      IDLE_MINUTES: "15"
+      MAX_MINUTES: "345"
+      RUN_REASON: ${{ inputs.reason }}
+      # Repositories the custom tools may touch: repository variable ALLOWED_OWNERS, else this repo's owner.
+      ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS || github.repository_owner }}
+    steps:
+      # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          case "$url" in https://*) ;; *) echo "Worker address must start with https://"; exit 1;; esac
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Serve"
+        env:
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+        run: bash runner/run.sh

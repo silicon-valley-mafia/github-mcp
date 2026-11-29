@@ -1,0 +1,289 @@
+// custom GitHub MCP - front door Worker (fixed address for any MCP client).
+// - Checks the client key (Authorization: Bearer <MCP_KEY>), constant-time.
+// - Answers initialize / ping / tools/list itself (tool list cached from the last runner), so clients can connect
+//   while the runner sleeps.
+// - tools/call: forwards to the runner (GitHub Actions job behind a Quick Tunnel); wakes it when it is not running.
+// - /runner/register and /runner/unregister: called by the runner with X-Runner-Key.
+// Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
+// register / unregister / wake (never per call).
+
+export const VERSION = "0.2.1";
+const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
+const DEAD_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524, 530]);
+const MEM_TTL_MS = 15000;
+const WAKE_DEDUP_MS = 180000;
+
+const enc = new TextEncoder();
+let mem = { runner: undefined, at: 0 };
+
+export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; }
+
+async function digest(s) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
+}
+
+export async function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const [x, y] = await Promise.all([digest(a), digest(b)]);
+  let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
+}
+
+// MCP_KEY may hold several client keys separated by commas / whitespace (one per agent or platform).
+export async function clientKeyOk(request, env) {
+  const h = request.headers.get("authorization") || "";
+  const m = /^Bearer\s+(.+)$/i.exec(h.trim());
+  if (!m) return false;
+  const keys = String(env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16);
+  let ok = false;
+  for (const k of keys) if (await safeEqual(m[1].trim(), k)) ok = true;
+  return ok;
+}
+
+async function runnerKeyOk(request, env) {
+  return safeEqual(request.headers.get("x-runner-key") || "", String(env.RUNNER_KEY || ""));
+}
+
+function json(obj, status = 200, extra = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...extra },
+  });
+}
+const rpcResult = (id, result) => json({ jsonrpc: "2.0", id, result });
+const rpcError = (id, code, message, status = 200) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
+const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text", text }], isError: !!isError });
+
+async function getRunner(env, fresh = false) {
+  if (!fresh && mem.runner !== undefined && Date.now() - mem.at < MEM_TTL_MS) return mem.runner;
+  const r = await env.STATE.get("runner", "json");
+  mem = { runner: r || null, at: Date.now() };
+  return mem.runner;
+}
+
+async function forgetRunner(env, dead) {
+  mem = { runner: null, at: Date.now() };
+  // That runner came up after our last wake, so that wake was served: allow a new one right away.
+  if (dead && Number(dead.at) > wakeMemAt) wakeMemAt = 0;
+  const r = await env.STATE.get("runner", "json");
+  if (r && dead && r.url === dead.url) await env.STATE.delete("runner");
+}
+
+// Starts the runner workflow (at most once per WAKE_DEDUP_MS). Returns "started" | "already-starting" | "error: ..".
+// KV is not atomic, so calls arriving together can all miss "waking": an in-memory mark per Worker instance stops
+// most of those, and run.sh exits at once if a runner is already up (the rest are harmless).
+let wakeMemAt = 0;
+export async function wake(env) {
+  if (Date.now() - wakeMemAt < WAKE_DEDUP_MS) return "already-starting";
+  wakeMemAt = Date.now();
+  const w = await env.STATE.get("waking", "json");
+  if (w && Date.now() - w.at < WAKE_DEDUP_MS) return "already-starting";
+  const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) { wakeMemAt = 0; return "error: GH_REPO is not set (re-run the deploy workflow)"; }
+  const wf = env.RUNNER_WORKFLOW || "runner.yml";
+  const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${env.MCP_GH_PAT}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "custom-github-mcp",
+      "content-type": "application/json",
+    },
+    // Only "reason" is sent: dispatch inputs are shown in the public run log, so the runner finds this Worker's
+    // address itself (optional secret WORKER_URL, else Cloudflare) and masks it.
+    body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { reason: "wake" } }),
+  });
+  if (res.status !== 204 && res.status !== 200) {
+    wakeMemAt = 0;
+    return `error: GitHub answered ${res.status} when starting the runner`;
+  }
+  await env.STATE.put("waking", JSON.stringify({ at: Date.now() }), { expirationTtl: 600 });
+  return "started";
+}
+
+async function waitForRunner(env) {
+  const until = Date.now() + Number(env.WAKE_WAIT_MS ?? 40000);
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, Number(env.WAKE_POLL_MS ?? 3000)));
+    const r = await getRunner(env, true);
+    if (r) return r;
+  }
+  return null;
+}
+
+const STARTING_TEXT =
+  "custom GitHub MCP: the runner (a GitHub Actions job) is starting. Wait about 60 seconds, then call the same " +
+  "tool again with the same arguments. Nothing was changed by this call.";
+
+const WAKE_TOOL = {
+  name: "wake_runner",
+  description:
+    "Start the custom GitHub MCP runner ahead of time (it sleeps after 15 idle minutes and needs ~1 minute to start). " +
+    "Returns whether it is up. Other tools start it automatically too.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+
+async function forward(env, runner, bodyText, protocol) {
+  return fetch(`${runner.url}/mcp`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "x-runner-key": env.RUNNER_KEY,
+      "mcp-protocol-version": protocol || "2025-06-18",
+    },
+    body: bodyText,
+    signal: AbortSignal.timeout(Number(env.FORWARD_TIMEOUT_MS ?? 110000)),
+  });
+}
+
+async function handleMcp(request, env, ctx) {
+  if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
+  if (!(await clientKeyOk(request, env))) {
+    return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
+  }
+  const bodyText = await request.text();
+  let msg;
+  try { msg = JSON.parse(bodyText); } catch { return rpcError(null, -32700, "Parse error", 400); }
+  if (Array.isArray(msg)) return rpcError(null, -32600, "Batch requests are not supported", 400);
+  const { id, method, params } = msg || {};
+  const protocol = request.headers.get("mcp-protocol-version");
+
+  if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
+  if (id === undefined || id === null) return new Response(null, { status: 202 }); // notification
+
+  if (method === "initialize") {
+    const asked = params && params.protocolVersion;
+    // Warm the runner in the background so the first real tool call is fast.
+    ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
+    return rpcResult(id, {
+      protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: "custom-github-mcp", version: VERSION },
+      instructions:
+        "custom GitHub MCP: official GitHub MCP tools plus exact binary / large-file tools (read_file_any_size, " +
+        "write_binary, upload_chunk, commit_files, append_text, list_files). The runner sleeps when idle; if a tool " +
+        "says it is starting, wait ~60 s and call it again.",
+    });
+  }
+  if (method === "ping") return rpcResult(id, {});
+  if (method === "resources/list") return rpcResult(id, { resources: [] });
+  if (method === "prompts/list") return rpcResult(id, { prompts: [] });
+  if (method === "tools/list") {
+    const cached = await env.STATE.get("tools", "json");
+    const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
+    if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
+    if (!cached) ctx.waitUntil(wake(env).catch(() => {}));
+    return rpcResult(id, { tools });
+  }
+
+  if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
+    let r = await getRunner(env, true);
+    if (r) return toolText(id, "custom GitHub MCP runner is up.", false);
+    const w = await wake(env);
+    if (w.startsWith("error")) return toolText(id, `Could not start the runner: ${w}`, true);
+    r = await waitForRunner(env);
+    return toolText(id, r ? "custom GitHub MCP runner is up." : "Runner is starting; it should be up within about 60 seconds.", false);
+  }
+
+  // Everything else needs the runner.
+  let runner = await getRunner(env);
+  if (!runner) {
+    const w = await wake(env);
+    if (w.startsWith("error")) return method === "tools/call" ? toolText(id, `Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
+    runner = await waitForRunner(env);
+    if (!runner) return method === "tools/call" ? toolText(id, STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
+  }
+  let res;
+  try {
+    res = await forward(env, runner, bodyText, protocol);
+  } catch (e) {
+    res = null;
+  }
+  if (!res || DEAD_STATUSES.has(res.status)) {
+    await forgetRunner(env, runner);
+    const w = await wake(env);
+    const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
+    return method === "tools/call" ? toolText(id, text, true) : rpcError(id, -32603, text);
+  }
+  if (res.status === 401 || res.status === 403) {
+    return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
+  }
+  return new Response(res.body, {
+    status: res.status,
+    headers: { "content-type": res.headers.get("content-type") || "application/json", "cache-control": "no-store" },
+  });
+}
+
+async function handleRegister(request, env) {
+  if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+  let b;
+  try { b = await request.json(); } catch { return json({ error: "bad json" }, 400); }
+  const url = String((b && b.url) || "").replace(/\/+$/, "");
+  if (!TUNNEL_RE.test(url)) return json({ error: "url must be https://<name>.trycloudflare.com" }, 400);
+  const runner = { url, run_id: String(b.run_id || ""), at: Date.now() };
+  await env.STATE.put("runner", JSON.stringify(runner));
+  let toolsSaved = false;
+  if (Array.isArray(b.tools) && b.tools.length) {
+    const hash = Array.from(await digest(JSON.stringify(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
+    const old = await env.STATE.get("tools", "json");
+    if (!old || old.hash !== hash) {
+      await env.STATE.put("tools", JSON.stringify({ hash, tools: b.tools, at: Date.now() }));
+      toolsSaved = true;
+    }
+  }
+  await env.STATE.delete("waking");
+  wakeMemAt = 0;
+  mem = { runner, at: Date.now() };
+  return json({ ok: true, tools_saved: toolsSaved });
+}
+
+async function handleUnregister(request, env) {
+  if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+  let b = {};
+  try { b = await request.json(); } catch {}
+  const r = await env.STATE.get("runner", "json");
+  if (r && (!b.run_id || String(b.run_id) === r.run_id)) await env.STATE.delete("runner");
+  mem = { runner: null, at: Date.now() };
+  return json({ ok: true });
+}
+
+async function handleHealth(env) {
+  const [r, w, t] = await Promise.all([
+    env.STATE.get("runner", "json"),
+    env.STATE.get("waking", "json"),
+    env.STATE.get("tools", "json"),
+  ]);
+  return json({
+    ok: true,
+    name: "custom-github-mcp",
+    version: VERSION,
+    runner: r ? "up" : (w ? "starting" : "sleeping"),
+    runner_since: r ? new Date(r.at).toISOString() : null,
+    tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE },
+  });
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const u = new URL(request.url);
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+    try {
+      if (path === "/mcp") return await handleMcp(request, env, ctx);
+      if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
+      if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
+      if (path === "/wake" && request.method === "POST") {
+        if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        return json({ result: await wake(env) });
+      }
+      if (path === "/health" || path === "/") return await handleHealth(env);
+      return json({ error: "not found" }, 404);
+    } catch (e) {
+      return json({ error: "internal error" }, 500);
+    }
+  },
+};

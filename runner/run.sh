@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# custom GitHub MCP - runner job (started on demand by the Worker; stops after IDLE_MINUTES without requests).
+# Public repo: logs are public. Never print the tunnel URL, tokens or file contents.
+# Needs env: RUNNER_KEY, MCP_GH_PAT, WORKER_URL. Optional: IDLE_MINUTES (15), MAX_MINUTES (345).
+set -uo pipefail
+T0=$(date +%s)
+IDLE_MINUTES=${IDLE_MINUTES:-15}
+MAX_MINUTES=${MAX_MINUTES:-345}
+GMS_VER="2.3.0"
+GMS_SHA="c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7"
+CF_VER="2026.11.2"
+CF_SHA="56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+GMS_PORT=8082
+AGG_PORT=8090
+RUN_ID=${GITHUB_RUN_ID:-local}
+REGISTERED=0
+
+log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
+die() { log "ERROR: $*"; exit 1; }
+[ -n "${RUNNER_KEY:-}" ] && [ -n "${MCP_GH_PAT:-}" ] && [ -n "${WORKER_URL:-}" ] || die "RUNNER_KEY, MCP_GH_PAT and WORKER_URL are required (environment custom-github-mcp)"
+case "$WORKER_URL" in https://*) ;; *) die "WORKER_URL must start with https://";; esac
+WORKER_URL=${WORKER_URL%/}
+
+# 0. duplicate start? Calls that arrive together can each start a run; GitHub queues the extra one behind the live
+#    runner. A wake-started run only continues if the Worker still shows a pending start ("starting"). Re-checked
+#    for up to 60 s because Cloudflare KV can take that long to show a fresh value everywhere.
+REASON=${RUN_REASON:-manual}
+if [ "$REASON" = "wake" ]; then
+  state=""
+  for i in 1 2 3 4; do
+    state=$(curl -sS -m 15 "$WORKER_URL/health" 2>/dev/null | jq -r '.runner // empty' 2>/dev/null || true)
+    [ -z "$state" ] || [ "$state" = "starting" ] && break
+    [ "$i" -lt 4 ] && sleep 20
+  done
+  if [ -n "$state" ] && [ "$state" != "starting" ]; then
+    log "not needed: Worker shows runner '$state' (another run served this wake); exiting"
+    exit 0
+  fi
+fi
+
+unregister() {
+  [ "$REGISTERED" = 1 ] || return 0
+  curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
+    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
+    --data "{\"run_id\":\"$RUN_ID\"}" --max-time 20 | sed 's/^/unregister HTTP /'; echo
+  REGISTERED=0
+}
+cleanup() { unregister; kill $(jobs -p) 2>/dev/null; }
+trap cleanup EXIT
+
+# 1. tools (pinned + checksummed)
+mkdir -p bin
+curl -fsSL -o gms.tgz "https://github.com/github/github-mcp-server/releases/download/v${GMS_VER}/github-mcp-server_Linux_x86_64.tar.gz" || die "download github-mcp-server"
+echo "${GMS_SHA}  gms.tgz" | sha256sum -c --status || die "checksum github-mcp-server"
+tar -xzf gms.tgz -C bin github-mcp-server || die "untar"
+curl -fsSL -o bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/download/${CF_VER}/cloudflared-linux-amd64" || die "download cloudflared"
+echo "${CF_SHA}  bin/cloudflared" | sha256sum -c --status || die "checksum cloudflared"
+chmod +x bin/github-mcp-server bin/cloudflared
+log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
+
+# 2. official server (local only) + our runner server
+#    All official toolsets (this server = the official one + our tools on top). Write tools run directly
+#    instead of opening an MCP Apps form (feature mcp_apps_disable_form_deferral); if this server version rejects
+#    the flag, start without it.
+export GITHUB_TOOLSETS="${GMS_TOOLSETS:-all}"
+gms_up() { for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
+./bin/github-mcp-server http --features mcp_apps_disable_form_deferral > gms.log 2>&1 &
+GMS_PID=$!
+sleep 2
+if ! kill -0 "$GMS_PID" 2>/dev/null || ! gms_up; then
+  log "official server did not start with the features flag; retrying without it"
+  kill "$GMS_PID" 2>/dev/null
+  ./bin/github-mcp-server http > gms.log 2>&1 &
+  gms_up || { tail -c 400 gms.log; die "official server did not start"; }
+fi
+log "official server toolsets: $GITHUB_TOOLSETS"
+GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/aggregator.mjs > agg.log 2>&1 &
+for i in $(seq 1 30); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] && break
+  sleep 1
+done
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] || { tail -c 400 agg.log; die "runner server did not start"; }
+log "servers up"
+
+# 3. Quick Tunnel to our server only (Host header rewritten, otherwise the local server answers 403)
+./bin/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$AGG_PORT" --http-host-header "127.0.0.1:$AGG_PORT" > cf.log 2>&1 &
+CF_PID=$!
+URL=""
+for i in $(seq 1 60); do URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1 || true); [ -n "$URL" ] && break; sleep 1; done
+[ -n "$URL" ] || die "no tunnel URL"
+echo "::add-mask::$URL"
+for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && break; sleep 1; done
+log "tunnel registered"
+
+# 4. self-test through the tunnel, collecting the full tool list for the Worker's cache
+LIST='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+OK=0
+for i in $(seq 1 20); do
+  code=$(curl -sS -o tools.json -w '%{http_code}' -X POST "$URL/mcp" --doh-url https://1.1.1.1/dns-query \
+    -H 'Content-Type: application/json' -H "X-Runner-Key: $RUNNER_KEY" --max-time 60 --data "$LIST" 2>/dev/null || echo 000)
+  if [ "$code" = "200" ] && jq -e '.result.tools | length > 0' tools.json > /dev/null 2>&1; then OK=1; break; fi
+  sleep 3
+done
+[ "$OK" = 1 ] || die "self-test through the tunnel failed (last HTTP $code)"
+log "self-test ok: $(jq '.result.tools | length' tools.json) tools"
+log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.hosted // "?"')"
+
+# 5. register with the Worker
+jq -n --arg url "$URL" --arg run "$RUN_ID" --slurpfile t tools.json '{url:$url, run_id:$run, tools:$t[0].result.tools}' > register.json
+for i in $(seq 1 5); do
+  code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
+    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 || echo 000)
+  [ "$code" = "200" ] && break
+  sleep 3
+done
+rm -f register.json
+[ "$code" = "200" ] || die "Worker refused registration (HTTP $code: $(head -c 200 reg.out))"
+REGISTERED=1
+log "registered with the Worker ($(cat reg.out))"
+
+# 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap)
+while true; do
+  sleep 20
+  if ! kill -0 "$CF_PID" 2>/dev/null; then log "tunnel process ended"; break; fi
+  idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
+  [ -n "$idle" ] || { log "runner server not answering"; break; }
+  if [ "$idle" -ge $(( IDLE_MINUTES * 60 )) ]; then log "idle ${idle}s, stopping"; break; fi
+  if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
+done
+reqs=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.requests // "?"')
+log "served $reqs requests"
+unregister
+exit 0
