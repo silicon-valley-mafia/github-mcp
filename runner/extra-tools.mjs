@@ -116,8 +116,8 @@ export const EXTRA_TOOLS = [
   {
     name: "delete_branch",
     description:
-      "Delete a branch. Refuses the default branch. Returns the commit it pointed at and how to restore it " +
-      "(update_ref with create_if_missing).",
+      "Delete a branch. Refuses the default branch. Atomic: if someone pushes to it between the check and the delete, " +
+      "nothing is deleted. Returns the commit it pointed at and how to restore it (update_ref with create_if_missing).",
     inputSchema: S({
       owner: OWNER, repo: REPO, branch: str("Branch name"),
       expected_sha: str("Optional: only delete if the branch is exactly at this commit"),
@@ -134,12 +134,13 @@ export const EXTRA_TOOLS = [
     name: "update_ref",
     description:
       "Move a branch or tag to a commit (create it with create_if_missing). Fast-forward only unless force is true; " +
-      "force rewrites history (the old commit stays reachable by its sha, returned as old_sha for undo).",
+      "force rewrites history (the old commit stays reachable by its sha, returned as old_sha for undo). Atomic: a push by " +
+      "someone else in between makes it fail with nothing changed, never lost. With expected_sha the ref must exist.",
     inputSchema: S({
       owner: OWNER, repo: REPO, ref: str("\"heads/<branch>\", \"tags/<tag>\" or a plain branch name"),
       sha: str("Target commit sha (40 characters)"), force: bool("Allow a non-fast-forward move (default false)"),
       expected_sha: str("Optional: only move if the ref is exactly at this commit"),
-      create_if_missing: bool("Create the ref if it does not exist (default false)"),
+      create_if_missing: bool("Create the ref if it does not exist (default false; ignored with expected_sha)"),
     }, ["owner", "repo", "ref", "sha"]),
   },
   {
@@ -220,6 +221,44 @@ export const EXTRA_TOOLS = [
   },
 ];
 
+// ---------- atomic ref changes ----------
+// GitHub's REST ref API has no compare-and-swap: a read-then-PATCH/DELETE can overwrite or delete a commit another
+// writer pushed in between. The GraphQL updateRefs mutation takes beforeOid, which GitHub checks atomically:
+// create-only = beforeOid all zeros, delete = afterOid all zeros. Verified live 2026-12-01 (mcp-tool-sandbox).
+// A beforeOid mismatch comes back as a generic GraphQL error, so callers re-read the ref to explain what happened.
+export const ZERO_SHA = "0".repeat(40);
+const CAS_MUTATION =
+  "mutation($id: ID!, $u: [RefUpdate!]!) { updateRefs(input: {repositoryId: $id, refUpdates: $u}) { clientMutationId } }";
+
+async function repoNodeId(gh, owner, repo, known) {
+  if (known && known.node_id) return known.node_id;
+  const r = await gh("GET", `/repos/${owner}/${repo}`);
+  return r.data.node_id;
+}
+
+async function readRef(gh, owner, repo, ref) {
+  const r = await gh("GET", `/repos/${owner}/${repo}/git/ref/${encPath(ref)}`, undefined, { allow: [404] });
+  return r.status === 404 ? null : r.data.object.sha;
+}
+
+// -> { ok: true } | { ok: false, nonff: bool, message, transport: bool }
+export async function casRef(gh, { owner, repo, repoInfo, ref, before, after, force }) {
+  const id = await repoNodeId(gh, owner, repo, repoInfo);
+  const u = { name: `refs/${ref}`, afterOid: after, beforeOid: before };
+  if (force) u.force = true;
+  let r;
+  try {
+    r = await gh("POST", "/graphql", { query: CAS_MUTATION, variables: { id, u: [u] } });
+  } catch (e) {
+    if (e.status !== undefined) return { ok: false, nonff: false, message: e.message, transport: false };
+    return { ok: false, nonff: false, message: String(e.message || e), transport: true };
+  }
+  const errs = (r.data && r.data.errors) || [];
+  if (!errs.length) return { ok: true };
+  const message = errs.map((x) => x && x.message).filter(Boolean).join("; ").slice(0, 300);
+  return { ok: false, nonff: /fast.?forward/i.test(message), message, transport: false };
+}
+
 // ---------- implementations ----------
 export function makeExtraTools({ gh }) {
   return {
@@ -245,14 +284,25 @@ export function makeExtraTools({ gh }) {
     async delete_branch(a) {
       checkRepo(a.owner, a.repo);
       const b = checkBranch(a.branch);
-      const r = await gh("GET", `/repos/${a.owner}/${a.repo}/git/ref/heads/${encPath(b)}`, undefined, { allow: [404] });
-      if (r.status === 404) return { deleted: false, branch: b, reason: "branch not found" };
-      const sha = r.data.object.sha;
+      const ref = `heads/${b}`;
+      const sha = await readRef(gh, a.owner, a.repo, ref);
+      if (sha === null) return { deleted: false, branch: b, reason: "branch not found" };
       if (a.expected_sha && checkSha(a.expected_sha, "expected_sha") !== sha) throw new Error(`branch ${b} is at ${sha}, not ${a.expected_sha}; nothing deleted`);
       const repo = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
       if (repo.default_branch === b) throw new Error(`${b} is the default branch; make another branch the default first (update_repository default_branch)`);
-      await gh("DELETE", `/repos/${a.owner}/${a.repo}/git/refs/heads/${encPath(b)}`);
-      return { deleted: true, branch: b, was_at: sha, restore: { tool: "update_ref", ref: `heads/${b}`, sha, create_if_missing: true } };
+      // Atomic: GitHub deletes only if the branch is still at the commit we checked.
+      const r = await casRef(gh, { owner: a.owner, repo: a.repo, repoInfo: repo, ref, before: sha, after: ZERO_SHA });
+      const restore = { tool: "update_ref", ref, sha, create_if_missing: true };
+      if (!r.ok) {
+        const now = await readRef(gh, a.owner, a.repo, ref);
+        if (now === null) {
+          if (r.transport) return { deleted: true, branch: b, was_at: sha, restore, note: "connection dropped; checked afterwards: the branch is gone" };
+          return { deleted: false, branch: b, reason: "deleted by someone else meanwhile", was_at: sha, restore };
+        }
+        if (now !== sha) throw new Error(`branch ${b} moved to ${now} while deleting (someone pushed); nothing deleted. Check the new commit, then retry with expected_sha ${now}`);
+        throw new Error(`GitHub refused to delete ${b}: ${r.message || "unknown error"}; nothing deleted`);
+      }
+      return { deleted: true, branch: b, was_at: sha, restore };
     },
 
     async delete_repository(a) {
@@ -276,22 +326,34 @@ export function makeExtraTools({ gh }) {
       if (!/^(heads|tags)\//.test(ref)) ref = `heads/${ref}`;
       checkBranch(ref.replace(/^(heads|tags)\//, ""));
       const sha = checkSha(a.sha, "sha");
-      const cur = await gh("GET", `/repos/${a.owner}/${a.repo}/git/ref/${encPath(ref)}`, undefined, { allow: [404] });
-      if (cur.status === 404) {
+      const expected = a.expected_sha ? checkSha(a.expected_sha, "expected_sha") : null;
+      const old = await readRef(gh, a.owner, a.repo, ref);
+      if (old === null) {
+        // expected_sha means "it must exist at this commit": never create in that case.
+        if (expected) throw new Error(`refs/${ref} does not exist (expected it at ${expected}); nothing changed`);
         if (!a.create_if_missing) throw new Error(`refs/${ref} does not exist (pass create_if_missing: true to create it)`);
-        await gh("POST", `/repos/${a.owner}/${a.repo}/git/refs`, { ref: `refs/${ref}`, sha });
+        // Create-only (beforeOid = zeros): never overwrites a ref someone else created meanwhile.
+        const r = await casRef(gh, { owner: a.owner, repo: a.repo, ref, before: ZERO_SHA, after: sha });
+        if (!r.ok) {
+          const now = await readRef(gh, a.owner, a.repo, ref);
+          if (now === sha) return { created: true, ref: `refs/${ref}`, new_sha: sha, ...(r.transport ? { note: "connection dropped; checked afterwards: created" } : {}) };
+          if (now !== null) throw new Error(`refs/${ref} was created by someone else meanwhile (at ${now}); nothing changed. Retry with expected_sha ${now} to move it`);
+          throw new Error(`GitHub refused to create refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
+        }
         return { created: true, ref: `refs/${ref}`, new_sha: sha };
       }
-      const old = cur.data.object.sha;
-      if (a.expected_sha && checkSha(a.expected_sha, "expected_sha") !== old) throw new Error(`refs/${ref} is at ${old}, not ${a.expected_sha}; nothing changed`);
+      if (expected && expected !== old) throw new Error(`refs/${ref} is at ${old}, not ${expected}; nothing changed`);
       if (old === sha) return { updated: false, ref: `refs/${ref}`, sha, note: "already at this commit" };
-      const u = await gh("PATCH", `/repos/${a.owner}/${a.repo}/git/refs/${encPath(ref)}`, { sha, force: !!a.force }, { allow: [422] });
-      if (u.status === 422) {
-        const why = String((u.data && u.data.message) || "");
-        if (!a.force && /fast.?forward/i.test(why)) throw new Error(`moving refs/${ref} from ${old} to ${sha} is not a fast-forward; pass force: true to rewrite history`);
-        throw new Error(`GitHub API 422: ${why.slice(0, 300)}`);
+      // Atomic: GitHub moves the ref only if it is still at `old` (a push in between makes this fail, never lost).
+      const r = await casRef(gh, { owner: a.owner, repo: a.repo, ref, before: old, after: sha, force: !!a.force });
+      if (!r.ok) {
+        if (r.nonff && !a.force) throw new Error(`moving refs/${ref} from ${old} to ${sha} is not a fast-forward; pass force: true to rewrite history`);
+        const now = await readRef(gh, a.owner, a.repo, ref);
+        if (now === sha) return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha }, ...(r.transport ? { note: "connection dropped; checked afterwards: moved" } : {}) };
+        if (now !== old) throw new Error(`refs/${ref} moved to ${now === null ? "(deleted)" : now} while updating (someone else wrote); nothing changed. Check it, then retry with expected_sha ${now}`);
+        throw new Error(`GitHub refused to move refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
       }
-      return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true } };
+      return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
     },
 
     async update_repository(a) {
