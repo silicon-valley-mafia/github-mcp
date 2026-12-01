@@ -12,7 +12,7 @@ import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 
-export const SERVER_VERSION = "0.7.0";
+export const SERVER_VERSION = "0.7.1";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
