@@ -10,7 +10,12 @@
 import { effectOf } from "../worker/src/profiles.js";
 
 export function queueConfig(env = process.env) {
-  const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? Math.floor(n) : d; };
+  // Unset workflow variables arrive as "" (and Number("") is 0): empty / blank means "use the default".
+  const num = (v, d, lo, hi) => {
+    if (v === undefined || v === null || String(v).trim() === "") return d;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= lo && n <= hi ? Math.floor(n) : d;
+  };
   return {
     enabled: String(env.QUEUE || "off").toLowerCase() === "on",
     concurrency: num(env.QUEUE_CONCURRENCY, 4, 1, 64),

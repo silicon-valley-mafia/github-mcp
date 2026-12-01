@@ -51,6 +51,12 @@ test("config: off by default; numbers validated with safe fallbacks", () => {
   assert.equal(bad.maxWaitMs, 60000);
 });
 
+test("config: unset workflow variables arrive as empty strings -> defaults (live bug 2026-12-01: '' became maxPending 0)", () => {
+  const c = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "", QUEUE_MAX_PENDING: "", QUEUE_MAX_WAIT_MS: "  " });
+  assert.deepEqual(c, { enabled: true, concurrency: 4, maxPending: 100, maxWaitMs: 60000 });
+  assert.equal(queueConfig({ QUEUE: "on", QUEUE_MAX_PENDING: "0" }).maxPending, 0, "an explicit 0 is still allowed");
+});
+
 test("lock keys: reads none; writes per owner/repo#branch (case-insensitive); repo-less writes per tool", () => {
   assert.equal(lockKeyFor(call("get_file_contents", { owner: "O", repo: "R" })), null);
   assert.equal(lockKeyFor(call("create_or_update_file", { owner: "O", repo: "R", branch: "refs/heads/dev" })), "o/r#dev");
