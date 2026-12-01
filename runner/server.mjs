@@ -13,7 +13,7 @@ import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 
-export const SERVER_VERSION = "0.8.0";
+export const SERVER_VERSION = "0.8.1";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -56,9 +56,69 @@ export function runnerKeyMatches(runnerKey) {
   };
 }
 
+// ---------- review hardening 2026-12-01 (wrappers, so aggregator.mjs stays unchanged) ----------
+// write_binary url downloads: every hop https and never a local / private address (redirects followed by hand, max 5),
+// 120 s timeout, body read with a hard 100 MB cap before anything else sees it.
+const PRIVATE_HOST_RE = /^(localhost|.*\.localhost|.*\.internal|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|169\.254\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\[.*\])$/i;
+export function makeSafeFetch(fetchImpl = fetch, maxBytes = 100 * 1024 * 1024) {
+  return async (url, init = {}) => {
+    let cur = String(url), res;
+    for (let hop = 0; ; hop++) {
+      let u;
+      try { u = new URL(cur); } catch { throw new Error("bad url"); }
+      if (u.protocol !== "https:") throw new Error("url (and every redirect) must be https://");
+      if (PRIVATE_HOST_RE.test(u.hostname)) throw new Error("url points to a local or private address");
+      res = await fetchImpl(cur, { ...init, redirect: "manual", signal: AbortSignal.timeout(120000) });
+      const loc = res.status >= 300 && res.status < 400 && res.headers.get("location");
+      if (!loc) break;
+      if (hop >= 5) throw new Error("too many redirects");
+      try { await res.body?.cancel(); } catch {}
+      cur = new URL(loc, cur).href;
+    }
+    if (!res.ok || !res.body || typeof res.body.getReader !== "function") return res;
+    const reader = res.body.getReader();
+    const parts = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      got += value.length;
+      if (got > maxBytes) { try { await reader.cancel(); } catch {} throw new Error(`download is over ${maxBytes} bytes`); }
+      parts.push(Buffer.from(value));
+    }
+    return new Response(Buffer.concat(parts), { status: res.status, headers: res.headers });
+  };
+}
+
+// Official server calls: same as aggregator's, but a failed tools/list THROWS instead of returning no tools (the
+// aggregator caches the list for the runner's lifetime, so a transient error would hide every official tool).
+export function makeCallOfficial(fetchImpl = fetch) {
+  return async (gmsUrl, token, body) => {
+    const res = await fetchImpl(gmsUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+        authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(110000),
+    });
+    const text = await res.text();
+    let m = null;
+    if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
+      const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+      for (let i = datas.length - 1; i >= 0 && !m; i--) { try { const x = JSON.parse(datas[i]); if (x && (x.result !== undefined || x.error !== undefined)) m = x; } catch {} }
+      if (!m) throw new Error(`official server: no result in event stream (HTTP ${res.status})`);
+    } else {
+      try { m = JSON.parse(text); } catch { throw new Error(`official server: HTTP ${res.status}`); }
+    }
+    if (body && body.method === "tools/list" && !(m && m.result && Array.isArray(m.result.tools))) {
+      throw new Error(`official server tools/list failed: ${String((m && m.error && m.error.message) || "no tool list").slice(0, 200)}`);
+    }
+    return m;
+  };
+}
+
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null }) {
   const names = addExtraTools();
-  const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
+  const tools = { ...makeTools({ gh, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
@@ -69,7 +129,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     idempotency: idem ? idem.stats() : null,
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
-  return createHandler({ runnerKey, token, gmsUrl, tools, remote });
+  return createHandler({ runnerKey, token, gmsUrl, tools, remote, callOfficialImpl: makeCallOfficial() });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
