@@ -42,6 +42,8 @@ jobs:
       OUTPUT_MAX_CHARS: ${{ vars.OUTPUT_MAX_CHARS }}
       # Time budget for one all_pages call (auto-paging): 5000..110000 ms, default 40000.
       AUTO_PAGING_MS: ${{ vars.AUTO_PAGING_MS }}
+      # Detail level for official / hosted replies when a call does not pass `verbosity`: full (default) | lean | minimal.
+      DEFAULT_VERBOSITY: ${{ vars.DEFAULT_VERBOSITY }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
