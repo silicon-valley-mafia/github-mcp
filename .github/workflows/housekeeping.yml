@@ -1,8 +1,12 @@
 name: "custom GitHub MCP - Actions housekeeping"
 # Deletes old workflow runs (or only their logs + artifacts) of one repository, through this deployment's Worker
 # and the actions_cleanup tool. Never touches the newest keep_latest runs or runs that are still going.
-# Dry run by default. The log shows counts only (this repository is public).
+# Manual run: dry run by default. Weekly run (Sunday 02:30 UTC): cleans the targets listed in the repository
+# variable HOUSEKEEPING_SCHEDULE, one per line "owner/repo [runs|logs_artifacts] [keep_latest] [dry]";
+# no variable = the weekly run does nothing. The log shows counts only (this repository is public).
 on:
+  schedule:
+    - cron: "30 2 * * 0"
   workflow_dispatch:
     inputs:
       repo:
@@ -36,6 +40,7 @@ jobs:
     environment: custom-github-mcp
     steps:
       - name: "Hide the target repository name in the log"
+        if: github.event_name == 'workflow_dispatch'
         env:
           TARGET: ${{ inputs.repo }}
         run: |
@@ -59,6 +64,7 @@ jobs:
           echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Clean up"
+        if: github.event_name == 'workflow_dispatch'
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           TARGET: ${{ inputs.repo }}
@@ -67,3 +73,9 @@ jobs:
           WORKFLOW: ${{ inputs.workflow }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: node runner/housekeeping.mjs
+      - name: "Weekly clean-up (HOUSEKEEPING_SCHEDULE)"
+        if: github.event_name == 'schedule'
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          PLAN: ${{ vars.HOUSEKEEPING_SCHEDULE }}
+        run: bash scripts/housekeeping-schedule.sh
