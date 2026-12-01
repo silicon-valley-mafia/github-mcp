@@ -1,0 +1,73 @@
+// Actions housekeeping through this deployment's Worker (as an MCP client): calls the actions_cleanup tool in
+// batches until it is done. Used by .github/workflows/housekeeping.yml; works the same from any MCP client.
+// Env: WORKER_URL, MCP_KEY, TARGET (owner/repo), MODE (runs | logs_artifacts), KEEP (default 5),
+// DRY_RUN ("true" default), WORKFLOW (optional). Prints counts only (never run ids or repo names: public logs).
+import { appendFileSync } from "node:fs";
+
+const base = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
+const key = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16)[0];
+const target = String(process.env.TARGET || "").trim();
+const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(target);
+if (!base || !key || !m) { console.error("WORKER_URL, MCP_KEY and TARGET (owner/repo) are required"); process.exit(2); }
+const args = {
+  owner: m[1], repo: m[2], confirm: target,
+  mode: process.env.MODE === "logs_artifacts" ? "logs_artifacts" : "runs",
+  keep_latest: process.env.KEEP === undefined || process.env.KEEP === "" ? 5 : Number(process.env.KEEP),
+  dry_run: String(process.env.DRY_RUN || "true").toLowerCase() !== "false",
+  max_deletes: 60,
+};
+if (process.env.WORKFLOW) args.workflow = process.env.WORKFLOW;
+
+const V = "2026-07-28";
+let nextId = 1;
+async function callTool(name, a) {
+  const r = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`,
+      "mcp-protocol-version": V, "mcp-method": "tools/call", "mcp-name": name,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: a,
+      _meta: { "io.modelcontextprotocol/protocolVersion": V, "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { name: "housekeeping", version: "1" } } } }),
+  });
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {
+    const line = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).pop();
+    try { body = line ? JSON.parse(line.slice(5)) : null; } catch {}
+  }
+  const res = body && body.result;
+  const out = res && res.content && res.content[0] && res.content[0].text;
+  if (!res) return { error: `HTTP ${r.status}: ${(body && body.error && body.error.message) || "no result"}` };
+  if (res.isError) return { error: String(out || "tool error") };
+  try { return { data: JSON.parse(out) }; } catch { return { data: out }; }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const say = (s) => { console.log(s); if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, s + "\n"); };
+
+// Wake the runner (tool calls answer RUNNER_STARTING until it is up).
+await callTool("wake_runner", {});
+const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
+let last = null;
+for (let i = 0; i < 60; i++) {
+  const r = await callTool("actions_cleanup", args);
+  if (r.error) {
+    // Starting / busy / a batch that ran too long: repeating is safe (the tool re-lists what is left).
+    if (/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable/i.test(r.error)) { await sleep(Number(process.env.RETRY_MS) || 20000); continue; }
+    say(`**FAIL**: ${r.error.replace(new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<repo>").slice(0, 300)}`);
+    process.exit(1);
+  }
+  last = r.data;
+  tot.batches++;
+  tot.runs += last.deleted_runs || 0; tot.logs += last.deleted_logs || 0; tot.artifacts += last.deleted_artifacts || 0;
+  if (last.dry_run || last.done) break;
+  if (last.stopped) { await sleep(60000); }
+  if (last.below_run_id) args.below_run_id = last.below_run_id;
+}
+if (!last) { say("**FAIL**: the runner never answered"); process.exit(1); }
+say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`);
+say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
+if (args.dry_run) say(`- would process: ${last.candidates} runs`);
+else say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches; done: ${last.done}; errors in last batch: ${last.errors.length}`);
+if (!args.dry_run && !last.done) process.exit(1);
