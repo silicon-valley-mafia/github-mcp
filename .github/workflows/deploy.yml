@@ -14,8 +14,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: "Syntax"
@@ -40,8 +40,8 @@ jobs:
       HAS_RUNNER_KEY: ${{ secrets.RUNNER_KEY != '' }}
       HAS_PAT: ${{ secrets.MCP_GH_PAT != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: "Check secrets (names only)"

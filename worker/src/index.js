@@ -4,10 +4,12 @@
 //   while the runner sleeps.
 // - tools/call: forwards to the runner (GitHub Actions job behind a Quick Tunnel); wakes it when it is not running.
 // - /runner/register and /runner/unregister: called by the runner with X-Runner-Key.
+// - Wake-ups are deduplicated by a Durable Object lock (WakeLock): one runner start per wake, even when calls arrive
+//   together at different Worker instances (KV is eventually consistent and caches "not found" reads, so it can't).
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.3.0";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const DEAD_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524, 530]);
@@ -67,21 +69,67 @@ async function forgetRunner(env, dead) {
   mem = { runner: null, at: Date.now() };
   // That runner came up after our last wake, so that wake was served: allow a new one right away.
   if (dead && Number(dead.at) > wakeMemAt) wakeMemAt = 0;
+  if (dead) await lockCall(env, "release", Number(dead.at) || 0);
   const r = await env.STATE.get("runner", "json");
   if (r && dead && r.url === dead.url) await env.STATE.delete("runner");
 }
 
+// Durable Object lock: the only place where "has a wake already been sent?" is answered atomically for every
+// Worker instance. One object (name "wake") holds the time of the last granted wake.
+//   POST /claim?ms=N    -> { granted: true } and stores now, unless a wake was granted less than N ms ago
+//   POST /release?before=T -> forgets the mark (only if it is not newer than T, when T is given)
+export class WakeLock {
+  constructor(state) { this.state = state; }
+  async fetch(request) {
+    const u = new URL(request.url);
+    const now = Date.now();
+    const last = Number((await this.state.storage.get("at")) || 0);
+    if (u.pathname === "/claim") {
+      const ms = Number(u.searchParams.get("ms")) || WAKE_DEDUP_MS;
+      if (last && now - last < ms) return json({ granted: false, at: last });
+      await this.state.storage.put("at", now);
+      return json({ granted: true, at: now });
+    }
+    if (u.pathname === "/release") {
+      const before = Number(u.searchParams.get("before") || 0);
+      if (last && (!before || last <= before)) await this.state.storage.delete("at");
+      return json({ ok: true });
+    }
+    return json({ error: "not found" }, 404);
+  }
+}
+
+// Returns the lock's JSON answer, or null when there is no WAKE_LOCK binding (or it failed): callers then fall back
+// to the in-memory + KV marks.
+async function lockCall(env, op, arg) {
+  if (!env.WAKE_LOCK) return null;
+  try {
+    const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName("wake"));
+    const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : `before=${Number(arg) || 0}`;
+    const r = await stub.fetch(`https://wake-lock/${op}?${q}`, { method: "POST" });
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
 // Starts the runner workflow (at most once per WAKE_DEDUP_MS). Returns "started" | "already-starting" | "error: ..".
-// KV is not atomic, so calls arriving together can all miss "waking": an in-memory mark per Worker instance stops
-// most of those, and run.sh exits at once if a runner is already up (the rest are harmless).
+// Order of checks: in-memory mark (same instance), then the Durable Object lock (all instances, atomic); only when
+// the lock is unavailable the KV mark "waking" is used (not atomic, may be stale). run.sh also exits at once if
+// the Worker no longer shows a pending start.
 let wakeMemAt = 0;
 export async function wake(env) {
   if (Date.now() - wakeMemAt < WAKE_DEDUP_MS) return "already-starting";
-  wakeMemAt = Date.now();
-  const w = await env.STATE.get("waking", "json");
-  if (w && Date.now() - w.at < WAKE_DEDUP_MS) return "already-starting";
   const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
-  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) { wakeMemAt = 0; return "error: GH_REPO is not set (re-run the deploy workflow)"; }
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return "error: GH_REPO is not set (re-run the deploy workflow)";
+  wakeMemAt = Date.now();
+  const lock = await lockCall(env, "claim");
+  if (lock) {
+    if (!lock.granted) return "already-starting";
+  } else {
+    const w = await env.STATE.get("waking", "json");
+    if (w && Date.now() - w.at < WAKE_DEDUP_MS) return "already-starting";
+  }
   const wf = env.RUNNER_WORKFLOW || "runner.yml";
   const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
     method: "POST",
@@ -98,6 +146,7 @@ export async function wake(env) {
   });
   if (res.status !== 204 && res.status !== 200) {
     wakeMemAt = 0;
+    if (lock) await lockCall(env, "release", 0);
     return `error: GitHub answered ${res.status} when starting the runner`;
   }
   await env.STATE.put("waking", JSON.stringify({ at: Date.now() }), { expirationTtl: 600 });
@@ -236,6 +285,7 @@ async function handleRegister(request, env) {
     }
   }
   await env.STATE.delete("waking");
+  await lockCall(env, "release", 0);
   wakeMemAt = 0;
   mem = { runner, at: Date.now() };
   return json({ ok: true, tools_saved: toolsSaved });
@@ -264,7 +314,7 @@ async function handleHealth(env) {
     runner: r ? "up" : (w ? "starting" : "sleeping"),
     runner_since: r ? new Date(r.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK },
   });
 }
 
