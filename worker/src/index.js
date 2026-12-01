@@ -9,7 +9,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const DEAD_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524, 530]);
@@ -163,9 +163,11 @@ async function waitForRunner(env) {
   return null;
 }
 
+// Returned as an ERROR (isError / JSON-RPC error), never as an empty result, so a client can't mistake it for "no data".
 const STARTING_TEXT =
-  "custom GitHub MCP: the runner (a GitHub Actions job) is starting. Wait about 60 seconds, then call the same " +
-  "tool again with the same arguments. Nothing was changed by this call.";
+  "RUNNER_STARTING (retryable): custom GitHub MCP - the runner (a GitHub Actions job) is starting. This is NOT an " +
+  "empty result: nothing was read or changed by this call. Call wake_runner (it waits until the runner is up) or wait " +
+  "about 60 seconds, then call the same tool again with the same arguments.";
 
 const WAKE_TOOL = {
   name: "wake_runner",
@@ -213,9 +215,11 @@ async function handleMcp(request, env, ctx) {
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: "custom-github-mcp", version: VERSION },
       instructions:
-        "custom GitHub MCP: official GitHub MCP tools plus exact binary / large-file tools (read_file_any_size, " +
-        "write_binary, upload_chunk, commit_files, append_text, list_files). The runner sleeps when idle; if a tool " +
-        "says it is starting, wait ~60 s and call it again.",
+        "custom GitHub MCP: every official GitHub MCP tool (writes run directly, no forms) plus our own tools for exact " +
+        "bytes, large files and the official server's gaps (read_file_any_size, write_binary, upload_chunk, commit_files, " +
+        "append_text, list_files, read_blob, grep_repo, patch_text, copy_path, concat_parts, read_file_padded, ...). " +
+        "Call server_info to confirm this server answered. The runner sleeps when idle; an error starting with " +
+        "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.",
     });
   }
   if (method === "ping") return rpcResult(id, {});

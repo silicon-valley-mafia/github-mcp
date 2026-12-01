@@ -110,5 +110,5 @@ test("health reports whether the lock is configured (true/false only)", async ()
   const env = setup();
   const j = await (await worker.fetch(new Request("https://x.workers.dev/health"), env, {})).json();
   assert.equal(j.configured.wake_lock, true);
-  assert.equal(j.version, "0.3.0");
+  assert.match(j.version, /^\d+\.\d+\.\d+$/); // any release; not pinned to one version
 });

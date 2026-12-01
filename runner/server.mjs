@@ -7,17 +7,50 @@ import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler } from "./ag
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 
-export const SERVER_VERSION = "0.5.0";
+export const SERVER_VERSION = "0.5.1";
+const STARTED_AT = new Date().toISOString();
+
+// server_info: lets a client with several GitHub connections confirm that THIS server answered.
+export const INFO_TOOL = {
+  name: "server_info",
+  description:
+    "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
+    "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
+    "tool names. Costs no GitHub API call.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   return CUSTOM_TOOLS.map((t) => t.name);
 }
 
+// Adds git_blob_sha + bytes to an append_text result (one metadata read at the new commit), so every write tool reports
+// the blob it wrote. Never turns a successful append into an error.
+export function withBlobSha(gh, appendText) {
+  return async (a) => {
+    const r = await appendText(a);
+    if (!r || r.git_blob_sha || !r.commit) return r;
+    try {
+      const p = String(a.path).split("/").map(encodeURIComponent).join("/");
+      const m = await gh("GET", `/repos/${a.owner}/${a.repo}/contents/${p}?ref=${r.commit}`);
+      if (m && m.data && m.data.sha) return { ...r, git_blob_sha: m.data.sha, bytes: m.data.size };
+    } catch {}
+    return r;
+  };
+}
+
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token) }) {
-  addExtraTools();
+  const names = addExtraTools();
   const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
+  if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
+  tools.server_info = async () => ({
+    server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
+    run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
+    allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
+    own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
+  });
   return createHandler({ runnerKey, token, gmsUrl, tools, remote });
 }
 

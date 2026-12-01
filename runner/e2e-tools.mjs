@@ -130,7 +130,23 @@ async function main() {
     ok(r.files[`x/${RUN}/chunked.txt`].sha256 === sha256(Buffer.concat([a, b2])), "chunked bytes differ");
     ok((r.not_found || []).includes(`x/${RUN}/never.txt`), "missing delete not reported");
   }, { label: "upload_chunk + commit_files" });
-  await t("append_text", async () => { const r = await call("append_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: append", text: "line 2" }); ok(r.bytes_after === 13, `bytes_after ${r.bytes_after}`); });
+  await t("append_text", async () => {
+    const r = await call("append_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: append", text: "line 2" });
+    ok(r.bytes_after === 13, `bytes_after ${r.bytes_after}`);
+    ok(r.git_blob_sha === gitBlobSha(Buffer.from("line 1\nline 2")), `git_blob_sha ${r.git_blob_sha}`);
+    return "bytes + blob sha ok";
+  });
+  await t("server_info", async () => { const r = await call("server_info"); ok(r.server === "custom-github-mcp", JSON.stringify(r).slice(0, 120)); return `runner ${r.runner_version}`; });
+  const probe = String(process.env.E2E_PADDED_PROBE ?? "artifacts-1:PD_synopsys/rev_2/placement/vias.png");
+  if (probe.includes(":")) {
+    const [pr, pp] = [probe.slice(0, probe.indexOf(":")), probe.slice(probe.indexOf(":") + 1)];
+    await t("read_file_padded (coach's real file, read-only)", async () => {
+      const r = await call("read_file_padded", { owner: O, repo: pr, path: pp });
+      const buf = Buffer.from(r.content_base64, "base64");
+      ok(buf.length === r.size && sha256(buf) === r.sha256 && gitBlobSha(buf) === r.git_blob_sha, "bytes do not verify");
+      return `${pr}/${pp}: ${r.size} B verified; result ${callLog.at(-1).bytes} B`;
+    }, { soft: true, label: "read_file_padded (coach's real file, read-only)" });
+  }
   await t("list_files", async () => { const r = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}` }); ok(r.count >= 4, `count ${r.count}`); });
   await t("guard: workflow path", async () => { try { await call("commit_files", { owner: O, repo: R, branch: B, message: "x", files: [{ path: ".github/workflows/x.yml", text: "on: push" }] }); } catch (e) { ok(/refused/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: workflow path" });
   await t("guard: owner", async () => { try { await call("read_file_any_size", { owner: "octocat", repo: "Hello-World", path: "README", as: "none" }); } catch (e) { ok(/not allowed/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: owner" });
