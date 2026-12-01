@@ -14,7 +14,7 @@ import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.8.9";
+export const SERVER_VERSION = "0.8.10";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
