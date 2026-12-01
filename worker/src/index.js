@@ -1,5 +1,7 @@
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
 // - Checks the client key (Authorization: Bearer <MCP_KEY>), constant-time.
+// - Dual-era (protocol.js): legacy clients use initialize as before; 2026-07-28 clients send per-request _meta
+//   and may call server/discover.
 // - Answers initialize / ping / tools/list itself (tool list cached from the last runner), so clients can connect
 //   while the runner sleeps.
 // - tools/call: forwards to the runner (GitHub Actions job behind a Quick Tunnel); wakes it when it is not running.
@@ -9,8 +11,9 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 import { handleAdmin } from "./admin.js";
+import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
@@ -254,6 +257,14 @@ async function forward(env, runner, bodyText, protocol, extra = {}) {
   });
 }
 
+const INSTRUCTIONS =
+  "custom GitHub MCP: every official GitHub MCP tool (writes run directly, no forms) plus our own tools for exact " +
+  "bytes, large files and the official server's gaps (read_file_any_size, write_binary, upload_chunk, commit_files, " +
+  "append_text, list_files, read_blob, grep_repo, patch_text, copy_path, concat_parts, read_file_padded, ...). " +
+  "Call server_info to confirm this server answered. The runner sleeps when idle; an error starting with " +
+  "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
+const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
+
 async function handleMcp(request, env, ctx) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
   const clientKey = await clientKeyMatch(request, env);
@@ -269,6 +280,20 @@ async function handleMcp(request, env, ctx) {
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
   if (id === undefined || id === null) return new Response(null, { status: 202 }); // notification
+  const modern = eraOf(msg, protocol, PROTOCOLS) === "modern";
+  if (modern) {
+    const bad = checkModern(msg, request.headers, PROTOCOLS);
+    if (bad) return json({ jsonrpc: "2.0", id, error: { code: bad.code, message: bad.message, ...(bad.data ? { data: bad.data } : {}) } }, bad.status);
+    if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
+    if (method === "server/discover") {
+      ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
+      return rpcResult(id, discoverResult(SERVER_INFO, INSTRUCTIONS));
+    }
+  }
+  // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
+  const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
+  const tt = (text, isError) => reply({ content: [{ type: "text", text }], isError: !!isError });
+  const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
   const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
   if (method === "initialize") {
@@ -278,24 +303,19 @@ async function handleMcp(request, env, ctx) {
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "custom-github-mcp", version: VERSION },
-      instructions:
-        "custom GitHub MCP: every official GitHub MCP tool (writes run directly, no forms) plus our own tools for exact " +
-        "bytes, large files and the official server's gaps (read_file_any_size, write_binary, upload_chunk, commit_files, " +
-        "append_text, list_files, read_blob, grep_repo, patch_text, copy_path, concat_parts, read_file_padded, ...). " +
-        "Call server_info to confirm this server answered. The runner sleeps when idle; an error starting with " +
-        "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.",
+      serverInfo: SERVER_INFO,
+      instructions: INSTRUCTIONS,
     });
   }
   if (method === "ping") return rpcResult(id, {});
-  if (method === "resources/list") return rpcResult(id, { resources: [] });
-  if (method === "prompts/list") return rpcResult(id, { prompts: [] });
+  if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
+  if (method === "prompts/list") return reply({ prompts: [] }, LIST_CACHE);
   if (method === "tools/list") {
     const cached = await env.STATE.get("tools", "json");
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     if (!cached) ctx.waitUntil(wake(env).catch(() => {}));
-    return rpcResult(id, { tools: conn ? filterTools(conn.profile, tools) : tools });
+    return reply({ tools: conn ? filterTools(conn.profile, tools) : tools }, LIST_CACHE);
   }
 
   if (method === "tools/call" && conn) {
@@ -307,28 +327,28 @@ async function handleMcp(request, env, ctx) {
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
     if (!verdict.ok) refuse(verdict.code);
-    if (!verdict.ok) return toolText(id, `PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason} Nothing was read or changed.`, true);
+    if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason} Nothing was read or changed.`, true);
     if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
       refuse("rate_limited");
-      return toolText(id, `RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
+      return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
   }
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
     let r = await getRunner(env, true);
-    if (r) return toolText(id, "custom GitHub MCP runner is up.", false);
+    if (r) return tt("custom GitHub MCP runner is up.", false);
     const w = await wake(env);
-    if (w.startsWith("error")) return toolText(id, `Could not start the runner: ${w}`, true);
+    if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
     r = await waitForRunner(env);
-    return toolText(id, r ? "custom GitHub MCP runner is up." : "Runner is starting; it should be up within about 60 seconds.", false);
+    return tt(r ? "custom GitHub MCP runner is up." : "Runner is starting; it should be up within about 60 seconds.", false);
   }
 
   // Everything else needs the runner.
   let runner = await getRunner(env);
   if (!runner) {
     const w = await wake(env);
-    if (w.startsWith("error")) return method === "tools/call" ? toolText(id, `Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
+    if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
     runner = await waitForRunner(env);
-    if (!runner) return method === "tools/call" ? toolText(id, STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
+    if (!runner) return method === "tools/call" ? tt(STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
   }
   let auditExtra = {};
   let sent = [];
@@ -340,7 +360,7 @@ async function handleMcp(request, env, ctx) {
   }
   let res;
   try {
-    res = await forward(env, runner, bodyText, protocol, auditExtra);
+    res = await forward(env, runner, bodyText, modern ? "2025-06-18" : protocol, auditExtra);
   } catch (e) {
     res = null;
   }
@@ -349,10 +369,16 @@ async function handleMcp(request, env, ctx) {
     await forgetRunner(env, runner);
     const w = await wake(env);
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
-    return method === "tools/call" ? toolText(id, text, true) : rpcError(id, -32603, text);
+    return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
+  }
+  if (modern) {
+    const text = await res.text();
+    const m = pickMessage(text, res.headers.get("content-type"), id);
+    if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
+    return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status);
   }
   return new Response(res.body, {
     status: res.status,
