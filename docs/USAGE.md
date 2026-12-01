@@ -94,3 +94,25 @@ PAT needs: Administration RW for `update_repository` / `delete_repository`; Issu
 | `copy_path` | copy, move or rename files without sending their bytes (same repo: re-uses the blobs, any size; other repo: the runner copies up to 100 MB per file) | **owner, repo, branch, message, items** (`[{from, to}]`, up to 100), source_owner, source_repo, source_branch, delete_source, overwrite, expected_head_sha | refuses to overwrite unless `overwrite`; move only inside one repo; one commit; files only |
 | `concat_parts` | join part files (`x.zip.001`, `x.zip.002`, ...) into one file on the server | **owner, repo, branch, message, parts, target**, expected_sha256, delete_parts, overwrite | SHA-256 mismatch -> nothing written; result up to 100 MB |
 | `read_file_padded` | get a small file (up to 1 MiB) as a result big enough that the client saves it to disk instead of showing it inline | **owner, repo** + path (and ref) or blob_sha, min_output_bytes (default 65536) | decode `content_base64` only, ignore `padding`; check size, sha256, git_blob_sha |
+
+## Safe retries: `idempotency_key` (runner 0.8.0)
+
+Every write tool accepts an optional `idempotency_key` (any unique string, e.g. a UUID, no spaces, max 200 chars).
+Use it when a write might be repeated, above all after a timeout, where you cannot tell whether the first call landed:
+
+- Repeat with the **same key and the same arguments**: you get the first result back (`_meta.idempotent_replay: true`) and nothing is written twice.
+- Same key with **different arguments**: `IDEMPOTENCY_CONFLICT`. Use a new key for a different write.
+- A repeat that arrives while the first call is still running waits for it.
+- If the first call **failed**, nothing is remembered: the repeat really runs.
+- Keys are remembered while the runner is up (up to 24 h). After the runner restarts, a repeated key runs again, so for multi-hour gaps check the result (e.g. `list_commits`) before repeating.
+
+## Retryable errors
+
+| Text starts with | Meaning | What to do |
+|---|---|---|
+| `RUNNER_STARTING` | the runner is waking up | call `wake_runner` or wait ~60 s, then repeat the same call |
+| `QUEUE_FULL` / `QUEUE_TIMEOUT` | the optional call queue is busy (only when `QUEUE=on`) | wait a few seconds, repeat |
+| `RATE_LIMITED` | this connection's calls-per-minute limit | wait ~60 s, repeat |
+| `PERMISSION_DENIED` | this connection may not do that | do not repeat; ask the owner to change the setting named in the message |
+
+All of these mean **nothing was read or changed**.
