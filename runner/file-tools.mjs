@@ -1,0 +1,245 @@
+// custom GitHub MCP - file tools (added 2026-12-01, asked for by the VLSI coach):
+//   copy_path       copy / move / rename files inside a repository by re-using their blobs (no bytes travel), or
+//                   from another repository (the runner copies the bytes; nothing passes through the caller)
+//   concat_parts    join part files (x.001, x.002, ...) into one file on the server, checked by SHA-256
+//   read_file_padded  return a file (or blob) as base64 padded past a minimum size, so clients that keep small tool
+//                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
+// Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
+// the write-path rules (.github/workflows/ and .git are refused).
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256 } from "./aggregator.mjs";
+
+const MAX_FILE = 100 * 1024 * 1024;
+const MAX_PADDED_FILE = 1024 * 1024;
+const MAX_PAD = 2 * 1024 * 1024;
+const SHA_RE = /^[0-9a-f]{40}$/;
+const REF_BAD = /[\s~^:?*[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$|^-/;
+const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
+
+function checkBranch(b) {
+  if (typeof b !== "string" || !b || b.length > 250 || REF_BAD.test(b)) throw new Error("bad branch name");
+  return b;
+}
+
+// Walks the tree of a commit to one path. Returns { sha, mode, type } or null (also null when a parent is a file).
+export async function lookupPath(gh, owner, repo, treeSha, path) {
+  const parts = String(path).split("/");
+  let tree = treeSha;
+  for (let i = 0; i < parts.length; i++) {
+    const t = (await gh("GET", `/repos/${owner}/${repo}/git/trees/${tree}`)).data;
+    const e = (t.tree || []).find((x) => x.path === parts[i]);
+    if (!e) return null;
+    if (i === parts.length - 1) return { sha: e.sha, mode: e.mode, type: e.type, size: e.size };
+    if (e.type !== "tree") return null;
+    tree = e.sha;
+  }
+  return null;
+}
+
+async function headOf(gh, owner, repo, ref) {
+  const branch = checkBranch(ref);
+  const r = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`, undefined, { allow: [404] });
+  if (r.status === 404) throw new Error(`branch ${branch} not found in ${owner}/${repo}`);
+  const head = r.data.object.sha;
+  const tree = (await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`)).data.tree.sha;
+  return { head, tree };
+}
+
+async function rawBlob(gh, owner, repo, sha) {
+  let buf = await gh("GET", `/repos/${owner}/${repo}/git/blobs/${sha}`, undefined, { accept: "application/vnd.github.raw+json", raw: true });
+  if (gitBlobSha(buf) !== sha) {
+    try {
+      const j = JSON.parse(buf.toString("utf8"));
+      if (j && j.encoding === "base64" && typeof j.content === "string") buf = Buffer.from(j.content, "base64");
+    } catch {}
+  }
+  if (gitBlobSha(buf) !== sha) throw new Error(`blob ${sha} came back with different bytes; nothing written`);
+  return buf;
+}
+
+const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
+const str = (description) => ({ type: "string", description });
+const num = (description) => ({ type: "integer", description });
+const bool = (description) => ({ type: "boolean", description });
+const OWNER = str("Repository owner (user or organization), e.g. octocat");
+const REPO = str("Repository name");
+
+export const FILE_TOOLS = [
+  {
+    name: "copy_path",
+    description:
+      "Copy, move or rename files on the server without sending their bytes: inside one repository the new paths " +
+      "re-use the existing blobs (any size, one commit); with source_owner/source_repo the runner copies the bytes " +
+      "across (up to 100 MB per file). delete_source turns a copy into a move. Refuses to overwrite unless overwrite " +
+      "is true. Files only (no folders); up to 100 items per call.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, branch: str("Branch to commit to"), message: str("Commit message"),
+      items: {
+        type: "array", minItems: 1, maxItems: 100,
+        items: S({ from: str("Source file path"), to: str("Destination file path") }, ["from", "to"]),
+      },
+      source_owner: str("Optional: copy from another repository (owner)"),
+      source_repo: str("Optional: copy from another repository (name)"),
+      source_branch: str("Branch to read from (default: branch, or the source repo's default branch)"),
+      delete_source: bool("Delete the source files in the same commit (same repository only)"),
+      overwrite: bool("Allow replacing existing destination files"),
+      expected_head_sha: str("Optional: only commit if the branch is exactly at this commit"),
+    }, ["owner", "repo", "branch", "message", "items"]),
+  },
+  {
+    name: "concat_parts",
+    description:
+      "Join part files (e.g. x.zip.001, x.zip.002, ...) in the given order into one file, on the server side, in one " +
+      "commit; the parts' bytes never pass through you. Result up to 100 MB. expected_sha256 refuses on mismatch. " +
+      "delete_parts removes the parts in the same commit.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, branch: str("Branch to read the parts from and commit to"), message: str("Commit message"),
+      parts: { type: "array", minItems: 1, maxItems: 1000, items: { type: "string" }, description: "Part paths, in order" },
+      target: str("Path of the joined file"),
+      expected_sha256: str("Optional: SHA-256 (hex) the joined file must have"),
+      delete_parts: bool("Delete the parts in the same commit"),
+      overwrite: bool("Allow replacing an existing target"),
+    }, ["owner", "repo", "branch", "message", "parts", "target"]),
+  },
+  {
+    name: "read_file_padded",
+    description:
+      "Read a small file (up to 1 MiB) as base64 inside a result padded to at least min_output_bytes (default 65536), " +
+      "for clients that show small tool results inline instead of saving them to disk. Decode content_base64 only " +
+      "(ignore padding); check size, sha256 and git_blob_sha. Give path (+ ref) or blob_sha.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("File path (or use blob_sha)"), ref: str("Branch, tag or commit (default: default branch)"),
+      blob_sha: str("Full 40-character blob sha instead of path"),
+      min_output_bytes: num("Pad the result to at least this many bytes (default 65536, max 2097152)"),
+    }, ["owner", "repo"]),
+  },
+];
+
+export function makeFileTools({ gh }) {
+  return {
+    async copy_path(a) {
+      checkRepo(a.owner, a.repo);
+      const branch = checkBranch(a.branch);
+      if (!Array.isArray(a.items) || !a.items.length || a.items.length > 100) throw new Error("items must have 1 to 100 entries");
+      const cross = !!(a.source_owner || a.source_repo);
+      const sOwner = a.source_owner || a.owner, sRepo = a.source_repo || a.repo;
+      if (cross) checkRepo(sOwner, sRepo);
+      if (cross && a.delete_source) throw new Error("delete_source works only inside one repository; nothing written");
+      const seen = new Set();
+      for (const it of a.items) {
+        checkReadPath(it.from); checkWritePath(it.to);
+        if (a.delete_source) checkWritePath(it.from);
+        if (!cross && it.from === it.to) throw new Error(`from and to are the same (${it.to}); nothing written`);
+        if (seen.has(it.to)) throw new Error(`destination ${it.to} given twice; nothing written`);
+        seen.add(it.to);
+      }
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const dst = await headOf(gh, a.owner, a.repo, branch);
+        if (a.expected_head_sha && a.expected_head_sha !== dst.head) throw new Error(`branch ${branch} is at ${dst.head}, not ${a.expected_head_sha}; nothing written`);
+        let src = dst;
+        if (cross || (a.source_branch && a.source_branch !== branch)) {
+          let sb = a.source_branch;
+          if (!sb) sb = cross ? (await gh("GET", `/repos/${sOwner}/${sRepo}`)).data.default_branch : branch;
+          src = await headOf(gh, sOwner, sRepo, sb);
+        }
+        const tree = [];
+        const report = [];
+        for (const it of a.items) {
+          const e = await lookupPath(gh, sOwner, sRepo, src.tree, it.from);
+          if (!e || e.type !== "blob") throw new Error(`${it.from} is not a file in ${sOwner}/${sRepo}; nothing written`);
+          if (e.mode === "120000") throw new Error(`${it.from} is a symbolic link; nothing written`);
+          if (!a.overwrite) {
+            const d = await lookupPath(gh, a.owner, a.repo, dst.tree, it.to);
+            if (d) throw new Error(`${it.to} already exists (pass overwrite: true); nothing written`);
+          }
+          let sha = e.sha;
+          if (cross) {
+            if ((e.size || 0) > MAX_FILE) throw new Error(`${it.from} is over 100 MB; nothing written`);
+            const buf = await rawBlob(gh, sOwner, sRepo, e.sha);
+            const b = await gh("POST", `/repos/${a.owner}/${a.repo}/git/blobs`, { content: buf.toString("base64"), encoding: "base64" });
+            if (b.data.sha !== e.sha) throw new Error(`copied blob for ${it.from} has a different sha; nothing written`);
+            sha = b.data.sha;
+          }
+          tree.push({ path: it.to, mode: e.mode === "100755" ? "100755" : "100644", type: "blob", sha });
+          if (a.delete_source) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
+          report.push({ from: it.from, to: it.to, blob_sha: e.sha, bytes: e.size ?? null });
+        }
+        const t = await gh("POST", `/repos/${a.owner}/${a.repo}/git/trees`, { base_tree: dst.tree, tree });
+        const c = await gh("POST", `/repos/${a.owner}/${a.repo}/git/commits`, { message: a.message, tree: t.data.sha, parents: [dst.head] });
+        const u = await gh("PATCH", `/repos/${a.owner}/${a.repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
+        if (u.status === 409 || u.status === 422) {
+          if (a.expected_head_sha) throw new Error(`branch ${branch} moved while committing; nothing written`);
+          continue;
+        }
+        return { written: true, commit: c.data.sha, parent: dst.head, branch, moved: !!a.delete_source, cross_repo: cross, files: report, attempts: attempt };
+      }
+      throw new Error(`branch ${branch} kept moving (3 tries); nothing written`);
+    },
+
+    async concat_parts(a) {
+      checkRepo(a.owner, a.repo); checkWritePath(a.target);
+      checkBranch(a.branch);
+      if (!Array.isArray(a.parts) || !a.parts.length || a.parts.length > 1000) throw new Error("parts must have 1 to 1000 entries");
+      a.parts.forEach((p) => { checkReadPath(p); if (a.delete_parts) checkWritePath(p); });
+      if (a.parts.includes(a.target) && !a.delete_parts) throw new Error("target is one of the parts; nothing written");
+      const want = a.expected_sha256 ? String(a.expected_sha256).toLowerCase() : null;
+      if (want && !/^[0-9a-f]{64}$/.test(want)) throw new Error("expected_sha256 must be 64 hex characters");
+      let info = null;
+      const r = await commitChanges(gh, {
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
+        build: async (head) => {
+          const tree = (await gh("GET", `/repos/${a.owner}/${a.repo}/git/commits/${head}`)).data.tree.sha;
+          if (!a.overwrite && !a.parts.includes(a.target) && await lookupPath(gh, a.owner, a.repo, tree, a.target)) {
+            throw new Error(`${a.target} already exists (pass overwrite: true); nothing written`);
+          }
+          const bufs = [];
+          let total = 0;
+          const parts = [];
+          for (const p of a.parts) {
+            const e = await lookupPath(gh, a.owner, a.repo, tree, p);
+            if (!e || e.type !== "blob") throw new Error(`part ${p} not found on ${a.branch}; nothing written`);
+            total += e.size || 0;
+            if (total > MAX_FILE) throw new Error("joined file would be over 100 MB; nothing written");
+            const buf = await rawBlob(gh, a.owner, a.repo, e.sha);
+            bufs.push(buf);
+            parts.push({ path: p, bytes: buf.length, blob_sha: e.sha });
+          }
+          const bytes = Buffer.concat(bufs);
+          if (bytes.length > MAX_FILE) throw new Error("joined file would be over 100 MB; nothing written");
+          const got = sha256(bytes);
+          if (want && got !== want) throw new Error(`joined SHA-256 is ${got}, not ${want}; nothing written`);
+          info = { parts, bytes: bytes.length, sha256: got };
+          const files = [{ path: a.target, bytes }];
+          if (a.delete_parts) for (const p of a.parts) if (p !== a.target) files.push({ path: p, delete: true });
+          return files;
+        },
+      });
+      const f = r.files[a.target];
+      return { written: true, commit: r.commit, target: a.target, bytes: info.bytes, sha256: info.sha256, git_blob_sha: f && f.blob_sha, parts: info.parts, parts_deleted: !!a.delete_parts, attempts: r.attempts };
+    },
+
+    async read_file_padded(a) {
+      checkRepo(a.owner, a.repo);
+      let buf, label;
+      if (a.blob_sha) {
+        const sha = String(a.blob_sha).toLowerCase();
+        if (!SHA_RE.test(sha)) throw new Error("blob_sha must be a full 40-character sha");
+        buf = await rawBlob(gh, a.owner, a.repo, sha);
+        label = { blob_sha: sha };
+      } else {
+        if (!a.path) throw new Error("give path or blob_sha");
+        checkReadPath(a.path);
+        const q = a.ref ? `?ref=${encodeURIComponent(a.ref)}` : "";
+        buf = await gh("GET", `/repos/${a.owner}/${a.repo}/contents/${encPath(a.path)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+        label = { path: a.path, ref: a.ref || null };
+      }
+      if (buf.length > MAX_PADDED_FILE) throw new Error(`file is ${buf.length} bytes; read_file_padded takes up to 1 MiB (use read_file_any_size slices)`);
+      const min = Math.min(MAX_PAD, Math.max(0, a.min_output_bytes === undefined ? 65536 : Number(a.min_output_bytes) || 0));
+      const out = { ...label, size: buf.length, sha256: sha256(buf), git_blob_sha: gitBlobSha(buf), encoding: "base64", content_base64: buf.toString("base64"),
+        how_to_use: "decode content_base64 only; padding is filler; check size, sha256 and git_blob_sha" };
+      const base = Buffer.byteLength(JSON.stringify(out));
+      const need = min - base - 16;
+      out.padding = need > 0 ? ".".repeat(need) : "";
+      return out;
+    },
+  };
+}

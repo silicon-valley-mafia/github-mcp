@@ -5,18 +5,19 @@ import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
+import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 
-export const SERVER_VERSION = "0.4.0";
+export const SERVER_VERSION = "0.5.0";
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of EXTRA_TOOLS) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   return CUSTOM_TOOLS.map((t) => t.name);
 }
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token) }) {
   addExtraTools();
-  const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }) };
+  const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
   return createHandler({ runnerKey, token, gmsUrl, tools, remote });
 }
 
