@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.1";
+export const VERSION = "0.5.2";
 import { handleAdmin } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -185,10 +185,16 @@ async function lockCall(env, op, arg) {
 // the lock is unavailable the KV mark "waking" is used (not atomic, may be stale). run.sh also exits at once if
 // the Worker no longer shows a pending start.
 let wakeMemAt = 0;
+// With the Durable Object lock bound, the in-memory mark only absorbs calls arriving together (20 s); after that the
+// lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
+const WAKE_MEM_MS_WITH_LOCK = 20000;
 export async function wake(env) {
-  if (Date.now() - wakeMemAt < WAKE_DEDUP_MS) return "already-starting";
+  if (Date.now() - wakeMemAt < (env.WAKE_LOCK ? WAKE_MEM_MS_WITH_LOCK : WAKE_DEDUP_MS)) return "already-starting";
   const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return "error: GH_REPO is not set (re-run the deploy workflow)";
+  // No lock binding: take this instance's mark before the first await, or calls arriving together would all pass
+  // the KV check and each dispatch a runner. (With the lock, the mark is only set once the lock grants.)
+  if (!env.WAKE_LOCK) wakeMemAt = Date.now();
   const lock = await lockCall(env, "claim");
   if (lock) {
     if (!lock.granted) return "already-starting";
@@ -447,6 +453,20 @@ async function handleUnregister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
   let b = {};
   try { b = await request.json(); } catch {}
+  // A wake-started runner that died before registering (e.g. a failed download) reports it, so the next call starts a
+  // new runner at once instead of after the 3-minute wake window. Only marks set BEFORE that run started are
+  // released: a newer wake (for another run) is kept.
+  if (b && b.failed_start) {
+    const started = Number(b.started_at) || 0;
+    if (!(started > 0)) return json({ error: "started_at (ms) required" }, 400);
+    await lockCall(env, "release", started);
+    try {
+      const w = await env.STATE.get("waking", "json");
+      if (w && Number(w.at) <= started) await env.STATE.delete("waking");
+    } catch {}
+    if (wakeMemAt && wakeMemAt <= started) wakeMemAt = 0;
+    return json({ ok: true, released: true });
+  }
   const r = await env.STATE.get("runner", "json");
   if (r && (!b.run_id || String(b.run_id) === r.run_id)) await env.STATE.delete("runner");
   mem = { runner: null, at: Date.now() };

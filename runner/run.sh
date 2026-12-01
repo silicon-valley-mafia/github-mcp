@@ -45,7 +45,14 @@ unregister() {
     --data "{\"run_id\":\"$RUN_ID\"}" --max-time 6 2>/dev/null | sed 's/^/unregister HTTP /'; echo
   REGISTERED=0
 }
-cleanup() { unregister; kill $(jobs -p) 2>/dev/null; }
+# A wake-started run that fails before registering tells the Worker, so the next call starts a new runner at once.
+report_failed_start() {
+  [ "$REGISTERED" = 0 ] && [ "${REASON:-manual}" = wake ] || return 0
+  curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
+    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
+    --data "{\"run_id\":\"$RUN_ID\",\"failed_start\":true,\"started_at\":$(( T0 * 1000 ))}" --max-time 6 2>/dev/null | sed 's/^/failed start reported: HTTP /'; echo
+}
+cleanup() { local rc=$?; [ "$rc" = 0 ] || report_failed_start; unregister; kill $(jobs -p) 2>/dev/null; }
 trap cleanup EXIT
 
 # 1. tools (pinned + checksummed). Release downloads sometimes fail for a moment (seen live 2026-12-01: HTTP 618 from
