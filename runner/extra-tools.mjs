@@ -219,6 +219,24 @@ export const EXTRA_TOOLS = [
       },
     }, ["owner", "repo", "path", "branch", "message", "edits"]),
   },
+  {
+    name: "actions_cleanup",
+    description:
+      "Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or " +
+      "only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are " +
+      "never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works " +
+      "in batches of max_deletes; when done is false call again with the same arguments (logs_artifacts: also pass " +
+      "below_run_id from the answer). confirm must be exactly \"owner/repo\". The token needs Actions write.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, confirm: str("Type owner/repo again to confirm"),
+      mode: { type: "string", enum: ["runs", "logs_artifacts"], description: "runs (default): delete whole runs; logs_artifacts: keep the run records" },
+      keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
+      workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
+      dry_run: bool("Only report (default true); pass false to delete"),
+      max_deletes: num("Delete calls per batch (default 40, max 150)"),
+      below_run_id: num("logs_artifacts: continue with runs whose id is below this (from the previous answer)"),
+    }, ["owner", "repo", "confirm"]),
+  },
 ];
 
 // ---------- atomic ref changes ----------
@@ -260,7 +278,8 @@ export async function casRef(gh, { owner, repo, repoInfo, ref, before, after, fo
 }
 
 // ---------- implementations ----------
-export function makeExtraTools({ gh }) {
+const GAP_MS = 600; // between delete calls (GitHub asks for spacing between writes)
+export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   return {
     async read_blob(a) {
       checkRepo(a.owner, a.repo);
@@ -354,6 +373,83 @@ export function makeExtraTools({ gh }) {
         throw new Error(`GitHub refused to move refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
       }
       return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
+    },
+
+    async actions_cleanup(a) {
+      checkRepo(a.owner, a.repo);
+      const full = `${a.owner}/${a.repo}`;
+      if (String(a.confirm || "").trim().toLowerCase() !== full.toLowerCase()) throw new Error(`confirm must be exactly "${full}"; nothing deleted`);
+      const mode = a.mode || "runs";
+      if (!["runs", "logs_artifacts"].includes(mode)) throw new Error("mode must be runs or logs_artifacts");
+      const keep = a.keep_latest === undefined ? 5 : Number(a.keep_latest);
+      if (!Number.isInteger(keep) || keep < 0) throw new Error("keep_latest must be a whole number >= 0");
+      const dry = a.dry_run !== false;
+      const budget = Math.min(150, Math.max(1, Number(a.max_deletes) || 40));
+      const below = a.below_run_id ? Number(a.below_run_id) : Infinity;
+      const base = `/repos/${a.owner}/${a.repo}/actions`;
+      const list = a.workflow ? `${base}/workflows/${encodeURIComponent(String(a.workflow))}/runs` : `${base}/runs`;
+
+      // All runs, newest first (GitHub's order). Capped so one call stays bounded.
+      const runs = [];
+      for (let page = 1; page <= 30; page++) {
+        const r = await gh("GET", `${list}?per_page=100&page=${page}`);
+        const batch = (r.data && r.data.workflow_runs) || [];
+        runs.push(...batch);
+        if (batch.length < 100) break;
+      }
+      runs.sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)) || y.id - x.id);
+      const kept = runs.slice(0, keep);
+      const older = runs.slice(keep);
+      const notDone = older.filter((r) => r.status !== "completed");
+      const cand = older.filter((r) => r.status === "completed" && r.id < below).sort((x, y) => y.id - x.id);
+      const out = {
+        repo: full, mode, dry_run: dry, total_runs: runs.length, kept: kept.map((r) => r.id),
+        skipped_not_completed: notDone.map((r) => r.id), candidates: cand.length,
+        deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [],
+      };
+      if (dry) {
+        out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
+        out.done = true;
+        return out;
+      }
+      let used = 0;
+      let last = null;
+      let stopped = null;
+      const del = async (url) => {
+        if (used > 0) await sleep(GAP_MS);
+        used++;
+        try {
+          const r = await gh("DELETE", url, undefined, { allow: [404, 410] });
+          return r.status < 400;
+        } catch (e) {
+          if (e.status === 403 && !/rate limit|secondary/i.test(e.message)) throw new Error(`${e.message} (the token needs Actions: write on ${full}); stopped`);
+          if (e.status === 403 || e.status === 429) { stopped = `GitHub rate limit: ${e.message}`; return false; }
+          out.errors.push(`${url.split("/actions/")[1]}: ${e.message}`.slice(0, 200));
+          return false;
+        }
+      };
+      for (const run of cand) {
+        if (stopped) break;
+        if (mode === "runs") {
+          if (used >= budget) break;
+          if (await del(`${base}/runs/${run.id}`)) out.deleted_runs++;
+        } else {
+          const arts = (await gh("GET", `${base}/runs/${run.id}/artifacts?per_page=100`)).data;
+          const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
+          if (used + ids.length + 1 > budget && used > 0) break;
+          for (const id of ids) if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
+          if (stopped) break;
+          if (await del(`${base}/runs/${run.id}/logs`)) out.deleted_logs++;
+        }
+        if (!stopped) last = run.id;
+      }
+      const processed = last === null ? 0 : cand.findIndex((r) => r.id === last) + 1;
+      out.remaining = cand.length - processed;
+      out.done = out.remaining === 0;
+      if (stopped) out.stopped = stopped;
+      if (mode === "logs_artifacts" && !out.done && last !== null) out.below_run_id = last;
+      if (!out.done) out.next = mode === "runs" ? "call again with the same arguments" : `call again with below_run_id ${out.below_run_id ?? a.below_run_id}`;
+      return out;
     },
 
     async update_repository(a) {
