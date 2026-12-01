@@ -48,13 +48,25 @@ unregister() {
 cleanup() { unregister; kill $(jobs -p) 2>/dev/null; }
 trap cleanup EXIT
 
-# 1. tools (pinned + checksummed)
+# 1. tools (pinned + checksummed). Release downloads sometimes fail for a moment (seen live 2026-12-01: HTTP 618 from
+#    the release CDN killed a wake-started runner, so the client waited for the next wake). Up to 5 tries with
+#    2/4/8/16 s pauses; a file only counts when its checksum matches.
+fetch_tool() { # url file sha name
+  local i
+  for i in 1 2 3 4 5; do
+    if curl -fsSL --connect-timeout 15 --max-time 180 -o "$2" "$1" 2>/dev/null && echo "$3  $2" | sha256sum -c --status; then
+      [ "$i" -gt 1 ] && log "$4: downloaded on try $i"
+      return 0
+    fi
+    rm -f "$2"
+    [ "$i" -lt 5 ] && { log "$4: download try $i failed; retrying"; sleep $(( 1 << i )); }
+  done
+  return 1
+}
 mkdir -p bin
-curl -fsSL -o gms.tgz "https://github.com/github/github-mcp-server/releases/download/v${GMS_VER}/github-mcp-server_Linux_x86_64.tar.gz" || die "download github-mcp-server"
-echo "${GMS_SHA}  gms.tgz" | sha256sum -c --status || die "checksum github-mcp-server"
+fetch_tool "https://github.com/github/github-mcp-server/releases/download/v${GMS_VER}/github-mcp-server_Linux_x86_64.tar.gz" gms.tgz "$GMS_SHA" github-mcp-server || die "download github-mcp-server (5 tries)"
 tar -xzf gms.tgz -C bin github-mcp-server || die "untar"
-curl -fsSL -o bin/cloudflared "https://github.com/cloudflare/cloudflared/releases/download/${CF_VER}/cloudflared-linux-amd64" || die "download cloudflared"
-echo "${CF_SHA}  bin/cloudflared" | sha256sum -c --status || die "checksum cloudflared"
+fetch_tool "https://github.com/cloudflare/cloudflared/releases/download/${CF_VER}/cloudflared-linux-amd64" bin/cloudflared "$CF_SHA" cloudflared || die "download cloudflared (5 tries)"
 chmod +x bin/github-mcp-server bin/cloudflared
 log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
 
