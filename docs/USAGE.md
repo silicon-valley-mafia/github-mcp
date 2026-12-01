@@ -197,3 +197,19 @@ A bigger reply is **trimmed honestly, never silently**:
 - Never trimmed: `read_file_any_size`, `read_blob`, `read_file_padded` (exact bytes; use their `offset`/`length`),
   file resources, and `tools/list`.
 - `server_info` shows the active budget and how many replies were trimmed (`output_budget`).
+
+### Auto-paging (runner 0.9.2)
+
+Every official / hosted list tool that pages (by `page` + `perPage`, or by an `after` cursor) gets two extra
+arguments: **`all_pages: true`** fetches the following pages in the same call, **`max_items`** caps it (default 200,
+max 1000). One call instead of many, never unbounded, never silently incomplete:
+
+- Whole pages only. The reply has `_auto_paging: {pages, items, complete, stopped_by, next}`; `next` holds the
+  exact arguments for the next call (`{page, perPage}` or `{after}`), null when the list is complete.
+- Stops at `max_items` (whole pages, so you may get up to one page more), 20 pages, the time budget (variable
+  `AUTO_PAGING_MS`, default 40 s - clients time out at 60-120 s) or the reply budget (the page that would cross
+  `OUTPUT_MAX_CHARS` is not added; `next` re-fetches it).
+- A failing later page keeps the pages already fetched and reports `_auto_paging.error`; `next` = the failed page.
+- For cursor tools the reply's own `pageInfo` is rewritten to describe the last page added.
+- `all_pages` / `max_items` are removed before the call reaches GitHub's server. `server_info.auto_paging` shows
+  usage. Our own `list_files` pages with `offset` / `next_offset` instead.

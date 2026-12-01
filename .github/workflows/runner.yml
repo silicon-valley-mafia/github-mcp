@@ -40,6 +40,8 @@ jobs:
       QUEUE_MAX_WAIT_MS: ${{ vars.QUEUE_MAX_WAIT_MS }}
       # Reply budget per tool call (output shaping): 10000..2000000 characters, default 100000; "off" = no budget.
       OUTPUT_MAX_CHARS: ${{ vars.OUTPUT_MAX_CHARS }}
+      # Time budget for one all_pages call (auto-paging): 5000..110000 ms, default 40000.
+      AUTO_PAGING_MS: ${{ vars.AUTO_PAGING_MS }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
