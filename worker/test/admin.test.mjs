@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker, { _resetMemory } from "../src/index.js";
+import { sha256hex } from "../src/admin.js";
+import { keyId } from "../src/profiles.js";
+
+const KEY = "client-key-aaaaaaaaaaaaaaaa";
+const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
+const PASSCODE = "one-time-passcode-123456";
+const SALT = "00112233445566778899aabbccddeeff";
+const MASTER = "master-password-long-enough";
+
+function kv() {
+  const m = new Map();
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+}
+function setup(extra = {}) {
+  _resetMemory();
+  return { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: "pat", STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, ...extra };
+}
+const ctx = { waitUntil() {} };
+const base = "https://x.workers.dev";
+async function call(env, path, { method = "POST", body, headers = {}, cookie } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
+  if (cookie) h.cookie = cookie;
+  const r = await worker.fetch(new Request(base + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }), env, ctx);
+  let d = null; try { d = await r.clone().json(); } catch {}
+  return { r, d };
+}
+async function enable(env) {
+  return call(env, "/admin/control", { body: { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }, headers: { "x-runner-key": RUNNER_KEY } });
+}
+async function login(env, passcode, password) {
+  const { r, d } = await call(env, "/admin/login", { body: { passcode, password } });
+  const sc = r.headers.get("set-cookie") || "";
+  return { status: r.status, d, cookie: sc.split(";")[0] };
+}
+
+test("admin is off by default: every admin route is a plain 404", async () => {
+  const env = setup();
+  for (const p of ["/admin", "/admin/login", "/admin/api/state"]) {
+    const { r } = await call(env, p, { method: p === "/admin/login" ? "POST" : "GET", body: p === "/admin/login" ? {} : undefined });
+    assert.equal(r.status, 404, p);
+  }
+});
+
+test("control needs the runner key; enable stores only a hash", async () => {
+  const env = setup();
+  const bad = await call(env, "/admin/control", { body: { action: "enable" }, headers: { "x-runner-key": "wrong-wrong-wrong" } });
+  assert.equal(bad.r.status, 401);
+  const ok = await enable(env);
+  assert.equal(ok.d.enabled, true);
+  const stored = env.STATE.m.get("admin");
+  assert.ok(!stored.includes(PASSCODE));
+  const page = await call(env, "/admin", { method: "GET" });
+  assert.equal(page.r.status, 200);
+  assert.match(page.r.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+});
+
+test("mode both: passcode alone and password alone are refused, both together log in", async () => {
+  const env = setup();
+  await enable(env);
+  assert.equal((await login(env, PASSCODE, "")).status, 401);
+  assert.equal((await login(env, "", MASTER)).status, 401);
+  const ok = await login(env, PASSCODE, MASTER);
+  assert.equal(ok.status, 200);
+  assert.match(ok.cookie, /^gm_admin=[a-f0-9]{64}$/);
+  const st = await call(env, "/admin/api/state", { method: "GET", cookie: ok.cookie });
+  assert.equal(st.d.mode, "both");
+  assert.equal(JSON.stringify(st.d).includes(KEY), false, "keys never appear");
+  assert.equal(st.d.rows[0].id, await keyId(KEY));
+});
+
+test("mode either (variable): one credential is enough", async () => {
+  const env = setup({ ADMIN_LOGIN_MODE: "either" });
+  await enable(env);
+  assert.equal((await login(env, PASSCODE, "")).status, 200);
+  assert.equal((await login(env, "", MASTER)).status, 200);
+  assert.equal((await login(env, "nope", "")).status, 401);
+});
+
+test("both without ADMIN_MASTER_PASSWORD explains the missing secret", async () => {
+  const env = setup({ ADMIN_MASTER_PASSWORD: "" });
+  await enable(env);
+  const r = await login(env, PASSCODE, "x");
+  assert.equal(r.status, 401);
+  assert.match(r.d.error, /ADMIN_MASTER_PASSWORD is not set/);
+});
+
+test("5 failed logins lock login for the window", async () => {
+  const env = setup();
+  await enable(env);
+  for (let i = 0; i < 5; i++) assert.equal((await login(env, "bad", "bad")).status, 401);
+  assert.equal((await login(env, PASSCODE, MASTER)).status, 429);
+});
+
+test("API needs a session and the CSRF header", async () => {
+  const env = setup();
+  await enable(env);
+  assert.equal((await call(env, "/admin/api/state", { method: "GET" })).r.status, 401);
+  const { cookie } = await login(env, PASSCODE, MASTER);
+  const noHdr = await worker.fetch(new Request(base + "/admin/api/timer", { method: "POST", headers: { cookie, "content-type": "application/json" }, body: "{}" }), env, ctx);
+  assert.equal(noHdr.status, 400);
+});
+
+test("editing a connection changes what that connection may do on /mcp", async () => {
+  const env = setup();
+  env.STATE.m.set("tools", JSON.stringify({ hash: "h", tools: [{ name: "get_me" }, { name: "commit_files" }] }));
+  await enable(env);
+  const { cookie } = await login(env, PASSCODE, MASTER);
+  const id = await keyId(KEY);
+  const bad = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "god" } } });
+  assert.equal(bad.r.status, 400);
+  const ok = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", label: "test" } } });
+  assert.equal(ok.d.profile.tier, "read-only");
+  const list = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { authorization: "Bearer " + KEY, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), env, ctx);
+  const names = (await list.json()).result.tools.map((t) => t.name);
+  assert.deepEqual(names, ["get_me", "wake_runner"]);
+  const reset = await call(env, "/admin/api/connection", { cookie, body: { id, reset: true } });
+  assert.equal(reset.d.ok, true);
+});
+
+test("timer: default none; set minutes; expired page turns itself off", async () => {
+  const env = setup();
+  await enable(env);
+  const { cookie } = await login(env, PASSCODE, MASTER);
+  assert.equal((await call(env, "/admin/api/state", { method: "GET", cookie })).d.expires_at, null);
+  const t = await call(env, "/admin/api/timer", { cookie, body: { minutes: 30 } });
+  assert.ok(Date.parse(t.d.expires_at) > Date.now());
+  const s = JSON.parse(env.STATE.m.get("admin"));
+  s.expires_at = new Date(Date.now() - 1000).toISOString();
+  env.STATE.m.set("admin", JSON.stringify(s));
+  assert.equal((await call(env, "/admin", { method: "GET" })).r.status, 404);
+  assert.equal(env.STATE.m.has("admin"), false);
+});
+
+test("weakening to either needs both credentials once; disable ends everything", async () => {
+  const env = setup();
+  await enable(env);
+  const { cookie } = await login(env, PASSCODE, MASTER);
+  const no = await call(env, "/admin/api/mode", { cookie, body: { mode: "either", passcode: PASSCODE } });
+  assert.equal(no.r.status, 401);
+  const yes = await call(env, "/admin/api/mode", { cookie, body: { mode: "either", passcode: PASSCODE, password: MASTER } });
+  assert.equal(yes.d.mode, "either");
+  assert.equal((await login(env, "", MASTER)).status, 200);
+  await call(env, "/admin/control", { body: { action: "disable" }, headers: { "x-runner-key": RUNNER_KEY } });
+  assert.equal((await call(env, "/admin/api/state", { method: "GET", cookie })).r.status, 404);
+});

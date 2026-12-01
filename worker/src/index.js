@@ -10,6 +10,7 @@
 // register / unregister / wake (never per call).
 
 export const VERSION = "0.4.0";
+import { handleAdmin } from "./admin.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk } from "./profiles.js";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
@@ -344,7 +345,7 @@ async function handleHealth(env) {
     runner: r ? "up" : (w ? "starting" : "sleeping"),
     runner_since: r ? new Date(r.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off" },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD },
   });
 }
 
@@ -360,6 +361,7 @@ export default {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json({ result: await wake(env) });
       }
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk });
       if (path === "/health" || path === "/") return await handleHealth(env);
       return json({ error: "not found" }, 404);
     } catch (e) {
