@@ -1,0 +1,69 @@
+name: "custom GitHub MCP - Actions housekeeping"
+# Deletes old workflow runs (or only their logs + artifacts) of one repository, through this deployment's Worker
+# and the actions_cleanup tool. Never touches the newest keep_latest runs or runs that are still going.
+# Dry run by default. The log shows counts only (this repository is public).
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "owner/repo to clean (the owner must be in ALLOWED_OWNERS)"
+        required: true
+      mode:
+        description: "runs = delete old runs; logs_artifacts = delete only their logs and artifacts"
+        type: choice
+        options: [runs, logs_artifacts]
+        default: runs
+      keep_latest:
+        description: "Newest runs to keep untouched"
+        default: "5"
+        required: true
+      workflow:
+        description: "Optional: only this workflow file (e.g. ci.yml)"
+        required: false
+      dry_run:
+        description: "Only report what would be deleted"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-housekeeping
+  cancel-in-progress: false
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: custom-github-mcp
+    steps:
+      - name: "Hide the target repository name in the log"
+        env:
+          TARGET: ${{ inputs.repo }}
+        run: |
+          echo "::add-mask::$TARGET"
+          echo "::add-mask::${TARGET#*/}"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Clean up"
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          TARGET: ${{ inputs.repo }}
+          MODE: ${{ inputs.mode }}
+          KEEP: ${{ inputs.keep_latest }}
+          WORKFLOW: ${{ inputs.workflow }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: node runner/housekeeping.mjs
