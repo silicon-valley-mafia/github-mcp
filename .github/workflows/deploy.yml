@@ -14,8 +14,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
       - name: "Syntax"
@@ -45,8 +47,10 @@ jobs:
       HAS_RUNNER_KEY: ${{ secrets.RUNNER_KEY != '' }}
       HAS_PAT: ${{ secrets.MCP_GH_PAT != '' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
       - name: "Check secrets (names only)"
@@ -100,7 +104,7 @@ jobs:
           rc=0
           extra=()
           for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
-          npx --yes wrangler@4 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
+          npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
           [ "$rc" = 0 ] || exit "$rc"
           url=$(grep -o 'https://[a-z0-9.-]*\.workers\.dev' deploy.log | head -1)
@@ -119,12 +123,12 @@ jobs:
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
         run: |
-          printf '%s' "$MCP_KEY" | npx --yes wrangler@4 secret put MCP_KEY
-          printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4 secret put RUNNER_KEY
-          printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4 secret put MCP_GH_PAT
+          printf '%s' "$MCP_KEY" | npx --yes wrangler@4.169.1 secret put MCP_KEY
+          printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4.169.1 secret put RUNNER_KEY
+          printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
-          if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4 secret put ADMIN_MASTER_PASSWORD
-          else npx --yes wrangler@4 secret delete ADMIN_MASTER_PASSWORD </dev/null >/dev/null 2>&1 || true; echo "ADMIN_MASTER_PASSWORD not set (admin login mode 'both' will refuse logins)"; fi
+          if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
+          else npx --yes wrangler@4.169.1 secret delete ADMIN_MASTER_PASSWORD </dev/null >/dev/null 2>&1 || true; echo "ADMIN_MASTER_PASSWORD not set (admin login mode 'both' will refuse logins)"; fi
       - name: "Health check"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
