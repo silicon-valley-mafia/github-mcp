@@ -96,6 +96,26 @@ try {
   check("origin: foreign Origin -> 403 / -32600", r.status === 403 && r.body && r.body.error && r.body.error.code === -32600, `status ${r.status}`);
   r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18", origin: new URL(base).origin });
   check("origin: own Origin allowed", r.status === 200 && r.body && r.body.result && Array.isArray(r.body.result.tools), `status ${r.status}`);
+
+  // Auto-paging (runner 0.9.2): schema advertises all_pages; one call = whole pages up to max_items; next is exact.
+  const L = { "mcp-protocol-version": "2025-06-18" };
+  const textJson = (x) => { try { return JSON.parse(x.body.result.content[0].text); } catch { return null; } };
+  r = await post("tools/list", {}, L);
+  const lc = r.body && r.body.result && r.body.result.tools.find((t) => t.name === "list_commits");
+  check("paging: list_commits advertises all_pages + max_items", !!(lc && lc.inputSchema.properties.all_pages && lc.inputSchema.properties.max_items), lc ? "found" : "list_commits missing");
+  const repo = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, all_pages: true, max_items: 25 } }, L);
+  const m = textJson(r);
+  const ap = m && m._auto_paging;
+  const shas = m && Array.isArray(m.items) ? m.items.map((c) => c.sha) : [];
+  check("paging: all_pages merged 3 whole pages", !!(ap && ap.pages === 3 && shas.length === 30 && new Set(shas).size === 30 && ap.stopped_by === "max_items" && ap.next && ap.next.page === 4 && ap.next.perPage === 10),
+    `pages ${ap && ap.pages}, items ${shas.length}, stopped ${ap && ap.stopped_by}, next ${ap && JSON.stringify(ap.next)}`);
+  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, page: 3 } }, L);
+  const p3 = textJson(r);
+  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], ...(ap ? ap.next : { page: 4, perPage: 10 }) } }, L);
+  const p4 = textJson(r);
+  check("paging: merged tail = page 3; next = page 4 (no gap, no overlap)", !!(Array.isArray(p3) && Array.isArray(p4) && p4.length > 0 &&
+    shas.slice(20).join() === p3.map((c) => c.sha).join() && !shas.includes(p4[0].sha)), `p3 ${p3 && p3.length}, p4 ${p4 && p4.length}`);
 } catch (e) {
   check("run", false, e && e.message);
 }
