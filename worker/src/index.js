@@ -9,7 +9,8 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.3.1";
+export const VERSION = "0.4.0";
+import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk } from "./profiles.js";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const DEAD_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524, 530]);
@@ -35,13 +36,28 @@ export async function safeEqual(a, b) {
 
 // MCP_KEY may hold several client keys separated by commas / whitespace (one per agent or platform).
 export async function clientKeyOk(request, env) {
+  return (await clientKeyMatch(request, env)) !== null;
+}
+export function clientKeys(env) {
+  return String(env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16);
+}
+// Returns the matching client key (to derive the connection id) or null.
+export async function clientKeyMatch(request, env) {
   const h = request.headers.get("authorization") || "";
   const m = /^Bearer\s+(.+)$/i.exec(h.trim());
-  if (!m) return false;
-  const keys = String(env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16);
-  let ok = false;
-  for (const k of keys) if (await safeEqual(m[1].trim(), k)) ok = true;
-  return ok;
+  if (!m) return null;
+  let hit = null;
+  for (const k of clientKeys(env)) if (await safeEqual(m[1].trim(), k)) hit = k; // check all keys (constant work)
+  return hit;
+}
+
+// Permission profile of the calling connection (TODO #76 Part B). PROFILES=off disables enforcement (rollback switch).
+async function connectionProfile(env, key) {
+  if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) return null;
+  let data = await loadProfiles(env);
+  if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
+  const id = await keyId(key);
+  return { id, profile: profileFor(data, id, env) };
 }
 
 async function runnerKeyOk(request, env) {
@@ -193,7 +209,8 @@ async function forward(env, runner, bodyText, protocol) {
 
 async function handleMcp(request, env, ctx) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
-  if (!(await clientKeyOk(request, env))) {
+  const clientKey = await clientKeyMatch(request, env);
+  if (clientKey === null) {
     return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
   }
   const bodyText = await request.text();
@@ -205,6 +222,7 @@ async function handleMcp(request, env, ctx) {
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
   if (id === undefined || id === null) return new Response(null, { status: 202 }); // notification
+  const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
   if (method === "initialize") {
     const asked = params && params.protocolVersion;
@@ -230,9 +248,17 @@ async function handleMcp(request, env, ctx) {
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     if (!cached) ctx.waitUntil(wake(env).catch(() => {}));
-    return rpcResult(id, { tools });
+    return rpcResult(id, { tools: conn ? filterTools(conn.profile, tools) : tools });
   }
 
+  if (method === "tools/call" && conn) {
+    const name = params && params.name;
+    const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
+    if (!verdict.ok) return toolText(id, `PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason} Nothing was read or changed.`, true);
+    if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
+      return toolText(id, `RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
+    }
+  }
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
     let r = await getRunner(env, true);
     if (r) return toolText(id, "custom GitHub MCP runner is up.", false);
@@ -318,7 +344,7 @@ async function handleHealth(env) {
     runner: r ? "up" : (w ? "starting" : "sleeping"),
     runner_since: r ? new Date(r.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off" },
   });
 }
 
