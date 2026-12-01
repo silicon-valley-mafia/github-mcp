@@ -259,7 +259,14 @@ async function main() {
     return "pending -> line comment -> submitted";
   }, { label: "pull_request_review_write + add_comment_to_pending_review" });
   await t("update_pull_request_branch", async () => { try { await call("update_pull_request_branch", { owner: O, repo: R, pullNumber: pr }); } catch (e) { ok(/up.to.date|422|no new commits/i.test(e.message), e.message); return "already up to date"; } });
-  await t("merge_pull_request", async () => { await call("merge_pull_request", { owner: O, repo: R, pullNumber: pr, merge_method: "squash" }); });
+  // update_pull_request_branch is asynchronous on GitHub (202, merge happens in the background), so a merge
+  // straight after it can get "405 not mergeable" while GitHub is still updating. Wait and retry a few times.
+  await t("merge_pull_request", async () => {
+    for (let i = 1; ; i++) {
+      try { await call("merge_pull_request", { owner: O, repo: R, pullNumber: pr, merge_method: "squash" }); return i > 1 ? `merged on try ${i} (branch update was still running)` : ""; }
+      catch (e) { if (i >= 8 || !/not mergeable|405|base branch was modified/i.test(e.message)) throw e; await new Promise((r) => setTimeout(r, 4000)); }
+    }
+  });
 
   // ---------------- actions (read-only, this repo's own runs are not touched) ----------------
   await t("actions_list", async () => { await call("actions_list", { method: "list_workflows", owner: O, repo: R }); });
