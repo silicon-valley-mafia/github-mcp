@@ -71,9 +71,12 @@ jobs:
             rm -f put.out
             echo "passcode written to the private repo (admin/PASSCODE.md)"
           fi
-          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data "{\"action\":\"enable\",\"pass_hash\":\"$hash\",\"salt\":\"$salt\"}")
+          # The variable is sent with the call: the Worker's own copy is only refreshed by a redeploy.
+          want=$(echo "${ADMIN_LOGIN_MODE}" | tr 'A-Z' 'a-z'); case "$want" in both|either) ;; *) want="";; esac
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data "{\"action\":\"enable\",\"pass_hash\":\"$hash\",\"salt\":\"$salt\",\"mode\":\"$want\"}")
           echo "$r" | jq '{ok, enabled, mode, master_password_set, error}'
           [ "$(echo "$r" | jq -r '.enabled')" = "true" ]
+          if [ -n "$want" ] && [ "$(echo "$r" | jq -r '.mode')" != "$want" ]; then echo "login mode on the Worker is not '$want': turning the page off again"; curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data '{"action":"disable"}' >/dev/null; exit 1; fi
       - name: "Summary"
         run: |
           {
