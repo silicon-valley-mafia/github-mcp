@@ -12,6 +12,11 @@ on:
         required: false
         default: "manual"
         type: string
+      queue:
+        description: "Call queue for THIS run only: on / off (empty = variable QUEUE, else off)"
+        required: false
+        default: ""
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -28,6 +33,11 @@ jobs:
       RUN_REASON: ${{ inputs.reason }}
       # Repositories the custom tools may touch: repository variable ALLOWED_OWNERS, else this repo's owner.
       ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS || github.repository_owner }}
+      # Call queue (TODO #77): off unless QUEUE=on. Numbers are provisional (TODO #84); unset = built-in defaults.
+      QUEUE: ${{ inputs.queue || vars.QUEUE || 'off' }}
+      QUEUE_CONCURRENCY: ${{ vars.QUEUE_CONCURRENCY }}
+      QUEUE_MAX_PENDING: ${{ vars.QUEUE_MAX_PENDING }}
+      QUEUE_MAX_WAIT_MS: ${{ vars.QUEUE_MAX_WAIT_MS }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@v5

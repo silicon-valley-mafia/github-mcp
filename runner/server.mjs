@@ -10,8 +10,9 @@ import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChang
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
+import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 
-export const SERVER_VERSION = "0.6.1";
+export const SERVER_VERSION = "0.7.0";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -54,7 +55,7 @@ export function runnerKeyMatches(runnerKey) {
   };
 }
 
-export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null }) {
+export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null }) {
   const names = addExtraTools();
   const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
@@ -63,6 +64,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
+    queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   return createHandler({ runnerKey, token, gmsUrl, tools, remote });
@@ -84,11 +86,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     repoSpec: process.env.AUDIT_LOG_REPO, appendText: makeAuditAppend(auditGh, commitChanges),
     getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
   });
-  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit });
-  const serve = withAudit((req, res) => h.http(req, res), audit, runnerKeyMatches(runnerKey));
+  // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
+  const queue = makeQueue(queueConfig());
+  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue });
+  // Order: key check (inside h) -> queue -> tool. Audit wraps outside so recorded durations include queue waiting.
+  // The queue only sees requests that already passed the runner key check (unauthorised ones are answered by h).
+  const keyOk = runnerKeyMatches(runnerKey);
+  const queued = withQueue((req, res) => h.http(req, res), queue);
+  const gated = (req, res) => (keyOk(req) ? queued(req, res) : h.http(req, res));
+  const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
   http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
-    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? "on" : "off"})`));
+    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? "on" : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
   if (audit.enabled) {
     setInterval(() => { audit.flush().catch(() => {}); }, Number(process.env.AUDIT_FLUSH_MS || 30000)).unref();
     const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]).finally(() => process.exit(0));
