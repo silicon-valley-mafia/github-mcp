@@ -227,3 +227,20 @@ refused before anything is read, with the allowed list.
 
 Example: `list_files` with `fields: ["path"]` fits several times more entries into one reply (more than 3x in the tests). Official GitHub tools that
 have their own `fields` (e.g. `list_commits`, `get_file_contents` for folders, `list_releases`) keep it.
+
+### Detail levels: `verbosity` (runner 0.9.4)
+
+GitHub API objects are mostly links and repeated sub-objects (one pull request carries two full repository objects
+with ~50 link keys each). Read-only official / hosted tools take **`verbosity`**:
+
+| level | effect |
+|---|---|
+| `full` | unchanged (default) |
+| `lean` | API links dropped (`*_url`, `url` pointing at api.github.com) but `html_url`, `download_url`, `browser_download_url` kept; `node_id`, `gravatar_id`, `_links` dropped; a nested user object becomes its `login`, a nested repository its `full_name`; `reactions` becomes its total count. List items that ARE users / repositories stay objects. |
+| `minimal` | `lean` + text over 400 characters cut (marked) + null values and empty lists dropped |
+
+Only JSON replies are changed (file contents, plain text and errors never). Named `verbosity` because some official
+tools (e.g. `get_commit`) already have their own `detail`. A bad value is refused before anything is read.
+**Repository variable `DEFAULT_VERBOSITY`** (`full` / `lean` / `minimal`) applies to every official / hosted call
+that does not pass `verbosity` - useful for clients whose tool list cannot be refreshed. `server_info.verbosity`
+shows the default and usage.

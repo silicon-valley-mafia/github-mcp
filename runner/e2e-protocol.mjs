@@ -126,6 +126,20 @@ try {
   r = await post("tools/call", { name: "list_files", arguments: { owner: repo[0], repo: repo[1], fields: ["sha256"] } }, L);
   const ft = r.body && r.body.result && r.body.result.content && r.body.result.content[0] && r.body.result.content[0].text;
   check("fields: unknown name refused with the allowed list", !!(r.body && r.body.result && r.body.result.isError && /unknown field.*allowed: path/.test(String(ft))), String(ft).slice(0, 100));
+
+  // verbosity (runner 0.9.4): lean drops API links, nested users -> login; same commits, much smaller.
+  const ca = { owner: repo[0], repo: repo[1], perPage: 5 };
+  r = await post("tools/call", { name: "list_commits", arguments: { ...ca, verbosity: "full" } }, L);
+  const fullTxt = r.body && r.body.result && r.body.result.content && r.body.result.content[0].text;
+  r = await post("tools/call", { name: "list_commits", arguments: { ...ca, verbosity: "lean" } }, L);
+  const leanTxt = r.body && r.body.result && r.body.result.content && r.body.result.content[0].text;
+  let fv = null, lv = null; try { fv = JSON.parse(fullTxt); lv = JSON.parse(leanTxt); } catch {}
+  const sameShas = Array.isArray(fv) && Array.isArray(lv) && fv.length === lv.length && fv.every((c, i) => c.sha === lv[i].sha);
+  const noApi = typeof leanTxt === "string" && !/https:\/\/api\.github\.com\//.test(leanTxt);
+  check("verbosity: lean = same commits, no API links, smaller", !!(sameShas && noApi && leanTxt.length < fullTxt.length),
+    `full ${fullTxt && fullTxt.length} chars, lean ${leanTxt && leanTxt.length} chars, api links left ${!noApi}`);
+  r = await post("tools/call", { name: "list_commits", arguments: { ...ca, verbosity: "huge" } }, L);
+  check("verbosity: bad value refused", !!(r.body && r.body.result && r.body.result.isError && /verbosity must be one of/.test(String(r.body.result.content[0].text))), "");
 } catch (e) {
   check("run", false, e && e.message);
 }
