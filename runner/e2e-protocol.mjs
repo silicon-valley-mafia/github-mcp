@@ -1,6 +1,7 @@
 // Live dual-era check of this deployment's Worker: speaks MCP 2026-07-28 (no handshake) and the legacy handshake
-// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner and server_info,
-// plus two Origin-check probes (tools/list with a foreign and with the Worker's own Origin header).
+// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner, server_info,
+// list_commits (auto-paging) and list_files (fields), plus two Origin-check probes (tools/list with a foreign and with
+// the Worker's own Origin header).
 // Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
 import { mkdirSync, writeFileSync } from "node:fs";
 
@@ -116,6 +117,15 @@ try {
   const p4 = textJson(r);
   check("paging: merged tail = page 3; next = page 4 (no gap, no overlap)", !!(Array.isArray(p3) && Array.isArray(p4) && p4.length > 0 &&
     shas.slice(20).join() === p3.map((c) => c.sha).join() && !shas.includes(p4[0].sha)), `p3 ${p3 && p3.length}, p4 ${p4 && p4.length}`);
+
+  // fields projection (runner 0.9.3): only the chosen keys per item (+ path); unknown names refused.
+  r = await post("tools/call", { name: "list_files", arguments: { owner: repo[0], repo: repo[1], path: ".github/workflows", recursive: false, fields: ["size"] } }, L);
+  const lf = textJson(r);
+  const keysOk = lf && Array.isArray(lf.files) && lf.files.length > 0 && lf.files.every((f) => Object.keys(f).sort().join() === "path,size");
+  check("fields: list_files fields [size] -> only path + size", !!(keysOk && lf.count === lf.files.length), `${lf && lf.files && lf.files.length} files, keys ${lf && lf.files && lf.files[0] && Object.keys(lf.files[0]).join("+")}`);
+  r = await post("tools/call", { name: "list_files", arguments: { owner: repo[0], repo: repo[1], fields: ["sha256"] } }, L);
+  const ft = r.body && r.body.result && r.body.result.content && r.body.result.content[0] && r.body.result.content[0].text;
+  check("fields: unknown name refused with the allowed list", !!(r.body && r.body.result && r.body.result.isError && /unknown field.*allowed: path/.test(String(ft))), String(ft).slice(0, 100));
 } catch (e) {
   check("run", false, e && e.message);
 }
