@@ -112,6 +112,26 @@ export function makeAuditLog({ repoSpec, appendText, branch = process.env.AUDIT_
   };
 }
 
+// Server-side append for the audit log with its OWN GitHub client (optional secret AUDIT_LOG_TOKEN), so the log repo
+// may belong to another account. Not limited by ALLOWED_OWNERS: the repo name comes only from the owner's secret.
+// commitChanges = aggregator's atomic commit with retry (re-runs build on every attempt, so appends never clash).
+export function makeAuditAppend(gh, commitChanges) {
+  return async ({ owner, repo, branch, path, message, text }) => {
+    const enc = path.split("/").map(encodeURIComponent).join("/");
+    return commitChanges(gh, {
+      owner, repo, branch, message,
+      build: async (head) => {
+        let old = Buffer.alloc(0);
+        try {
+          old = await gh("GET", `/repos/${owner}/${repo}/contents/${enc}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+        } catch (e) { if (e.status !== 404) throw e; }
+        const sep = old.length && old[old.length - 1] !== 0x0a ? "\n" : "";
+        return [{ path, bytes: Buffer.concat([old, Buffer.from(sep + String(text), "utf8")]) }];
+      },
+    });
+  };
+}
+
 // Wraps the runner's http handler: reads X-Audit on authorised /mcp calls (adds the call's outcome and duration), and
 // serves POST /audit (events for calls the Worker refused). keyOk(req) must check X-Runner-Key.
 export function withAudit(httpHandler, audit, keyOk) {
