@@ -19,6 +19,7 @@ jobs:
       RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
       AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
+      AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
       WORKER_URL_VAR: ${{ vars.WORKER_URL }}
     steps:
       - uses: actions/checkout@v5
@@ -40,7 +41,8 @@ jobs:
         if: env.AUDIT_LOG_REPO != ''
         run: |
           api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
-          gh_h=(-H "Authorization: Bearer $MCP_GH_PAT" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          tok="${AUDIT_LOG_TOKEN:-$MCP_GH_PAT}"
+          gh_h=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
           sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
           if [ -z "$sha" ]; then echo "no passcode file (already gone)"; exit 0; fi
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "${gh_h[@]}" "$api" --data "{\"message\":\"admin page disabled: passcode removed\",\"sha\":\"$sha\"}")

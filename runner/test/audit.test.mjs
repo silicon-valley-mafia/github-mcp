@@ -1,7 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { cleanEvent, decodeAuditHeader, outcomeOf, makeAuditLog, withAudit } from "../audit.mjs";
+import { cleanEvent, decodeAuditHeader, outcomeOf, makeAuditLog, withAudit, makeAuditAppend } from "../audit.mjs";
+
+test("makeAuditAppend: any owner (no ALLOWED_OWNERS check); appends to an existing or new file at the head commit", async () => {
+  const seen = [];
+  const files = { "logs/a.jsonl": Buffer.from("old") };
+  const gh = async (method, url) => {
+    seen.push(url);
+    const p = decodeURIComponent(url.split("/contents/")[1].split("?")[0]);
+    if (files[p]) return files[p];
+    const e = new Error("404"); e.status = 404; throw e;
+  };
+  const commit = async (g, o) => ({ files: await o.build("HEADSHA"), owner: o.owner });
+  const app = makeAuditAppend(gh, commit);
+  const r1 = await app({ owner: "someone-else", repo: "logs", branch: "main", path: "logs/a.jsonl", message: "m", text: "x\n" });
+  assert.equal(r1.owner, "someone-else");
+  assert.equal(r1.files[0].bytes.toString(), "old\nx\n");
+  const r2 = await app({ owner: "someone-else", repo: "logs", branch: "main", path: "logs/new.jsonl", message: "m", text: "y\n" });
+  assert.equal(r2.files[0].bytes.toString(), "y\n");
+  assert.ok(seen[0].includes("ref=HEADSHA"));
+});
 
 const enc = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
 

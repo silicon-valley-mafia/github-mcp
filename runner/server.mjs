@@ -6,12 +6,12 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler } from "./aggregator.mjs";
+import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
-import { makeAuditLog, withAudit } from "./audit.mjs";
+import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
 
-export const SERVER_VERSION = "0.6.0";
+export const SERVER_VERSION = "0.6.1";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -77,10 +77,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const gh = makeGh(token);
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token });
-  const appendText = makeTools({ gh }).append_text;
+  // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
+  // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
+  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : gh;
   const audit = makeAuditLog({
-    repoSpec: process.env.AUDIT_LOG_REPO, appendText,
-    getDefaultBranch: async (o, r) => (await gh("GET", `/repos/${o}/${r}`)).data.default_branch,
+    repoSpec: process.env.AUDIT_LOG_REPO, appendText: makeAuditAppend(auditGh, commitChanges),
+    getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
   });
   const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit });
   const serve = withAudit((req, res) => h.http(req, res), audit, runnerKeyMatches(runnerKey));

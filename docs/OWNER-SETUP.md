@@ -23,8 +23,14 @@ so the Worker picks it up.
   2. The **audit log**: one JSON line per tool call, appended every 30 s while the runner is up, to
      `github-mcp-audit/<YYYY-MM>/<YYYY-MM-DD>.jsonl` (folder: variable `AUDIT_LOG_DIR`; branch: default branch, or
      variable `AUDIT_LOG_BRANCH`).
-- `MCP_GH_PAT` must have **Contents: Read and write** on that repo, and its owner must be in `ALLOWED_OWNERS`
-  (default: this repo's owner).
+- **Same account as the server token:** `MCP_GH_PAT` needs **Contents: Read and write** on that repo. Nothing else to do.
+- **Another account (or an organization):** also add the secret **`AUDIT_LOG_TOKEN`** — a fine-grained token created
+  *by that account*, resource owner = that account, **Only select repositories → the log repo**, permission
+  **Contents: Read and write** (nothing else). The passcode file and the audit log are then written with this token
+  only; `MCP_GH_PAT` never touches the log repo, and `ALLOWED_OWNERS` does not need to include that account (agents
+  still cannot reach it through the tools).
+  Why a separate token: a fine-grained token can only reach repos of its own resource owner, so `MCP_GH_PAT` cannot
+  write to another person's repo even if you are a collaborator there.
 
 ## 3. Optional variables
 | Variable | Values | Effect |
