@@ -24,8 +24,51 @@ const notFound = () => j({ error: "not found" }, 404);
 async function loadState(env) {
   const s = await env.STATE.get("admin", "json");
   if (!s || !s.enabled) return null;
-  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await env.STATE.delete("admin"); return null; }
+  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await expireAdmin(env, s); return null; }
   return s;
+}
+
+// Auto-off timer ran out: the page is off at once, and the passcode file in the private repo must go too (it would
+// otherwise stay there, dead but readable). The Worker does not know that repo (secret AUDIT_LOG_REPO lives only in
+// GitHub), so it starts the workflow "admin page - DISABLE", which deletes the file. A KV mark "admin_cleanup" keeps
+// the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
+// run out while nobody opens the page.
+async function expireAdmin(env, s) {
+  await env.STATE.delete("admin");
+  await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  await adminCleanupTick(env);
+}
+
+// Returns "none" | "dispatched" | "error: ..". Safe to call often: does nothing without a mark.
+export async function adminCleanupTick(env) {
+  const s = await env.STATE.get("admin", "json");
+  if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
+    await env.STATE.delete("admin");
+    await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  }
+  const mark = await env.STATE.get("admin_cleanup", "json");
+  if (!mark) return "none";
+  const repo = env.GH_REPO;
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
+  let status = 0;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${env.ADMIN_DISABLE_WORKFLOW || "admin-disable.yml"}/dispatches`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.MCP_GH_PAT}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28",
+        "user-agent": "custom-github-mcp", "content-type": "application/json" },
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main" }),
+      signal: AbortSignal.timeout(15000),
+    });
+    status = r.status;
+    try { await r.body?.cancel(); } catch {}
+  } catch {}
+  if (status === 204 || status === 200) { await env.STATE.delete("admin_cleanup"); return "dispatched"; }
+  mark.tries = (Number(mark.tries) || 0) + 1;
+  mark.last_status = status;
+  // Give up after a day of 5-minute retries (288): the owner can still run DISABLE by hand.
+  if (mark.tries >= 288) { await env.STATE.delete("admin_cleanup"); return `error: gave up after ${mark.tries} tries (HTTP ${status})`; }
+  await env.STATE.put("admin_cleanup", JSON.stringify(mark));
+  return `error: GitHub answered ${status || "no response"}`;
 }
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
 function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
@@ -79,6 +122,7 @@ async function control(request, env, runnerKeyOk, clientKeys) {
   if (b.action === "disable") {
     await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
+    await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
     return j({ ok: true, enabled: false });
   }
   if (b.action === "enable") {
@@ -88,6 +132,8 @@ async function control(request, env, runnerKeyOk, clientKeys) {
     // The ENABLE workflow sends the current value of the GitHub variable ADMIN_LOGIN_MODE. It wins over the Worker's
     // deploy-time copy (only refreshed on redeploy) and over an earlier page choice; without it the old choice stays.
     const wanted = b.mode === "both" || b.mode === "either" ? b.mode : null;
+    // A pending clean-up from an earlier expiry must not run now: it would delete the passcode this run just wrote.
+    await env.STATE.delete("admin_cleanup");
     const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: wanted || (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
     logEvent(s, `enabled by workflow (new passcode; earlier sessions ended; login mode: ${loginMode(s, env)})`);
     await saveState(env, s);

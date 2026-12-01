@@ -11,8 +11,8 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.5";
-import { handleAdmin } from "./admin.js";
+export const VERSION = "0.5.6";
+import { handleAdmin, adminCleanupTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
@@ -551,5 +551,10 @@ export default {
     } catch (e) {
       return json({ error: "internal error" }, 500);
     }
+  },
+  // Cron trigger (wrangler.toml [triggers]): turns the admin page off when its auto-off timer ran out even if nobody
+  // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
   },
 };
