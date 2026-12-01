@@ -16,6 +16,7 @@ const EXPLICIT = {
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
   update_ref: "write", // force:true is upgraded to destructive by effectOf()
   delete_branch: "destructive", delete_repository: "destructive",
+  actions_cleanup: "destructive", // dry_run (the default) is downgraded to read by effectOf()
   // official tools whose names don't follow the patterns below
   issue_read: "read", pull_request_read: "read", actions_get: "read", actions_list: "read", get_job_logs: "read",
   projects_get: "read", projects_list: "read", custom_properties_read: "read", repository_ruleset_read: "read",
@@ -37,6 +38,7 @@ export function baseEffect(tool) {
 export function effectOf(tool, args = {}) {
   const base = baseEffect(tool);
   if (tool === "update_ref" && args.force) return "destructive";
+  if (tool === "actions_cleanup") return args.dry_run === false ? "destructive" : "read";
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
