@@ -225,5 +225,5 @@ refused before anything is read, with the allowed list.
 | `list_files` | `path`, `type`, `size`, `git_blob_sha`, `mime`, `over_1mib` |
 | `grep_repo` | `path`, `line`, `text`, `before`, `after` |
 
-Example: `list_files` with `fields: ["path"]` fits about 4x more entries into one reply. Official GitHub tools that
+Example: `list_files` with `fields: ["path"]` fits several times more entries into one reply (more than 3x in the tests). Official GitHub tools that
 have their own `fields` (e.g. `list_commits`, `get_file_contents` for folders, `list_releases`) keep it.
