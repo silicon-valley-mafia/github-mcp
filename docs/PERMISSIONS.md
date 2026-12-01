@@ -77,3 +77,12 @@ With the secret `AUDIT_LOG_REPO` set, every tool call (allowed or refused) becom
 repo: time, connection id, tool, effect, decision, code, repo, branch, first path, outcome, duration — **never argument
 values or file contents**. Needs **Contents: Read and write** on that repo for `MCP_GH_PAT`, and its owner in
 `ALLOWED_OWNERS`. Refusals that happen while the runner sleeps are sent with the next call (best effort).
+
+## Rules tightened by the 2026-12-01 review (Worker 0.5.1)
+
+- **Protected paths** are checked on every path-like argument: `path`, `target`, `files[].path`, `parts[]`, `items[].from` / `items[].to` (copy_path), and more. Paths are normalised first (`./x`, `/x`, `a//b` all count as the plain path), and `*` also covers line breaks.
+- **Repos list** covers every repository a call touches: `owner/repo`, a copy source (`source_owner/source_repo`), and the name of a repository being created. Names containing `..` are refused.
+- **Write branches** (when set): every branch field (`branch`, `ref`) must match; tools that write files to a branch must name the branch; `merge_pull_request` is refused (it writes to the PR's base branch).
+- **Destructive** also covers `copy_path` with `delete_source` and any tool called with `method` / `action` starting with `delete` or `remove`.
+- **Fail closed on odd values**: a list given as a string is read as a comma list (never silently dropped); `enabled: "false"` / `0` switch a connection off; an unreadable `expires_at` counts as expired. A switched-off or expired connection sees an empty tool list.
+- **Existing keys** are seeded (full access, once) before the admin page or `PROFILES_CONFIG` touches profiles, so what the page shows is what is enforced.
