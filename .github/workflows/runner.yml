@@ -55,6 +55,7 @@ jobs:
           url="$GIVEN"
           [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
           echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
           case "$url" in https://*) ;; *) echo "Worker address must start with https://"; exit 1;; esac
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Serve"
