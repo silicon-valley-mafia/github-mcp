@@ -1,0 +1,45 @@
+name: "custom GitHub MCP - write-safety test"
+# Live test of idempotency keys through this deployment's Worker (as an MCP client). Writes only one temporary file
+# in the throwaway repository (input "repo", default mcp-tool-sandbox, same owner) and deletes it. Never writes to
+# this repository. Result goes to the run summary; no secrets, no file contents.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Throwaway repository (same owner) the test may write to"
+        default: "mcp-tool-sandbox"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-write-safety
+  cancel-in-progress: false
+jobs:
+  safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: custom-github-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Run the write-safety test"
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          E2E_REPO: ${{ inputs.repo }}
+        run: node runner/e2e-safety.mjs
+      - name: "Summary"
+        if: always()
+        run: |
+          [ -f e2e/safety-result.md ] && cat e2e/safety-result.md >> "$GITHUB_STEP_SUMMARY" || true
