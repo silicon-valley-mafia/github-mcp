@@ -1,0 +1,174 @@
+// custom GitHub MCP - idempotency keys for write tools (write-safety work after TODO #77).
+// Problem: the Worker gives up after ~110 s, but the write may still finish; an agent that repeats the call then makes
+// a duplicate commit / issue / comment. Fix: every write tool accepts an optional `idempotency_key`. The first call
+// runs and its successful reply is remembered; a repeat with the same key and the SAME arguments gets that reply back
+// (marked _meta.idempotent_replay) without running again; the same key with DIFFERENT arguments is refused.
+// A repeat that arrives while the first is still running waits for it. Failed calls are not remembered, so a retry
+// really runs. Memory only: kept while this runner is up, IDEMPOTENCY_TTL_MS (default 24 h), at most
+// IDEMPOTENCY_MAX entries (default 2000, oldest dropped first).
+import crypto from "node:crypto";
+import { effectOf } from "../worker/src/profiles.js";
+
+export const ARG = "idempotency_key";
+const KEY_RE = /^[\x21-\x7e]{1,200}$/; // printable ASCII, no spaces
+
+export const ARG_SCHEMA = {
+  type: "string",
+  description:
+    "Optional. Any unique string (e.g. a UUID) for this exact write. If you repeat the call with the same key and the " +
+    "same arguments (for example after a timeout), the first result is returned and nothing is written twice.",
+};
+
+// Canonical JSON (sorted keys) so the same arguments always hash the same.
+function canon(v) {
+  if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+export const argsHash = (tool, args) => crypto.createHash("sha256").update(`${tool}\n${canon(args)}`).digest("hex");
+
+export function isWriteTool(name) {
+  try { return effectOf(name, {}) !== "read"; } catch { return true; }
+}
+
+// Adds the optional idempotency_key property to every write tool's input schema (reads are unchanged).
+export function addKeyToSchemas(tools) {
+  return (tools || []).map((t) => {
+    if (!t || !isWriteTool(t.name) || !t.inputSchema || t.inputSchema.type !== "object") return t;
+    const props = t.inputSchema.properties || {};
+    if (props[ARG]) return t;
+    return { ...t, inputSchema: { ...t.inputSchema, properties: { ...props, [ARG]: ARG_SCHEMA } } };
+  });
+}
+
+export function idempotencyConfig(env = process.env) {
+  const n = (v, d, lo, hi) => {
+    if (v === undefined || v === null || String(v).trim() === "") return d;
+    const x = Number(v);
+    return Number.isFinite(x) && x >= lo && x <= hi ? Math.floor(x) : d;
+  };
+  return { ttlMs: n(env.IDEMPOTENCY_TTL_MS, 86400000, 1000, 7 * 86400000), max: n(env.IDEMPOTENCY_MAX, 2000, 1, 100000) };
+}
+
+export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date.now()) {
+  const done = new Map();     // key -> { hash, body, at }   (insertion order = age)
+  const running = new Map();  // key -> { hash, promise }
+  const stats = { stored: 0, replayed: 0, conflicts: 0, joined: 0 };
+  const sweep = () => {
+    const t = now();
+    for (const [k, v] of done) { if (t - v.at > cfg.ttlMs) done.delete(k); else break; }
+    while (done.size > cfg.max) done.delete(done.keys().next().value);
+  };
+  return {
+    stats: () => ({ entries: done.size, running: running.size, ...stats, ttl_ms: cfg.ttlMs, max: cfg.max }),
+    // -> { kind: "replay", body } | { kind: "conflict" } | { kind: "wait", promise } | { kind: "run", finish(body, ok) }
+    begin(key, hash) {
+      sweep();
+      const d = done.get(key);
+      if (d) {
+        if (d.hash !== hash) { stats.conflicts++; return { kind: "conflict" }; }
+        stats.replayed++;
+        return { kind: "replay", body: d.body };
+      }
+      const r = running.get(key);
+      if (r) {
+        if (r.hash !== hash) { stats.conflicts++; return { kind: "conflict" }; }
+        stats.joined++;
+        return { kind: "wait", promise: r.promise };
+      }
+      let resolve;
+      const promise = new Promise((res) => { resolve = res; });
+      running.set(key, { hash, promise });
+      return {
+        kind: "run",
+        finish(body, ok) {
+          running.delete(key);
+          if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
+          resolve({ body, ok });
+        },
+      };
+    },
+  };
+}
+
+// Reply body for a replay: same result, the caller's request id, marked as a replay.
+function replayBody(body, id) {
+  try {
+    const m = JSON.parse(body);
+    m.id = id;
+    if (m.result && typeof m.result === "object") m.result._meta = { ...(m.result._meta || {}), idempotent_replay: true };
+    return JSON.stringify(m);
+  } catch { return body; }
+}
+const okReply = (body) => { try { const m = JSON.parse(body); return !!(m && m.result && !m.result.isError); } catch { return false; } };
+
+function capture(res) {
+  const parts = [];
+  let status = 200;
+  let headers = { "content-type": "application/json", "cache-control": "no-store" };
+  const fake = {
+    writeHead(s, h) { status = s; if (h) headers = h; return fake; },
+    setHeader() {}, write(c) { if (c) parts.push(Buffer.from(c)); return true; },
+    end(c) { if (c && typeof c !== "function") parts.push(Buffer.from(c)); },
+  };
+  return { fake, result: () => ({ status, headers, body: Buffer.concat(parts).toString("utf8") }) };
+}
+
+function send(res, status, headers, body) { res.writeHead(status, headers); res.end(body); }
+
+// http wrapper: (1) tools/list replies get idempotency_key added to write tools, (2) tools/call with a key is
+// de-duplicated; the key is removed before the tool sees the arguments. Calls without a key are untouched.
+export function withIdempotency(httpHandler, store) {
+  return async (req, res) => {
+    const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
+    if (url !== "/mcp" || req.method !== "POST") return httpHandler(req, res);
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    let msg = null;
+    try { msg = JSON.parse(raw.toString("utf8")); } catch {}
+    const replay = (buf) => ({ url: req.url, method: req.method, headers: req.headers, async *[Symbol.asyncIterator]() { if (buf.length) yield buf; } });
+
+    if (msg && msg.method === "tools/list") {
+      const cap = capture(res);
+      await httpHandler(replay(raw), cap.fake);
+      const out = cap.result();
+      try {
+        const m = JSON.parse(out.body);
+        if (m.result && Array.isArray(m.result.tools)) { m.result.tools = addKeyToSchemas(m.result.tools); out.body = JSON.stringify(m); }
+      } catch {}
+      return send(res, out.status, out.headers, out.body);
+    }
+
+    const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
+    if (!args || typeof args !== "object" || args[ARG] === undefined) return httpHandler(replay(raw), res);
+
+    const key = String(args[ARG]);
+    const id = msg.id;
+    const toolErr = (text) => send(res, 200, { "content-type": "application/json", "cache-control": "no-store" },
+      JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } }));
+    if (!KEY_RE.test(key)) return toolErr(`IDEMPOTENCY_KEY_INVALID: ${ARG} must be 1-200 printable characters without spaces. Nothing was read or changed.`);
+
+    const { [ARG]: _drop, ...rest } = args;
+    const name = String(msg.params.name || "");
+    const b = store.begin(key, argsHash(name, rest));
+    if (b.kind === "conflict") {
+      return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
+    }
+    if (b.kind === "replay") return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(b.body, id));
+    if (b.kind === "wait") {
+      const r = await b.promise;
+      if (r.ok) return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(r.body, id));
+      return toolErr(`IDEMPOTENCY_IN_FLIGHT_FAILED: the first call with ${ARG} "${key}" failed, so this repeat did nothing. Repeat the call to try again.`);
+    }
+    // run: forward without the key, remember a successful reply
+    const body = Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: rest } }));
+    const cap = capture(res);
+    try {
+      await httpHandler(replay(body), cap.fake);
+    } catch (e) { b.finish("", false); throw e; }
+    const out = cap.result();
+    b.finish(out.body, out.status === 200 && okReply(out.body));
+    return send(res, out.status, out.headers, out.body);
+  };
+}
