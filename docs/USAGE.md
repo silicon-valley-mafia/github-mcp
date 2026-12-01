@@ -73,16 +73,16 @@ Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of yo
 
 Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-caller permissions come later with #76; until then every caller with the key can use them. Prefer official tools when they can do the job.
 
-| tool | use it for | key arguments | guard |
+| tool | use it for | arguments (required in bold) | guard |
 |---|---|---|---|
-| `read_blob` | exact bytes of a blob by SHA (e.g. old versions) | owner, repo, sha, as | verifies git blob SHA |
-| `grep_repo` | search a whole repo incl. private (official code search can't) | owner, repo, pattern, ref, regex, ignore_case, path_prefix, context, max_matches | 1 tarball call; binary/large files skipped |
-| `patch_text` | edit a big file without re-emitting it | owner, repo, branch, path, edits[{old,new,count}], message, expected_head_sha | wrong match count → nothing written |
-| `delete_branch` | delete a branch | owner, repo, branch | refuses default branch; returns restore SHA |
-| `update_ref` | move/rewind a branch or tag | owner, repo, ref, sha, force, create_if_missing | fast-forward only unless `force`; returns undo SHA |
-| `update_repository` | description, homepage, visibility, default branch, has_* features, topics | owner, repo, fields | sends only given fields |
-| `delete_repository` | delete a repo | owner, repo, confirm | `confirm` must equal `owner/repo` |
-| `issue_dependencies` | blocked-by / blocking links | owner, repo, issue_number, action, other_issue_number | lean output |
-| `sub_issues` | list/add/remove/reprioritize sub-issues | owner, repo, issue_number, action, sub_issue_number, after/before | lean output |
+| `read_blob` | exact bytes of a blob by SHA (e.g. old or deleted versions) | **owner, repo, blob_sha**, offset, length, max_inline_bytes, as, name_hint | verifies git blob SHA |
+| `grep_repo` | search a whole repo incl. private ones (official code search can't) | **owner, repo, pattern**, ref, regex, ignore_case, path_prefix, path_regex, context, max_matches, max_file_bytes | 1 tarball download; binary/large files skipped |
+| `patch_text` | edit a big file without re-emitting it | **owner, repo, path, branch, message, edits** (each `{old, new, count}`; count 1 by default, 0 = all), expected_blob_sha | wrong match count -> nothing written |
+| `delete_branch` | delete a branch | **owner, repo, branch**, expected_sha | refuses the default branch; returns the SHA to restore it |
+| `update_ref` | move or rewind a branch or tag | **owner, repo, ref, sha**, force, expected_sha, create_if_missing | fast-forward only unless `force`; returns the old SHA to undo |
+| `update_repository` | settings: name, description, homepage, visibility, default_branch, has_*, is_template, archived, merge options, topics | **owner, repo** + only the fields to change | sends only the given fields; topics via their own endpoint |
+| `delete_repository` | delete a repo | **owner, repo, confirm** | `confirm` must equal `owner/repo` |
+| `issue_dependencies` | blocked-by / blocking links | **owner, repo, issue_number, action** (list_blocked_by, list_blocking, add, remove), blocking_issue_number, blocking_owner, blocking_repo | lean output |
+| `sub_issues` | list / add / remove / reprioritize sub-issues | **owner, repo, issue_number, action**, sub_issue_number, sub_owner, sub_repo, replace_parent, after_number, before_number | lean output |
 
-PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies/sub-issues; Contents RW for the rest. `update_ref` moving commits that touch `.github/workflows/` also needs Workflows RW.
+PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies and sub-issues; Contents RW for the rest. `update_ref` moving a branch to commits that change `.github/workflows/` also needs Workflows RW. See [PERMISSIONS.md](PERMISSIONS.md).
