@@ -310,7 +310,8 @@ async function main() {
   await t("list_repository_security_advisories", async () => { await call("list_repository_security_advisories", { owner: O, repo: R }); }, { soft: true });
   await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { soft: true, label: "star_repository + unstar_repository" }); // 403 = PAT lacks the account permission "Starring"
   await t("get_job_logs", async () => {
-    const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 3 });
+    // Ask for completed runs: right after a runner restart the newest runs are all still in progress.
+    const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 5, workflow_runs_filter: { status: "completed" } });
     const done = arr(runs).find((x) => x.status === "completed");
     ok(done, "no completed run");
     const jobs = await call("actions_list", { method: "list_workflow_jobs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", resource_id: String(done.id) });
