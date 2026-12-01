@@ -11,8 +11,9 @@ import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
+import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 
-export const SERVER_VERSION = "0.7.1";
+export const SERVER_VERSION = "0.8.0";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -55,7 +56,7 @@ export function runnerKeyMatches(runnerKey) {
   };
 }
 
-export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null }) {
+export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null }) {
   const names = addExtraTools();
   const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
@@ -65,6 +66,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
     queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },
+    idempotency: idem ? idem.stats() : null,
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   return createHandler({ runnerKey, token, gmsUrl, tools, remote });
@@ -88,12 +90,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
   const queue = makeQueue(queueConfig());
-  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue });
-  // Order: key check (inside h) -> queue -> tool. Audit wraps outside so recorded durations include queue waiting.
-  // The queue only sees requests that already passed the runner key check (unauthorised ones are answered by h).
+  const idem = makeIdempotencyStore();
+  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem });
+  // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
+  // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
+  // straight to h, which refuses them.
   const keyOk = runnerKeyMatches(runnerKey);
   const queued = withQueue((req, res) => h.http(req, res), queue);
-  const gated = (req, res) => (keyOk(req) ? queued(req, res) : h.http(req, res));
+  const deduped = withIdempotency(queued, idem);
+  const gated = (req, res) => (keyOk(req) ? deduped(req, res) : h.http(req, res));
   const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
   http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
