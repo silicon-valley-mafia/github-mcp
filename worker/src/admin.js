@@ -84,8 +84,12 @@ async function control(request, env, runnerKeyOk, clientKeys) {
   if (b.action === "enable") {
     if (!/^[a-f0-9]{64}$/.test(String(b.pass_hash || "")) || !/^[a-f0-9]{16,}$/.test(String(b.salt || ""))) return j({ error: "pass_hash (sha256 hex) and salt (hex) required" }, 400);
     const old = await env.STATE.get("admin", "json");
-    const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
-    logEvent(s, "enabled by workflow (new passcode; earlier sessions ended)");
+    if (b.mode !== undefined && b.mode !== "" && !["both", "either"].includes(b.mode)) return j({ error: "mode must be both or either" }, 400);
+    // The ENABLE workflow sends the current value of the GitHub variable ADMIN_LOGIN_MODE. It wins over the Worker's
+    // deploy-time copy (only refreshed on redeploy) and over an earlier page choice; without it the old choice stays.
+    const wanted = b.mode === "both" || b.mode === "either" ? b.mode : null;
+    const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: wanted || (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
+    logEvent(s, `enabled by workflow (new passcode; earlier sessions ended; login mode: ${loginMode(s, env)})`);
     await saveState(env, s);
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
