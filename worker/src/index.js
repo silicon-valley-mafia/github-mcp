@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.2";
+export const VERSION = "0.5.3";
 import { handleAdmin } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -467,11 +467,19 @@ async function handleUnregister(request, env) {
     if (wakeMemAt && wakeMemAt <= started) wakeMemAt = 0;
     return json({ ok: true, released: true });
   }
+  // Only the CURRENT runner may sign off. Live 2026-12-01: cancelling an older, replaced run made its clean-up
+  // unregister, which used to wipe this instance's cached runner as well, so the next call dispatched a spare runner
+  // although the current one was up and serving.
   const r = await env.STATE.get("runner", "json");
-  if (r && (!b.run_id || String(b.run_id) === r.run_id)) await env.STATE.delete("runner");
-  mem = { runner: null, at: Date.now() };
-  return json({ ok: true });
+  if (r && (!b.run_id || String(b.run_id) === String(r.run_id))) {
+    await env.STATE.delete("runner");
+    mem = { runner: null, at: Date.now() };
+    return json({ ok: true, unregistered: true });
+  }
+  if (mem.runner && b.run_id && String(mem.runner.run_id) === String(b.run_id)) mem = { runner: undefined, at: 0 };
+  return json({ ok: true, unregistered: false, note: "not the current runner; nothing changed" });
 }
+export const _getRunner = (env) => getRunner(env);
 
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
