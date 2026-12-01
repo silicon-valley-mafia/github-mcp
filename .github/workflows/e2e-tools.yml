@@ -33,6 +33,7 @@ jobs:
           url="$GIVEN"
           [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
           echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Run the tool matrix"
         env:

@@ -20,7 +20,7 @@ jobs:
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
       AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
       AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
-      WORKER_URL_VAR: ${{ vars.WORKER_URL }}
+      WORKER_URL_VAR: ${{ secrets.WORKER_URL }}
     steps:
       - uses: actions/checkout@v5
       - name: "Worker address (masked)"
@@ -28,6 +28,7 @@ jobs:
           url="$WORKER_URL_VAR"
           [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
           echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Turn the admin page off"
         run: |
@@ -38,7 +39,7 @@ jobs:
           echo "/admin -> $code (expected 404)"
           [ "$code" = 404 ]
       - name: "Delete the passcode file"
-        if: env.AUDIT_LOG_REPO != ''
+        if: always() && env.AUDIT_LOG_REPO != ''
         run: |
           api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
           tok="${AUDIT_LOG_TOKEN:-$MCP_GH_PAT}"
