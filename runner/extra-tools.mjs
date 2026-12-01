@@ -233,8 +233,9 @@ export const EXTRA_TOOLS = [
       keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
       workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
       dry_run: bool("Only report (default true); pass false to delete"),
-      max_deletes: num("Delete calls per batch (default 40, max 150)"),
+      max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("logs_artifacts: continue with runs whose id is below this (from the previous answer)"),
+      time_budget_ms: num("Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false"),
     }, ["owner", "repo", "confirm"]),
   },
 ];
@@ -403,13 +404,18 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           }
         }
       };
-      const runs = [];
+      // A short page is NOT the end: right after deletions GitHub serves pages with holes (seen live: 49 of ~90 runs
+      // listed, so the tool reported done too early). Page until an empty page or total_count; de-duplicate by id.
+      const byId = new Map();
+      let total = Infinity;
       for (let page = 1; page <= 60; page++) {
         const r = await getPage(page);
         const batch = (r.data && r.data.workflow_runs) || [];
-        runs.push(...batch);
-        if (batch.length < PER) break;
+        if (r.data && Number.isFinite(Number(r.data.total_count))) total = Number(r.data.total_count);
+        for (const x of batch) byId.set(x.id, x);
+        if (!batch.length || page * PER >= total) break;
       }
+      const runs = [...byId.values()];
       runs.sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)) || y.id - x.id);
       const kept = runs.slice(0, keep);
       const older = runs.slice(keep);
@@ -428,6 +434,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       let used = 0;
       let last = null;
       let stopped = null;
+      // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
+      const deadline = Date.now() + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
       const del = async (url) => {
         if (used > 0) await sleep(GAP_MS);
         used++;
@@ -443,6 +451,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       };
       for (const run of cand) {
         if (stopped) break;
+        if (used > 0 && Date.now() > deadline) break;
         if (mode === "runs") {
           if (used >= budget) break;
           if (await del(`${base}/runs/${run.id}`)) out.deleted_runs++;

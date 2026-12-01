@@ -385,3 +385,30 @@ test("actions_cleanup: a 502 while listing is retried; a lasting one is reported
   assert.deepEqual(waits, [2000, 4000]);
   await assert.rejects(makeExtraTools({ gh: actionsRepo(8, { fail502: 3 }), sleep: noSleep }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" }), /502/);
 });
+
+test("actions_cleanup: short pages (holes after deletions) are not taken as the end of the list", async () => {
+  const gh = actionsRepo(120);
+  // GitHub after deletions: every page comes back with holes, total_count still counts all runs.
+  const route = (url) => {
+    const q = new URLSearchParams(url.split("?")[1]);
+    const per = Number(q.get("per_page")), page = Number(q.get("page"));
+    return ok({ total_count: gh.runs.length, workflow_runs: gh.runs.slice((page - 1) * per, page * per).filter((_, i) => i % 5 !== 4) });
+  };
+  const wrapped = async (m, url, b, o) => (m === "GET" && url.includes("/actions/runs?") ? route(url) : gh(m, url, b, o));
+  const out = await makeExtraTools({ gh: wrapped, sleep: noSleep }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" });
+  assert.equal(out.total_runs, 96, "4 of every 5 runs seen on all 3 pages, not just page 1");
+});
+
+test("actions_cleanup: a batch stops at its time budget and says done: false", async () => {
+  const gh = actionsRepo(20);
+  const slow = async (m, url, b, o) => { if (m === "DELETE") await new Promise((r) => setTimeout(r, 30)); return gh(m, url, b, o); };
+  const out = await makeExtraTools({ gh: slow, sleep: noSleep }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", dry_run: false, keep_latest: 0, time_budget_ms: 5000 });
+  assert.equal(out.done, true);
+  const t0 = Date.now();
+  const gh2 = actionsRepo(400);
+  const slow2 = async (m, url, b, o) => { if (m === "DELETE") await new Promise((r) => setTimeout(r, 120)); return gh2(m, url, b, o); };
+  const out2 = await makeExtraTools({ gh: slow2, sleep: noSleep }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", dry_run: false, keep_latest: 0, max_deletes: 150, time_budget_ms: 5000 });
+  assert.equal(out2.done, false);
+  assert.ok(out2.deleted_runs > 0 && out2.deleted_runs < 150, String(out2.deleted_runs));
+  assert.ok(Date.now() - t0 < 8000);
+});
