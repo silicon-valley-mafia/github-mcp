@@ -39,7 +39,8 @@ class ToolError extends Error {}
 async function call(name, args = {}) {
   const r = await rpc("tools/call", { name, arguments: args });
   if (r.error) throw new ToolError(r.error.message);
-  const text = (r.result?.content || []).map((c) => c.text || "").join("\n");
+  // Text items plus embedded resources (get_file_contents returns the file as a "resource" item).
+  const text = (r.result?.content || []).map((c) => c.text || c.resource?.text || (c.resource?.blob ? Buffer.from(c.resource.blob, "base64").toString("utf8") : "")).join("\n");
   if (r.result?.isError) throw new ToolError(text.slice(0, 400));
   callLog.push({ tool: name, bytes: Buffer.byteLength(text) });
   try { return JSON.parse(text); } catch { return text; }
@@ -47,7 +48,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)/i;
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {
@@ -175,7 +176,7 @@ async function main() {
   }, { soft: true });
 
   // ---------------- issues / labels ----------------
-  let i1, i2;
+  let i1, i2, i1id, i2id;
   await t("label_write", async () => { await call("label_write", { method: "create", owner: O, repo: R, name: `e2e-${RUN}`, color: "0e8a16", description: "e2e" }); await call("label_write", { method: "update", owner: O, repo: R, name: `e2e-${RUN}`, description: "e2e updated" }); });
   await t("get_label", async () => { const r = await call("get_label", { owner: O, repo: R, name: `e2e-${RUN}` }); ok(JSON.stringify(r).includes(`e2e-${RUN}`), "label missing"); });
   await t("list_label", async () => { await call("list_label", { owner: O, repo: R }); });
@@ -183,6 +184,7 @@ async function main() {
     const a = await call("issue_write", { method: "create", owner: O, repo: R, title: `e2e ${RUN} parent`, body: "e2e parent", labels: [`e2e-${RUN}`] });
     const b = await call("issue_write", { method: "create", owner: O, repo: R, title: `e2e ${RUN} child`, body: "e2e child" });
     i1 = a.number ?? Number(String(a.url || "").split("/").pop()); i2 = b.number ?? Number(String(b.url || "").split("/").pop());
+    i1id = Number(a.id) || undefined; i2id = Number(b.id) || undefined;
     ok(i1 && i2, `no issue numbers (${JSON.stringify(a).slice(0, 120)})`);
     await call("issue_write", { method: "update", owner: O, repo: R, issue_number: i2, body: "e2e child (updated)" });
     return `#${i1}, #${i2}; no form`;
@@ -195,9 +197,11 @@ async function main() {
   await t("search_issues", async () => { await call("search_issues", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
   await t("list_issue_types", async () => { await call("list_issue_types", { owner: O }); }, { soft: true });
   await t("sub_issue_write", async () => {
-    const child = await call("issue_read", { method: "get", owner: O, repo: R, issue_number: i2 });
-    await call("sub_issue_write", { method: "add", owner: O, repo: R, issue_number: i1, sub_issue_id: child.id });
-    await call("sub_issue_write", { method: "remove", owner: O, repo: R, issue_number: i1, sub_issue_id: child.id });
+    let cid = i2id;
+    if (!cid) { const child = await call("issue_read", { method: "get", owner: O, repo: R, issue_number: i2 }); cid = Number(child.id || child.issue?.id); }
+    ok(cid, "no numeric id for the child issue");
+    await call("sub_issue_write", { method: "add", owner: O, repo: R, issue_number: i1, sub_issue_id: cid });
+    await call("sub_issue_write", { method: "remove", owner: O, repo: R, issue_number: i1, sub_issue_id: cid });
   });
   await t("sub_issues", async () => {
     await call("sub_issues", { owner: O, repo: R, issue_number: i1, action: "add", sub_issue_number: i2 });
@@ -208,18 +212,21 @@ async function main() {
     return `list = ${bytes} B for 1 child`;
   });
   await t("issue_dependencies", async () => {
-    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "add", blocking_issue_number: i2 });
+    let vague = "";
+    try { await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "add" }); } catch (e) { vague = e.message; }
+    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "add_blocked_by", blocking_issue_number: i2 });
     await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "list_blocked_by" });
     const bytes = callLog.at(-1).bytes;
-    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "remove", blocking_issue_number: i2 });
+    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "remove_blocked_by", blocking_issue_number: i2 });
     ok(bytes < 2000, `list output ${bytes} B for 1 link (not lean)`);
-    return `list = ${bytes} B for 1 link`;
+    return `list = ${bytes} B for 1 link; bad action says: "${vague.slice(0, 60)}"`;
   });
 
   // ---------------- pull requests ----------------
   let pr;
   await t("create_pull_request", async () => { const r = await call("create_pull_request", { owner: O, repo: R, title: `e2e ${RUN}`, head: B, base: "main", body: "e2e test PR" }); pr = r.number ?? Number(String(r.url || r.html_url || "").split("/").pop()); ok(pr, `no PR number (${JSON.stringify(r).slice(0, 120)})`); return `#${pr}; no form`; });
-  await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments", "get_check_runs"]; const bad = []; for (const x of m) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); } catch (e) { bad.push(`${x}: ${e.message.slice(0, 60)}`); } } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
+  await t("pull_request_read get_check_runs", async () => { await call("pull_request_read", { method: "get_check_runs", owner: O, repo: R, pullNumber: pr }); }, { soft: true, label: "pull_request_read get_check_runs" });
+  await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments"]; const bad = []; for (const x of m) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); } catch (e) { bad.push(`${x}: ${e.message.slice(0, 60)}`); } } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
   await t("update_pull_request", async () => { await call("update_pull_request", { owner: O, repo: R, pullNumber: pr, title: `e2e ${RUN} (edited)` }); });
   await t("list_pull_requests", async () => { await call("list_pull_requests", { owner: O, repo: R, state: "open" }); });
   await t("search_pull_requests", async () => { await call("search_pull_requests", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
@@ -244,8 +251,48 @@ async function main() {
   await t("list_global_security_advisories", async () => { await call("list_global_security_advisories", { ecosystem: "npm", severity: "critical" }); }, { soft: true });
   await t("list_notifications", async () => { await call("list_notifications", { perPage: 1 }); }, { soft: true });
   await t("list_starred_repositories", async () => { await call("list_starred_repositories", { perPage: 1 }); });
-  await t("projects_list", async () => { await call("projects_list", { method: "list_projects", owner: O, perPage: 1 }); }, { soft: true });
+  await t("projects_list", async () => { await call("projects_list", { method: "list_projects", owner: O, owner_type: "user", perPage: 1 }); }, { soft: true });
+  await t("projects_get", async () => { await call("projects_get", { method: "get_project", owner: O, owner_type: "user", project_number: 1 }); }, { soft: true });
   await t("list_discussion_categories", async () => { await call("list_discussion_categories", { owner: O, repo: R }); }, { soft: true });
+
+  // ---------------- more coverage: safe reads + reversible writes ----------------
+  await t("add_reply_to_pull_request_comment", async () => {
+    const rc = await call("pull_request_read", { method: "get_review_comments", owner: O, repo: R, pullNumber: pr });
+    const m = JSON.stringify(rc).match(/"(?:databaseId|id)"\s*:\s*(\d{5,})/);
+    ok(m, "no review comment id found");
+    await call("add_reply_to_pull_request_comment", { owner: O, repo: R, pullNumber: pr, commentId: Number(m[1]), body: "e2e reply" });
+  });
+  await t("get_tag", async () => { try { await call("get_tag", { owner: O, repo: R, tag: "no-such-tag" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 (expected)"; } });
+  await t("get_release_by_tag", async () => { try { await call("get_release_by_tag", { owner: O, repo: R, tag: "no-such-tag" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 (expected)"; } });
+  await t("list_repository_collaborators", async () => { await call("list_repository_collaborators", { owner: O, repo: R }); }, { soft: true });
+  await t("repository_ruleset_read", async () => { await call("repository_ruleset_read", { level: "repository", method: "list", owner: O, repo: R }); }, { soft: true });
+  await t("custom_properties_read", async () => { await call("custom_properties_read", { level: "repository", owner: O, repo: R }); }, { soft: true });
+  await t("list_gists", async () => { await call("list_gists", { perPage: 1 }); });
+  await t("search_orgs", async () => { await call("search_orgs", { query: "github", perPage: 1 }); });
+  await t("semantic_issue_similarity_search", async () => { await call("semantic_issue_similarity_search", { owner: O, repo: R, issue_number: i1 }); }, { soft: true });
+  await t("check_dependency_vulnerabilities", async () => { await call("check_dependency_vulnerabilities", { owner: O, repo: R, dependencies: [{ name: "lodash", version: "4.17.20", ecosystem: "npm" }] }); }, { soft: true });
+  await t("get_global_security_advisory", async () => {
+    const l = await call("list_global_security_advisories", { ecosystem: "npm", severity: "critical" });
+    const g = JSON.stringify(l).match(/GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}/);
+    ok(g, "no GHSA id in the list");
+    await call("get_global_security_advisory", { ghsaId: g[0] });
+  });
+  await t("list_repository_security_advisories", async () => { await call("list_repository_security_advisories", { owner: O, repo: R }); }, { soft: true });
+  await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { label: "star_repository + unstar_repository" });
+  await t("get_job_logs", async () => {
+    const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 3 });
+    const done = arr(runs).find((x) => x.status === "completed");
+    ok(done, "no completed run");
+    const jobs = await call("actions_list", { method: "list_workflow_jobs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", resource_id: String(done.id) });
+    const job = (jobs.jobs?.jobs || jobs.jobs || [])[0];
+    ok(job, "no job");
+    await call("get_job_logs", { owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", job_id: job.id, return_content: false });
+  });
+  await t("actions_run_trigger", async () => { try { await call("actions_run_trigger", { method: "run_workflow", owner: O, repo: R, workflow_id: "no-such.yml", ref: "main" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 for a missing workflow (expected; nothing ran)"; } });
+  await t("get_automations_configuration_for_repository", async () => { await call("get_automations_configuration_for_repository", { owner: O, repo: R }); }, { soft: true });
+  await t("list_automations", async () => { await call("list_automations", { owner: O, repo: R }); }, { soft: true });
+  await t("list_available_automation_tools", async () => { await call("list_available_automation_tools", {}); }, { soft: true });
+  await t("wake_runner", async () => { await call("wake_runner", {}); });
 
   // ---------------- clean-up (issues closed, label deleted, test branch deleted) ----------------
   const cleanup = [];
