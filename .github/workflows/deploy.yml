@@ -156,3 +156,19 @@ jobs:
           rm -f imp.json
           echo "$r" | jq '{ok, imported, error}'
           [ "$(echo "$r" | jq -r '.ok')" = "true" ]
+      - name: "Apply runtime settings (variables DEFAULT_TIER, PROFILES, AUDIT, MCP_ALLOWED_ORIGINS)"
+        env:
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          DEFAULT_TIER: ${{ vars.DEFAULT_TIER }}
+          PROFILES: ${{ vars.PROFILES }}
+          AUDIT: ${{ vars.AUDIT }}
+          MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
+        run: |
+          # Same as the workflow "custom GitHub MCP - Worker settings": the Worker's runtime copy (KV) wins over the
+          # deploy-time vars, so it is refreshed on every deploy too. Empty = unset (built-in default).
+          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" \
+            '{action: "settings", source: "deploy", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o}}' > set.json
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)
+          rm -f set.json
+          echo "$r" | jq '{ok, error, applied: (.applied // {} | with_entries(if .key == "MCP_ALLOWED_ORIGINS" then .value |= (if . == "" then "" else "[set]" end) else . end))}'
+          [ "$(echo "$r" | jq -r '.ok')" = "true" ]
