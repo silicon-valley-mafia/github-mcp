@@ -17,6 +17,7 @@ REGISTERED=0
 
 log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
 die() { log "ERROR: $*"; exit 1; }
+nap() { sleep "$1" & wait $! 2>/dev/null; }  # interruptible sleep: a trapped signal ends the wait at once
 [ -n "${RUNNER_KEY:-}" ] && [ -n "${MCP_GH_PAT:-}" ] && [ -n "${WORKER_URL:-}" ] || die "RUNNER_KEY, MCP_GH_PAT and WORKER_URL are required (environment custom-github-mcp)"
 case "$WORKER_URL" in https://*) ;; *) die "WORKER_URL must start with https://";; esac
 WORKER_URL=${WORKER_URL%/}
@@ -30,7 +31,7 @@ if [ "$REASON" = "wake" ]; then
   for i in 1 2 3 4; do
     state=$(curl -sS -m 15 "$WORKER_URL/health" 2>/dev/null | jq -r '.runner // empty' 2>/dev/null || true)
     [ -z "$state" ] || [ "$state" = "starting" ] && break
-    [ "$i" -lt 4 ] && sleep 20
+    [ "$i" -lt 4 ] && nap 20
   done
   if [ -n "$state" ] && [ "$state" != "starting" ]; then
     log "not needed: Worker shows runner '$state' (another run served this wake); exiting"
@@ -42,7 +43,7 @@ unregister() {
   [ "$REGISTERED" = 1 ] || return 0
   curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
-    --data "{\"run_id\":\"$RUN_ID\"}" --max-time 6 2>/dev/null | sed 's/^/unregister HTTP /'; echo
+    --data "{\"run_id\":\"$RUN_ID\"}" --max-time $([ "${CANCELLED:-0}" = 1 ] && echo 3 || echo 6) 2>/dev/null | sed 's/^/unregister HTTP /'; echo
   REGISTERED=0
 }
 # A wake-started run that fails before registering tells the Worker, so the next call starts a new runner at once.
@@ -56,16 +57,20 @@ report_failed_start() {
 # AUDIT_SHUTDOWN_MS, default 20 s). Before 0.8.8 the script exited at once and GitHub killed the server mid-flush.
 # Then the other processes, then the upload folder (exact-bytes pieces never outlive the runner).
 AGG_PID=""
+CANCELLED=0
 stop_server() {
   [ -n "$AGG_PID" ] && kill -0 "$AGG_PID" 2>/dev/null || return 0
   kill -TERM "$AGG_PID" 2>/dev/null
   local limit=$(( ${AUDIT_SHUTDOWN_MS:-20000} / 1000 + 5 ))
+  # Cancelled from GitHub: ~7.5 s from SIGINT to SIGTERM, then a hard kill. Keep inside that.
+  [ "$CANCELLED" = 1 ] && limit=4
   for i in $(seq 1 "$limit"); do kill -0 "$AGG_PID" 2>/dev/null || return 0; sleep 1; done
   log "runner server still busy after ${limit}s; stopping it"
   kill -KILL "$AGG_PID" 2>/dev/null
 }
 cleanup() {
   local rc=$?
+  trap '' INT TERM   # a second signal (GitHub sends SIGTERM after SIGINT) must not cut the clean-up short
   [ "$rc" = 0 ] || report_failed_start
   unregister
   stop_server
@@ -74,6 +79,12 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# Cancel from the Actions UI / API: GitHub signals the step. Bash only runs traps once the foreground command ends,
+# so before 0.8.8 a cancel during `sleep 20` killed the job with NO clean-up (seen live on run 41: no unregister,
+# so the Worker kept routing to a dead tunnel and wake_runner said "up"; last audit lines lost).
+# Now: long waits use nap (interruptible) and INT/TERM leave through the EXIT trap at once.
+on_signal() { CANCELLED=1; log "stop signal received; cleaning up"; exit 130; }
+trap on_signal INT TERM
 
 # 1. tools (pinned + checksummed). Release downloads sometimes fail for a moment (seen live 2026-12-01: HTTP 618 from
 #    the release CDN killed a wake-started runner, so the client waited for the next wake). Up to 5 tries with
@@ -86,7 +97,7 @@ fetch_tool() { # url file sha name
       return 0
     fi
     rm -f "$2"
-    [ "$i" -lt 5 ] && { log "$4: download try $i failed; retrying"; sleep $(( 1 << i )); }
+    [ "$i" -lt 5 ] && { log "$4: download try $i failed; retrying"; nap $(( 1 << i )); }
   done
   return 1
 }
@@ -178,7 +189,7 @@ for t in $(seq 1 "$TUNNEL_TRIES"); do
   if [ "$t" -lt "$TUNNEL_TRIES" ]; then
     w=${TUNNEL_WAITS[$(( t - 1 ))]:-60}
     log "next tunnel try in ${w}s"
-    sleep "$w"
+    nap "$w"
   fi
 done
 [ "$OK" = 1 ] || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
@@ -202,7 +213,7 @@ log "registered with the Worker ($(cat reg.out))"
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
 STOP_RC=0
 while true; do
-  sleep 20
+  nap 20
   if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
   idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
   [ -n "$idle" ] || { log "ERROR: runner server not answering"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; }

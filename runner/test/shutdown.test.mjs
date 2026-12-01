@@ -24,6 +24,13 @@ test("run.sh: waits for the server, keeps the exit code, cleans uploads, failure
   assert.match(sh, /tunnel process ended"; STOP_RC=1/);
   assert.match(sh, /exit "\$STOP_RC"/);
   assert.doesNotMatch(sh, /\nexit 0\s*$/, "no unconditional exit 0 at the end");
+  // cancel (0.8.9): signals end the wait at once and leave through the EXIT trap; no plain long sleeps in the loop
+  assert.match(sh, /trap on_signal INT TERM/);
+  assert.match(sh, /nap\(\) \{ sleep "\$1" & wait \$!/);
+  assert.match(sh, /while true; do\n  nap 20\n/);
+  assert.doesNotMatch(sh, /^\s*sleep 20\s*$/m);
+  assert.ok(sh.indexOf("nap() {") < sh.indexOf("nap 20"), "nap defined before first use");
+  assert.match(sh, /trap '' INT TERM/, "clean-up not cut short by GitHub's follow-up SIGTERM");
   // order inside cleanup: unregister before stop_server (the Worker stops routing first), uploads removed last
   const c = sh.slice(sh.indexOf("cleanup() {"));
   assert.ok(c.indexOf("unregister") < c.indexOf("stop_server") && c.indexOf("stop_server") < c.indexOf("rm -rf"));
