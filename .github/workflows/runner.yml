@@ -67,4 +67,8 @@ jobs:
           # Contents RW on that repo only). Unset = no audit log.
           AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
           AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
+          # Optional variables (docs/OWNER-SETUP.md); unset or invalid = defaults (30 s, github-mcp-audit, default branch).
+          AUDIT_FLUSH_MS: ${{ vars.AUDIT_FLUSH_MS }}
+          AUDIT_LOG_DIR: ${{ vars.AUDIT_LOG_DIR }}
+          AUDIT_LOG_BRANCH: ${{ vars.AUDIT_LOG_BRANCH }}
         run: bash runner/run.sh

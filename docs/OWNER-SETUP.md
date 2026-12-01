@@ -33,15 +33,20 @@ so the Worker picks it up.
   write to another person's repo even if you are a collaborator there.
 
 ## 3. Optional variables
+**When a change takes effect.** The Worker keeps its own copy of `DEFAULT_TIER`, `PROFILES` and `AUDIT`, made when
+it is deployed: after changing one, run **"custom GitHub MCP - test and deploy Worker"** by hand (Run workflow).
+`ADMIN_LOGIN_MODE` is also sent by every **ENABLE** run, so re-running ENABLE is enough for it. The `AUDIT_*`
+runner variables apply to the next runner that starts.
+
 | Variable | Values | Effect |
 |---|---|---|
-| `ADMIN_LOGIN_MODE` | `both` (default) / `either` | `both`: passcode **and** master password. `either`: one of them. Also changeable on the admin page (weakening asks for both once). |
+| `ADMIN_LOGIN_MODE` | `both` (default) / `either` | `both`: passcode **and** master password. `either`: one of them. Applied by each ENABLE run (it wins over an earlier page choice). Also changeable on the admin page while it is on (weakening asks for both once). |
 | `DEFAULT_TIER` | `read-only` (default) / `read-write` / `full` | Level of a client key that has no settings yet. |
 | `PROFILES` | `on` (default) / `off` | `off` = emergency switch: no per-connection limits at all (every key acts as full). |
 | `AUDIT` | `on` (default) / `off` | `off` = the Worker sends no audit events. |
-
-Runner defaults (change them by adding env entries to the "Serve" step of `.github/workflows/runner.yml`):
-`AUDIT_LOG_DIR` = `github-mcp-audit`, `AUDIT_LOG_BRANCH` = the repo's default branch, `AUDIT_FLUSH_MS` = `30000`.
+| `AUDIT_FLUSH_MS` | `5000` .. `3600000` (default `30000`) | How often the runner writes audit events (one commit per write while busy). E.g. `300000` = every 5 min = less history noise, but up to 5 min of events lost if the runner is killed. Invalid = default. |
+| `AUDIT_LOG_DIR` | folder (default `github-mcp-audit`) | Folder inside the log repo. Plain relative path only; invalid = default. |
+| `AUDIT_LOG_BRANCH` | branch (default: the log repo's default branch) | Branch the audit log is written to. Invalid = default. |
 
 ## 4. Turning the admin page on and off
 - **On:** Actions → **"admin page - ENABLE"** → Run workflow. Read the passcode from `admin/PASSCODE.md` in your

@@ -42,7 +42,20 @@ export function outcomeOf(body) {
 }
 
 // repoSpec = "owner/name" (from the secret). appendText = the append_text tool (server-side append with retries).
-export function makeAuditLog({ repoSpec, appendText, branch = process.env.AUDIT_LOG_BRANCH || "", dir = process.env.AUDIT_LOG_DIR || "github-mcp-audit", getDefaultBranch, now = () => new Date() }) {
+// Audit settings from the optional GitHub variables AUDIT_FLUSH_MS / AUDIT_LOG_DIR / AUDIT_LOG_BRANCH. Unset variables
+// arrive as "". Anything invalid falls back to the default (never a tight flush loop, never a path outside the folder).
+export const AUDIT_DEFAULTS = { flushMs: 30000, dir: "github-mcp-audit", branch: "" };
+export function auditSettings(env = process.env) {
+  const n = Number(String(env.AUDIT_FLUSH_MS ?? "").trim() || NaN);
+  const flushMs = Number.isFinite(n) && n >= 5000 && n <= 3600000 ? Math.round(n) : AUDIT_DEFAULTS.flushMs;
+  const d = String(env.AUDIT_LOG_DIR ?? "").trim().replace(/^\/+|\/+$/g, "");
+  const dirOk = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(d) && !d.split("/").some((x) => x === "." || x === "..");
+  const b = String(env.AUDIT_LOG_BRANCH ?? "").trim();
+  const branchOk = /^[A-Za-z0-9._\/-]{1,200}$/.test(b) && !b.includes("..") && !b.startsWith("/") && !b.endsWith("/") && !b.endsWith(".lock");
+  return { flushMs, dir: dirOk ? d : AUDIT_DEFAULTS.dir, branch: branchOk ? b : AUDIT_DEFAULTS.branch };
+}
+
+export function makeAuditLog({ repoSpec, appendText, branch = auditSettings().branch, dir = auditSettings().dir, getDefaultBranch, now = () => new Date() }) {
   const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
   const enabled = !!m && typeof appendText === "function";
   const buf = [];

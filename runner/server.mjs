@@ -2,14 +2,14 @@
 // hosted-only tools, our binary / large-file tools) plus the extra tools in extra-tools.mjs. aggregator.mjs is only
 // imported here, so its own start-up block does not run.
 // Audit log (TODO #76 Part B): when the secret AUDIT_LOG_REPO is set, events sent by the Worker are batched and
-// appended to that private repo every AUDIT_FLUSH_MS (default 30 s). Its name is never printed.
+// appended to that private repo every AUDIT_FLUSH_MS (variable; default 30 s, 5 s..1 h). Its name is never printed.
 import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
-import { makeAuditLog, withAudit, makeAuditAppend } from "./audit.mjs";
+import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 
@@ -162,9 +162,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
   http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
-    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? "on" : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
+    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
   if (audit.enabled) {
-    setInterval(() => { audit.flush().catch(() => {}); }, Number(process.env.AUDIT_FLUSH_MS || 30000)).unref();
+    setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
     const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]).finally(() => process.exit(0));
     process.on("SIGTERM", last);
     process.on("SIGINT", last);
