@@ -33,10 +33,11 @@ so the Worker picks it up.
   write to another person's repo even if you are a collaborator there.
 
 ## 3. Optional variables
-**When a change takes effect.** The Worker keeps its own copy of `DEFAULT_TIER`, `PROFILES`, `AUDIT` and `MCP_ALLOWED_ORIGINS`, made when
-it is deployed: after changing one, run **"custom GitHub MCP - test and deploy Worker"** by hand (Run workflow).
-`ADMIN_LOGIN_MODE` is also sent by every **ENABLE** run, so re-running ENABLE is enough for it. The `AUDIT_*`
-runner variables apply to the next runner that starts.
+**When a change takes effect.** After changing `DEFAULT_TIER`, `PROFILES`, `AUDIT` or `MCP_ALLOWED_ORIGINS`, run
+**"custom GitHub MCP - Worker settings"** (Actions → Run workflow, ~20 s, no redeploy): the Worker uses the new values
+within about 30 seconds. Every deploy sends them too, so the two never disagree. Deleting a variable and running it
+again returns that setting to its default. `ADMIN_LOGIN_MODE` is sent by every **ENABLE** run, so re-running ENABLE
+is enough for it. The `AUDIT_*` runner variables apply to the next runner that starts.
 
 | Variable | Values | Effect |
 |---|---|---|

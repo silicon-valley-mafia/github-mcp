@@ -116,7 +116,7 @@ async function connectionsView(env, clientKeys) {
 }
 
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
-async function control(request, env, runnerKeyOk, clientKeys) {
+async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
@@ -161,13 +161,39 @@ async function control(request, env, runnerKeyOk, clientKeys) {
     if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
     return j({ ok: true, imported: ids.length });
   }
-  return j({ error: "action must be enable, disable or import_profiles" }, 400);
+  if (b.action === "settings") {
+    // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
+    // Each listed key is stored; "" = unset (built-in default). Invalid values are refused as a whole (nothing saved).
+    const v = b.values && typeof b.values === "object" ? b.values : null;
+    if (!v) return j({ error: "values (object) required" }, 400);
+    const rules = {
+      DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
+      PROFILES: (x) => ["", "on", "off"].includes(x),
+      AUDIT: (x) => ["", "on", "off"].includes(x),
+      MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
+    };
+    const out = {};
+    for (const [k, raw] of Object.entries(v)) {
+      if (!rules[k]) return j({ error: `unknown setting ${k} (allowed: ${Object.keys(rules).join(", ")})` }, 400);
+      const x = String(raw ?? "").trim();
+      const val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
+      if (!rules[k](val)) return j({ error: `${k}: invalid value` }, 400);
+      out[k] = val;
+    }
+    const doc = { values: out, updated_at: new Date().toISOString(), source: String(b.source || "workflow").slice(0, 80) };
+    await env.STATE.put("settings", JSON.stringify(doc));
+    if (onSettings) onSettings(doc);
+    const s = await env.STATE.get("admin", "json");
+    if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+    return j({ ok: true, applied: out, updated_at: doc.updated_at });
+  }
+  return j({ error: "action must be enable, disable, import_profiles or settings" }, 400);
 }
 
 export async function handleAdmin(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
-  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys);
+  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
   const s = await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
