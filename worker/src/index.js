@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.6";
+export const VERSION = "0.5.7";
 import { handleAdmin, adminCleanupTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -26,7 +26,7 @@ const WAKE_DEDUP_MS = 180000;
 const enc = new TextEncoder();
 let mem = { runner: undefined, at: 0 };
 
-export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; auditQueue = []; }
+export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -514,10 +514,11 @@ export const _getRunner = (env) => getRunner(env);
 
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
-  const [r, w, t] = await Promise.all([
+  const [r, w, t, st] = await Promise.all([
     env.STATE.get("runner", "json"),
     env.STATE.get("waking", "json"),
     env.STATE.get("tools", "json"),
+    env.STATE.get("settings", "json"),
   ]);
   const state = r ? "up" : (w ? "starting" : "sleeping");
   // Anonymous callers (run.sh before it has a tunnel, uptime checks) get only the runner state.
@@ -529,12 +530,39 @@ async function handleHealth(request, env) {
     runner: state,
     runner_since: r ? new Date(r.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
+    // Runtime settings (names + when/where from; values only for the non-sensitive switches).
+    settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
+      default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS } : null,
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off" },
   });
 }
 
+// Runtime settings (TODO-6 "Worker vars via workflow call"): the workflow "Worker settings" (worker-settings.yml) sends
+// the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
+// the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
+// "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS"];
+const SETTINGS_TTL_MS = 30000;
+let settingsMem = { v: undefined, at: 0 };
+export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
+export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now() }; }
+async function withSettings(env) {
+  if (!env.STATE) return env;
+  if (settingsMem.v === undefined || Date.now() - settingsMem.at > SETTINGS_TTL_MS) {
+    let v = null;
+    try { v = await env.STATE.get("settings", "json"); } catch { v = settingsMem.v || null; }
+    settingsMem = { v: v || null, at: Date.now() };
+  }
+  const s = settingsMem.v;
+  if (!s || !s.values) return env;
+  const out = Object.create(env); // bindings and secrets stay on the prototype
+  for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
+  return out;
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, rawEnv, ctx) {
+    const env = await withSettings(rawEnv);
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
@@ -545,7 +573,7 @@ export default {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk });
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       return json({ error: "not found" }, 404);
     } catch (e) {
