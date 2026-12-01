@@ -22,6 +22,8 @@ jobs:
       RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
       AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
+      # Optional: token of the account that owns AUDIT_LOG_REPO (when it is not the server token's account).
+      AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
       HAS_MASTER: ${{ secrets.ADMIN_MASTER_PASSWORD != '' }}
       ADMIN_LOGIN_MODE: ${{ vars.ADMIN_LOGIN_MODE }}
       WORKER_URL_VAR: ${{ vars.WORKER_URL }}
@@ -54,7 +56,8 @@ jobs:
           hash=$(printf '%s%s' "$salt" "$pc" | sha256sum | cut -d' ' -f1)
           if [ -n "$AUDIT_LOG_REPO" ]; then
             api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
-            gh_h=(-H "Authorization: Bearer $MCP_GH_PAT" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+            tok="${AUDIT_LOG_TOKEN:-$MCP_GH_PAT}"
+            gh_h=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
             sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
             when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             body=$(printf '# github-mcp admin passcode\n\nPasscode: `%s`\n\nIssued %s by run %s/%s/actions/runs/%s (one-time: the next ENABLE run replaces it; DISABLE deletes this file).\n' "$pc" "$when" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" | base64 -w0)
