@@ -55,8 +55,9 @@ async function t(tool, fn, { soft = false, label = tool } = {}) {
     const note = await fn();
     results[label] = { tool, status: "PASS", ms: Date.now() - t0, note: note ? String(note).slice(0, 160) : undefined };
   } catch (e) {
-    const msg = String(e && e.message || e).replace(/\s+/g, " ").slice(0, 240);
-    results[label] = { tool, status: soft && LIMIT_RE.test(msg) ? "LIMITED" : "FAIL", ms: Date.now() - t0, note: msg };
+    const full = String(e && e.message || e).replace(/\s+/g, " ");
+    // Classify on the FULL message: request ids vary in length, so a fixed cut can drop the deciding words.
+    results[label] = { tool, status: soft && LIMIT_RE.test(full) ? "LIMITED" : "FAIL", ms: Date.now() - t0, note: full.slice(0, 240) };
   }
 }
 const ok = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -137,7 +138,7 @@ async function main() {
     return "bytes + blob sha ok";
   });
   await t("server_info", async () => { const r = await call("server_info"); ok(r.server === "custom-github-mcp", JSON.stringify(r).slice(0, 120)); return `runner ${r.runner_version}`; });
-  const probe = String(process.env.E2E_PADDED_PROBE ?? "artifacts-1:PD_synopsys/rev_2/placement/vias.png");
+  const probe = String(process.env.E2E_PADDED_PROBE ?? "artifacts-1:images/PD_synopsys/rev_2/placement/vias.png");
   if (probe.includes(":")) {
     const [pr, pp] = [probe.slice(0, probe.indexOf(":")), probe.slice(probe.indexOf(":") + 1)];
     await t("read_file_padded (coach's real file, read-only)", async () => {
@@ -295,7 +296,7 @@ async function main() {
     await call("get_global_security_advisory", { ghsaId: g[0] });
   });
   await t("list_repository_security_advisories", async () => { await call("list_repository_security_advisories", { owner: O, repo: R }); }, { soft: true });
-  await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { label: "star_repository + unstar_repository" });
+  await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { soft: true, label: "star_repository + unstar_repository" }); // 403 = PAT lacks the account permission "Starring"
   await t("get_job_logs", async () => {
     const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 3 });
     const done = arr(runs).find((x) => x.status === "completed");
