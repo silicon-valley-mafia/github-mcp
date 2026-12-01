@@ -178,3 +178,18 @@ and the run is marked failed so you notice. Weekly deletion needs the full tier,
 **runner 0.8.7:** a batch also stops after `time_budget_ms` (default 70000; GitHub takes a few seconds per run
 delete, so a big batch would otherwise outlast the Worker's ~110 s call limit), and the run list is paged by
 `total_count` (right after deletions GitHub returns short pages, which must not be read as the end of the list).
+
+## Reply budget (runner 0.9.0)
+
+Every tool reply is kept under a budget (repository variable `OUTPUT_MAX_CHARS`, default 100,000 characters) so one
+call cannot flood the chat (Claude Code warns at ~10k tokens and caps at 25k; claude.ai ~150k characters).
+A bigger reply is **trimmed honestly, never silently**:
+
+- JSON replies stay valid JSON: the biggest list is shortened to its first items (e.g. `workflow_runs`, `items`), or
+  one long string such as a job log keeps its **first and last part** (the middle is cut and marked).
+- A last text item starts with `OUTPUT TRIMMED by custom-github-mcp` and says exactly what was cut, e.g.
+  `showing 212 of 3412 items of items`. Our own tools add an `_output_trimmed` field instead.
+- To get the rest: page (`page` / `perPage` / `after` / `offset`) or narrow the filters.
+- Never trimmed: `read_file_any_size`, `read_blob`, `read_file_padded` (exact bytes; use their `offset`/`length`),
+  file resources, and `tools/list`.
+- `server_info` shows the active budget and how many replies were trimmed (`output_budget`).
