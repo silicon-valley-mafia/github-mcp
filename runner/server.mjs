@@ -15,9 +15,10 @@ import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 import { makeShaper } from "./shaping.mjs";
 import { makeListFiles, useListFilesV2 } from "./list-files.mjs";
 import { makePager } from "./pager.mjs";
+import { addFieldSchemas, withFields } from "./fields.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.9.2";
+export const SERVER_VERSION = "0.9.3";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -39,6 +40,7 @@ export const INFO_TOOL = {
 export function addExtraTools() {
   for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
+  addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
 }
 
@@ -132,7 +134,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
   const ghKeepMode = withModePreserve(gh);
-  const tools = { ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode }), ...makeFileTools({ gh }), list_files: makeListFiles({ gh }) };
+  const tools = withFields({ ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode }), ...makeFileTools({ gh }), list_files: makeListFiles({ gh }) });
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
