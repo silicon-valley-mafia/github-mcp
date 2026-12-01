@@ -141,7 +141,9 @@ export function withAudit(httpHandler, audit, keyOk) {
       if (!keyOk(req)) { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"unauthorized"}'); return; }
       const chunks = [];
       let size = 0;
-      for await (const c of req) { size += c.length; if (size > 65536) break; chunks.push(c); }
+      for await (const c of req) { size += c.length; if (size <= 1048576) chunks.push(c); }
+      // Never acknowledge events we dropped: 413 makes the Worker keep them and send smaller batches.
+      if (size > 1048576) { res.writeHead(413, { "content-type": "application/json" }); res.end('{"error":"too large"}'); return; }
       let events = [];
       try { const b = JSON.parse(Buffer.concat(chunks).toString("utf8")); events = Array.isArray(b.events) ? b.events : []; } catch {}
       const n = audit.add(events.slice(0, 200));

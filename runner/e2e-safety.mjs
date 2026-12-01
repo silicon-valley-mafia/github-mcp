@@ -9,6 +9,10 @@ const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
 const O = process.env.E2E_OWNER || process.env.GITHUB_REPOSITORY_OWNER;
 const R = process.env.E2E_REPO || "mcp-tool-sandbox";
+// Throwaway repositories only: the tests merge into main, rewrite the description and delete labels.
+if (!/sandbox/i.test(R) || R === String(process.env.GITHUB_REPOSITORY || "").split("/")[1]) {
+  console.error("E2E_REPO must be a throwaway repository whose name contains \"sandbox\""); process.exit(2);
+}
 const RUN = String(process.env.GITHUB_RUN_ID || Date.now()).slice(-8);
 const FILE = `t/idem-${RUN}.md`;
 if (!W || !KEY || !O) { console.error("WORKER_URL, MCP_KEY and GITHUB_REPOSITORY_OWNER (or E2E_OWNER) are required"); process.exit(2); }

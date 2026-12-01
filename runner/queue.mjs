@@ -33,7 +33,7 @@ export function lockKeyFor(msg) {
   try { effect = effectOf(name, a); } catch { effect = "write"; }
   if (effect === "read") return null;
   if (!a.owner || !a.repo) return `tool:${name}`; // writes without a repo (gists, notifications...) serialise per tool
-  const branch = String(a.branch || a.ref || a.head || "*").replace(/^refs\/heads\//, "");
+  const branch = String(a.branch || a.ref || a.head || "*").replace(/^(refs\/)?heads\//, "");
   return `${String(a.owner).toLowerCase()}/${String(a.repo).toLowerCase()}#${branch}`;
 }
 

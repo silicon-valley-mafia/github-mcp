@@ -15,7 +15,7 @@ export const META_CAPS = "io.modelcontextprotocol/clientCapabilities";
 export const META_SERVER = "io.modelcontextprotocol/serverInfo";
 export const ERR = { HEADER_MISMATCH: -32020, UNSUPPORTED_VERSION: -32022, INVALID_PARAMS: -32602, METHOD_NOT_FOUND: -32601 };
 // Methods this server answers in the modern era (ping, logging/setLevel, initialize are not modern methods).
-export const MODERN_METHODS = new Set(["server/discover", "tools/list", "tools/call", "resources/list", "prompts/list"]);
+export const MODERN_METHODS = new Set(["server/discover", "tools/list", "tools/call"]); // only tools are offered (discover says so)
 const NAMED = new Set(["tools/call", "resources/read", "prompts/get"]);
 
 const metaOf = (msg) => {
