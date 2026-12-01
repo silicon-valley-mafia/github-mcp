@@ -50,10 +50,19 @@ function fakeGh(repos, { failPatchOnce = false } = {}) {
     if (method === "GET" && /^\/git\/commits\//.test(rest)) return ok({ tree: { sha: R.root } });
     if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split("/").pop()) || [] });
     if (method === "GET" && /^\/git\/blobs\//.test(rest)) return R.blobs.get(rest.split("/").pop());
-    if (method === "GET" && /^\/contents\//.test(rest)) {
-      const p = decodeURIComponent(rest.slice(10).split("?")[0]);
-      const e = await lookupPath(gh, m[1], m[2], R.root, p);
-      return R.blobs.get(e.sha);
+    if (method === "GET" && /^\/contents(\/|\?|$)/.test(rest)) {
+      // Like GitHub: a folder (or the root) lists its entries; a file is raw bytes (raw accept) or JSON metadata.
+      const p = decodeURIComponent(rest.slice(9).split("?")[0].replace(/^\//, ""));
+      const e = p ? await lookupPath(gh, m[1], m[2], R.root, p) : { type: "tree", sha: R.root };
+      if (!e) {
+        if ((opts.allow || []).includes(404)) return { status: 404, data: { message: "Not Found" } };
+        const err = new Error("GitHub API 404: Not Found"); err.status = 404; throw err;
+      }
+      if (e.type === "tree") {
+        return ok(R.trees.get(e.sha).map((x) => ({ name: x.path, path: p ? `${p}/${x.path}` : x.path, sha: x.sha, size: x.size || 0, type: x.type === "tree" ? "dir" : "file" })));
+      }
+      if (opts.raw) return R.blobs.get(e.sha);
+      return ok({ type: "file", name: p.split("/").pop(), path: p, sha: e.sha, size: e.size });
     }
     if (method === "POST" && rest === "/git/blobs") { const buf = Buffer.from(body.content, "base64"); posted.blobs.push(buf); return ok({ sha: gitBlobSha(buf) }); }
     if (method === "POST" && rest === "/git/trees") { posted.trees.push(body); return ok({ sha: "n".repeat(40) }); }
