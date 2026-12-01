@@ -12,9 +12,10 @@ import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
+import { makeShaper } from "./shaping.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.8.10";
+export const SERVER_VERSION = "0.9.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -122,7 +123,7 @@ export function makeCallOfficial(fetchImpl = fetch) {
   };
 }
 
-export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null }) {
+export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper() }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -136,9 +137,13 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
     queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },
     idempotency: idem ? idem.stats() : null,
+    output_budget: shaper ? shaper.stats() : { enabled: false },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
-  return createHandler({ runnerKey, token, gmsUrl, tools, remote, callOfficialImpl: makeCallOfficial() });
+  // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
+  if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote, callOfficialImpl: makeCallOfficial() });
+  return createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(remote),
+    callOfficialImpl: shaper.official(makeCallOfficial()) });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
