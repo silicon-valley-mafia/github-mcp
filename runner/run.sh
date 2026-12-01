@@ -52,7 +52,27 @@ report_failed_start() {
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
     --data "{\"run_id\":\"$RUN_ID\",\"failed_start\":true,\"started_at\":$(( T0 * 1000 ))}" --max-time 6 2>/dev/null | sed 's/^/failed start reported: HTTP /'; echo
 }
-cleanup() { local rc=$?; [ "$rc" = 0 ] || report_failed_start; unregister; kill $(jobs -p) 2>/dev/null; }
+# Stop the runner server first and WAIT for it: on SIGTERM it writes the last audit lines (up to
+# AUDIT_SHUTDOWN_MS, default 20 s). Before 0.8.8 the script exited at once and GitHub killed the server mid-flush.
+# Then the other processes, then the upload folder (exact-bytes pieces never outlive the runner).
+AGG_PID=""
+stop_server() {
+  [ -n "$AGG_PID" ] && kill -0 "$AGG_PID" 2>/dev/null || return 0
+  kill -TERM "$AGG_PID" 2>/dev/null
+  local limit=$(( ${AUDIT_SHUTDOWN_MS:-20000} / 1000 + 5 ))
+  for i in $(seq 1 "$limit"); do kill -0 "$AGG_PID" 2>/dev/null || return 0; sleep 1; done
+  log "runner server still busy after ${limit}s; stopping it"
+  kill -KILL "$AGG_PID" 2>/dev/null
+}
+cleanup() {
+  local rc=$?
+  [ "$rc" = 0 ] || report_failed_start
+  unregister
+  stop_server
+  kill $(jobs -p) 2>/dev/null
+  rm -rf "${UPLOAD_DIR:-/tmp/custom-mcp-uploads}" 2>/dev/null
+  exit "$rc"
+}
 trap cleanup EXIT
 
 # 1. tools (pinned + checksummed). Release downloads sometimes fail for a moment (seen live 2026-12-01: HTTP 618 from
@@ -94,6 +114,7 @@ if ! kill -0 "$GMS_PID" 2>/dev/null || ! gms_up; then
 fi
 log "official server toolsets: $GITHUB_TOOLSETS"
 GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/server.mjs > agg.log 2>&1 &
+AGG_PID=$!
 for i in $(seq 1 30); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] && break
   sleep 1
@@ -178,15 +199,16 @@ REGISTERED=1
 log "registered with the Worker ($(cat reg.out))"
 
 # 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap)
+#    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
+STOP_RC=0
 while true; do
   sleep 20
-  if ! kill -0 "$CF_PID" 2>/dev/null; then log "tunnel process ended"; break; fi
+  if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
   idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
-  [ -n "$idle" ] || { log "runner server not answering"; break; }
+  [ -n "$idle" ] || { log "ERROR: runner server not answering"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; }
   if [ "$idle" -ge $(( IDLE_MINUTES * 60 )) ]; then log "idle ${idle}s, stopping"; break; fi
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
 reqs=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.requests // "?"')
 log "served $reqs requests"
-unregister
-exit 0
+exit "$STOP_RC"
