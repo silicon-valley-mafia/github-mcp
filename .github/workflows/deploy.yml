@@ -130,3 +130,17 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/mcp" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
           echo "unauthenticated /mcp -> $code (expected 401)"
           [ "$code" = "401" ]
+      - name: "Import permission profiles (optional secret PROFILES_CONFIG)"
+        env:
+          PROFILES_CONFIG: ${{ secrets.PROFILES_CONFIG }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: |
+          # Config-file route for connection permissions (docs/OWNER-SETUP.md section 5). Listed connections are set on
+          # every deploy; the admin page can still change them until the next deploy.
+          if [ -z "$PROFILES_CONFIG" ]; then echo "PROFILES_CONFIG not set: permissions are managed on the admin page only"; exit 0; fi
+          printf '%s' "$PROFILES_CONFIG" | jq -e '.connections | type == "object"' > /dev/null || { echo "PROFILES_CONFIG is not JSON with a connections object"; exit 1; }
+          printf '%s' "$PROFILES_CONFIG" | jq '{action: "import_profiles", config: .}' > imp.json
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @imp.json)
+          rm -f imp.json
+          echo "$r" | jq '{ok, imported, error}'
+          [ "$(echo "$r" | jq -r '.ok')" = "true" ]
