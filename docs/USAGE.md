@@ -86,3 +86,11 @@ Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-ca
 | `sub_issues` | list / add / remove / reprioritize sub-issues | **owner, repo, issue_number, action**, sub_issue_number, sub_owner, sub_repo, replace_parent, after_number, before_number | lean output |
 
 PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies and sub-issues; Contents RW for the rest. `update_ref` moving a branch to commits that change `.github/workflows/` also needs Workflows RW. See [PERMISSIONS.md](PERMISSIONS.md).
+
+## File tools (runner 0.5.0)
+
+| tool | use it for | arguments (required in bold) | guard |
+|---|---|---|---|
+| `copy_path` | copy, move or rename files without sending their bytes (same repo: re-uses the blobs, any size; other repo: the runner copies up to 100 MB per file) | **owner, repo, branch, message, items** (`[{from, to}]`, up to 100), source_owner, source_repo, source_branch, delete_source, overwrite, expected_head_sha | refuses to overwrite unless `overwrite`; move only inside one repo; one commit; files only |
+| `concat_parts` | join part files (`x.zip.001`, `x.zip.002`, ...) into one file on the server | **owner, repo, branch, message, parts, target**, expected_sha256, delete_parts, overwrite | SHA-256 mismatch -> nothing written; result up to 100 MB |
+| `read_file_padded` | get a small file (up to 1 MiB) as a result big enough that the client saves it to disk instead of showing it inline | **owner, repo** + path (and ref) or blob_sha, min_output_bytes (default 65536) | decode `content_base64` only, ignore `padding`; check size, sha256, git_blob_sha |
