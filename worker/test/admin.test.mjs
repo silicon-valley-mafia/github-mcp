@@ -135,6 +135,20 @@ test("timer: default none; set minutes; expired page turns itself off", async ()
   assert.equal(env.STATE.m.has("admin"), false);
 });
 
+test("import_profiles (config route) replaces listed connections, validates, needs the runner key", async () => {
+  const env = setup();
+  const id = await keyId(KEY);
+  const send = (config, key = RUNNER_KEY) => call(env, "/admin/control", { body: { action: "import_profiles", config }, headers: { "x-runner-key": key } });
+  assert.equal((await send({ connections: {} }, "wrong-wrong-wrong")).r.status, 401);
+  assert.equal((await send({ connections: { nothex: {} } })).r.status, 400);
+  assert.equal((await send({ connections: { [id]: { tier: "god" } } })).r.status, 400);
+  const ok = await send({ connections: { [id]: { tier: "read-write", label: "from config", repos: ["o/*"] } } });
+  assert.equal(ok.d.imported, 1);
+  const stored = JSON.parse(env.STATE.m.get("profiles")).connections[id];
+  assert.equal(stored.tier, "read-write");
+  assert.deepEqual(stored.repos, ["o/*"]);
+});
+
 test("weakening to either needs both credentials once; disable ends everything", async () => {
   const env = setup();
   await enable(env);

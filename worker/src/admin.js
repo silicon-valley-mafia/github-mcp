@@ -90,7 +90,28 @@ async function control(request, env, runnerKeyOk) {
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
   }
-  return j({ error: "action must be enable or disable" }, 400);
+  if (b.action === "import_profiles") {
+    // Config-file route (owner ruling: config file AND admin page, same store). The deploy workflow sends the JSON in
+    // the optional secret PROFILES_CONFIG: { "default_tier"?: tier, "connections": { "<16-hex id>": profile, ... } }.
+    // Listed connections are replaced; others are left as they are. Works whether the admin page is on or off.
+    const cfg = b.config && typeof b.config === "object" ? b.config : null;
+    if (!cfg || !cfg.connections || typeof cfg.connections !== "object") return j({ error: "config.connections (object) required" }, 400);
+    const ids = Object.keys(cfg.connections);
+    const bad = ids.filter((id) => !/^[a-f0-9]{16}$/.test(id));
+    if (bad.length) return j({ error: `connection ids must be 16-hex: ${bad.slice(0, 3).join(", ")}` }, 400);
+    for (const id of ids) {
+      const t = cfg.connections[id] && cfg.connections[id].tier;
+      if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
+    }
+    const data = await loadProfiles(env);
+    for (const id of ids) data.connections[id] = normalizeProfile(cfg.connections[id] || {}, profileFor(data, id, env).tier);
+    data.imported_at = new Date().toISOString();
+    await saveProfiles(env, data);
+    const s = await env.STATE.get("admin", "json");
+    if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
+    return j({ ok: true, imported: ids.length });
+  }
+  return j({ error: "action must be enable, disable or import_profiles" }, 400);
 }
 
 export async function handleAdmin(request, env, path, deps) {
