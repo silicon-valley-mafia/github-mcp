@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.3";
+export const VERSION = "0.5.4";
 import { handleAdmin } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -145,6 +145,8 @@ async function forgetRunner(env, dead) {
 // Worker instance. One object (name "wake") holds the time of the last granted wake.
 //   POST /claim?ms=N    -> { granted: true } and stores now, unless a wake was granted less than N ms ago
 //   POST /release?before=T -> forgets the mark (only if it is not newer than T, when T is given)
+//   POST /served?at=T  -> a runner registered at T: the mark becomes T (kept, not dropped), so an instance that still
+//                         has "no runner" cached can't start a spare one; the dead-runner report / its sign-off frees it
 export class WakeLock {
   constructor(state) { this.state = state; }
   async fetch(request) {
@@ -162,6 +164,12 @@ export class WakeLock {
       if (last && (!before || last <= before)) await this.state.storage.delete("at");
       return json({ ok: true });
     }
+    if (u.pathname === "/served") {
+      const at = Number(u.searchParams.get("at") || 0);
+      if (!(at > 0)) return json({ error: "at required" }, 400);
+      await this.state.storage.put("at", at);
+      return json({ ok: true, at });
+    }
     return json({ error: "not found" }, 404);
   }
 }
@@ -172,7 +180,7 @@ async function lockCall(env, op, arg) {
   if (!env.WAKE_LOCK) return null;
   try {
     const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName("wake"));
-    const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : `before=${Number(arg) || 0}`;
+    const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg) || 0}` : `before=${Number(arg) || 0}`;
     const r = await stub.fetch(`https://wake-lock/${op}?${q}`, { method: "POST" });
     return await r.json();
   } catch {
@@ -443,7 +451,11 @@ async function handleRegister(request, env) {
     }
   }
   await env.STATE.delete("waking");
-  await lockCall(env, "release", 0);
+  // Keep the wake mark, stamped with this runner's time (was: released). Live 2026-12-01 (runs 47 + 48, 35 s apart;
+  // earlier 37 + 38): releasing here let another Worker instance whose cache still said "no runner" (15 s) start a
+  // spare run right after this one registered. The mark is freed when this runner is reported dead (forgetRunner
+  // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
+  await lockCall(env, "served", runner.at);
   wakeMemAt = 0;
   mem = { runner, at: Date.now() };
   return json({ ok: true, tools_saved: toolsSaved });
@@ -474,6 +486,8 @@ async function handleUnregister(request, env) {
   if (r && (!b.run_id || String(b.run_id) === String(r.run_id))) {
     await env.STATE.delete("runner");
     mem = { runner: null, at: Date.now() };
+    // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
+    await lockCall(env, "release", Number(r.at) || 0);
     return json({ ok: true, unregistered: true });
   }
   if (mem.runner && b.run_id && String(mem.runner.run_id) === String(b.run_id)) mem = { runner: undefined, at: 0 };
