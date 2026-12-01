@@ -12,8 +12,9 @@ import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
+import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.8.1";
+export const SERVER_VERSION = "0.8.2";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -118,7 +119,10 @@ export function makeCallOfficial(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null }) {
   const names = addExtraTools();
-  const tools = { ...makeTools({ gh, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
+  // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
+  // file-tools sets modes itself, so it gets the plain client.
+  const ghKeepMode = withModePreserve(gh);
+  const tools = { ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode }), ...makeFileTools({ gh }) };
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
