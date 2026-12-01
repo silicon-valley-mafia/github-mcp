@@ -390,12 +390,25 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const list = a.workflow ? `${base}/workflows/${encodeURIComponent(String(a.workflow))}/runs` : `${base}/runs`;
 
       // All runs, newest first (GitHub's order). Capped so one call stays bounded.
+      // exclude_pull_requests: GitHub otherwise works out linked PRs for every run, which makes big pages answer 502.
+      // 50 per page and up to 3 tries on 5xx (seen live on a fork with ~200 runs).
+      const PER = 50;
+      const getPage = async (page) => {
+        for (let t = 0; ; t++) {
+          try {
+            return await gh("GET", `${list}?per_page=${PER}&page=${page}&exclude_pull_requests=true`);
+          } catch (e) {
+            if (!(e.status >= 500) || t >= 2) throw e;
+            await sleep(2000 * (t + 1));
+          }
+        }
+      };
       const runs = [];
-      for (let page = 1; page <= 30; page++) {
-        const r = await gh("GET", `${list}?per_page=100&page=${page}`);
+      for (let page = 1; page <= 60; page++) {
+        const r = await getPage(page);
         const batch = (r.data && r.data.workflow_runs) || [];
         runs.push(...batch);
-        if (batch.length < 100) break;
+        if (batch.length < PER) break;
       }
       runs.sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)) || y.id - x.id);
       const kept = runs.slice(0, keep);
