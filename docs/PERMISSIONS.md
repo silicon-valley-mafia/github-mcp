@@ -48,3 +48,11 @@ Dependabot alerts RW, Secret scanning alerts RW, Repository security advisories 
 Account: Gists RW, Starring RW, Projects RW.
 Optional (higher risk, your choice): Administration RW (create / delete repositories, rulesets), Workflows RW (agents
 editing workflow files).
+
+## Extra tools (runner 0.4.0)
+
+- **Administration: Read and write** is now REQUIRED for `update_repository` and `delete_repository` (otherwise they return 403; all other tools still work).
+- **Issues: Read and write** for `issue_dependencies` and `sub_issues`.
+- **Contents: Read and write** for `read_blob`, `grep_repo`, `patch_text`, `delete_branch`, `update_ref`.
+- **Workflows: Read and write** only if `update_ref` moves a branch to commits that change `.github/workflows/`.
+- `ALLOWED_OWNERS` still limits every extra tool. Per-caller, per-tool permission profiles are TODO #76.
