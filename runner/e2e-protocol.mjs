@@ -1,6 +1,7 @@
 // Live dual-era check of this deployment's Worker: speaks MCP 2026-07-28 (no handshake) and the legacy handshake
-// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner and server_info,
-// plus two Origin-check probes (tools/list with a foreign and with the Worker's own Origin header).
+// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner, server_info,
+// list_commits (auto-paging) and list_files (fields), plus two Origin-check probes (tools/list with a foreign and with
+// the Worker's own Origin header).
 // Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
 import { mkdirSync, writeFileSync } from "node:fs";
 
