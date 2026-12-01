@@ -14,7 +14,12 @@ import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.8.7";
+export const SERVER_VERSION = "0.8.8";
+// How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
+export function shutdownMs(env = {}) {
+  const n = Number(env.AUDIT_SHUTDOWN_MS);
+  return Number.isFinite(n) && n >= 1000 && n <= 60000 ? Math.round(n) : 20000;
+}
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -169,7 +174,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
   if (audit.enabled) {
     setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
-    const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]).finally(() => process.exit(0));
+    // Last audit flush on shutdown. 8 s was too short for a full batch to the log repo (several GitHub calls);
+    // run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
+    const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => process.exit(0));
     process.on("SIGTERM", last);
     process.on("SIGINT", last);
   }
