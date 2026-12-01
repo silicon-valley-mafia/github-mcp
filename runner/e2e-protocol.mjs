@@ -1,0 +1,98 @@
+// Live dual-era check of this deployment's Worker: speaks MCP 2026-07-28 (no handshake) and the legacy handshake
+// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner and server_info.
+// Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
+import { mkdirSync, writeFileSync } from "node:fs";
+
+const base = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
+const key = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16)[0];
+if (!base || !key) { console.error("WORKER_URL and MCP_KEY are required"); process.exit(2); }
+
+const V = "2026-07-28";
+const META = { "io.modelcontextprotocol/protocolVersion": V, "io.modelcontextprotocol/clientCapabilities": {},
+  "io.modelcontextprotocol/clientInfo": { name: "e2e-protocol", version: "1" } };
+let nextId = 1;
+async function post(method, params, headers) {
+  const id = nextId++;
+  const r = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }),
+  });
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {
+    const line = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).pop();
+    try { body = line ? JSON.parse(line.slice(5)) : null; } catch {}
+  }
+  return { status: r.status, body };
+}
+const modern = (method, params = {}, name, version = V) => post(method, { ...params, _meta: { ...META, "io.modelcontextprotocol/protocolVersion": version } },
+  { "mcp-protocol-version": version, "mcp-method": method, ...(name ? { "mcp-name": name } : {}) });
+
+const rows = [];
+let failed = 0;
+function check(name, ok, detail = "") {
+  if (!ok) failed++;
+  const line = `${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`;
+  console.log(line);
+  rows.push(`| ${ok ? "PASS" : "**FAIL**"} | ${name} | ${String(detail).replace(/\|/g, "/").slice(0, 160)} |`);
+}
+const SI = "io.modelcontextprotocol/serverInfo";
+
+try {
+  // modern
+  let r = await modern("server/discover");
+  const d = r.body && r.body.result;
+  check("modern: server/discover", r.status === 200 && d && d.resultType === "complete" && Array.isArray(d.supportedVersions) && d.supportedVersions.includes(V) && d.capabilities && d.capabilities.tools,
+    `status ${r.status}, versions ${d && JSON.stringify(d.supportedVersions)}, server ${d && d._meta && JSON.stringify(d._meta[SI])}`);
+  check("modern: discover is cacheable", d && Number.isInteger(d.ttlMs) && d.ttlMs >= 0 && ["public", "private"].includes(d.cacheScope), `ttlMs ${d && d.ttlMs}, scope ${d && d.cacheScope}`);
+
+  r = await modern("tools/list");
+  const l = r.body && r.body.result;
+  check("modern: tools/list", r.status === 200 && l && l.resultType === "complete" && Array.isArray(l.tools) && l.tools.length > 10 && l.cacheScope === "private" && Number.isInteger(l.ttlMs),
+    `status ${r.status}, ${l && l.tools && l.tools.length} tools, ttlMs ${l && l.ttlMs}, scope ${l && l.cacheScope}`);
+
+  r = await modern("tools/call", { name: "wake_runner", arguments: {} }, "wake_runner");
+  check("modern: wake_runner", r.status === 200 && r.body && r.body.result && r.body.result.resultType === "complete", r.body && r.body.result && r.body.result.content && r.body.result.content[0].text);
+
+  for (let t = 0; t < 8; t++) { // the runner may still be starting
+    r = await modern("tools/call", { name: "server_info", arguments: {} }, "server_info");
+    const txt = r.body && r.body.result && r.body.result.content && r.body.result.content[0] && r.body.result.content[0].text;
+    if (!(r.body && r.body.result && r.body.result.isError && /RUNNER_STARTING/.test(String(txt)))) break;
+    await new Promise((s) => setTimeout(s, 15000));
+  }
+  const c = r.body && r.body.result;
+  check("modern: tools/call through the runner", r.status === 200 && c && c.resultType === "complete" && !c.isError && Array.isArray(c.content) && c._meta && c._meta[SI],
+    `status ${r.status}, isError ${c && c.isError}, ${c && c.content && String(c.content[0] && c.content[0].text).slice(0, 60)}`);
+
+  r = await modern("tools/list", {}, undefined, "1900-01-01");
+  check("modern: unsupported version -> 400 / -32022", r.status === 400 && r.body && r.body.error && r.body.error.code === -32022 && r.body.error.data && r.body.error.data.requested === "1900-01-01",
+    `status ${r.status}, supported ${r.body && r.body.error && JSON.stringify(r.body.error.data && r.body.error.data.supported)}`);
+
+  r = await post("tools/list", { _meta: META }, { "mcp-protocol-version": V, "mcp-method": "tools/call" });
+  check("modern: header mismatch -> 400 / -32020", r.status === 400 && r.body && r.body.error && r.body.error.code === -32020, `status ${r.status}`);
+
+  r = await modern("tools/call", { name: "server_info", arguments: {} }, `=?base64?${Buffer.from("server_info").toString("base64")}?=`);
+  check("modern: base64 Mcp-Name accepted", r.status === 200 && r.body && r.body.result && !r.body.result.isError, `status ${r.status}`);
+
+  r = await modern("ping");
+  check("modern: ping -> 404 / -32601", r.status === 404 && r.body && r.body.error && r.body.error.code === -32601, `status ${r.status}`);
+
+  // legacy (unchanged)
+  r = await post("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e-protocol", version: "1" } }, {});
+  const i = r.body && r.body.result;
+  check("legacy: initialize", r.status === 200 && i && i.protocolVersion === "2025-06-18" && i.resultType === undefined, `server ${i && JSON.stringify(i.serverInfo)}`);
+
+  r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" });
+  const ll = r.body && r.body.result;
+  check("legacy: tools/list unchanged", r.status === 200 && ll && Array.isArray(ll.tools) && ll.ttlMs === undefined && ll.resultType === undefined, `${ll && ll.tools && ll.tools.length} tools`);
+
+  r = await post("tools/call", { name: "server_info", arguments: {} }, { "mcp-protocol-version": "2025-06-18" });
+  check("legacy: tools/call", r.status === 200 && r.body && r.body.result && !r.body.result.isError, `status ${r.status}`);
+} catch (e) {
+  check("run", false, e && e.message);
+}
+
+mkdirSync("e2e", { recursive: true });
+writeFileSync("e2e/protocol-result.md", `### custom GitHub MCP - dual-era protocol check\n\n| result | check | detail |\n|---|---|---|\n${rows.join("\n")}\n\n${failed ? `**${failed} failed**` : "All passed."}\n`);
+process.exit(failed ? 1 : 0);
