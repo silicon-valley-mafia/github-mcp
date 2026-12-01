@@ -213,3 +213,17 @@ max 1000). One call instead of many, never unbounded, never silently incomplete:
 - For cursor tools the reply's own `pageInfo` is rewritten to describe the last page added.
 - `all_pages` / `max_items` are removed before the call reaches GitHub's server. `server_info.auto_paging` shows
   usage. Our own `list_files` pages with `offset` / `next_offset` instead.
+
+### Fewer fields per item (runner 0.9.3)
+
+`list_files` and `grep_repo` take **`fields`**: only those keys are kept in every item (`path` is always kept), the
+rest of the reply (counts, paging) is unchanged. An array or a comma string (`"size,mime"`); unknown names are
+refused before anything is read, with the allowed list.
+
+| tool | allowed fields |
+|---|---|
+| `list_files` | `path`, `type`, `size`, `git_blob_sha`, `mime`, `over_1mib` |
+| `grep_repo` | `path`, `line`, `text`, `before`, `after` |
+
+Example: `list_files` with `fields: ["path"]` fits about 4x more entries into one reply. Official GitHub tools that
+have their own `fields` (e.g. `list_commits`, `get_file_contents` for folders, `list_releases`) keep it.
