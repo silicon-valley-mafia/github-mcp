@@ -12,6 +12,15 @@ workers_dev = true
 binding = "STATE"
 id = "__KV_ID__"
 
+# Wake-up lock (Durable Object, SQLite storage: available on the Workers free plan). One object, name "wake".
+[[durable_objects.bindings]]
+name = "WAKE_LOCK"
+class_name = "WakeLock"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WakeLock"]
+
 [vars]
 RUNNER_WORKFLOW = "runner.yml"
 RUNNER_REF = "main"

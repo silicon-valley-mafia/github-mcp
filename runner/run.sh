@@ -82,26 +82,51 @@ done
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] || { tail -c 400 agg.log; die "runner server did not start"; }
 log "servers up"
 
-# 3. Quick Tunnel to our server only (Host header rewritten, otherwise the local server answers 403)
-./bin/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$AGG_PORT" --http-host-header "127.0.0.1:$AGG_PORT" > cf.log 2>&1 &
-CF_PID=$!
-URL=""
-for i in $(seq 1 60); do URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1 || true); [ -n "$URL" ] && break; sleep 1; done
-[ -n "$URL" ] || die "no tunnel URL"
-echo "::add-mask::$URL"
-for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && break; sleep 1; done
-log "tunnel registered"
-
-# 4. self-test through the tunnel, collecting the full tool list for the Worker's cache
+# 3. Quick Tunnel to our server only (Host header rewritten, otherwise the local server answers 403), then
+# 4. self-test through the tunnel, collecting the full tool list for the Worker's cache.
+#    Quick Tunnels sometimes give no address or never answer: up to TUNNEL_TRIES fresh tunnels before giving up.
+TUNNEL_TRIES=${TUNNEL_TRIES:-3}
 LIST='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+CF_PID=""
+URL=""
 OK=0
-for i in $(seq 1 20); do
-  code=$(curl -sS -o tools.json -w '%{http_code}' -X POST "$URL/mcp" --doh-url https://1.1.1.1/dns-query \
-    -H 'Content-Type: application/json' -H "X-Runner-Key: $RUNNER_KEY" --max-time 60 --data "$LIST" 2>/dev/null || echo 000)
-  if [ "$code" = "200" ] && jq -e '.result.tools | length > 0' tools.json > /dev/null 2>&1; then OK=1; break; fi
-  sleep 3
+code=000
+start_tunnel() {
+  ./bin/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$AGG_PORT" --http-host-header "127.0.0.1:$AGG_PORT" > cf.log 2>&1 &
+  CF_PID=$!
+  URL=""
+  for i in $(seq 1 60); do
+    URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1 || true)
+    [ -n "$URL" ] && break
+    kill -0 "$CF_PID" 2>/dev/null || break
+    sleep 1
+  done
+  [ -n "$URL" ] || return 1
+  echo "::add-mask::$URL"
+  for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && break; sleep 1; done
+  return 0
+}
+self_test() {
+  for i in $(seq 1 "$1"); do
+    code=$(curl -sS -o tools.json -w '%{http_code}' -X POST "$URL/mcp" --doh-url https://1.1.1.1/dns-query \
+      -H 'Content-Type: application/json' -H "X-Runner-Key: $RUNNER_KEY" --max-time 60 --data "$LIST" 2>/dev/null || echo 000)
+    if [ "$code" = "200" ] && jq -e '.result.tools | length > 0' tools.json > /dev/null 2>&1; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+for t in $(seq 1 "$TUNNEL_TRIES"); do
+  if start_tunnel; then
+    log "tunnel registered (try $t/$TUNNEL_TRIES)"
+    if self_test 20; then OK=1; break; fi
+    log "self-test through the tunnel failed (try $t/$TUNNEL_TRIES, last HTTP $code)"
+  else
+    log "no tunnel URL (try $t/$TUNNEL_TRIES)"
+  fi
+  kill "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null
+  [ "$t" -lt "$TUNNEL_TRIES" ] && sleep 5
 done
-[ "$OK" = 1 ] || die "self-test through the tunnel failed (last HTTP $code)"
+[ "$OK" = 1 ] || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
 log "self-test ok: $(jq '.result.tools | length' tools.json) tools"
 log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.hosted // "?"')"
 
