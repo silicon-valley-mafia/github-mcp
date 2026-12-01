@@ -152,7 +152,16 @@ export function shapeObject(out, toolName, cfg, stats) {
     return { _output_trimmed: { note: noteFor({ ...r.info, returned: 0, total: r.info.chars_before }, cfg.maxChars) } };
   }
   const note = noteFor(r.info, cfg.maxChars);
-  return Array.isArray(r.value) ? { items: r.value, _output_trimmed: note } : { ...r.value, _output_trimmed: note };
+  if (Array.isArray(r.value)) return { items: r.value, _output_trimmed: note };
+  const v = { ...r.value, _output_trimmed: note };
+  // Paged replies (list_files: offset / returned / next_offset): keep the paging fields true after a list cut, so
+  // next_offset continues exactly where the trimmed reply stopped.
+  if (r.info.kind === "list" && Number.isInteger(v.offset) && "next_offset" in v) {
+    v.returned = r.info.returned;
+    v.next_offset = v.offset + r.info.returned;
+    if ("truncated_by_limit" in v) v.truncated_by_limit = true;
+  }
+  return v;
 }
 
 // Wrappers used by server.mjs.

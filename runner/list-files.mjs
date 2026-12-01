@@ -1,0 +1,85 @@
+// list_files v2 (runner 0.9.1): replaces the aggregator's list_files (aggregator.mjs stays unchanged).
+//  - offset paging: `offset` (default 0) + `limit` (default 500, max 2000); the reply has `offset` and `next_offset`
+//    (null when nothing is left), so a reply cut by the reply budget (shaping.mjs) can be continued exactly;
+//  - folders are resolved level by level (one small tree per level), then only that sub-tree is listed. Fixes TODO #88:
+//    `recursive:false` said "not found" for any folder below the top level; and a big repo's full recursive tree is no
+//    longer fetched just to list one folder (GitHub truncates recursive trees over 100,000 entries / 7 MB).
+import { checkRepo, checkReadPath, mimeOf } from "./aggregator.mjs";
+
+export const LIST_FILES_TOOL = {
+  name: "list_files",
+  description:
+    "List files under a folder with size, git blob sha, type and an over-1-MiB flag (from the git tree; no content). " +
+    "Pages with offset/limit: the reply's next_offset is the offset for the next call (null = done). " +
+    "Use read_file_any_size with as=\"none\" for a file's SHA-256.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      owner: { type: "string", description: "Repository owner (user or organization), e.g. octocat" },
+      repo: { type: "string", description: "Repository name" },
+      path: { type: "string", description: "Folder (default: repo root)" },
+      ref: { type: "string", description: "Branch, tag or commit (default: default branch)" },
+      recursive: { type: "boolean", description: "Include sub-folders (default true)" },
+      limit: { type: "integer", description: "Max entries returned (default 500, max 2000)" },
+      offset: { type: "integer", description: "Skip this many entries first (default 0); use next_offset from the last reply" },
+    },
+    required: ["owner", "repo"],
+    additionalProperties: false,
+  },
+};
+
+// Puts the v2 definition into the served tool list (in place, so the name keeps its position).
+export function useListFilesV2(customTools) {
+  const i = customTools.findIndex((t) => t.name === "list_files");
+  if (i >= 0) customTools[i] = LIST_FILES_TOOL; else customTools.push(LIST_FILES_TOOL);
+  return customTools;
+}
+
+const toInt = (v, def) => {
+  if (v === undefined || v === null || v === "") return def;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error("limit / offset must be numbers");
+  return Math.trunc(n);
+};
+
+export function makeListFiles({ gh }) {
+  const tree = async (owner, repo, sha, recursive) =>
+    (await gh("GET", `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(sha)}${recursive ? "?recursive=1" : ""}`)).data;
+
+  return async function list_files(a) {
+    checkRepo(a.owner, a.repo);
+    const prefix = String(a.path || "").replace(/^\/+|\/+$/g, "");
+    if (prefix) checkReadPath(prefix);
+    const limit = Math.min(2000, Math.max(1, toInt(a.limit, 500) || 500));
+    const offset = Math.max(0, toInt(a.offset, 0));
+    let ref = a.ref;
+    if (!ref) ref = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data.default_branch;
+    const recursive = a.recursive !== false;
+
+    // Walk to the folder one level at a time.
+    let sha = ref;
+    if (prefix) {
+      let walked = "";
+      for (const seg of prefix.split("/")) {
+        const t = await tree(a.owner, a.repo, sha, false);
+        const e = (t.tree || []).find((x) => x.path === seg);
+        walked = walked ? `${walked}/${seg}` : seg;
+        if (!e) throw new Error(`folder ${walked} not found at ${ref}`);
+        if (e.type !== "tree") throw new Error(`${walked} is a file, not a folder; use read_file_any_size`);
+        sha = e.sha;
+      }
+    }
+    const t = await tree(a.owner, a.repo, sha, recursive);
+    const entries = (t.tree || []).map((e) => (prefix ? { ...e, path: `${prefix}/${e.path}` } : e));
+    const page = entries.slice(offset, offset + limit);
+    const files = page.map((e) => (e.type === "blob"
+      ? { path: e.path, type: e.mode === "120000" ? "symlink" : "file", size: e.size, git_blob_sha: e.sha, mime: mimeOf(e.path), over_1mib: e.size > 1048576 }
+      : { path: e.path, type: e.type === "tree" ? "folder" : e.type }));
+    const end = offset + files.length;
+    return {
+      ref, path: prefix || "/", count: entries.length, offset, returned: files.length,
+      next_offset: end < entries.length ? end : null,
+      truncated_by_limit: end < entries.length, github_tree_truncated: !!t.truncated, files,
+    };
+  };
+}
