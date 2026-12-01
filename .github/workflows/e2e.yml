@@ -29,6 +29,7 @@ jobs:
           url="$GIVEN"
           [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
           echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Run"
         env:
@@ -38,6 +39,12 @@ jobs:
         if: always()
         run: |
           [ -f e2e/result.json ] || exit 0
+          # The file is committed to this PUBLIC repo, where log masking does not apply: remove any Worker / tunnel
+          # host that curl error text may have put into it (e.g. "Could not resolve host: ...").
+          host="${WORKER_URL#https://}"; host="${host%%/*}"
+          [ -z "$host" ] || sed -i "s|${host//./\\.}|<worker-host>|gI" e2e/result.json
+          sed -i -E 's|[A-Za-z0-9.-]+\.workers\.dev|<worker-host>|gI; s|[A-Za-z0-9-]+\.trycloudflare\.com|<tunnel-host>|gI' e2e/result.json
+          if grep -qiE 'workers\.dev|trycloudflare\.com' e2e/result.json || { [ -n "$host" ] && grep -qF "$host" e2e/result.json; }; then echo "host still present after scrub: not saving"; exit 1; fi
           { echo '### custom GitHub MCP e2e'; echo '```json'; cat e2e/result.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           cp e2e/result.json /tmp/result.json
           git fetch origin e2e-test && git checkout -B e2e-test origin/e2e-test
