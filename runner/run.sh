@@ -84,8 +84,17 @@ log "servers up"
 
 # 3. Quick Tunnel to our server only (Host header rewritten, otherwise the local server answers 403), then
 # 4. self-test through the tunnel, collecting the full tool list for the Worker's cache.
-#    Quick Tunnels sometimes give no address or never answer: up to TUNNEL_TRIES fresh tunnels before giving up.
-TUNNEL_TRIES=${TUNNEL_TRIES:-3}
+#    Quick Tunnels sometimes give no address or never answer, especially after several restarts in a few minutes
+#    (TODO #86, seen twice on 2026-12-01: cloudflared exited within ~2 s three times in 13 s). Up to TUNNEL_TRIES
+#    fresh tunnels with growing pauses (5, 10, 20, 30, 45 s ... ~2 min in total) before giving up; each failure
+#    prints cloudflared's own error lines with every address blanked, so the reason is visible in the public log.
+TUNNEL_TRIES=${TUNNEL_TRIES:-6}
+TUNNEL_WAITS=(5 10 20 30 45 60)
+cf_reason() {
+  grep -iE ' (ERR|error|failed)|429|too many|rate' cf.log 2>/dev/null | tail -n 3 \
+    | sed -E 's#https?://[^ ]+#<address>#g; s#[a-z0-9-]+\.trycloudflare\.com#<address>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}#<ip>#g' \
+    | cut -c1-240 | sed 's/^/  cloudflared: /'
+}
 LIST='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 CF_PID=""
 URL=""
@@ -122,9 +131,14 @@ for t in $(seq 1 "$TUNNEL_TRIES"); do
     log "self-test through the tunnel failed (try $t/$TUNNEL_TRIES, last HTTP $code)"
   else
     log "no tunnel URL (try $t/$TUNNEL_TRIES)"
+    cf_reason
   fi
   kill "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null
-  [ "$t" -lt "$TUNNEL_TRIES" ] && sleep 5
+  if [ "$t" -lt "$TUNNEL_TRIES" ]; then
+    w=${TUNNEL_WAITS[$(( t - 1 ))]:-60}
+    log "next tunnel try in ${w}s"
+    sleep "$w"
+  fi
 done
 [ "$OK" = 1 ] || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
 log "self-test ok: $(jq '.result.tools | length' tools.json) tools"
