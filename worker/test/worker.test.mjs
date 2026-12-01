@@ -97,7 +97,7 @@ test("tools/list uses the cached list and always has wake_runner", async () => {
   await env.STATE.put("tools", JSON.stringify({ hash: "x", tools: [{ name: "get_me" }, { name: "write_binary" }] }));
   const r = await worker.fetch(req("/mcp", rpc("tools/list"), auth), env, ctx);
   const names = (await r.json()).result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["get_me", "write_binary", "wake_runner"]);
+  assert.deepEqual(names, ["get_me", "wake_runner", "write_binary"]); // sorted by name since 0.5.1 (stable list for clients that cache it)
 });
 
 test("tools/call with no runner wakes it once and says 'starting'", async () => {
