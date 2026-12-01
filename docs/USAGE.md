@@ -152,6 +152,20 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 `mode`, `keep_latest`, `workflow`, `dry_run` (ticked by default). It calls the tool through the Worker in batches
 until done and writes counts only to the log (the target repository name is masked; this repository is public).
 
+**Weekly (optional):** the same workflow also runs every Sunday at 02:30 UTC. It cleans the repositories listed
+in the repository variable `HOUSEKEEPING_SCHEDULE` (Settings → Secrets and variables → Actions → Variables),
+one per line: `owner/repo [runs|logs_artifacts] [keep_latest] [dry]` — defaults `runs`, `5`, real deletion
+(add `dry` to only report). Blank lines and `#` comments are ignored. Example:
+
+```
+silicon-valley-mafia/github-mcp runs 20
+silicon-valley-mafia/TDrive runs 5
+silicon-valley-mafia/agent-webchat logs_artifacts 10   # keep run records, drop logs
+```
+
+No variable = the weekly run does nothing. An invalid line is reported and skipped; the other lines still run,
+and the run is marked failed so you notice. Weekly deletion needs the full tier, like a manual `dry_run: false`.
+
 ## Changes in runner 0.8.3 – 0.8.5
 
 - `update_ref` and `delete_branch` are **atomic**: GitHub itself checks that the ref is still at the commit that was
