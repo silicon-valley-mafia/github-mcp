@@ -74,7 +74,7 @@ if ! kill -0 "$GMS_PID" 2>/dev/null || ! gms_up; then
   gms_up || { tail -c 400 gms.log; die "official server did not start"; }
 fi
 log "official server toolsets: $GITHUB_TOOLSETS"
-GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/aggregator.mjs > agg.log 2>&1 &
+GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/server.mjs > agg.log 2>&1 &
 for i in $(seq 1 30); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] && break
   sleep 1
