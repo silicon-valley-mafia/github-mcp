@@ -1,0 +1,279 @@
+#!/usr/bin/env node
+// custom GitHub MCP - full tool matrix, acting as an MCP client through this deployment's Worker (no other GitHub
+// connection involved, so every result is about THIS server). Works ONLY in the throwaway repository given in
+// E2E_REPO (default: mcp-tool-sandbox, same owner as this repository); never touches another repository except a
+// temporary "<E2E_REPO>-tmp-<id>" it creates and deletes itself (delete_repository test).
+// Result per tool: PASS, FAIL, LIMITED (the call reached GitHub but the account/plan/token or GitHub's search index
+// can't do it here, e.g. 403 Administration, not indexed yet) or SKIP. Prints JSON + Markdown; no secrets, no file
+// contents. Needs: WORKER_URL, MCP_KEY, GITHUB_REPOSITORY_OWNER (or E2E_OWNER).
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
+const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
+const O = process.env.E2E_OWNER || process.env.GITHUB_REPOSITORY_OWNER;
+const R = process.env.E2E_REPO || "mcp-tool-sandbox";
+const RUN = String(process.env.GITHUB_RUN_ID || Date.now()).slice(-8);
+const B = `e2e/${RUN}`;
+if (!W || !KEY || !O) { console.error("WORKER_URL, MCP_KEY and GITHUB_REPOSITORY_OWNER (or E2E_OWNER) are required"); process.exit(2); }
+
+const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const gitBlobSha = (b) => crypto.createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${b.length}\0`), b])).digest("hex");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let id = 0;
+
+async function rpc(method, params) {
+  const res = await fetch(`${W}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", authorization: ["Bearer", KEY].join(" ") },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+    signal: AbortSignal.timeout(170000),
+  });
+  const text = await res.text();
+  const data = text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).pop() || text;
+  try { return JSON.parse(data); } catch { return { error: { message: `http ${res.status}: ${text.slice(0, 200)}` } }; }
+}
+
+class ToolError extends Error {}
+// call(name, args) -> parsed JSON (or raw text); throws ToolError with the tool's message on isError.
+async function call(name, args = {}) {
+  const r = await rpc("tools/call", { name, arguments: args });
+  if (r.error) throw new ToolError(r.error.message);
+  const text = (r.result?.content || []).map((c) => c.text || "").join("\n");
+  if (r.result?.isError) throw new ToolError(text.slice(0, 400));
+  callLog.push({ tool: name, bytes: Buffer.byteLength(text) });
+  try { return JSON.parse(text); } catch { return text; }
+}
+const callLog = [];
+
+const results = {};
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)/i;
+async function t(tool, fn, { soft = false, label = tool } = {}) {
+  const t0 = Date.now();
+  try {
+    const note = await fn();
+    results[label] = { tool, status: "PASS", ms: Date.now() - t0, note: note ? String(note).slice(0, 160) : undefined };
+  } catch (e) {
+    const msg = String(e && e.message || e).replace(/\s+/g, " ").slice(0, 240);
+    results[label] = { tool, status: soft && LIMIT_RE.test(msg) ? "LIMITED" : "FAIL", ms: Date.now() - t0, note: msg };
+  }
+}
+const ok = (cond, msg) => { if (!cond) throw new Error(msg); };
+const arr = (x) => Array.isArray(x) ? x : (x?.items || x?.issues || x?.pull_requests || x?.labels || x?.workflow_runs || x?.workflows || x?.files || x?.tree || []);
+
+async function main() {
+  const t0 = Date.now();
+  const meta = { started_utc: new Date().toISOString(), owner: O, repo: R, branch: B };
+  const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e-tools", version: "1" } });
+  meta.server = init.result?.serverInfo;
+
+  // Wake the runner (retry like an agent).
+  for (let i = 0; i < 24; i++) {
+    try { const me = await call("get_me"); meta.login = me.login; break; } catch (e) {
+      if (!/starting/i.test(e.message)) throw e;
+      await sleep(15000);
+    }
+  }
+  meta.seconds_until_runner = Math.round((Date.now() - t0) / 1000);
+  const list = await rpc("tools/list", {});
+  const all = (list.result?.tools || []).map((x) => x.name).sort();
+  meta.tools_listed = all.length;
+  const has = (n) => all.includes(n);
+
+  // ---------------- context / users ----------------
+  await t("get_me", async () => (await call("get_me")).login);
+  await t("get_teams", async () => { await call("get_teams"); }, { soft: true });
+  await t("search_users", async () => { const r = await call("search_users", { query: O }); ok(JSON.stringify(r).includes(O), "own login not found"); });
+  await t("github_support_docs_search", async () => { const r = await call("github_support_docs_search", { query: "How do I delete a branch?" }); ok(String(r).length > 50, "empty"); });
+  await t("list_copilot_spaces", async () => { await call("list_copilot_spaces"); }, { soft: true });
+
+  // ---------------- repos / files ----------------
+  const main0 = arr(await call("list_branches", { owner: O, repo: R })).find((b) => b.name === "main");
+  ok(main0, `${O}/${R} has no main branch (create the sandbox repo first)`);
+  await t("create_branch", async () => { await call("create_branch", { owner: O, repo: R, branch: B, from_branch: "main" }); });
+  await t("list_branches", async () => { ok(arr(await call("list_branches", { owner: O, repo: R, perPage: 100 })).some((b) => b.name === B), "new branch missing"); });
+  let f1sha;
+  await t("create_or_update_file", async () => {
+    const r = await call("create_or_update_file", { owner: O, repo: R, branch: B, path: `x/${RUN}/a.txt`, content: "alpha v1\n", message: "e2e: create" });
+    f1sha = r.content?.sha;
+    const u = await call("create_or_update_file", { owner: O, repo: R, branch: B, path: `x/${RUN}/a.txt`, content: "alpha v2\n", message: "e2e: update", sha: f1sha });
+    ok(u.content?.sha && u.content.sha !== f1sha, "update gave no new sha");
+    return "create + update";
+  });
+  await t("get_file_contents", async () => {
+    const r = await call("get_file_contents", { owner: O, repo: R, path: `x/${RUN}/a.txt`, ref: `refs/heads/${B}` });
+    ok(JSON.stringify(r).includes("alpha v2") || String(r).includes("alpha v2"), "content mismatch");
+  });
+  await t("push_files", async () => { await call("push_files", { owner: O, repo: R, branch: B, message: "e2e: push 2", files: [{ path: `x/${RUN}/p1.md`, content: "# p1\n" }, { path: `x/${RUN}/p2.md`, content: "# p2\n" }] }); });
+  await t("delete_file", async () => { await call("delete_file", { owner: O, repo: R, branch: B, path: `x/${RUN}/p2.md`, message: "e2e: delete" }); });
+  let headSha;
+  await t("list_commits", async () => { const c = arr(await call("list_commits", { owner: O, repo: R, sha: B, perPage: 5 })); headSha = c[0]?.sha; ok(c.length >= 3, `only ${c.length} commits`); });
+  await t("get_commit", async () => { const c = await call("get_commit", { owner: O, repo: R, sha: headSha || B }); ok(c.sha || c.commit, "no commit"); });
+  await t("get_repository_tree", async () => { const r = await call("get_repository_tree", { owner: O, repo: R, tree_sha: B, recursive: true }); ok(JSON.stringify(r).includes(`x/${RUN}/a.txt`), "file not in tree"); });
+  await t("search_repositories", async () => { const r = await call("search_repositories", { query: `repo:${O}/${R}` }); ok(JSON.stringify(r).includes(R), "repo not found"); }, { soft: true });
+  await t("search_code", async () => { await call("search_code", { query: `alpha repo:${O}/${R}` }); return "called (private repos are often not indexed)"; }, { soft: true });
+  await t("search_commits", async () => { await call("search_commits", { query: `repo:${O}/${R} e2e` }); }, { soft: true });
+  await t("list_tags", async () => { await call("list_tags", { owner: O, repo: R }); });
+  await t("list_releases", async () => { await call("list_releases", { owner: O, repo: R }); });
+  await t("get_latest_release", async () => { try { await call("get_latest_release", { owner: O, repo: R }); } catch (e) { ok(/404|not found|no release/i.test(e.message), e.message); return "no releases (404, expected)"; } });
+
+  // ---------------- custom: exact bytes ----------------
+  const bin = Buffer.concat([crypto.randomBytes(2000), Buffer.from([0, 13, 10, 0, 255])]);
+  await t("write_binary", async () => { const r = await call("write_binary", { owner: O, repo: R, branch: B, path: `x/${RUN}/b.bin`, message: "e2e: binary", content_base64: bin.toString("base64"), expected_sha256: sha256(bin) }); ok(r.sha256_match, "sha mismatch"); });
+  await t("read_file_any_size", async () => { const r = await call("read_file_any_size", { owner: O, repo: R, path: `x/${RUN}/b.bin`, ref: B, as: "base64" }); ok(sha256(Buffer.from(r.content_base64, "base64")) === sha256(bin), "bytes differ"); });
+  await t("upload_chunk+commit_files", async () => {
+    const a = Buffer.from("part one\n"), b2 = Buffer.from("part two\n");
+    const u0 = await call("upload_chunk", { seq: 0, data_base64: a.toString("base64") });
+    await call("upload_chunk", { seq: 1, upload_id: u0.upload_id, data_base64: b2.toString("base64") });
+    const r = await call("commit_files", { owner: O, repo: R, branch: B, message: "e2e: commit_files", files: [{ path: `x/${RUN}/chunked.txt`, upload_id: u0.upload_id }, { path: `x/${RUN}/log.md`, text: "line 1" }, { path: `x/${RUN}/never.txt`, delete: true }] });
+    ok(r.files[`x/${RUN}/chunked.txt`].sha256 === sha256(Buffer.concat([a, b2])), "chunked bytes differ");
+    ok((r.not_found || []).includes(`x/${RUN}/never.txt`), "missing delete not reported");
+  }, { label: "upload_chunk + commit_files" });
+  await t("append_text", async () => { const r = await call("append_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: append", text: "line 2" }); ok(r.bytes_after === 13, `bytes_after ${r.bytes_after}`); });
+  await t("list_files", async () => { const r = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}` }); ok(r.count >= 4, `count ${r.count}`); });
+  await t("guard: workflow path", async () => { try { await call("commit_files", { owner: O, repo: R, branch: B, message: "x", files: [{ path: ".github/workflows/x.yml", text: "on: push" }] }); } catch (e) { ok(/refused/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: workflow path" });
+  await t("guard: owner", async () => { try { await call("read_file_any_size", { owner: "octocat", repo: "Hello-World", path: "README", as: "none" }); } catch (e) { ok(/not allowed/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: owner" });
+
+  // ---------------- custom: 0.4.0 / 0.5.0 ----------------
+  const logBuf = Buffer.from("line 1\nline 2");
+  await t("read_blob", async () => { const r = await call("read_blob", { owner: O, repo: R, blob_sha: gitBlobSha(bin), as: "none" }); ok(r.matches_sha && r.size === bin.length, "blob mismatch"); });
+  await t("patch_text", async () => { const r = await call("patch_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: patch", edits: [{ old: "line 2", new: "line two" }] }); ok(r.written, "not written"); });
+  await t("grep_repo", async () => { const r = await call("grep_repo", { owner: O, repo: R, ref: B, pattern: "line two", path_prefix: `x/${RUN}/` }); ok(JSON.stringify(r).includes("log.md"), "no match"); });
+  await t("copy_path", async () => { const r = await call("copy_path", { owner: O, repo: R, branch: B, message: "e2e: copy", items: [{ from: `x/${RUN}/b.bin`, to: `x/${RUN}/copy/b.bin` }] }); ok(r.written && r.files[0].blob_sha === gitBlobSha(bin), "copy wrong"); });
+  await t("concat_parts", async () => {
+    const p1 = crypto.randomBytes(500), p2 = crypto.randomBytes(700);
+    await call("write_binary", { owner: O, repo: R, branch: B, path: `x/${RUN}/j.001`, message: "e2e: part 1", content_base64: p1.toString("base64") });
+    await call("write_binary", { owner: O, repo: R, branch: B, path: `x/${RUN}/j.002`, message: "e2e: part 2", content_base64: p2.toString("base64") });
+    const whole = Buffer.concat([p1, p2]);
+    const r = await call("concat_parts", { owner: O, repo: R, branch: B, message: "e2e: join", parts: [`x/${RUN}/j.001`, `x/${RUN}/j.002`], target: `x/${RUN}/j.bin`, expected_sha256: sha256(whole), delete_parts: true });
+    ok(r.sha256 === sha256(whole) && r.parts_deleted, "join wrong");
+  });
+  await t("read_file_padded", async () => { const r = await call("read_file_padded", { owner: O, repo: R, path: `x/${RUN}/b.bin`, ref: B }); ok(sha256(Buffer.from(r.content_base64, "base64")) === sha256(bin), "bytes differ"); ok(callLog.at(-1).bytes >= 60000, `result only ${callLog.at(-1).bytes} B`); });
+  await t("update_ref", async () => {
+    await call("update_ref", { owner: O, repo: R, ref: `heads/${B}-ref`, sha: main0.commit?.sha || main0.sha, create_if_missing: true });
+    let refused = false;
+    try { await call("update_ref", { owner: O, repo: R, ref: `heads/${B}-ref`, sha: headSha || main0.sha }); } catch (e) { refused = /fast-forward/i.test(e.message); }
+    return refused ? "created; non-ff refused" : "created; ff move allowed";
+  });
+  await t("delete_branch", async () => {
+    let refusedDefault = false;
+    try { await call("delete_branch", { owner: O, repo: R, branch: "main" }); } catch (e) { refusedDefault = /default branch/i.test(e.message); }
+    ok(refusedDefault, "default branch NOT refused");
+    const r = await call("delete_branch", { owner: O, repo: R, branch: `${B}-ref` });
+    ok(r.deleted, "not deleted");
+  });
+  await t("update_repository", async () => { await call("update_repository", { owner: O, repo: R, description: `THROWAWAY test repo for the custom GitHub MCP tools (e2e ${RUN}). Safe to wipe.` }); }, { soft: true });
+  await t("delete_repository", async () => {
+    let refused = false;
+    try { await call("delete_repository", { owner: O, repo: R, confirm: "wrong" }); } catch (e) { refused = /confirm/i.test(e.message); }
+    ok(refused, "wrong confirm NOT refused");
+    if (!has("create_repository")) return "confirm guard ok; create_repository missing, real delete skipped";
+    const tmp = `${R}-tmp-${RUN}`;
+    await call("create_repository", { name: tmp, private: true, autoInit: true, description: "temporary, deleted by e2e" });
+    await call("delete_repository", { owner: O, repo: tmp, confirm: `${O}/${tmp}` });
+    return "created + deleted temp repo";
+  }, { soft: true });
+
+  // ---------------- issues / labels ----------------
+  let i1, i2;
+  await t("label_write", async () => { await call("label_write", { method: "create", owner: O, repo: R, name: `e2e-${RUN}`, color: "0e8a16", description: "e2e" }); await call("label_write", { method: "update", owner: O, repo: R, name: `e2e-${RUN}`, description: "e2e updated" }); });
+  await t("get_label", async () => { const r = await call("get_label", { owner: O, repo: R, name: `e2e-${RUN}` }); ok(JSON.stringify(r).includes(`e2e-${RUN}`), "label missing"); });
+  await t("list_label", async () => { await call("list_label", { owner: O, repo: R }); });
+  await t("issue_write", async () => {
+    const a = await call("issue_write", { method: "create", owner: O, repo: R, title: `e2e ${RUN} parent`, body: "e2e parent", labels: [`e2e-${RUN}`] });
+    const b = await call("issue_write", { method: "create", owner: O, repo: R, title: `e2e ${RUN} child`, body: "e2e child" });
+    i1 = a.number ?? Number(String(a.url || "").split("/").pop()); i2 = b.number ?? Number(String(b.url || "").split("/").pop());
+    ok(i1 && i2, `no issue numbers (${JSON.stringify(a).slice(0, 120)})`);
+    await call("issue_write", { method: "update", owner: O, repo: R, issue_number: i2, body: "e2e child (updated)" });
+    return `#${i1}, #${i2}; no form`;
+  });
+  let commentId;
+  await t("add_issue_comment", async () => { const r = await call("add_issue_comment", { owner: O, repo: R, issue_number: i1, body: "e2e comment" }); commentId = r.id || Number(String(r.url || "").split("-").pop()); });
+  await t("update_issue_comment", async () => { ok(commentId, "no comment id"); await call("update_issue_comment", { owner: O, repo: R, comment_id: commentId, body: "e2e comment (edited)" }); });
+  await t("issue_read", async () => { for (const m of ["get", "get_comments", "get_labels", "get_sub_issues"]) await call("issue_read", { method: m, owner: O, repo: R, issue_number: i1 }); return "get, comments, labels, sub_issues"; });
+  await t("list_issues", async () => { await call("list_issues", { owner: O, repo: R, state: "OPEN" }); });
+  await t("search_issues", async () => { await call("search_issues", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
+  await t("list_issue_types", async () => { await call("list_issue_types", { owner: O }); }, { soft: true });
+  await t("sub_issue_write", async () => {
+    const child = await call("issue_read", { method: "get", owner: O, repo: R, issue_number: i2 });
+    await call("sub_issue_write", { method: "add", owner: O, repo: R, issue_number: i1, sub_issue_id: child.id });
+    await call("sub_issue_write", { method: "remove", owner: O, repo: R, issue_number: i1, sub_issue_id: child.id });
+  });
+  await t("sub_issues", async () => {
+    await call("sub_issues", { owner: O, repo: R, issue_number: i1, action: "add", sub_issue_number: i2 });
+    const r = await call("sub_issues", { owner: O, repo: R, issue_number: i1, action: "list" });
+    const bytes = callLog.at(-1).bytes;
+    await call("sub_issues", { owner: O, repo: R, issue_number: i1, action: "remove", sub_issue_number: i2 });
+    ok(bytes < 2000, `list output ${bytes} B for 1 child (not lean)`);
+    return `list = ${bytes} B for 1 child`;
+  });
+  await t("issue_dependencies", async () => {
+    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "add", blocking_issue_number: i2 });
+    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "list_blocked_by" });
+    const bytes = callLog.at(-1).bytes;
+    await call("issue_dependencies", { owner: O, repo: R, issue_number: i1, action: "remove", blocking_issue_number: i2 });
+    ok(bytes < 2000, `list output ${bytes} B for 1 link (not lean)`);
+    return `list = ${bytes} B for 1 link`;
+  });
+
+  // ---------------- pull requests ----------------
+  let pr;
+  await t("create_pull_request", async () => { const r = await call("create_pull_request", { owner: O, repo: R, title: `e2e ${RUN}`, head: B, base: "main", body: "e2e test PR" }); pr = r.number ?? Number(String(r.url || r.html_url || "").split("/").pop()); ok(pr, `no PR number (${JSON.stringify(r).slice(0, 120)})`); return `#${pr}; no form`; });
+  await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments", "get_check_runs"]; const bad = []; for (const x of m) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); } catch (e) { bad.push(`${x}: ${e.message.slice(0, 60)}`); } } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
+  await t("update_pull_request", async () => { await call("update_pull_request", { owner: O, repo: R, pullNumber: pr, title: `e2e ${RUN} (edited)` }); });
+  await t("list_pull_requests", async () => { await call("list_pull_requests", { owner: O, repo: R, state: "open" }); });
+  await t("search_pull_requests", async () => { await call("search_pull_requests", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
+  await t("pull_request_review_write", async () => {
+    await call("pull_request_review_write", { method: "create", owner: O, repo: R, pullNumber: pr });
+    await call("add_comment_to_pending_review", { owner: O, repo: R, pullNumber: pr, path: `x/${RUN}/p1.md`, body: "e2e line comment", line: 1, side: "RIGHT", subjectType: "LINE" });
+    await call("pull_request_review_write", { method: "submit_pending", owner: O, repo: R, pullNumber: pr, event: "COMMENT", body: "e2e review" });
+    return "pending -> line comment -> submitted";
+  }, { label: "pull_request_review_write + add_comment_to_pending_review" });
+  await t("update_pull_request_branch", async () => { try { await call("update_pull_request_branch", { owner: O, repo: R, pullNumber: pr }); } catch (e) { ok(/up.to.date|422|no new commits/i.test(e.message), e.message); return "already up to date"; } });
+  await t("merge_pull_request", async () => { await call("merge_pull_request", { owner: O, repo: R, pullNumber: pr, merge_method: "squash" }); });
+
+  // ---------------- actions (read-only, this repo's own runs are not touched) ----------------
+  await t("actions_list", async () => { await call("actions_list", { method: "list_workflows", owner: O, repo: R }); });
+  await t("actions_get", async () => { try { await call("actions_get", { method: "get_workflow", owner: O, repo: R, resource_id: "none.yml" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 for a missing workflow (expected)"; } });
+
+  // ---------------- security / misc (often limited on a personal private repo) ----------------
+  await t("run_secret_scanning", async () => { await call("run_secret_scanning", { owner: O, repo: R, files: ["hello world, nothing secret here"] }); }, { soft: true });
+  await t("list_dependabot_alerts", async () => { await call("list_dependabot_alerts", { owner: O, repo: R }); }, { soft: true });
+  await t("list_secret_scanning_alerts", async () => { await call("list_secret_scanning_alerts", { owner: O, repo: R }); }, { soft: true });
+  await t("list_code_scanning_alerts", async () => { await call("list_code_scanning_alerts", { owner: O, repo: R }); }, { soft: true });
+  await t("list_global_security_advisories", async () => { await call("list_global_security_advisories", { ecosystem: "npm", severity: "critical" }); }, { soft: true });
+  await t("list_notifications", async () => { await call("list_notifications", { perPage: 1 }); }, { soft: true });
+  await t("list_starred_repositories", async () => { await call("list_starred_repositories", { perPage: 1 }); });
+  await t("projects_list", async () => { await call("projects_list", { method: "list_projects", owner: O, perPage: 1 }); }, { soft: true });
+  await t("list_discussion_categories", async () => { await call("list_discussion_categories", { owner: O, repo: R }); }, { soft: true });
+
+  // ---------------- clean-up (issues closed, label deleted, test branch deleted) ----------------
+  const cleanup = [];
+  for (const n of [i1, i2].filter(Boolean)) { try { await call("issue_write", { method: "update", owner: O, repo: R, issue_number: n, state: "closed" }); cleanup.push(`closed #${n}`); } catch (e) { cleanup.push(`close #${n} failed`); } }
+  try { await call("label_write", { method: "delete", owner: O, repo: R, name: `e2e-${RUN}` }); cleanup.push("label deleted"); } catch { cleanup.push("label delete failed"); }
+  try { await call("delete_branch", { owner: O, repo: R, branch: B }); cleanup.push("branch deleted"); } catch (e) { cleanup.push(/not found/i.test(e.message) ? "branch already gone" : "branch delete failed"); }
+
+  // ---------------- report ----------------
+  const tested = new Set(Object.values(results).flatMap((r) => [r.tool, ...String(r.tool).split(/\s*\+\s*/)]));
+  for (const c of callLog) tested.add(c.tool);
+  const untested = all.filter((n) => !tested.has(n));
+  const counts = {};
+  for (const r of Object.values(results)) counts[r.status] = (counts[r.status] || 0) + 1;
+  const out = {
+    ...meta, total_seconds: Math.round((Date.now() - t0) / 1000), counts,
+    tools_called: [...tested].filter((n) => all.includes(n)).length, untested_count: untested.length, untested,
+    biggest_results: [...callLog].sort((a, b) => b.bytes - a.bytes).slice(0, 5), cleanup, results,
+  };
+  fs.mkdirSync("e2e", { recursive: true });
+  fs.writeFileSync("e2e/tools-result.json", JSON.stringify(out, null, 1));
+  const md = [`### custom GitHub MCP - tool matrix (${meta.repo}, run ${RUN})`, "",
+    `Tools listed: ${all.length} · called: ${out.tools_called} · ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ")} · ${out.total_seconds} s`, "",
+    "| test | status | ms | note |", "|---|---|---|---|",
+    ...Object.entries(results).map(([k, r]) => `| ${k} | ${r.status} | ${r.ms} | ${(r.note || "").replace(/\|/g, "/")} |`), "",
+    `Not called (${untested.length}): ${untested.join(", ") || "none"}`, "", `Clean-up: ${cleanup.join(", ")}`];
+  fs.writeFileSync("e2e/tools-result.md", md.join("\n") + "\n");
+  console.log(md.join("\n"));
+  if (counts.FAIL) process.exitCode = 1;
+}
+
+main().catch((e) => { console.error("e2e-tools crashed:", e.message); process.exit(3); });

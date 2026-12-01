@@ -1,0 +1,46 @@
+name: "custom GitHub MCP - tool matrix"
+# Calls EVERY tool of this deployment through its Worker (as an MCP client), only in the throwaway repository
+# (input "repo", default mcp-tool-sandbox, same owner). Result per tool (PASS / FAIL / LIMITED / SKIP) goes to the
+# run summary and the log; no secrets, no file contents. Never writes to this repository.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Throwaway repository (same owner) the tests may write to"
+        default: "mcp-tool-sandbox"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-tool-matrix
+  cancel-in-progress: false
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: custom-github-mcp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Run the tool matrix"
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          E2E_REPO: ${{ inputs.repo }}
+        run: node runner/e2e-tools.mjs
+      - name: "Summary"
+        if: always()
+        run: |
+          [ -f e2e/tools-result.md ] && cat e2e/tools-result.md >> "$GITHUB_STEP_SUMMARY" || true
+          [ -f e2e/tools-result.json ] && { echo '```json'; cat e2e/tools-result.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
