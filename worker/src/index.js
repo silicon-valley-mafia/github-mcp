@@ -11,7 +11,7 @@
 
 export const VERSION = "0.4.0";
 import { handleAdmin } from "./admin.js";
-import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk } from "./profiles.js";
+import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TUNNEL_RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const DEAD_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524, 530]);
@@ -21,7 +21,7 @@ const WAKE_DEDUP_MS = 180000;
 const enc = new TextEncoder();
 let mem = { runner: undefined, at: 0 };
 
-export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; }
+export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; auditQueue = []; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -59,6 +59,51 @@ async function connectionProfile(env, key) {
   if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
   return { id, profile: profileFor(data, id, env) };
+}
+
+// ---------- audit events (TODO #76 Part B) ----------
+// The Worker never writes the log itself (KV allows ~1,000 writes/day). Events travel to the runner: allowed calls in
+// the X-Audit header of the forwarded call, refused calls by POST /audit when a runner is up, else on the next
+// forwarded call. Best effort: a Worker instance that is recycled loses its unsent refusals. AUDIT=off stops events.
+let auditQueue = [];
+export function _auditQueue() { return auditQueue; }
+const clip = (v, n) => (v === undefined || v === null || v === "" ? undefined : String(v).slice(0, n));
+export function auditEvent(connId, tool, args, decision, code) {
+  const a = args && typeof args === "object" ? args : {};
+  const firstFile = Array.isArray(a.files) && a.files[0] && typeof a.files[0] === "object" ? a.files[0].path : undefined;
+  let effect;
+  try { effect = effectOf(tool, a); } catch { effect = undefined; }
+  return {
+    at: new Date().toISOString(), conn: connId, tool: clip(tool, 80), effect, decision, code: clip(code, 40),
+    repo: a.owner && a.repo ? clip(`${a.owner}/${a.repo}`, 140) : undefined,
+    branch: clip(a.branch || a.ref || a.head, 120), path: clip(a.path || firstFile, 200),
+  };
+}
+const auditOn = (env) => String(env.AUDIT || "on").toLowerCase() !== "off";
+function queueAudit(ev) {
+  auditQueue.push(ev);
+  if (auditQueue.length > 200) auditQueue = auditQueue.slice(-200);
+}
+function auditHeader(events) {
+  let list = events.slice(-40);
+  let v = btoa(unescape(encodeURIComponent(JSON.stringify(list)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  while (v.length > 12000 && list.length > 1) {
+    list = list.slice(Math.ceil(list.length / 2));
+    v = btoa(unescape(encodeURIComponent(JSON.stringify(list)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  return v;
+}
+async function sendQueuedAudit(env, runner) {
+  if (!auditQueue.length || !runner) return;
+  const events = auditQueue;
+  auditQueue = [];
+  try {
+    const r = await fetch(`${runner.url}/audit`, {
+      method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
+      body: JSON.stringify({ events }), signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) throw new Error(String(r.status));
+  } catch { auditQueue = [...events, ...auditQueue].slice(-200); }
 }
 
 async function runnerKeyOk(request, env) {
@@ -194,7 +239,7 @@ const WAKE_TOOL = {
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
-async function forward(env, runner, bodyText, protocol) {
+async function forward(env, runner, bodyText, protocol, extra = {}) {
   return fetch(`${runner.url}/mcp`, {
     method: "POST",
     headers: {
@@ -202,6 +247,7 @@ async function forward(env, runner, bodyText, protocol) {
       accept: "application/json, text/event-stream",
       "x-runner-key": env.RUNNER_KEY,
       "mcp-protocol-version": protocol || "2025-06-18",
+      ...extra,
     },
     body: bodyText,
     signal: AbortSignal.timeout(Number(env.FORWARD_TIMEOUT_MS ?? 110000)),
@@ -255,8 +301,15 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call" && conn) {
     const name = params && params.name;
     const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
+    const refuse = (code) => {
+      if (!auditOn(env)) return;
+      queueAudit(auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code));
+      ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+    };
+    if (!verdict.ok) refuse(verdict.code);
     if (!verdict.ok) return toolText(id, `PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason} Nothing was read or changed.`, true);
     if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
+      refuse("rate_limited");
       return toolText(id, `RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
   }
@@ -277,13 +330,22 @@ async function handleMcp(request, env, ctx) {
     runner = await waitForRunner(env);
     if (!runner) return method === "tools/call" ? toolText(id, STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
   }
+  let auditExtra = {};
+  let sent = [];
+  if (method === "tools/call" && params && auditOn(env)) {
+    const cid = conn ? conn.id : await keyId(clientKey);
+    sent = [...auditQueue, auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off")];
+    auditQueue = [];
+    auditExtra = { "x-audit": auditHeader(sent) };
+  }
   let res;
   try {
-    res = await forward(env, runner, bodyText, protocol);
+    res = await forward(env, runner, bodyText, protocol, auditExtra);
   } catch (e) {
     res = null;
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
+    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200); // keep earlier refusals
     await forgetRunner(env, runner);
     const w = await wake(env);
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
@@ -345,7 +407,7 @@ async function handleHealth(env) {
     runner: r ? "up" : (w ? "starting" : "sleeping"),
     runner_since: r ? new Date(r.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off" },
   });
 }
 

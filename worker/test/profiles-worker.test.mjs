@@ -56,10 +56,18 @@ test("a key added later is read-only: sees and runs only reads, writes are refus
   const denied = await rpc(env, KEY_NEW, "tools/call", { name: "commit_files", arguments: { owner: "o", repo: "r", branch: "main", files: [] } });
   assert.equal(denied.result.isError, true);
   assert.match(denied.result.content[0].text, /^PERMISSION_DENIED \(tier_too_low/);
-  assert.equal(forwarded.length, 0, "refused calls must not reach the runner");
+  await new Promise((r) => setTimeout(r, 5));
+  const mcp = () => forwarded.filter((f) => f.url.endsWith("/mcp"));
+  assert.equal(mcp().length, 0, "refused calls must not reach the runner's tools");
+  const audits = forwarded.filter((f) => f.url.endsWith("/audit"));
+  assert.equal(audits.length, 1, "the refusal is reported to the runner's audit endpoint");
+  const ev = JSON.parse(audits[0].body).events[0];
+  assert.equal(ev.decision, "deny");
+  assert.equal(ev.code, "tier_too_low");
+  assert.equal(ev.repo, "o/r");
   const ok = await rpc(env, KEY_NEW, "tools/call", { name: "get_me", arguments: {} });
   assert.equal(ok.result.content[0].text, "ran");
-  assert.equal(forwarded.length, 1);
+  assert.equal(mcp().length, 1);
 });
 
 test("admin changes in the store apply on the next call (raise to read-write, disable)", async () => {

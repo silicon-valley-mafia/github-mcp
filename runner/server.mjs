@@ -1,13 +1,17 @@
 // custom GitHub MCP - runner entry point (started by run.sh). Serves everything aggregator.mjs serves (official tools,
 // hosted-only tools, our binary / large-file tools) plus the extra tools in extra-tools.mjs. aggregator.mjs is only
 // imported here, so its own start-up block does not run.
+// Audit log (TODO #76 Part B): when the secret AUDIT_LOG_REPO is set, events sent by the Worker are batched and
+// appended to that private repo every AUDIT_FLUSH_MS (default 30 s). Its name is never printed.
 import http from "node:http";
+import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
+import { makeAuditLog, withAudit } from "./audit.mjs";
 
-export const SERVER_VERSION = "0.5.1";
+export const SERVER_VERSION = "0.6.0";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
@@ -41,7 +45,16 @@ export function withBlobSha(gh, appendText) {
   };
 }
 
-export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token) }) {
+export function runnerKeyMatches(runnerKey) {
+  const want = crypto.createHash("sha256").update(String(runnerKey || "")).digest();
+  return (req) => {
+    const got = req.headers["x-runner-key"];
+    if (typeof got !== "string" || !got || !runnerKey) return false;
+    return crypto.timingSafeEqual(crypto.createHash("sha256").update(got).digest(), want);
+  };
+}
+
+export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null }) {
   const names = addExtraTools();
   const tools = { ...makeTools({ gh }), ...makeExtraTools({ gh }), ...makeFileTools({ gh }) };
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
@@ -49,6 +62,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
+    audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   return createHandler({ runnerKey, token, gmsUrl, tools, remote });
@@ -61,9 +75,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error("RUNNER_KEY (>= 16 chars) and MCP_GH_PAT are required");
     process.exit(1);
   }
+  const gh = makeGh(token);
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token });
-  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote });
+  const appendText = makeTools({ gh }).append_text;
+  const audit = makeAuditLog({
+    repoSpec: process.env.AUDIT_LOG_REPO, appendText,
+    getDefaultBranch: async (o, r) => (await gh("GET", `/repos/${o}/${r}`)).data.default_branch,
+  });
+  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit });
+  const serve = withAudit((req, res) => h.http(req, res), audit, runnerKeyMatches(runnerKey));
   const port = Number(process.env.PORT || 8090);
-  http.createServer((req, res) => { h.http(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
-    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port}`));
+  http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
+    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? "on" : "off"})`));
+  if (audit.enabled) {
+    setInterval(() => { audit.flush().catch(() => {}); }, Number(process.env.AUDIT_FLUSH_MS || 30000)).unref();
+    const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]).finally(() => process.exit(0));
+    process.on("SIGTERM", last);
+    process.on("SIGINT", last);
+  }
 }
