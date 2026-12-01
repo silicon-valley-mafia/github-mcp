@@ -165,12 +165,23 @@ export function makeFileTools({ gh }) {
         }
         const t = await gh("POST", `/repos/${a.owner}/${a.repo}/git/trees`, { base_tree: dst.tree, tree });
         const c = await gh("POST", `/repos/${a.owner}/${a.repo}/git/commits`, { message: a.message, tree: t.data.sha, parents: [dst.head] });
-        const u = await gh("PATCH", `/repos/${a.owner}/${a.repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
+        const done = { written: true, commit: c.data.sha, parent: dst.head, branch, moved: !!a.delete_source, cross_repo: cross, files: report, attempts: attempt };
+        let u;
+        try {
+          u = await gh("PATCH", `/repos/${a.owner}/${a.repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
+        } catch (e) {
+          if (e.status !== undefined) throw e;
+          // Connection dropped: GitHub may still have moved the branch. Check before reporting (and never retry
+          // blindly, which could commit the copy twice).
+          const now = await headOf(gh, a.owner, a.repo, branch);
+          if (now.head === c.data.sha) return { ...done, note: "connection dropped; checked afterwards: written" };
+          throw new Error(`connection dropped while moving ${branch}; checked afterwards: not written (branch is at ${now.head}). Safe to retry`);
+        }
         if (u.status === 409 || u.status === 422) {
           if (a.expected_head_sha) throw new Error(`branch ${branch} moved while committing; nothing written`);
           continue;
         }
-        return { written: true, commit: c.data.sha, parent: dst.head, branch, moved: !!a.delete_source, cross_repo: cross, files: report, attempts: attempt };
+        return done;
       }
       throw new Error(`branch ${branch} kept moving (3 tries); nothing written`);
     },

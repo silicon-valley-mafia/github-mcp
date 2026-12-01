@@ -34,8 +34,9 @@ function fakeRepo(files) {
   return { blobs, trees, root: build("") };
 }
 
-function fakeGh(repos, { failPatchOnce = false } = {}) {
+function fakeGh(repos, { failPatchOnce = false, dropPatch = null } = {}) {
   const calls = [];
+  let head = "h".repeat(40);
   const posted = { trees: [], blobs: [] };
   let patchFails = failPatchOnce ? 1 : 0;
   const gh = async (method, url, body, opts = {}) => {
@@ -45,7 +46,7 @@ function fakeGh(repos, { failPatchOnce = false } = {}) {
     const rest = m[3];
     if (!R) { const e = new Error("404"); e.status = 404; throw e; }
     if (method === "GET" && rest === "") return ok({ default_branch: "main" });
-    if (method === "GET" && /^\/git\/ref\/heads\/main$/.test(rest)) return ok({ object: { sha: "h".repeat(40) } });
+    if (method === "GET" && /^\/git\/ref\/heads\/main$/.test(rest)) return ok({ object: { sha: head } });
     if (method === "GET" && /^\/git\/ref\/heads\//.test(rest)) return { status: 404, data: {} };
     if (method === "GET" && /^\/git\/commits\//.test(rest)) return ok({ tree: { sha: R.root } });
     if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split("/").pop()) || [] });
@@ -67,6 +68,11 @@ function fakeGh(repos, { failPatchOnce = false } = {}) {
     if (method === "POST" && rest === "/git/blobs") { const buf = Buffer.from(body.content, "base64"); posted.blobs.push(buf); return ok({ sha: gitBlobSha(buf) }); }
     if (method === "POST" && rest === "/git/trees") { posted.trees.push(body); return ok({ sha: "n".repeat(40) }); }
     if (method === "POST" && rest === "/git/commits") return ok({ sha: "c".repeat(40) });
+    if (method === "PATCH" && dropPatch) {
+      // Transport failure (no HTTP status). "applied": GitHub moved the branch anyway; "lost": it did not.
+      if (dropPatch === "applied") head = body.sha;
+      throw new Error("fetch failed: socket hang up");
+    }
     if (method === "PATCH") { if (patchFails-- > 0) return { status: 422, data: { message: "not a fast forward" } }; return ok({}); }
     throw new Error(`no route ${method} ${url}`);
   };
@@ -130,6 +136,19 @@ test("copy_path retries when the branch moved, unless expected_head_sha is given
   assert.equal(r.attempts, 2);
   await assert.rejects(makeFileTools({ gh: fakeGh(mk(), { failPatchOnce: true }) }).copy_path({ owner: "me", repo: "r", branch: "main", message: "m",
     expected_head_sha: "h".repeat(40), items: [{ from: "a.txt", to: "b.txt" }] }), /moved/);
+});
+
+test("copy_path: after a dropped connection, reports what really happened and never commits twice", async () => {
+  const mk = () => ({ "me/r": fakeRepo({ "a.txt": "1" }) });
+  const args = { owner: "me", repo: "r", branch: "main", message: "m", items: [{ from: "a.txt", to: "b.txt" }] };
+  const g1 = fakeGh(mk(), { dropPatch: "applied" });
+  const r = await makeFileTools({ gh: g1 }).copy_path(args);
+  assert.equal(r.written, true);
+  assert.match(r.note, /connection dropped/);
+  assert.equal(g1.calls.filter((c) => c.method === "POST" && c.url.endsWith("/git/commits")).length, 1);
+  const g2 = fakeGh(mk(), { dropPatch: "lost" });
+  await assert.rejects(makeFileTools({ gh: g2 }).copy_path(args), /not written.*Safe to retry/);
+  assert.equal(g2.calls.filter((c) => c.method === "PATCH").length, 1, "no blind retry");
 });
 
 test("concat_parts joins in order, checks SHA-256, can delete the parts", async () => {
