@@ -45,7 +45,7 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
   let running = 0;
   const locked = new Set();
   const waiting = []; // { key, start, resolve, reject, timer }
-  const stats = { started: 0, finished: 0, failed: 0, refused_full: 0, timed_out: 0, max_waiting: 0, max_wait_ms: 0 };
+  const stats = { started: 0, finished: 0, failed: 0, refused_full: 0, timed_out: 0, dropped_gone: 0, max_waiting: 0, max_wait_ms: 0 };
 
   const runnable = (key) => running < cfg.concurrency && (key === null || !locked.has(key));
   // The slot (and the lock) is taken at hand-off time, so a burst of releases can never overshoot the limit.
@@ -63,8 +63,13 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     }
   }
 
-  // Returns once a slot (and the key's lock) is reserved for the caller.
-  async function acquire(key) {
+  const goneError = () => new QueueError("CLIENT_GONE", "the caller disconnected while the call was waiting; it was dropped before it started.");
+
+  // Returns once a slot (and the key's lock) is reserved for the caller. `signal` (optional AbortSignal): when it
+  // fires while the call is still WAITING, the call leaves the queue and never runs (CLIENT_GONE). A call that has
+  // already started is never interrupted (it may be changing something).
+  async function acquire(key, signal) {
+    if (signal && signal.aborted) { stats.dropped_gone++; throw goneError(); }
     if (runnable(key) && !waiting.some((w) => w.key === key && key !== null)) { reserve(key); return; }
     if (waiting.length >= cfg.maxPending) {
       stats.refused_full++;
@@ -72,13 +77,20 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     }
     await new Promise((resolve, reject) => {
       const w = { key, start: now(), resolve, reject, timer: null };
-      w.timer = setTimeout(() => {
+      const leave = (err, counter) => {
         const i = waiting.indexOf(w);
-        if (i >= 0) waiting.splice(i, 1);
-        stats.timed_out++;
-        reject(new QueueError("QUEUE_TIMEOUT", `waited ${cfg.maxWaitMs} ms without a free slot${key ? ` (writes to ${key} are busy)` : ""}.`));
-        pump();
-      }, cfg.maxWaitMs);
+        if (i < 0) return; // already handed a slot (or already left)
+        waiting.splice(i, 1);
+        clearTimeout(w.timer);
+        stats[counter]++;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(err);
+        pump(); // a write that left may have been holding up later calls for its key
+      };
+      const onAbort = () => leave(goneError(), "dropped_gone");
+      w.resolve = () => { if (signal) signal.removeEventListener("abort", onAbort); resolve(); };
+      w.timer = setTimeout(() => leave(new QueueError("QUEUE_TIMEOUT", `waited ${cfg.maxWaitMs} ms without a free slot${key ? ` (writes to ${key} are busy)` : ""}.`), "timed_out"), cfg.maxWaitMs);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
       waiting.push(w);
       stats.max_waiting = Math.max(stats.max_waiting, waiting.length);
     });
@@ -88,10 +100,10 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     config: cfg,
     stats: () => ({ enabled: cfg.enabled, running, waiting: waiting.length, locked: locked.size, ...stats }),
     // Runs fn when allowed. Errors from fn pass through unchanged; the slot and the lock are always released.
-    async run(key, fn) {
+    async run(key, fn, signal) {
       if (!cfg.enabled) return fn();
       const t0 = now();
-      await acquire(key);
+      await acquire(key, signal);
       stats.max_wait_ms = Math.max(stats.max_wait_ms, now() - t0);
       stats.started++;
       try {
@@ -127,13 +139,23 @@ export function withQueue(httpHandler, queue) {
       async *[Symbol.asyncIterator]() { if (body.length) yield body; },
     };
     if (!msg || msg.method !== "tools/call" || msg.id === undefined || msg.id === null) return httpHandler(replay, res);
+    // The Worker (or a client) hanging up while the call still waits for a slot: drop it, never run it later. Without
+    // this a write could still be made minutes after its caller had given up and been told TIMEOUT / OUTCOME_UNKNOWN.
+    const gone = new AbortController();
+    const onClose = () => { if (!res.writableFinished) gone.abort(); };
+    const ev = typeof res.on === "function" && typeof res.off === "function";
+    if (ev) res.on("close", onClose);
     try {
-      return await queue.run(lockKeyFor(msg), () => httpHandler(replay, res));
+      return await queue.run(lockKeyFor(msg), () => httpHandler(replay, res), gone.signal);
     } catch (e) {
       if (!(e instanceof QueueError)) throw e;
+      if (e.code === "CLIENT_GONE") return; // nobody is listening any more
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
         text: `${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.` }] } }));
+    } finally {
+      if (ev) res.off("close", onClose);
     }
   };
 }
