@@ -1,0 +1,163 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { gitBlobSha, CUSTOM_TOOLS } from "../aggregator.mjs";
+import { FILE_TOOLS, makeFileTools, lookupPath } from "../file-tools.mjs";
+import { EXTRA_TOOLS } from "../extra-tools.mjs";
+import { addExtraTools } from "../server.mjs";
+
+process.env.ALLOWED_OWNERS = "me";
+const ok = (data, status = 200) => ({ status, data });
+
+// A tiny in-memory repository per "owner/repo": blobs by sha, trees by id, one branch "main".
+function fakeRepo(files) {
+  const blobs = new Map();
+  const trees = new Map();
+  let n = 0;
+  const mk = (entries) => { const id = `tree${++n}`.padEnd(40, "0"); trees.set(id, entries); return id; };
+  const build = (prefix) => {
+    const names = new Set();
+    for (const p of Object.keys(files)) if (p.startsWith(prefix)) names.add(p.slice(prefix.length).split("/")[0]);
+    const entries = [];
+    for (const name of names) {
+      const full = prefix + name;
+      if (full in files) {
+        const [data, mode = "100644"] = Array.isArray(files[full]) ? files[full] : [files[full]];
+        const buf = Buffer.from(data);
+        const sha = gitBlobSha(buf);
+        blobs.set(sha, buf);
+        entries.push({ path: name, type: "blob", mode, sha, size: buf.length });
+      } else entries.push({ path: name, type: "tree", mode: "040000", sha: build(full + "/") });
+    }
+    return mk(entries);
+  };
+  return { blobs, trees, root: build("") };
+}
+
+function fakeGh(repos, { failPatchOnce = false } = {}) {
+  const calls = [];
+  const posted = { trees: [], blobs: [] };
+  let patchFails = failPatchOnce ? 1 : 0;
+  const gh = async (method, url, body, opts = {}) => {
+    calls.push({ method, url, body });
+    const m = /^\/repos\/([^/]+)\/([^/]+)(.*)$/.exec(url);
+    const R = repos[`${m[1]}/${m[2]}`];
+    const rest = m[3];
+    if (!R) { const e = new Error("404"); e.status = 404; throw e; }
+    if (method === "GET" && rest === "") return ok({ default_branch: "main" });
+    if (method === "GET" && /^\/git\/ref\/heads\/main$/.test(rest)) return ok({ object: { sha: "h".repeat(40) } });
+    if (method === "GET" && /^\/git\/ref\/heads\//.test(rest)) return { status: 404, data: {} };
+    if (method === "GET" && /^\/git\/commits\//.test(rest)) return ok({ tree: { sha: R.root } });
+    if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split("/").pop()) || [] });
+    if (method === "GET" && /^\/git\/blobs\//.test(rest)) return R.blobs.get(rest.split("/").pop());
+    if (method === "GET" && /^\/contents(\/|\?|$)/.test(rest)) {
+      // Like GitHub: a folder (or the root) lists its entries; a file is raw bytes (raw accept) or JSON metadata.
+      const p = decodeURIComponent(rest.slice(9).split("?")[0].replace(/^\//, ""));
+      const e = p ? await lookupPath(gh, m[1], m[2], R.root, p) : { type: "tree", sha: R.root };
+      if (!e) {
+        if ((opts.allow || []).includes(404)) return { status: 404, data: { message: "Not Found" } };
+        const err = new Error("GitHub API 404: Not Found"); err.status = 404; throw err;
+      }
+      if (e.type === "tree") {
+        return ok(R.trees.get(e.sha).map((x) => ({ name: x.path, path: p ? `${p}/${x.path}` : x.path, sha: x.sha, size: x.size || 0, type: x.type === "tree" ? "dir" : "file" })));
+      }
+      if (opts.raw) return R.blobs.get(e.sha);
+      return ok({ type: "file", name: p.split("/").pop(), path: p, sha: e.sha, size: e.size });
+    }
+    if (method === "POST" && rest === "/git/blobs") { const buf = Buffer.from(body.content, "base64"); posted.blobs.push(buf); return ok({ sha: gitBlobSha(buf) }); }
+    if (method === "POST" && rest === "/git/trees") { posted.trees.push(body); return ok({ sha: "n".repeat(40) }); }
+    if (method === "POST" && rest === "/git/commits") return ok({ sha: "c".repeat(40) });
+    if (method === "PATCH") { if (patchFails-- > 0) return { status: 422, data: { message: "not a fast forward" } }; return ok({}); }
+    throw new Error(`no route ${method} ${url}`);
+  };
+  gh.calls = calls; gh.posted = posted;
+  return gh;
+}
+
+test("file tools: unique names, schemas, implementations, no clash with base or extra tools", () => {
+  const impl = makeFileTools({ gh: async () => ({}) });
+  const base = CUSTOM_TOOLS.filter((t) => !FILE_TOOLS.includes(t) && !EXTRA_TOOLS.includes(t)).map((t) => t.name);
+  const names = FILE_TOOLS.map((t) => t.name);
+  assert.deepEqual(names, ["copy_path", "concat_parts", "read_file_padded"]);
+  for (const t of FILE_TOOLS) {
+    assert.equal(typeof impl[t.name], "function", t.name);
+    assert.equal(t.inputSchema.type, "object");
+    assert.ok(!base.includes(t.name) && !EXTRA_TOOLS.some((e) => e.name === t.name), t.name);
+  }
+  const all = addExtraTools();
+  for (const n of names) assert.ok(all.includes(n), n);
+});
+
+test("copy_path inside one repo re-uses blobs: no bytes uploaded, mode kept, move deletes the source", async () => {
+  const repos = { "me/r": fakeRepo({ "a/b.txt": "hello", "run.sh": ["#!/bin/sh\n", "100755"] }) };
+  const gh = fakeGh(repos);
+  const t = makeFileTools({ gh });
+  const r = await t.copy_path({ owner: "me", repo: "r", branch: "main", message: "m", delete_source: true,
+    items: [{ from: "a/b.txt", to: "c/b.txt" }, { from: "run.sh", to: "bin/run.sh" }] });
+  assert.equal(r.written, true); assert.equal(r.moved, true);
+  assert.equal(gh.posted.blobs.length, 0);
+  const tree = gh.posted.trees[0].tree;
+  assert.deepEqual(tree.find((e) => e.path === "c/b.txt").sha, gitBlobSha(Buffer.from("hello")));
+  assert.equal(tree.find((e) => e.path === "bin/run.sh").mode, "100755");
+  assert.equal(tree.find((e) => e.path === "a/b.txt").sha, null);
+  assert.equal(tree.find((e) => e.path === "run.sh").sha, null);
+});
+
+test("copy_path refuses overwrite, missing source, workflows, and moves across repos", async () => {
+  const repos = { "me/r": fakeRepo({ "a.txt": "1", "b.txt": "2" }), "me/s": fakeRepo({ "z.bin": "zz" }) };
+  const t = makeFileTools({ gh: fakeGh(repos) });
+  const base = { owner: "me", repo: "r", branch: "main", message: "m" };
+  await assert.rejects(t.copy_path({ ...base, items: [{ from: "a.txt", to: "b.txt" }] }), /already exists/);
+  await assert.rejects(t.copy_path({ ...base, items: [{ from: "nope.txt", to: "c.txt" }] }), /not a file/);
+  await assert.rejects(t.copy_path({ ...base, items: [{ from: "a.txt", to: ".github/workflows/x.yml" }] }), /refused/);
+  await assert.rejects(t.copy_path({ ...base, source_repo: "s", delete_source: true, items: [{ from: "z.bin", to: "z.bin" }] }), /one repository/);
+  const ow = await t.copy_path({ ...base, overwrite: true, items: [{ from: "a.txt", to: "b.txt" }] });
+  assert.equal(ow.written, true);
+});
+
+test("copy_path across repos: the runner copies the bytes and checks the blob sha", async () => {
+  const repos = { "me/r": fakeRepo({ "a.txt": "1" }), "me/s": fakeRepo({ "d/z.bin": Buffer.from([0, 1, 2, 255]) }) };
+  const gh = fakeGh(repos);
+  const r = await makeFileTools({ gh }).copy_path({ owner: "me", repo: "r", branch: "main", message: "m", source_repo: "s",
+    items: [{ from: "d/z.bin", to: "z.bin" }] });
+  assert.equal(r.cross_repo, true);
+  assert.deepEqual(gh.posted.blobs[0], Buffer.from([0, 1, 2, 255]));
+});
+
+test("copy_path retries when the branch moved, unless expected_head_sha is given", async () => {
+  const mk = () => ({ "me/r": fakeRepo({ "a.txt": "1" }) });
+  const r = await makeFileTools({ gh: fakeGh(mk(), { failPatchOnce: true }) }).copy_path({ owner: "me", repo: "r", branch: "main", message: "m", items: [{ from: "a.txt", to: "b.txt" }] });
+  assert.equal(r.attempts, 2);
+  await assert.rejects(makeFileTools({ gh: fakeGh(mk(), { failPatchOnce: true }) }).copy_path({ owner: "me", repo: "r", branch: "main", message: "m",
+    expected_head_sha: "h".repeat(40), items: [{ from: "a.txt", to: "b.txt" }] }), /moved/);
+});
+
+test("concat_parts joins in order, checks SHA-256, can delete the parts", async () => {
+  const p1 = Buffer.from([1, 2, 3]), p2 = Buffer.from("tail\0");
+  const whole = Buffer.concat([p1, p2]);
+  const want = crypto.createHash("sha256").update(whole).digest("hex");
+  const repos = { "me/r": fakeRepo({ "x.001": p1, "x.002": p2 }) };
+  const gh = fakeGh(repos);
+  const t = makeFileTools({ gh });
+  const base = { owner: "me", repo: "r", branch: "main", message: "m", parts: ["x.001", "x.002"], target: "x.zip" };
+  await assert.rejects(t.concat_parts({ ...base, expected_sha256: "0".repeat(64) }), /not 0000/);
+  const r = await t.concat_parts({ ...base, expected_sha256: want, delete_parts: true });
+  assert.equal(r.bytes, 8); assert.equal(r.sha256, want); assert.equal(r.git_blob_sha, gitBlobSha(whole));
+  assert.deepEqual(gh.posted.blobs.at(-1), whole);
+  const tree = gh.posted.trees.at(-1).tree;
+  assert.equal(tree.find((e) => e.path === "x.001").sha, null);
+  await assert.rejects(t.concat_parts({ ...base, parts: ["x.001", "missing"] }), /not found/);
+});
+
+test("read_file_padded: base64 + checks, padded past min_output_bytes, by path or blob sha", async () => {
+  const data = Buffer.from([137, 80, 78, 71, 0, 1]);
+  const repos = { "me/r": fakeRepo({ "img/v.png": data }) };
+  const t = makeFileTools({ gh: fakeGh(repos) });
+  const r = await t.read_file_padded({ owner: "me", repo: "r", path: "img/v.png" });
+  assert.deepEqual(Buffer.from(r.content_base64, "base64"), data);
+  assert.equal(r.git_blob_sha, gitBlobSha(data)); assert.equal(r.size, 6);
+  assert.ok(Buffer.byteLength(JSON.stringify(r)) >= 65536 - 32);
+  const b = await t.read_file_padded({ owner: "me", repo: "r", blob_sha: gitBlobSha(data), min_output_bytes: 0 });
+  assert.equal(b.padding, ""); assert.equal(b.sha256, r.sha256);
+  await assert.rejects(t.read_file_padded({ owner: "me", repo: "r" }), /path or blob_sha/);
+});
