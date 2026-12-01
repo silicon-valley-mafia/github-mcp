@@ -1,0 +1,450 @@
+// custom GitHub MCP - extra tools (added 2026-12-01): the gaps in the official GitHub MCP server that the VLSI coach
+// recorded while using it (blob by sha, delete branch / repository, move or force a ref, repository settings, issue
+// dependencies, search that works in private repositories, lean sub-issue calls, in-place text edits).
+// Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
+// for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
+import zlib from "node:zlib";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256, mimeOf } from "./aggregator.mjs";
+
+const MAX_INLINE = 200000;
+const DEFAULT_INLINE = 30000;
+const MAX_TARBALL = 300 * 1024 * 1024;
+const MAX_UNPACKED = 1024 * 1024 * 1024;
+const SHA_RE = /^[0-9a-f]{40}$/;
+const REF_BAD = /[\s~^:?*[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$|^-/;
+const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
+
+function isUtf8Text(buf) {
+  if (buf.includes(0)) return false;
+  try { new TextDecoder("utf-8", { fatal: true }).decode(buf); return true; } catch { return false; }
+}
+function checkSha(s, what) {
+  const v = String(s || "").toLowerCase();
+  if (!SHA_RE.test(v)) throw new Error(`${what} must be a full 40-character sha`);
+  return v;
+}
+function checkBranch(b) {
+  if (typeof b !== "string" || !b || b.length > 250 || REF_BAD.test(b)) throw new Error("bad branch name");
+  return b;
+}
+function issueNumber(n, what = "issue_number") {
+  const v = Number(n);
+  if (!Number.isInteger(v) || v < 1) throw new Error(`${what} must be a positive integer`);
+  return v;
+}
+const leanIssue = (i) => ({
+  number: i.number, id: i.id, title: i.title, state: i.state,
+  repo: String(i.repository_url || "").split("/repos/")[1] || null, html_url: i.html_url,
+});
+
+// Same slice / inline rules as read_file_any_size.
+function sliceOut(buf, a, out) {
+  const offset = Math.max(0, Number(a.offset) || 0);
+  const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
+  const slice = buf.subarray(Math.min(offset, buf.length), end);
+  const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
+  out.slice = { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) };
+  const as = a.as || "auto";
+  if (as === "none") out.content_note = "content not requested";
+  else if (slice.length > maxInline) out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length`;
+  else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) out.content_base64 = slice.toString("base64");
+  else if (!isUtf8Text(slice)) out.content_note = "slice is not valid UTF-8 text; use as=base64";
+  else out.text = slice.toString("utf8");
+  return out;
+}
+
+// Minimal tar reader (ustar + GNU long names + pax "path"). Yields regular files only.
+export function* untar(buf) {
+  let off = 0;
+  let longName = null;
+  let paxPath = null;
+  while (off + 512 <= buf.length) {
+    const h = buf.subarray(off, off + 512);
+    let empty = true;
+    for (let i = 0; i < 512; i++) if (h[i] !== 0) { empty = false; break; }
+    if (empty) break;
+    const field = (s, l) => { const x = h.subarray(s, s + l); const z = x.indexOf(0); return x.subarray(0, z < 0 ? l : z).toString("utf8"); };
+    const size = parseInt(field(124, 12).trim() || "0", 8) || 0;
+    const type = h[156] === 0 ? "0" : String.fromCharCode(h[156]);
+    let name = field(0, 100);
+    const prefix = field(345, 155);
+    if (prefix) name = `${prefix}/${name}`;
+    const start = off + 512;
+    const data = buf.subarray(start, start + size);
+    off = start + Math.ceil(size / 512) * 512;
+    if (type === "L") { longName = data.toString("utf8").replace(/\0+$/, ""); continue; }
+    if (type === "x") { const m = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString("utf8")); paxPath = m ? m[1] : null; continue; }
+    if (type === "g") continue;
+    const full = paxPath || longName || name;
+    paxPath = null; longName = null;
+    if (type === "0" || type === "7") yield { path: full, data };
+  }
+}
+
+async function readRaw(gh, owner, repo, p, ref) {
+  const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+  return gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+}
+async function issueId(gh, owner, repo, number) {
+  checkRepo(owner, repo);
+  return (await gh("GET", `/repos/${owner}/${repo}/issues/${issueNumber(number, "issue number")}`)).data.id;
+}
+
+// ---------- tool definitions ----------
+const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
+const str = (description) => ({ type: "string", description });
+const num = (description) => ({ type: "integer", description });
+const bool = (description) => ({ type: "boolean", description });
+const OWNER = str("Repository owner (user or organization), e.g. octocat");
+const REPO = str("Repository name");
+
+export const EXTRA_TOOLS = [
+  {
+    name: "read_blob",
+    description:
+      "Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a file, or a blob sha from " +
+      "list_files / a tree. Returns size, SHA-256 and whether the bytes hash back to the sha; content inline for small " +
+      "slices (offset/length like read_file_any_size).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, blob_sha: str("Full 40-character blob sha"),
+      offset: num("Start byte (default 0)"), length: num("Number of bytes (default: rest)"),
+      max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
+      as: { type: "string", enum: ["auto", "text", "base64", "none"], description: "auto (default): text if UTF-8, else base64" },
+      name_hint: str("Optional file name, only used to report a MIME type"),
+    }, ["owner", "repo", "blob_sha"]),
+  },
+  {
+    name: "delete_branch",
+    description:
+      "Delete a branch. Refuses the default branch. Returns the commit it pointed at and how to restore it " +
+      "(update_ref with create_if_missing).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, branch: str("Branch name"),
+      expected_sha: str("Optional: only delete if the branch is exactly at this commit"),
+    }, ["owner", "repo", "branch"]),
+  },
+  {
+    name: "delete_repository",
+    description:
+      "Delete a whole repository (cannot be undone from here). confirm must be exactly \"owner/repo\". The token needs " +
+      "Administration write (fine-grained) or delete_repo (classic).",
+    inputSchema: S({ owner: OWNER, repo: REPO, confirm: str("Type owner/repo again to confirm") }, ["owner", "repo", "confirm"]),
+  },
+  {
+    name: "update_ref",
+    description:
+      "Move a branch or tag to a commit (create it with create_if_missing). Fast-forward only unless force is true; " +
+      "force rewrites history (the old commit stays reachable by its sha, returned as old_sha for undo).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, ref: str("\"heads/<branch>\", \"tags/<tag>\" or a plain branch name"),
+      sha: str("Target commit sha (40 characters)"), force: bool("Allow a non-fast-forward move (default false)"),
+      expected_sha: str("Optional: only move if the ref is exactly at this commit"),
+      create_if_missing: bool("Create the ref if it does not exist (default false)"),
+    }, ["owner", "repo", "ref", "sha"]),
+  },
+  {
+    name: "update_repository",
+    description:
+      "Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, " +
+      "projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs " +
+      "Administration write.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, name: str("New repository name"), description: str("Description"), homepage: str("Homepage URL"),
+      visibility: { type: "string", enum: ["public", "private"], description: "public or private" },
+      default_branch: str("Existing branch to make the default"),
+      has_issues: bool("Issues on"), has_projects: bool("Projects on"), has_wiki: bool("Wiki on"), has_discussions: bool("Discussions on"),
+      is_template: bool("Template repository"), archived: bool("Archive (true) or unarchive (false)"),
+      allow_squash_merge: bool("Allow squash merge"), allow_merge_commit: bool("Allow merge commits"),
+      allow_rebase_merge: bool("Allow rebase merge"), allow_auto_merge: bool("Allow auto-merge"),
+      delete_branch_on_merge: bool("Delete head branches after merge"), allow_update_branch: bool("Suggest updating PR branches"),
+      web_commit_signoff_required: bool("Require sign-off on web commits"),
+      topics: { type: "array", items: { type: "string" }, maxItems: 20, description: "Replace all topics" },
+    }, ["owner", "repo"]),
+  },
+  {
+    name: "issue_dependencies",
+    description:
+      "Read and write \"blocked by\" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, " +
+      "remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo " +
+      "with blocking_owner / blocking_repo). Lean output (number, title, state).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, issue_number: num("The issue that is blocked"),
+      action: { type: "string", enum: ["list_blocked_by", "list_blocking", "add_blocked_by", "remove_blocked_by"] },
+      blocking_issue_number: num("The blocking issue (add / remove)"),
+      blocking_owner: str("Owner of the blocking issue's repo (default: owner)"), blocking_repo: str("Its repo (default: repo)"),
+    }, ["owner", "repo", "issue_number", "action"]),
+  },
+  {
+    name: "grep_repo",
+    description:
+      "Search the text of every file in a repository at a ref, private repositories included (GitHub code search " +
+      "often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate " +
+      "limits. Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, pattern: str("Text (or regex) to find"), ref: str("Branch, tag or commit (default: default branch)"),
+      regex: bool("Treat pattern as a regular expression"), ignore_case: bool("Case-insensitive"),
+      path_prefix: str("Only files under this folder"), path_regex: str("Only paths matching this regex, e.g. \\.v$"),
+      context: num("Lines of context around each match (0-3, default 0)"),
+      max_matches: num("Stop after this many matches (default 200, max 2000)"),
+      max_file_bytes: num("Skip files bigger than this (default 2000000)"),
+    }, ["owner", "repo", "pattern"]),
+  },
+  {
+    name: "sub_issues",
+    description:
+      "List, add, remove or reorder sub-issues with lean output (number, id, title, state; no repository objects). " +
+      "action: list, add, remove, reprioritize. Use sub_issue_number (+ sub_owner / sub_repo for another repo); for " +
+      "reprioritize give after_number or before_number (a sibling sub-issue).",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, issue_number: num("Parent issue"),
+      action: { type: "string", enum: ["list", "add", "remove", "reprioritize"] },
+      sub_issue_number: num("Sub-issue number"), sub_owner: str("Sub-issue repo owner (default: owner)"), sub_repo: str("Sub-issue repo (default: repo)"),
+      replace_parent: bool("add: move it from its current parent"),
+      after_number: num("reprioritize: place after this sibling"), before_number: num("reprioritize: place before this sibling"),
+    }, ["owner", "repo", "issue_number", "action"]),
+  },
+  {
+    name: "patch_text",
+    description:
+      "Edit a text file in place on the server side: each edit replaces an exact string (old) with new. By default old " +
+      "must occur exactly once; set count to the exact number expected, or 0 for every occurrence (at least one). All " +
+      "edits land in one commit or none. Only the edits travel through you, not the file.",
+    inputSchema: S({
+      owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
+      expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
+      edits: {
+        type: "array", minItems: 1, maxItems: 50,
+        items: S({ old: str("Exact text to find"), new: str("Replacement text"), count: num("Expected occurrences (default 1; 0 = all)") }, ["old", "new"]),
+      },
+    }, ["owner", "repo", "path", "branch", "message", "edits"]),
+  },
+];
+
+// ---------- implementations ----------
+export function makeExtraTools({ gh }) {
+  return {
+    async read_blob(a) {
+      checkRepo(a.owner, a.repo);
+      const sha = checkSha(a.blob_sha, "blob_sha");
+      let buf = await gh("GET", `/repos/${a.owner}/${a.repo}/git/blobs/${sha}`, undefined, { accept: "application/vnd.github.raw+json", raw: true });
+      if (gitBlobSha(buf) !== sha) {
+        // Some answers come as JSON with base64 content instead of raw bytes.
+        try {
+          const j = JSON.parse(buf.toString("utf8"));
+          if (j && j.encoding === "base64" && typeof j.content === "string") buf = Buffer.from(j.content, "base64");
+        } catch {}
+      }
+      const out = {
+        blob_sha: sha, size: buf.length, sha256: sha256(buf), matches_sha: gitBlobSha(buf) === sha,
+        mime: a.name_hint ? mimeOf(a.name_hint) : null, is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))),
+        over_1mib: buf.length > 1048576,
+      };
+      return sliceOut(buf, a, out);
+    },
+
+    async delete_branch(a) {
+      checkRepo(a.owner, a.repo);
+      const b = checkBranch(a.branch);
+      const r = await gh("GET", `/repos/${a.owner}/${a.repo}/git/ref/heads/${encPath(b)}`, undefined, { allow: [404] });
+      if (r.status === 404) return { deleted: false, branch: b, reason: "branch not found" };
+      const sha = r.data.object.sha;
+      if (a.expected_sha && checkSha(a.expected_sha, "expected_sha") !== sha) throw new Error(`branch ${b} is at ${sha}, not ${a.expected_sha}; nothing deleted`);
+      const repo = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
+      if (repo.default_branch === b) throw new Error(`${b} is the default branch; make another branch the default first (update_repository default_branch)`);
+      await gh("DELETE", `/repos/${a.owner}/${a.repo}/git/refs/heads/${encPath(b)}`);
+      return { deleted: true, branch: b, was_at: sha, restore: { tool: "update_ref", ref: `heads/${b}`, sha, create_if_missing: true } };
+    },
+
+    async delete_repository(a) {
+      checkRepo(a.owner, a.repo);
+      const full = `${a.owner}/${a.repo}`;
+      if (String(a.confirm || "").trim().toLowerCase() !== full.toLowerCase()) throw new Error(`confirm must be exactly "${full}"; nothing deleted`);
+      const info = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
+      try {
+        await gh("DELETE", `/repos/${a.owner}/${a.repo}`);
+      } catch (e) {
+        if (e.status === 403) throw new Error(`${e.message} (the token needs Administration write, or the classic delete_repo scope)`);
+        throw e;
+      }
+      return { deleted: true, full_name: info.full_name, was_private: info.private, size_kb: info.size, default_branch: info.default_branch };
+    },
+
+    async update_ref(a) {
+      checkRepo(a.owner, a.repo);
+      let ref = String(a.ref || "");
+      if (ref.startsWith("refs/")) ref = ref.slice(5);
+      if (!/^(heads|tags)\//.test(ref)) ref = `heads/${ref}`;
+      checkBranch(ref.replace(/^(heads|tags)\//, ""));
+      const sha = checkSha(a.sha, "sha");
+      const cur = await gh("GET", `/repos/${a.owner}/${a.repo}/git/ref/${encPath(ref)}`, undefined, { allow: [404] });
+      if (cur.status === 404) {
+        if (!a.create_if_missing) throw new Error(`refs/${ref} does not exist (pass create_if_missing: true to create it)`);
+        await gh("POST", `/repos/${a.owner}/${a.repo}/git/refs`, { ref: `refs/${ref}`, sha });
+        return { created: true, ref: `refs/${ref}`, new_sha: sha };
+      }
+      const old = cur.data.object.sha;
+      if (a.expected_sha && checkSha(a.expected_sha, "expected_sha") !== old) throw new Error(`refs/${ref} is at ${old}, not ${a.expected_sha}; nothing changed`);
+      if (old === sha) return { updated: false, ref: `refs/${ref}`, sha, note: "already at this commit" };
+      const u = await gh("PATCH", `/repos/${a.owner}/${a.repo}/git/refs/${encPath(ref)}`, { sha, force: !!a.force }, { allow: [422] });
+      if (u.status === 422) {
+        const why = String((u.data && u.data.message) || "");
+        if (!a.force && /fast.?forward/i.test(why)) throw new Error(`moving refs/${ref} from ${old} to ${sha} is not a fast-forward; pass force: true to rewrite history`);
+        throw new Error(`GitHub API 422: ${why.slice(0, 300)}`);
+      }
+      return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true } };
+    },
+
+    async update_repository(a) {
+      checkRepo(a.owner, a.repo);
+      const keys = ["name", "description", "homepage", "visibility", "default_branch", "has_issues", "has_projects", "has_wiki",
+        "has_discussions", "is_template", "archived", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge",
+        "allow_auto_merge", "delete_branch_on_merge", "allow_update_branch", "web_commit_signoff_required"];
+      const body = {};
+      for (const k of keys) if (a[k] !== undefined && a[k] !== null) body[k] = a[k];
+      if (body.name !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(body.name)) throw new Error("bad new name");
+      if (body.default_branch !== undefined) checkBranch(body.default_branch);
+      const changed = Object.keys(body);
+      let info = null;
+      if (changed.length) info = (await gh("PATCH", `/repos/${a.owner}/${a.repo}`, body)).data;
+      let topics = null;
+      if (Array.isArray(a.topics)) {
+        const owner2 = info ? info.owner.login : a.owner; const repo2 = info ? info.name : a.repo;
+        topics = (await gh("PUT", `/repos/${owner2}/${repo2}/topics`, { names: a.topics.map((t) => String(t).toLowerCase()) })).data.names;
+        changed.push("topics");
+      }
+      if (!changed.length) throw new Error("nothing to change: pass at least one setting");
+      if (!info) info = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
+      return {
+        changed, full_name: info.full_name, visibility: info.visibility || (info.private ? "private" : "public"),
+        default_branch: info.default_branch, archived: info.archived, description: info.description,
+        ...(topics ? { topics } : {}),
+      };
+    },
+
+    async issue_dependencies(a) {
+      checkRepo(a.owner, a.repo);
+      const n = issueNumber(a.issue_number);
+      const base = `/repos/${a.owner}/${a.repo}/issues/${n}/dependencies`;
+      const list = async (kind) => ((await gh("GET", `${base}/${kind}?per_page=100`)).data || []).map(leanIssue);
+      if (a.action === "list_blocked_by") return { issue: n, blocked_by: await list("blocked_by") };
+      if (a.action === "list_blocking") return { issue: n, blocking: await list("blocking") };
+      if (a.action !== "add_blocked_by" && a.action !== "remove_blocked_by") throw new Error("unknown action");
+      const id = await issueId(gh, a.blocking_owner || a.owner, a.blocking_repo || a.repo, a.blocking_issue_number);
+      if (a.action === "add_blocked_by") await gh("POST", `${base}/blocked_by`, { issue_id: id });
+      else await gh("DELETE", `${base}/blocked_by/${id}`);
+      return { issue: n, action: a.action, blocking_issue: a.blocking_issue_number, blocked_by: await list("blocked_by") };
+    },
+
+    async grep_repo(a) {
+      checkRepo(a.owner, a.repo);
+      if (typeof a.pattern !== "string" || !a.pattern) throw new Error("pattern is required");
+      const prefix = String(a.path_prefix || "").replace(/^\/+|\/+$/g, "");
+      if (prefix) checkReadPath(prefix);
+      const ref = a.ref || (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data.default_branch;
+      const re = a.regex ? new RegExp(a.pattern, a.ignore_case ? "i" : "") : null;
+      const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
+      const hit = (line) => (re ? re.test(line) : (a.ignore_case ? line.toLowerCase() : line).includes(needle));
+      const pathRe = a.path_regex ? new RegExp(a.path_regex) : null;
+      const ctx = Math.min(3, Math.max(0, Number(a.context) || 0));
+      const maxMatches = Math.min(2000, Math.max(1, Number(a.max_matches) || 200));
+      const maxFile = Math.max(1, Number(a.max_file_bytes) || 2000000);
+      const tgz = await gh("GET", `/repos/${a.owner}/${a.repo}/tarball/${encPath(ref)}`, undefined, { raw: true });
+      if (tgz.length > MAX_TARBALL) throw new Error(`archive is ${tgz.length} bytes, over ${MAX_TARBALL}`);
+      const tar = zlib.gunzipSync(tgz, { maxOutputLength: MAX_UNPACKED });
+      const matches = [];
+      const files = new Set();
+      let scanned = 0; let skippedBinary = 0; let skippedLarge = 0; let truncated = false;
+      outer: for (const f of untar(tar)) {
+        const rel = f.path.split("/").slice(1).join("/");
+        if (!rel || (prefix && !rel.startsWith(prefix + "/"))) continue;
+        if (pathRe && !pathRe.test(rel)) continue;
+        if (f.data.length > maxFile) { skippedLarge++; continue; }
+        if (f.data.includes(0)) { skippedBinary++; continue; }
+        scanned++;
+        const lines = f.data.toString("utf8").split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          if (!hit(lines[i])) continue;
+          if (matches.length >= maxMatches) { truncated = true; break outer; }
+          const m = { path: rel, line: i + 1, text: lines[i].slice(0, 300) };
+          if (ctx) {
+            m.before = lines.slice(Math.max(0, i - ctx), i).map((l) => l.slice(0, 300));
+            m.after = lines.slice(i + 1, i + 1 + ctx).map((l) => l.slice(0, 300));
+          }
+          matches.push(m);
+          files.add(rel);
+        }
+      }
+      return {
+        ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
+        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge,
+        archive_bytes: tgz.length, matches,
+      };
+    },
+
+    async sub_issues(a) {
+      checkRepo(a.owner, a.repo);
+      const n = issueNumber(a.issue_number);
+      const base = `/repos/${a.owner}/${a.repo}/issues/${n}`;
+      const list = async () => ((await gh("GET", `${base}/sub_issues?per_page=100`)).data || []).map(leanIssue);
+      if (a.action === "list") return { parent: n, sub_issues: await list() };
+      const so = a.sub_owner || a.owner; const sr = a.sub_repo || a.repo;
+      const id = await issueId(gh, so, sr, a.sub_issue_number);
+      if (a.action === "add") {
+        await gh("POST", `${base}/sub_issues`, { sub_issue_id: id, ...(a.replace_parent ? { replace_parent: true } : {}) });
+      } else if (a.action === "remove") {
+        await gh("DELETE", `${base}/sub_issue`, { sub_issue_id: id });
+      } else if (a.action === "reprioritize") {
+        const body = { sub_issue_id: id };
+        if (a.after_number) body.after_id = await issueId(gh, so, sr, a.after_number);
+        else if (a.before_number) body.before_id = await issueId(gh, so, sr, a.before_number);
+        else throw new Error("reprioritize needs after_number or before_number");
+        await gh("PATCH", `${base}/sub_issues/priority`, body);
+      } else {
+        throw new Error("unknown action");
+      }
+      return { parent: n, action: a.action, sub_issue: a.sub_issue_number, sub_issues: await list() };
+    },
+
+    async patch_text(a) {
+      checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      if (!Array.isArray(a.edits) || !a.edits.length || a.edits.length > 50) throw new Error("edits must have 1 to 50 items");
+      a.edits.forEach((e, i) => {
+        if (!e || typeof e.old !== "string" || !e.old) throw new Error(`edit ${i + 1}: old must be a non-empty string`);
+        if (typeof e.new !== "string") throw new Error(`edit ${i + 1}: new must be a string`);
+      });
+      let report = [];
+      let before = 0;
+      const r = await commitChanges(gh, {
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
+        build: async (head) => {
+          let old;
+          try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) {
+            if (e.status === 404) throw new Error(`${a.path} not found on ${a.branch}; nothing written`);
+            throw e;
+          }
+          if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
+            throw new Error(`file changed: blob sha is ${gitBlobSha(old)}, not ${a.expected_blob_sha}; nothing written`);
+          }
+          if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; use write_binary`);
+          before = old.length;
+          let s = old.toString("utf8");
+          report = [];
+          a.edits.forEach((e, i) => {
+            const found = s.split(e.old).length - 1;
+            const want = e.count === undefined || e.count === null ? 1 : Number(e.count);
+            if (want === 0 ? found < 1 : found !== want) {
+              throw new Error(`edit ${i + 1}: old text found ${found} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
+            }
+            s = s.split(e.old).join(e.new);
+            report.push({ edit: i + 1, replaced: found });
+          });
+          const bytes = Buffer.from(s, "utf8");
+          if (bytes.equals(old)) throw new Error("the edits change nothing; nothing written");
+          return [{ path: a.path, bytes }];
+        },
+      });
+      const f = r.files[a.path];
+      return { written: true, commit: r.commit, path: a.path, edits: report, bytes_before: before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256, attempts: r.attempts };
+    },
+  };
+}
