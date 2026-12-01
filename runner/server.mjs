@@ -16,9 +16,10 @@ import { makeShaper } from "./shaping.mjs";
 import { makeListFiles, useListFilesV2 } from "./list-files.mjs";
 import { makePager } from "./pager.mjs";
 import { addFieldSchemas, withFields } from "./fields.mjs";
+import { makeVerbosity } from "./verbosity.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.9.3";
+export const SERVER_VERSION = "0.9.4";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -129,7 +130,8 @@ export function makeCallOfficial(fetchImpl = fetch) {
 }
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
-  pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)) }) {
+  pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
+  verbosity = makeVerbosity() }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -145,12 +147,15 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     idempotency: idem ? idem.stats() : null,
     output_budget: shaper ? shaper.stats() : { enabled: false },
     auto_paging: pager ? pager.stats() : { enabled: false },
+    verbosity: verbosity ? verbosity.stats() : { enabled: false },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
   // Auto-paging (pager.mjs) sits INSIDE the budget: it adds whole pages only while they fit, so the shaper rarely cuts.
-  const official = pager ? pager.official(makeCallOfficial()) : makeCallOfficial();
-  const rem = pager ? pager.remote(remote) : remote;
+  // Detail levels (verbosity.mjs) sit outside the pager (slim the merged pages) and inside the budget.
+  let official = pager ? pager.official(makeCallOfficial()) : makeCallOfficial();
+  let rem = pager ? pager.remote(remote) : remote;
+  if (verbosity) { official = verbosity.official(official); rem = verbosity.remote(rem); }
   if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official });
   return createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
     callOfficialImpl: shaper.official(official) });
