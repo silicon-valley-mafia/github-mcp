@@ -1,5 +1,6 @@
 // Live dual-era check of this deployment's Worker: speaks MCP 2026-07-28 (no handshake) and the legacy handshake
-// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner and server_info.
+// against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner and server_info,
+// plus two Origin-check probes (tools/list with a foreign and with the Worker's own Origin header).
 // Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
 import { mkdirSync, writeFileSync } from "node:fs";
 
@@ -89,6 +90,12 @@ try {
 
   r = await post("tools/call", { name: "server_info", arguments: {} }, { "mcp-protocol-version": "2025-06-18" });
   check("legacy: tools/call", r.status === 200 && r.body && r.body.result && !r.body.result.isError, `status ${r.status}`);
+
+  // Origin check (Worker 0.5.5+): a foreign browser Origin is refused before the key; the Worker's own is fine.
+  r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18", origin: "https://not-allowed.invalid" });
+  check("origin: foreign Origin -> 403 / -32600", r.status === 403 && r.body && r.body.error && r.body.error.code === -32600, `status ${r.status}`);
+  r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18", origin: new URL(base).origin });
+  check("origin: own Origin allowed", r.status === 200 && r.body && r.body.result && Array.isArray(r.body.result.tools), `status ${r.status}`);
 } catch (e) {
   check("run", false, e && e.message);
 }

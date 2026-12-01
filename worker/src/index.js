@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.4";
+export const VERSION = "0.5.5";
 import { handleAdmin } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -297,7 +297,24 @@ async function runnerAlive(env, runner) {
   } catch { return false; }
 }
 
+// Origin check (MCP Streamable HTTP: servers MUST validate Origin, against DNS rebinding / browser pages). Server-side
+// clients (Copilot Studio, ChatGPT / Claude connectors, SDKs) send no Origin and are not affected. A request WITH an
+// Origin is allowed only for this Worker's own origin or one listed in the variable MCP_ALLOWED_ORIGINS
+// (comma/space separated, e.g. "https://inspector.example"; "*" turns the check off). Checked before the key.
+export function originAllowed(request, env) {
+  const o = request.headers.get("origin");
+  if (o === null) return true;
+  const list = String(env.MCP_ALLOWED_ORIGINS || "").split(/[\s,]+/).filter(Boolean).map((s) => s.replace(/\/+$/, "").toLowerCase());
+  if (list.includes("*")) return true;
+  const origin = o.trim().replace(/\/+$/, "").toLowerCase();
+  if (origin === new URL(request.url).origin.toLowerCase()) return true;
+  return list.includes(origin);
+}
+
 async function handleMcp(request, env, ctx) {
+  if (!originAllowed(request, env)) {
+    return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Forbidden: this Origin is not allowed (owner: add it to the variable MCP_ALLOWED_ORIGINS and redeploy)" } }, 403);
+  }
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
   const clientKey = await clientKeyMatch(request, env);
   if (clientKey === null) {
