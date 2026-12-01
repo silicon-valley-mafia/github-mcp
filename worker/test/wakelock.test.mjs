@@ -108,7 +108,10 @@ test("lock: release with an older 'before' keeps a newer mark", async () => {
 
 test("health reports whether the lock is configured (true/false only)", async () => {
   const env = setup();
-  const j = await (await worker.fetch(new Request("https://x.workers.dev/health"), env, {})).json();
+  // Since 0.5.1 the details need a key; anonymous callers get only {ok, name, version, runner}.
+  const anon = await (await worker.fetch(new Request("https://x.workers.dev/health"), env, {})).json();
+  assert.equal(anon.configured, undefined);
+  const j = await (await worker.fetch(new Request("https://x.workers.dev/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, {})).json();
   assert.equal(j.configured.wake_lock, true);
   assert.match(j.version, /^\d+\.\d+\.\d+$/); // any release; not pinned to one version
 });

@@ -13,6 +13,10 @@ const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
 const O = process.env.E2E_OWNER || process.env.GITHUB_REPOSITORY_OWNER;
 const R = process.env.E2E_REPO || "mcp-tool-sandbox";
+// Throwaway repositories only: the tests merge into main, rewrite the description and delete labels.
+if (!/sandbox/i.test(R) || R === String(process.env.GITHUB_REPOSITORY || "").split("/")[1]) {
+  console.error("E2E_REPO must be a throwaway repository whose name contains \"sandbox\""); process.exit(2);
+}
 const RUN = String(process.env.GITHUB_RUN_ID || Date.now()).slice(-8);
 const B = `e2e/${RUN}`;
 if (!W || !KEY || !O) { console.error("WORKER_URL, MCP_KEY and GITHUB_REPOSITORY_OWNER (or E2E_OWNER) are required"); process.exit(2); }
@@ -138,14 +142,15 @@ async function main() {
     return "bytes + blob sha ok";
   });
   await t("server_info", async () => { const r = await call("server_info"); ok(r.server === "custom-github-mcp", JSON.stringify(r).slice(0, 120)); return `runner ${r.runner_version}`; });
-  const probe = String(process.env.E2E_PADDED_PROBE ?? "artifacts-1:images/PD_synopsys/rev_2/placement/vias.png");
+  // Optional "repo:path" of a real file to read; empty by default (the result is public, so no private names here).
+  const probe = String(process.env.E2E_PADDED_PROBE || "");
   if (probe.includes(":")) {
     const [pr, pp] = [probe.slice(0, probe.indexOf(":")), probe.slice(probe.indexOf(":") + 1)];
     await t("read_file_padded (coach's real file, read-only)", async () => {
       const r = await call("read_file_padded", { owner: O, repo: pr, path: pp });
       const buf = Buffer.from(r.content_base64, "base64");
       ok(buf.length === r.size && sha256(buf) === r.sha256 && gitBlobSha(buf) === r.git_blob_sha, "bytes do not verify");
-      return `${pr}/${pp}: ${r.size} B verified; result ${callLog.at(-1).bytes} B`;
+      return `probe file: ${r.size} B verified; result ${callLog.at(-1).bytes} B`;
     }, { soft: true, label: "read_file_padded (coach's real file, read-only)" });
   }
   await t("list_files", async () => { const r = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}` }); ok(r.count >= 4, `count ${r.count}`); });

@@ -42,7 +42,7 @@ unregister() {
   [ "$REGISTERED" = 1 ] || return 0
   curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
-    --data "{\"run_id\":\"$RUN_ID\"}" --max-time 20 | sed 's/^/unregister HTTP /'; echo
+    --data "{\"run_id\":\"$RUN_ID\"}" --max-time 6 2>/dev/null | sed 's/^/unregister HTTP /'; echo
   REGISTERED=0
 }
 cleanup() { unregister; kill $(jobs -p) 2>/dev/null; }
@@ -105,20 +105,21 @@ start_tunnel() {
   CF_PID=$!
   URL=""
   for i in $(seq 1 60); do
-    URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1 || true)
+    URL=$(grep -oE 'https://[a-z0-9]+(-[a-z0-9]+)+\.trycloudflare\.com' cf.log | grep -v '^https://api\.' | head -1 || true)
     [ -n "$URL" ] && break
     kill -0 "$CF_PID" 2>/dev/null || break
     sleep 1
   done
   [ -n "$URL" ] || return 1
   echo "::add-mask::$URL"
-  for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && break; sleep 1; done
-  return 0
+  echo "::add-mask::${URL#https://}"
+  for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && return 0; kill -0 "$CF_PID" 2>/dev/null || return 1; sleep 1; done
+  return 1
 }
 self_test() {
   for i in $(seq 1 "$1"); do
     code=$(curl -sS -o tools.json -w '%{http_code}' -X POST "$URL/mcp" --doh-url https://1.1.1.1/dns-query \
-      -H 'Content-Type: application/json' -H "X-Runner-Key: $RUNNER_KEY" --max-time 60 --data "$LIST" 2>/dev/null || echo 000)
+      -H 'Content-Type: application/json' -H "X-Runner-Key: $RUNNER_KEY" --max-time 25 --data "$LIST" 2>/dev/null || echo 000)
     if [ "$code" = "200" ] && jq -e '.result.tools | length > 0' tools.json > /dev/null 2>&1; then return 0; fi
     sleep 3
   done
@@ -148,7 +149,7 @@ log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://
 jq -n --arg url "$URL" --arg run "$RUN_ID" --slurpfile t tools.json '{url:$url, run_id:$run, tools:$t[0].result.tools}' > register.json
 for i in $(seq 1 5); do
   code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
-    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 || echo 000)
+    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
   [ "$code" = "200" ] && break
   sleep 3
 done

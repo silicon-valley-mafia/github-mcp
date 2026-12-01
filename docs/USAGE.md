@@ -116,3 +116,14 @@ Use it when a write might be repeated, above all after a timeout, where you cann
 | `PERMISSION_DENIED` | this connection may not do that | do not repeat; ask the owner to change the setting named in the message |
 
 All of these mean **nothing was read or changed**.
+
+## When a call runs too long or ends unclearly (Worker 0.5.1 / runner 0.8.1)
+
+| Error starts with | Meaning | What to do |
+|---|---|---|
+| `TIMEOUT (retryable)` | A **read** took longer than ~110 s and was stopped. Nothing changed. | Repeat, or ask for less. |
+| `OUTCOME_UNKNOWN` | A **write** took longer than ~110 s. It MAY have been made. | Check the state first (read the file / branch head). Retry with the same `idempotency_key`, or with `expected_head_sha` / `expected_blob_sha`. |
+| `IDEMPOTENCY_OUTCOME_UNKNOWN` | The first call with this key ended unclearly (timeout, dropped connection, GitHub 5xx), so it is never run again with that key. | Check the state; if the change is missing, retry with a NEW key. |
+| `IDEMPOTENCY_BUSY (retryable)` | Over 500 keyed calls are running at once. | Wait a few seconds, repeat. |
+
+`write_binary` with `url`: the address and every redirect must be `https://` and not a local / private address; downloads are capped at 100 MB while reading.

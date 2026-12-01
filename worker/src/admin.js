@@ -5,7 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor } from "./profiles.js";
+import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys } from "./profiles.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -58,7 +58,7 @@ async function checkCreds(env, s, passcode, password, safeEqual, mode) {
 async function readBody(request) { try { return await request.json(); } catch { return {}; } }
 
 async function connectionsView(env, clientKeys) {
-  const data = await loadProfiles(env);
+  const data = (await seedExistingKeys(env, clientKeys(env))).data;
   const present = new Set();
   const rows = [];
   for (const k of clientKeys(env)) {
@@ -73,7 +73,7 @@ async function connectionsView(env, clientKeys) {
 }
 
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
-async function control(request, env, runnerKeyOk) {
+async function control(request, env, runnerKeyOk, clientKeys) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
@@ -103,7 +103,7 @@ async function control(request, env, runnerKeyOk) {
       const t = cfg.connections[id] && cfg.connections[id].tier;
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
-    const data = await loadProfiles(env);
+    const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadProfiles(env);
     for (const id of ids) data.connections[id] = normalizeProfile(cfg.connections[id] || {}, profileFor(data, id, env).tier);
     data.imported_at = new Date().toISOString();
     await saveProfiles(env, data);
@@ -117,7 +117,7 @@ async function control(request, env, runnerKeyOk) {
 export async function handleAdmin(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
-  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk);
+  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys);
 
   const s = await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
@@ -174,7 +174,7 @@ export async function handleAdmin(request, env, path, deps) {
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
-    const data = await loadProfiles(env);
+    const data = (await seedExistingKeys(env, clientKeys(env))).data;
     if (b.reset) { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
     else {
       const p = b.profile || {};

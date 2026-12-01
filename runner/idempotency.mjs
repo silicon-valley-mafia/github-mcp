@@ -53,6 +53,7 @@ export function idempotencyConfig(env = process.env) {
 export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date.now()) {
   const done = new Map();     // key -> { hash, body, at }   (insertion order = age)
   const running = new Map();  // key -> { hash, promise }
+  const MAX_RUNNING = 500;
   const stats = { stored: 0, replayed: 0, conflicts: 0, joined: 0 };
   const sweep = () => {
     const t = now();
@@ -67,6 +68,7 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
       const d = done.get(key);
       if (d) {
         if (d.hash !== hash) { stats.conflicts++; return { kind: "conflict" }; }
+        if (d.unknown) return { kind: "unknown" };
         stats.replayed++;
         return { kind: "replay", body: d.body };
       }
@@ -76,15 +78,17 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
         stats.joined++;
         return { kind: "wait", promise: r.promise };
       }
+      if (running.size >= MAX_RUNNING) return { kind: "busy" };
       let resolve;
       const promise = new Promise((res) => { resolve = res; });
       running.set(key, { hash, promise });
       return {
         kind: "run",
-        finish(body, ok) {
+        finish(body, ok, unknown = false) {
           running.delete(key);
           if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
-          resolve({ body, ok });
+          else if (unknown) { done.set(key, { hash, body: "", unknown: true, at: now() }); stats.unknown = (stats.unknown || 0) + 1; sweep(); }
+          resolve({ body, ok, unknown });
         },
       };
     },
@@ -99,6 +103,12 @@ function replayBody(body, id) {
     if (m.result && typeof m.result === "object") m.result._meta = { ...(m.result._meta || {}), idempotent_replay: true };
     return JSON.stringify(m);
   } catch { return body; }
+}
+// Failures where the write may still have happened (timeouts, dropped connections, GitHub 5xx).
+const UNCLEAR_RE = /timeout|timed out|aborted|ECONNRESET|socket hang up|fetch failed|other side closed|GitHub API 5\d\d|HTTP 5\d\d|OUTCOME_UNKNOWN/i;
+export function unclearReply(body) {
+  try { const m = JSON.parse(body); const r = m && m.result; if (m && m.error) return UNCLEAR_RE.test(String(m.error.message || ""));
+    return !!(r && r.isError && UNCLEAR_RE.test((r.content || []).map((c) => c && c.text).join(" "))); } catch { return true; }
 }
 const okReply = (body) => { try { const m = JSON.parse(body); return !!(m && m.result && !m.result.isError); } catch { return false; } };
 
@@ -155,10 +165,13 @@ export function withIdempotency(httpHandler, store) {
     if (b.kind === "conflict") {
       return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
     }
+    if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`);
+    if (b.kind === "unknown") return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
     if (b.kind === "replay") return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(b.body, id));
     if (b.kind === "wait") {
       const r = await b.promise;
       if (r.ok) return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(r.body, id));
+      if (r.unknown) return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
       return toolErr(`IDEMPOTENCY_IN_FLIGHT_FAILED: the first call with ${ARG} "${key}" failed, so this repeat did nothing. Repeat the call to try again.`);
     }
     // run: forward without the key, remember a successful reply
@@ -166,9 +179,10 @@ export function withIdempotency(httpHandler, store) {
     const cap = capture(res);
     try {
       await httpHandler(replay(body), cap.fake);
-    } catch (e) { b.finish("", false); throw e; }
+    } catch (e) { b.finish("", false, true); throw e; }
     const out = cap.result();
-    b.finish(out.body, out.status === 200 && okReply(out.body));
+    const ok = out.status === 200 && okReply(out.body);
+    b.finish(out.body, ok, !ok && unclearReply(out.body));
     return send(res, out.status, out.headers, out.body);
   };
 }

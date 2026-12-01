@@ -37,10 +37,10 @@ export function baseEffect(tool) {
 export function effectOf(tool, args = {}) {
   const base = baseEffect(tool);
   if (tool === "update_ref" && args.force) return "destructive";
-  if (tool === "copy_path" && args.move) return "destructive";
+  if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
-  if (/_write$/.test(tool) && /^(delete|remove)/.test(String(args.method || args.action || ""))) return "destructive";
+  if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;
 }
 
@@ -61,11 +61,12 @@ const TIER_ALLOWS = {
 //   deny_paths[], calls_per_minute (number|null) }  — every list accepts * wildcards.
 export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
   const tier = TIERS.includes(p.tier) ? p.tier : fallbackTier;
-  const list = (v) => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
+  // A string is accepted as a comma list (never silently dropped: an empty list means "no restriction").
+  const list = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(",") : []).map((x) => String(x).trim()).filter(Boolean);
   const cpm = Number(p.calls_per_minute);
   return {
     tier,
-    enabled: p.enabled !== false,
+    enabled: !(p.enabled === false || p.enabled === 0 || String(p.enabled).toLowerCase() === "false"),
     label: String(p.label || ""),
     expires_at: p.expires_at || null,
     allow_tools: list(p.allow_tools),
@@ -78,18 +79,42 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
 }
 
 export function glob(pattern, value) {
-  const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "i");
+  const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is");
   return re.test(String(value));
 }
 const anyGlob = (patterns, v) => patterns.some((p) => glob(p, v));
 
-function pathsOf(args) {
+// Canonical form for matching: no leading "./" or "/", no "//", no trailing "/".
+export function canonPath(v) {
+  let x = String(v).replace(/\\/g, "/");
+  x = x.replace(/\/{2,}/g, "/");
+  while (/^\.?\//.test(x)) x = x.replace(/^\.?\//, "");
+  return x.replace(/\/+$/, "");
+}
+const PATH_KEYS = ["path", "dest_path", "source_path", "target_path", "target", "file_path", "filename"];
+export function pathsOf(args) {
   const out = [];
-  for (const k of ["path", "dest_path", "source_path", "target_path"]) if (args[k]) out.push(String(args[k]));
-  if (Array.isArray(args.files)) for (const f of args.files) if (f && f.path) out.push(String(f.path));
-  if (Array.isArray(args.parts)) for (const f of args.parts) if (typeof f === "string") out.push(f);
+  const add = (v) => { if (typeof v === "string" && v) out.push(canonPath(v)); };
+  for (const k of PATH_KEYS) add(args[k]);
+  if (Array.isArray(args.files)) for (const f of args.files) if (f && typeof f === "object") add(f.path);
+  if (Array.isArray(args.parts)) for (const f of args.parts) add(f);
+  if (Array.isArray(args.items)) for (const it of args.items) if (it && typeof it === "object") { add(it.from); add(it.to); add(it.path); }
   return out;
 }
+
+// Every repository a call touches (reads included): owner/repo, a copy source, a new repository's name.
+export function reposOf(tool, args) {
+  const out = [];
+  const add = (o, r) => { if (o || r) out.push(`${o || "*"}/${r || "*"}`); };
+  add(args.owner, args.repo);
+  if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
+  if (tool === "create_repository" || tool === "create_repository_using_template") add(args.organization || args.owner, args.name);
+  return out;
+}
+
+// Tools that write git content to a branch; with write_branches set they must name the branch.
+const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
+  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.
 export function toolVisible(profile, tool) {
@@ -99,7 +124,8 @@ export function toolVisible(profile, tool) {
   return TIER_ALLOWS[p.tier].has(baseEffect(tool));
 }
 
-export function filterTools(profile, tools) {
+export function filterTools(profile, tools, now = Date.now()) {
+  if (!profile.enabled || (profile.expires_at && !(Date.parse(profile.expires_at) > now))) return [];
   return (tools || []).filter((t) => toolVisible(profile, t.name)).map((t) => ({
     ...t,
     annotations: { ...annotationsFor(t.name), ...(t.annotations || {}) },
@@ -111,22 +137,25 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   const p = profile;
   const no = (code, reason) => ({ ok: false, code, reason });
   if (!p.enabled) return no("connection_disabled", "This connection is switched off. An admin can switch it on (admin page → connection → enabled).");
-  if (p.expires_at && Date.parse(p.expires_at) <= now) return no("connection_expired", `This connection expired at ${p.expires_at}. An admin can extend it (admin page → expires).`);
+  if (p.expires_at && !(Date.parse(p.expires_at) > now)) return no("connection_expired", `This connection expired at ${p.expires_at}. An admin can extend it (admin page → expires).`);
   if (anyGlob(p.deny_tools, tool)) return no("tool_denied", `Tool "${tool}" is in this connection's deny list (admin page → deny tools).`);
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return no("tool_not_allowed", `Tool "${tool}" is not in this connection's allow list (admin page → allow tools).`);
   const effect = effectOf(tool, args);
   if (!TIER_ALLOWS[p.tier].has(effect)) {
     return no("tier_too_low", `This connection is "${p.tier}"; "${tool}" with these arguments is a ${effect} action. An admin can raise the level (admin page → level: ${effect === "destructive" ? "full" : "read-write"}).`);
   }
-  const owner = args.owner, repo = args.repo;
-  if (p.repos.length && (owner || repo)) {
-    const full = `${owner || "*"}/${repo || "*"}`;
-    if (!anyGlob(p.repos, full)) return no("repo_not_allowed", `Repository ${full} is not in this connection's repo list (admin page → repos).`);
+  if (p.repos.length) {
+    const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));
+    if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
   }
   if (effect !== "read") {
-    const branch = args.branch || args.ref || args.head;
-    if (p.write_branches.length && branch && !anyGlob(p.write_branches, String(branch).replace(/^refs\/heads\//, ""))) {
-      return no("branch_not_allowed", `Writing to branch "${branch}" is not allowed for this connection (admin page → write branches).`);
+    if (p.write_branches.length) {
+      const names = ["branch", "ref"].map((k) => args[k]).filter((v) => typeof v === "string" && v)
+        .map((v) => v.replace(/^(refs\/)?heads\//, ""));
+      if (tool === "merge_pull_request") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
+      if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
+      const badB = names.find((b) => !anyGlob(p.write_branches, b));
+      if (badB) return no("branch_not_allowed", `Writing to branch "${badB}" is not allowed for this connection (admin page → write branches).`);
     }
     const bad = pathsOf(args).find((x) => anyGlob(p.deny_paths, x));
     if (bad) return no("path_denied", `Path "${bad}" is protected for this connection (admin page → protected paths).`);
