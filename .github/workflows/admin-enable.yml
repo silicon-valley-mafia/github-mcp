@@ -1,0 +1,78 @@
+name: "admin page - ENABLE"
+# Turns the Worker's /admin page ON with a fresh one-time passcode (TODO #76 Part B; owner rulings 2026-12-01).
+# - The passcode never appears in this public run: only its salted hash goes to the Worker, and the passcode itself
+#   is written to admin/PASSCODE.md in the PRIVATE repository named by the secret AUDIT_LOG_REPO.
+# - Login also needs the master password (secret ADMIN_MASTER_PASSWORD) unless the login mode is "either".
+# - The page stays on until "admin page - DISABLE" runs, or until the auto-off timer set on the page runs out.
+# - Running this again replaces the passcode and ends every open admin session.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: admin-page
+  cancel-in-progress: false
+jobs:
+  enable:
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+      MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+      AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
+      HAS_MASTER: ${{ secrets.ADMIN_MASTER_PASSWORD != '' }}
+      ADMIN_LOGIN_MODE: ${{ vars.ADMIN_LOGIN_MODE }}
+      WORKER_URL_VAR: ${{ vars.WORKER_URL }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: "Check setup (names only)"
+        run: |
+          mode=$(echo "${ADMIN_LOGIN_MODE:-both}" | tr 'A-Z' 'a-z'); [ "$mode" = either ] || mode=both
+          echo "login mode (variable): $mode"
+          [ -n "$RUNNER_KEY" ] || { echo "RUNNER_KEY secret missing"; exit 1; }
+          if [ -z "$AUDIT_LOG_REPO" ]; then
+            if [ "$mode" = both ]; then echo "AUDIT_LOG_REPO secret missing: nowhere private to put the passcode, and mode 'both' needs it. See docs/OWNER-SETUP.md."; exit 1; fi
+            echo "::warning::AUDIT_LOG_REPO not set: the passcode is not delivered; log in with the master password (mode 'either')."
+          fi
+          if [ "$HAS_MASTER" != true ]; then
+            if [ "$mode" = both ]; then echo "ADMIN_MASTER_PASSWORD secret missing and mode is 'both'. See docs/OWNER-SETUP.md."; exit 1; fi
+            echo "::warning::ADMIN_MASTER_PASSWORD not set: only the passcode can log in."
+          fi
+      - name: "Worker address (masked)"
+        run: |
+          url="$WORKER_URL_VAR"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "New passcode -> private repo; hash -> Worker"
+        run: |
+          pc=$(openssl rand -hex 12)
+          echo "::add-mask::$pc"
+          salt=$(openssl rand -hex 16)
+          hash=$(printf '%s%s' "$salt" "$pc" | sha256sum | cut -d' ' -f1)
+          if [ -n "$AUDIT_LOG_REPO" ]; then
+            api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
+            gh_h=(-H "Authorization: Bearer $MCP_GH_PAT" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+            sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
+            when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            body=$(printf '# github-mcp admin passcode\n\nPasscode: `%s`\n\nIssued %s by run %s/%s/actions/runs/%s (one-time: the next ENABLE run replaces it; DISABLE deletes this file).\n' "$pc" "$when" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" | base64 -w0)
+            jq -n --arg m "admin passcode issued $when" --arg c "$body" --arg s "$sha" '{message:$m, content:$c} + (if $s == "" then {} else {sha:$s} end)' > put.json
+            code=$(curl -sS -o put.out -w '%{http_code}' -X PUT "${gh_h[@]}" "$api" --data @put.json)
+            rm -f put.json
+            if [ "$code" != 200 ] && [ "$code" != 201 ]; then echo "could not write the passcode to the private repo (HTTP $code): $(jq -r '.message // empty' put.out)"; rm -f put.out; exit 1; fi
+            rm -f put.out
+            echo "passcode written to the private repo (admin/PASSCODE.md)"
+          fi
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data "{\"action\":\"enable\",\"pass_hash\":\"$hash\",\"salt\":\"$salt\"}")
+          echo "$r" | jq '{ok, enabled, mode, master_password_set, error}'
+          [ "$(echo "$r" | jq -r '.enabled')" = "true" ]
+      - name: "Summary"
+        run: |
+          {
+            echo "### Admin page is ON"
+            echo "- Open **/admin** on the Worker address (Cloudflare dashboard > Workers & Pages, or docs/OWNER-SETUP.md)."
+            echo "- Passcode: file \`admin/PASSCODE.md\` in the private repo named by the secret AUDIT_LOG_REPO (not shown here)."
+            echo "- Stays on until **admin page - DISABLE** runs or the auto-off timer set on the page runs out."
+          } >> "$GITHUB_STEP_SUMMARY"
