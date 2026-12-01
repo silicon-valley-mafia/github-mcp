@@ -160,3 +160,7 @@ until done and writes counts only to the log (the target repository name is mask
 - `copy_path`: if the connection drops while the branch is moved, it re-reads the branch and reports the real
   outcome (`written` + note, or "not written, safe to retry"); it never commits twice.
 - New: `actions_cleanup` (above).
+
+**runner 0.8.7:** a batch also stops after `time_budget_ms` (default 70000; GitHub takes a few seconds per run
+delete, so a big batch would otherwise outlast the Worker's ~110 s call limit), and the run list is paged by
+`total_count` (right after deletions GitHub returns short pages, which must not be read as the end of the list).
