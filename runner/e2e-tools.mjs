@@ -48,7 +48,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization/i;
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {
@@ -258,8 +258,9 @@ async function main() {
   // ---------------- more coverage: safe reads + reversible writes ----------------
   await t("add_reply_to_pull_request_comment", async () => {
     const rc = await call("pull_request_read", { method: "get_review_comments", owner: O, repo: R, pullNumber: pr });
-    const m = JSON.stringify(rc).match(/"(?:databaseId|id)"\s*:\s*(\d{5,})/);
-    ok(m, "no review comment id found");
+    const s = JSON.stringify(rc);
+    const m = s.match(/"(?:databaseId|database_id|id|ID|commentId|comment_id)"\s*:\s*"?(\d{5,})/i) || s.match(/discussion_r(\d{5,})/);
+    ok(m, `no review comment id found in: ${s.slice(0, 160)}`);
     await call("add_reply_to_pull_request_comment", { owner: O, repo: R, pullNumber: pr, commentId: Number(m[1]), body: "e2e reply" });
   });
   await t("get_tag", async () => { try { await call("get_tag", { owner: O, repo: R, tag: "no-such-tag" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 (expected)"; } });
