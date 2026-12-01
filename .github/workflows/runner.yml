@@ -38,6 +38,8 @@ jobs:
       QUEUE_CONCURRENCY: ${{ vars.QUEUE_CONCURRENCY }}
       QUEUE_MAX_PENDING: ${{ vars.QUEUE_MAX_PENDING }}
       QUEUE_MAX_WAIT_MS: ${{ vars.QUEUE_MAX_WAIT_MS }}
+      # Reply budget per tool call (output shaping): 10000..2000000 characters, default 100000; "off" = no budget.
+      OUTPUT_MAX_CHARS: ${{ vars.OUTPUT_MAX_CHARS }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
