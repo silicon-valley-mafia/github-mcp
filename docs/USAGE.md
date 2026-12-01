@@ -127,3 +127,36 @@ All of these mean **nothing was read or changed**.
 | `IDEMPOTENCY_BUSY (retryable)` | Over 500 keyed calls are running at once. | Wait a few seconds, repeat. |
 
 `write_binary` with `url`: the address and every redirect must be `https://` and not a local / private address; downloads are capped at 100 MB while reading.
+
+## Actions housekeeping: `actions_cleanup` (runner 0.8.5)
+
+Deletes old workflow runs of one repository, or only their logs and artifacts.
+
+| argument | meaning |
+|---|---|
+| **owner, repo, confirm** | `confirm` must be exactly `owner/repo` |
+| mode | `runs` (default): delete whole runs (their logs and artifacts go with them). `logs_artifacts`: delete only logs + artifacts, the run records stay |
+| keep_latest | newest runs never touched (default 5; counted over all runs, or over `workflow` when given) |
+| workflow | optional workflow file name or id, e.g. `ci.yml` |
+| dry_run | **default true**: only reports what would go. Pass `false` to delete |
+| max_deletes | delete calls per batch (default 40, max 150) |
+| below_run_id | `logs_artifacts` only: continue below this run id (returned by the previous batch) |
+
+- Runs that are not completed (queued, in progress) are never touched.
+- Delete calls are spaced 0.6 s apart; on a GitHub rate limit the batch stops cleanly (`stopped`) and can be repeated later.
+- Works in batches: repeat while `done` is `false` (same arguments; for `logs_artifacts` add `below_run_id`).
+- Permission profiles: a dry run counts as a **read**; `dry_run: false` is **destructive** (full tier only).
+- The token needs **Actions: Read and write** on the target repository.
+
+**From the Actions tab:** workflow *custom GitHub MCP - Actions housekeeping* (`housekeeping.yml`): inputs `repo`,
+`mode`, `keep_latest`, `workflow`, `dry_run` (ticked by default). It calls the tool through the Worker in batches
+until done and writes counts only to the log (the target repository name is masked; this repository is public).
+
+## Changes in runner 0.8.3 – 0.8.5
+
+- `update_ref` and `delete_branch` are **atomic**: GitHub itself checks that the ref is still at the commit that was
+  read (GraphQL `updateRefs` with `beforeOid`). A push by someone else in between makes the call fail with nothing
+  changed, so it is never overwritten or deleted. `update_ref` with `expected_sha` never creates a missing ref.
+- `copy_path`: if the connection drops while the branch is moved, it re-reads the branch and reports the real
+  outcome (`written` + note, or "not written, safe to retry"); it never commits twice.
+- New: `actions_cleanup` (above).
