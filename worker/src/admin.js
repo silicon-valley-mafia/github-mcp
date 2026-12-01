@@ -1,0 +1,268 @@
+// Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
+// - Off by default. Turned on only by the workflow admin-enable.yml and off by admin-disable.yml.
+// - Login = one-time passcode (from the enable run) + master password (secret ADMIN_MASTER_PASSWORD).
+//   Mode "both" (default) needs both; "either" accepts one. Mode from the page, else var ADMIN_LOGIN_MODE.
+//   Weakening to "either" on the page needs both, once.
+// - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
+// - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
+import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor } from "./profiles.js";
+
+const SESSION_MS = 60 * 60 * 1000;
+const FAIL_WINDOW_MS = 15 * 60 * 1000;
+const FAIL_MAX = 5;
+const LOG_MAX = 50;
+
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+export async function sha256hex(s) { return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)))); }
+function randomHex(n = 32) { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); }
+
+function j(obj, status = 200, extra = {}) {
+  return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...extra } });
+}
+const notFound = () => j({ error: "not found" }, 404);
+
+async function loadState(env) {
+  const s = await env.STATE.get("admin", "json");
+  if (!s || !s.enabled) return null;
+  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await env.STATE.delete("admin"); return null; }
+  return s;
+}
+async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
+function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
+
+export function loginMode(s, env) {
+  const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
+  return m === "either" ? "either" : "both";
+}
+
+function cookieOf(request) {
+  const m = /(?:^|;\s*)gm_admin=([a-f0-9]{64})/.exec(request.headers.get("cookie") || "");
+  return m ? m[1] : null;
+}
+async function sessionOk(request, s) {
+  const c = cookieOf(request);
+  if (!c) return false;
+  const h = await sha256hex(c);
+  const now = Date.now();
+  return (s.sessions || []).some((x) => x.h === h && x.exp > now);
+}
+
+// Checks the credentials against the current mode. Returns { ok, passOk, pwOk, reason }.
+async function checkCreds(env, s, passcode, password, safeEqual, mode) {
+  const passOk = !!passcode && !!s.pass_hash && (await safeEqual(await sha256hex(s.salt + String(passcode)), s.pass_hash));
+  const pwOk = !!password && !!env.ADMIN_MASTER_PASSWORD && (await safeEqual(String(password), String(env.ADMIN_MASTER_PASSWORD)));
+  if (mode === "both" && !env.ADMIN_MASTER_PASSWORD) return { ok: false, passOk, pwOk, reason: "login mode is 'both' but the secret ADMIN_MASTER_PASSWORD is not set" };
+  return { ok: mode === "both" ? passOk && pwOk : passOk || pwOk, passOk, pwOk };
+}
+
+async function readBody(request) { try { return await request.json(); } catch { return {}; } }
+
+async function connectionsView(env, clientKeys) {
+  const data = await loadProfiles(env);
+  const present = new Set();
+  const rows = [];
+  for (const k of clientKeys(env)) {
+    const id = await keyId(k);
+    present.add(id);
+    rows.push({ id, present: true, stored: !!data.connections[id], profile: profileFor(data, id, env) });
+  }
+  for (const id of Object.keys(data.connections)) {
+    if (!present.has(id)) rows.push({ id, present: false, stored: true, profile: profileFor(data, id, env) });
+  }
+  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null };
+}
+
+// Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
+async function control(request, env, runnerKeyOk) {
+  if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
+  const b = await readBody(request);
+  if (b.action === "disable") {
+    await env.STATE.delete("admin");
+    await env.STATE.delete("admin_fail");
+    return j({ ok: true, enabled: false });
+  }
+  if (b.action === "enable") {
+    if (!/^[a-f0-9]{64}$/.test(String(b.pass_hash || "")) || !/^[a-f0-9]{16,}$/.test(String(b.salt || ""))) return j({ error: "pass_hash (sha256 hex) and salt (hex) required" }, 400);
+    const old = await env.STATE.get("admin", "json");
+    const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
+    logEvent(s, "enabled by workflow (new passcode; earlier sessions ended)");
+    await saveState(env, s);
+    await env.STATE.delete("admin_fail");
+    return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
+  }
+  if (b.action === "import_profiles") {
+    // Config-file route (owner ruling: config file AND admin page, same store). The deploy workflow sends the JSON in
+    // the optional secret PROFILES_CONFIG: { "default_tier"?: tier, "connections": { "<16-hex id>": profile, ... } }.
+    // Listed connections are replaced; others are left as they are. Works whether the admin page is on or off.
+    const cfg = b.config && typeof b.config === "object" ? b.config : null;
+    if (!cfg || !cfg.connections || typeof cfg.connections !== "object") return j({ error: "config.connections (object) required" }, 400);
+    const ids = Object.keys(cfg.connections);
+    const bad = ids.filter((id) => !/^[a-f0-9]{16}$/.test(id));
+    if (bad.length) return j({ error: `connection ids must be 16-hex: ${bad.slice(0, 3).join(", ")}` }, 400);
+    for (const id of ids) {
+      const t = cfg.connections[id] && cfg.connections[id].tier;
+      if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
+    }
+    const data = await loadProfiles(env);
+    for (const id of ids) data.connections[id] = normalizeProfile(cfg.connections[id] || {}, profileFor(data, id, env).tier);
+    data.imported_at = new Date().toISOString();
+    await saveProfiles(env, data);
+    const s = await env.STATE.get("admin", "json");
+    if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
+    return j({ ok: true, imported: ids.length });
+  }
+  return j({ error: "action must be enable, disable or import_profiles" }, 400);
+}
+
+export async function handleAdmin(request, env, path, deps) {
+  const { safeEqual, clientKeys, runnerKeyOk } = deps;
+  if (!env.STATE) return notFound();
+  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk);
+
+  const s = await loadState(env);
+  if (!s) return notFound(); // admin page is off: look exactly like a missing route
+
+  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
+
+  // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
+  if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
+    return j({ error: "bad request" }, 400);
+  }
+
+  if (path === "/admin/login" && request.method === "POST") {
+    const f = (await env.STATE.get("admin_fail", "json")) || { n: 0, since: Date.now() };
+    if (Date.now() - f.since > FAIL_WINDOW_MS) { f.n = 0; f.since = Date.now(); }
+    if (f.n >= FAIL_MAX) return j({ error: "too many failed logins; try again later", retry_after_s: Math.ceil((f.since + FAIL_WINDOW_MS - Date.now()) / 1000) }, 429);
+    const b = await readBody(request);
+    const mode = loginMode(s, env);
+    const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, mode);
+    if (!c.ok) {
+      f.n += 1;
+      await env.STATE.put("admin_fail", JSON.stringify(f), { expirationTtl: 3600 });
+      logEvent(s, "login refused");
+      await saveState(env, s);
+      return j({ error: c.reason || (mode === "both" ? "passcode and master password are both required" : "wrong passcode / password") }, 401);
+    }
+    const token = randomHex(32);
+    const now = Date.now();
+    s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + SESSION_MS }].slice(-5);
+    logEvent(s, `login ok (${[c.passOk && "passcode", c.pwOk && "master password"].filter(Boolean).join(" + ")})`);
+    await saveState(env, s);
+    await env.STATE.delete("admin_fail");
+    return j({ ok: true }, 200, { "set-cookie": `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MS / 1000}` });
+  }
+
+  if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
+
+  if (path === "/admin/logout" && request.method === "POST") {
+    const h = await sha256hex(cookieOf(request));
+    s.sessions = (s.sessions || []).filter((x) => x.h !== h);
+    await saveState(env, s);
+    return j({ ok: true }, 200, { "set-cookie": "gm_admin=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+  }
+
+  if (path === "/admin/api/state" && request.method === "GET") {
+    return j({
+      mode: loginMode(s, env), mode_source: s.mode ? "page" : (env.ADMIN_LOGIN_MODE ? "ADMIN_LOGIN_MODE" : "default"),
+      master_password_set: !!env.ADMIN_MASTER_PASSWORD, enabled_at: s.enabled_at, expires_at: s.expires_at,
+      tiers: TIERS, default_tier: profileFor({ connections: {} }, "", env).tier,
+      profiles_enforced: String(env.PROFILES || "on").toLowerCase() !== "off",
+      ...(await connectionsView(env, clientKeys)), log: s.log || [],
+    });
+  }
+
+  if (path === "/admin/api/connection" && request.method === "POST") {
+    const b = await readBody(request);
+    if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    const data = await loadProfiles(env);
+    if (b.reset) { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
+    else {
+      const p = b.profile || {};
+      if (p.tier !== undefined && !TIERS.includes(p.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
+      if (p.expires_at && !Number.isFinite(Date.parse(p.expires_at))) return j({ error: "expires_at must be an ISO date or empty" }, 400);
+      data.connections[b.id] = normalizeProfile(p, profileFor(data, b.id, env).tier);
+      logEvent(s, `connection ${b.id} set: tier=${data.connections[b.id].tier}${data.connections[b.id].enabled ? "" : " (disabled)"}`);
+    }
+    await saveProfiles(env, data);
+    await saveState(env, s);
+    return j({ ok: true, profile: b.reset ? null : data.connections[b.id] });
+  }
+
+  if (path === "/admin/api/timer" && request.method === "POST") {
+    const b = await readBody(request);
+    if (b.minutes === null || b.minutes === undefined || b.minutes === "" || Number(b.minutes) === 0) s.expires_at = null;
+    else {
+      const m = Number(b.minutes);
+      if (!Number.isFinite(m) || m < 1 || m > 60 * 24 * 365) return j({ error: "minutes must be 1..525600, or empty for no timer" }, 400);
+      s.expires_at = new Date(Date.now() + m * 60000).toISOString();
+    }
+    logEvent(s, s.expires_at ? `auto-off timer set: ${s.expires_at}` : "auto-off timer cleared (stays on until admin-disable)");
+    await saveState(env, s);
+    return j({ ok: true, expires_at: s.expires_at });
+  }
+
+  if (path === "/admin/api/mode" && request.method === "POST") {
+    const b = await readBody(request);
+    if (!["both", "either", "default"].includes(b.mode)) return j({ error: "mode must be both, either or default" }, 400);
+    const next = b.mode === "default" ? (String(env.ADMIN_LOGIN_MODE || "both").toLowerCase() === "either" ? "either" : "both") : b.mode;
+    if (next === "either" && loginMode(s, env) === "both") {
+      const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, "both");
+      if (!c.ok) return j({ error: "switching to 'either' weakens login: enter both the passcode and the master password" }, 401);
+    }
+    if (next === "both" && !env.ADMIN_MASTER_PASSWORD) return j({ error: "'both' needs the secret ADMIN_MASTER_PASSWORD; set it first" }, 400);
+    s.mode = b.mode === "default" ? null : b.mode;
+    logEvent(s, `login mode: ${loginMode(s, env)}${s.mode ? "" : " (default)"}`);
+    await saveState(env, s);
+    return j({ ok: true, mode: loginMode(s, env) });
+  }
+
+  return notFound();
+}
+
+function page(mode) {
+  const nonce = randomHex(16);
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>github-mcp admin</title><style nonce="${nonce}">
+body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
+input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
+th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}code{background:#f6f8fa;padding:0 .2rem}
+#app{display:none}</style></head><body><h1>github-mcp — connection permissions</h1>
+<div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
+<p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
+<button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
+<div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
+<h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
+<table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>allow tools</th><th>deny tools</th><th>expires (ISO)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" style="width:7rem" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
+<h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
+<input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
+<h2>Recent admin events</h2><ul id="log" class="muted"></ul></div>
+<script nonce="${nonce}">
+const $=(i)=>document.getElementById(i);
+const api=async(p,b)=>{const r=await fetch(p,b===undefined?{credentials:"same-origin"}:{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)});let d={};try{d=await r.json()}catch{}return{s:r.status,d}};
+const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
+let tiers=[];
+async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
+$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
+$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");
+$("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
+return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td>'+t("expires_at",p.expires_at??"")+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
+$("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("")}
+$("rows").addEventListener("click",async(ev)=>{const a=ev.target.dataset.a;if(!a)return;const tr=ev.target.closest("tr");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
+const body=a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:g("expires_at").value||null}};
+const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
+$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200)load();else $("lmsg").textContent=d.error||("error "+s)};
+$("out").onclick=async()=>{await api("/admin/logout",{});load()};
+$("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
+$("tclr").onclick=async()=>{await api("/admin/api/timer",{minutes:null});load()};
+$("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};
+load();
+</script></body></html>`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer",
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`,
+    },
+  });
+}

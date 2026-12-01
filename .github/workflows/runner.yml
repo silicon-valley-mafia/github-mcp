@@ -51,4 +51,7 @@ jobs:
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+          # Optional audit log (TODO #76 Part B): "owner/repo" of a PRIVATE repo, kept only as a secret. Its owner must
+          # be in ALLOWED_OWNERS. Unset = no audit log.
+          AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
         run: bash runner/run.sh

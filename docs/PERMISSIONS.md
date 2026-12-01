@@ -56,3 +56,24 @@ editing workflow files).
 - **Contents: Read and write** for `read_blob`, `grep_repo`, `patch_text`, `delete_branch`, `update_ref`.
 - **Workflows: Read and write** only if `update_ref` moves a branch to commits that change `.github/workflows/`.
 - `ALLOWED_OWNERS` still limits every extra tool. Per-caller, per-tool permission profiles are TODO #76.
+
+## Per-connection permissions (Worker 0.4.0) — TODO #76 Part B, now built
+
+The token above is what the **server** may do. On top of it, each client key (connection) gets its own limits,
+enforced in the Worker **before** anything reaches the runner:
+
+- Level: `read-only` (get/list/search/read tools), `read-write` (+ create/update/commit/append), `full`
+  (+ delete, merge, force-move a ref, move or delete files). Unknown tools count as writes. Some arguments raise the
+  level of a call (e.g. `update_ref` with `force`, `commit_files` with a delete, `*_write` with method delete).
+- Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute.
+- `tools/list` only shows a connection the tools it may call, with `readOnlyHint` / `destructiveHint` annotations
+  (ChatGPT treats tools without `readOnlyHint` as writes).
+- Set them on the admin page or with the secret `PROFILES_CONFIG` — see `docs/OWNER-SETUP.md` sections 4–5.
+- Emergency off switch: repository variable `PROFILES=off`, then redeploy.
+
+## Audit log (runner 0.6.0)
+
+With the secret `AUDIT_LOG_REPO` set, every tool call (allowed or refused) becomes one JSON line in that private
+repo: time, connection id, tool, effect, decision, code, repo, branch, first path, outcome, duration — **never argument
+values or file contents**. Needs **Contents: Read and write** on that repo for `MCP_GH_PAT`, and its owner in
+`ALLOWED_OWNERS`. Refusals that happen while the runner sleeps are sent with the next call (best effort).

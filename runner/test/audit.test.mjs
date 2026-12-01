@@ -1,0 +1,111 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { cleanEvent, decodeAuditHeader, outcomeOf, makeAuditLog, withAudit } from "../audit.mjs";
+
+const enc = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+
+test("cleanEvent keeps only known short fields; needs tool + decision", () => {
+  const e = cleanEvent({ tool: "get_me", decision: "allow", text: "secret", path: "p".repeat(500), ms: 12.6, conn: "abc" });
+  assert.equal(e.text, undefined);
+  assert.equal(e.path.length, 200);
+  assert.equal(e.ms, 13);
+  assert.ok(Date.parse(e.at));
+  assert.equal(cleanEvent({ tool: "x" }), null);
+  assert.equal(cleanEvent("nope"), null);
+});
+
+test("decodeAuditHeader tolerates garbage", () => {
+  assert.deepEqual(decodeAuditHeader("%%%"), []);
+  assert.deepEqual(decodeAuditHeader(enc({ not: "array" })), []);
+  assert.equal(decodeAuditHeader(enc([{ tool: "a", decision: "allow" }, { bad: 1 }])).length, 1);
+});
+
+test("outcomeOf", () => {
+  assert.equal(outcomeOf('{"result":{"isError":true}}'), "error");
+  assert.equal(outcomeOf('{"result":{"content":[]}}'), "ok");
+  assert.equal(outcomeOf('{"error":{"code":1}}'), "error");
+  assert.equal(outcomeOf("not json"), undefined);
+});
+
+test("disabled without a valid repo spec: nothing buffered", async () => {
+  const a = makeAuditLog({ repoSpec: "", appendText: async () => {} });
+  assert.equal(a.enabled, false);
+  assert.equal(a.add([{ tool: "x", decision: "allow" }]), 0);
+  assert.equal(makeAuditLog({ repoSpec: "not a repo", appendText: async () => {} }).enabled, false);
+});
+
+test("flush appends JSON lines per day to <dir>/<YYYY-MM>/<day>.jsonl on the default branch", async () => {
+  const writes = [];
+  const a = makeAuditLog({ repoSpec: "me/private-logs", appendText: async (x) => { writes.push(x); return {}; }, getDefaultBranch: async () => "trunk", dir: "aud" });
+  a.add([{ at: "2026-12-01T01:00:00Z", tool: "a", decision: "allow" }, { at: "2026-12-02T01:00:00Z", tool: "b", decision: "deny" }, { at: "2026-12-01T02:00:00Z", tool: "c", decision: "allow" }]);
+  const r = await a.flush();
+  assert.equal(r.written, 3);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].path, "aud/2026-12/2026-12-01.jsonl");
+  assert.equal(writes[0].branch, "trunk");
+  assert.equal(writes[0].owner, "me");
+  assert.equal(writes[0].text.trim().split("\n").length, 2);
+  assert.equal(a.size(), 0);
+});
+
+test("failed flush keeps events, hides the repo name in the error, and retries", async () => {
+  let fail = true;
+  const writes = [];
+  const a = makeAuditLog({ repoSpec: "me/private-logs", branch: "main", appendText: async (x) => { if (fail) throw new Error("boom on me/private-logs"); writes.push(x); } });
+  a.add([{ tool: "a", decision: "allow" }]);
+  await a.flush();
+  assert.equal(a.size(), 1);
+  assert.equal(a.stats().failures, 1);
+  assert.ok(!a.stats().last_error.includes("private-logs"));
+  fail = false;
+  await a.flush();
+  assert.equal(a.size(), 0);
+  assert.equal(writes.length, 1);
+});
+
+test("flushes never overlap", async () => {
+  let active = 0, maxActive = 0;
+  const a = makeAuditLog({ repoSpec: "me/l", branch: "main", appendText: async () => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 5)); active--; } });
+  a.add([{ tool: "a", decision: "allow" }]);
+  const p1 = a.flush();
+  a.add([{ tool: "b", decision: "allow" }]);
+  const p2 = a.flush();
+  await Promise.all([p1, p2]);
+  assert.equal(maxActive, 1);
+  assert.equal(a.stats().written, 2);
+});
+
+function fakeReq(url, headers = {}, body = "") {
+  const r = new EventEmitter();
+  r.url = url; r.method = "POST"; r.headers = headers;
+  r[Symbol.asyncIterator] = async function* () { if (body) yield Buffer.from(body); };
+  return r;
+}
+function fakeRes() {
+  const res = { status: 0, body: "", writeHead(s) { res.status = s; }, write(c) { res.body += c; return true; }, end(c) { if (c) res.body += c; res.done = true; } };
+  return res;
+}
+
+test("withAudit: X-Audit events get outcome + duration; /audit needs the key", async () => {
+  const added = [];
+  const audit = { enabled: true, add: (evs) => { added.push(...evs); return added.length; } };
+  const keyOk = (req) => req.headers["x-runner-key"] === "k";
+  const inner = async (req, res) => { res.writeHead(200); res.end('{"jsonrpc":"2.0","id":1,"result":{"isError":true}}'); };
+  const h = withAudit(inner, audit, keyOk);
+  await h(fakeReq("/mcp", { "x-runner-key": "k", "x-audit": enc([{ tool: "t", decision: "allow" }, { tool: "d", decision: "deny" }]) }), fakeRes());
+  assert.equal(added.length, 2);
+  assert.equal(added[0].outcome, "error");
+  assert.ok(added[0].ms >= 0);
+  assert.equal(added[1].outcome, undefined);
+  // without the key: header ignored
+  await h(fakeReq("/mcp", { "x-audit": enc([{ tool: "t", decision: "allow" }]) }), fakeRes());
+  assert.equal(added.length, 2);
+  const bad = fakeRes();
+  await h(fakeReq("/audit", {}, '{"events":[{"tool":"x","decision":"deny"}]}'), bad);
+  assert.equal(bad.status, 401);
+  const ok = fakeRes();
+  await h(fakeReq("/audit", { "x-runner-key": "k" }, '{"events":[{"tool":"x","decision":"deny"}]}'), ok);
+  assert.equal(ok.status, 200);
+  assert.equal(added.length, 3);
+});
