@@ -146,35 +146,117 @@ test("delete_repository needs confirm = owner/repo", async () => {
   assert.equal(out.deleted, true);
 });
 
-test("delete_branch refuses the default branch and returns a restore recipe", async () => {
-  const sha = "d".repeat(40);
+// Stateful fake of GitHub refs: REST reads + GraphQL updateRefs with GitHub's beforeOid / force rules.
+// race(ref) runs just before the mutation is applied, to simulate another writer in between.
+function refStore(initial, { ancestors = {}, race = null, dropAfterApply = false } = {}) {
+  const refs = { ...initial };
+  const Z = "0".repeat(40);
+  const isFF = (from, to) => (ancestors[to] || []).includes(from);
   const gh = fakeGh([
-    ["GET", /\/git\/ref\/heads\//, () => ok({ object: { sha } })],
-    ["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })],
-    ["DELETE", /\/git\/refs\/heads\/feat%2Fx|\/git\/refs\/heads\/feat\/x/, () => ok(null, 204)],
+    ["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main", node_id: "R_1" })],
+    ["GET", /\/git\/ref\//, (u) => {
+      const name = decodeURIComponent(u.split("/git/ref/")[1]);
+      return name in refs ? ok({ object: { sha: refs[name] } }) : ok({ message: "Not Found" }, 404);
+    }],
+    ["POST", /^\/graphql$/, (u, b) => {
+      assert.match(b.query, /updateRefs/);
+      assert.equal(b.variables.id, "R_1");
+      const up = b.variables.u[0];
+      const name = up.name.replace(/^refs\//, "");
+      if (race) race(refs, name);
+      const cur = name in refs ? refs[name] : Z;
+      if (up.beforeOid !== cur) return ok({ data: null, errors: [{ message: "Something went wrong while executing your query." }] });
+      if (up.afterOid === Z) delete refs[name];
+      else {
+        if (cur !== Z && !up.force && !isFF(cur, up.afterOid)) return ok({ data: { updateRefs: null }, errors: [{ type: "UNPROCESSABLE", message: "rejecting non-fast forward update" }] });
+        refs[name] = up.afterOid;
+      }
+      if (dropAfterApply) throw new Error("fetch failed: socket hang up");
+      return ok({ data: { updateRefs: { clientMutationId: null } } });
+    }],
   ]);
+  gh.refs = refs;
+  return gh;
+}
+const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40);
+const mut = (gh) => gh.calls.filter((c) => c.url === "/graphql");
+
+test("delete_branch refuses the default branch and returns a restore recipe", async () => {
+  const gh = refStore({ "heads/main": A, "heads/feat/x": B });
   const t = makeExtraTools({ gh });
   await assert.rejects(t.delete_branch({ owner: "me", repo: "r", branch: "main" }), /default branch/);
+  assert.equal(mut(gh).length, 0);
   const out = await t.delete_branch({ owner: "me", repo: "r", branch: "feat/x" });
-  assert.deepEqual(out.restore, { tool: "update_ref", ref: "heads/feat/x", sha, create_if_missing: true });
+  assert.equal(out.deleted, true);
+  assert.deepEqual(out.restore, { tool: "update_ref", ref: "heads/feat/x", sha: B, create_if_missing: true });
+  assert.equal("heads/feat/x" in gh.refs, false);
+  assert.equal(mut(gh)[0].body.variables.u[0].beforeOid, B, "delete is compare-and-swap");
+  assert.equal((await t.delete_branch({ owner: "me", repo: "r", branch: "nope" })).reason, "branch not found");
+});
+
+test("delete_branch: a push between check and delete keeps the branch (nothing lost)", async () => {
+  const gh = refStore({ "heads/main": A, "heads/w": B }, { race: (refs, n) => { if (n === "heads/w") refs[n] = C; } });
+  await assert.rejects(makeExtraTools({ gh }).delete_branch({ owner: "me", repo: "r", branch: "w" }), /moved to c{40}.*nothing deleted/);
+  assert.equal(gh.refs["heads/w"], C);
+  const gh2 = refStore({ "heads/main": A, "heads/w": B });
+  await assert.rejects(makeExtraTools({ gh: gh2 }).delete_branch({ owner: "me", repo: "r", branch: "w", expected_sha: C }), /not c{40}/);
+  assert.equal(mut(gh2).length, 0);
+});
+
+test("delete_branch: deleted by someone else meanwhile / dropped connection are reported truthfully", async () => {
+  const gh = refStore({ "heads/main": A, "heads/w": B }, { race: (refs, n) => { delete refs[n]; } });
+  const out = await makeExtraTools({ gh }).delete_branch({ owner: "me", repo: "r", branch: "w" });
+  assert.equal(out.deleted, false);
+  assert.match(out.reason, /someone else/);
+  const gh2 = refStore({ "heads/main": A, "heads/w": B }, { dropAfterApply: true });
+  const out2 = await makeExtraTools({ gh: gh2 }).delete_branch({ owner: "me", repo: "r", branch: "w" });
+  assert.equal(out2.deleted, true);
+  assert.match(out2.note, /connection dropped/);
 });
 
 test("update_ref: fast-forward only unless force; create_if_missing", async () => {
-  const old = "1".repeat(40); const neu = "2".repeat(40);
-  let patched = null;
-  const gh = fakeGh([
-    ["GET", /\/git\/ref\/heads\/main$/, () => ok({ object: { sha: old } })],
-    ["GET", /\/git\/ref\/tags\/v1$/, () => ok(null, 404)],
-    ["POST", /\/git\/refs$/, (u, b) => ok({ ref: b.ref })],
-    ["PATCH", /\/git\/refs\/heads\/main$/, (u, b) => { patched = b; return b.force ? ok({}) : ok({ message: "Update is not a fast forward" }, 422); }],
-  ]);
+  const gh = refStore({ "heads/main": A }, { ancestors: { [C]: [A] } });
   const t = makeExtraTools({ gh });
-  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "main", sha: neu }), /force: true/);
-  const out = await t.update_ref({ owner: "me", repo: "r", ref: "refs/heads/main", sha: neu, force: true });
-  assert.equal(patched.force, true);
-  assert.equal(out.old_sha, old);
-  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: neu }), /create_if_missing/);
-  assert.equal((await t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: neu, create_if_missing: true })).created, true);
+  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "main", sha: B }), /force: true/);
+  assert.equal(gh.refs["heads/main"], A);
+  const ff = await t.update_ref({ owner: "me", repo: "r", ref: "main", sha: C });
+  assert.equal(ff.updated, true);
+  const out = await t.update_ref({ owner: "me", repo: "r", ref: "refs/heads/main", sha: B, force: true });
+  assert.equal(out.old_sha, C);
+  assert.equal(out.forced, true);
+  assert.equal(gh.refs["heads/main"], B);
+  assert.deepEqual(out.undo, { tool: "update_ref", ref: "heads/main", sha: C, force: true, expected_sha: B });
+  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: B }), /create_if_missing/);
+  assert.equal((await t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: B, create_if_missing: true })).created, true);
+  assert.equal(gh.refs["tags/v1"], B);
+  assert.equal((await t.update_ref({ owner: "me", repo: "r", ref: "main", sha: B })).updated, false);
+});
+
+test("update_ref: expected_sha never creates a missing ref", async () => {
+  const gh = refStore({ "heads/main": A });
+  await assert.rejects(makeExtraTools({ gh }).update_ref({ owner: "me", repo: "r", ref: "gone", sha: B, expected_sha: A, create_if_missing: true }), /does not exist.*nothing changed/);
+  assert.equal("heads/gone" in gh.refs, false);
+  assert.equal(mut(gh).length, 0);
+});
+
+test("update_ref force: a push in between is not overwritten", async () => {
+  const gh = refStore({ "heads/main": A }, { race: (refs, n) => { refs[n] = C; } });
+  await assert.rejects(makeExtraTools({ gh }).update_ref({ owner: "me", repo: "r", ref: "main", sha: B, force: true }), /moved to c{40}.*nothing changed/);
+  assert.equal(gh.refs["heads/main"], C, "the other writer's commit survives");
+});
+
+test("update_ref create: someone else creating the ref first is not overwritten", async () => {
+  const gh = refStore({ "heads/main": A }, { race: (refs, n) => { refs[n] = C; } });
+  await assert.rejects(makeExtraTools({ gh }).update_ref({ owner: "me", repo: "r", ref: "new", sha: B, create_if_missing: true }), /created by someone else/);
+  assert.equal(gh.refs["heads/new"], C);
+  assert.equal(mut(gh)[0].body.variables.u[0].beforeOid, "0".repeat(40));
+});
+
+test("update_ref: dropped connection after GitHub applied the move reports success", async () => {
+  const gh = refStore({ "heads/main": A }, { ancestors: { [B]: [A] }, dropAfterApply: true });
+  const out = await makeExtraTools({ gh }).update_ref({ owner: "me", repo: "r", ref: "main", sha: B });
+  assert.equal(out.updated, true);
+  assert.match(out.note, /connection dropped/);
 });
 
 test("update_repository sends only the given fields; topics separately", async () => {

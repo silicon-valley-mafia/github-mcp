@@ -14,7 +14,7 @@ import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 import { withModePreserve } from "./filemode.mjs";
 
-export const SERVER_VERSION = "0.8.2";
+export const SERVER_VERSION = "0.8.3";
 const STARTED_AT = new Date().toISOString();
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
