@@ -68,3 +68,21 @@ Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of yo
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
 `sleeping`; `tools_cached`; which secrets are set (true/false only).
+
+## Extra tools (runner 0.4.0, TODO #78)
+
+Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-caller permissions come later with #76; until then every caller with the key can use them. Prefer official tools when they can do the job.
+
+| tool | use it for | key arguments | guard |
+|---|---|---|---|
+| `read_blob` | exact bytes of a blob by SHA (e.g. old versions) | owner, repo, sha, as | verifies git blob SHA |
+| `grep_repo` | search a whole repo incl. private (official code search can't) | owner, repo, pattern, ref, regex, ignore_case, path_prefix, context, max_matches | 1 tarball call; binary/large files skipped |
+| `patch_text` | edit a big file without re-emitting it | owner, repo, branch, path, edits[{old,new,count}], message, expected_head_sha | wrong match count → nothing written |
+| `delete_branch` | delete a branch | owner, repo, branch | refuses default branch; returns restore SHA |
+| `update_ref` | move/rewind a branch or tag | owner, repo, ref, sha, force, create_if_missing | fast-forward only unless `force`; returns undo SHA |
+| `update_repository` | description, homepage, visibility, default branch, has_* features, topics | owner, repo, fields | sends only given fields |
+| `delete_repository` | delete a repo | owner, repo, confirm | `confirm` must equal `owner/repo` |
+| `issue_dependencies` | blocked-by / blocking links | owner, repo, issue_number, action, other_issue_number | lean output |
+| `sub_issues` | list/add/remove/reprioritize sub-issues | owner, repo, issue_number, action, sub_issue_number, after/before | lean output |
+
+PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies/sub-issues; Contents RW for the rest. `update_ref` moving commits that touch `.github/workflows/` also needs Workflows RW.
