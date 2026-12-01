@@ -292,15 +292,17 @@ test("issue_dependencies and sub_issues: resolve ids, lean output", async () => 
 });
 
 // Fake Actions API: runs (newest first), artifacts per run, logs per run; DELETE removes them.
-function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null } = {}) {
+function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail502 = 0 } = {}) {
   const runs = [];
   for (let i = n; i >= 1; i--) runs.push({ id: 1000 + i, name: "CI", status: inProgress.includes(1000 + i) ? "in_progress" : "completed", conclusion: "success", created_at: new Date(Date.UTC(2026, 9, 1) + i * 3600e3).toISOString() });
   const arts = new Map(runs.map((r) => [r.id, Array.from({ length: artifactsPer }, (_, k) => r.id * 10 + k)]));
   const logs = new Set(runs.map((r) => r.id));
   const gh = fakeGh([
-    ["GET", /\/actions\/runs\?per_page=100&page=\d+$/, (u) => {
-      const page = Number(u.split("page=").pop());
-      return ok({ total_count: runs.length, workflow_runs: runs.slice((page - 1) * 100, page * 100) });
+    ["GET", /\/actions\/runs\?per_page=\d+&page=\d+&exclude_pull_requests=true$/, (u) => {
+      const q = new URLSearchParams(u.split("?")[1]);
+      const per = Number(q.get("per_page")), page = Number(q.get("page"));
+      if (fail502 > 0) { fail502--; const e = new Error("GitHub API 502: Server Error"); e.status = 502; throw e; }
+      return ok({ total_count: runs.length, workflow_runs: runs.slice((page - 1) * per, page * per) });
     }],
     ["GET", /\/actions\/runs\/\d+\/artifacts/, (u) => ok({ artifacts: (arts.get(Number(u.split("/runs/")[1].split("/")[0])) || []).map((id) => ({ id })) })],
     ["DELETE", /\/actions\/runs\/\d+\/logs$/, (u) => { const id = Number(u.split("/runs/")[1].split("/")[0]); if (!logs.delete(id)) return ok(null, 404); return ok(null, 204); }],
@@ -342,7 +344,7 @@ test("actions_cleanup runs: keeps the newest N and anything not completed, works
   assert.equal(out.done, true);
   assert.deepEqual(gh.runs.map((r) => r.id), [1150, 1149, 1148, 1147, 1146, 1003]);
   assert.deepEqual(out.skipped_not_completed, [1003]);
-  assert.equal(gh.calls.filter((c) => c.url.endsWith("&page=2")).length, 1, "paged over 100 runs (first call only)");
+  assert.equal(gh.calls.filter((c) => c.url.includes("&page=3&")).length, 1, "paged (50 per page) on the first call only");
 });
 
 test("actions_cleanup logs_artifacts: run records stay, cursor continues, nothing touched twice", async () => {
@@ -374,4 +376,12 @@ test("actions_cleanup spaces its delete calls", async () => {
   const waits = [];
   await makeExtraTools({ gh: actionsRepo(8), sleep: async (ms) => { waits.push(ms); } }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", dry_run: false, keep_latest: 5 });
   assert.deepEqual(waits, [600, 600]);
+});
+
+test("actions_cleanup: a 502 while listing is retried; a lasting one is reported", async () => {
+  const waits = [];
+  const out = await makeExtraTools({ gh: actionsRepo(8, { fail502: 2 }), sleep: async (ms) => { waits.push(ms); } }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" });
+  assert.equal(out.candidates, 3);
+  assert.deepEqual(waits, [2000, 4000]);
+  await assert.rejects(makeExtraTools({ gh: actionsRepo(8, { fail502: 3 }), sleep: noSleep }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" }), /502/);
 });
