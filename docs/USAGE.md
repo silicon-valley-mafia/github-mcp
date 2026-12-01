@@ -190,6 +190,10 @@ A bigger reply is **trimmed honestly, never silently**:
 - A last text item starts with `OUTPUT TRIMMED by custom-github-mcp` and says exactly what was cut, e.g.
   `showing 212 of 3412 items of items`. Our own tools add an `_output_trimmed` field instead.
 - To get the rest: page (`page` / `perPage` / `after` / `offset`) or narrow the filters.
+- `list_files` (runner 0.9.1) pages with `offset` + `limit`; every reply has `next_offset` (null = done). If the
+  budget cuts a page, `returned` and `next_offset` are corrected, so calling again with `offset: next_offset`
+  continues exactly where the cut reply stopped. Folders at any depth work with `recursive: false` too, and only
+  the asked folder's sub-tree is read (not the whole repository).
 - Never trimmed: `read_file_any_size`, `read_blob`, `read_file_padded` (exact bytes; use their `offset`/`length`),
   file resources, and `tools/list`.
 - `server_info` shows the active budget and how many replies were trimmed (`output_budget`).
