@@ -55,7 +55,10 @@ runner variables apply to the next runner that starts.
   Each ENABLE run makes a new passcode and ends all open admin sessions.
 - **Off:** Actions → **"admin page - DISABLE"**. `/admin` answers 404, sessions end, the passcode file is deleted.
   Permissions you set stay as they are.
-- **Auto-off timer:** set on the admin page; default is none (on until DISABLE runs).
+- **Auto-off timer:** set on the admin page; default is none (on until DISABLE runs). When it runs out the page is
+  off at once, and within about 5 minutes the Worker starts **"admin page - DISABLE"** by itself (a Cloudflare cron
+  trigger, every 5 min), which deletes `admin/PASSCODE.md`. You will see that run in the Actions tab. The server token
+  `MCP_GH_PAT` needs **Actions: Read and write** on this repo for that (it already needs it to start the runner).
 - Safety: 5 wrong logins lock the login for 15 minutes; a session lasts 60 minutes.
 
 ## 5. Connection permissions

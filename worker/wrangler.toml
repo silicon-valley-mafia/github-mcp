@@ -21,6 +21,11 @@ class_name = "WakeLock"
 tag = "v1"
 new_sqlite_classes = ["WakeLock"]
 
+# Every 5 minutes: if the admin page's auto-off timer ran out, turn the page off and start "admin page - DISABLE"
+# (deletes the passcode file). Does nothing (no GitHub call) otherwise. Cron triggers are on the Workers free plan.
+[triggers]
+crons = ["*/5 * * * *"]
+
 [vars]
 RUNNER_WORKFLOW = "runner.yml"
 RUNNER_REF = "main"
