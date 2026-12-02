@@ -59,7 +59,7 @@ export function spawnGh(args, { cwd, env, timeoutMs, input }) {
   });
 }
 
-export function makeGhCli({ token, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "gh-cli"), exec = spawnGh, timeoutMs = 100000 } = {}) {
+export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "gh-cli"), exec = spawnGh, timeoutMs = 100000 } = {}) {
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; throw new Error(`gh_run: ${m}. Nothing was changed.`); };
@@ -95,9 +95,10 @@ export function makeGhCli({ token, env = process.env, root = path.join(env.RUNNE
         fs.mkdirSync(path.dirname(p), { recursive: true });
         fs.writeFileSync(p, b, { flag: "wx", mode: 0o600 });
       }
+      const tok = typeof token === "function" ? token() : token;
       const cenv = {
         PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
-        GH_TOKEN: token || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
+        GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
         GH_CONFIG_DIR: path.join(home, "gh"), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1",
         GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "cat", PAGER: "cat", NO_COLOR: "1",
         CLICOLOR: "0", BROWSER: "false", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -105,7 +106,8 @@ export function makeGhCli({ token, env = process.env, root = path.join(env.RUNNE
       stats.calls++;
       const r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
       if (r.code !== 0) stats.failed++;
-      const secrets = [token, token ? Buffer.from(`x-access-token:${token}`).toString("base64") : "", a.stdin_text]
+      const toks = [tok, ...(extraSecrets ? extraSecrets() : [])].filter(Boolean);
+      const secrets = [...toks, ...toks.map((x) => Buffer.from(`x-access-token:${x}`).toString("base64")), a.stdin_text]
         .filter((x) => typeof x === "string" && x.length >= 4);
       const scrub = (t) => { let s = String(t || ""); for (const x of secrets) s = s.split(x).join("***"); return cap(s); };
       return { exit_code: r.code, command: `gh ${call.group} ${call.sub}`, effect: call.effect, repo: `${call.owner}/${call.repo}`,

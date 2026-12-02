@@ -99,6 +99,19 @@ Memory % = the higher of JS heap used / heap limit and process memory / machine 
 
 Scratch folders (`git-sessions`, `gh-cli`, uploads) are deleted when the runner stops and, for git / gh, after every planned restart; each `gh_run` call already deletes its own folder.
 
+## Reserve token — more than 5,000 calls an hour (runner 0.18.0, TODO-6 #103)
+
+GitHub gives a personal token 5,000 REST calls per hour **per account**: every token of the same account shares that one bucket, so a second PAT of the same account adds nothing. A reserve only helps with its own bucket:
+
+| Reserve | Own bucket | Set up |
+|---|---|---|
+| **GitHub App** (recommended, works with one account) | at least 5,000/h per installation; +50/h per repo above 20 repos; at most 12,500/h | variable `GH_APP_ID`, secret `GH_APP_PRIVATE_KEY`, optional variable `GH_APP_INSTALLATION_ID` (OWNER-SETUP.md) |
+| PAT of **another** GitHub account | that account's 5,000/h | secret `MCP_GH_PAT_B` (checked at start: same account → not used, reason in `server_info`) |
+
+How it works: the main token `MCP_GH_PAT` is used until it has `TOKEN_RESERVE_SWITCH_AT` (100) calls left this hour or GitHub answers "rate limit"; then the reserve with the most calls left takes over until the main token's hour resets. `off` = never use a reserve. Our own tools repeat a call GitHub refused for rate limit once with the reserve (GitHub did not carry it out). Official read tools (`get_*`, `list_*`, `search_*`) are repeated too; official write tools are not (one tool can make several GitHub calls) — the reply says the next call uses the reserve. `gh_run`, git sessions and the hosted MCP bridge take the current token per call.
+
+Differences while the **App** token is in use: commits and comments show the app (`<app-name>[bot]`) as author; the app only reaches repos it is installed on and only with the permissions you gave it; a few endpoints are not open to apps (e.g. `/user/...`, gists, starring). `server_info` → `tokens` shows which token is active, each token's account, calls left and reset time (never the tokens).
+
 ## Health
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or

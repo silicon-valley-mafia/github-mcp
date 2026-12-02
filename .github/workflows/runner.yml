@@ -68,6 +68,8 @@ jobs:
       # idle above MEM_RESTART_PCT (92); "off" = never. Also on the admin page "Runner settings".
       MEM_REFUSE_PCT: ${{ vars.MEM_REFUSE_PCT }}
       MEM_RESTART_PCT: ${{ vars.MEM_RESTART_PCT }}
+      # Reserve token (runner 0.18.0, #103): switch to the reserve when the main token has this many calls left (100).
+      TOKEN_RESERVE_SWITCH_AT: ${{ vars.TOKEN_RESERVE_SWITCH_AT }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -102,6 +104,13 @@ jobs:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           # Runner B may use its own token (optional secret MCP_GH_PAT_B), else the shared one.
           MCP_GH_PAT: ${{ inputs.role == 'b' && secrets.MCP_GH_PAT_B || secrets.MCP_GH_PAT }}
+          # Reserve token (#103). The other PAT is tried as reserve but refused at start when it belongs to the same
+          # GitHub account (same 5,000/hour bucket). A GitHub App has its own bucket: variable GH_APP_ID, secret
+          # GH_APP_PRIVATE_KEY (the .pem text), optional variable GH_APP_INSTALLATION_ID. See docs/OWNER-SETUP.md.
+          RESERVE_PAT: ${{ inputs.role == 'b' && secrets.MCP_GH_PAT || secrets.MCP_GH_PAT_B }}
+          GH_APP_ID: ${{ vars.GH_APP_ID }}
+          GH_APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
           # Optional audit log (TODO #76 Part B): "owner/repo" of a PRIVATE repo, kept only as a secret. It may belong to
           # any account; if that is not the MCP_GH_PAT account, also set AUDIT_LOG_TOKEN (a token of that account with
           # Contents RW on that repo only). Unset = no audit log.

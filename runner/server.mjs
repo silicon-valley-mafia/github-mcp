@@ -24,10 +24,11 @@ import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
+import { makeTokenPool } from "./token-pool.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.17.0";
+export const SERVER_VERSION = "0.18.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -115,8 +116,29 @@ export function makeSafeFetch(fetchImpl = fetch, maxBytes = 100 * 1024 * 1024) {
 
 // Official server calls: same as aggregator's, but a failed tools/list THROWS instead of returning no tools (the
 // aggregator caches the list for the runner's lifetime, so a transient error would hide every official tool).
-export function makeCallOfficial(fetchImpl = fetch) {
+// #103: rate-limit text from the official server's tool errors.
+const RATE_LIMIT_TEXT = /API rate limit exceeded|secondary rate limit|rate limit exceeded/i;
+export function makeCallOfficial(fetchImpl = fetch, pool = null) {
+  const once = makeCallOfficialOnce(fetchImpl);
+  if (!pool) return once;
   return async (gmsUrl, token, body) => {
+    const name = pool.currentName();
+    const m = await once(gmsUrl, token, body);
+    const r = m && m.result;
+    const text = r && r.isError && Array.isArray(r.content) ? r.content.map((c) => c && c.text || "").join(" ") : "";
+    if (!text || !RATE_LIMIT_TEXT.test(text)) return m;
+    pool.observe(name, { "x-ratelimit-remaining": "0" }, 403, text);
+    const tool = body && body.params && String(body.params.name || "");
+    // Reads are repeated once with the reserve. Writes are not (a tool may make several GitHub calls); the caller is
+    // told the next call uses the reserve.
+    if (pool.currentName() !== name && /^(get|list|search)_/.test(tool)) return once(gmsUrl, token, body);
+    if (pool.currentName() !== name) r.content.push({ type: "text", text: `The main GitHub token is rate limited; the next call uses the reserve token (${pool.currentName()}). Check whether this write happened before repeating it.` });
+    return m;
+  };
+}
+function makeCallOfficialOnce(fetchImpl = fetch) {
+  return async (gmsUrl, token, body) => {
+    if (typeof token === "function") token = token();
     const res = await fetchImpl(gmsUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
@@ -141,7 +163,7 @@ export function makeCallOfficial(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null }) {
+  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -155,10 +177,10 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
-  const gitS = git || makeGitSessions({ token, gh });
+  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, gitS.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token });
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, ghC.tools);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
@@ -178,12 +200,13 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     download_folder: folderT.stats(),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
+    tokens: pool ? pool.stats() : { reserve: "not set up" },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
   // Auto-paging (pager.mjs) sits INSIDE the budget: it adds whole pages only while they fit, so the shaper rarely cuts.
   // Detail levels (verbosity.mjs) sit outside the pager (slim the merged pages) and inside the budget.
-  let official = pager ? pager.official(makeCallOfficial()) : makeCallOfficial();
+  let official = pager ? pager.official(makeCallOfficial(fetch, pool)) : makeCallOfficial(fetch, pool);
   let rem = pager ? pager.remote(remote) : remote;
   if (verbosity) { official = verbosity.official(official); rem = verbosity.remote(rem); }
   if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official });
@@ -198,8 +221,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error("RUNNER_KEY (>= 16 chars) and MCP_GH_PAT are required");
     process.exit(1);
   }
-  const gh = makeGh(token);
-  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token });
+  // #103 reserve token: primary MCP_GH_PAT, reserve = GitHub App (GH_APP_*) and/or RESERVE_PAT of another account.
+  const pool = makeTokenPool({ primary: token, reservePat: process.env.RESERVE_PAT || "", appId: process.env.GH_APP_ID || "",
+    appKey: process.env.GH_APP_PRIVATE_KEY || "", appInstallationId: process.env.GH_APP_INSTALLATION_ID || "", log: (m) => console.log(m) });
+  await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 20000))]);
+  setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
+  const tokenNow = () => pool.current();
+  const gh = makeGh(token, (url, init) => pool.fetch(url, init));
+  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : gh;
@@ -223,7 +252,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (Number(process.env.RUNNER_RESTARTS) > 0) {
     for (const d of ["git-sessions", "gh-cli"]) { try { fs.rmSync(path.join(process.env.RUNNER_TEMP || "/tmp", d), { recursive: true, force: true }); } catch {} }
   }
-  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory });
+  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool });
   auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
