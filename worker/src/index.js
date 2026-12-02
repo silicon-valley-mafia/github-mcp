@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.8.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -538,6 +538,17 @@ async function handleMcp(request, env, ctx) {
     const text = effect === "read"
       ? `TIMEOUT (retryable): ${name} took too long and was stopped. Nothing was changed (it is a read). Repeat the call, or ask for less (smaller range / fewer items).`
       : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`;
+    return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+  }
+  // #79 part 7 (live 2026-12-02, 300 calls at once): a Cloudflare quick tunnel proxies at most 200 requests in flight
+  // and answers the rest with a bare 429 at the edge, before the runner sees them. Report it as a clear retryable
+  // error instead of passing the empty 429 on.
+  if (res && res.status === 429) {
+    try { await res.body?.cancel(); } catch {}
+    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200);
+    const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most 200 at the " +
+      "same moment). This call did not reach the runner: nothing was read or changed. Wait a few seconds and repeat it, " +
+      "and send fewer calls in parallel.";
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
