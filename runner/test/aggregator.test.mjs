@@ -7,6 +7,7 @@ import fs from "node:fs";
 
 process.env.UPLOAD_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-up-"));
 process.env.ALLOWED_OWNERS = "example-owner";
+process.env.UPLOAD_MIN_FREE_MB = "0"; // free-disk floor (#79) is tested in upload-store.test.mjs
 const A = await import("../aggregator.mjs");
 
 // A tiny fake GitHub (git data API + raw contents) kept in memory.

@@ -22,14 +22,17 @@ import { withModePreserve } from "./filemode.mjs";
 import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
+import { sweepUploads, uploadStats } from "./upload-store.mjs";
 
-export const SERVER_VERSION = "0.15.0";
+export const SERVER_VERSION = "0.16.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
   return Number.isFinite(n) && n >= 1000 && n <= 60000 ? Math.round(n) : 20000;
 }
 const STARTED_AT = new Date().toISOString();
+// Same folder the upload tools use (aggregator.mjs UPLOAD_DIR).
+const UPLOADS_ROOT = process.env.UPLOAD_DIR || "/tmp/custom-mcp-uploads";
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
 export const INFO_TOOL = {
@@ -170,6 +173,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     git_sessions: gitS.stats(),
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
+    uploads: uploadStats(UPLOADS_ROOT),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
@@ -212,6 +216,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const gated = (req, res) => (keyOk(req) ? deduped(req, res) : h.http(req, res));
   const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
+  // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).
+  setInterval(() => { try { sweepUploads(UPLOADS_ROOT); } catch {} }, 300000).unref();
   http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
   if (audit.enabled) {
