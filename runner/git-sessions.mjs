@@ -1,0 +1,354 @@
+// custom GitHub MCP - real git on the runner ("GitHub Desktop" layer, TODO-6 #94b).
+// A session = a clone of one repository in a private temp folder. Tools:
+//   git_session_open  {owner, repo, ref?, depth?}         clone (blob-less, history on demand) -> session_id
+//   git_session_write {session_id, files:[{path, text | content_base64 | delete, executable}]}   edit the work tree
+//   git_run           {session_id, args:[...]}            one allow-listed git command (argv, never a shell)
+//   git_push          {session_id, owner, repo, branch, tags?, force_with_lease?}   the only call that changes GitHub
+//   git_session_close {session_id}                         delete the folder
+// What this adds over the API tools: executable files, annotated tags, real merges / rebases / cherry-picks / reverts,
+// several commits in one push, Git LFS.
+// Safety: the token is never written to disk (sent per command through GIT_CONFIG_* environment variables, scrubbed
+// from all output); no hooks (core.hooksPath=/dev/null), no global / system config, no editor, no prompts; git_run
+// takes only allow-listed subcommands and refuses options that run programs or reach outside the work tree (-c,
+// --exec, -x, --upload-pack, --git-dir, absolute or ../ paths, URLs); nothing is written under .git/; git_push refuses
+// commits that touch .github/workflows (same rule as every write tool), never uses plain --force, and
+// force_with_lease needs the variable GIT_FORCE_PUSH=on (the Worker also treats it as destructive). Owner must be in
+// ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 4), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
+// GIT_SESSION_MAX_MB (default 2000 per session), 100 s per command, output capped.
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
+  "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
+  "ls-tree", "rev-parse", "rev-list", "blame", "describe", "shortlog", "grep", "apply", "update-index", "cat-file",
+  "merge-base", "lfs", "clean", "notes", "show-ref", "for-each-ref", "count-objects"]);
+const LFS_ALLOWED = new Set(["track", "untrack", "ls-files", "status", "env", "version"]);
+// Options refused in git_run args. User args always come AFTER the (allow-listed) subcommand, so git's global
+// options (-c, -C, --git-dir, --exec-path...) can't be given at all; these are the subcommand options that run a
+// program, read config, follow submodule URLs or are otherwise not wanted.
+const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-pager", "--ext-diff", "--textconv",
+  "--recurse-submodules", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--global",
+  "--system", "--file", "--remote", "--ref"];
+// Dangerous short options per subcommand (also inside clusters such as -ix): rebase -x <cmd> runs a shell command,
+// grep -O<cmd> runs a pager program.
+const BAD_SHORT = { rebase: "x", grep: "O" };
+const NAME_RE = /^[A-Za-z0-9-]{1,39}$/;
+const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const MAX_OUT = 60000;
+
+export const GIT_TOOLS = [
+  { name: "git_session_open", description: "Clone a repository into a private temporary git workspace on the server (history and file contents load on demand). Returns session_id for git_session_write / git_run / git_push / git_session_close. Use for what the file tools can't do: executable files, annotated tags, real merges / rebases / cherry-picks / reverts, several commits in one push, Git LFS. Sessions are deleted after 15 idle minutes.",
+    inputSchema: { type: "object", properties: {
+      owner: { type: "string" }, repo: { type: "string" },
+      ref: { type: "string", description: "Branch or tag to check out (default: the default branch)" },
+      depth: { type: "integer", minimum: 1, maximum: 100000, description: "Optional: only the last N commits (faster for big repos; merges / rebases may need full history)" },
+    }, required: ["owner", "repo"], additionalProperties: false } },
+  { name: "git_session_write", description: "Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal.",
+    inputSchema: { type: "object", properties: {
+      session_id: { type: "string" },
+      files: { type: "array", minItems: 1, maxItems: 500, items: { type: "object", properties: {
+        path: { type: "string" }, text: { type: "string" }, content_base64: { type: "string" },
+        delete: { type: "boolean" }, executable: { type: "boolean" } }, required: ["path"], additionalProperties: false } },
+    }, required: ["session_id", "files"], additionalProperties: false } },
+  { name: "git_run", description: "Run ONE git command in a session, as an argument list without 'git', e.g. [\"commit\",\"-am\",\"msg\"], [\"tag\",\"-a\",\"v1.2\",\"-m\",\"notes\"], [\"merge\",\"--no-ff\",\"origin/dev\"], [\"rebase\",\"origin/main\"], [\"update-index\",\"--chmod=+x\",\"run.sh\"], [\"lfs\",\"track\",\"*.bin\"], [\"log\",\"--oneline\",\"-20\"]. Allowed: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file merge-base lfs clean notes show-ref for-each-ref count-objects. Changes stay local until git_push.",
+    inputSchema: { type: "object", properties: {
+      session_id: { type: "string" },
+      args: { type: "array", minItems: 1, maxItems: 200, items: { type: "string" } },
+    }, required: ["session_id", "args"], additionalProperties: false } },
+  { name: "git_push", description: "Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused. Git LFS objects are uploaded first.",
+    inputSchema: { type: "object", properties: {
+      session_id: { type: "string" }, owner: { type: "string" }, repo: { type: "string" },
+      branch: { type: "string", description: "Target branch (created if missing)" },
+      tags: { type: "array", maxItems: 50, items: { type: "string" }, description: "Tags to push as well" },
+      force_with_lease: { type: "boolean", description: "Rewrite the branch, only if it is still where this session last saw it" },
+    }, required: ["session_id", "owner", "repo", "branch"], additionalProperties: false } },
+  { name: "git_session_close", description: "Delete a git session's workspace (unpushed work is lost).",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"], additionalProperties: false } },
+];
+
+const num = (v, d, lo, hi) => { const x = Number(v); return v === undefined || v === null || String(v).trim() === "" || !Number.isFinite(x) || x < lo || x > hi ? d : Math.floor(x); };
+export function gitConfig(env = process.env) {
+  return {
+    maxSessions: num(env.GIT_MAX_SESSIONS, 4, 1, 20),
+    idleMs: num(env.GIT_SESSION_IDLE_MS, 900000, 60000, 6 * 3600000),
+    maxMb: num(env.GIT_SESSION_MAX_MB, 2000, 50, 10000),
+    forcePush: String(env.GIT_FORCE_PUSH || "").toLowerCase() === "on",
+    commandMs: 100000,
+  };
+}
+
+// A path inside the work tree: relative, no .. / empty segments, nothing under .git.
+export function checkWorkPath(p) {
+  if (typeof p !== "string" || !p || p.length > 1000 || p.includes("\0") || p.includes("\\")) return "bad path";
+  if (p.startsWith("/") || p.startsWith("~")) return `refused path "${p}" (must be relative)`;
+  const parts = p.split("/");
+  if (parts.some((s) => s === "" || s === "." || s === "..")) return `refused path "${p}"`;
+  if (parts[0].toLowerCase() === ".git") return `refused path "${p}" (.git is off limits)`;
+  return null;
+}
+
+// git_run argument check. Returns an error message or null.
+export function checkRunArgs(args) {
+  if (!Array.isArray(args) || !args.length || args.length > 200) return "args must be a list of 1-200 strings";
+  if (args.some((a) => typeof a !== "string" || a.length > 4000 || a.includes("\0"))) return "every arg must be a string (max 4000 characters, no NUL)";
+  const [sub, ...rest] = args;
+  if (!RUN_ALLOWED.has(sub)) return `git ${sub} is not allowed here (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
+  if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
+  let afterDashes = false;
+  for (const a of rest) {
+    if (a === "--") { afterDashes = true; continue; }
+    if (!afterDashes && a.startsWith("--")) {
+      const flag = a.split("=")[0];
+      if (BAD_LONG.includes(flag)) return `option ${flag} is not allowed`;
+    } else if (!afterDashes && /^-[A-Za-z]/.test(a) && BAD_SHORT[sub] && a.slice(1).split("=")[0].includes(BAD_SHORT[sub])) {
+      return `option -${BAD_SHORT[sub]} is not allowed for git ${sub}`;
+    }
+    const val = !afterDashes && a.startsWith("-") && a.includes("=") ? a.slice(a.indexOf("=") + 1) : a;
+    if (/^[\/~]/.test(val) || /(^|\/)\.\.(\/|$)/.test(val)) return `"${a}" points outside the work tree`;
+    if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
+  }
+  return null;
+}
+
+function scrubber(secrets) {
+  const s = secrets.filter((x) => x && x.length >= 8);
+  return (text) => { let t = String(text || ""); for (const x of s) t = t.split(x).join("***"); return t; };
+}
+const cap = (t) => (t.length > MAX_OUT ? `${t.slice(0, MAX_OUT)}\n...[${t.length - MAX_OUT} more characters cut]` : t);
+
+function dirMb(dir) {
+  let bytes = 0;
+  const walk = (d) => {
+    let ents = [];
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p); else if (e.isFile()) { try { bytes += fs.statSync(p).size; } catch {} }
+    }
+  };
+  walk(dir);
+  return bytes / 1048576;
+}
+
+// exec(args, {cwd, env, timeoutMs}) -> {code, stdout, stderr}; injectable for tests.
+export function spawnGit(args, { cwd, env, timeoutMs }) {
+  return new Promise((resolve) => {
+    let out = "", err = "", done = false;
+    const p = spawn("git", args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const t = setTimeout(() => { if (!done) { err += `\n[stopped after ${timeoutMs} ms]`; p.kill("SIGKILL"); } }, timeoutMs);
+    p.stdout.on("data", (d) => { if (out.length < 4 * MAX_OUT) out += d; });
+    p.stderr.on("data", (d) => { if (err.length < 4 * MAX_OUT) err += d; });
+    p.on("error", (e) => { done = true; clearTimeout(t); resolve({ code: 127, stdout: out, stderr: `${err}${e.message}` }); });
+    p.on("close", (code) => { done = true; clearTimeout(t); resolve({ code: code === null ? 137 : code, stdout: out, stderr: err }); });
+  });
+}
+
+export function makeGitSessions({ token, gh = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "git-sessions"),
+  remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env) } = {}) {
+  const sessions = new Map();
+  const stats = { opened: 0, closed: 0, expired: 0, runs: 0, refused: 0, pushes: 0 };
+  const basic = token ? Buffer.from(`x-access-token:${token}`).toString("base64") : "";
+  const scrub = scrubber([token, basic]);
+  let identity = null;
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+
+  const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
+  const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was changed.`); e.refused = true; throw e; };
+  function baseEnv(home) {
+    const e = {
+      PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
+      GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
+      GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "0",
+      GIT_CONFIG_COUNT: basic ? "1" : "0",
+    };
+    if (basic) { e.GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader"; e.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`; }
+    if (identity) Object.assign(e, { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email });
+    return e;
+  }
+  const PRE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never"), "-c", "advice.detachedHead=false"];
+  // Git LFS: the clean/smudge filters normally live in the global config (which is off here), so they are given per
+  // command when git-lfs is installed. A repository's .gitattributes can then only name this one filter.
+  let lfsPre = null;
+  async function lfsArgs() {
+    if (lfsPre === null) {
+      const v = await exec(["lfs", "version"], { cwd: root, env: { PATH: env.PATH || "/usr/bin:/bin", HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
+      lfsPre = v.code === 0 ? ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.smudge=git-lfs smudge -- %f",
+        "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"] : [];
+    }
+    return lfsPre;
+  }
+  async function git(s, args, timeoutMs = cfg.commandMs) {
+    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root), timeoutMs });
+    return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
+  }
+  async function ensureIdentity() {
+    if (identity) return;
+    let login = "custom-github-mcp", id = null;
+    try { if (gh) { const u = await gh("GET", "/user"); login = u.data.login || login; id = u.data.id; } } catch {}
+    identity = { name: login, email: id ? `${id}+${login}@users.noreply.github.com` : `${login}@users.noreply.github.com` };
+  }
+  function sweep() {
+    const t = now();
+    for (const [id, s] of sessions) if (!s.busy && t - s.last > cfg.idleMs) { drop(id); stats.expired++; }
+  }
+  function drop(id) {
+    const s = sessions.get(id);
+    if (!s) return;
+    sessions.delete(id);
+    try { fs.rmSync(s.base, { recursive: true, force: true }); } catch {}
+  }
+  function get(id) {
+    sweep();
+    const s = typeof id === "string" ? sessions.get(id) : null;
+    if (!s) refuse(`git session "${id}" not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or the runner restarted); open a new one`);
+    s.last = now();
+    return s;
+  }
+  // One command at a time per session.
+  function locked(s, fn) {
+    const run = s.chain.then(async () => { s.busy = true; try { return await fn(); } finally { s.busy = false; s.last = now(); } });
+    s.chain = run.catch(() => {});
+    return run;
+  }
+  function checkSize(s) {
+    const mb = dirMb(s.dir);
+    if (mb > cfg.maxMb) { drop(s.id); refuse(`git session ${s.id} grew to ${Math.round(mb)} MB (limit GIT_SESSION_MAX_MB = ${cfg.maxMb}); it was deleted`); }
+    return Math.round(mb * 10) / 10;
+  }
+
+  async function git_session_open(a = {}) {
+    const owner = String(a.owner || ""), repo = String(a.repo || "");
+    if (!NAME_RE.test(owner) || !REPO_RE.test(repo) || repo === "." || repo === "..") refuse("bad owner or repo");
+    const allowed = allowedOwners();
+    if (!allowed.length) refuse("ALLOWED_OWNERS is not set; git sessions refuse every repository");
+    if (!allowed.includes(owner.toLowerCase())) refuse(`owner "${owner}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
+    if (a.ref !== undefined && (typeof a.ref !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(a.ref) || a.ref.startsWith("-") || a.ref.includes(".."))) refuse("bad ref");
+    if (a.depth !== undefined && !(Number.isInteger(a.depth) && a.depth >= 1 && a.depth <= 100000)) refuse("depth must be a whole number 1-100000");
+    sweep();
+    if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
+    await ensureIdentity();
+    const id = crypto.randomBytes(12).toString("hex");
+    const base = path.join(root, id);
+    const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
+    fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
+    sessions.set(id, s);
+    const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
+    const r = await locked(s, () => git(null, args, 110000));
+    if (r.code !== 0) { drop(id); throw new Error(`git_session_open: clone failed: ${cap(r.stderr.trim()).slice(0, 2000)}`); }
+    stats.opened++;
+    const head = await locked(s, () => git(s, ["rev-parse", "HEAD"]));
+    const br = await locked(s, () => git(s, ["rev-parse", "--abbrev-ref", "HEAD"]));
+    return { session_id: id, owner, repo, branch: br.stdout.trim(), head: head.stdout.trim(), size_mb: checkSize(s),
+      identity, expires_after_idle_minutes: cfg.idleMs / 60000,
+      next: "git_session_write (edit files) -> git_run [\"add\",\"-A\"] / [\"commit\",\"-m\",\"...\"] -> git_push -> git_session_close" };
+  }
+
+  async function git_session_write(a = {}) {
+    const s = get(a.session_id);
+    if (!Array.isArray(a.files) || !a.files.length || a.files.length > 500) refuse("files must list 1-500 entries");
+    for (const f of a.files) {
+      const why = checkWorkPath(f && f.path);
+      if (why) refuse(`git_session_write: ${why}`);
+      const kinds = ["text", "content_base64", "delete"].filter((k) => f[k] !== undefined && f[k] !== false);
+      if (kinds.length > 1) refuse(`git_session_write: ${f.path}: give only one of text / content_base64 / delete`);
+      if (!kinds.length && f.executable === undefined) refuse(`git_session_write: ${f.path}: nothing to do (give text, content_base64, delete or executable)`);
+    }
+    return locked(s, async () => {
+      const done = [];
+      for (const f of a.files) {
+        const full = path.join(s.dir, f.path);
+        // Refuse writes through a symbolic link that leaves the work tree.
+        const parent = path.dirname(full);
+        fs.mkdirSync(parent, { recursive: true });
+        const realParent = fs.realpathSync(parent);
+        if (!(realParent === fs.realpathSync(s.dir) || realParent.startsWith(fs.realpathSync(s.dir) + path.sep))) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        try { if (fs.lstatSync(full).isSymbolicLink()) fs.unlinkSync(full); } catch {}
+        if (f.delete) { fs.rmSync(full, { force: true }); done.push({ path: f.path, deleted: true }); continue; }
+        if (f.text !== undefined || f.content_base64 !== undefined) {
+          const buf = f.text !== undefined ? Buffer.from(String(f.text), "utf8") : Buffer.from(String(f.content_base64), "base64");
+          if (buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
+          fs.writeFileSync(full, buf);
+        } else if (!fs.existsSync(full)) refuse(`git_session_write: ${f.path} does not exist (executable alone needs an existing file)`);
+        if (f.executable !== undefined) fs.chmodSync(full, f.executable ? 0o755 : 0o644);
+        done.push({ path: f.path, bytes: fs.statSync(full).size, executable: !!(fs.statSync(full).mode & 0o100) });
+      }
+      return { session_id: s.id, written: done, size_mb: checkSize(s), next: "git_run [\"add\",\"-A\"] then [\"commit\",\"-m\",\"...\"]" };
+    });
+  }
+
+  async function git_run(a = {}) {
+    const s = get(a.session_id);
+    const why = checkRunArgs(a.args);
+    if (why) refuse(`git_run: ${why}`);
+    stats.runs++;
+    return locked(s, async () => {
+      const r = await git(s, a.args);
+      return { session_id: s.id, command: `git ${a.args.join(" ")}`, exit_code: r.code, ok: r.code === 0,
+        stdout: cap(r.stdout), stderr: cap(r.stderr), size_mb: checkSize(s) };
+    });
+  }
+
+  async function git_push(a = {}) {
+    const s = get(a.session_id);
+    if (String(a.owner || "").toLowerCase() !== s.owner.toLowerCase() || String(a.repo || "").toLowerCase() !== s.repo.toLowerCase()) {
+      refuse(`git_push: this session is ${s.owner}/${s.repo}, not ${a.owner}/${a.repo}`);
+    }
+    const branch = String(a.branch || "");
+    if (!branch || branch.length > 250 || /[\s~^:?*[\\]|\.\.|^[-/]|\/$|@\{|\.lock$|\/\./.test(branch)) refuse("git_push: bad branch name");
+    const tags = a.tags === undefined ? [] : a.tags;
+    if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
+    if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
+    return locked(s, async () => {
+      // What would be pushed: commits on HEAD not on any remote-tracking branch (fetch the target first).
+      await git(s, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+      const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
+      if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
+      const bad = files.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
+      if (bad) refuse(`git_push: a commit to push changes ${bad}; workflow files are off limits`);
+      for (const t of tags) {
+        const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
+        if (tf.code !== 0) refuse(`git_push: tag ${t} not found in this session`);
+        const tb = tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
+        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; workflow files are off limits`);
+      }
+      const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
+      let lfsPushed = false;
+      if (lfs.code === 0 && lfs.stdout.trim()) {
+        const lp = await git(s, ["lfs", "push", "origin", "HEAD"], 110000);
+        if (lp.code !== 0) throw new Error(`git_push: Git LFS upload failed, nothing pushed: ${lp.stderr.trim().slice(0, 1000)}`);
+        lfsPushed = true;
+      }
+      const refspecs = [`HEAD:refs/heads/${branch}`, ...tags.map((t) => `refs/tags/${t}:refs/tags/${t}`)];
+      const args = ["push", "--porcelain", ...(a.force_with_lease ? [`--force-with-lease=refs/heads/${branch}`] : []), "origin", ...refspecs];
+      const r = await git(s, args, 110000);
+      stats.pushes++;
+      const head = (await git(s, ["rev-parse", "HEAD"])).stdout.trim();
+      if (r.code !== 0) {
+        const msg = `${r.stdout}\n${r.stderr}`.trim();
+        const rejected = /rejected|non-fast-forward|fetch first|stale info/.test(msg);
+        throw new Error(`git_push: ${rejected ? "rejected - the branch moved or has commits this session doesn't have (git_run fetch + merge/rebase, then push again)" : "failed"}: ${cap(msg).slice(0, 2000)}`);
+      }
+      return { pushed: true, owner: s.owner, repo: s.repo, branch, commit: head, tags, lfs_uploaded: lfsPushed,
+        forced: !!a.force_with_lease, report: cap(r.stdout.trim()) };
+    });
+  }
+
+  async function git_session_close(a = {}) {
+    const s = get(a.session_id);
+    await s.chain;
+    drop(s.id);
+    stats.closed++;
+    return { closed: true, session_id: s.id };
+  }
+
+  const timer = setInterval(sweep, 60000);
+  if (timer.unref) timer.unref();
+  return {
+    tools: { git_session_open, git_session_write, git_run, git_push, git_session_close },
+    stats: () => ({ ...stats, open: sessions.size, max_sessions: cfg.maxSessions, idle_minutes: cfg.idleMs / 60000, max_mb: cfg.maxMb, force_push: cfg.forcePush }),
+    closeAll() { clearInterval(timer); for (const id of [...sessions.keys()]) drop(id); },
+  };
+}

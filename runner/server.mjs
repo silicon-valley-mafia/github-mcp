@@ -19,8 +19,9 @@ import { addFieldSchemas, withFields } from "./fields.mjs";
 import { makeVerbosity } from "./verbosity.mjs";
 import { withModePreserve } from "./filemode.mjs";
 import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
+import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 
-export const SERVER_VERSION = "0.10.0";
+export const SERVER_VERSION = "0.11.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -40,7 +41,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, GITHUB_API_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -132,7 +133,7 @@ export function makeCallOfficial(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity() }) {
+  verbosity = makeVerbosity(), git = null }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -142,6 +143,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // github_api (TODO-6 #94a): any REST / GraphQL call, judged per call by the Worker and guarded here.
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
+  // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
+  const gitS = git || makeGitSessions({ token, gh });
+  Object.assign(tools, gitS.tools);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
@@ -153,6 +157,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     auto_paging: pager ? pager.stats() : { enabled: false },
     verbosity: verbosity ? verbosity.stats() : { enabled: false },
     github_api: api.stats(),
+    git_sessions: gitS.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
