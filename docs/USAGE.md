@@ -282,3 +282,48 @@ one limited to write branches can't use `github_api` writes (a raw call can't be
 account-wide writes only to `/user/repos`, `/gists`, `/notifications`, `/markdown`; no writes to `.github/workflows`
 or `.git` through the contents API; no `..`, empty or encoded separators in paths; GraphQL mutations only with the
 variable `API_GRAPHQL_WRITES=on`. Write calls accept `idempotency_key`. The reply budget applies.
+
+## Git sessions - real git on the server (runner 0.11.0)
+
+For what the file tools can't do: executable files, annotated tags, real merges / rebases / cherry-picks / reverts,
+several commits in one push, Git LFS. A session is a private clone on the runner; only `git_push` changes GitHub.
+
+| Tool | Does |
+|---|---|
+| `git_session_open` `{owner, repo, ref?, depth?}` | Clones (file contents load on demand) and returns `session_id` |
+| `git_session_write` `{session_id, files: [{path, text \| content_base64 \| delete, executable}]}` | Edits the work tree (not committed) |
+| `git_run` `{session_id, args: [...]}` | One git command as an argument list without `git` |
+| `git_push` `{session_id, owner, repo, branch, tags?, force_with_lease?}` | Pushes HEAD to `branch` (+ tags); uploads LFS objects first |
+| `git_session_close` `{session_id}` | Deletes the clone (unpushed work is lost) |
+
+Example - executable script + annotated tag:
+
+```json
+{"tool": "git_session_open", "args": {"owner": "OWNER", "repo": "REPO"}}
+{"tool": "git_session_write", "args": {"session_id": "…", "files": [{"path": "bin/run.sh", "text": "#!/bin/sh\necho hi\n", "executable": true}]}}
+{"tool": "git_run", "args": {"session_id": "…", "args": ["add", "-A"]}}
+{"tool": "git_run", "args": {"session_id": "…", "args": ["commit", "-m", "add run.sh"]}}
+{"tool": "git_run", "args": {"session_id": "…", "args": ["tag", "-a", "v1.0", "-m", "first release"]}}
+{"tool": "git_push", "args": {"session_id": "…", "owner": "OWNER", "repo": "REPO", "branch": "main", "tags": ["v1.0"]}}
+{"tool": "git_session_close", "args": {"session_id": "…"}}
+```
+
+`git_run` allows: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout
+switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file
+merge-base lfs (track / untrack / ls-files / status / env / version) clean notes show-ref for-each-ref count-objects.
+Refused: push / config / remote / submodule / clone, options that run programs (`rebase -x` / `--exec`,
+`grep -O`, `--upload-pack`, `--ext-diff`...), `--recurse-submodules`, absolute or `../` paths, URLs. A failed git
+command is a normal reply with `exit_code` and `stderr` (for example a merge conflict: fix with `git_session_write`,
+then `add` + `commit`).
+
+**Rules.** The token never touches the disk and is removed from all output; no hooks, no global config, no editor
+(`rebase -i` runs non-interactively). Nothing can be written under `.git/`. `git_push` refuses commits that touch
+`.github/workflows`, never uses plain `--force`, and `force_with_lease` (history rewrite) needs full access **and** the
+variable `GIT_FORCE_PUSH=on`. A rejected push (the branch moved) says so: `git_run ["fetch","origin","BRANCH"]`, then
+merge or rebase, then push again. Sessions are deleted after 15 idle minutes or when the runner stops.
+
+**Permissions.** Opening, editing and local commands count as reads (they change nothing on GitHub); `git_push` is a
+write, `force_with_lease` is destructive. Repo lists apply to `git_session_open` and `git_push`, write branches to
+`git_push` (tags can't be pushed by branch-limited connections), and connections with protected paths can't use
+`git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (4), `GIT_SESSION_IDLE_MS` (900000),
+`GIT_SESSION_MAX_MB` (2000 per session), 100 s per command.
