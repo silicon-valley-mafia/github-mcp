@@ -1,6 +1,6 @@
 // Live dual-era check of this deployment's Worker: speaks MCP 2026-07-28 (no handshake) and the legacy handshake
 // against the same /mcp address. Read-only: calls only server/discover, tools/list, wake_runner, server_info,
-// list_commits (auto-paging) and list_files (fields), plus two Origin-check probes (tools/list with a foreign and with
+// list_commits (auto-paging) and list_files (fields), three request-size probes (#79 part 4), plus two Origin-check probes (tools/list with a foreign and with
 // the Worker's own Origin header).
 // Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -204,6 +204,36 @@ try {
   check("prefix: github {api} keeps github_api's owner guard", !!(r.body && r.body.result && r.body.result.isError && /not allowed/.test(apiText(r))), apiText(r).slice(0, 120));
   r = await post("tools/call", { name: "github", arguments: { tool: "server_info", api: {} } }, L);
   check("prefix: github refuses two modes", !!(r.body && r.body.result && r.body.result.isError && /^github: give exactly one/.test(apiText(r))), apiText(r).slice(0, 80));
+
+  // #79 part 4 (Worker 0.8.0): request size cap MCP_MAX_BODY_MB (default 2 MB) and github calls forwarded unchanged.
+  // Read-only: the big calls are refused before anything runs; the 1.5 MB one only runs server_info.
+  const capMb = 2;
+  const big = (id, mb, inner) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "github",
+    arguments: inner(Math.floor(mb * 1048576)) } });
+  const rawPost = async (bodyText, stream) => {
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, "mcp-protocol-version": "2025-06-18" };
+    let body = bodyText, extra = {};
+    if (stream) {
+      const bytes = new TextEncoder().encode(bodyText);
+      let at = 0;
+      body = new ReadableStream({ pull(c) { if (at >= bytes.length) return c.close(); c.enqueue(bytes.slice(at, at + 65536)); at += 65536; } });
+      extra = { duplex: "half" };
+    }
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers, body, ...extra });
+    const text = await r.text();
+    let j = null; try { j = JSON.parse(text); } catch {}
+    return { status: r.status, j, text };
+  };
+  const tooBig = (n) => (pad) => ({ tool: "upload_chunk", arguments: { seq: 0, data_base64: "A".repeat(pad) } });
+  let b = await rawPost(big(9001, 3, tooBig()), false);
+  let bt = b.j && b.j.result && b.j.result.content && b.j.result.content[0] ? b.j.result.content[0].text : b.text.slice(0, 160);
+  check("size cap: 3 MB call refused before reading (tool error, own id)", b.status === 200 && b.j && b.j.id === 9001 && b.j.result.isError && /^REQUEST_TOO_LARGE: this call is 3\.0 MB; this server accepts up to 2 MB/.test(bt), bt.slice(0, 120));
+  b = await rawPost(big(9002, 3, tooBig()), true);
+  bt = b.j && b.j.result && b.j.result.content && b.j.result.content[0] ? b.j.result.content[0].text : b.text.slice(0, 160);
+  check("size cap: 3 MB streamed call (no Content-Length) refused", b.j && b.j.id === 9002 && /^REQUEST_TOO_LARGE: this call is more than 2 MB/.test(bt), `status ${b.status}: ${bt.slice(0, 100)}`);
+  b = await rawPost(big(9003, 1.5, (pad) => ({ tool: "server_info", arguments: { verbosity: "minimal", note: "A".repeat(pad) } })), false);
+  bt = b.j && b.j.result && b.j.result.content && b.j.result.content[0] ? b.j.result.content[0].text : b.text.slice(0, 160);
+  check(`size cap: 1.5 MB github {tool} call passes (< ${capMb} MB, within Worker CPU) and the runner unwraps it`, b.status === 200 && b.j && b.j.id === 9003 && !/REQUEST_TOO_LARGE/.test(bt) && /custom-github-mcp|server_info/.test(bt), `status ${b.status}: ${bt.slice(0, 100)}`);
 } catch (e) {
   check("run", false, e && e.message);
 }
