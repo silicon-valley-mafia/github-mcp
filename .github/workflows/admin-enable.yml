@@ -29,9 +29,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Private repo pointers (#91/#92): environment secret -> environment variable -> TEMPORARY branch "pointers"
-      # (pointers.env). Owner 2026-12-02: the branch is only a stop-gap until the secrets/variables are added; then the
-      # branch fallback is removed. See scripts/resolve-pointers.sh.
+      # Private repo pointers (#91/#92): environment secret -> environment variable. See scripts/resolve-pointers.sh.
       - name: "Private repo pointers"
         env:
           SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
