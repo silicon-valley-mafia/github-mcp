@@ -67,9 +67,7 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
-      # Private repo pointers (#91/#92): environment secret -> environment variable -> TEMPORARY branch "pointers"
-      # (pointers.env). Owner 2026-12-02: the branch is only a stop-gap until the secrets/variables are added; then the
-      # branch fallback is removed. See scripts/resolve-pointers.sh.
+      # Private repo pointers (#91/#92): environment secret -> environment variable. See scripts/resolve-pointers.sh.
       - name: "Private repo pointers"
         env:
           SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
