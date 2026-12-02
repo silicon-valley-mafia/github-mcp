@@ -389,7 +389,7 @@ Some clients accept only so many tools (Copilot Studio: 128; this server has ~14
 - Every tool also stays callable by its own name. Both dispatchers work in full mode too.
 - Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
 
-**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `full` (default) or `compact`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
+**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
 
 ## Runner layout — one or two GitHub Actions runners (Worker 0.6.0 / runner 0.13.0, TODO-6 #95)
 
