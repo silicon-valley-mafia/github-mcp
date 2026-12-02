@@ -13,7 +13,8 @@ const EXPLICIT = {
   read_file_any_size: "read", list_files: "read", read_blob: "read", grep_repo: "read", read_file_padded: "read",
   download_folder: "read", // save_to is upgraded to write by effectOf()
   server_info: "read", wake_runner: "read",
-  write_binary: "write", upload_chunk: "write", commit_files: "write", append_text: "write", patch_text: "write",
+  write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
+  commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
   update_ref: "write", // force:true is upgraded to destructive by effectOf()
   delete_branch: "destructive", delete_repository: "destructive",

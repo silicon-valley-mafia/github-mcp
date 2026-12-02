@@ -137,6 +137,13 @@ async function main() {
     ok(r.files[`x/${RUN}/chunked.txt`].sha256 === sha256(Buffer.concat([a, b2])), "chunked bytes differ");
     ok((r.not_found || []).includes(`x/${RUN}/never.txt`), "missing delete not reported");
   }, { label: "upload_chunk + commit_files" });
+  await t("delete_upload", async () => {
+    const u = await call("upload_chunk", { seq: 0, data_base64: Buffer.from("abandoned\n").toString("base64") });
+    const d = await call("delete_upload", { upload_ids: [u.upload_id] });
+    ok(d.deleted.length === 1 && d.deleted[0].upload_id === u.upload_id && d.freed_bytes === 10, "upload not deleted");
+    const again = await call("delete_upload", { upload_id: u.upload_id });
+    ok(again.deleted.length === 0 && again.not_found.includes(u.upload_id), "repeat not reported as not_found");
+  });
   await t("append_text", async () => {
     const r = await call("append_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: append", text: "line 2" });
     ok(r.bytes_after === 13, `bytes_after ${r.bytes_after}`);

@@ -157,3 +157,48 @@ test("sweep removes markers whose upload is gone", () => {
   S.sweepUploads(ROOT);
   assert.equal(fs.readdirSync(ROOT).length, 0);
 });
+
+// delete_upload (runner 0.22.0): clear abandoned uploads without waiting for expiry or restarting the runner.
+test("delete_upload by id: unfinished upload removed at once, frees the UPLOAD_MAX_OPEN slot; unknown id -> not_found", async () => {
+  reset({ UPLOAD_MAX_OPEN: "2" });
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await t.upload_chunk({ upload_id: a.upload_id, seq: 2, data_base64: b64(7) }); // gap at seq 1 = unfinished
+  const b = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await assert.rejects(t.upload_chunk({ seq: 0, data_base64: b64(10) }), /UPLOAD_MAX_OPEN/);
+  const ghost = "ab".repeat(16);
+  const r = await t.delete_upload({ upload_ids: [a.upload_id, ghost] });
+  assert.deepEqual(r.deleted.map((d) => [d.upload_id, d.bytes, d.pieces, d.spent]), [[a.upload_id, 17, 2, false]]);
+  assert.deepEqual(r.not_found, [ghost]);
+  assert.equal(r.freed_bytes, 17);
+  assert.equal(r.uploads_now.open, 1);
+  assert.equal(fs.existsSync(path.join(ROOT, a.upload_id)), false);
+  assert.equal(fs.existsSync(path.join(ROOT, b.upload_id)), true, "other uploads untouched");
+  await t.upload_chunk({ seq: 0, data_base64: b64(10) }); // the slot is free again
+  const again = await t.delete_upload({ upload_id: a.upload_id });
+  assert.deepEqual([again.deleted.length, again.not_found], [0, [a.upload_id]], "repeat is safe");
+  assert.equal(S.uploadStats(ROOT).deleted, 1);
+});
+
+test("delete_upload idle_minutes: only uploads idle at least that long; spent marker removed too", async () => {
+  reset();
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const b = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const old = Date.now() - 30 * 60000;
+  fs.utimesSync(path.join(ROOT, a.upload_id), new Date(old), new Date(old));
+  S.markSpent(path.join(ROOT, a.upload_id));
+  const r = await t.delete_upload({ idle_minutes: 20 });
+  assert.deepEqual(r.deleted.map((d) => d.upload_id), [a.upload_id]);
+  assert.equal(r.deleted[0].spent, true);
+  assert.ok(r.deleted[0].idle_minutes >= 29);
+  assert.equal(fs.existsSync(path.join(ROOT, `${a.upload_id}.spent`)), false);
+  assert.equal(fs.existsSync(path.join(ROOT, b.upload_id)), true, "recent upload kept");
+});
+
+test("delete_upload: argument checks", async () => {
+  reset();
+  await assert.rejects(t.delete_upload({}), /upload_id, upload_ids or idle_minutes/);
+  await assert.rejects(t.delete_upload({ upload_id: "ab".repeat(16), idle_minutes: 5 }), /not both/);
+  await assert.rejects(t.delete_upload({ idle_minutes: 0 }), /at least 1/);
+  await assert.rejects(t.delete_upload({ upload_id: "../etc" }), /bad upload_id/);
+  await assert.rejects(t.delete_upload({ upload_ids: Array.from({ length: 101 }, (_, i) => i.toString(16).padStart(32, "0")) }), /at most 100/);
+});
