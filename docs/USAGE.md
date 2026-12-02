@@ -296,6 +296,9 @@ several commits in one push, Git LFS. A session is a private clone on the runner
 | `git_run` `{session_id, args: [...]}` | One git command as an argument list without `git` |
 | `git_push` `{session_id, owner, repo, branch, tags?, force_with_lease?}` | Pushes HEAD to `branch` (+ tags); uploads LFS objects first |
 | `git_session_close` `{session_id}` | Deletes the clone (unpushed work is lost) |
+| `git_branch_transfer` `{source_owner?, source_repo, source_branch, owner, repo, branch?, mode?, message?, lfs?, delete_source?}` | One call: a whole branch to another repository (or branch name). `mode: "history"` (default) = same commits / SHAs; `"snapshot"` = one commit with exactly the source files, on top of the target branch if it exists. LFS objects carried over. `delete_source` = move (source deleted only after the target is verified; never the default branch). Never rewrites the target. |
+
+`git_session_open` also takes `extra_sources: [{owner, repo}]` (up to 5): read-only remotes `src1`, `src2`... for doing the same by hand - `git_run ["fetch","src1","dev"]`, merge / cherry-pick / `checkout -b x src1/dev`, `["lfs","fetch","src1","src1/dev"]` for LFS files, then `git_push` to the session repository.
 
 Example - executable script + annotated tag:
 
@@ -324,7 +327,7 @@ variable `GIT_FORCE_PUSH=on`. A rejected push (the branch moved) says so: `git_r
 merge or rebase, then push again. Sessions are deleted after 15 idle minutes or when the runner stops.
 
 **Permissions.** Opening, editing and local commands count as reads (they change nothing on GitHub); `git_push` is a
-write, `force_with_lease` is destructive. Repo lists apply to `git_session_open` and `git_push`, write branches to
+write, `force_with_lease` is destructive; `git_branch_transfer` is a write (target branch), with `delete_source` destructive (write branches must then also list the source branch); `extra_sources` must be on the repo list. Repo lists apply to `git_session_open` and `git_push`, write branches to
 `git_push` (tags can't be pushed by branch-limited connections), and connections with protected paths can't use
 `git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (4), `GIT_SESSION_IDLE_MS` (900000),
 `GIT_SESSION_MAX_MB` (2000 per session), 100 s per command.
