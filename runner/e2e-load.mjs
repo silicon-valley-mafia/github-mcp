@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+// custom GitHub MCP - upload load test (#79 part 7), as an MCP client through this deployment's Worker.
+// 1. BIG: one file of LOAD_BIG_MB sent as 1 MB pieces (seq 0 first, the rest LOAD_BIG_PARALLEL at a time), committed
+//    with write_binary + expected_sha256, then read back (sha256 only).
+// 2. PARALLEL: LOAD_PARALLEL uploads at once, each LOAD_PIECES pieces of LOAD_PIECE_KB, all pieces in flight together,
+//    then ONE commit_files with every upload; each file's sha256 checked.
+// Measures per-piece latency (p50 / p95 / max), throughput, errors by code, retries, and server_info before / after
+// (uploads, memory peak, restarts, refusals). Writes only to a temporary branch "load/<run>" of the throwaway
+// repository E2E_REPO (name must contain "sandbox") and deletes it. Needs WORKER_URL, MCP_KEY, GITHUB_REPOSITORY_OWNER.
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
+const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
+const O = process.env.E2E_OWNER || process.env.GITHUB_REPOSITORY_OWNER;
+const R = process.env.E2E_REPO || "mcp-tool-sandbox";
+if (!/sandbox/i.test(R) || R === String(process.env.GITHUB_REPOSITORY || "").split("/")[1]) {
+  console.error("E2E_REPO must be a throwaway repository whose name contains \"sandbox\""); process.exit(2);
+}
+if (!W || !KEY || !O) { console.error("WORKER_URL, MCP_KEY and GITHUB_REPOSITORY_OWNER are required"); process.exit(2); }
+const int = (v, d, lo, hi) => { const n = Number(v); return Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
+const BIG_MB = int(process.env.LOAD_BIG_MB, 24, 0, 95);
+const BIG_PAR = int(process.env.LOAD_BIG_PARALLEL, 4, 1, 16);
+const PAR = int(process.env.LOAD_PARALLEL, 8, 0, 48);
+const PIECES = int(process.env.LOAD_PIECES, 4, 1, 50);
+const PIECE_KB = int(process.env.LOAD_PIECE_KB, 768, 1, 1400); // 1400 KB raw = ~1.87 MB base64, under the 2 MB cap
+const RUN = String(process.env.GITHUB_RUN_ID || Date.now()).slice(-8);
+const B = `load/${RUN}`;
+const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let id = 0;
+const lat = { piece: [], other: [] };
+const errors = {};
+let retries = 0;
+async function rpc(name, args) {
+  const t0 = Date.now();
+  const res = await fetch(`${W}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", authorization: ["Bearer", KEY].join(" ") },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }),
+    signal: AbortSignal.timeout(170000),
+  });
+  const text = await res.text();
+  (name === "upload_chunk" ? lat.piece : lat.other).push(Date.now() - t0);
+  const data = text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).pop() || text;
+  let j;
+  try { j = JSON.parse(data); } catch { return { err: `HTTP ${res.status}: ${text.slice(0, 160)}` }; }
+  if (j.error) return { err: j.error.message };
+  const out = (j.result?.content || []).map((c) => c.text || "").join("\n");
+  if (j.result?.isError) return { err: out };
+  try { return { ok: JSON.parse(out) }; } catch { return { ok: out }; }
+}
+const codeOf = (m) => (/^([A-Z_]{6,})/.exec(String(m)) || [, String(m).slice(0, 60)])[1];
+const RETRYABLE = /^(RUNNER_STARTING|RUNNER_LOW_MEMORY|RUNNER_RESTARTING|TIMEOUT|RATE_LIMITED)|HTTP 5\d\d|fetch failed/;
+async function call(name, args, tries = 3) {
+  for (let i = 1; ; i++) {
+    let r;
+    try { r = await rpc(name, args); } catch (e) { r = { err: `fetch failed: ${e.message}` }; }
+    if (!r.err) return r.ok;
+    const c = codeOf(r.err);
+    errors[c] = (errors[c] || 0) + 1;
+    if (i >= tries || !RETRYABLE.test(r.err)) throw new Error(`${name}: ${r.err.slice(0, 300)}`);
+    retries++;
+    await sleep(/RUNNER_STARTING/.test(r.err) ? 20000 : /RATE_LIMITED/.test(r.err) ? 61000 : 3000 * i);
+  }
+}
+async function pool(items, n, fn) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const i = next++; await fn(items[i], i); } }));
+}
+const pct = (a, p) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+async function sendUpload(buf, pieceBytes, parallel) {
+  const parts = [];
+  for (let o = 0; o < buf.length; o += pieceBytes) parts.push(buf.subarray(o, o + pieceBytes));
+  const first = await call("upload_chunk", { seq: 0, data_base64: parts[0].toString("base64"), chunk_sha256: sha256(parts[0]) });
+  const uid = first.upload_id;
+  let last = first;
+  await pool(parts.slice(1), parallel, async (p, i) => {
+    const r = await call("upload_chunk", { seq: i + 1, upload_id: uid, data_base64: p.toString("base64"), chunk_sha256: sha256(p) });
+    if (!r.stored) throw new Error(`piece ${i + 1} not stored: ${r.reason}`);
+    if (r.pieces >= (last.pieces || 0)) last = r;
+  });
+  return { uid, pieces: parts.length };
+}
+
+const rows = [];
+let failed = 0;
+const check = (name, ok, detail = "") => {
+  if (!ok) failed++;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`);
+  rows.push(`| ${ok ? "PASS" : "**FAIL**"} | ${name} | ${String(detail).replace(/\|/g, "/").slice(0, 200)} |`);
+};
+const metrics = {};
+const info = async () => (await call("server_info", { verbosity: "minimal" }));
+
+try {
+  await call("wake_runner", {});
+  const before = await info();
+  metrics.runner = `${before.runner_version} run ${before.run_id}`;
+  const main = await call("github_api", { path: `/repos/${O}/${R}/git/ref/heads/main` });
+  await call("github_api", { method: "POST", path: `/repos/${O}/${R}/git/refs`, body: { ref: `refs/heads/${B}`, sha: main.data.object.sha } });
+
+  if (BIG_MB > 0) {
+    const big = crypto.randomBytes(BIG_MB * 1048576);
+    const t0 = Date.now();
+    const u = await sendUpload(big, 1048576, BIG_PAR);
+    const tUp = Date.now() - t0;
+    const t1 = Date.now();
+    const w = await call("write_binary", { owner: O, repo: R, branch: B, path: `load/${RUN}/big.bin`, message: `load: ${BIG_MB} MB`, upload_id: u.uid, expected_sha256: sha256(big) });
+    const tCommit = Date.now() - t1;
+    check(`big: ${BIG_MB} MB in ${u.pieces} x 1 MB pieces (${BIG_PAR} at a time) committed byte-exact`, w.sha256_match === true || w.sha256 === sha256(big),
+      `upload ${(tUp / 1000).toFixed(1)} s (${(BIG_MB / (tUp / 1000)).toFixed(2)} MB/s), commit ${(tCommit / 1000).toFixed(1)} s`);
+    const back = await call("read_file_any_size", { owner: O, repo: R, path: `load/${RUN}/big.bin`, ref: B, as: "none" });
+    check("big: read back from GitHub = same sha256", back.sha256 === sha256(big), `${back.size} bytes`);
+    metrics.big = { mb: BIG_MB, pieces: u.pieces, upload_s: tUp / 1000, commit_s: tCommit / 1000 };
+  }
+
+  if (PAR > 0) {
+    const files = Array.from({ length: PAR }, () => crypto.randomBytes(PIECES * PIECE_KB * 1024));
+    const t0 = Date.now();
+    const ups = await Promise.all(files.map((f) => sendUpload(f, PIECE_KB * 1024, PIECES)));
+    const tUp = Date.now() - t0;
+    const mb = (PAR * PIECES * PIECE_KB) / 1024;
+    const mid = await info();
+    check(`parallel: ${PAR} uploads x ${PIECES} pieces x ${PIECE_KB} KB all in flight`, ups.every((u) => u.pieces === PIECES),
+      `${mb.toFixed(1)} MB in ${(tUp / 1000).toFixed(1)} s (${(mb / (tUp / 1000)).toFixed(2)} MB/s); runner holds ${mid.uploads.open} uploads / ${(mid.uploads.bytes / 1048576).toFixed(1)} MB`);
+    const t1 = Date.now();
+    const c = await call("commit_files", { owner: O, repo: R, branch: B, message: `load: ${PAR} parallel uploads`, files: ups.map((u, i) => ({ path: `load/${RUN}/p${i}.bin`, upload_id: u.uid })) });
+    const bad = files.filter((f, i) => !c.files || !c.files[`load/${RUN}/p${i}.bin`] || c.files[`load/${RUN}/p${i}.bin`].sha256 !== sha256(f)).length;
+    check(`parallel: one commit_files with all ${PAR} uploads, every file byte-exact`, bad === 0, `${bad} mismatched, commit ${((Date.now() - t1) / 1000).toFixed(1)} s`);
+    metrics.parallel = { uploads: PAR, pieces: PIECES, piece_kb: PIECE_KB, mb, upload_s: tUp / 1000 };
+  }
+
+  const after = await info();
+  metrics.after = { uploads_open: after.uploads.open, upload_refused: after.uploads.refused, mem_peak_pct: after.memory.peak_pct,
+    mem_refused: after.memory.refused, restarts: after.memory.restarts, same_runner: after.run_id === before.run_id };
+  check("runner stayed healthy (no memory refusals / restarts, no upload refusals, same run)",
+    after.memory.restarts === before.memory.restarts && after.memory.refused === before.memory.refused && after.uploads.refused === before.uploads.refused && after.run_id === before.run_id,
+    `peak memory ${after.memory.peak_pct}%, restarts ${after.memory.restarts}, refused ${after.memory.refused}/${after.uploads.refused}`);
+  check("Worker CPU: no Cloudflare 1102 / 5xx on any call", !Object.keys(errors).some((k) => /1102|HTTP 5/.test(k)), JSON.stringify(errors));
+} catch (e) {
+  check("run", false, e.message);
+}
+try { await call("delete_branch", { owner: O, repo: R, branch: B }); console.log(`cleanup: ${B} deleted`); } catch (e) { console.log(`cleanup: ${e.message.slice(0, 120)}`); }
+
+metrics.latency_ms = { pieces: lat.piece.length, p50: pct(lat.piece, 0.5), p95: pct(lat.piece, 0.95), max: pct(lat.piece, 1) };
+metrics.errors = errors;
+metrics.retries = retries;
+console.log(JSON.stringify(metrics));
+fs.mkdirSync("e2e", { recursive: true });
+fs.writeFileSync("e2e/load-result.md", `### custom GitHub MCP - upload load test\n\n| result | check | detail |\n|---|---|---|\n${rows.join("\n")}\n\nPiece latency: ${metrics.latency_ms.pieces} pieces, p50 ${metrics.latency_ms.p50} ms, p95 ${metrics.latency_ms.p95} ms, max ${metrics.latency_ms.max} ms. Retries: ${retries}. Errors: \`${JSON.stringify(errors)}\`\n\n\`\`\`json\n${JSON.stringify(metrics, null, 1)}\n\`\`\`\n\n${failed ? `**${failed} failed**` : "All passed."}\n`);
+process.exit(failed ? 1 : 0);
