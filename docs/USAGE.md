@@ -244,3 +244,41 @@ tools (e.g. `get_commit`) already have their own `detail`. A bad value is refuse
 **Repository variable `DEFAULT_VERBOSITY`** (`full` / `lean` / `minimal`) applies to every official / hosted call
 that does not pass `verbosity` - useful for clients whose tool list cannot be refreshed. `server_info.verbosity`
 shows the default and usage.
+
+## `github_api` - any GitHub REST or GraphQL call (runner 0.10.0)
+
+For everything the other tools don't cover: releases, webhooks, deployments and environments, branch protection,
+branch merges / compare, Actions variables, collaborators, milestones, commit statuses, repository settings...
+
+| Argument | Meaning |
+|---|---|
+| `method` | `GET` (default), `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` |
+| `path` | REST path starting with `/`, e.g. `/repos/OWNER/REPO/releases`. Never a full URL. |
+| `query` | Query parameters as an object, e.g. `{"per_page": 100, "state": "open"}` |
+| `body` | JSON body for `POST` / `PUT` / `PATCH` / `DELETE` |
+| `accept` | Optional media type: `application/vnd.github.raw+json`, `application/vnd.github.diff`, ... |
+| `graphql` + `variables` | A GraphQL document instead of `method` + `path` |
+| `all_pages` + `max_items` | `GET` lists only: follows `page=1,2,...` in whole pages (at most 20), merges the list (also `{total_count, items}`-style replies); `_auto_paging.next_page` says where to continue |
+| `verbosity` | `full` / `lean` / `minimal`, as for the official tools |
+
+Examples:
+
+```json
+{"path": "/repos/OWNER/REPO/releases", "query": {"per_page": 5}}
+{"method": "POST", "path": "/repos/OWNER/REPO/releases", "body": {"tag_name": "v1.2.0", "generate_release_notes": true}}
+{"method": "POST", "path": "/repos/OWNER/REPO/merges", "body": {"base": "main", "head": "feature"}}
+{"path": "/repos/OWNER/REPO/compare/main...feature"}
+{"graphql": "query($o:String!,$r:String!){ repository(owner:$o,name:$r){ stargazerCount } }", "variables": {"o": "OWNER", "r": "REPO"}}
+```
+
+**Permissions.** Each call is judged by its arguments: `GET` / `HEAD` and GraphQL queries are reads, `POST` / `PUT` /
+`PATCH` and GraphQL mutations are writes, `DELETE` and `.../transfer` are destructive. So a `read-only` connection can
+use `github_api` for reads only. A connection may also get **API rules** (admin page → API rules, profile field
+`api_rules`): `"METHOD path-glob"` entries such as `GET *`, `POST /repos/OWNER/*/releases*` or `GRAPHQL query`; when
+set, only matching calls are allowed. A connection limited to repositories can't use GraphQL or account-wide writes;
+one limited to write branches can't use `github_api` writes (a raw call can't be tied to one branch).
+
+**Server-wide guards.** `/repos/OWNER/...` and `/orgs/OWNER/...` must name an owner in `ALLOWED_OWNERS` (reads too);
+account-wide writes only to `/user/repos`, `/gists`, `/notifications`, `/markdown`; no writes to `.github/workflows`
+or `.git` through the contents API; no `..`, empty or encoded separators in paths; GraphQL mutations only with the
+variable `API_GRAPHQL_WRITES=on`. Write calls accept `idempotency_key`. The reply budget applies.
