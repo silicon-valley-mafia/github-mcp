@@ -8,6 +8,7 @@
 // Variable OUTPUT_MAX_CHARS: 10000..2000000 (default 100000); "off" or 0 = no budget.
 export const SHAPING_EXEMPT = new Set([
   "read_file_any_size", "read_blob", "read_file_padded", "upload_chunk", "server_info", "wake_runner",
+  "download_folder", // zip slices / file contents: own size controls (max_inline_bytes, file_limit, manifest_limit)
 ]);
 export const DEFAULT_MAX_CHARS = 100000;
 

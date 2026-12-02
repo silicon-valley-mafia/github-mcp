@@ -25,7 +25,7 @@ export const PREFIX_CORE = [
   // mandatory
   "server_info", "wake_runner",
   // reads the generic tools can't do (exact bytes, > 1 MiB, whole trees, private-repo grep)
-  "read_file_any_size", "read_blob", "list_files", "grep_repo",
+  "read_file_any_size", "read_blob", "list_files", "grep_repo", "download_folder",
   // writes the generic tools can't do (binary-exact, chunked, atomic multi-file, server-side edits, CAS refs)
   "write_binary", "upload_chunk", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts",
   "update_ref", "delete_branch",

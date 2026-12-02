@@ -11,6 +11,7 @@ export const DEFAULT_TIER = "read-only";
 const EXPLICIT = {
   // custom tools (runner/*.mjs)
   read_file_any_size: "read", list_files: "read", read_blob: "read", grep_repo: "read", read_file_padded: "read",
+  download_folder: "read", // save_to is upgraded to write by effectOf()
   server_info: "read", wake_runner: "read",
   write_binary: "write", upload_chunk: "write", commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
@@ -98,6 +99,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
+  if (tool === "download_folder" && args.save_to) return "write"; // commits the zip to save_to
   if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;
 }
@@ -174,13 +176,14 @@ export function reposOf(tool, args) {
   }
   add(args.owner, args.repo);
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
+  if (tool === "download_folder" && args.save_to && typeof args.save_to === "object") add(args.save_to.owner, args.save_to.repo);
   if (tool === "create_repository" || tool === "create_repository_using_template") add(args.organization || args.owner, args.name);
   return out;
 }
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
 const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
-  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push"]);
+  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.
 export function toolVisible(profile, tool) {
@@ -242,14 +245,15 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   }
   if (effect !== "read") {
     if (p.write_branches.length) {
-      const names = ["branch", "ref"].map((k) => args[k]).filter((v) => typeof v === "string" && v)
+      // download_folder writes only to save_to (its own ref is the READ ref)
+      const names = (tool === "download_folder" ? [args.save_to && args.save_to.branch] : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
         .map((v) => v.replace(/^(refs\/)?heads\//, ""));
       if (tool === "merge_pull_request") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
       if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
       const badB = names.find((b) => !anyGlob(p.write_branches, b));
       if (badB) return no("branch_not_allowed", `Writing to branch "${badB}" is not allowed for this connection (admin page → write branches).`);
     }
-    const bad = pathsOf(args).find((x) => anyGlob(p.deny_paths, x));
+    const bad = (tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path }) : pathsOf(args)).find((x) => anyGlob(p.deny_paths, x));
     if (bad) return no("path_denied", `Path "${bad}" is protected for this connection (admin page → protected paths).`);
   }
   return { ok: true, effect };
