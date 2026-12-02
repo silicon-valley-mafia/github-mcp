@@ -39,12 +39,18 @@ export const RUNNER_SETTINGS = {
     def: 100, lo: 0, hi: 4999, off: -1, unit: "calls left",
     help: "Use the reserve token (GitHub App, or a PAT of another account) when the main token has this many calls left this hour, or is rate limited (0 .. 4999; off = never use a reserve).",
   },
+  MCP_MAX_BODY_MB: {
+    def: 2, lo: 1, hi: 100, off: Infinity, unit: "MB", scope: "worker",
+    help: "Largest MCP call the Worker accepts (1 .. 100; off = only Cloudflare's own 100 MB cap). Bigger calls are refused with a clear message (send big content with upload_chunk pieces). Worker setting: applies within ~30 s, no runner restart. On the free plan (10 ms CPU per request) keep it at 2-4: a 4 MB call already costs ~10 ms.",
+  },
   MEM_RESTART_PCT: {
     def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",
   },
 };
 export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
+// Rows with scope "worker" are read by the Worker (KV settings, applied at once), not by the runner at its start.
+export const WORKER_SCOPED_SETTINGS = RUNNER_SETTING_NAMES.filter((n) => RUNNER_SETTINGS[n].scope === "worker");
 const OFF_WORDS = /^(off|unlimited|none)$/i;
 
 // -> { value, source: "default" | "set" | "off", error? }. Empty / unset = default (no error).

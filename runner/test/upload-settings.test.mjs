@@ -56,7 +56,7 @@ test("free-disk floor 0 never calls statfs-based refusal", () => {
 });
 
 test("every runner setting is passed by runner.yml and canonicalised the same way the admin page stores it", () => {
-  for (const n of R.RUNNER_SETTING_NAMES) assert.match(yml, new RegExp(`${n}: \\$\\{\\{ vars\\.${n} \\}\\}`), n);
+  for (const n of R.RUNNER_SETTING_NAMES.filter((x) => !R.WORKER_SCOPED_SETTINGS.includes(x))) assert.match(yml, new RegExp(`${n}: \\$\\{\\{ vars\\.${n} \\}\\}`), n);
   assert.deepEqual(R.canonicalRunnerSetting("UPLOAD_MAX_OPEN", " 500 "), { value: "500" });
   assert.deepEqual(R.canonicalRunnerSetting("UPLOAD_MAX_OPEN", "UNLIMITED"), { value: "off" });
   assert.deepEqual(R.canonicalRunnerSetting("UPLOAD_MAX_OPEN", ""), { value: "" });

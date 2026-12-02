@@ -126,3 +126,23 @@ test("the admin page script is valid JavaScript and has the Runner settings sect
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");
 });
+
+test("MCP_MAX_BODY_MB (Worker row): saved to the repo variable AND applied at once; bad value writes nothing", async () => {
+  const env = setup(); repoVars = {}; calls = []; failWrites = false;
+  const cookie = await loggedIn(env);
+  const g = await call(env, "/admin/api/runner-settings", { method: "GET", cookie });
+  const row = g.d.settings.find((x) => x.name === "MCP_MAX_BODY_MB");
+  assert.equal(row.scope, "worker");
+  assert.equal(row.default, 2);
+  const p = await call(env, "/admin/api/runner-settings", { body: { values: { MCP_MAX_BODY_MB: "8" } }, cookie });
+  assert.equal(p.r.status, 200);
+  assert.equal(repoVars.MCP_MAX_BODY_MB, "8");
+  assert.deepEqual(p.d.applied_now, ["MCP_MAX_BODY_MB"]);
+  assert.equal(JSON.parse(env.STATE.m.get("settings")).values.MCP_MAX_BODY_MB, "8");
+  calls = [];
+  const bad = await call(env, "/admin/api/runner-settings", { body: { values: { MCP_MAX_BODY_MB: "500" } }, cookie });
+  assert.equal(bad.r.status, 400);
+  assert.match(bad.d.error, /outside 1\.\.100/);
+  assert.equal(writes().length, 0);
+  assert.equal(JSON.parse(env.STATE.m.get("settings")).values.MCP_MAX_BODY_MB, "8");
+});
