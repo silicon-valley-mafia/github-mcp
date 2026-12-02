@@ -31,6 +31,28 @@ export const PREFIX_CORE = [
   "update_ref", "delete_branch",
 ];
 
+// prefix mode, optional extras (owner 2026-12-02): our tools that work just as well through `github`, but are listed
+// directly by DEFAULT so a client can ask for confirmation per tool. Which extras are listed is the runtime setting
+// LISTED_TOOLS (repo variable of the same name; admin page "Tools listed directly"): "" / unset = these defaults,
+// "none" = no extras, otherwise a comma list of tool names (any tool of the server may be named).
+export const DEFAULT_LISTED = [
+  "delete_repository", "update_repository", "issue_dependencies", "sub_issues", "actions_cleanup", "read_file_padded",
+];
+export const LISTED_MAX = 40;
+export function parseListed(raw) {
+  const x = String(raw ?? "").trim().toLowerCase();
+  if (x === "") return { value: "", names: DEFAULT_LISTED.slice() };
+  if (x === "none") return { value: "none", names: [] };
+  const names = [...new Set(x.split(/[\s,]+/).filter(Boolean))];
+  if (!names.length) return { value: "", names: DEFAULT_LISTED.slice() };
+  if (names.length > LISTED_MAX || !names.every((n) => /^[a-z0-9_]{1,80}$/.test(n))) return { error: `LISTED_TOOLS: "", "none" or up to ${LISTED_MAX} tool names (a-z 0-9 _), comma separated` };
+  return { value: names.join(","), names };
+}
+export function listedExtras(env = {}) {
+  const p = parseListed(env.LISTED_TOOLS);
+  return p.error ? DEFAULT_LISTED.slice() : p.names;
+}
+
 // compact mode (#93): our tools + the everyday official tools.
 export const DEFAULT_CORE = [
   // ours
@@ -137,8 +159,8 @@ export function prefixList(visible, core = PREFIX_CORE) {
   return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${rest.join(", ")}.` }];
 }
 
-export function listFor(mode, visible) {
-  if (mode === "prefix") return prefixList(visible);
+export function listFor(mode, visible, env = {}) {
+  if (mode === "prefix") return prefixList(visible, [...PREFIX_CORE, ...listedExtras(env)]);
   if (mode === "compact") return compactList(visible);
   return visible;
 }
