@@ -359,3 +359,14 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Reply: `{ exit_code, command, effect, repo, stdout, stderr }` — a failing gh command is a normal reply with `exit_code` ≠ 0.
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
 - Live test: workflow "custom GitHub MCP - gh CLI test" (`e2e-gh.yml`) on the sandbox repo.
+
+## Compact tool listing — `github_tools` / `github_call` (Worker 0.5.8, TODO-6 #93)
+
+Some clients accept only so many tools (Copilot Studio: 128; this server has ~146) and every listed tool costs context. In **compact** mode `tools/list` shows a core set (at most 40) plus two dispatchers; nothing is removed:
+
+- `github_tools {query?, names?, limit?}` — search the tools that are not listed (`query: "actions logs"`), or get full input schemas (`names: ["get_job_logs"]`). Answered by the Worker from the cached list: no runner, nothing read from GitHub. Only shows tools this connection may use.
+- `github_call {name, arguments}` — run any tool by name. The Worker unwraps it into a normal call of the inner tool **before** permissions, rate limits, the audit log and forwarding, so the result and the rules are exactly those of the inner tool. Its description lists every tool that is not listed directly. Nesting (`github_call` → `github_call`) is refused.
+- Every tool also stays callable by its own name. Both dispatchers work in full mode too.
+- Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
+
+**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `full` (default) or `compact`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
