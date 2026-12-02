@@ -21,10 +21,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
-      # Where admin/PASSCODE.md lives (#91): environment secret CONFIG_REPO (github-mcp-config), else AUDIT_LOG_REPO.
-      AUDIT_LOG_REPO: ${{ secrets.CONFIG_REPO || secrets.AUDIT_LOG_REPO }}
-      # Optional narrow token for that repo: CONFIG_TOKEN when CONFIG_REPO is used, else AUDIT_LOG_TOKEN; empty = MCP_GH_PAT.
-      AUDIT_LOG_TOKEN: ${{ secrets.CONFIG_REPO != '' && secrets.CONFIG_TOKEN || (secrets.CONFIG_REPO == '' && secrets.AUDIT_LOG_TOKEN || '') }}
+      # AUDIT_LOG_REPO / AUDIT_LOG_TOKEN (where admin/PASSCODE.md lives) are set by the first two steps (#91).
       HAS_MASTER: ${{ secrets.ADMIN_MASTER_PASSWORD != '' }}
       ADMIN_LOGIN_MODE: ${{ vars.ADMIN_LOGIN_MODE }}
       WORKER_URL_VAR: ${{ secrets.WORKER_URL }}
@@ -32,6 +29,27 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      # Private repo pointers (#91/#92): environment secret -> environment variable -> TEMPORARY branch "pointers"
+      # (pointers.env). Owner 2026-12-02: the branch is only a stop-gap until the secrets/variables are added; then the
+      # branch fallback is removed. See scripts/resolve-pointers.sh.
+      - name: "Private repo pointers"
+        env:
+          SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
+          VAR_AUDIT: ${{ vars.AUDIT_LOG_REPO }}
+          SEC_CONFIG: ${{ secrets.CONFIG_REPO }}
+          VAR_CONFIG: ${{ vars.CONFIG_REPO }}
+        run: bash scripts/resolve-pointers.sh
+      - name: "Passcode repo + token"
+        # CONFIG_REPO (github-mcp-config) when set anywhere, else AUDIT_LOG_REPO. Narrow token: CONFIG_TOKEN for the
+        # config repo, AUDIT_LOG_TOKEN for the audit repo; empty = MCP_GH_PAT.
+        env:
+          CONFIG_TOKEN_IN: ${{ secrets.CONFIG_TOKEN }}
+          AUDIT_TOKEN_IN: ${{ secrets.AUDIT_LOG_TOKEN }}
+        run: |
+          if [ -n "$PTR_CONFIG_REPO" ]; then repo="$PTR_CONFIG_REPO"; tok="$CONFIG_TOKEN_IN"; else repo="$PTR_AUDIT_LOG_REPO"; tok="$AUDIT_TOKEN_IN"; fi
+          [ -n "$tok" ] && echo "::add-mask::$tok"
+          echo "AUDIT_LOG_REPO=$repo" >> "$GITHUB_ENV"
+          { echo "AUDIT_LOG_TOKEN<<EOF_TOKEN"; echo "$tok"; echo "EOF_TOKEN"; } >> "$GITHUB_ENV"
       - name: "Check setup (names only)"
         run: |
           mode=$(echo "${ADMIN_LOGIN_MODE:-both}" | tr 'A-Z' 'a-z'); [ "$mode" = either ] || mode=both
