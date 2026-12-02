@@ -92,6 +92,8 @@ GitHub's REST blob API refuses large files ("Sorry, your input was too large to 
 
 Load test (workflow "custom GitHub MCP - upload load test", `e2e-load.yml`, sizes are inputs): 24 MB in 1 MB pieces uploaded at ~11.5 MB/s; 8 uploads × 4 × 768 KB in parallel at ~21.6 MB/s; piece latency p50 ~360 ms, p95 ~650 ms; 90 pieces of 1 MB p50 ~190 ms; runner memory peak 2.1 %; no errors, no retries. After a successful `write_binary` / `commit_files` an upload is **spent** (runner 0.21.1): it stays usable, so the commit can be repeated, but when a new upload would cross `UPLOAD_MAX_OPEN` or `UPLOAD_MAX_TOTAL_MB`, spent uploads are deleted first, oldest first, instead of refusing the new one (seen live: committed uploads from one load run blocked the next at 50). Unfinished uploads are never deleted to make room. Sending a new piece to a spent upload makes it unspent. `server_info` → `uploads.spent` / `uploads.evicted_spent`. Parallel calls: the runner's tunnel takes at most 200 calls in flight; more get `RUNNER_BUSY (retryable)`.
 
+**Big multi-file commits (runner 0.21.2).** A single `commit_files` of 30 files / 409 MB took longer than the Worker's 110 s limit when every file went through the REST blob API one by one (measured 2026-12-02). Now: when the files that would go through REST add up to **64 MB or more**, all of them are sent in **one git push** (same temporary ref, deleted afterwards); smaller commits create REST blobs **4 at a time**. The resulting commit is the same either way.
+
 ## Memory guard — no crash on big files (runner 0.17.0)
 
 Some tools hold whole files in memory (`concat_parts`, `copy_path` across repos, `grep_repo`, `download_folder`: up to 100–300 MB each). Several at once used to risk the runner server dying mid-call. Now:
