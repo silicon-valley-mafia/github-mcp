@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.4";
+export const VERSION = "0.7.5";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -422,7 +422,12 @@ async function handleMcp(request, env, ctx) {
   }
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
     let r = await getRunner(env, true);
-    if (r) return tt("custom GitHub MCP runner is up.", false);
+    // A registration can outlive its runner (a cancelled / crashed run that never signed off, or a stale KV read just
+    // after a sign-off). Live 2026-12-02: wake_runner said "up" twice after a cancel while every call got
+    // RUNNER_STARTING. So ask the runner itself (/status) before saying "up"; two tries so one network blip doesn't
+    // replace a healthy runner.
+    if (r && ((await runnerAlive(env, r)) || (await runnerAlive(env, r)))) return tt("custom GitHub MCP runner is up.", false);
+    if (r) await forgetRunner(env, r);
     const w = await wake(env);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
     r = await waitForRunner(env);
