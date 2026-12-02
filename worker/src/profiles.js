@@ -34,8 +34,56 @@ export function baseEffect(tool) {
   return "write"; // unknown tools are treated as writes (safe default)
 }
 
+// ---------- github_api (TODO #94a): one tool, its effect comes from its arguments ----------
+// Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
+export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+// Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
+export const ARG_DEPENDENT = new Set(["github_api"]);
+// True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
+// first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
+export function graphqlIsWrite(q) {
+  const s = String(q || "").replace(/"""[\s\S]*?"""/g, " ").replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/#[^\n]*/g, " ");
+  return /(^|[^A-Za-z0-9_])(mutation|subscription)([^A-Za-z0-9_]|$)/.test(s);
+}
+// Parse a github_api call. Returns { method, path, graphql, write, effect, owner, repo, scope } or { error }.
+export function parseApiCall(args = {}) {
+  const bad = (error) => ({ error });
+  if (args.graphql !== undefined) {
+    if (typeof args.graphql !== "string" || !args.graphql.trim()) return bad("graphql must be a non-empty GraphQL document");
+    if (args.path !== undefined || (args.method !== undefined && String(args.method).toUpperCase() !== "POST")) return bad("give either graphql (with optional variables) or method + path, not both");
+    const write = graphqlIsWrite(args.graphql);
+    return { method: "GRAPHQL", path: write ? "mutation" : "query", graphql: true, write, effect: write ? "write" : "read", owner: null, repo: null, scope: "graphql" };
+  }
+  const method = String(args.method === undefined ? "GET" : args.method).toUpperCase();
+  if (!API_METHODS.includes(method)) return bad(`method must be one of ${API_METHODS.join(", ")}`);
+  const raw = args.path;
+  if (typeof raw !== "string" || !raw.startsWith("/") || raw.length > 2000) return bad("path must start with / and be at most 2000 characters (for example /repos/OWNER/REPO/releases)");
+  if (/[\x00-\x20\\]|:\/\/|%(2e|2f|5c|00)/i.test(raw)) return bad("path must not contain spaces, control characters, backslashes, a scheme or encoded . / \\");
+  const path = raw.split("?")[0];
+  const segs = path.split("/").slice(1);
+  if (segs.some((s, i) => s === "." || s === ".." || (s === "" && i < segs.length - 1))) return bad("path must not contain empty, . or .. segments");
+  let owner = null, repo = null, scope = "global";
+  if (segs[0] === "repos" && segs[1]) { owner = segs[1]; repo = segs[2] || null; scope = "repo"; if (!repo) return bad("a /repos path needs /repos/OWNER/REPO"); }
+  else if ((segs[0] === "orgs" || segs[0] === "users") && segs[1]) { owner = segs[1]; scope = segs[0] === "orgs" ? "org" : "user"; }
+  let effect = method === "GET" || method === "HEAD" ? "read" : method === "DELETE" ? "destructive" : "write";
+  if (effect === "write" && /\/transfer$/.test(path)) effect = "destructive"; // moving a repository away
+  return { method, path, graphql: false, write: effect !== "read", effect, owner, repo, scope };
+}
+// "METHOD path-glob" rules, e.g. "GET *", "POST /repos/me/*/releases*", "GRAPHQL query".
+export function apiRuleMatches(rules, call) {
+  return rules.some((r) => {
+    const m = /^\s*(\S+)\s+(\S.*?)\s*$/.exec(String(r));
+    if (!m) return false;
+    return glob(m[1], call.method) && glob(m[2], call.path);
+  });
+}
+
 // Arguments can make a call more dangerous than its name.
 export function effectOf(tool, args = {}) {
+  if (tool === "github_api") {
+    const c = parseApiCall(args);
+    return c.error ? "write" : c.effect;
+  }
   const base = baseEffect(tool);
   if (tool === "update_ref" && args.force) return "destructive";
   if (tool === "actions_cleanup") return args.dry_run === false ? "destructive" : "read";
@@ -76,6 +124,7 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     repos: list(p.repos),
     write_branches: list(p.write_branches),
     deny_paths: list(p.deny_paths),
+    api_rules: list(p.api_rules),
     calls_per_minute: Number.isFinite(cpm) && cpm > 0 ? cpm : null,
   };
 }
@@ -108,6 +157,11 @@ export function pathsOf(args) {
 export function reposOf(tool, args) {
   const out = [];
   const add = (o, r) => { if (o || r) out.push(`${o || "*"}/${r || "*"}`); };
+  if (tool === "github_api") {
+    const c = parseApiCall(args);
+    if (!c.error && c.owner) add(c.owner, c.repo || "*");
+    return out;
+  }
   add(args.owner, args.repo);
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
   if (tool === "create_repository" || tool === "create_repository_using_template") add(args.organization || args.owner, args.name);
@@ -123,6 +177,7 @@ export function toolVisible(profile, tool) {
   const p = profile;
   if (anyGlob(p.deny_tools, tool)) return false;
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return false;
+  if (ARG_DEPENDENT.has(tool)) return TIER_ALLOWS[p.tier].has("read"); // each call is judged by its arguments
   return TIER_ALLOWS[p.tier].has(baseEffect(tool));
 }
 
@@ -142,9 +197,24 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   if (p.expires_at && !(Date.parse(p.expires_at) > now)) return no("connection_expired", `This connection expired at ${p.expires_at}. An admin can extend it (admin page → expires).`);
   if (anyGlob(p.deny_tools, tool)) return no("tool_denied", `Tool "${tool}" is in this connection's deny list (admin page → deny tools).`);
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return no("tool_not_allowed", `Tool "${tool}" is not in this connection's allow list (admin page → allow tools).`);
+  const api = tool === "github_api" ? parseApiCall(args) : null;
+  if (api && api.error) return no("bad_arguments", `github_api: ${api.error}. Nothing was read or changed.`);
   const effect = effectOf(tool, args);
   if (!TIER_ALLOWS[p.tier].has(effect)) {
     return no("tier_too_low", `This connection is "${p.tier}"; "${tool}" with these arguments is a ${effect} action. An admin can raise the level (admin page → level: ${effect === "destructive" ? "full" : "read-write"}).`);
+  }
+  if (api) {
+    if (p.api_rules.length && !apiRuleMatches(p.api_rules, api)) {
+      return no("api_not_allowed", `github_api ${api.method} ${api.path} is not in this connection's API rules (admin page → API rules, e.g. "GET *" or "POST /repos/OWNER/*/releases*").`);
+    }
+    // A repo-limited connection: GraphQL and account-wide writes can't be tied to a repository, so they are refused;
+    // /orgs and /users paths are checked as OWNER/* by the repo list below; account-wide reads (/user, /search...) pass.
+    if (p.repos.length && (api.graphql || (api.scope === "global" && api.write))) {
+      return no("repo_not_allowed", "This connection is limited to listed repositories, and this github_api call cannot be tied to one of them (GraphQL or an account-wide write). Use a /repos/OWNER/REPO/... path (admin page → repos).");
+    }
+    if (effect !== "read" && p.write_branches.length) {
+      return no("branch_not_allowed", "This connection may write only to listed branches, and a github_api write cannot be tied to one branch (admin page → write branches).");
+    }
   }
   if (p.repos.length) {
     const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));

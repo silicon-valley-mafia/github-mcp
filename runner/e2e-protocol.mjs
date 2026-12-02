@@ -140,6 +140,26 @@ try {
     `full ${fullTxt && fullTxt.length} chars, lean ${leanTxt && leanTxt.length} chars, api links left ${!noApi}`);
   r = await post("tools/call", { name: "list_commits", arguments: { ...ca, verbosity: "huge" } }, L);
   check("verbosity: bad value refused", !!(r.body && r.body.result && r.body.result.isError && /verbosity must be one of/.test(String(r.body.result.content[0].text))), "");
+
+  // github_api (runner 0.10.0): any REST / GraphQL call; owner and path guards; whole-page auto paging.
+  const apiText = (x) => String(x && x.body && x.body.result && x.body.result.content && x.body.result.content[0] && x.body.result.content[0].text);
+  r = await post("tools/call", { name: "github_api", arguments: { path: `/repos/${repo[0]}/${repo[1]}/commits`, query: { per_page: 5 } } }, L);
+  const ga = textJson(r);
+  const gaShas = ga && Array.isArray(ga.data) ? ga.data.map((c) => c.sha) : [];
+  check("github_api: REST GET = same commits as list_commits", !!(ga && ga.status === 200 && Array.isArray(fv) && gaShas.join() === fv.map((c) => c.sha).join()),
+    `status ${ga && ga.status}, ${gaShas.length} commits`);
+  r = await post("tools/call", { name: "github_api", arguments: { graphql: "query { viewer { login } }" } }, L);
+  const gq = textJson(r);
+  check("github_api: GraphQL query", !!(gq && gq.data && gq.data.viewer && typeof gq.data.viewer.login === "string" && gq.graphql === "query"), gq && gq.data && gq.data.viewer ? "viewer ok" : apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github_api", arguments: { path: "/repos/octocat/Hello-World" } }, L);
+  check("github_api: foreign owner refused", !!(r.body && r.body.result && r.body.result.isError && /not allowed/.test(apiText(r))), apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github_api", arguments: { path: `/repos/${repo[0]}/${repo[1]}/../x` } }, L);
+  check("github_api: path traversal refused", !!((r.body && r.body.result && r.body.result.isError) || (r.body && r.body.error)), apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github_api", arguments: { path: `/repos/${repo[0]}/${repo[1]}/commits`, query: { per_page: 10 }, all_pages: true, max_items: 25, verbosity: "lean" } }, L);
+  const gp = textJson(r);
+  const gpa = gp && gp._auto_paging;
+  check("github_api: all_pages whole pages + lean", !!(gpa && gpa.pages === 3 && Array.isArray(gp.data) && gp.data.length === 30 && gpa.next_page === 4 && !/https:\/\/api\.github\.com\//.test(JSON.stringify(gp.data))),
+    `pages ${gpa && gpa.pages}, items ${gp && gp.data && gp.data.length}, next ${gpa && gpa.next_page}`);
 } catch (e) {
   check("run", false, e && e.message);
 }

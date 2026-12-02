@@ -44,6 +44,8 @@ jobs:
       AUTO_PAGING_MS: ${{ vars.AUTO_PAGING_MS }}
       # Detail level for official / hosted replies when a call does not pass `verbosity`: full (default) | lean | minimal.
       DEFAULT_VERBOSITY: ${{ vars.DEFAULT_VERBOSITY }}
+      # github_api: GraphQL mutations are refused unless this is "on" (their target owner can't be checked).
+      API_GRAPHQL_WRITES: ${{ vars.API_GRAPHQL_WRITES }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
