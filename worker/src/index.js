@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.8";
+export const VERSION = "0.6.0";
 import { handleAdmin, adminCleanupTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -25,9 +25,21 @@ const MEM_TTL_MS = 15000;
 const WAKE_DEDUP_MS = 180000;
 
 const enc = new TextEncoder();
-let mem = { runner: undefined, at: 0 };
+// Runner state per role (#95): "a" = the only runner (single layout) or layers 1+2 (split); "b" = layers 3+4 (split).
+let mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } };
 
-export function _resetMemory() { mem = { runner: undefined, at: 0 }; wakeMemAt = 0; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+// ---------- deployment layout (TODO-6 #95) ----------
+// RUNNER_LAYOUT=single (default): one runner serves every tool. split: runner A = official MCP + our file tools,
+// runner B = github_api + git sessions + gh CLI, started only when one of those is called. Both runners run the same
+// code (each can serve every tool), so routing is the only difference and every result is identical. A tool always
+// goes to the same runner, so each runner's idempotency store and write lock see every call of that tool.
+export const LAYER_B_TOOLS = new Set(["github_api", "git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "gh_run"]);
+export function layoutOf(env) { return String(env.RUNNER_LAYOUT || "").toLowerCase() === "split" ? "split" : "single"; }
+export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B_TOOLS.has(String(tool || "")) ? "b" : "a"; }
+const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
+const roleOf = (v) => (v === "b" ? "b" : "a");
+
+export function _resetMemory() { mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -126,20 +138,21 @@ const rpcResult = (id, result) => json({ jsonrpc: "2.0", id, result });
 const rpcError = (id, code, message, status = 200) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
 const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text", text }], isError: !!isError });
 
-async function getRunner(env, fresh = false) {
-  if (!fresh && mem.runner !== undefined && Date.now() - mem.at < MEM_TTL_MS) return mem.runner;
-  const r = await env.STATE.get("runner", "json");
-  mem = { runner: r || null, at: Date.now() };
-  return mem.runner;
+async function getRunner(env, fresh = false, role = "a") {
+  const m = mems[role];
+  if (!fresh && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
+  const r = await env.STATE.get(KEYS[role].runner, "json");
+  mems[role] = { runner: r || null, at: Date.now() };
+  return mems[role].runner;
 }
 
-async function forgetRunner(env, dead) {
-  mem = { runner: null, at: Date.now() };
+async function forgetRunner(env, dead, role = "a") {
+  mems[role] = { runner: null, at: Date.now() };
   // That runner came up after our last wake, so that wake was served: allow a new one right away.
-  if (dead && Number(dead.at) > wakeMemAt) wakeMemAt = 0;
-  if (dead) await lockCall(env, "release", Number(dead.at) || 0);
-  const r = await env.STATE.get("runner", "json");
-  if (r && dead && r.url === dead.url) await env.STATE.delete("runner");
+  if (dead && Number(dead.at) > wakeMem[role]) wakeMem[role] = 0;
+  if (dead) await lockCall(env, "release", Number(dead.at) || 0, role);
+  const r = await env.STATE.get(KEYS[role].runner, "json");
+  if (r && dead && r.url === dead.url) await env.STATE.delete(KEYS[role].runner);
 }
 
 // Durable Object lock: the only place where "has a wake already been sent?" is answered atomically for every
@@ -177,10 +190,10 @@ export class WakeLock {
 
 // Returns the lock's JSON answer, or null when there is no WAKE_LOCK binding (or it failed): callers then fall back
 // to the in-memory + KV marks.
-async function lockCall(env, op, arg) {
+async function lockCall(env, op, arg, role = "a") {
   if (!env.WAKE_LOCK) return null;
   try {
-    const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName("wake"));
+    const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(KEYS[role].lock));
     const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg) || 0}` : `before=${Number(arg) || 0}`;
     const r = await stub.fetch(`https://wake-lock/${op}?${q}`, { method: "POST" });
     return await r.json();
@@ -193,25 +206,25 @@ async function lockCall(env, op, arg) {
 // Order of checks: in-memory mark (same instance), then the Durable Object lock (all instances, atomic); only when
 // the lock is unavailable the KV mark "waking" is used (not atomic, may be stale). run.sh also exits at once if
 // the Worker no longer shows a pending start.
-let wakeMemAt = 0;
+let wakeMem = { a: 0, b: 0 };
 // With the Durable Object lock bound, the in-memory mark only absorbs calls arriving together (20 s); after that the
 // lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
 const WAKE_MEM_MS_WITH_LOCK = 20000;
-export async function wake(env) {
-  if (Date.now() - wakeMemAt < (env.WAKE_LOCK ? WAKE_MEM_MS_WITH_LOCK : WAKE_DEDUP_MS)) return "already-starting";
+export async function wake(env, role = "a") {
+  if (Date.now() - wakeMem[role] < (env.WAKE_LOCK ? WAKE_MEM_MS_WITH_LOCK : WAKE_DEDUP_MS)) return "already-starting";
   const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return "error: GH_REPO is not set (re-run the deploy workflow)";
   // No lock binding: take this instance's mark before the first await, or calls arriving together would all pass
   // the KV check and each dispatch a runner. (With the lock, the mark is only set once the lock grants.)
-  if (!env.WAKE_LOCK) wakeMemAt = Date.now();
-  const lock = await lockCall(env, "claim");
+  if (!env.WAKE_LOCK) wakeMem[role] = Date.now();
+  const lock = await lockCall(env, "claim", 0, role);
   if (lock) {
     if (!lock.granted) return "already-starting";
   } else {
-    const w = await env.STATE.get("waking", "json");
+    const w = await env.STATE.get(KEYS[role].waking, "json");
     if (w && Date.now() - w.at < WAKE_DEDUP_MS) return "already-starting";
   }
-  wakeMemAt = Date.now();
+  wakeMem[role] = Date.now();
   const wf = env.RUNNER_WORKFLOW || "runner.yml";
   let res;
   try {
@@ -226,28 +239,28 @@ export async function wake(env) {
     },
     // Only "reason" is sent: dispatch inputs are shown in the public run log, so the runner finds this Worker's
     // address itself (optional secret WORKER_URL, else Cloudflare) and masks it.
-    body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { reason: "wake" } }),
+    body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: role === "b" ? { reason: "wake", role: "b" } : { reason: "wake" } }),
     signal: AbortSignal.timeout(15000),
   });
   } catch (e) {
-    wakeMemAt = 0;
-    if (lock) await lockCall(env, "release", 0);
+    wakeMem[role] = 0;
+    if (lock) await lockCall(env, "release", 0, role);
     return "error: could not reach GitHub to start the runner";
   }
   if (res.status !== 204 && res.status !== 200) {
-    wakeMemAt = 0;
-    if (lock) await lockCall(env, "release", 0);
+    wakeMem[role] = 0;
+    if (lock) await lockCall(env, "release", 0, role);
     return `error: GitHub answered ${res.status} when starting the runner`;
   }
-  try { await env.STATE.put("waking", JSON.stringify({ at: Date.now() }), { expirationTtl: 600 }); } catch {}
+  try { await env.STATE.put(KEYS[role].waking, JSON.stringify({ at: Date.now() }), { expirationTtl: 600 }); } catch {}
   return "started";
 }
 
-async function waitForRunner(env) {
+async function waitForRunner(env, role = "a") {
   const until = Date.now() + Number(env.WAKE_WAIT_MS ?? 40000);
   while (Date.now() < until) {
     await new Promise((r) => setTimeout(r, Number(env.WAKE_POLL_MS ?? 3000)));
-    const r = await getRunner(env, true);
+    const r = await getRunner(env, true, role);
     if (r) return r;
   }
   return null;
@@ -412,12 +425,13 @@ async function handleMcp(request, env, ctx) {
     return tt(r ? "custom GitHub MCP runner is up." : "Runner is starting; it should be up within about 60 seconds.", false);
   }
 
-  // Everything else needs the runner.
-  let runner = await getRunner(env);
+  // Everything else needs the runner (split layout: the one serving this tool's layer).
+  const role = method === "tools/call" && params ? roleFor(env, params.name) : "a";
+  let runner = await getRunner(env, false, role);
   if (!runner) {
-    const w = await wake(env);
+    const w = await wake(env, role);
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
-    runner = await waitForRunner(env);
+    runner = await waitForRunner(env, role);
     if (!runner) return method === "tools/call" ? tt(STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
   }
   let auditExtra = {};
@@ -438,7 +452,7 @@ async function handleMcp(request, env, ctx) {
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
     const alive = await runnerAlive(env, runner);
-    if (!alive) { await forgetRunner(env, runner); ctx.waitUntil(wake(env).catch(() => {})); }
+    if (!alive) { await forgetRunner(env, runner, role); ctx.waitUntil(wake(env, role).catch(() => {})); }
     const name = method === "tools/call" && params ? String(params.name || "") : method;
     let effect = "read";
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -449,8 +463,8 @@ async function handleMcp(request, env, ctx) {
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
     if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200); // keep earlier refusals
-    await forgetRunner(env, runner);
-    const w = await wake(env);
+    await forgetRunner(env, runner, role);
+    const w = await wake(env, role);
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
@@ -475,10 +489,12 @@ async function handleRegister(request, env) {
   try { b = await request.json(); } catch { return json({ error: "bad json" }, 400); }
   const url = String((b && b.url) || "").replace(/\/+$/, "");
   if (!TUNNEL_RE.test(url)) return json({ error: "url must be https://<name>.trycloudflare.com" }, 400);
-  const runner = { url, run_id: String(b.run_id || ""), at: Date.now() };
-  await env.STATE.put("runner", JSON.stringify(runner));
+  const role = roleOf(b && b.role);
+  const runner = { url, run_id: String(b.run_id || ""), at: Date.now(), ...(role === "b" ? { role } : {}) };
+  await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
   let toolsSaved = false;
-  if (Array.isArray(b.tools) && b.tools.length) {
+  // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
+  if (Array.isArray(b.tools) && b.tools.length && (role === "a" || !(await env.STATE.get("tools", "json")))) {
     const hash = Array.from(await digest(JSON.stringify(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
     const old = await env.STATE.get("tools", "json");
     if (!old || old.hash !== hash) {
@@ -486,15 +502,15 @@ async function handleRegister(request, env) {
       toolsSaved = true;
     }
   }
-  await env.STATE.delete("waking");
+  await env.STATE.delete(KEYS[role].waking);
   // Keep the wake mark, stamped with this runner's time (was: released). Live 2026-12-01 (runs 47 + 48, 35 s apart;
   // earlier 37 + 38): releasing here let another Worker instance whose cache still said "no runner" (15 s) start a
   // spare run right after this one registered. The mark is freed when this runner is reported dead (forgetRunner
   // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
-  await lockCall(env, "served", runner.at);
-  wakeMemAt = 0;
-  mem = { runner, at: Date.now() };
-  return json({ ok: true, tools_saved: toolsSaved });
+  await lockCall(env, "served", runner.at, role);
+  wakeMem[role] = 0;
+  mems[role] = { runner, at: Date.now() };
+  return json({ ok: true, role, tools_saved: toolsSaved });
 }
 
 async function handleUnregister(request, env) {
@@ -504,50 +520,58 @@ async function handleUnregister(request, env) {
   // A wake-started runner that died before registering (e.g. a failed download) reports it, so the next call starts a
   // new runner at once instead of after the 3-minute wake window. Only marks set BEFORE that run started are
   // released: a newer wake (for another run) is kept.
+  const role = roleOf(b && b.role);
   if (b && b.failed_start) {
     const started = Number(b.started_at) || 0;
     if (!(started > 0)) return json({ error: "started_at (ms) required" }, 400);
-    await lockCall(env, "release", started);
+    await lockCall(env, "release", started, role);
     try {
-      const w = await env.STATE.get("waking", "json");
-      if (w && Number(w.at) <= started) await env.STATE.delete("waking");
+      const w = await env.STATE.get(KEYS[role].waking, "json");
+      if (w && Number(w.at) <= started) await env.STATE.delete(KEYS[role].waking);
     } catch {}
-    if (wakeMemAt && wakeMemAt <= started) wakeMemAt = 0;
+    if (wakeMem[role] && wakeMem[role] <= started) wakeMem[role] = 0;
     return json({ ok: true, released: true });
   }
   // Only the CURRENT runner may sign off. Live 2026-12-01: cancelling an older, replaced run made its clean-up
   // unregister, which used to wipe this instance's cached runner as well, so the next call dispatched a spare runner
   // although the current one was up and serving.
-  const r = await env.STATE.get("runner", "json");
+  const r = await env.STATE.get(KEYS[role].runner, "json");
   if (r && (!b.run_id || String(b.run_id) === String(r.run_id))) {
-    await env.STATE.delete("runner");
-    mem = { runner: null, at: Date.now() };
+    await env.STATE.delete(KEYS[role].runner);
+    mems[role] = { runner: null, at: Date.now() };
     // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
-    await lockCall(env, "release", Number(r.at) || 0);
+    await lockCall(env, "release", Number(r.at) || 0, role);
     return json({ ok: true, unregistered: true });
   }
-  if (mem.runner && b.run_id && String(mem.runner.run_id) === String(b.run_id)) mem = { runner: undefined, at: 0 };
+  const m = mems[role];
+  if (m.runner && b.run_id && String(m.runner.run_id) === String(b.run_id)) mems[role] = { runner: undefined, at: 0 };
   return json({ ok: true, unregistered: false, note: "not the current runner; nothing changed" });
 }
 export const _getRunner = (env) => getRunner(env);
 
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
-  const [r, w, t, st] = await Promise.all([
+  const [r, w, t, st, rb, wb] = await Promise.all([
     env.STATE.get("runner", "json"),
     env.STATE.get("waking", "json"),
     env.STATE.get("tools", "json"),
     env.STATE.get("settings", "json"),
+    env.STATE.get("runner_b", "json"),
+    env.STATE.get("waking_b", "json"),
   ]);
   const state = r ? "up" : (w ? "starting" : "sleeping");
+  const stateB = rb ? "up" : (wb ? "starting" : "sleeping");
   // Anonymous callers (run.sh before it has a tunnel, uptime checks) get only the runner state.
-  if (!detailed) return json({ ok: true, name: "custom-github-mcp", version: VERSION, runner: state });
+  if (!detailed) return json({ ok: true, name: "custom-github-mcp", version: VERSION, runner: state, runner_b: stateB });
   return json({
     ok: true,
     name: "custom-github-mcp",
     version: VERSION,
     runner: state,
     runner_since: r ? new Date(r.at).toISOString() : null,
+    layout: layoutOf(env),
+    runner_b: stateB,
+    runner_b_since: rb ? new Date(rb.at).toISOString() : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
     // Runtime settings (names + when/where from; values only for the non-sensitive switches).
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
@@ -560,7 +584,7 @@ async function handleHealth(request, env) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }

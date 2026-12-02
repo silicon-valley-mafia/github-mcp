@@ -12,6 +12,11 @@ on:
         required: false
         default: "manual"
         type: string
+      role:
+        description: "Layout #95: empty / a = the only runner (or layers 1+2 when split); b = layers 3+4 (sent by the Worker)"
+        required: false
+        default: ""
+        type: string
       queue:
         description: "Call queue for THIS run only: on / off (empty = variable QUEUE, else off)"
         required: false
@@ -20,7 +25,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: custom-github-mcp-runner
+  # One queue per role: runner B must not wait behind a live runner A.
+  group: custom-github-mcp-runner${{ inputs.role == 'b' && '-b' || '' }}
   cancel-in-progress: false
 jobs:
   runner:
@@ -31,6 +37,7 @@ jobs:
       IDLE_MINUTES: "15"
       MAX_MINUTES: "345"
       RUN_REASON: ${{ inputs.reason }}
+      RUNNER_ROLE: ${{ inputs.role == 'b' && 'b' || 'a' }}
       # Repositories the custom tools may touch: repository variable ALLOWED_OWNERS, else this repo's owner.
       ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS || github.repository_owner }}
       # Call queue (TODO #77): off unless QUEUE=on. Numbers are provisional (TODO #84); unset = built-in defaults.
@@ -75,7 +82,8 @@ jobs:
       - name: "Serve"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
-          MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+          # Runner B may use its own token (optional secret MCP_GH_PAT_B), else the shared one.
+          MCP_GH_PAT: ${{ inputs.role == 'b' && secrets.MCP_GH_PAT_B || secrets.MCP_GH_PAT }}
           # Optional audit log (TODO #76 Part B): "owner/repo" of a PRIVATE repo, kept only as a secret. It may belong to
           # any account; if that is not the MCP_GH_PAT account, also set AUDIT_LOG_TOKEN (a token of that account with
           # Contents RW on that repo only). Unset = no audit log.

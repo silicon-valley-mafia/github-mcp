@@ -14,6 +14,11 @@ GMS_PORT=8082
 AGG_PORT=8090
 RUN_ID=${GITHUB_RUN_ID:-local}
 REGISTERED=0
+# Layout #95: "a" (the only runner, or layers 1+2 when split) or "b" (layers 3+4 when split). Same code either way;
+# the role only decides which Worker slot this run fills (health key, register / unregister body).
+ROLE=${RUNNER_ROLE:-a}
+[ "$ROLE" = b ] || ROLE=a
+HKEY=$([ "$ROLE" = b ] && echo runner_b || echo runner)
 
 log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -29,12 +34,12 @@ REASON=${RUN_REASON:-manual}
 if [ "$REASON" = "wake" ]; then
   state=""
   for i in 1 2 3 4; do
-    state=$(curl -sS -m 15 "$WORKER_URL/health" 2>/dev/null | jq -r '.runner // empty' 2>/dev/null || true)
+    state=$(curl -sS -m 15 "$WORKER_URL/health" 2>/dev/null | jq -r --arg k "$HKEY" '.[$k] // empty' 2>/dev/null || true)
     [ -z "$state" ] || [ "$state" = "starting" ] && break
     [ "$i" -lt 4 ] && nap 20
   done
   if [ -n "$state" ] && [ "$state" != "starting" ]; then
-    log "not needed: Worker shows runner '$state' (another run served this wake); exiting"
+    log "not needed: Worker shows runner ($ROLE) '$state' (another run served this wake); exiting"
     exit 0
   fi
 fi
@@ -43,7 +48,7 @@ unregister() {
   [ "$REGISTERED" = 1 ] || return 0
   curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
-    --data "{\"run_id\":\"$RUN_ID\"}" --max-time $([ "${CANCELLED:-0}" = 1 ] && echo 3 || echo 6) 2>/dev/null | sed 's/^/unregister HTTP /'; echo
+    --data "{\"run_id\":\"$RUN_ID\",\"role\":\"$ROLE\"}" --max-time $([ "${CANCELLED:-0}" = 1 ] && echo 3 || echo 6) 2>/dev/null | sed 's/^/unregister HTTP /'; echo
   REGISTERED=0
 }
 # A wake-started run that fails before registering tells the Worker, so the next call starts a new runner at once.
@@ -51,7 +56,7 @@ report_failed_start() {
   [ "$REGISTERED" = 0 ] && [ "${REASON:-manual}" = wake ] || return 0
   curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/runner/unregister" \
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' \
-    --data "{\"run_id\":\"$RUN_ID\",\"failed_start\":true,\"started_at\":$(( T0 * 1000 ))}" --max-time 6 2>/dev/null | sed 's/^/failed start reported: HTTP /'; echo
+    --data "{\"run_id\":\"$RUN_ID\",\"role\":\"$ROLE\",\"failed_start\":true,\"started_at\":$(( T0 * 1000 ))}" --max-time 6 2>/dev/null | sed 's/^/failed start reported: HTTP /'; echo
 }
 # Stop the runner server first and WAIT for it: on SIGTERM it writes the last audit lines (up to
 # AUDIT_SHUTDOWN_MS, default 20 s). Before 0.8.8 the script exited at once and GitHub killed the server mid-flush.
@@ -197,7 +202,7 @@ log "self-test ok: $(jq '.result.tools | length' tools.json) tools"
 log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.hosted // "?"')"
 
 # 5. register with the Worker
-jq -n --arg url "$URL" --arg run "$RUN_ID" --slurpfile t tools.json '{url:$url, run_id:$run, tools:$t[0].result.tools}' > register.json
+jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, tools:$t[0].result.tools}' > register.json
 for i in $(seq 1 5); do
   code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
     -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
@@ -207,7 +212,7 @@ done
 rm -f register.json
 [ "$code" = "200" ] || die "Worker refused registration (HTTP $code: $(head -c 200 reg.out))"
 REGISTERED=1
-log "registered with the Worker ($(cat reg.out))"
+log "registered with the Worker as runner $ROLE ($(cat reg.out))"
 
 # 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap)
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.

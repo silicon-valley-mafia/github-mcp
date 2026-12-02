@@ -171,6 +171,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       PROFILES: (x) => ["", "on", "off"].includes(x),
       AUDIT: (x) => ["", "on", "off"].includes(x),
       TOOL_LISTING: (x) => ["", "full", "compact"].includes(x),
+      RUNNER_LAYOUT: (x) => ["", "single", "split"].includes(x),
       MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
     };
     const out = {};

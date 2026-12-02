@@ -370,3 +370,19 @@ Some clients accept only so many tools (Copilot Studio: 128; this server has ~14
 - Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
 
 **Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `full` (default) or `compact`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
+
+## Runner layout — one or two GitHub Actions runners (Worker 0.6.0 / runner 0.13.0, TODO-6 #95)
+
+Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflow "custom GitHub MCP - Worker settings", no redeploy):
+
+| Layout | Runner A | Runner B |
+|---|---|---|
+| `single` (default) | every tool | — |
+| `split` | official GitHub MCP tools + our file / repo tools | `github_api`, `git_session_open/write/close`, `git_run`, `git_push`, `gh_run` |
+
+- Both runners run the same code and can serve every tool; the Worker only routes. Results are identical in both layouts.
+- Runner B is started only when one of its tools is called (workflow input `role=b`, its own concurrency group, so it never waits behind A) and stops after 15 idle minutes like A. `wake_runner` and `initialize` warm runner A only.
+- `github_call` is unwrapped first, so the inner tool decides the runner.
+- A tool always reaches the same runner, so each runner's idempotency keys and per-branch write queue still see every call of that tool. Writes by A and B to the same branch are kept safe by GitHub's own compare-and-swap ref updates (`expected_head_sha`, fetch-before-push), not by a shared lock.
+- Optional secret **`MCP_GH_PAT_B`**: a separate token for runner B (e.g. a fine-grained token with only the rights git / gh / raw API need). Unset = B uses `MCP_GH_PAT`.
+- `/health` (with a key) shows `layout`, `runner` and `runner_b` (up / starting / sleeping); `server_info.runner_role` says which runner answered.
