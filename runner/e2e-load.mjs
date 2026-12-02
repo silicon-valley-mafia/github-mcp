@@ -52,7 +52,7 @@ async function rpc(name, args) {
   try { return { ok: JSON.parse(out) }; } catch { return { ok: out }; }
 }
 const codeOf = (m) => (/^([A-Z_]{6,})/.exec(String(m)) || [, String(m).slice(0, 60)])[1];
-const RETRYABLE = /^(RUNNER_STARTING|RUNNER_LOW_MEMORY|RUNNER_RESTARTING|TIMEOUT|RATE_LIMITED)|HTTP 5\d\d|fetch failed/;
+const RETRYABLE = /^(RUNNER_BUSY|RUNNER_STARTING|RUNNER_LOW_MEMORY|RUNNER_RESTARTING|TIMEOUT|RATE_LIMITED)|HTTP 5\d\d|fetch failed/;
 async function call(name, args, tries = 3) {
   for (let i = 1; ; i++) {
     let r;

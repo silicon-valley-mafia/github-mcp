@@ -22,6 +22,7 @@ secrets are set (true / false only), the layout and the cached tool count.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `RUNNER_STARTING` | the runner was asleep | Normal. Call `wake_runner` or wait ~60 s, repeat the same call. |
+| `RUNNER_BUSY` | more than 200 calls in flight at the same moment: the runner's Cloudflare quick tunnel refuses the rest at the edge (documented hard limit; seen live with 300 parallel upload pieces) | Nothing happened. Repeat after a few seconds and send fewer calls in parallel (up to ~100 at once is safe). A named Cloudflare Tunnel (needs a Cloudflare account token) would lift the limit. |
 | `REQUEST_TOO_LARGE` (or HTTP 413) | the call is bigger than `MCP_MAX_BODY_MB` (default 2 MB), checked by the Worker before reading it | Nothing happened. Send the content in pieces with `upload_chunk`, then `write_binary` / `commit_files` with the `upload_id`. Owner can raise the limit (admin page → Runner settings, or variable + workflow "Worker settings"); on the free plan above ~4 MB the Worker may run out of CPU (Cloudflare error 1102). |
 | Cloudflare error 1102 "Worker exceeded resource limits" | one call needed more than 10 ms of Worker CPU (free plan) | Usually a big call: lower `MCP_MAX_BODY_MB` back to 2, or send smaller pieces. |
 | `RUNNER_STARTING` again and again for more than 3 minutes | the runner job fails to start | Actions → **"custom GitHub MCP - runner"**: open the newest run and read the failed step. Common: `MCP_GH_PAT` expired or without **Actions: Read and write** on this repo; a download failed (re-run). |
