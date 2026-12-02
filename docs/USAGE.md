@@ -360,6 +360,10 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
 - Live test: workflow "custom GitHub MCP - gh CLI test" (`e2e-gh.yml`) on the sandbox repo.
 
+## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
+
+Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"profiles - snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
+
 ## Prefix listing — one `github` tool (Worker 0.7.0, TODO-6 #102) — THE DEFAULT
 
 Owner ruling 2026-12-02: tools that only duplicate a generic channel are not listed. `tools/list` shows:

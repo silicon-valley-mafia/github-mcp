@@ -11,8 +11,8 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.0";
-import { handleAdmin, adminCleanupTick } from "./admin.js";
+export const VERSION = "0.7.1";
+import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
@@ -630,5 +630,6 @@ export default {
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
   async scheduled(event, env, ctx) {
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
+    ctx.waitUntil(snapshotTick(env).catch(() => {}));
   },
 };
