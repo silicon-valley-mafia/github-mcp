@@ -94,6 +94,8 @@ Load test (workflow "custom GitHub MCP - upload load test", `e2e-load.yml`, size
 
 **Big multi-file commits (runner 0.21.2).** A single `commit_files` of 30 files / 409 MB took longer than the Worker's 110 s limit when every file went through the REST blob API one by one (measured 2026-12-02). Now: when the files that would go through REST add up to **64 MB or more**, all of them are sent in **one git push** (same temporary ref, deleted afterwards); smaller commits create REST blobs **4 at a time**. The resulting commit is the same either way.
 
+**Clearing abandoned uploads: `delete_upload` (runner 0.22.0).** An upload that was never finished (a client crashed, a run failed) is never cleared automatically to make room — only after 60 idle minutes or a runner restart. `delete_upload` removes it at once: `{ "upload_id": "..." }`, `{ "upload_ids": [...] }` (up to 100), or `{ "idle_minutes": 20 }` (every upload untouched for 20+ minutes). Reply: `deleted` (id, bytes, pieces, spent, idle_minutes), `not_found`, `freed_bytes`, `uploads_now`. Unknown ids go to `not_found`, so repeating the call is safe. Nothing on GitHub changes; permission class = write (same as `upload_chunk`). Reach it through the `github` tool: `{ "tool": "delete_upload", "arguments": { ... } }`. `server_info.uploads.deleted` counts deletions.
+
 ## Memory guard — no crash on big files (runner 0.17.0)
 
 Some tools hold whole files in memory (`concat_parts`, `copy_path` across repos, `grep_repo`, `download_folder`: up to 100–300 MB each). Several at once used to risk the runner server dying mid-call. Now:
