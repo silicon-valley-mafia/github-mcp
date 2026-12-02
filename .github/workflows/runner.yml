@@ -64,6 +64,10 @@ jobs:
       UPLOAD_MAX_OPEN: ${{ vars.UPLOAD_MAX_OPEN }}
       UPLOAD_MAX_TOTAL_MB: ${{ vars.UPLOAD_MAX_TOTAL_MB }}
       UPLOAD_MIN_FREE_MB: ${{ vars.UPLOAD_MIN_FREE_MB }}
+      # Memory guard (runner 0.17.0, #79 part 6): refuse new calls above MEM_REFUSE_PCT (85), restart the server when
+      # idle above MEM_RESTART_PCT (92); "off" = never. Also on the admin page "Runner settings".
+      MEM_REFUSE_PCT: ${{ vars.MEM_REFUSE_PCT }}
+      MEM_RESTART_PCT: ${{ vars.MEM_RESTART_PCT }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
