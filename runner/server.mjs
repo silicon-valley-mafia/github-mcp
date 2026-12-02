@@ -25,10 +25,11 @@ import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool } from "./token-pool.mjs";
+import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.18.0";
+export const SERVER_VERSION = "0.19.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -37,6 +38,34 @@ export function shutdownMs(env = {}) {
 const STARTED_AT = new Date().toISOString();
 // Same folder the upload tools use (aggregator.mjs UPLOAD_DIR).
 const UPLOADS_ROOT = process.env.UPLOAD_DIR || "/tmp/custom-mcp-uploads";
+
+// #79 part 3: when this runner stops or hands over. run.sh exports RUNNER_T0 (job start, seconds) and uses the same
+// MAX_MINUTES / HANDOVER_MINUTES rules (runner/print-setting.mjs).
+export function lifecycle(env = process.env, now = Date.now()) {
+  const t0 = Number(env.RUNNER_T0) > 0 ? Number(env.RUNNER_T0) * 1000 : Date.parse(STARTED_AT);
+  const max = parseRunnerSetting("MAX_MINUTES", env.MAX_MINUTES).value;
+  const ho = parseRunnerSetting("HANDOVER_MINUTES", env.HANDOVER_MINUTES).value;
+  const endsAt = t0 + max * 60000;
+  const handoverAt = ho > 0 ? endsAt - ho * 60000 : null;
+  const next = handoverAt || endsAt;
+  return {
+    max_minutes: max, handover_minutes: ho > 0 ? ho : "off", slot: env.RUNNER_SLOT === "h" ? "h" : "default",
+    started_by: env.RUN_REASON || "manual", ends_by: new Date(endsAt).toISOString(),
+    handover_at: handoverAt ? new Date(handoverAt).toISOString() : null,
+    minutes_left: Math.max(0, Math.floor((next - now) / 60000)),
+    note: "Uploads and git sessions live on this runner only; they are not carried to the next runner.",
+  };
+}
+// Adds a warning to upload_chunk replies in the last 20 minutes before a hand-over / stop.
+export function withLifecycleWarning(fn, env = process.env, now = () => Date.now()) {
+  return async (a) => {
+    const r = await fn(a);
+    const l = lifecycle(env, now());
+    if (!r || typeof r !== "object" || l.minutes_left >= 20) return r;
+    const what = l.handover_at ? "hands over to a new runner" : "stops";
+    return { ...r, warning: `This runner ${what} in about ${l.minutes_left} min and uploads are not carried over: finish this upload and use it (write_binary / commit_files) before then.` };
+  };
+}
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
 export const INFO_TOOL = {
@@ -182,6 +211,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
   const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, ghC.tools);
+  if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
@@ -200,6 +230,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     download_folder: folderT.stats(),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
+    lifecycle: lifecycle(),
     tokens: pool ? pool.stats() : { reserve: "not set up" },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
@@ -209,9 +240,11 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   let official = pager ? pager.official(makeCallOfficial(fetch, pool)) : makeCallOfficial(fetch, pool);
   let rem = pager ? pager.remote(remote) : remote;
   if (verbosity) { official = verbosity.official(official); rem = verbosity.remote(rem); }
-  if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official });
+  // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
+  const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null });
+  if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus });
   return createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
-    callOfficialImpl: shaper.official(official) });
+    callOfficialImpl: shaper.official(official), extraStatus });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
