@@ -125,6 +125,24 @@ Not carried over: unfinished uploads (`upload_chunk`) and open git sessions live
 
 The two runners use different concurrency slots in runner.yml (input `slot`: empty / `h`), so the new one does not queue behind the old. Change like the other runner settings: admin page → Runner settings, repo variable, or `gh variable set`; next runner start.
 
+## Request size limit — one call at most 2 MB (Worker 0.8.0 / runner 0.20.0, #79 part 4)
+
+Every call passes through the Cloudflare Worker. On Cloudflare's free plan a Worker request gets **10 ms of CPU** and 128 MB of memory, and Cloudflare itself refuses request bodies over 100 MB. Reading and checking a call costs Worker CPU in proportion to its size (measured: ~1.5 ms at 1 MB, ~4 ms at 2 MB, ~8 ms at 4 MB), so the Worker refuses calls larger than `MCP_MAX_BODY_MB` **before reading them**:
+
+`REQUEST_TOO_LARGE: this call is 3.0 MB; this server accepts up to 2 MB per call (owner setting MCP_MAX_BODY_MB). Nothing was read or changed. ...`
+
+It comes back as a normal tool error (or JSON-RPC error 413 if the call's id isn't near the start). What to do: send big content in pieces with `upload_chunk` (e.g. up to 1 MB of base64 each), then `write_binary` / `commit_files` with the `upload_id`. Files over 100 MB need `concat_parts` from parts anyway.
+
+| Variable | Default | Allowed | Notes |
+|---|---|---|---|
+| `MCP_MAX_BODY_MB` | 2 | 1 .. 100, `off` | `off` = only Cloudflare's own 100 MB cap. A **Worker** setting: applies within ~30 s, no runner restart. On the free plan keep 2–4; on Workers Paid (30 s CPU) you can raise it freely |
+
+Change it on the admin page (Runner settings → row marked **Worker, applies at once**), or as the repo variable + workflow "Worker settings" (an LLM: `gh variable set MCP_MAX_BODY_MB --body 8`, then run `worker-settings.yml`). `/health` (with the runner key) shows `settings.max_body_mb`.
+
+Also since this version the `github` / `github_call` wrapper is unwrapped by the **runner**, not re-encoded by the Worker: the Worker still checks permissions and writes the audit on the inner call, but forwards the caller's bytes unchanged (header `x-mcp-unwrap`). That halves the Worker CPU for big wrapped calls (2 MB: 8.8 → 3.8 ms). Older runners (no `unwrap` capability in their registration) still get the re-encoded call, so mixed versions keep working.
+
+KV writes (free plan: 1,000 a day): no tool call, `tools/list` or `initialize` writes KV — a test enforces it. Writes happen only per runner start (registration, wake mark), per hand-over, and on settings / admin changes: a few dozen a day.
+
 ## Health
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
