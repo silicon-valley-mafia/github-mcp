@@ -49,7 +49,14 @@ async function rpc(name, args) {
   if (j.error) return { err: j.error.message };
   const out = (j.result?.content || []).map((c) => c.text || "").join("\n");
   if (j.result?.isError) return { err: out };
-  try { return { ok: JSON.parse(out) }; } catch { return { ok: out }; }
+  let parsed;
+  try { parsed = JSON.parse(out); } catch { parsed = out; }
+  // A tool that answers JSON must answer JSON: anything else is reported with its raw text (live 2026-12-02: some
+  // seq-0 upload_chunk replies had no upload_id under 300 calls in flight).
+  if (name === "upload_chunk" && (!parsed || typeof parsed !== "object" || !parsed.upload_id)) {
+    return { err: `UNEXPECTED_REPLY (http ${res.status}, ${j.result?.content?.length} item(s)): ${String(out).slice(0, 300)}` };
+  }
+  return { ok: parsed };
 }
 const codeOf = (m) => (/^([A-Z_]{6,})/.exec(String(m)) || [, String(m).slice(0, 60)])[1];
 const RETRYABLE = /^(RUNNER_BUSY|RUNNER_STARTING|RUNNER_LOW_MEMORY|RUNNER_RESTARTING|TIMEOUT|RATE_LIMITED)|HTTP 5\d\d|fetch failed/;
