@@ -1,0 +1,86 @@
+name: "custom GitHub MCP - layout test"
+# TODO-6 #95 acceptance: switches the Worker to RUNNER_LAYOUT=split, runs the git sessions, gh CLI and protocol
+# suites (their tools then run on runner B, woken on demand), checks runner B registered, then puts the previous value
+# of the variable RUNNER_LAYOUT back and re-applies it. Writes only to the throwaway repository (input "repo").
+# No secrets or addresses are printed.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Throwaway repository (same owner) the suites may write to"
+        default: "mcp-tool-sandbox"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-layout-test
+  cancel-in-progress: false
+jobs:
+  layout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: custom-github-mcp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Switch to split"
+        env:
+          GH_TOKEN: ${{ secrets.MCP_GH_PAT }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: |
+          prev=$(gh variable get RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" 2>/dev/null || true)
+          echo "PREV_LAYOUT=$prev" >> "$GITHUB_ENV"
+          echo "previous RUNNER_LAYOUT: ${prev:-(unset)}"
+          gh variable set RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" --body split
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' \
+            --data '{"action":"settings","source":"layout test","values":{"RUNNER_LAYOUT":"split"}}')
+          echo "$r" | jq '{ok, error, layout: .applied.RUNNER_LAYOUT}'
+          [ "$(echo "$r" | jq -r .ok)" = true ]
+          sleep 35  # other Worker instances re-read settings every 30 s
+          curl -sS -H "x-runner-key: $RUNNER_KEY" "$WORKER_URL/health" | jq '{version, layout, runner, runner_b}'
+      - name: "Suites in the split layout"
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          E2E_REPO: ${{ inputs.repo }}
+        run: |
+          fail=0
+          node runner/e2e-git.mjs || fail=1
+          node runner/e2e-gh.mjs || fail=1
+          node runner/e2e-protocol.mjs || fail=1
+          h=$(curl -sS -H "x-runner-key: $RUNNER_KEY" "$WORKER_URL/health")
+          echo "$h" | jq '{version, layout, runner, runner_b, runner_b_since}'
+          b=$(echo "$h" | jq -r .runner_b)
+          l=$(echo "$h" | jq -r .layout)
+          { echo "### Layout test (split)"; echo "- layout: $l"; echo "- runner B after the suites: $b"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          for f in e2e/git-result.md e2e/gh-result.md e2e/protocol-result.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done
+          [ "$l" = split ] || { echo "layout was not split"; fail=1; }
+          [ "$b" = up ] || { echo "runner B did not serve (state $b)"; fail=1; }
+          exit $fail
+      - name: "Restore the previous layout"
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.MCP_GH_PAT }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: |
+          if [ -n "$PREV_LAYOUT" ]; then gh variable set RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" --body "$PREV_LAYOUT"; else gh variable delete RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" || true; fi
+          jq -n --arg v "$PREV_LAYOUT" '{action: "settings", source: "layout test restore", values: {RUNNER_LAYOUT: $v}}' > set.json
+          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)
+          rm -f set.json
+          echo "$r" | jq '{ok, error, layout: .applied.RUNNER_LAYOUT}'
+          echo "- restored RUNNER_LAYOUT: ${PREV_LAYOUT:-(unset = single)}" >> "$GITHUB_STEP_SUMMARY"
