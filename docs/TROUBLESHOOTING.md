@@ -42,7 +42,8 @@ secrets are set (true / false only), the layout and the cached tool count.
 | `TIMEOUT (retryable)` | a read took over ~110 s | Repeat, or ask for less (smaller slice, fewer pages, `fields`, `verbosity: "lean"`). |
 | `OUTCOME_UNKNOWN` | a write took over ~110 s; it may have landed | Read the state (branch head / file) before retrying; retry with the same `idempotency_key` or `expected_head_sha`. |
 | Reply ends with a "trimmed" note | the reply budget (`OUTPUT_MAX_CHARS`, default 100,000) | Follow the paging hint in the note. |
-| `upload <id> not found (uploads live only while this runner is up)` | the runner stopped (15 idle minutes) or restarted | Upload again; finish an upload within one runner run. |
+| `upload <id> not found (uploads live only while this runner is up, ...)` | the runner stopped (15 idle minutes) or restarted, or the upload sat unused longer than `UPLOAD_IDLE_MS` (60 min) | Upload again from seq 0 without `upload_id`; finish an upload within one runner run. |
+| `upload_chunk refused, piece not stored: ...` | a store limit: `UPLOAD_MAX_OPEN` (50 uploads), `UPLOAD_MAX_TOTAL_MB` (2000 MB), or under `UPLOAD_MIN_FREE_MB` (256 MB) disk free | Use the uploads you have (`write_binary` / `commit_files`), wait for idle ones to expire, or raise the variable (next runner start). Nothing was stored, so re-send the same piece. |
 | `git_push` rejected | the branch moved | `git_run ["fetch","origin","<branch>"]`, then rebase / merge, push again. |
 | `git_branch_transfer`: "never rewrites a branch" | the target branch has commits the source lacks | Pick another target branch, or `mode: "snapshot"` to add one commit on top. |
 | `git session "..." not found` | idle 15 minutes, closed, or the runner restarted | Open a new session; push before long pauses. |
