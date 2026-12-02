@@ -17,6 +17,9 @@ const EXPLICIT = {
   update_ref: "write", // force:true is upgraded to destructive by effectOf()
   delete_branch: "destructive", delete_repository: "destructive",
   actions_cleanup: "destructive", // dry_run (the default) is downgraded to read by effectOf()
+  // git sessions (runner/git-sessions.mjs): only git_push changes GitHub; the rest work in a private local clone.
+  git_session_open: "read", git_session_write: "read", git_run: "read", git_session_close: "read",
+  git_push: "write", // force_with_lease:true is upgraded to destructive by effectOf()
   // official tools whose names don't follow the patterns below
   issue_read: "read", pull_request_read: "read", actions_get: "read", actions_list: "read", get_job_logs: "read",
   projects_get: "read", projects_list: "read", custom_properties_read: "read", repository_ruleset_read: "read",
@@ -86,6 +89,7 @@ export function effectOf(tool, args = {}) {
   }
   const base = baseEffect(tool);
   if (tool === "update_ref" && args.force) return "destructive";
+  if (tool === "git_push" && args.force_with_lease) return "destructive";
   if (tool === "actions_cleanup") return args.dry_run === false ? "destructive" : "read";
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
@@ -170,7 +174,7 @@ export function reposOf(tool, args) {
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
 const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
-  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch"]);
+  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.
 export function toolVisible(profile, tool) {
@@ -219,6 +223,11 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   if (p.repos.length) {
     const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));
     if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
+  }
+  if (tool === "git_push") {
+    // A push carries whole commits: their paths can't be checked here, and tags are not branches.
+    if (p.deny_paths.length) return no("path_denied", "This connection has protected paths, and git_push can't be checked file by file; use the file tools (admin page → protected paths).");
+    if (p.write_branches.length && Array.isArray(args.tags) && args.tags.length) return no("branch_not_allowed", "This connection may write only to listed branches; pushing tags is not allowed for it (admin page → write branches).");
   }
   if (effect !== "read") {
     if (p.write_branches.length) {
