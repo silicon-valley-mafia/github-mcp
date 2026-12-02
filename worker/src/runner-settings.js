@@ -27,6 +27,14 @@ export const RUNNER_SETTINGS = {
     def: 85, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Refuse new tool calls (retryable, nothing done) while the runner uses more than this % of its memory (30 .. 99; off = never refuse).",
   },
+  MAX_MINUTES: {
+    def: 345, lo: 20, hi: 345, off: 345, unit: "minutes",
+    help: "Longest a runner serves before it stops (20 .. 345; GitHub ends a job at 6 hours). Lower only to test the hand-over.",
+  },
+  HANDOVER_MINUTES: {
+    def: 15, lo: 3, hi: 120, off: 0, unit: "minutes",
+    help: "This many minutes before MAX_MINUTES a busy runner starts its successor and hands over (3 .. 120; off = just stop at MAX_MINUTES).",
+  },
   TOKEN_RESERVE_SWITCH_AT: {
     def: 100, lo: 0, hi: 4999, off: -1, unit: "calls left",
     help: "Use the reserve token (GitHub App, or a PAT of another account) when the main token has this many calls left this hour, or is rate limited (0 .. 4999; off = never use a reserve).",

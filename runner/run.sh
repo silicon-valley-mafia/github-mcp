@@ -5,7 +5,6 @@
 set -uo pipefail
 T0=$(date +%s)
 IDLE_MINUTES=${IDLE_MINUTES:-15}
-MAX_MINUTES=${MAX_MINUTES:-345}
 GMS_VER="2.3.0"
 GMS_SHA="c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7"
 CF_VER="2026.11.2"
@@ -23,6 +22,11 @@ HKEY=$([ "$ROLE" = b ] && echo runner_b || echo runner)
 log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
 die() { log "ERROR: $*"; exit 1; }
 nap() { sleep "$1" & wait $! 2>/dev/null; }  # interruptible sleep: a trapped signal ends the wait at once
+# Lifetime (#79 part 3): same rules as the admin page (runner/print-setting.mjs). HANDOVER_MINUTES before MAX_MINUTES a
+# busy runner starts its successor (reason=handover, the other concurrency slot) and stops once the Worker routes to it.
+MAX_MINUTES=$(node runner/print-setting.mjs MAX_MINUTES || echo 345)        # an invalid value: warning in the log
+HANDOVER_MINUTES=$(node runner/print-setting.mjs HANDOVER_MINUTES || echo 15)
+export MAX_MINUTES HANDOVER_MINUTES RUNNER_T0=$T0
 [ -n "${RUNNER_KEY:-}" ] && [ -n "${MCP_GH_PAT:-}" ] && [ -n "${WORKER_URL:-}" ] || die "RUNNER_KEY, MCP_GH_PAT and WORKER_URL are required (environment custom-github-mcp)"
 case "$WORKER_URL" in https://*) ;; *) die "WORKER_URL must start with https://";; esac
 WORKER_URL=${WORKER_URL%/}
@@ -215,7 +219,41 @@ rm -f register.json
 REGISTERED=1
 log "registered with the Worker as runner $ROLE ($(cat reg.out))"
 
-# 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap)
+# 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap).
+#    Hand-over (#79 part 3): at MAX_MINUTES - HANDOVER_MINUTES start the next runner in the other concurrency slot; it
+#    registers and the Worker routes new calls to it; this one sees another run_id in /health, keeps serving 30 s
+#    (Worker instances cache the runner for up to 15 s), waits for running calls (max 120 s) and stops.
+HANDOVER_AT=0
+[ "$HANDOVER_MINUTES" -gt 0 ] 2>/dev/null && HANDOVER_AT=$(( (MAX_MINUTES - HANDOVER_MINUTES) * 60 ))
+HANDED=0
+NEW_RUN=""
+handover_dispatch() {
+  local slot=h; [ "${RUNNER_SLOT:-}" = h ] && slot=""
+  local inputs code
+  inputs=$(jq -nc --arg r "$ROLE" --arg s "$slot" '{reason:"handover", slot:$s} + (if $r == "b" then {role:"b"} else {} end)')
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "https://api.github.com/repos/${GITHUB_REPOSITORY:-}/actions/workflows/runner.yml/dispatches" \
+    -H "Authorization: Bearer $MCP_GH_PAT" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+    --data "{\"ref\":\"main\",\"inputs\":$inputs}" --max-time 20 2>/dev/null || echo 000)
+  if [ "$code" = 204 ] || [ "$code" = 200 ]; then log "hand-over: started the next runner (slot ${slot:-default}); serving until it takes over"; return 0; fi
+  log "hand-over: could not start the next runner (HTTP $code); serving until ${MAX_MINUTES} min"
+  return 1
+}
+replaced() {
+  local cur
+  cur=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" "$WORKER_URL/health" 2>/dev/null | jq -r --arg k "${HKEY}_run_id" '.[$k] // empty' 2>/dev/null || true)
+  if [ -n "$cur" ] && [ "$cur" != "$RUN_ID" ]; then NEW_RUN=$cur; return 0; fi
+  return 1
+}
+drain() {
+  nap 30
+  local i f
+  for i in $(seq 1 24); do
+    f=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.in_flight // 0' 2>/dev/null || echo 0)
+    [ "$f" = 0 ] && return 0
+    nap 5
+  done
+  log "hand-over: calls still running after 120 s; stopping anyway"
+}
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
 STOP_RC=0
 while true; do
@@ -224,6 +262,10 @@ while true; do
   idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
   [ -n "$idle" ] || { log "ERROR: runner server not answering"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; }
   if [ "$idle" -ge $(( IDLE_MINUTES * 60 )) ]; then log "idle ${idle}s, stopping"; break; fi
+  if [ "$HANDOVER_AT" -gt 0 ] && [ "$HANDED" = 0 ] && [ $(( $(date +%s) - T0 )) -ge "$HANDOVER_AT" ]; then
+    if handover_dispatch; then HANDED=1; else HANDED=2; fi
+  fi
+  if [ "$HANDED" = 1 ] && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
 reqs=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.requests // "?"')

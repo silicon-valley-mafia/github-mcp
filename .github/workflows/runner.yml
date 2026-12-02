@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       reason:
-        description: "wake (sent by the Worker; exits if no longer needed) or manual"
+        description: "wake (sent by the Worker; exits if no longer needed), handover (sent by a runner near its time limit) or manual"
         required: false
         default: "manual"
         type: string
@@ -22,11 +22,17 @@ on:
         required: false
         default: ""
         type: string
+      slot:
+        description: "Hand-over (#79): empty = default concurrency slot, h = the second slot (so the next runner can start while this one still serves)"
+        required: false
+        default: ""
+        type: string
 permissions:
   contents: read
 concurrency:
-  # One queue per role: runner B must not wait behind a live runner A.
-  group: custom-github-mcp-runner${{ inputs.role == 'b' && '-b' || '' }}
+  # One queue per role: runner B must not wait behind a live runner A. A hand-over run uses the OTHER slot, so it starts
+  # at once instead of queuing behind the runner it replaces.
+  group: custom-github-mcp-runner${{ inputs.role == 'b' && '-b' || '' }}${{ inputs.slot == 'h' && '-h' || '' }}
   cancel-in-progress: false
 jobs:
   runner:
@@ -35,7 +41,11 @@ jobs:
     environment: custom-github-mcp
     env:
       IDLE_MINUTES: "15"
-      MAX_MINUTES: "345"
+      # Lifetime (#79 part 3): MAX_MINUTES 20..345 (default 345); HANDOVER_MINUTES 3..120 (default 15) or off. Parsed by
+      # runner/print-setting.mjs (same rules as the admin page "Runner settings").
+      MAX_MINUTES: ${{ vars.MAX_MINUTES }}
+      HANDOVER_MINUTES: ${{ vars.HANDOVER_MINUTES }}
+      RUNNER_SLOT: ${{ inputs.slot }}
       RUN_REASON: ${{ inputs.reason }}
       RUNNER_ROLE: ${{ inputs.role == 'b' && 'b' || 'a' }}
       # Repositories the custom tools may touch: repository variable ALLOWED_OWNERS, else this repo's owner.

@@ -136,6 +136,23 @@ test("register: key, url check, tools cached once", async () => {
   assert.equal((await r.json()).tools_saved, false, "same tools -> no extra KV write");
 });
 
+test("health: run ids of the registered runners for runner-key callers only (#79 hand-over)", async () => {
+  const { env, ctx } = setup();
+  await worker.fetch(req("/runner/register", JSON.stringify({ url: TUNNEL, run_id: 41, tools: [{ name: "a" }] }), { "x-runner-key": RUNNER_KEY }), env, ctx);
+  let h = await (await worker.fetch(new Request("https://w.example/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, ctx)).json();
+  assert.equal(h.runner_run_id, "41");
+  assert.equal(h.runner_b_run_id, null);
+  await worker.fetch(req("/runner/register", JSON.stringify({ url: TUNNEL, run_id: 42, tools: [{ name: "a" }] }), { "x-runner-key": RUNNER_KEY }), env, ctx);
+  h = await (await worker.fetch(new Request("https://w.example/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, ctx)).json();
+  assert.equal(h.runner_run_id, "42", "the newer registration replaces the old one");
+  const anon = await (await worker.fetch(new Request("https://w.example/health"), env, ctx)).json();
+  assert.equal(anon.runner_run_id, undefined);
+  // the replaced run's sign-off changes nothing
+  const u = await (await worker.fetch(req("/runner/unregister", JSON.stringify({ run_id: "41" }), { "x-runner-key": RUNNER_KEY }), env, ctx)).json();
+  assert.equal(u.unregistered, false);
+  assert.equal(JSON.parse(env.STATE.m.get("runner")).run_id, "42");
+});
+
 test("tools/call forwards to the runner with the runner key (never the client key)", async () => {
   const { env, ctx } = setup();
   await env.STATE.put("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now() }));

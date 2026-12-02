@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.6";
+export const VERSION = "0.7.7";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -578,9 +578,12 @@ async function handleHealth(request, env) {
     version: VERSION,
     runner: state,
     runner_since: r ? new Date(r.at).toISOString() : null,
+    // #79 part 3: an old runner sees it was replaced (another run_id registered) and stops after draining.
+    runner_run_id: r && r.run_id ? String(r.run_id) : null,
     layout: layoutOf(env),
     runner_b: stateB,
     runner_b_since: rb ? new Date(rb.at).toISOString() : null,
+    runner_b_run_id: rb && rb.run_id ? String(rb.run_id) : null,
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
     // Runtime settings (names + when/where from; values only for the non-sensitive switches).
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),

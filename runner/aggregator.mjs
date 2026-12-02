@@ -542,7 +542,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
   };
 }
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -605,7 +605,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       if (!keyEqual(req.headers["x-runner-key"] || "", runnerKey)) return send(401, { error: "unauthorized" });
       const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
       if (req.method === "GET" && url === "/status") {
-        return send(200, { idle_seconds: Math.round((Date.now() - state.last) / 1000), requests: state.requests, hosted: state.remoteNote });
+        return send(200, { idle_seconds: Math.round((Date.now() - state.last) / 1000), requests: state.requests, hosted: state.remoteNote, ...(extraStatus ? extraStatus() : {}) });
       }
       if (url !== "/mcp" || req.method !== "POST") return send(405, { error: "POST /mcp only" });
       state.last = Date.now();

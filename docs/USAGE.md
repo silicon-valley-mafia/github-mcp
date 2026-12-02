@@ -112,6 +112,19 @@ How it works: the main token `MCP_GH_PAT` is used until it has `TOKEN_RESERVE_SW
 
 Differences while the **App** token is in use: commits and comments show the app (`<app-name>[bot]`) as author; the app only reaches repos it is installed on and only with the permissions you gave it; a few endpoints are not open to apps (e.g. `/user/...`, gists, starring). `server_info` → `tokens` shows which token is active, each token's account, calls left and reset time (never the tokens).
 
+## Long sessions — hand-over to a fresh runner (runner 0.19.0 / Worker 0.7.7)
+
+A runner is one GitHub Actions job and must stop before GitHub's 6-hour cap: at most `MAX_MINUTES` (345). A runner still busy at `MAX_MINUTES - HANDOVER_MINUTES` (330 min) starts its successor itself. The new runner registers with the Worker, which sends every new call to it. The old one notices (another run id in the Worker's `/health`), keeps answering for 30 s more, waits for calls still running (up to 120 s) and stops. Clients see no gap, at most one call that takes a little longer.
+
+Not carried over: unfinished uploads (`upload_chunk`) and open git sessions live on the old runner only. In the last 20 minutes `upload_chunk` replies carry a `warning`; `server_info` → `lifecycle` shows `handover_at`, `ends_by`, `minutes_left`, `slot` and `started_by`. If the new runner cannot start, the old one serves until `MAX_MINUTES` and the next call wakes a runner as usual.
+
+| Variable | Default | Allowed | Notes |
+|---|---|---|---|
+| `MAX_MINUTES` | 345 | 20 .. 345 | lower only to test the hand-over |
+| `HANDOVER_MINUTES` | 15 | 3 .. 120, `off` | `off` = no hand-over, the runner just stops at `MAX_MINUTES` |
+
+The two runners use different concurrency slots in runner.yml (input `slot`: empty / `h`), so the new one does not queue behind the old. Change like the other runner settings: admin page → Runner settings, repo variable, or `gh variable set`; next runner start.
+
 ## Health
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
