@@ -1,0 +1,58 @@
+name: "custom GitHub MCP - set private repo pointers"
+# Sets the environment secrets that tell the server where its PRIVATE repositories are (TODO-6 #91 / #92):
+#   AUDIT_LOG_REPO = repository for the audit log (runner)
+#   CONFIG_REPO    = repository for the one-time admin passcode and config snapshots
+# Only these two names; the value must be owner/repo of a PRIVATE repository the token can read (checked first).
+# Stored as secrets of the environment custom-github-mcp, so they never show in the public logs and only jobs on main
+# can read them. The runner reads them when it starts: restart it after a change. Delete this run afterwards (its
+# inputs are visible on the run page).
+on:
+  workflow_dispatch:
+    inputs:
+      audit_log_repo:
+        description: "owner/repo for AUDIT_LOG_REPO (empty = leave unchanged)"
+        required: false
+        default: ""
+      config_repo:
+        description: "owner/repo for CONFIG_REPO (empty = leave unchanged)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-pointers
+  cancel-in-progress: false
+jobs:
+  set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: custom-github-mcp
+    steps:
+      - name: "Check and set"
+        env:
+          GH_TOKEN: ${{ secrets.MCP_GH_PAT }}
+          AUDIT_IN: ${{ inputs.audit_log_repo }}
+          CONFIG_IN: ${{ inputs.config_repo }}
+        run: |
+          set -u
+          [ -n "$AUDIT_IN" ] && echo "::add-mask::$AUDIT_IN"
+          [ -n "$CONFIG_IN" ] && echo "::add-mask::$CONFIG_IN"
+          fail=0
+          put() { # name value
+            local n="$1" v="$2"
+            [ -n "$v" ] || { echo "- $n: unchanged" >> "$GITHUB_STEP_SUMMARY"; return 0; }
+            if ! [[ "$v" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then echo "$n: not owner/repo"; fail=1; return; fi
+            priv=$(gh api "repos/$v" --jq .private 2>/dev/null || echo "")
+            if [ "$priv" != "true" ]; then echo "$n: not a private repository this token can read; NOT set"; fail=1; return; fi
+            if printf '%s' "$v" | gh secret set "$n" --env custom-github-mcp -R "$GITHUB_REPOSITORY"; then
+              echo "- $n: set (private repo checked)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$n: gh secret set failed (token needs Secrets / Environments write on this repo)"; fail=1
+            fi
+          }
+          echo "### Private repo pointers" >> "$GITHUB_STEP_SUMMARY"
+          put AUDIT_LOG_REPO "$AUDIT_IN"
+          put CONFIG_REPO "$CONFIG_IN"
+          echo "Restart the runner so it reads the new values." >> "$GITHUB_STEP_SUMMARY"
+          gh secret list --env custom-github-mcp -R "$GITHUB_REPOSITORY" --json name,updatedAt --jq '.[] | select(.name=="AUDIT_LOG_REPO" or .name=="CONFIG_REPO") | "\(.name) updated \(.updatedAt)"' || true
+          exit $fail
