@@ -102,7 +102,12 @@ try {
   const L = { "mcp-protocol-version": "2025-06-18" };
   const textJson = (x) => { try { return JSON.parse(x.body.result.content[0].text); } catch { return null; } };
   r = await post("tools/list", {}, L);
-  const lc = r.body && r.body.result && r.body.result.tools.find((t) => t.name === "list_commits");
+  let lc = r.body && r.body.result && r.body.result.tools.find((t) => t.name === "list_commits");
+  if (!lc) { // prefix / compact listing (#102): not listed directly, so read its schema through the prefix tool
+    r = await post("tools/call", { name: "github", arguments: { schema: ["list_commits"] } }, L);
+    const s = textJson(r);
+    lc = s && s.tools && s.tools[0];
+  }
   check("paging: list_commits advertises all_pages + max_items", !!(lc && lc.inputSchema.properties.all_pages && lc.inputSchema.properties.max_items), lc ? "found" : "list_commits missing");
   const repo = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
   r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, all_pages: true, max_items: 25 } }, L);
