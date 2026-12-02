@@ -5,6 +5,9 @@
 //   git_run           {session_id, args:[...]}            one allow-listed git command (argv, never a shell)
 //   git_push          {session_id, owner, repo, branch, tags?, force_with_lease?}   the only call that changes GitHub
 //   git_session_close {session_id}                         delete the folder
+//   git_branch_transfer {source_owner?, source_repo, source_branch, owner, repo, branch?, mode?, lfs?, delete_source?}
+//                     one call: a whole branch to another repository / branch, with history or as one snapshot commit
+//                     (TODO-6 #100); git_session_open extra_sources adds read-only remotes src1.. for the same by hand.
 // What this adds over the API tools: executable files, annotated tags, real merges / rebases / cherry-picks / reverts,
 // several commits in one push, Git LFS.
 // Safety: the token is never written to disk (sent per command through GIT_CONFIG_* environment variables, scrubbed
@@ -24,7 +27,10 @@ export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm"
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
   "ls-tree", "rev-parse", "rev-list", "blame", "describe", "shortlog", "grep", "apply", "update-index", "cat-file",
   "merge-base", "lfs", "clean", "notes", "show-ref", "for-each-ref", "count-objects"]);
-const LFS_ALLOWED = new Set(["track", "untrack", "ls-files", "status", "env", "version"]);
+// lfs fetch only downloads (from origin or a session's src1.. remote) so git_push can upload LFS objects of fetched commits.
+const LFS_ALLOWED = new Set(["track", "untrack", "ls-files", "status", "env", "version", "fetch"]);
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const badBranch = (b) => typeof b !== "string" || !b || b.length > 250 || /[\s~^:?*[\\]|\.\.|^[-/]|\/$|@\{|\.lock$|\/\./.test(b);
 // Options refused in git_run args. User args always come AFTER the (allow-listed) subcommand, so git's global
 // options (-c, -C, --git-dir, --exec-path...) can't be given at all; these are the subcommand options that run a
 // program, read config, follow submodule URLs or are otherwise not wanted.
@@ -44,6 +50,8 @@ export const GIT_TOOLS = [
       owner: { type: "string" }, repo: { type: "string" },
       ref: { type: "string", description: "Branch or tag to check out (default: the default branch)" },
       depth: { type: "integer", minimum: 1, maximum: 100000, description: "Optional: only the last N commits (faster for big repos; merges / rebases may need full history)" },
+      extra_sources: { type: "array", maxItems: 5, description: "Optional: other repositories to read from in this session. Each becomes a read-only remote named src1, src2, ... (git_run [\"fetch\",\"src1\",\"dev\"], then merge / cherry-pick / checkout src1/dev); git_push still goes only to owner/repo. Moves whole branches with history between repositories.",
+        items: { type: "object", properties: { owner: { type: "string" }, repo: { type: "string" } }, required: ["owner", "repo"], additionalProperties: false } },
     }, required: ["owner", "repo"], additionalProperties: false } },
   { name: "git_session_write", description: "Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal.",
     inputSchema: { type: "object", properties: {
@@ -66,6 +74,17 @@ export const GIT_TOOLS = [
     }, required: ["session_id", "owner", "repo", "branch"], additionalProperties: false } },
   { name: "git_session_close", description: "Delete a git session's workspace (unpushed work is lost).",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"], additionalProperties: false } },
+  { name: "git_branch_transfer", description: "Copy or move a whole branch from one repository to another (or to another branch name) in ONE call. mode \"history\" (default) pushes the source commits unchanged (same SHAs, authors, dates, executable bits, merges); mode \"snapshot\" adds ONE commit whose files are exactly the source tip (on top of the target branch if it exists). Git LFS files are carried over. delete_source:true turns the copy into a move: the source branch is deleted only after the target is verified, never the source's default branch. Never rewrites the target: a target branch with commits the source lacks is refused in history mode. Commits that change .github/workflows are refused.",
+    inputSchema: { type: "object", properties: {
+      source_owner: { type: "string", description: "Default: owner" }, source_repo: { type: "string" },
+      source_branch: { type: "string" },
+      owner: { type: "string", description: "Target owner" }, repo: { type: "string", description: "Target repository" },
+      branch: { type: "string", description: "Target branch (default: source_branch); created if missing" },
+      mode: { type: "string", enum: ["history", "snapshot"], description: "history (default) or snapshot" },
+      message: { type: "string", description: "snapshot mode: commit message (default names the source)" },
+      lfs: { type: "boolean", description: "Carry Git LFS objects (default: automatic when the source's .gitattributes uses filter=lfs)" },
+      delete_source: { type: "boolean", description: "Move instead of copy: delete the source branch after the target is verified" },
+    }, required: ["source_repo", "source_branch", "owner", "repo"], additionalProperties: false } },
 ];
 
 const num = (v, d, lo, hi) => { const x = Number(v); return v === undefined || v === null || String(v).trim() === "" || !Number.isFinite(x) || x < lo || x > hi ? d : Math.floor(x); };
@@ -202,7 +221,8 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
   }
   function get(id) {
     sweep();
-    const s = typeof id === "string" ? sessions.get(id) : null;
+    const found = typeof id === "string" ? sessions.get(id) : null;
+    const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
     if (!s) refuse(`git session "${id}" not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or the runner restarted); open a new one`);
     s.last = now();
     return s;
@@ -227,6 +247,17 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
     if (!allowed.includes(owner.toLowerCase())) refuse(`owner "${owner}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
     if (a.ref !== undefined && (typeof a.ref !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(a.ref) || a.ref.startsWith("-") || a.ref.includes(".."))) refuse("bad ref");
     if (a.depth !== undefined && !(Number.isInteger(a.depth) && a.depth >= 1 && a.depth <= 100000)) refuse("depth must be a whole number 1-100000");
+    const extras = a.extra_sources === undefined ? [] : a.extra_sources;
+    if (!Array.isArray(extras) || extras.length > 5) refuse("extra_sources must list at most 5 repositories");
+    const sources = [];
+    for (const x of extras) {
+      const so = String((x && x.owner) || ""), sr = String((x && x.repo) || "");
+      if (!NAME_RE.test(so) || !REPO_RE.test(sr) || sr === "." || sr === "..") refuse("extra_sources: bad owner or repo");
+      if (!allowed.includes(so.toLowerCase())) refuse(`extra_sources: owner "${so}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
+      const full = `${so}/${sr}`.toLowerCase();
+      if (full === `${owner}/${repo}`.toLowerCase() || sources.some((s) => `${s.owner}/${s.repo}`.toLowerCase() === full)) refuse(`extra_sources: ${so}/${sr} is listed twice (the session repository is already "origin")`);
+      sources.push({ remote: `src${sources.length + 1}`, owner: so, repo: sr });
+    }
     sweep();
     if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
     await ensureIdentity();
@@ -238,10 +269,15 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
     const r = await locked(s, () => git(null, args, 110000));
     if (r.code !== 0) { drop(id); throw new Error(`git_session_open: clone failed: ${cap(r.stderr.trim()).slice(0, 2000)}`); }
+    for (const x of sources) {
+      const ra = await locked(s, () => git(s, ["remote", "add", x.remote, remoteUrl(x.owner, x.repo)]));
+      if (ra.code !== 0) { drop(id); throw new Error(`git_session_open: could not add ${x.owner}/${x.repo} as ${x.remote}: ${ra.stderr.trim().slice(0, 500)}`); }
+    }
     stats.opened++;
     const head = await locked(s, () => git(s, ["rev-parse", "HEAD"]));
     const br = await locked(s, () => git(s, ["rev-parse", "--abbrev-ref", "HEAD"]));
     return { session_id: id, owner, repo, branch: br.stdout.trim(), head: head.stdout.trim(), size_mb: checkSize(s),
+      ...(sources.length ? { sources, sources_note: "read-only remotes: git_run [\"fetch\",\"src1\",\"<branch>\"] then use src1/<branch>; for Git LFS files also [\"lfs\",\"fetch\",\"src1\",\"src1/<branch>\"] before git_push" } : {}),
       identity, expires_after_idle_minutes: cfg.idleMs / 60000,
       next: "git_session_write (edit files) -> git_run [\"add\",\"-A\"] / [\"commit\",\"-m\",\"...\"] -> git_push -> git_session_close" };
   }
@@ -297,7 +333,7 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
       refuse(`git_push: this session is ${s.owner}/${s.repo}, not ${a.owner}/${a.repo}`);
     }
     const branch = String(a.branch || "");
-    if (!branch || branch.length > 250 || /[\s~^:?*[\\]|\.\.|^[-/]|\/$|@\{|\.lock$|\/\./.test(branch)) refuse("git_push: bad branch name");
+    if (badBranch(branch)) refuse("git_push: bad branch name");
     const tags = a.tags === undefined ? [] : a.tags;
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
@@ -336,6 +372,125 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
     });
   }
 
+  // TODO-6 #100: a whole branch to another repository (or branch name) in one call, in a private throwaway session.
+  async function git_branch_transfer(a = {}) {
+    const so = String(a.source_owner || a.owner || ""), sr = String(a.source_repo || ""), sb = String(a.source_branch || "");
+    const to = String(a.owner || ""), tr = String(a.repo || ""), tb = String(a.branch || sb);
+    const mode = a.mode === undefined ? "history" : a.mode;
+    for (const [o, r] of [[so, sr], [to, tr]]) if (!NAME_RE.test(o) || !REPO_RE.test(r) || r === "." || r === "..") refuse("git_branch_transfer: bad owner or repo");
+    if (badBranch(sb)) refuse("git_branch_transfer: bad source_branch");
+    if (badBranch(tb)) refuse("git_branch_transfer: bad branch");
+    if (!["history", "snapshot"].includes(mode)) refuse("git_branch_transfer: mode must be \"history\" or \"snapshot\"");
+    if (a.lfs !== undefined && typeof a.lfs !== "boolean") refuse("git_branch_transfer: lfs must be true or false");
+    if (a.message !== undefined && (typeof a.message !== "string" || !a.message.trim() || a.message.length > 5000 || a.message.includes("\0"))) refuse("git_branch_transfer: message must be 1-5000 characters");
+    const allowed = allowedOwners();
+    if (!allowed.length) refuse("ALLOWED_OWNERS is not set; git sessions refuse every repository");
+    for (const o of [so, to]) if (!allowed.includes(o.toLowerCase())) refuse(`git_branch_transfer: owner "${o}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
+    const same = so.toLowerCase() === to.toLowerCase() && sr.toLowerCase() === tr.toLowerCase();
+    if (same && sb === tb) refuse("git_branch_transfer: source and target are the same branch");
+    if (a.delete_source) {
+      if (!gh) refuse("git_branch_transfer: delete_source needs the GitHub API client on this server");
+      let def = null;
+      try { def = (await gh("GET", `/repos/${so}/${sr}`)).data.default_branch; } catch (e) { throw new Error(`git_branch_transfer: could not read ${so}/${sr}: ${String(e.message || e).slice(0, 300)}`); }
+      if (def === sb) refuse(`git_branch_transfer: ${sb} is the default branch of ${so}/${sr}; it is never deleted (copy without delete_source, or change the default branch first)`);
+    }
+    sweep();
+    if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
+    await ensureIdentity();
+    const id = `x${crypto.randomBytes(11).toString("hex")}`;
+    const base = path.join(root, id);
+    const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
+    fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
+    sessions.set(id, s);
+    stats.transfers = (stats.transfers || 0) + 1;
+    const fail = (what, r) => new Error(`git_branch_transfer: ${what} failed, nothing was changed on GitHub: ${cap(`${r.stderr}\n${r.stdout}`.trim()).slice(0, 1500)}`);
+    const step = async (args, what, t) => { const r = await git(s, args, t); if (r.code !== 0) throw fail(what, r); return r.stdout.trim(); };
+    try {
+      return await locked(s, async () => {
+        const cl = await git(null, ["clone", "--no-tags", "--filter=blob:none", "--no-checkout", "--", remoteUrl(to, tr), s.dir], 110000);
+        if (cl.code !== 0) throw fail(`cloning the target ${to}/${tr}`, cl);
+        const remote = same ? "origin" : "src";
+        if (!same) await step(["remote", "add", "src", remoteUrl(so, sr)], "adding the source");
+        const f = await git(s, ["fetch", "--no-tags", remote, `+refs/heads/${sb}:refs/mcp/source`], 110000);
+        if (f.code !== 0) {
+          if (/couldn't find remote ref|not our ref|no such ref/i.test(f.stderr)) refuse(`git_branch_transfer: branch "${sb}" not found in ${so}/${sr}`);
+          throw fail(`fetching ${so}/${sr} ${sb}`, f);
+        }
+        checkSize(s);
+        const srcSha = await step(["rev-parse", "refs/mcp/source^{commit}"], "reading the source tip");
+        const tv = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${tb}^{commit}`]);
+        const prev = tv.code === 0 && /^[0-9a-f]{40,64}$/.test(tv.stdout.trim()) ? tv.stdout.trim() : null;
+        const result = (extra) => ({ mode, source: { owner: so, repo: sr, branch: sb, commit: srcSha }, target: { owner: to, repo: tr, branch: tb, previous: prev, ...extra.target }, ...extra.rest });
+        const wfCheck = (names, what) => {
+          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
+          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; workflow files are off limits`);
+        };
+        let newSha, commits;
+        if (mode === "history") {
+          if (prev === srcSha) {
+            return result({ target: { commit: prev }, rest: { transferred: false, note: "the target branch is already at the source commit; nothing to do", commits_pushed: 0, source_deleted: false } });
+          }
+          if (prev) {
+            const anc = await git(s, ["merge-base", "--is-ancestor", prev, srcSha]);
+            if (anc.code === 1) refuse(`git_branch_transfer: target branch "${tb}" already exists in ${to}/${tr} with commits that are not in the source; history mode never rewrites a branch (pick another target branch, or use mode "snapshot" to add one commit on top)`);
+            if (anc.code !== 0) throw fail("comparing the branches", anc);
+          }
+          wfCheck(await step(["log", "--format=", "--name-only", srcSha, "--not", "--remotes=origin"], "listing the commits to push"), "a commit to push");
+          commits = Number(await step(["rev-list", "--count", srcSha, "--not", "--remotes=origin"], "counting the commits"));
+          newSha = srcSha;
+        } else {
+          const tree = await step(["rev-parse", `${srcSha}^{tree}`], "reading the source tree");
+          const baseTree = prev ? await step(["rev-parse", `${prev}^{tree}`], "reading the target tree") : EMPTY_TREE;
+          if (baseTree === tree) {
+            return result({ target: { commit: prev, tree }, rest: { transferred: false, note: "the target branch already has exactly these files; nothing to do", commits_pushed: 0, source_deleted: false } });
+          }
+          wfCheck(await step(["diff-tree", "-r", "--name-only", "--no-renames", baseTree, tree], "comparing the trees"), "the snapshot");
+          const msg = a.message || `Snapshot of ${so}/${sr} ${sb} (${srcSha.slice(0, 12)})`;
+          newSha = await step(["commit-tree", tree, ...(prev ? ["-p", prev] : []), "-m", msg], "creating the snapshot commit");
+          commits = 1;
+        }
+        // Git LFS: download from the source, upload to the target, before the push (GitHub needs the objects first).
+        const pre = await lfsArgs();
+        let wantLfs = a.lfs === true;
+        if (a.lfs === undefined && pre.length) {
+          const ga = await git(s, ["cat-file", "-p", `${srcSha}:.gitattributes`]);
+          wantLfs = ga.code === 0 && /filter=lfs/.test(ga.stdout);
+        }
+        let lfsDone = false;
+        if (wantLfs) {
+          if (!pre.length) throw new Error("git_branch_transfer: the source uses Git LFS but git-lfs is not installed on this runner; nothing was changed");
+          await step(["update-ref", "refs/heads/mcp-transfer-src", srcSha], "marking the source");
+          await step(["lfs", "fetch", ...(mode === "history" ? ["--all"] : []), remote, "refs/heads/mcp-transfer-src"], "downloading Git LFS objects", 110000);
+          checkSize(s);
+          await step(["update-ref", "refs/heads/mcp-transfer-out", newSha], "marking the result");
+          await step(["lfs", "push", "origin", "refs/heads/mcp-transfer-out"], "uploading Git LFS objects", 110000);
+          lfsDone = true;
+        }
+        const p = await git(s, ["push", "--porcelain", "origin", `${newSha}:refs/heads/${tb}`], 110000);
+        stats.pushes++;
+        if (p.code !== 0) {
+          const msg = `${p.stdout}\n${p.stderr}`.trim();
+          throw new Error(`git_branch_transfer: push to ${to}/${tr} ${tb} ${/rejected|non-fast-forward|fetch first/.test(msg) ? "rejected - the target branch moved meanwhile; call again" : "failed"}; nothing was deleted: ${cap(msg).slice(0, 1500)}`);
+        }
+        const ls = await step(["ls-remote", "origin", `refs/heads/${tb}`], "verifying the target");
+        const now_ = (ls.split(/\s+/)[0] || "").trim();
+        if (now_ !== newSha) throw new Error(`git_branch_transfer: pushed, but ${to}/${tr} ${tb} is at ${now_ || "(missing)"} instead of ${newSha}; the source was NOT deleted`);
+        let deleted = false;
+        if (a.delete_source) {
+          const d = await git(s, ["push", "--porcelain", `--force-with-lease=refs/heads/${sb}:${srcSha}`, remote, `:refs/heads/${sb}`], 110000);
+          if (d.code !== 0) {
+            return result({ target: { commit: newSha }, rest: { transferred: true, commits_pushed: commits, lfs_uploaded: lfsDone, source_deleted: false,
+              warning: `the copy is complete and verified, but deleting the source branch failed (it moved, or is protected): ${cap(`${d.stdout}\n${d.stderr}`.trim()).slice(0, 800)}` } });
+          }
+          deleted = true;
+        }
+        return result({ target: { commit: newSha }, rest: { transferred: true, verified: true, commits_pushed: commits, lfs_uploaded: lfsDone, source_deleted: deleted } });
+      });
+    } finally {
+      drop(id);
+    }
+  }
+
   async function git_session_close(a = {}) {
     const s = get(a.session_id);
     await s.chain;
@@ -347,8 +502,8 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
   const timer = setInterval(sweep, 60000);
   if (timer.unref) timer.unref();
   return {
-    tools: { git_session_open, git_session_write, git_run, git_push, git_session_close },
-    stats: () => ({ ...stats, open: sessions.size, max_sessions: cfg.maxSessions, idle_minutes: cfg.idleMs / 60000, max_mb: cfg.maxMb, force_push: cfg.forcePush }),
+    tools: { git_session_open, git_session_write, git_run, git_push, git_session_close, git_branch_transfer },
+    stats: () => ({ transfers: 0, ...stats, open: sessions.size, max_sessions: cfg.maxSessions, idle_minutes: cfg.idleMs / 60000, max_mb: cfg.maxMb, force_push: cfg.forcePush }),
     closeAll() { clearInterval(timer); for (const id of [...sessions.keys()]) drop(id); },
   };
 }
