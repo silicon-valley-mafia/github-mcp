@@ -1,0 +1,82 @@
+name: "profiles - snapshot"
+# Versioned copy of the permission profiles and runtime settings (TODO-6 #91). Started by the Worker after every
+# admin-page save / reset, PROFILES_CONFIG import or settings change (and retried by its cron), or by hand.
+# Reads the state back from the Worker (/admin/control export_profiles, runner key) and commits it to the PRIVATE repo
+# named by CONFIG_REPO: profiles/profiles.json + profiles/settings.json, only when they changed (git history = versions).
+# Public run: nothing of the profiles is printed; the dispatch carries no data.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # Many saves in a row: one running + at most one pending (GitHub keeps only the newest pending run of a group).
+  group: profiles-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+      MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+      WORKER_URL_VAR: ${{ secrets.WORKER_URL }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # Private repo pointers (#91/#92): environment secret -> environment variable -> TEMPORARY branch "pointers"
+      # (pointers.env). Owner 2026-12-02: the branch is only a stop-gap until the secrets/variables are added; then the
+      # branch fallback is removed. See scripts/resolve-pointers.sh.
+      - name: "Private repo pointers"
+        env:
+          SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
+          VAR_AUDIT: ${{ vars.AUDIT_LOG_REPO }}
+          SEC_CONFIG: ${{ secrets.CONFIG_REPO }}
+          VAR_CONFIG: ${{ vars.CONFIG_REPO }}
+        run: bash scripts/resolve-pointers.sh
+      - name: "Worker address (masked)"
+        run: |
+          url="$WORKER_URL_VAR"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Export from the Worker -> commit to the config repo when changed"
+        env:
+          CONFIG_TOKEN_IN: ${{ secrets.CONFIG_TOKEN }}
+        run: |
+          if [ -z "$PTR_CONFIG_REPO" ]; then echo "::notice::CONFIG_REPO not set anywhere: nothing to snapshot to."; exit 0; fi
+          repo="$PTR_CONFIG_REPO"
+          tok="${CONFIG_TOKEN_IN:-$MCP_GH_PAT}"
+          gh_h=(--oauth2-bearer "$tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          priv=$(curl -sS "${gh_h[@]}" "https://api.github.com/repos/$repo" | jq -r '.private // empty')
+          if [ "$priv" != "true" ]; then echo "CONFIG_REPO is not a private repository this token can read: nothing written."; exit 1; fi
+          code=$(curl -sS -o export.json -w '%{http_code}' -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" \
+            -H 'content-type: application/json' --data '{"action":"export_profiles"}')
+          if [ "$code" != 200 ] || [ "$(jq -r '.ok' export.json)" != "true" ]; then echo "export failed (HTTP $code)"; rm -f export.json; exit 1; fi
+          jq -S '.profiles' export.json > profiles.json
+          jq -S '.settings' export.json > settings.json
+          rm -f export.json
+          when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          n=$(jq '.connections | length' profiles.json)
+          changed=0
+          for f in profiles.json settings.json; do
+            api="https://api.github.com/repos/$repo/contents/profiles/$f"
+            curl -sS "${gh_h[@]}" "$api" > cur.json || true
+            sha=$(jq -r '.sha // empty' cur.json)
+            old=$(jq -r '.content // empty' cur.json | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1)
+            new=$(sha256sum < "$f" | cut -d' ' -f1)
+            rm -f cur.json
+            if [ -n "$sha" ] && [ "$old" = "$new" ]; then echo "profiles/$f unchanged"; continue; fi
+            jq -n --arg m "profiles snapshot $when ($f; $n connection(s))" --arg c "$(base64 -w0 < "$f")" --arg s "$sha" \
+              '{message:$m, content:$c} + (if $s == "" then {} else {sha:$s} end)' > put.json
+            code=$(curl -sS -o put.out -w '%{http_code}' -X PUT "${gh_h[@]}" "$api" --data @put.json)
+            rm -f put.json
+            if [ "$code" != 200 ] && [ "$code" != 201 ]; then echo "write profiles/$f failed (HTTP $code): $(jq -r '.message // empty' put.out)"; rm -f put.out; exit 1; fi
+            rm -f put.out
+            echo "profiles/$f written"; changed=$((changed+1))
+          done
+          rm -f profiles.json settings.json
+          echo "### Profiles snapshot: $changed file(s) written ($n connection(s)); config repo not shown" >> "$GITHUB_STEP_SUMMARY"
