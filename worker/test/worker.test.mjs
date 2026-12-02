@@ -17,7 +17,7 @@ function kv() {
 }
 function setup(over = {}) {
   _resetMemory();
-  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "example-owner/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", ...over };
+  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "example-owner/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", TOOL_LISTING: "full", ...over };
   const waits = [];
   const ctx = { waitUntil: (p) => waits.push(p) };
   return { env, ctx, waits };

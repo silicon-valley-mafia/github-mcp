@@ -15,7 +15,7 @@ function kv(init = {}) {
 function setup(extra = {}) {
   _resetMemory(); _resetRate();
   return {
-    MCP_KEY: `${KEY_A},${KEY_B}`, RUNNER_KEY: "runner-key-xxxxxxxxxxxx", GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat",
+    MCP_KEY: `${KEY_A},${KEY_B}`, RUNNER_KEY: "runner-key-xxxxxxxxxxxx", GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", TOOL_LISTING: "full", TOOL_LISTING: "full",
     STATE: kv({ tools: { hash: "h", tools: TOOLS, at: 1 }, runner: { url: "https://quiet-marble-otter.trycloudflare.com", run_id: "1", at: Date.now() } }),
     ...extra,
   };

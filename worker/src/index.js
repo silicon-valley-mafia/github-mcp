@@ -11,11 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 import { handleAdmin, adminCleanupTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
-import { listingMode, compactList, searchTools, unwrapCall, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
+import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -296,11 +296,12 @@ async function forward(env, runner, bodyText, protocol, extra = {}) {
 }
 
 const INSTRUCTIONS =
-  "custom GitHub MCP: every official GitHub MCP tool (writes run directly, no forms) plus our own tools for exact " +
-  "bytes, large files and the official server's gaps (read_file_any_size, write_binary, upload_chunk, commit_files, " +
-  "append_text, list_files, read_blob, grep_repo, patch_text, copy_path, concat_parts, read_file_padded, ...). " +
-  "Call server_info to confirm this server answered. If a tool you need is not listed (compact listing), find it " +
-  "with github_tools and run it with github_call. The runner sleeps when idle; an error starting with " +
+  "custom GitHub MCP. Listed directly: our own tools that beat the generic ones (exact bytes, files > 1 MiB, atomic " +
+  "multi-file commits, in-place edits: read_file_any_size, read_blob, list_files, grep_repo, write_binary, " +
+  "upload_chunk, commit_files, append_text, patch_text, copy_path, concat_parts, update_ref, delete_branch) plus " +
+  "server_info and wake_runner. EVERYTHING ELSE - every official GitHub MCP tool (writes run directly, no forms), " +
+  "the REST/GraphQL API, the gh CLI, git sessions - goes through the one prefix tool `github`: {tool, arguments} | " +
+  "{api:{...}} | {gh:{args:[...]}} | {find:\"words\"} | {schema:[names]}. The runner sleeps when idle; an error starting with " +
   "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 
@@ -363,9 +364,11 @@ async function handleMcp(request, env, ctx) {
   const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
   // github_call (compact listing, #93): unwrapped here, so everything below (permissions, audit, forwarding,
   // timeouts) sees the INNER tool exactly as if it had been called by its own name.
-  if (method === "tools/call" && params && params.name === GITHUB_CALL_TOOL.name) {
-    const u = unwrapCall(params);
-    if (u.error) return tt(`github_call: ${u.error}. Nothing was read or changed.`, true);
+  // github (the prefix tool, #102) is unwrapped the same way; its find/schema become a github_tools call below.
+  if (method === "tools/call" && params && (params.name === GITHUB_CALL_TOOL.name || params.name === GITHUB_TOOL.name)) {
+    const which = params.name;
+    const u = which === GITHUB_TOOL.name ? unwrapPrefix(params) : unwrapCall(params);
+    if (u.error) return tt(`${which}: ${u.error}. Nothing was read or changed.`, true);
     params = u.params;
     bodyOut = JSON.stringify({ ...msg, params });
   }
@@ -398,7 +401,7 @@ async function handleMcp(request, env, ctx) {
       return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
     }
     const mode = listingMode(env, conn && conn.profile);
-    return reply({ tools: mode === "compact" ? compactList(visible) : visible }, LIST_CACHE);
+    return reply({ tools: listFor(mode, visible) }, LIST_CACHE);
   }
 
   if (method === "tools/call" && conn) {
