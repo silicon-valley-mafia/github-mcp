@@ -164,18 +164,24 @@ export function spawnGit(args, { cwd, env, timeoutMs }) {
   });
 }
 
-export function makeGitSessions({ token, gh = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "git-sessions"),
+export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "git-sessions"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env) } = {}) {
   const sessions = new Map();
   const stats = { opened: 0, closed: 0, expired: 0, runs: 0, refused: 0, pushes: 0 };
-  const basic = token ? Buffer.from(`x-access-token:${token}`).toString("base64") : "";
-  const scrub = scrubber([token, basic]);
+  // #103: token may be a function (reserve token pool): read it per command, scrub every token the pool knows.
+  const tokNow = () => (typeof token === "function" ? token() : token);
+  const basicOf = (t) => (t ? Buffer.from(`x-access-token:${t}`).toString("base64") : "");
+  const scrub = (s) => {
+    const all = [tokNow(), ...(secrets ? secrets() : [])].filter(Boolean);
+    return scrubber([...all, ...all.map(basicOf)])(s);
+  };
   let identity = null;
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was changed.`); e.refused = true; throw e; };
   function baseEnv(home) {
+    const basic = basicOf(tokNow());
     const e = {
       PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
       GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",

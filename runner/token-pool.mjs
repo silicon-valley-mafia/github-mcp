@@ -1,0 +1,178 @@
+// custom GitHub MCP - reserve token (TODO-6 #103).
+// The runner normally uses MCP_GH_PAT for everything. GitHub limits a PERSONAL token to 5,000 REST requests per hour
+// PER USER: every token of the same account shares that one bucket, so a second PAT of the same account adds nothing.
+// A reserve only helps when it has its OWN bucket:
+//   - a GitHub App installation token (own bucket, at least 5,000/h; +50/h per repo above 20 repos, max 12,500/h), or
+//   - a PAT of ANOTHER GitHub account (RESERVE_PAT; checked at start - same account = refused, with the reason).
+// Rule: the primary token is used until its remaining calls drop to TOKEN_RESERVE_SWITCH_AT (default 100), or GitHub
+// answers "rate limit" (403/429); then the reserve with the most calls left is used until the primary's window resets.
+// TOKEN_RESERVE_SWITCH_AT=off: never use a reserve. A request refused for rate limit was NOT carried out by GitHub, so
+// gh() repeats it once with the reserve. Tokens are never logged or returned; stats() shows names and numbers only.
+// GitHub App: GH_APP_ID (variable) + GH_APP_PRIVATE_KEY (secret, the .pem text) [+ GH_APP_INSTALLATION_ID, else the
+// installation on the first ALLOWED_OWNERS account]. Installation tokens last 1 hour; a fresh one is minted when less
+// than 10 minutes are left (background refresh, so current() never waits).
+import crypto from "node:crypto";
+import { parseRunnerSetting } from "../worker/src/runner-settings.js";
+
+const API = "https://api.github.com";
+const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+
+export function appJwt(appId, privateKeyPem, nowSec = Math.floor(Date.now() / 1000)) {
+  const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  // iat 60 s in the past (clock drift), exp 9 min ahead (GitHub allows at most 10).
+  const body = b64url(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: String(appId) }));
+  const key = String(privateKeyPem).replace(/\\n/g, "\n");
+  const sig = crypto.createSign("RSA-SHA256").update(`${head}.${body}`).sign(key);
+  return `${head}.${body}.${b64url(sig)}`;
+}
+
+export const isRateLimited = (status, headers, text) =>
+  (status === 403 || status === 429) && (String(headerOf(headers, "x-ratelimit-remaining")) === "0" || /rate limit/i.test(String(text || "")));
+function headerOf(h, k) { if (!h) return null; return typeof h.get === "function" ? h.get(k) : (h[k] ?? h[k.toLowerCase()] ?? null); }
+
+export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
+  fetchImpl = fetch, now = () => Date.now(), log = () => {} } = {}) {
+  const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
+    login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0 });
+  const sources = [src("primary", "pat", primary)];
+  if (reservePat) sources.push(src("reserve_pat", "pat", reservePat));
+  if (appId || appKey) {
+    const a = src("app", "app", "");
+    a.enabled = !!(appId && appKey);
+    a.reason = a.enabled ? "starting" : "needs both GH_APP_ID and GH_APP_PRIVATE_KEY";
+    sources.push(a);
+  }
+  const stats = { switches: 0, rate_limited: 0, retried: 0, last_switch: null };
+  let active = "primary";
+  const switchAt = () => parseRunnerSetting("TOKEN_RESERVE_SWITCH_AT", env.TOKEN_RESERVE_SWITCH_AT).value; // -1 = off
+  const byName = (n) => sources.find((s) => s.name === n);
+  const usable = (s, t) => s.enabled && !!s.token && s.exhaustedUntil <= t && (s.kind !== "app" || s.expiresAt - t > 60000);
+
+  function observe(name, headers, status, text) {
+    const s = byName(name);
+    if (!s) return false;
+    const rem = headerOf(headers, "x-ratelimit-remaining"), lim = headerOf(headers, "x-ratelimit-limit"), rst = headerOf(headers, "x-ratelimit-reset");
+    const res = String(headerOf(headers, "x-ratelimit-resource") || "core");
+    if (rem !== null && rem !== undefined && res === "core") {
+      s.remaining = Number(rem); if (lim) s.limit = Number(lim); if (rst) s.resetAt = Number(rst) * 1000;
+    }
+    if (!isRateLimited(status, headers, text)) return false;
+    stats.rate_limited++;
+    const ra = Number(headerOf(headers, "retry-after"));
+    s.exhaustedUntil = Number.isFinite(ra) && ra > 0 ? now() + ra * 1000 : (s.resetAt > now() ? s.resetAt : now() + 60000);
+    return true;
+  }
+
+  // Which source to use now. Primary unless it is low / exhausted and a reserve is usable.
+  function pick() {
+    const t = now(), sa = switchAt();
+    const p = sources[0];
+    if (p.resetAt && p.resetAt <= t) { p.remaining = null; } // window reset: back to the primary
+    const primaryOk = p.exhaustedUntil <= t && (p.remaining === null || p.remaining > Math.max(sa, 0));
+    let choice = p;
+    if (sa >= 0 && !primaryOk) {
+      const reserves = sources.slice(1).filter((s) => usable(s, t) && (s.remaining === null || s.remaining > 0));
+      reserves.sort((a, b) => (b.remaining ?? 5000) - (a.remaining ?? 5000));
+      if (reserves.length) choice = reserves[0];
+    }
+    if (choice.name !== active) {
+      stats.switches++; stats.last_switch = { at: new Date(t).toISOString(), from: active, to: choice.name };
+      log(`token: switching from ${active} to ${choice.name}`);
+      active = choice.name;
+    }
+    return choice;
+  }
+
+  async function mintApp(s) {
+    const jwt = appJwt(appId, appKey, Math.floor(now() / 1000));
+    const h = { authorization: "Bearer " + jwt, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" };
+    let inst = appInstallationId;
+    if (!inst) {
+      const r = await fetchImpl(API + "/app/installations?per_page=100", { headers: h });
+      if (r.status !== 200) throw new Error(`listing the app's installations: HTTP ${r.status}`);
+      const list = await r.json();
+      const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((x) => x.toLowerCase());
+      const hit = (Array.isArray(list) ? list : []).find((i) => owners.includes(String(i.account && i.account.login).toLowerCase())) || (Array.isArray(list) ? list[0] : null);
+      if (!hit) throw new Error("the app is not installed on any account (install it on your account first)");
+      inst = String(hit.id);
+      appInstallationId = inst;
+      s.login = hit.account ? `${hit.account.login} (installation ${inst})` : `installation ${inst}`;
+    }
+    const r = await fetchImpl(`${API}/app/installations/${inst}/access_tokens`, { method: "POST", headers: h });
+    if (r.status !== 201) throw new Error(`minting an installation token: HTTP ${r.status}`);
+    const d = await r.json();
+    s.token = d.token; s.expiresAt = Date.parse(d.expires_at) || now() + 3600000;
+    if (!s.login) s.login = `installation ${inst}`;
+    s.reason = null;
+  }
+
+  async function rateLimit(s) {
+    const r = await fetchImpl(API + "/rate_limit", { headers: { authorization: "Bearer " + s.token, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp" } });
+    if (r.status !== 200) return;
+    const d = await r.json().catch(() => null);
+    const c = d && d.resources && d.resources.core;
+    if (c) { s.remaining = c.remaining; s.limit = c.limit; s.resetAt = c.reset * 1000; if (c.remaining > 0 && s.exhaustedUntil > now() && s.resetAt <= now()) s.exhaustedUntil = 0; }
+  }
+
+  const pool = {
+    // One-time checks: who owns each PAT (same account = no extra capacity), first app token.
+    async init() {
+      const who = async (tok) => {
+        const r = await fetchImpl(API + "/user", { headers: { authorization: "Bearer " + tok, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp" } });
+        if (r.status !== 200) return null;
+        const d = await r.json().catch(() => null);
+        return d && d.login ? String(d.login) : null;
+      };
+      try { sources[0].login = await who(sources[0].token); } catch {}
+      const rp = byName("reserve_pat");
+      if (rp) {
+        try { rp.login = await who(rp.token); } catch {}
+        if (!rp.login) { rp.enabled = false; rp.reason = "GitHub did not accept this token"; }
+        else if (sources[0].login && rp.login.toLowerCase() === sources[0].login.toLowerCase()) {
+          rp.enabled = false;
+          rp.reason = `same GitHub account as MCP_GH_PAT (${rp.login}): GitHub counts 5,000 calls/hour per account, so it adds no capacity. Use a token of another account or a GitHub App.`;
+        }
+      }
+      const ap = byName("app");
+      if (ap && ap.enabled) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
+      for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
+      return pool.stats();
+    },
+    // Background upkeep (every 60 s): refresh the app token and the remaining counts (/rate_limit costs nothing).
+    async refresh() {
+      const ap = byName("app");
+      if (ap && ap.enabled && (!ap.token || ap.expiresAt - now() < 600000)) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
+      for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
+    },
+    current() { return pick().token; },
+    currentName() { return pick().name; },
+    secrets() { return sources.map((s) => s.token).filter((x) => typeof x === "string" && x.length >= 4); },
+    observe,
+    hasReserve() { const t = now(); return switchAt() >= 0 && sources.slice(1).some((s) => usable(s, t)); },
+    // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
+    // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
+    async fetch(url, init = {}) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const s = pick();
+        const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
+        const res = await fetchImpl(url, { ...init, headers });
+        if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
+        const text = await res.clone().text().catch(() => "");
+        const limited = observe(s.name, res.headers, res.status, text);
+        if (!limited || attempt === 1 || pick().name === s.name) return res;
+        stats.retried++;
+      }
+    },
+    stats() {
+      const sa = switchAt(), t = now();
+      return {
+        active, switch_at: sa < 0 ? "off" : sa, has_reserve: pool.hasReserve(), ...stats,
+        sources: sources.map((s) => ({ name: s.name, kind: s.kind, enabled: s.enabled, reason: s.reason, account: s.login,
+          remaining: s.remaining, limit: s.limit, reset_at: s.resetAt ? new Date(s.resetAt).toISOString() : null,
+          exhausted_until: s.exhaustedUntil > t ? new Date(s.exhaustedUntil).toISOString() : null,
+          ...(s.kind === "app" ? { token_expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null } : {}) })),
+      };
+    },
+  };
+  return pool;
+}

@@ -461,6 +461,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 
 // ---------- MCP plumbing ----------
 async function callOfficial(gmsUrl, token, body) {
+  if (typeof token === "function") token = token();
   const res = await fetch(gmsUrl, {
     method: "POST",
     headers: {
@@ -507,7 +508,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
-      authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18",
+      authorization: "Bearer " + (typeof token === "function" ? token() : token), "mcp-protocol-version": "2025-06-18",
       "x-mcp-toolsets": toolsets, "x-mcp-features": "mcp_apps_disable_form_deferral",
       ...(sid ? { "mcp-session-id": sid } : {}),
     },

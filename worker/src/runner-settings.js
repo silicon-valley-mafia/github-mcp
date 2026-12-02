@@ -27,6 +27,10 @@ export const RUNNER_SETTINGS = {
     def: 85, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Refuse new tool calls (retryable, nothing done) while the runner uses more than this % of its memory (30 .. 99; off = never refuse).",
   },
+  TOKEN_RESERVE_SWITCH_AT: {
+    def: 100, lo: 0, hi: 4999, off: -1, unit: "calls left",
+    help: "Use the reserve token (GitHub App, or a PAT of another account) when the main token has this many calls left this hour, or is rate limited (0 .. 4999; off = never use a reserve).",
+  },
   MEM_RESTART_PCT: {
     def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",

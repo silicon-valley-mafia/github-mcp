@@ -1,0 +1,177 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { makeTokenPool, appJwt, isRateLimited } from "../token-pool.mjs";
+import { makeGh } from "../aggregator.mjs";
+import { makeCallOfficial } from "../server.mjs";
+
+// TODO-6 #103: a reserve token with its OWN rate-limit bucket (GitHub App, or a PAT of another account).
+const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
+const J = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
+
+// Fake GitHub: tokens -> account; per-token remaining; app endpoints.
+function fakeGitHub({ accounts = { P: "deepesh", B: "deepesh" }, remaining = {}, installs = [{ id: 77, account: { login: "deepesh" } }] } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const h = init.headers || {};
+    const tok = String(h.authorization || "").replace(/^Bearer /, "");
+    const u = String(url).replace("https://api.github.com", "");
+    calls.push({ u, method: init.method || "GET", tok });
+    if (u === "/user") return accounts[tok] ? J(200, { login: accounts[tok] }) : J(401, { message: "Bad credentials" });
+    if (u.startsWith("/app/installations?")) return J(200, installs);
+    if (/^\/app\/installations\/\d+\/access_tokens$/.test(u)) return J(201, { token: "APPTOKEN", expires_at: new Date(Date.now() + 3600000).toISOString() });
+    if (u === "/rate_limit") return J(200, { resources: { core: { limit: 5000, remaining: remaining[tok] ?? 5000, reset: Math.floor(Date.now() / 1000) + 1800 } } });
+    const left = remaining[tok] ?? 5000;
+    if (left <= 0) return J(403, { message: "API rate limit exceeded for user ID 1." }, { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 1800) });
+    remaining[tok] = left - 1;
+    return J(200, { ok: true, by: tok }, { "x-ratelimit-remaining": String(left - 1), "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 1800) });
+  };
+  return { fetchImpl, calls, remaining };
+}
+
+test("appJwt is a valid RS256 JWT for the app id, 9 minutes, iat in the past", () => {
+  const t = appJwt(12345, PEM, 1_000_000);
+  const [h, b, s] = t.split(".");
+  assert.deepEqual(JSON.parse(Buffer.from(h, "base64url")), { alg: "RS256", typ: "JWT" });
+  assert.deepEqual(JSON.parse(Buffer.from(b, "base64url")), { iat: 999_940, exp: 1_000_540, iss: "12345" });
+  assert.ok(crypto.createVerify("RSA-SHA256").update(`${h}.${b}`).verify(publicKey, Buffer.from(s, "base64url")));
+  assert.equal(appJwt(1, PEM.replace(/\n/g, "\\n"), 5).split(".").length, 3, "escaped newlines in the secret work too");
+});
+
+test("isRateLimited: 403/429 with remaining 0 or 'rate limit' text; other 403s are not", () => {
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "0" }, ""), true);
+  assert.equal(isRateLimited(429, {}, "You have exceeded a secondary rate limit"), true);
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000" }, "Resource not accessible by integration"), false);
+  assert.equal(isRateLimited(404, { "x-ratelimit-remaining": "0" }, ""), false);
+});
+
+test("a second PAT of the SAME account is refused as reserve, with the reason", async () => {
+  const g = fakeGitHub();
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
+  const st = await pool.init();
+  const b = st.sources.find((s) => s.name === "reserve_pat");
+  assert.equal(b.enabled, false);
+  assert.match(b.reason, /same GitHub account as MCP_GH_PAT \(deepesh\).*5,000 calls\/hour per account/);
+  assert.equal(st.has_reserve, false);
+  assert.equal(JSON.stringify(st).includes("\"P\"") || JSON.stringify(st).includes("\"B\""), false, "no token in stats");
+});
+
+test("PAT of another account: used once the primary is down to TOKEN_RESERVE_SWITCH_AT, back after the reset", async () => {
+  let t = Date.now();
+  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 103 } });
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {}, now: () => t });
+  await pool.init();
+  const gh = makeGh("P", (u, i) => pool.fetch(u, i));
+  for (let i = 0; i < 3; i++) assert.equal((await gh("GET", "/repos/o/r")).data.by, "P");
+  assert.equal((await gh("GET", "/repos/o/r")).data.by, "B", "primary at 100 left -> reserve");
+  assert.equal(pool.stats().active, "reserve_pat");
+  assert.equal(pool.stats().switches, 1);
+  t += 31 * 60000; // primary window reset
+  g.remaining.P = 5000;
+  assert.equal((await gh("GET", "/repos/o/r")).data.by, "P", "back to the primary");
+});
+
+test("rate-limited request is repeated ONCE with the reserve (GitHub did not carry it out); writes too", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 5000 } });
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
+  await pool.init();
+  g.remaining.P = 0; // limit hit between /rate_limit refreshes
+  const gh = makeGh("P", (u, i) => pool.fetch(u, i));
+  const r = await gh("PUT", "/repos/o/r/contents/a.txt", { message: "m", content: "eA==" });
+  assert.equal(r.data.by, "B");
+  const puts = g.calls.filter((c) => c.method === "PUT");
+  assert.deepEqual(puts.map((c) => c.tok), ["P", "B"]);
+  assert.equal(pool.stats().retried, 1);
+  assert.ok(pool.stats().sources[0].exhausted_until);
+});
+
+test("TOKEN_RESERVE_SWITCH_AT=off: never switch; the rate-limit error reaches the caller", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 0 } });
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: { TOKEN_RESERVE_SWITCH_AT: "off" } });
+  await pool.init();
+  const gh = makeGh("P", (u, i) => pool.fetch(u, i));
+  await assert.rejects(gh("GET", "/repos/o/r"), /GitHub API 403: API rate limit exceeded/);
+  assert.equal(pool.stats().switch_at, "off");
+});
+
+test("GitHub App: installation found on the allowed owner, token minted, used as reserve; stats never show tokens", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 }, installs: [{ id: 5, account: { login: "someone" } }, { id: 77, account: { login: "Deepesh" } }] });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  await pool.init();
+  const mint = g.calls.find((c) => c.method === "POST");
+  assert.equal(mint.u, "/app/installations/77/access_tokens");
+  const gh = makeGh("P", (u, i) => pool.fetch(u, i));
+  assert.equal((await gh("GET", "/repos/o/r")).data.by, "APPTOKEN", "primary under 100 -> app");
+  const st = pool.stats();
+  const app = st.sources.find((s) => s.name === "app");
+  assert.equal(app.enabled, true);
+  assert.match(app.account, /Deepesh \(installation 77\)/);
+  assert.ok(app.token_expires_at);
+  assert.equal(JSON.stringify(st).includes("APPTOKEN"), false);
+  assert.ok(pool.secrets().includes("APPTOKEN"), "secrets() feeds the scrubbers");
+});
+
+test("GitHub App misconfigured: reason shown, no reserve, primary keeps working", async () => {
+  const g = fakeGitHub({ installs: [] });
+  const p1 = makeTokenPool({ primary: "P", appId: "1", fetchImpl: g.fetchImpl, env: {} });
+  await p1.init();
+  assert.match(p1.stats().sources.find((s) => s.name === "app").reason, /needs both GH_APP_ID and GH_APP_PRIVATE_KEY/);
+  const p2 = makeTokenPool({ primary: "P", appId: "1", appKey: PEM, fetchImpl: g.fetchImpl, env: {} });
+  await p2.init();
+  assert.match(p2.stats().sources.find((s) => s.name === "app").reason, /not installed on any account/);
+  assert.equal(p2.hasReserve(), false);
+  assert.equal(p2.current(), "P");
+});
+
+test("official tool error 'rate limit': a read is repeated with the reserve, a write is not (note added)", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
+  await pool.init();
+  const seen = [];
+  const official = async (url, init) => {
+    const tok = init.headers.authorization.replace("Bearer ", "");
+    seen.push(tok);
+    const text = tok === "P" ? "failed to get repo: GET https://api.github.com/x: 403 API rate limit exceeded for user ID 1." : "ok";
+    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: tok === "P", content: [{ type: "text", text }] } });
+  };
+  const call = makeCallOfficial(official, pool);
+  const read = await call("http://gms/", () => pool.current(), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_file_contents", arguments: {} } });
+  assert.deepEqual(seen, ["P", "B"]);
+  assert.equal(read.result.isError, false);
+  // primary now marked exhausted; a write goes straight to the reserve
+  seen.length = 0;
+  const w = await call("http://gms/", () => pool.current(), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_or_update_file", arguments: {} } });
+  assert.deepEqual(seen, ["B"]);
+  assert.equal(w.result.isError, false);
+});
+
+test("gh_run reads the token per call (follows a switch) and scrubs every pool token from the output", async () => {
+  const { makeGhCli } = await import("../gh-cli.mjs");
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  let current = "ghp_primary_token_123";
+  const envs = [];
+  const exec = async (args, o) => { envs.push(o.env.GH_TOKEN); return { code: 0, stdout: "x ghp_primary_token_123 y ghs_app_token_456 z", stderr: "" }; };
+  const c = makeGhCli({ token: () => current, secrets: () => ["ghp_primary_token_123", "ghs_app_token_456"],
+    env: { ALLOWED_OWNERS: "me", PATH: "/usr/bin:/bin" }, root: fs.mkdtempSync(path.join(os.tmpdir(), "tp-")), exec });
+  const r1 = await c.tools.gh_run({ owner: "me", repo: "r", args: ["release", "list"] });
+  current = "ghs_app_token_456";
+  await c.tools.gh_run({ owner: "me", repo: "r", args: ["release", "list"] });
+  assert.deepEqual(envs, ["ghp_primary_token_123", "ghs_app_token_456"]);
+  assert.equal(r1.stdout, "x *** y *** z");
+});
+
+test("official write refused for rate limit is NOT repeated; caller is told", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
+  const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
+  await pool.init();
+  const seen = [];
+  const official = async (url, init) => {
+    seen.push(init.headers.authorization.replace("Bearer ", ""));
+    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "403 API rate limit exceeded" }] } });
+  };
+  const call = makeCallOfficial(official, pool);
+  const w = await call("http://gms/", () => pool.current(), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "push_files", arguments: {} } });
+  assert.deepEqual(seen, ["P"]);
+  assert.match(w.result.content.at(-1).text, /next call uses the reserve token \(reserve_pat\).*Check whether this write happened/);
+});
