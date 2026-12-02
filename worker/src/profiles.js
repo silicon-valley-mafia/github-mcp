@@ -41,7 +41,7 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
 export function graphqlIsWrite(q) {
@@ -85,6 +85,10 @@ export function apiRuleMatches(rules, call) {
 export function effectOf(tool, args = {}) {
   if (tool === "github_api") {
     const c = parseApiCall(args);
+    return c.error ? "write" : c.effect;
+  }
+  if (tool === "gh_run") {
+    const c = parseGhCall(args);
     return c.error ? "write" : c.effect;
   }
   const base = baseEffect(tool);
@@ -203,6 +207,8 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return no("tool_not_allowed", `Tool "${tool}" is not in this connection's allow list (admin page → allow tools).`);
   const api = tool === "github_api" ? parseApiCall(args) : null;
   if (api && api.error) return no("bad_arguments", `github_api: ${api.error}. Nothing was read or changed.`);
+  const ghc = tool === "gh_run" ? parseGhCall(args) : null;
+  if (ghc && ghc.error) return no("bad_arguments", `gh_run: ${ghc.error}. Nothing was read or changed.`);
   const effect = effectOf(tool, args);
   if (!TIER_ALLOWS[p.tier].has(effect)) {
     return no("tier_too_low", `This connection is "${p.tier}"; "${tool}" with these arguments is a ${effect} action. An admin can raise the level (admin page → level: ${effect === "destructive" ? "full" : "read-write"}).`);
@@ -223,6 +229,9 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   if (p.repos.length) {
     const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));
     if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
+  }
+  if (ghc && effect !== "read" && p.write_branches.length) {
+    return no("branch_not_allowed", "This connection may write only to listed branches, and a gh_run write (releases, secrets, merges...) cannot be tied to one branch (admin page → write branches).");
   }
   if (tool === "git_push") {
     // A push carries whole commits: their paths can't be checked here, and tags are not branches.
@@ -289,3 +298,69 @@ export function rateOk(id, limit, now = Date.now()) {
   return true;
 }
 export function _resetRate() { hits.clear(); }
+
+// ---------- gh_run (TODO #94c): GitHub CLI, one allow-listed command per call; effect from its arguments ----------
+// Shared by the Worker (permissions) and the runner (execution). The repository is always args.owner/args.repo (given
+// to gh as GH_REPO); anything that could point gh somewhere else is refused.
+export const GH_COMMANDS = {
+  release: { list: "read", view: "read", create: "write", upload: "write", edit: "write", delete: "destructive", "delete-asset": "destructive" },
+  secret: { list: "read", set: "write", delete: "destructive" },
+  variable: { list: "read", get: "read", set: "write", delete: "destructive" },
+  workflow: { list: "read", view: "read", enable: "write", disable: "write", run: "write" },
+  run: { list: "read", view: "read", rerun: "write", cancel: "write", delete: "destructive" },
+  cache: { list: "read", delete: "destructive" },
+  label: { list: "read", create: "write", edit: "write", delete: "destructive" },
+  ruleset: { list: "read", view: "read", check: "read" },
+  repo: { view: "read", sync: "write" },
+  pr: { list: "read", view: "read", checks: "read", diff: "read", status: "read", comment: "write", edit: "write", ready: "write",
+    close: "write", reopen: "write", review: "write", merge: "destructive" },
+  issue: { list: "read", view: "read", status: "read", create: "write", comment: "write", edit: "write", close: "write",
+    reopen: "write", pin: "write", unpin: "write", lock: "write", unlock: "write", delete: "destructive" },
+};
+// Options that take free text: a URL right after them is message text, not a target.
+const GH_TEXT_OPTS = new Set(["--body", "-b", "--notes", "-n", "--title", "-t", "--message", "-m", "--subject", "--jq", "-q", "--template"]);
+const GH_ALWAYS_REFUSED = new Set(["-R", "--repo", "--hostname", "-w", "--web", "--browser"]);
+// Repo-level only: org / user / multi-repo secrets and variables are account-wide.
+const GH_SCOPE_OPTS = new Set(["-o", "--org", "-u", "--user", "--repos", "-r", "--visibility", "-v"]);
+const ghOptName = (a) => (a.startsWith("--") ? a.split("=")[0] : a.slice(0, 2));
+const GH_BAD_PATH = /(^\/|^~|(^|[\\/])\.\.([\\/]|$))/;
+
+// Returns { group, sub, effect, owner, repo } or { error }.
+export function parseGhCall(input = {}) {
+  const args = input.args;
+  if (!Array.isArray(args) || !args.length || args.length > 60) return { error: "args must be a list of 1-60 strings, e.g. [\"release\", \"list\"]" };
+  if (args.some((a) => typeof a !== "string" || a.length > 20000 || a.includes("\u0000"))) return { error: "every argument must be a string (no NUL, at most 20000 characters)" };
+  const owner = String(input.owner || ""), repo = String(input.repo || "");
+  if (!owner || !repo || /[^A-Za-z0-9_.-]/.test(owner + repo) || /^\.+$/.test(repo) || /^\.+$/.test(owner)) {
+    return { error: "owner and repo are required (the command always runs against owner/repo)" };
+  }
+  const [group, sub] = args;
+  const table = Object.prototype.hasOwnProperty.call(GH_COMMANDS, group) ? GH_COMMANDS[group] : null;
+  if (!table) return { error: `"gh ${group}" is not allowed (allowed: ${Object.keys(GH_COMMANDS).join(", ")}); use github_api for raw API calls` };
+  if (!sub || !Object.prototype.hasOwnProperty.call(table, sub)) return { error: `"gh ${group} ${sub || ""}" is not allowed (allowed: ${Object.keys(table).join(", ")})` };
+  let effect = table[sub];
+  const full = `${owner}/${repo}`.toLowerCase();
+  for (let i = 2; i < args.length; i++) {
+    const a = args[i], prev = args[i - 1];
+    const prevText = prev.startsWith("-") && !prev.includes("=") && GH_TEXT_OPTS.has(ghOptName(prev));
+    if (a.startsWith("-") && a !== "-" && !prevText) {
+      // Short options must stand alone ("-y", "-t" "x"): a cluster such as "-yRother/repo" could hide -R.
+      if (!a.startsWith("--") && a.length > 2) return { error: `"${a.slice(0, 40)}": write short options separately (-y -t "text") or use the long name` };
+      const n = ghOptName(a);
+      if (GH_ALWAYS_REFUSED.has(n)) return { error: `option ${n} is not allowed (the repository is always owner/repo; no browser)` };
+      if ((group === "secret" || group === "variable") && GH_SCOPE_OPTS.has(n)) return { error: `option ${n} is not allowed: only repository-level ${group}s` };
+      if (group === "secret" && sub === "set" && ["--body", "-b", "--env-file", "-f"].includes(n)) return { error: "secret values go in stdin_text, never in args" };
+      if (group === "repo" && sub === "sync" && n === "--force") effect = "destructive";
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : "";
+      if (v && !GH_TEXT_OPTS.has(n) && (GH_BAD_PATH.test(v) || v.includes("://"))) return { error: `"${a.slice(0, 80)}" points outside the work folder or to a URL` };
+      continue;
+    }
+    if (prevText) continue;
+    if (GH_BAD_PATH.test(a)) return { error: `"${a.slice(0, 80)}" is an absolute or ../ path; files must come from "files"` };
+    if (a.includes("://") || /(^|[^\w.-])github\.com\b/i.test(a) || /^[\w.-]+\/[\w.-]+#\d+$/.test(a)) {
+      return { error: `"${a.slice(0, 80)}" points at a URL or another repository; give the number / name only` };
+    }
+    if (group === "repo" && /^[\w.-]+\/[\w.-]+$/.test(a) && a.toLowerCase() !== full) return { error: `"gh repo ${sub}" may only name ${owner}/${repo}` };
+  }
+  return { group, sub, effect, owner, repo };
+}
