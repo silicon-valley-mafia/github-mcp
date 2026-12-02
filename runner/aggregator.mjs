@@ -12,7 +12,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent } from "./upload-store.mjs";
-import { GIT_BLOB_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
+import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
+const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
 const API = "https://api.github.com";
@@ -141,8 +142,30 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     const blobs = {};
     const deleted = [];
     const notFound = [];
-    const big = files.filter((f) => !f.delete && f.bytes && f.bytes.length >= GIT_BLOB_MIN_BYTES && f.bytes.length <= MAX_FILE && !carried.has(gitBlobSha(f.bytes)));
-    if (big.length && bigBlobPusher()) await viaGit(big.map((f) => f.bytes));
+    // Which blobs go through git (big-blobs.mjs): every file >= GIT_BLOB_MIN_BYTES, and ALL pending files when together
+    // they are >= GIT_BATCH_MIN_BYTES (#79 part 7, live: 30 files / 409 MB one by one through REST took over the
+    // Worker's 110 s window). One git push carries them as one pack.
+    const pending = files.filter((f) => !f.delete && f.bytes && f.bytes.length <= MAX_FILE && !carried.has(gitBlobSha(f.bytes)));
+    const pendingBytes = pending.reduce((n, f) => n + f.bytes.length, 0);
+    const toGit = bigBlobPusher() ? (pendingBytes >= GIT_BATCH_MIN_BYTES ? pending : pending.filter((f) => f.bytes.length >= GIT_BLOB_MIN_BYTES)) : [];
+    if (toGit.length) await viaGit(toGit.map((f) => f.bytes));
+    // The rest through the REST blob API, REST_BLOB_PARALLEL at a time (was one by one).
+    const restShas = new Map();
+    const restFiles = files.filter((f) => !f.delete && f.bytes && f.bytes.length <= MAX_FILE && !carried.has(gitBlobSha(f.bytes)));
+    let next = 0;
+    const fallback = [];
+    await Promise.all(Array.from({ length: Math.min(REST_BLOB_PARALLEL, restFiles.length) }, async () => {
+      while (next < restFiles.length) {
+        const f = restFiles[next++];
+        try {
+          restShas.set(f, (await gh("POST", `/repos/${owner}/${repo}/git/blobs`, { content: f.bytes.toString("base64"), encoding: "base64" })).data.sha);
+        } catch (e) {
+          if (!isTooLarge(e) || !bigBlobPusher()) throw e;
+          fallback.push(f);
+        }
+      }
+    }));
+    if (fallback.length) await viaGit(fallback.map((f) => f.bytes));
     for (const f of files) {
       checkWritePath(f.path);
       if (f.delete) {
@@ -156,16 +179,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
       }
       if (f.bytes.length > MAX_FILE) throw new Error(`${f.path}: ${f.bytes.length} bytes is over GitHub's 100 MB file limit`);
       const want = gitBlobSha(f.bytes);
-      let sha = carried.has(want) ? want : null;
-      if (!sha) {
-        try {
-          sha = (await gh("POST", `/repos/${owner}/${repo}/git/blobs`, { content: f.bytes.toString("base64"), encoding: "base64" })).data.sha;
-        } catch (e) {
-          if (!isTooLarge(e) || !bigBlobPusher()) throw e;
-          await viaGit([f.bytes]);
-          sha = want;
-        }
-      }
+      const sha = carried.has(want) ? want : restShas.get(f);
       if (sha !== want) throw new Error(`${f.path}: blob sha mismatch after upload`);
       blobs[f.path] = { blob_sha: sha, bytes: f.bytes.length, sha256: sha256(f.bytes), ...(carried.has(want) ? { via: "git" } : {}) };
       tree.push({ path: f.path, mode: "100644", type: "blob", sha });
