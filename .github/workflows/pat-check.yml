@@ -1,0 +1,24 @@
+name: "one-off - PAT owner check"
+# Prints only the GitHub login that owns each token and its rate-limit numbers (no token, no scopes). Removed after use.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    steps:
+      - name: "Owners + limits"
+        env:
+          A: ${{ secrets.MCP_GH_PAT }}
+          B: ${{ secrets.MCP_GH_PAT_B }}
+        run: |
+          for n in A B; do
+            t="${!n}"
+            if [ -z "$t" ]; then echo "$n: not set"; continue; fi
+            login=$(curl -sS --oauth2-bearer "$t" https://api.github.com/user | jq -r '.login // "?"')
+            rl=$(curl -sS --oauth2-bearer "$t" https://api.github.com/rate_limit | jq -c '{core: .resources.core | {limit, remaining, used}, graphql: .resources.graphql | {limit, remaining, used}}')
+            echo "$n: login=$login $rl"
+            echo "- $n: login=$login $rl" >> "$GITHUB_STEP_SUMMARY"
+          done
