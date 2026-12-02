@@ -14,6 +14,8 @@ import { spawnGit } from "./git-sessions.mjs";
 // Files at least this big skip the REST blob API (it refused 48 MB live; 24 MB worked). Smaller files still fall back
 // to git when GitHub answers "too large".
 export const GIT_BLOB_MIN_BYTES = 30 * 1048576;
+// All files of one commit go through git when together they are at least this big (one pack beats many big requests).
+export const GIT_BATCH_MIN_BYTES = 64 * 1048576;
 export const isTooLarge = (e) => !!e && e.status === 422 && /too large/i.test(String(e.message));
 
 let pusher = null;

@@ -147,3 +147,32 @@ test("pusher with real git into a local bare repository: blob present, carrier r
   assert.equal(await c.cleanup(), true);
   assert.doesNotMatch(spawnSync("git", ["-C", bare, "for-each-ref"], { encoding: "utf8" }).stdout, /mcp-tmp/);
 });
+
+test("many medium files totalling >= GIT_BATCH_MIN_BYTES go through ONE git push, no REST blob calls", async () => {
+  const { GIT_BATCH_MIN_BYTES } = await import("../big-blobs.mjs");
+  const p = fakePusher(); setBigBlobPusher(p.fn);
+  const each = Math.ceil(GIT_BATCH_MIN_BYTES / 5) + 1; // 5 files, each under GIT_BLOB_MIN_BYTES
+  assert.ok(each < GIT_BLOB_MIN_BYTES);
+  const files = Array.from({ length: 5 }, (_, i) => ({ path: `m${i}.bin`, bytes: Buffer.alloc(each, i + 1) }));
+  const { gh, calls } = fakeGh();
+  const r = await commit(gh, files);
+  assert.equal(p.st.pushes.length, 1);
+  assert.equal(p.st.pushes[0].length, 5);
+  assert.equal(calls.filter((c) => c.url.endsWith("/git/blobs")).length, 0);
+  assert.ok(Object.values(r.files).every((f) => f.via === "git"));
+  setBigBlobPusher(null);
+});
+
+test("small files below the batch threshold use REST, up to 4 at a time, tree keeps the given order", async () => {
+  setBigBlobPusher(null);
+  let inflight = 0, peak = 0;
+  const base = fakeGh();
+  const gh = async (method, url, body) => {
+    if (url.endsWith("/git/blobs")) { inflight++; peak = Math.max(peak, inflight); await new Promise((r) => setTimeout(r, 15)); try { return await base.gh(method, url, body); } finally { inflight--; } }
+    return base.gh(method, url, body);
+  };
+  const files = Array.from({ length: 10 }, (_, i) => ({ path: `s${i}.txt`, bytes: Buffer.from(`file ${i}`) }));
+  await commit(gh, files);
+  assert.equal(peak, 4, "4 blob uploads in flight at most, and actually in parallel");
+  assert.deepEqual(base.calls.find((c) => c.url.endsWith("/git/trees")).tree.map((t) => t.path), files.map((f) => f.path));
+});
