@@ -183,7 +183,7 @@ try {
   r = await post("tools/list", {}, L);
   const pl = r.body && r.body.result && Array.isArray(r.body.result.tools) ? r.body.result.tools.map((t) => t.name) : [];
   const mode = pl.includes("github") ? "prefix" : pl.includes("github_call") ? "compact" : "full";
-  check(`listing: tools/list shape (${mode})`, mode === "prefix" ? (pl.length <= 20 && pl.includes("commit_files") && !pl.includes("get_file_contents") && !pl.includes("github_api"))
+  check(`listing: tools/list shape (${mode})`, mode === "prefix" ? (pl.length <= 60 && pl.includes("commit_files") && !pl.includes("get_file_contents") && !pl.includes("github_api"))
     : mode === "compact" ? pl.length <= 40 : pl.length > 100, `${pl.length} tools listed`);
   r = await post("tools/call", { name: "github", arguments: { find: "workflow job logs" } }, L);
   const pf = textJson(r);

@@ -6,6 +6,7 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys } from "./profiles.js";
+import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -123,6 +124,73 @@ async function exportState(env) {
   return { profiles, settings: settings && settings.values ? settings.values : {} };
 }
 
+// ---------- runtime settings (KV "settings") ----------
+// Each key sent is stored; "" = unset (built-in default). Invalid values are refused as a whole (nothing saved). Keys
+// the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING existed,
+// must not wipe a newer setting); a key sent as "" is cleared. Only a real change is snapshotted (#91).
+export const SETTING_RULES = {
+  DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
+  PROFILES: (x) => ["", "on", "off"].includes(x),
+  AUDIT: (x) => ["", "on", "off"].includes(x),
+  TOOL_LISTING: (x) => ["", "prefix", "full", "compact"].includes(x),
+  RUNNER_LAYOUT: (x) => ["", "single", "split"].includes(x),
+  MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
+  LISTED_TOOLS: (x) => !parseListed(x).error,
+};
+export async function applySettings(env, values, source, onSettings) {
+  const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
+  if (!v) return { error: "values (object) required" };
+  const out = {};
+  for (const [k, raw] of Object.entries(v)) {
+    if (!SETTING_RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(SETTING_RULES).join(", ")})` };
+    const x = String(raw ?? "").trim();
+    let val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
+    if (!SETTING_RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : `${k}: invalid value` };
+    if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
+    out[k] = val;
+  }
+  const prev = await env.STATE.get("settings", "json").catch(() => null);
+  const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
+  for (const k of Object.keys(SETTING_RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
+  const doc = { values: out, updated_at: new Date().toISOString(), source: String(source || "workflow").slice(0, 80) };
+  await env.STATE.put("settings", JSON.stringify(doc));
+  if (onSettings) onSettings(doc);
+  const s = await env.STATE.get("admin", "json");
+  if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+  const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+  const snapshot = canon(out) !== canon(keep) ? await requestSnapshot(env, `settings (${doc.source})`) : "unchanged";
+  return { applied: out, updated_at: doc.updated_at, snapshot };
+}
+
+// The repo variable is the source of truth for every setting (worker-settings.yml and each deploy re-send it), so an
+// admin-page change also writes the variable; otherwise the next settings run would undo it. "" = delete the variable.
+// Returns "updated" | "created" | "deleted" | "unchanged" | "error: ...".
+export async function setRepoVariable(env, name, value) {
+  const repo = env.GH_REPO;
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
+  const base = `https://api.github.com/repos/${repo}/actions/variables`;
+  const h = { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp", "content-type": "application/json" };
+  const go = async (url, method, body) => {
+    try {
+      const r = await fetch(url, { method, headers: h, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000) });
+      try { await r.body?.cancel(); } catch {}
+      return r.status;
+    } catch { return 0; }
+  };
+  if (value === "") {
+    const st = await go(`${base}/${name}`, "DELETE");
+    return st === 204 ? "deleted" : st === 404 ? "unchanged" : `error: GitHub answered ${st || "no response"}`;
+  }
+  const st = await go(`${base}/${name}`, "PATCH", { name, value });
+  if (st === 204 || st === 200) return "updated";
+  if (st === 404) {
+    const c = await go(base, "POST", { name, value });
+    return c === 201 ? "created" : `error: GitHub answered ${c || "no response"}`;
+  }
+  return `error: GitHub answered ${st || "no response"}`;
+}
+
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
 function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
 
@@ -217,40 +285,9 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   }
   if (b.action === "settings") {
     // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
-    // Each listed key is stored; "" = unset (built-in default). Invalid values are refused as a whole (nothing saved).
-    const v = b.values && typeof b.values === "object" ? b.values : null;
-    if (!v) return j({ error: "values (object) required" }, 400);
-    const rules = {
-      DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
-      PROFILES: (x) => ["", "on", "off"].includes(x),
-      AUDIT: (x) => ["", "on", "off"].includes(x),
-      TOOL_LISTING: (x) => ["", "prefix", "full", "compact"].includes(x),
-      RUNNER_LAYOUT: (x) => ["", "single", "split"].includes(x),
-      MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
-    };
-    const out = {};
-    for (const [k, raw] of Object.entries(v)) {
-      if (!rules[k]) return j({ error: `unknown setting ${k} (allowed: ${Object.keys(rules).join(", ")})` }, 400);
-      const x = String(raw ?? "").trim();
-      const val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
-      if (!rules[k](val)) return j({ error: `${k}: invalid value` }, 400);
-      out[k] = val;
-    }
-    // Keys the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING
-    // existed, must not wipe a newer setting); a key sent as "" is cleared.
-    const prev = await env.STATE.get("settings", "json").catch(() => null);
-    const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
-    for (const k of Object.keys(rules)) if (!(k in out) && k in keep) out[k] = keep[k];
-    const doc = { values: out, updated_at: new Date().toISOString(), source: String(b.source || "workflow").slice(0, 80) };
-    await env.STATE.put("settings", JSON.stringify(doc));
-    if (onSettings) onSettings(doc);
-    const s = await env.STATE.get("admin", "json");
-    if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
-    // Only a real change is versioned (every deploy re-sends the same variables).
-    const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
-    const changed = canon(out) !== canon(keep);
-    const snapshot = changed ? await requestSnapshot(env, `settings (${doc.source})`) : "unchanged";
-    return j({ ok: true, applied: out, updated_at: doc.updated_at, snapshot });
+    const r = await applySettings(env, b.values, String(b.source || "workflow"), onSettings);
+    if (r.error) return j({ error: r.error }, 400);
+    return j({ ok: true, applied: r.applied, updated_at: r.updated_at, snapshot: r.snapshot });
   }
   if (b.action === "export_profiles") {
     // Read back by the snapshot workflow only (runner key). Never printed there.
@@ -312,8 +349,25 @@ export async function handleAdmin(request, env, path, deps) {
       master_password_set: !!env.ADMIN_MASTER_PASSWORD, enabled_at: s.enabled_at, expires_at: s.expires_at,
       tiers: TIERS, default_tier: profileFor({ connections: {} }, "", env).tier,
       profiles_enforced: String(env.PROFILES || "on").toLowerCase() !== "off",
+      listed: { value: parseListed(env.LISTED_TOOLS).value ?? "", names: listedExtras(env), defaults: DEFAULT_LISTED },
       ...(await connectionsView(env, clientKeys)), log: s.log || [],
     });
+  }
+
+  if (path === "/admin/api/listed" && request.method === "POST") {
+    // "Tools listed directly" (prefix listing). Applied at once (KV) AND written to the repo variable LISTED_TOOLS so a
+    // later worker-settings run / deploy keeps it. Body: { value: "" | "none" | "a,b,c" }.
+    const b = await readBody(request);
+    const p = parseListed(b.value);
+    if (p.error) return j({ error: p.error }, 400);
+    const r = await applySettings(env, { LISTED_TOOLS: p.value }, "admin page", deps.onSettings);
+    if (r.error) return j({ error: r.error }, 400);
+    const variable = await setRepoVariable(env, "LISTED_TOOLS", p.value);
+    const s2 = (await env.STATE.get("admin", "json")) || s;
+    logEvent(s2, `tools listed directly: ${p.value || "default"} (repo variable ${variable})`);
+    await saveState(env, s2);
+    return j({ ok: true, value: p.value, names: p.names, variable, snapshot: r.snapshot,
+      ...(variable.startsWith("error") ? { warning: "applied now, but the repo variable LISTED_TOOLS was not updated: the next worker-settings run or deploy will put back its value" } : {}) });
   }
 
   if (path === "/admin/api/connection" && request.method === "POST") {
@@ -379,6 +433,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
 <h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>API rules</th><th>listing</th><th>allow tools</th><th>deny tools</th><th>expires (ISO)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
+<p id="lchecks"></p><p>Other tools: <input id="lextra" style="width:28rem" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lmsg"></span></p>
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" style="width:7rem" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
 <input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
@@ -394,7 +450,14 @@ $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
 return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td>'+t("expires_at",p.expires_at??"")+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
-$("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("")}
+$("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
+lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label style="margin-right:1rem"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ")}
+let lst={defaults:[],names:[]};
+const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("lmsg").innerHTML=s===200?'<span class="'+(d.warning?"err":"ok")+'">'+esc(d.warning||("saved ("+(d.value||"default")+"); repo variable "+d.variable))+"</span>":'<span class="err">'+esc(d.error)+"</span>";load()};
+$("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")].filter((c)=>c.checked).map((c)=>c.dataset.t);const all=[...new Set([...on,...csv($("lextra").value)])];
+const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};
+$("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
 $("rows").addEventListener("click",async(ev)=>{const a=ev.target.dataset.a;if(!a)return;const tr=ev.target.closest("tr");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
 const body=a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),api_rules:csv(g("api_rules").value),listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:g("expires_at").value||null}};
 const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});

@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.1";
+export const VERSION = "0.7.2";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -301,7 +301,8 @@ const INSTRUCTIONS =
   "upload_chunk, commit_files, append_text, patch_text, copy_path, concat_parts, update_ref, delete_branch) plus " +
   "server_info and wake_runner. EVERYTHING ELSE - every official GitHub MCP tool (writes run directly, no forms), " +
   "the REST/GraphQL API, the gh CLI, git sessions - goes through the one prefix tool `github`: {tool, arguments} | " +
-  "{api:{...}} | {gh:{args:[...]}} | {find:\"words\"} | {schema:[names]}. The runner sleeps when idle; an error starting with " +
+  "{api:{...}} | {gh:{args:[...]}} | {find:\"words\"} | {schema:[names]}. Which extra tools are listed directly is the " +
+  "owner's setting LISTED_TOOLS (admin page, or repo variable + workflow worker-settings.yml). The runner sleeps when idle; an error starting with " +
   "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 
@@ -401,7 +402,7 @@ async function handleMcp(request, env, ctx) {
       return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
     }
     const mode = listingMode(env, conn && conn.profile);
-    return reply({ tools: listFor(mode, visible) }, LIST_CACHE);
+    return reply({ tools: listFor(mode, visible, env) }, LIST_CACHE);
   }
 
   if (method === "tools/call" && conn) {
@@ -587,7 +588,7 @@ async function handleHealth(request, env) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }

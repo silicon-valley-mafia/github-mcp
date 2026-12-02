@@ -2,14 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { keyId, _resetRate, normalizeProfile } from "../src/profiles.js";
-import { compactList, prefixList, searchTools, unwrapCall, unwrapPrefix, listingMode, DEFAULT_CORE, PREFIX_CORE, COMPACT_MAX } from "../src/listing.js";
+import { compactList, prefixList, searchTools, unwrapCall, unwrapPrefix, listingMode, DEFAULT_CORE, PREFIX_CORE, COMPACT_MAX, DEFAULT_LISTED, parseListed, listedExtras } from "../src/listing.js";
 
 const KEY_A = "client-key-aaaaaaaaaaaaaaaa";
 const KEY_NEW = "client-key-nnnnnnnnnnnnnnnn";
 // ~155 tools like the live server: both core sets + many extra official ones.
 const EXTRA = Array.from({ length: 115 }, (_, i) => `list_thing_${String(i).padStart(3, "0")}`);
-const CORE_NAMES = [...new Set([...DEFAULT_CORE, ...PREFIX_CORE])].filter((n) => n !== "wake_runner");
-const TOOLS = [...CORE_NAMES, ...EXTRA, "delete_repository", "actions_cleanup", "get_job_logs"]
+const CORE_NAMES = [...new Set([...DEFAULT_CORE, ...PREFIX_CORE, ...DEFAULT_LISTED])].filter((n) => n !== "wake_runner");
+const TOOLS = [...CORE_NAMES, ...EXTRA, "get_job_logs"]
   .map((name) => ({ name, description: name === "get_job_logs" ? "Get logs for GitHub Actions workflow jobs" : `tool ${name}`,
     inputSchema: { type: "object", properties: { x: { type: "string" } } } }));
 const ALL = TOOLS.length + 1; // + wake_runner (added by the Worker)
@@ -54,11 +54,11 @@ test("default (prefix): only mandatory + advantage tools + the one `github` pref
   const env = setup();
   const res = await rpc(env, KEY_A, "tools/list");
   const n = names(res);
-  assert.deepEqual(n.slice().sort(), [...PREFIX_CORE, "github"].sort());
+  assert.deepEqual(n.slice().sort(), [...PREFIX_CORE, ...DEFAULT_LISTED, "github"].sort());
   for (const gone of ["get_file_contents", "github_api", "gh_run", "git_run", "github_call", "github_tools", "create_pull_request"]) assert.ok(!n.includes(gone), gone);
   const g = res.result.tools.find((t) => t.name === "github");
   assert.equal(g.name, n[n.length - 1], "prefix tool listed last");
-  assert.match(g.description, new RegExp(`Reachable tools \\(${ALL - PREFIX_CORE.length}\\): .*get_job_logs`));
+  assert.match(g.description, new RegExp(`Reachable tools \\(${ALL - PREFIX_CORE.length - DEFAULT_LISTED.length}\\): .*get_job_logs`));
   assert.match(g.description, /github_api.*gh_run|gh_run.*github_api/s);
 });
 
@@ -231,5 +231,56 @@ test("TOOL_LISTING is a runtime setting (validated)", async () => {
   assert.equal((await control({ TOOL_LISTING: "prefix" })).status, 200);
   assert.ok(names(await rpc(env, KEY_A, "tools/list")).includes("github"));
   await control({ TOOL_LISTING: "" });
-  assert.equal(names(await rpc(env, KEY_A, "tools/list")).length, PREFIX_CORE.length + 1, "empty = default = prefix");
+  assert.equal(names(await rpc(env, KEY_A, "tools/list")).length, PREFIX_CORE.length + DEFAULT_LISTED.length + 1, "empty = default = prefix");
+});
+
+// ---- LISTED_TOOLS: which extras are listed directly in prefix mode (owner 2026-12-02) ----
+
+test("LISTED_TOOLS: default = the six, none = core only, a list = exactly those extras (even official tools)", async () => {
+  const env = setup();
+  const control = (values) => worker.fetch(new Request("https://x.workers.dev/admin/control", {
+    method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
+    body: JSON.stringify({ action: "settings", values }) }), env, { waitUntil() {} });
+  for (const d of DEFAULT_LISTED) assert.ok(names(await rpc(env, KEY_A, "tools/list")).includes(d), d);
+  assert.equal((await control({ LISTED_TOOLS: "none" })).status, 200);
+  let n = names(await rpc(env, KEY_A, "tools/list"));
+  assert.deepEqual(n.slice().sort(), [...PREFIX_CORE, "github"].sort());
+  const g = (await rpc(env, KEY_A, "tools/list")).result.tools.find((t) => t.name === "github");
+  assert.match(g.description, /delete_repository/, "unlisted extras are reachable through github");
+  const r = await control({ LISTED_TOOLS: " Delete_Repository , get_job_logs,delete_repository " });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).applied.LISTED_TOOLS, "delete_repository,get_job_logs", "stored canonical");
+  n = names(await rpc(env, KEY_A, "tools/list"));
+  assert.ok(n.includes("delete_repository") && n.includes("get_job_logs") && !n.includes("sub_issues"));
+  forwarded = [];
+  assert.equal(text(await rpc(env, KEY_A, "tools/call", { name: "github", arguments: { tool: "sub_issues", arguments: {} } })), "ran");
+  for (const bad of ["a;b", "x".repeat(81), Array.from({ length: 41 }, (_, i) => `t${i}`).join(",")]) {
+    const b = await control({ LISTED_TOOLS: bad });
+    assert.equal(b.status, 400, bad.slice(0, 20));
+    assert.match((await b.json()).error, /LISTED_TOOLS/);
+  }
+  assert.ok(names(await rpc(env, KEY_A, "tools/list")).includes("get_job_logs"), "a refused value changes nothing");
+  // compact / full ignore LISTED_TOOLS
+  await control({ LISTED_TOOLS: "none", TOOL_LISTING: "full" });
+  assert.equal(names(await rpc(env, KEY_A, "tools/list")).length, ALL);
+});
+
+test("LISTED_TOOLS never shows a tool the connection may not use", async () => {
+  const env = setup();
+  await rpc(env, KEY_A, "tools/list"); // seeds A as full
+  env.MCP_KEY = `${KEY_A},${KEY_NEW}`; // NEW = read-only
+  const n = names(await rpc(env, KEY_NEW, "tools/list"));
+  assert.ok(!n.includes("delete_repository") && !n.includes("actions_cleanup"));
+  assert.ok(n.includes("read_file_padded"), "read-only extras still listed");
+});
+
+test("parseListed / listedExtras", () => {
+  assert.deepEqual(parseListed(""), { value: "", names: DEFAULT_LISTED });
+  assert.deepEqual(parseListed(undefined).names, DEFAULT_LISTED);
+  assert.deepEqual(parseListed("NONE"), { value: "none", names: [] });
+  assert.deepEqual(parseListed(" , "), { value: "", names: DEFAULT_LISTED });
+  assert.deepEqual(parseListed("b a,b"), { value: "b,a", names: ["b", "a"] });
+  assert.ok(parseListed("a-b").error);
+  assert.deepEqual(listedExtras({ LISTED_TOOLS: "bad name!" }), DEFAULT_LISTED, "garbage falls back to the defaults");
+  assert.deepEqual(listedExtras({ LISTED_TOOLS: "none" }), []);
 });
