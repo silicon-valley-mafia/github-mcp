@@ -1,0 +1,28 @@
+# custom GitHub MCP
+
+> An MCP server for GitHub: every tool of GitHub's official MCP server plus about 30 own tools (exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder download, real git incl. moving branches between repos, raw REST/GraphQL API, gh CLI). Runs on demand as a GitHub Actions job behind a free Cloudflare Worker with one fixed address. Clients authenticate with a header `Authorization: Bearer <key>`; each key has its own permission profile.
+
+Key facts for an agent:
+- An error starting with RUNNER_STARTING is not a failure: call wake_runner (or wait ~60 s) and repeat the same call.
+- In the default "prefix" listing only ~23 tools are listed; everything else (all official tools, github_api, gh_run, git sessions) is called through the one tool `github` with {tool, arguments}, {api: {...}}, {gh: {...}}, {find: "words"} or {schema: [names]}.
+- PERMISSION_DENIED, RATE_LIMITED, TIMEOUT, QUEUE_* errors mean nothing was changed; OUTCOME_UNKNOWN means check state before retrying (use idempotency_key).
+
+## Docs
+
+- [README](README.md): what it is, start here, safety, limits, repo map
+- [Tool reference](docs/TOOLS.md): every own tool with arguments and permission class (generated from the code)
+- [Agent instructions](docs/AGENT-INSTRUCTIONS.md): a block to paste into an agent's instructions
+- [Usage](docs/USAGE.md): connecting clients, first call, limits, error codes, paging, verbosity, github_api, git sessions, gh CLI, listing modes, runner layout
+- [Troubleshooting](docs/TROUBLESHOOTING.md): symptom -> cause -> fix
+- [Setup](docs/SETUP.md): run your own copy (secrets, deploy, address, end-to-end check)
+- [Owner setup](docs/OWNER-SETUP.md): admin page, audit log, optional variables, connection permissions
+- [Auth](docs/AUTH.md): client keys and the request flow
+- [Permissions](docs/PERMISSIONS.md): GitHub token scopes and per-connection permission rules
+- [Design](docs/DESIGN.md): architecture, wake-up, known limits
+- [Protocol](docs/PROTOCOL.md): MCP protocol versions supported (legacy + 2026-07-28)
+
+## Optional
+
+- [Worker source](worker/src/index.js): front door
+- [Runner entry](runner/server.mjs): tool registration
+- [Doc generator](scripts/gen-tools-doc.mjs): regenerates docs/TOOLS.md
