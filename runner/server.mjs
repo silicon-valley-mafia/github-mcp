@@ -6,6 +6,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { withUnwrap } from "./unwrap.mjs";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
@@ -29,7 +30,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.19.0";
+export const SERVER_VERSION = "0.20.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -294,7 +295,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const queued = withQueue((req, res) => h.http(req, res), queue);
   const deduped = withIdempotency(queued, idem);
   const guarded = withMemoryGuard(deduped, memory);
-  const gated = (req, res) => (keyOk(req) ? guarded(req, res) : h.http(req, res));
+  // #79 part 4: the Worker forwards github / github_call calls unchanged (x-mcp-unwrap) to save its CPU; unwrap FIRST so
+  // the memory guard, idempotency keys and queue locks all see the inner tool and its arguments.
+  const unwrapped = withUnwrap(guarded);
+  const gated = (req, res) => (keyOk(req) ? unwrapped(req, res) : h.http(req, res));
   const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
   // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).

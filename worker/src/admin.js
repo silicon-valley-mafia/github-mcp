@@ -7,7 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys } from "./profiles.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
-import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, canonicalRunnerSetting } from "./runner-settings.js";
+import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -137,6 +137,7 @@ export const SETTING_RULES = {
   RUNNER_LAYOUT: (x) => ["", "single", "split"].includes(x),
   MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
   LISTED_TOOLS: (x) => !parseListed(x).error,
+  MCP_MAX_BODY_MB: (x) => !canonicalRunnerSetting("MCP_MAX_BODY_MB", x).error,
 };
 export async function applySettings(env, values, source, onSettings) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
@@ -146,8 +147,9 @@ export async function applySettings(env, values, source, onSettings) {
     if (!SETTING_RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(SETTING_RULES).join(", ")})` };
     const x = String(raw ?? "").trim();
     let val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
-    if (!SETTING_RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : `${k}: invalid value` };
+    if (!SETTING_RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : WORKER_SCOPED_SETTINGS.includes(k) ? canonicalRunnerSetting(k, val).error : `${k}: invalid value` };
     if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
+    if (WORKER_SCOPED_SETTINGS.includes(k)) val = canonicalRunnerSetting(k, val).value; // "", "off" or the number
     out[k] = val;
   }
   const prev = await env.STATE.get("settings", "json").catch(() => null);
@@ -397,7 +399,8 @@ export async function handleAdmin(request, env, path, deps) {
     // Runner settings (#79): repo variables the runner reads when it STARTS. Shown with their rules.
     const r = await getRepoVariables(env, RUNNER_SETTING_NAMES);
     return j({ settings: RUNNER_SETTING_NAMES.map((name) => ({ name, value: r.values[name] ?? "", default: RUNNER_SETTINGS[name].def,
-      lo: RUNNER_SETTINGS[name].lo, hi: RUNNER_SETTINGS[name].hi, unit: RUNNER_SETTINGS[name].unit, help: RUNNER_SETTINGS[name].help })),
+      lo: RUNNER_SETTINGS[name].lo, hi: RUNNER_SETTINGS[name].hi, unit: RUNNER_SETTINGS[name].unit, help: RUNNER_SETTINGS[name].help,
+      scope: RUNNER_SETTINGS[name].scope || "runner" })),
       ...(r.error ? { error: `could not read the repo variables: ${r.error}` } : {}) });
   }
 
@@ -417,12 +420,20 @@ export async function handleAdmin(request, env, path, deps) {
     }
     const results = {};
     for (const name of names) results[name] = await setRepoVariable(env, name, canon[name]);
+    // Worker-scoped rows (MCP_MAX_BODY_MB) also apply at once, like LISTED_TOOLS: KV now, repo variable for later.
+    const now = names.filter((n) => WORKER_SCOPED_SETTINGS.includes(n));
+    let appliedNow = null;
+    if (now.length) {
+      const a = await applySettings(env, Object.fromEntries(now.map((n) => [n, canon[n]])), "admin page", deps.onSettings);
+      appliedNow = a.error ? `error: ${a.error}` : now;
+    }
     const failed = names.filter((n) => results[n].startsWith("error"));
     const s2 = (await env.STATE.get("admin", "json")) || s;
     logEvent(s2, `runner settings: ${names.map((n) => `${n}=${canon[n] || "default"} (${results[n]})`).join(", ")}`);
     await saveState(env, s2);
     return j({ ok: failed.length === 0, values: canon, variables: results,
-      note: "the runner reads these when it starts: a running runner keeps its old values until it stops (15 idle minutes) or is restarted",
+      applied_now: appliedNow,
+      note: "runner settings: the runner reads these when it starts (a running runner keeps its old values until it stops or is restarted); Worker settings (scope worker) apply at once",
       ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
   }
 
@@ -515,11 +526,11 @@ $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if
 let rsLoaded=false;
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
-$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" style="width:9rem"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+', off</td><td class="muted">'+esc(x.help)+'</td></tr>'}).join("");
+$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" style="width:9rem"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+', off</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
 if(d.error)$("rsmsg").innerHTML='<span class="err">'+esc(d.error)+'</span>'}
 $("rssave").onclick=async()=>{const values={};for(const i of document.querySelectorAll("#rsrows input")){const v=i.value.trim();if(v!==(rsOld[i.dataset.rs]||""))values[i.dataset.rs]=v}
 if(!Object.keys(values).length){$("rsmsg").innerHTML='<span class="muted">nothing changed</span>';return}
-const {s,d}=await api("/admin/api/runner-settings",{values});$("rsmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+" — next runner start</span>":'<span class="err">'+esc(d.error||d.warning)+"</span>";rsLoad();load()};
+const {s,d}=await api("/admin/api/runner-settings",{values});$("rsmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+" — runner rows: next runner start; Worker rows: now</span>":'<span class="err">'+esc(d.error||d.warning)+"</span>";rsLoad();load()};
 const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("lsmsg").innerHTML=s===200?'<span class="'+(d.warning?"err":"ok")+'">'+esc(d.warning||("saved ("+(d.value||"default")+"); repo variable "+d.variable))+"</span>":'<span class="err">'+esc(d.error)+"</span>";load()};
 $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")].filter((c)=>c.checked).map((c)=>c.dataset.t);const all=[...new Set([...on,...csv($("lextra").value)])];
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};

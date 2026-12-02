@@ -11,11 +11,12 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.7";
+export const VERSION = "0.8.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
+import { parseRunnerSetting } from "./runner-settings.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -280,6 +281,65 @@ const WAKE_TOOL = {
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
+// #79 part 4 - request size (Cloudflare free plan: 10 ms CPU and 128 MB memory per request). Measured in V8: reading +
+// parsing + re-encoding a call costs ~5 ms at 1 MB, ~18 ms at 4 MB, ~33 ms at 8 MB, so the Worker refuses calls above
+// MCP_MAX_BODY_MB (default 2) BEFORE reading them (Content-Length) or while reading (no Content-Length), with a message
+// that says what to do instead. The refusal names the call's id when it can be found in the first 64 KB, so a tool
+// call gets a normal tool error rather than a bare HTTP 413.
+export function maxBodyBytes(env) {
+  const p = parseRunnerSetting("MCP_MAX_BODY_MB", env.MCP_MAX_BODY_MB);
+  return p.value === Infinity ? Infinity : p.value * 1048576;
+}
+const PEEK_BYTES = 65536;
+export async function readBodyCapped(request, max) {
+  const cl = request.headers.get("content-length");
+  const declared = cl !== null && /^\d+$/.test(cl.trim()) ? Number(cl) : null;
+  if (!request.body) return { text: "" };
+  if (declared !== null && declared <= max) return { text: await request.text() };
+  const reader = request.body.getReader();
+  const parts = [];
+  let n = 0;
+  if (declared !== null) { // too large: read just the start (for the id), then stop
+    while (n < PEEK_BYTES) { const { done, value } = await reader.read(); if (done) break; parts.push(value); n += value.byteLength; }
+    try { await reader.cancel(); } catch {}
+    return { tooLarge: declared, head: joinBytes(parts, n) };
+  }
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    n += value.byteLength;
+    if (n > max) { try { await reader.cancel(); } catch {} return { tooLarge: n, partial: true, head: joinBytes(parts, Math.min(n, PEEK_BYTES)) }; }
+  }
+  return { text: new TextDecoder().decode(joinBytes(parts, n)) };
+}
+function joinBytes(parts, limit) {
+  const out = new Uint8Array(limit);
+  let o = 0;
+  for (const p of parts) { if (o >= limit) break; const take = Math.min(p.byteLength, limit - o); out.set(p.subarray(0, take), o); o += take; }
+  return out;
+}
+function peekCall(head) {
+  const s = new TextDecoder().decode(head);
+  const id = /"id"\s*:\s*("(?:[^"\\]|\\.){0,200}"|-?\d{1,20})/.exec(s);
+  const method = /"method"\s*:\s*"([^"\\]{1,60})"/.exec(s);
+  let idv = null;
+  const paramsAt = s.indexOf('"params"');
+  // Only an id seen before "params" is surely the call's own (an argument could be named "id" too).
+  try { idv = id && (paramsAt < 0 || id.index < paramsAt) ? JSON.parse(id[1]) : null; } catch { idv = null; }
+  return { id: idv, method: method ? method[1] : null };
+}
+function tooLargeReply(env, r) {
+  const capMb = maxBodyBytes(env) / 1048576;
+  const size = r.partial ? `more than ${capMb} MB` : `${(r.tooLarge / 1048576).toFixed(1)} MB`;
+  const text = `REQUEST_TOO_LARGE: this call is ${size}; this server accepts up to ${capMb} MB per call (owner setting ` +
+    `MCP_MAX_BODY_MB). Nothing was read or changed. Send big content in pieces: upload_chunk (e.g. up to 1 MB of base64 ` +
+    `per piece), then write_binary or commit_files with the upload_id. Repeating the same call will fail the same way.`;
+  const p = peekCall(r.head || new Uint8Array(0));
+  if (p.id !== null && p.method === "tools/call") return rpcResult(p.id, { content: [{ type: "text", text }], isError: true });
+  return json({ jsonrpc: "2.0", id: p.id, error: { code: -32600, message: text } }, 413);
+}
+
 async function forward(env, runner, bodyText, protocol, extra = {}) {
   return fetch(`${runner.url}/mcp`, {
     method: "POST",
@@ -337,13 +397,16 @@ async function handleMcp(request, env, ctx) {
   if (clientKey === null) {
     return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
   }
-  const bodyText = await request.text();
+  const got = await readBodyCapped(request, maxBodyBytes(env));
+  if (got.tooLarge !== undefined) return tooLargeReply(env, got);
+  const bodyText = got.text;
   let msg;
   try { msg = JSON.parse(bodyText); } catch { return rpcError(null, -32700, "Parse error", 400); }
   if (Array.isArray(msg)) return rpcError(null, -32600, "Batch requests are not supported", 400);
   const { id, method } = msg || {};
   let params = (msg || {}).params;
   let bodyOut = bodyText;
+  let unwrapped = false; // github / github_call: re-encoded only for a runner that can't unwrap itself (see forward below)
   const protocol = request.headers.get("mcp-protocol-version");
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
@@ -371,7 +434,7 @@ async function handleMcp(request, env, ctx) {
     const u = which === GITHUB_TOOL.name ? unwrapPrefix(params) : unwrapCall(params);
     if (u.error) return tt(`${which}: ${u.error}. Nothing was read or changed.`, true);
     params = u.params;
-    bodyOut = JSON.stringify({ ...msg, params });
+    unwrapped = true;
   }
   const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
@@ -451,6 +514,13 @@ async function handleMcp(request, env, ctx) {
     auditQueue = [];
     auditExtra = { "x-audit": auditHeader(sent) };
   }
+  // Re-encoding a big call costs about as much Worker CPU as reading it (#79 part 4), so a runner that says it can
+  // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
+  // with the same unwrapPrefix / unwrapCall. Older runners still get the re-encoded inner call.
+  if (unwrapped) {
+    if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
+    else bodyOut = JSON.stringify({ ...msg, params });
+  }
   let res, timedOut = false;
   try {
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
@@ -499,7 +569,8 @@ async function handleRegister(request, env) {
   const url = String((b && b.url) || "").replace(/\/+$/, "");
   if (!TUNNEL_RE.test(url)) return json({ error: "url must be https://<name>.trycloudflare.com" }, 400);
   const role = roleOf(b && b.role);
-  const runner = { url, run_id: String(b.run_id || ""), at: Date.now(), ...(role === "b" ? { role } : {}) };
+  const caps = Array.isArray(b && b.caps) ? b.caps.filter((c) => typeof c === "string" && /^[a-z0-9_-]{1,40}$/.test(c)).slice(0, 20) : [];
+  const runner = { url, run_id: String(b.run_id || ""), at: Date.now(), ...(role === "b" ? { role } : {}), ...(caps.length ? { caps } : {}) };
   await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
@@ -587,7 +658,8 @@ async function handleHealth(request, env) {
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
     // Runtime settings (names + when/where from; values only for the non-sensitive switches).
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
-      default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env) } : null,
+      default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env),
+      max_body_mb: maxBodyBytes(env) === Infinity ? "off" : maxBodyBytes(env) / 1048576 } : null,
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off" },
   });
 }
@@ -596,7 +668,7 @@ async function handleHealth(request, env) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
