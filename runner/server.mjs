@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
+import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
@@ -22,7 +23,7 @@ import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 
-export const SERVER_VERSION = "0.13.0";
+export const SERVER_VERSION = "0.14.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -42,7 +43,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -141,6 +142,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const ghKeepMode = withModePreserve(gh);
   const tools = withFields({ ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode }), ...makeFileTools({ gh }), list_files: makeListFiles({ gh }) });
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
+  // download_folder (TODO-6 #101): a whole folder in one call (zip slices / file pages / save_to).
+  const folderT = makeFolderTools({ gh });
+  Object.assign(tools, folderT.tools);
   // github_api (TODO-6 #94a): any REST / GraphQL call, judged per call by the Worker and guarded here.
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
@@ -165,6 +169,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     github_api: api.stats(),
     git_sessions: gitS.stats(),
     gh_cli: ghC.stats(),
+    download_folder: folderT.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
