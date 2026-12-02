@@ -182,6 +182,7 @@ test("Worker: modern tools/call is forwarded with a legacy version header and th
 test("Worker: modern wake_runner reply is a modern result", async () => {
   const { env, ctx } = setup();
   await env.STATE.put("runner", JSON.stringify({ url: TUNNEL, run_id: "1", at: Date.now() }));
+  mockFetch((url) => new Response("ok", { status: url === `${TUNNEL}/status` ? 200 : 500 }));
   const r = await worker.fetch(modernReq("tools/call", { name: "wake_runner", arguments: {}, _meta: META }, H("tools/call", "wake_runner")), env, ctx);
   const j = await r.json();
   assert.equal(j.result.resultType, "complete");
