@@ -1,0 +1,122 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { makeGhCli, spawnGh, checkFileName, GH_RUN_TOOL } from "../gh-cli.mjs";
+
+const TOKEN = "ghp_testtoken_1234567890";
+function rig(reply = { code: 0, stdout: "ok", stderr: "" }) {
+  const calls = [];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ghcli-"));
+  const exec = async (args, o) => {
+    const files = {};
+    const walk = (d, pre = "") => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, pre + e.name + "/"); else files[pre + e.name] = fs.readFileSync(p, "utf8"); } };
+    walk(o.cwd);
+    calls.push({ args, env: o.env, cwd: o.cwd, input: o.input, files });
+    return typeof reply === "function" ? reply(args, o) : reply;
+  };
+  const c = makeGhCli({ token: TOKEN, env: { ALLOWED_OWNERS: "me", PATH: "/usr/bin:/bin" }, root, exec });
+  return { c, calls, root };
+}
+const run = (c, a) => c.tools.gh_run({ owner: "me", repo: "sandbox", ...a });
+
+test("release create: files in an empty folder, env fixed to the repo, folder removed", async () => {
+  const { c, calls, root } = rig();
+  const r = await run(c, { args: ["release", "create", "v1", "dist/app.txt", "--notes", "see https://example.com"], files: [{ name: "dist/app.txt", text: "hello" }] });
+  assert.equal(r.exit_code, 0);
+  assert.equal(r.effect, "write");
+  const k = calls[0];
+  assert.deepEqual(k.args, ["release", "create", "v1", "dist/app.txt", "--notes", "see https://example.com"]);
+  assert.deepEqual(k.files, { "dist/app.txt": "hello" });
+  assert.equal(k.env.GH_REPO, "me/sandbox");
+  assert.equal(k.env.GH_TOKEN, TOKEN);
+  assert.equal(k.env.GH_HOST, "github.com");
+  assert.equal(k.env.GH_PROMPT_DISABLED, "1");
+  assert.ok(k.env.GH_CONFIG_DIR.startsWith(root));
+  assert.equal(k.env.GITHUB_TOKEN, undefined);
+  assert.deepEqual(fs.readdirSync(root), []); // per-call folder deleted
+});
+
+test("secret set: value only via stdin, scrubbed from output; token scrubbed", async () => {
+  const { c, calls } = rig({ code: 0, stdout: `set s3cr3t-value with ${TOKEN}`, stderr: "" });
+  const r = await run(c, { args: ["secret", "set", "API_KEY"], stdin_text: "s3cr3t-value" });
+  assert.equal(calls[0].input, "s3cr3t-value");
+  assert.ok(!r.stdout.includes("s3cr3t-value") && !r.stdout.includes(TOKEN), r.stdout);
+  await assert.rejects(run(c, { args: ["secret", "set", "API_KEY"] }), /stdin_text/);
+  await assert.rejects(run(c, { args: ["secret", "set", "API_KEY", "--body", "x"], stdin_text: "v" }), /stdin_text, never in args/);
+  assert.equal(calls.length, 1);
+});
+
+const REFUSED = [
+  [["api", "/user"], /not allowed/],
+  [["auth", "token"], /not allowed/],
+  [["extension", "install", "x/y"], /not allowed/],
+  [["release", "download", "v1"], /not allowed/],
+  [["release", "list", "--repo", "other/repo"], /--repo/],
+  [["release", "list", "--repo=other/repo"], /--repo/],
+  [["release", "list", "-R", "other/repo"], /-R/],
+  [["release", "list", "-yRother/repo"], /short options separately/],
+  [["pr", "view", "--web"], /--web/],
+  [["pr", "view", "https://github.com/other/repo/pull/1"], /URL/],
+  [["issue", "view", "other/repo#3"], /another repository/],
+  [["pr", "view", "github.com/other/repo/pull/1"], /URL/],
+  [["release", "upload", "v1", "/etc/passwd"], /absolute/],
+  [["release", "upload", "v1", "../x"], /absolute or \.\.\//],
+  [["release", "create", "v1", "--notes-file", "~/x"], /absolute/],
+  [["release", "create", "v1", "--notes-file=/etc/passwd"], /outside the work folder/],
+  [["secret", "set", "X", "--org", "acme"], /repository-level/],
+  [["variable", "set", "X", "-o", "acme", "--body", "v"], /repository-level/],
+  [["variable", "list", "--user"], /repository-level/],
+  [["repo", "sync", "other/fork"], /may only name/],
+];
+for (const [args, re] of REFUSED) {
+  test(`refused: gh ${args.join(" ")}`, async () => {
+    const { c, calls } = rig();
+    await assert.rejects(run(c, { args, stdin_text: "v" }), re);
+    assert.equal(calls.length, 0);
+  });
+}
+
+test("text after --body / --notes may contain URLs and dashes", async () => {
+  const { c, calls } = rig();
+  await run(c, { args: ["issue", "comment", "3", "--body", "--repo https://github.com/x/y ../z"] });
+  assert.equal(calls.length, 1);
+});
+
+test("owner must be allowed; bad file names refused", async () => {
+  const { c, calls } = rig();
+  await assert.rejects(c.tools.gh_run({ owner: "other", repo: "r", args: ["release", "list"] }), /ALLOWED_OWNERS/);
+  for (const n of ["../a", "/a", "a/../b", "a\\b", "./a", ""]) assert.ok(checkFileName(n), n);
+  assert.equal(checkFileName("dist/app.zip"), null);
+  await assert.rejects(run(c, { args: ["release", "upload", "v1", "a"], files: [{ name: "../a", text: "x" }] }), /relative path/);
+  assert.equal(calls.length, 0);
+});
+
+test("repo sync of the same repo allowed; --force is destructive", async () => {
+  const { c } = rig();
+  assert.equal((await run(c, { args: ["repo", "sync", "me/sandbox"] })).effect, "write");
+  assert.equal((await run(c, { args: ["repo", "sync", "--force"] })).effect, "destructive");
+});
+
+test("non-zero exit is returned, not thrown", async () => {
+  const { c } = rig({ code: 1, stdout: "", stderr: "HTTP 404" });
+  const r = await run(c, { args: ["release", "view", "nope"] });
+  assert.equal(r.exit_code, 1);
+  assert.match(r.stderr, /404/);
+  assert.equal(c.stats().failed, 1);
+});
+
+test("tool schema", () => {
+  assert.equal(GH_RUN_TOOL.name, "gh_run");
+  assert.deepEqual(GH_RUN_TOOL.inputSchema.required, ["owner", "repo", "args"]);
+});
+
+const hasGh = spawnSync("gh", ["--version"]).status === 0;
+test("real gh binary runs with the fixed environment", { skip: !hasGh && "gh not installed here (runs in CI)" }, async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "ghreal-"));
+  const r = await spawnGh(["--version"], { cwd: d, env: { PATH: process.env.PATH, HOME: d, GH_CONFIG_DIR: d, GH_NO_UPDATE_NOTIFIER: "1" }, timeoutMs: 20000, input: "" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /gh version/);
+});
