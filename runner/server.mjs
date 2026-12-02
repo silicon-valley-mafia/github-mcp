@@ -22,7 +22,7 @@ import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 
-export const SERVER_VERSION = "0.12.0";
+export const SERVER_VERSION = "0.13.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -153,6 +153,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
+    // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
+    runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
     queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },

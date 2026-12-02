@@ -173,7 +173,8 @@ test("tools/list is sorted by name", async () => {
 test("/health: anonymous gets only runner state; keys get configuration", async () => {
   const { env, ctx } = setup();
   let j = await (await worker.fetch(new Request("https://w.example.workers.dev/health"), env, ctx)).json();
-  assert.deepEqual(Object.keys(j).sort(), ["name", "ok", "runner", "version"]);
+  // runner_b (#95): run.sh of a layer-B runner checks it before starting; it is only up / starting / sleeping.
+  assert.deepEqual(Object.keys(j).sort(), ["name", "ok", "runner", "runner_b", "version"]);
   j = await (await worker.fetch(new Request("https://w.example.workers.dev/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, ctx)).json();
   assert.equal(j.configured.kv, true);
 });
