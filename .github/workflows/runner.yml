@@ -46,6 +46,11 @@ jobs:
       DEFAULT_VERBOSITY: ${{ vars.DEFAULT_VERBOSITY }}
       # github_api: GraphQL mutations are refused unless this is "on" (their target owner can't be checked).
       API_GRAPHQL_WRITES: ${{ vars.API_GRAPHQL_WRITES }}
+      # git sessions (runner 0.11.0): force_with_lease pushes are refused unless GIT_FORCE_PUSH=on; limits per runner.
+      GIT_FORCE_PUSH: ${{ vars.GIT_FORCE_PUSH }}
+      GIT_MAX_SESSIONS: ${{ vars.GIT_MAX_SESSIONS }}
+      GIT_SESSION_IDLE_MS: ${{ vars.GIT_SESSION_IDLE_MS }}
+      GIT_SESSION_MAX_MB: ${{ vars.GIT_SESSION_MAX_MB }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
