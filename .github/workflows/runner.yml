@@ -58,6 +58,12 @@ jobs:
       GIT_MAX_SESSIONS: ${{ vars.GIT_MAX_SESSIONS }}
       GIT_SESSION_IDLE_MS: ${{ vars.GIT_SESSION_IDLE_MS }}
       GIT_SESSION_MAX_MB: ${{ vars.GIT_SESSION_MAX_MB }}
+      # upload_chunk store (runner 0.16.0, TODO #79): idle expiry and limits over all uploads; unset = defaults
+      # (60 min, 50 uploads, 2000 MB, keep 256 MB disk free).
+      UPLOAD_IDLE_MS: ${{ vars.UPLOAD_IDLE_MS }}
+      UPLOAD_MAX_OPEN: ${{ vars.UPLOAD_MAX_OPEN }}
+      UPLOAD_MAX_TOTAL_MB: ${{ vars.UPLOAD_MAX_TOTAL_MB }}
+      UPLOAD_MIN_FREE_MB: ${{ vars.UPLOAD_MIN_FREE_MB }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

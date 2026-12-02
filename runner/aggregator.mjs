@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkUploadPiece, touchUpload } from "./upload-store.mjs";
 
 export const VERSION = "0.2.1";
 const API = "https://api.github.com";
@@ -204,7 +205,8 @@ function uploadDir(id) {
 }
 export function readUpload(id) {
   const dir = uploadDir(id);
-  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up)`);
+  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min)`);
+  touchUpload(dir);
   const names = fs.readdirSync(dir).filter((n) => /^\d{6}$/.test(n)).sort();
   names.forEach((n, i) => { if (Number(n) !== i) throw new Error(`upload ${id}: chunk ${i} is missing`); });
   return Buffer.concat(names.map((n) => fs.readFileSync(path.join(dir, n))));
@@ -274,7 +276,7 @@ export const CUSTOM_TOOLS = [
     description:
       "Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call " +
       "with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary or " +
-      "commit_files with that upload_id. Pieces are kept only while this runner is up (15 idle minutes).",
+      "commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted; the runner also caps how many uploads and bytes it keeps (server_info shows the numbers).",
     inputSchema: S({
       upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
       data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),
@@ -375,11 +377,18 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
         return { stored: false, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
       }
-      fs.mkdirSync(dir, { recursive: true });
-      const total = fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))
-        .reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0) + bytes.length;
+      if (a.upload_id && !fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min); start again with seq 0 and no upload_id`);
+      const piece = path.join(dir, String(seq).padStart(6, "0"));
+      const old = fs.existsSync(piece) ? fs.statSync(piece).size : 0;
+      const own = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))
+        .reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0) : 0;
+      const total = own + bytes.length;
       if (total > MAX_FILE) throw new Error("upload would be over 100 MB");
-      fs.writeFileSync(path.join(dir, String(seq).padStart(6, "0")), bytes);
+      // #79: limits over ALL uploads (count, bytes, free disk) + idle expiry, checked before anything is written.
+      checkUploadPiece(UPLOAD_DIR, { id, isNew: !a.upload_id, addBytes: bytes.length, replacesBytes: old });
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(piece, bytes);
+      touchUpload(dir);
       const names = fs.readdirSync(dir).sort();
       return { stored: true, upload_id: id, seq, chunk_bytes: bytes.length, chunk_sha256: sha256(bytes), pieces: names.length, total_bytes: total };
     },

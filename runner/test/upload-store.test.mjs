@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// TODO-6 #79 part 1-2: limits and expiry for upload_chunk pieces.
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-us-"));
+process.env.UPLOAD_DIR = ROOT;
+const S = await import("../upload-store.mjs");
+const A = await import("../aggregator.mjs");
+const t = A.makeTools({ gh: async () => { throw new Error("no GitHub in this test"); } });
+const b64 = (n, c = "a") => Buffer.alloc(n, c).toString("base64");
+const ENV_KEYS = ["UPLOAD_IDLE_MS", "UPLOAD_MAX_OPEN", "UPLOAD_MAX_TOTAL_MB", "UPLOAD_MIN_FREE_MB"];
+function reset(env = {}) {
+  for (const k of fs.readdirSync(ROOT)) fs.rmSync(path.join(ROOT, k), { recursive: true, force: true });
+  for (const k of ENV_KEYS) delete process.env[k];
+  Object.assign(process.env, { UPLOAD_MIN_FREE_MB: "0" }, env);
+  S._resetUploadStats();
+}
+
+test("uploadConfig: defaults and bounds", () => {
+  assert.deepEqual(S.uploadConfig({}), { idleMs: 3600000, maxOpen: 50, maxTotalMb: 2000, minFreeMb: 256 });
+  assert.deepEqual(S.uploadConfig({ UPLOAD_IDLE_MS: "5", UPLOAD_MAX_OPEN: "x", UPLOAD_MAX_TOTAL_MB: "300", UPLOAD_MIN_FREE_MB: "0" }),
+    { idleMs: 3600000, maxOpen: 50, maxTotalMb: 300, minFreeMb: 0 });
+});
+
+test("idle uploads are deleted; a read keeps an upload alive", async () => {
+  reset();
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const b = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const old = Date.now() - 2 * 3600000;
+  fs.utimesSync(path.join(ROOT, a.upload_id), new Date(old), new Date(old));
+  fs.utimesSync(path.join(ROOT, b.upload_id), new Date(old), new Date(old));
+  A.readUpload(b.upload_id); // reading refreshes b
+  assert.equal(S.sweepUploads(ROOT), 1);
+  assert.equal(fs.existsSync(path.join(ROOT, a.upload_id)), false);
+  assert.equal(fs.existsSync(path.join(ROOT, b.upload_id)), true);
+  assert.throws(() => A.readUpload(a.upload_id), /not found.*UPLOAD_IDLE_MS/);
+  await assert.rejects(t.upload_chunk({ upload_id: a.upload_id, seq: 1, data_base64: b64(5) }), /not found.*start again with seq 0/);
+  assert.equal(S.uploadStats(ROOT).expired, 1);
+});
+
+test("UPLOAD_MAX_OPEN: a new upload over the count is refused; existing ones still take pieces", async () => {
+  reset({ UPLOAD_MAX_OPEN: "2" });
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await assert.rejects(t.upload_chunk({ seq: 0, data_base64: b64(10) }), /refused, piece not stored: 2 uploads.*UPLOAD_MAX_OPEN = 2/);
+  assert.equal(fs.readdirSync(ROOT).length, 2, "nothing created");
+  const more = await t.upload_chunk({ upload_id: a.upload_id, seq: 1, data_base64: b64(10) });
+  assert.equal(more.stored, true);
+  assert.equal(S.uploadStats(ROOT).refused, 1);
+});
+
+test("UPLOAD_MAX_TOTAL_MB: bytes over all uploads; re-sending a piece counts only once", async () => {
+  reset({ UPLOAD_MAX_TOTAL_MB: "50" });
+  const MB = 1048576;
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(30 * MB) });
+  await assert.rejects(t.upload_chunk({ seq: 0, data_base64: b64(25 * MB) }), /would be 55 MB.*UPLOAD_MAX_TOTAL_MB = 50/);
+  const again = await t.upload_chunk({ upload_id: a.upload_id, seq: 0, data_base64: b64(30 * MB, "b") });
+  assert.equal(again.stored, true, "replacing a piece does not double count");
+  const ok = await t.upload_chunk({ seq: 0, data_base64: b64(19 * MB) });
+  assert.equal(ok.stored, true);
+  assert.equal(A.readUpload(a.upload_id).length, 30 * MB);
+});
+
+test("UPLOAD_MIN_FREE_MB: refuse when the disk would get too full", () => {
+  reset({ UPLOAD_MIN_FREE_MB: "1000" });
+  const statfs = () => ({ bavail: 1500, bsize: 1048576 }); // 1500 MB free
+  assert.doesNotThrow(() => S.checkUploadPiece(ROOT, { isNew: true, addBytes: 100 * 1048576, statfs }));
+  assert.throws(() => S.checkUploadPiece(ROOT, { isNew: true, addBytes: 600 * 1048576, statfs }), /under 1000 MB free \(now 1500 MB/);
+});
+
+test("uploadStats reports the pool", async () => {
+  reset();
+  await t.upload_chunk({ seq: 0, data_base64: b64(100) });
+  const st = S.uploadStats(ROOT);
+  assert.equal(st.open, 1);
+  assert.equal(st.bytes, 100);
+  assert.equal(st.max_open, 50);
+  assert.ok(st.free_mb === null || st.free_mb > 0);
+});
