@@ -70,6 +70,59 @@ export async function adminCleanupTick(env) {
   await env.STATE.put("admin_cleanup", JSON.stringify(mark));
   return `error: GitHub answered ${status || "no response"}`;
 }
+// ---------- profile snapshots (TODO-6 #91) ----------
+// Every change of the permission profiles (admin page save / reset, PROFILES_CONFIG import) or of the runtime settings
+// is copied, versioned by git history, to the PRIVATE config repo (github-mcp-config: profiles/profiles.json +
+// profiles/settings.json). The Worker does not know that repo (its name lives only in GitHub as CONFIG_REPO), so it
+// starts the workflow "profiles - snapshot", which reads the state back through /admin/control {action:
+// "export_profiles"} with the runner key and commits it only when it changed. A KV mark "profiles_snapshot" keeps
+// the request until the dispatch succeeded; the cron trigger retries it. Many saves in a row = one pending run
+// (concurrency group in the workflow).
+export const SNAPSHOT_KEY = "profiles_snapshot";
+async function dispatchWorkflow(env, file) {
+  const repo = env.GH_REPO;
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return -1;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
+      method: "POST",
+      headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp", "content-type": "application/json" },
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main" }),
+      signal: AbortSignal.timeout(15000),
+    });
+    try { await r.body?.cancel(); } catch {}
+    return r.status;
+  } catch { return 0; }
+}
+export async function requestSnapshot(env, reason) {
+  // (PROFILE_SNAPSHOTS=off is handled by snapshotTick: the mark is dropped at once and "off" returned.)
+  const old = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
+  await env.STATE.put(SNAPSHOT_KEY, JSON.stringify({ at: new Date().toISOString(), reason: String(reason).slice(0, 120),
+    first_at: (old && old.first_at) || new Date().toISOString(), tries: 0 }));
+  return snapshotTick(env);
+}
+// Returns "none" | "off" | "dispatched" | "error: ..". Safe to call often (cron): does nothing without a mark.
+export async function snapshotTick(env) {
+  const mark = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
+  if (!mark) return "none";
+  if (String(env.PROFILE_SNAPSHOTS || "on").toLowerCase() === "off") { await env.STATE.delete(SNAPSHOT_KEY); return "off"; }
+  const status = await dispatchWorkflow(env, env.SNAPSHOT_WORKFLOW || "profiles-snapshot.yml");
+  if (status < 0) return "error: GH_REPO / MCP_GH_PAT not set";
+  if (status === 204 || status === 200) { await env.STATE.delete(SNAPSHOT_KEY); return "dispatched"; }
+  mark.tries = (Number(mark.tries) || 0) + 1;
+  mark.last_status = status;
+  if (mark.tries >= 288) { await env.STATE.delete(SNAPSHOT_KEY); return `error: gave up after ${mark.tries} tries (HTTP ${status})`; }
+  await env.STATE.put(SNAPSHOT_KEY, JSON.stringify(mark));
+  return `error: GitHub answered ${status || "no response"}`;
+}
+// What the snapshot workflow stores: the profiles exactly as kept in KV, and the settings VALUES (not their
+// timestamps, so a redeploy with unchanged variables does not make a new version).
+async function exportState(env) {
+  const profiles = await loadProfiles(env);
+  const settings = await env.STATE.get("settings", "json").catch(() => null);
+  return { profiles, settings: settings && settings.values ? settings.values : {} };
+}
+
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
 function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
 
@@ -159,7 +212,8 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     await saveProfiles(env, data);
     const s = await env.STATE.get("admin", "json");
     if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
-    return j({ ok: true, imported: ids.length });
+    const snapshot = await requestSnapshot(env, `PROFILES_CONFIG import (${ids.length})`);
+    return j({ ok: true, imported: ids.length, snapshot });
   }
   if (b.action === "settings") {
     // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
@@ -192,9 +246,17 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     if (onSettings) onSettings(doc);
     const s = await env.STATE.get("admin", "json");
     if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
-    return j({ ok: true, applied: out, updated_at: doc.updated_at });
+    // Only a real change is versioned (every deploy re-sends the same variables).
+    const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+    const changed = canon(out) !== canon(keep);
+    const snapshot = changed ? await requestSnapshot(env, `settings (${doc.source})`) : "unchanged";
+    return j({ ok: true, applied: out, updated_at: doc.updated_at, snapshot });
   }
-  return j({ error: "action must be enable, disable, import_profiles or settings" }, 400);
+  if (b.action === "export_profiles") {
+    // Read back by the snapshot workflow only (runner key). Never printed there.
+    return j({ ok: true, exported_at: new Date().toISOString(), ...(await exportState(env)) });
+  }
+  return j({ error: "action must be enable, disable, import_profiles, settings or export_profiles" }, 400);
 }
 
 export async function handleAdmin(request, env, path, deps) {
@@ -268,7 +330,8 @@ export async function handleAdmin(request, env, path, deps) {
     }
     await saveProfiles(env, data);
     await saveState(env, s);
-    return j({ ok: true, profile: b.reset ? null : data.connections[b.id] });
+    const snapshot = await requestSnapshot(env, b.reset ? "admin page: connection reset" : "admin page: connection saved");
+    return j({ ok: true, profile: b.reset ? null : data.connections[b.id], snapshot });
   }
 
   if (path === "/admin/api/timer" && request.method === "POST") {
