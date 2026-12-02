@@ -133,6 +133,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     write_branches: list(p.write_branches),
     deny_paths: list(p.deny_paths),
     api_rules: list(p.api_rules),
+    // tools/list for this connection: "full" / "compact" (#93); "" = server default (TOOL_LISTING).
+    listing: ["full", "compact"].includes(String(p.listing || "").toLowerCase()) ? String(p.listing).toLowerCase() : "",
     calls_per_minute: Number.isFinite(cpm) && cpm > 0 ? cpm : null,
   };
 }

@@ -11,10 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.5.7";
+export const VERSION = "0.5.8";
 import { handleAdmin, adminCleanupTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
+import { listingMode, compactList, searchTools, unwrapCall, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -285,7 +286,8 @@ const INSTRUCTIONS =
   "custom GitHub MCP: every official GitHub MCP tool (writes run directly, no forms) plus our own tools for exact " +
   "bytes, large files and the official server's gaps (read_file_any_size, write_binary, upload_chunk, commit_files, " +
   "append_text, list_files, read_blob, grep_repo, patch_text, copy_path, concat_parts, read_file_padded, ...). " +
-  "Call server_info to confirm this server answered. The runner sleeps when idle; an error starting with " +
+  "Call server_info to confirm this server answered. If a tool you need is not listed (compact listing), find it " +
+  "with github_tools and run it with github_call. The runner sleeps when idle; an error starting with " +
   "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 
@@ -324,7 +326,9 @@ async function handleMcp(request, env, ctx) {
   let msg;
   try { msg = JSON.parse(bodyText); } catch { return rpcError(null, -32700, "Parse error", 400); }
   if (Array.isArray(msg)) return rpcError(null, -32600, "Batch requests are not supported", 400);
-  const { id, method, params } = msg || {};
+  const { id, method } = msg || {};
+  let params = (msg || {}).params;
+  let bodyOut = bodyText;
   const protocol = request.headers.get("mcp-protocol-version");
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
@@ -344,6 +348,14 @@ async function handleMcp(request, env, ctx) {
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
   const tt = (text, isError) => reply({ content: [{ type: "text", text }], isError: !!isError });
   const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
+  // github_call (compact listing, #93): unwrapped here, so everything below (permissions, audit, forwarding,
+  // timeouts) sees the INNER tool exactly as if it had been called by its own name.
+  if (method === "tools/call" && params && params.name === GITHUB_CALL_TOOL.name) {
+    const u = unwrapCall(params);
+    if (u.error) return tt(`github_call: ${u.error}. Nothing was read or changed.`, true);
+    params = u.params;
+    bodyOut = JSON.stringify({ ...msg, params });
+  }
   const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
   if (method === "initialize") {
@@ -360,13 +372,20 @@ async function handleMcp(request, env, ctx) {
   if (method === "ping") return rpcResult(id, {});
   if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
   if (method === "prompts/list") return reply({ prompts: [] }, LIST_CACHE);
-  if (method === "tools/list") {
+  if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await env.STATE.get("tools", "json");
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (!cached) ctx.waitUntil(wake(env).catch(() => {}));
-    return reply({ tools: conn ? filterTools(conn.profile, tools) : tools }, LIST_CACHE);
+    const visible = conn ? filterTools(conn.profile, tools) : tools;
+    if (method === "tools/call") {
+      // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
+      if (!cached) return tt(STARTING_TEXT, true);
+      return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
+    }
+    const mode = listingMode(env, conn && conn.profile);
+    return reply({ tools: mode === "compact" ? compactList(visible) : visible }, LIST_CACHE);
   }
 
   if (method === "tools/call" && conn) {
@@ -411,7 +430,7 @@ async function handleMcp(request, env, ctx) {
   }
   let res, timedOut = false;
   try {
-    res = await forward(env, runner, bodyText, modern ? "2025-06-18" : protocol, auditExtra);
+    res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
   } catch (e) {
     res = null;
     timedOut = !!(e && (e.name === "TimeoutError" || e.name === "AbortError"));
@@ -532,7 +551,7 @@ async function handleHealth(request, env) {
     tools_cached: t && Array.isArray(t.tools) ? t.tools.length : 0,
     // Runtime settings (names + when/where from; values only for the non-sensitive switches).
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
-      default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS } : null,
+      default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env) } : null,
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off" },
   });
 }
@@ -541,7 +560,7 @@ async function handleHealth(request, env) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }

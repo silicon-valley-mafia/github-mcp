@@ -160,6 +160,19 @@ try {
   const gpa = gp && gp._auto_paging;
   check("github_api: all_pages whole pages + lean", !!(gpa && gpa.pages === 3 && Array.isArray(gp.data) && gp.data.length === 30 && gpa.next_page === 4 && !/https:\/\/api\.github\.com\//.test(JSON.stringify(gp.data))),
     `pages ${gpa && gpa.pages}, items ${gp && gp.data && gp.data.length}, next ${gpa && gpa.next_page}`);
+
+  // compact listing dispatchers (Worker 0.5.8, #93): work in every listing mode.
+  r = await post("tools/call", { name: "github_tools", arguments: { query: "workflow job logs" } }, L);
+  const gt = textJson(r);
+  check("listing: github_tools finds get_job_logs", !!(gt && Array.isArray(gt.tools) && gt.tools.some((t) => t.name === "get_job_logs")), `${gt && gt.total} hits`);
+  r = await post("tools/call", { name: "github_tools", arguments: { names: ["gh_run"] } }, L);
+  const gs = textJson(r);
+  check("listing: github_tools returns a full schema", !!(gs && gs.tools && gs.tools[0] && gs.tools[0].inputSchema && gs.tools[0].inputSchema.properties.args), "");
+  r = await post("tools/call", { name: "github_call", arguments: { name: "server_info", arguments: {} } }, L);
+  const gc = textJson(r);
+  check("listing: github_call runs the inner tool", !!(gc && gc.server === "custom-github-mcp"), gc ? gc.runner_version : apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github_call", arguments: { name: "github_call", arguments: {} } }, L);
+  check("listing: github_call refuses nesting", !!(r.body && r.body.result && r.body.result.isError && /^github_call: /.test(apiText(r))), apiText(r).slice(0, 80));
 } catch (e) {
   check("run", false, e && e.message);
 }

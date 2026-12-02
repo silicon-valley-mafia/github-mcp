@@ -170,6 +170,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
       PROFILES: (x) => ["", "on", "off"].includes(x),
       AUDIT: (x) => ["", "on", "off"].includes(x),
+      TOOL_LISTING: (x) => ["", "full", "compact"].includes(x),
       MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
     };
     const out = {};
@@ -180,6 +181,11 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       if (!rules[k](val)) return j({ error: `${k}: invalid value` }, 400);
       out[k] = val;
     }
+    // Keys the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING
+    // existed, must not wipe a newer setting); a key sent as "" is cleared.
+    const prev = await env.STATE.get("settings", "json").catch(() => null);
+    const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
+    for (const k of Object.keys(rules)) if (!(k in out) && k in keep) out[k] = keep[k];
     const doc = { values: out, updated_at: new Date().toISOString(), source: String(b.source || "workflow").slice(0, 80) };
     await env.STATE.put("settings", JSON.stringify(doc));
     if (onSettings) onSettings(doc);
@@ -308,7 +314,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
 <h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
-<table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>API rules</th><th>allow tools</th><th>deny tools</th><th>expires (ISO)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>API rules</th><th>listing</th><th>allow tools</th><th>deny tools</th><th>expires (ISO)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" style="width:7rem" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
 <input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
@@ -323,10 +329,10 @@ async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("l
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
-return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td>'+t("expires_at",p.expires_at??"")+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
+return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","full","compact"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td>'+t("expires_at",p.expires_at??"")+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("")}
 $("rows").addEventListener("click",async(ev)=>{const a=ev.target.dataset.a;if(!a)return;const tr=ev.target.closest("tr");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
-const body=a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),api_rules:csv(g("api_rules").value),allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:g("expires_at").value||null}};
+const body=a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),api_rules:csv(g("api_rules").value),listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:g("expires_at").value||null}};
 const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200)load();else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
