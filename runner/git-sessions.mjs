@@ -407,8 +407,11 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
     const step = async (args, what, t) => { const r = await git(s, args, t); if (r.code !== 0) throw fail(what, r); return r.stdout.trim(); };
     try {
       return await locked(s, async () => {
-        const cl = await git(null, ["clone", "--no-tags", "--filter=blob:none", "--no-checkout", "--", remoteUrl(to, tr), s.dir], 110000);
-        if (cl.code !== 0) throw fail(`cloning the target ${to}/${tr}`, cl);
+        // The SOURCE branch is fetched first and in full (every object local, so Git LFS can scan it), then the
+        // target's branches blob-less (only commits + trees are needed to compare / verify; nothing is checked out).
+        fs.mkdirSync(s.dir, { recursive: true });
+        await step(["init", "-q"], "preparing the workspace");
+        await step(["remote", "add", "origin", remoteUrl(to, tr)], "adding the target");
         const remote = same ? "origin" : "src";
         if (!same) await step(["remote", "add", "src", remoteUrl(so, sr)], "adding the source");
         const f = await git(s, ["fetch", "--no-tags", remote, `+refs/heads/${sb}:refs/mcp/source`], 110000);
@@ -416,6 +419,11 @@ export function makeGitSessions({ token, gh = null, env = process.env, root = pa
           if (/couldn't find remote ref|not our ref|no such ref/i.test(f.stderr)) refuse(`git_branch_transfer: branch "${sb}" not found in ${so}/${sr}`);
           throw fail(`fetching ${so}/${sr} ${sb}`, f);
         }
+        checkSize(s);
+        await step(["config", "remote.origin.promisor", "true"], "preparing the target fetch");
+        await step(["config", "remote.origin.partialclonefilter", "blob:none"], "preparing the target fetch");
+        const tf = await git(s, ["fetch", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/*:refs/remotes/origin/*"], 110000);
+        if (tf.code !== 0) throw fail(`fetching the target ${to}/${tr}`, tf);
         checkSize(s);
         const srcSha = await step(["rev-parse", "refs/mcp/source^{commit}"], "reading the source tip");
         const tv = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${tb}^{commit}`]);
