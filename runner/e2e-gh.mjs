@@ -52,6 +52,8 @@ const brief = (x) => ((x.j && `exit ${x.j.exit_code}: ${x.j.stderr || x.j.stdout
 try {
   await tool("wake_runner", {});
   const list = await rpc("tools/list", {});
+  // Prefix listing (#102) lists only a few tools: complete the catalogue (with schemas) through github_tools.
+  { const shown = list.result?.tools || []; let all = []; try { all = JSON.parse((await rpc("tools/call", { name: "github_tools", arguments: { limit: 200 } })).result.content[0].text).tools || []; } catch {} const miss = all.map((t) => t.name).filter((n) => !shown.some((s) => s.name === n)); for (let i = 0; i < miss.length; i += 20) { try { shown.push(...(JSON.parse((await rpc("tools/call", { name: "github_tools", arguments: { names: miss.slice(i, i + 20) } })).result.content[0].text).tools || [])); } catch {} } if (list.result) list.result.tools = shown; }
   const names = (list.result?.tools || []).map((t) => t.name);
   check("gh_run listed", names.includes("gh_run"), `${names.length} tools`);
   const info = json(await tool("server_info", {}));
