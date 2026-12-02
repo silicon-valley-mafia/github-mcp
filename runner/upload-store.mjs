@@ -28,7 +28,7 @@ export function uploadConfig(env = process.env) {
   return cfg;
 }
 
-const stats = { expired: 0, refused: 0, last_refusal: null, evicted_spent: 0 };
+const stats = { expired: 0, refused: 0, last_refusal: null, evicted_spent: 0, deleted: 0 };
 const MB = 1048576;
 const show = (v) => (v === Infinity ? "off" : v);
 
@@ -52,6 +52,32 @@ function entries(root) {
 export function markSpent(dir) { try { fs.writeFileSync(`${dir}.spent`, ""); } catch {} }
 export function unmarkSpent(dir) { try { fs.rmSync(`${dir}.spent`, { force: true }); } catch {} }
 function removeUpload(dir) { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(`${dir}.spent`, { force: true }); }
+
+// delete_upload tool: delete named uploads (ids) or every upload idle for at least idleMinutes. Finished, spent and
+// unfinished uploads alike - this is how a client clears an upload a failed run left behind without waiting for the
+// idle expiry or restarting the runner. Never throws for an unknown id (reported in not_found, so a retry is safe).
+export function deleteUploads(root, { ids = null, idleMinutes = null, now = Date.now() } = {}) {
+  const all = entries(root);
+  const byId = new Map(all.map((e) => [e.id, e]));
+  let pick; const notFound = [];
+  if (ids) {
+    pick = [];
+    for (const id of ids) { const e = byId.get(id); if (e) pick.push(e); else notFound.push(id); }
+  } else {
+    pick = all.filter((e) => now - e.last >= idleMinutes * 60000);
+  }
+  const deleted = []; let freed = 0;
+  for (const e of pick) {
+    try {
+      const pieces = fs.readdirSync(e.dir).filter((n) => /^\d{6}$/.test(n)).length;
+      removeUpload(e.dir);
+      deleted.push({ upload_id: e.id, bytes: e.bytes, pieces, spent: e.spent, idle_minutes: Math.floor((now - e.last) / 60000) });
+      freed += e.bytes;
+    } catch { notFound.push(e.id); }
+  }
+  stats.deleted += deleted.length;
+  return { deleted, not_found: notFound, freed_bytes: freed };
+}
 
 export function touchUpload(dir, now = Date.now()) {
   try { const t = new Date(now); fs.utimesSync(dir, t, t); } catch {}
@@ -116,10 +142,10 @@ export function uploadStats(root, env = process.env) {
   const all = entries(root);
   return {
     open: all.length, spent: all.filter((e) => e.spent).length, bytes: all.reduce((s, e) => s + e.bytes, 0), free_mb: freeMb(root),
-    expired: stats.expired, evicted_spent: stats.evicted_spent, refused: stats.refused, last_refusal: stats.last_refusal,
+    expired: stats.expired, evicted_spent: stats.evicted_spent, deleted: stats.deleted, refused: stats.refused, last_refusal: stats.last_refusal,
     idle_minutes: cfg.idleMs === Infinity ? "off" : Math.round(cfg.idleMs / 60000), max_open: show(cfg.maxOpen),
     max_total_mb: show(cfg.maxTotalMb), min_free_mb: cfg.minFreeMb,
     config_warnings: cfg.warnings,
   };
 }
-export function _resetUploadStats() { stats.expired = 0; stats.refused = 0; stats.last_refusal = null; stats.evicted_spent = 0; }
+export function _resetUploadStats() { stats.expired = 0; stats.refused = 0; stats.last_refusal = null; stats.evicted_spent = 0; stats.deleted = 0; }

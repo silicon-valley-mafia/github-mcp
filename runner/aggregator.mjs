@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { checkUploadPiece, touchUpload, markSpent, unmarkSpent } from "./upload-store.mjs";
+import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 const REST_BLOB_PARALLEL = 4;
 
@@ -317,11 +317,25 @@ export const CUSTOM_TOOLS = [
     description:
       "Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call " +
       "with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary or " +
-      "commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers).",
+      "commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.",
     inputSchema: S({
       upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
       data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),
     }, ["seq", "data_base64"]),
+  },
+  {
+    name: "delete_upload",
+    description:
+      "Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). Give upload_id or upload_ids " +
+      "(up to 100) to delete those, or idle_minutes to delete every upload not touched for that many minutes. Use it " +
+      "to clear an upload you abandoned (e.g. after a failed run) so it stops counting toward the runner's upload " +
+      "limits. Unknown ids are listed in not_found, so repeating the call is safe. Uploads already used by a commit " +
+      "are cleared automatically when room is needed; you don't have to delete those.",
+    inputSchema: S({
+      upload_id: str("One upload to delete"),
+      upload_ids: { type: "array", items: { type: "string" }, maxItems: 100, description: "Several uploads to delete" },
+      idle_minutes: num("Delete every upload idle at least this many minutes (1 or more)"),
+    }, []),
   },
   {
     name: "commit_files",
@@ -434,6 +448,25 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       unmarkSpent(dir);
       const names = fs.readdirSync(dir).sort();
       return { stored: true, upload_id: id, seq, chunk_bytes: bytes.length, chunk_sha256: sha256(bytes), pieces: names.length, total_bytes: total };
+    },
+
+    async delete_upload(a) {
+      const ids = [...(a.upload_id ? [a.upload_id] : []), ...(Array.isArray(a.upload_ids) ? a.upload_ids : [])];
+      const hasIdle = a.idle_minutes !== undefined && a.idle_minutes !== null && a.idle_minutes !== "";
+      if (ids.length && hasIdle) throw new Error("give upload_id / upload_ids OR idle_minutes, not both");
+      if (!ids.length && !hasIdle) throw new Error("give upload_id, upload_ids or idle_minutes");
+      if (ids.length > 100) throw new Error("at most 100 upload ids per call");
+      let r;
+      if (ids.length) {
+        for (const id of ids) uploadDir(id); // validates the id format
+        r = deleteUploads(UPLOAD_DIR, { ids: [...new Set(ids)] });
+      } else {
+        const m = Number(a.idle_minutes);
+        if (!Number.isFinite(m) || m < 1) throw new Error("idle_minutes must be a number of at least 1");
+        r = deleteUploads(UPLOAD_DIR, { idleMinutes: m });
+      }
+      const u = uploadStats(UPLOAD_DIR);
+      return { ...r, uploads_now: { open: u.open, spent: u.spent, bytes: u.bytes, max_open: u.max_open, max_total_mb: u.max_total_mb } };
     },
 
     async commit_files(a) {
