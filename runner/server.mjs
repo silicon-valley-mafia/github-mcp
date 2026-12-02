@@ -23,7 +23,7 @@ import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 
-export const SERVER_VERSION = "0.14.0";
+export const SERVER_VERSION = "0.15.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);

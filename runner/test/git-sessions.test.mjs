@@ -10,8 +10,10 @@ const ENV = { ALLOWED_OWNERS: "me", PATH: process.env.PATH };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "gs-"));
 
 // ---------- pure checks (run everywhere) ----------
-test("tool schemas: five tools, push needs owner/repo/branch", () => {
-  assert.deepEqual(GIT_TOOLS.map((t) => t.name), ["git_session_open", "git_session_write", "git_run", "git_push", "git_session_close"]);
+test("tool schemas: six tools, push needs owner/repo/branch", () => {
+  assert.deepEqual(GIT_TOOLS.map((t) => t.name), ["git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer"]);
+  assert.deepEqual(GIT_TOOLS[5].inputSchema.required, ["source_repo", "source_branch", "owner", "repo"]);
+  assert.ok(GIT_TOOLS[0].inputSchema.properties.extra_sources);
   assert.deepEqual(GIT_TOOLS[3].inputSchema.required, ["session_id", "owner", "repo", "branch"]);
   assert.ok(!RUN_ALLOWED.has("push") && !RUN_ALLOWED.has("config") && !RUN_ALLOWED.has("remote") && !RUN_ALLOWED.has("submodule"));
 });
@@ -202,5 +204,150 @@ test("write through a symlinked folder that leaves the work tree is refused", as
   await assert.rejects(g.tools.git_session_write({ session_id, files: [{ path: "link/x.txt", text: "x" }] }), /leaves the work tree/);
   assert.equal(fs.existsSync(path.join(outside, "x.txt")), false);
   await g.tools.git_session_write({ session_id, files: [{ path: "ok/x.txt", text: "x" }] });
+  g.closeAll();
+});
+
+// ---------- git_branch_transfer + extra_sources (TODO-6 #100) ----------
+test("git_branch_transfer: refusals before any git command", async () => {
+  const log = [];
+  const gh = async () => ({ data: { default_branch: "main" } });
+  const g = makeGitSessions({ token: "t0k3n-0000000", gh, env: ENV, root: tmp(), exec: fakeExec(log) });
+  const T = g.tools.git_branch_transfer;
+  const base = { source_repo: "s", source_branch: "feat", owner: "me", repo: "t" };
+  await assert.rejects(T({ ...base, owner: "stranger" }), /not allowed/);
+  await assert.rejects(T({ ...base, source_owner: "stranger" }), /not allowed/);
+  await assert.rejects(T({ ...base, repo: "../x" }), /bad owner or repo/);
+  await assert.rejects(T({ ...base, mode: "force" }), /mode must be/);
+  await assert.rejects(T({ ...base, source_branch: "-x" }), /bad source_branch/);
+  await assert.rejects(T({ ...base, branch: "a..b" }), /bad branch/);
+  await assert.rejects(T({ ...base, source_repo: "t" }), /same branch/);
+  await assert.rejects(T({ ...base, source_branch: "main", delete_source: true }), /default branch/);
+  await assert.rejects(T({ ...base, lfs: "yes" }), /lfs must be/);
+  await assert.rejects(T({ ...base, mode: "snapshot", message: "" }), /message/);
+  assert.equal(log.length, 0, "refused before any git command");
+  const g2 = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root: tmp(), exec: fakeExec(log) });
+  await assert.rejects(g2.tools.git_branch_transfer({ ...base, delete_source: true }), /needs the GitHub API/);
+  g.closeAll(); g2.closeAll();
+});
+
+test("git_session_open extra_sources: checks + read-only remotes src1..", async () => {
+  const log = [];
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root: tmp(), exec: fakeExec(log) });
+  const O = g.tools.git_session_open;
+  await assert.rejects(O({ owner: "me", repo: "r", extra_sources: [{ owner: "stranger", repo: "x" }] }), /not allowed/);
+  await assert.rejects(O({ owner: "me", repo: "r", extra_sources: [{ owner: "me", repo: "R" }] }), /listed twice/);
+  await assert.rejects(O({ owner: "me", repo: "r", extra_sources: [{ owner: "me", repo: "a" }, { owner: "me", repo: "a" }] }), /listed twice/);
+  await assert.rejects(O({ owner: "me", repo: "r", extra_sources: [1, 2, 3, 4, 5, 6].map((i) => ({ owner: "me", repo: `a${i}` })) }), /at most 5/);
+  await assert.rejects(O({ owner: "me", repo: "r", extra_sources: [{ owner: "me", repo: ".." }] }), /bad owner or repo/);
+  assert.equal(log.length, 0);
+  const s = await O({ owner: "me", repo: "r", extra_sources: [{ owner: "me", repo: "a" }, { owner: "me", repo: "b" }] });
+  assert.deepEqual(s.sources.map((x) => x.remote), ["src1", "src2"]);
+  const adds = log.filter((c) => c.args.includes("remote")).map((c) => c.args.slice(c.args.indexOf("remote")));
+  assert.deepEqual(adds, [["remote", "add", "src1", "https://github.com/me/a.git"], ["remote", "add", "src2", "https://github.com/me/b.git"]]);
+  assert.equal(checkRunArgs(["fetch", "src1", "dev"]), null);
+  assert.equal(checkRunArgs(["lfs", "fetch", "src1", "src1/dev"]), null);
+  assert.match(String(checkRunArgs(["lfs", "push", "src1"])), /lfs push/);
+  assert.match(String(checkRunArgs(["remote", "add", "x", "y"])), /not allowed/);
+  g.closeAll();
+});
+
+function fixture2() {
+  const dir = tmp();
+  const mk = (name) => { const b = path.join(dir, "me", `${name}.git`); fs.mkdirSync(path.dirname(b), { recursive: true }); G(dir, "init", "--bare", b); return b; };
+  const tgt = mk("t"), src = mk("s");
+  const seed = path.join(dir, "seed");
+  G(dir, "init", seed);
+  fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "first");
+  G(seed, "push", src, "main");
+  G(seed, "checkout", "-b", "feat");
+  fs.writeFileSync(path.join(seed, "run.sh"), "#!/bin/sh\necho hi\n");
+  fs.chmodSync(path.join(seed, "run.sh"), 0o755);
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "exec");
+  fs.writeFileSync(path.join(seed, "b.txt"), "two\n");
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "second");
+  G(seed, "push", src, "feat", "feat:refs/heads/feat2");
+  G(seed, "checkout", "-b", "other", "main");
+  fs.writeFileSync(path.join(seed, "c.txt"), "other\n");
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "other");
+  G(seed, "push", src, "other");
+  G(seed, "checkout", "-b", "wf", "main");
+  fs.mkdirSync(path.join(seed, ".github", "workflows"), { recursive: true });
+  fs.writeFileSync(path.join(seed, ".github", "workflows", "x.yml"), "on: push\n");
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "wf");
+  G(seed, "push", src, "wf");
+  const gh = async () => ({ data: { default_branch: "main" } });
+  const g = makeGitSessions({ token: "t0k3n-0000000", gh, env: { ...ENV, GIT_ALLOW_PROTOCOL_TEST: "file" }, root: path.join(dir, "sessions"),
+    remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
+  const T = (git, ...a) => G(dir, "--git-dir", git, ...a);
+  return { dir, tgt, src, g, T };
+}
+
+test("real git: branch transfer - history (same SHAs, exec bit), idempotent, snapshot, diverged refused, move", { skip: !hasGit && "git not installed" }, async () => {
+  const { tgt, src, g, T } = fixture2();
+  const X = g.tools.git_branch_transfer;
+  const base = { source_repo: "s", source_branch: "feat", owner: "me", repo: "t" };
+
+  const r1 = await X(base);
+  assert.equal(r1.transferred, true);
+  assert.equal(r1.verified, true);
+  assert.equal(r1.commits_pushed, 3);
+  assert.equal(r1.target.previous, null);
+  assert.equal(T(tgt, "rev-parse", "feat"), T(src, "rev-parse", "feat"));
+  assert.equal(T(tgt, "log", "--format=%H %an %ad %s", "feat"), T(src, "log", "--format=%H %an %ad %s", "feat"), "identical history");
+  assert.match(T(tgt, "ls-tree", "feat", "run.sh"), /^100755 /);
+
+  const r2 = await X(base);
+  assert.equal(r2.transferred, false, "second call: nothing to do");
+
+  const s1 = await X({ ...base, branch: "snap", mode: "snapshot" });
+  assert.equal(s1.commits_pushed, 1);
+  assert.equal(T(tgt, "rev-parse", "snap^{tree}"), T(src, "rev-parse", "feat^{tree}"), "same files");
+  assert.equal(T(tgt, "rev-list", "--parents", "-1", "snap").split(" ").length, 1, "root commit");
+  assert.match(T(tgt, "log", "-1", "--format=%s", "snap"), /^Snapshot of me\/s feat /);
+  const s2 = await X({ ...base, source_branch: "feat2", branch: "snap", mode: "snapshot" });
+  assert.equal(s2.transferred, false, "same tree: nothing to do");
+
+  await assert.rejects(X({ ...base, source_branch: "other", branch: "feat" }), /never rewrites/);
+  assert.equal(T(tgt, "rev-parse", "feat"), r1.target.commit, "target untouched");
+  const s3 = await X({ ...base, source_branch: "other", branch: "feat", mode: "snapshot", message: "take other" });
+  assert.equal(T(tgt, "rev-parse", "feat^"), r1.target.commit, "snapshot goes on top");
+  assert.equal(T(tgt, "rev-parse", "feat^{tree}"), T(src, "rev-parse", "other^{tree}"));
+  assert.equal(s3.target.previous, r1.target.commit);
+
+  await assert.rejects(X({ ...base, source_branch: "wf", branch: "wf" }), /workflow files are off limits/);
+  await assert.rejects(X({ ...base, source_branch: "wf", branch: "wf2", mode: "snapshot" }), /workflow files are off limits/);
+  assert.throws(() => T(tgt, "rev-parse", "--verify", "wf"));
+  await assert.rejects(X({ ...base, source_branch: "nope" }), /not found/);
+
+  const featSha = T(src, "rev-parse", "feat2");
+  const m = await X({ ...base, source_branch: "feat2", branch: "moved", delete_source: true });
+  assert.equal(m.source_deleted, true);
+  assert.equal(T(tgt, "rev-parse", "moved"), featSha);
+  assert.throws(() => T(src, "rev-parse", "--verify", "refs/heads/feat2"), "source branch deleted");
+  await assert.rejects(X({ ...base, source_branch: "main", delete_source: true }), /default branch/);
+  assert.equal(g.stats().open, 0, "transfer workspaces are removed");
+
+  // same repository: rename a branch (move)
+  const ren = await X({ source_owner: "me", source_repo: "t", source_branch: "moved", owner: "me", repo: "t", branch: "renamed", delete_source: true });
+  assert.equal(ren.source_deleted, true);
+  assert.equal(T(tgt, "rev-parse", "renamed"), featSha);
+  assert.throws(() => T(tgt, "rev-parse", "--verify", "refs/heads/moved"));
+  g.closeAll();
+});
+
+test("real git: session with extra_sources fetches another repository and pushes its history", { skip: !hasGit && "git not installed" }, async () => {
+  const { tgt, src, g, T } = fixture2();
+  const { session_id, sources } = await g.tools.git_session_open({ owner: "me", repo: "t", extra_sources: [{ owner: "me", repo: "s" }] });
+  assert.equal(sources[0].remote, "src1");
+  let r = await g.tools.git_run({ session_id, args: ["fetch", "src1", "other"] }); assert.equal(r.exit_code, 0, r.stderr);
+  r = await g.tools.git_run({ session_id, args: ["checkout", "-b", "via", "src1/other"] }); assert.equal(r.exit_code, 0, r.stderr);
+  const p = await g.tools.git_push({ session_id, owner: "me", repo: "t", branch: "via" });
+  assert.equal(p.commit, T(src, "rev-parse", "other"));
+  assert.equal(T(tgt, "rev-parse", "via"), T(src, "rev-parse", "other"));
+  await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "s", branch: "x" }), /this session is me\/t/);
+  r = await g.tools.git_run({ session_id, args: ["fetch", "src1", "wf"] }); assert.equal(r.exit_code, 0, r.stderr);
+  r = await g.tools.git_run({ session_id, args: ["checkout", "-b", "wfx", "src1/wf"] }); assert.equal(r.exit_code, 0, r.stderr);
+  await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "t", branch: "wfx" }), /workflow files are off limits/);
   g.closeAll();
 });

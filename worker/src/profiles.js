@@ -21,6 +21,7 @@ const EXPLICIT = {
   // git sessions (runner/git-sessions.mjs): only git_push changes GitHub; the rest work in a private local clone.
   git_session_open: "read", git_session_write: "read", git_run: "read", git_session_close: "read",
   git_push: "write", // force_with_lease:true is upgraded to destructive by effectOf()
+  git_branch_transfer: "write", // delete_source:true (a move) is upgraded to destructive by effectOf()
   // official tools whose names don't follow the patterns below
   issue_read: "read", pull_request_read: "read", actions_get: "read", actions_list: "read", get_job_logs: "read",
   projects_get: "read", projects_list: "read", custom_properties_read: "read", repository_ruleset_read: "read",
@@ -95,6 +96,7 @@ export function effectOf(tool, args = {}) {
   const base = baseEffect(tool);
   if (tool === "update_ref" && args.force) return "destructive";
   if (tool === "git_push" && args.force_with_lease) return "destructive";
+  if (tool === "git_branch_transfer" && args.delete_source) return "destructive"; // deletes the source branch
   if (tool === "actions_cleanup") return args.dry_run === false ? "destructive" : "read";
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
@@ -177,13 +179,16 @@ export function reposOf(tool, args) {
   add(args.owner, args.repo);
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
   if (tool === "download_folder" && args.save_to && typeof args.save_to === "object") add(args.save_to.owner, args.save_to.repo);
+  // git sessions may read other repositories (remotes src1..); every one must be on the connection's repo list.
+  if (tool === "git_session_open" && Array.isArray(args.extra_sources)) for (const x of args.extra_sources) add(x && x.owner, x && x.repo);
   if (tool === "create_repository" || tool === "create_repository_using_template") add(args.organization || args.owner, args.name);
   return out;
 }
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
 const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
-  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder"]);
+  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder",
+  "git_branch_transfer"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.
 export function toolVisible(profile, tool) {
@@ -238,15 +243,18 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   if (ghc && effect !== "read" && p.write_branches.length) {
     return no("branch_not_allowed", "This connection may write only to listed branches, and a gh_run write (releases, secrets, merges...) cannot be tied to one branch (admin page → write branches).");
   }
-  if (tool === "git_push") {
+  if (tool === "git_push" || tool === "git_branch_transfer") {
     // A push carries whole commits: their paths can't be checked here, and tags are not branches.
-    if (p.deny_paths.length) return no("path_denied", "This connection has protected paths, and git_push can't be checked file by file; use the file tools (admin page → protected paths).");
+    if (p.deny_paths.length) return no("path_denied", `This connection has protected paths, and ${tool} can't be checked file by file; use the file tools (admin page → protected paths).`);
     if (p.write_branches.length && Array.isArray(args.tags) && args.tags.length) return no("branch_not_allowed", "This connection may write only to listed branches; pushing tags is not allowed for it (admin page → write branches).");
   }
   if (effect !== "read") {
     if (p.write_branches.length) {
       // download_folder writes only to save_to (its own ref is the READ ref)
-      const names = (tool === "download_folder" ? [args.save_to && args.save_to.branch] : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
+      // git_branch_transfer writes the target branch (default: source_branch) and, as a move, deletes source_branch
+      const names = (tool === "download_folder" ? [args.save_to && args.save_to.branch]
+        : tool === "git_branch_transfer" ? [args.branch || args.source_branch, args.delete_source ? args.source_branch : null]
+        : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
         .map((v) => v.replace(/^(refs\/)?heads\//, ""));
       if (tool === "merge_pull_request") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
       if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
