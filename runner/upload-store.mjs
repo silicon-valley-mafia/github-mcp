@@ -11,6 +11,11 @@
 // A refused piece is NOT stored and the error says which limit and how to proceed; nothing else is touched.
 // An invalid value falls back to the default and is listed in server_info -> uploads.config_warnings.
 // Unfinished uploads are lost when the runner stops (it is a throwaway VM) - documented, not changeable.
+// Spent uploads (#79 part 7, live 2026-12-02: committed uploads kept counting toward UPLOAD_MAX_OPEN until they idled
+// out, so a second load run was refused at 50): after a successful write_binary / commit_files the upload is marked
+// spent (marker file <root>/<id>.spent, outside the piece folder). It stays usable (a commit can be repeated), but when
+// a new piece would cross UPLOAD_MAX_OPEN or UPLOAD_MAX_TOTAL_MB, spent uploads are deleted first, oldest first.
+// Writing a new piece to a spent upload makes it unspent again.
 import fs from "node:fs";
 import path from "node:path";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
@@ -23,7 +28,7 @@ export function uploadConfig(env = process.env) {
   return cfg;
 }
 
-const stats = { expired: 0, refused: 0, last_refusal: null };
+const stats = { expired: 0, refused: 0, last_refusal: null, evicted_spent: 0 };
 const MB = 1048576;
 const show = (v) => (v === Infinity ? "off" : v);
 
@@ -39,10 +44,14 @@ function entries(root) {
     if (!st.isDirectory()) continue;
     let bytes = 0;
     try { for (const f of fs.readdirSync(dir)) { try { bytes += fs.statSync(path.join(dir, f)).size; } catch {} } } catch {}
-    out.push({ id: n, dir, bytes, last: st.mtimeMs });
+    out.push({ id: n, dir, bytes, last: st.mtimeMs, spent: fs.existsSync(`${dir}.spent`) });
   }
   return out;
 }
+
+export function markSpent(dir) { try { fs.writeFileSync(`${dir}.spent`, ""); } catch {} }
+export function unmarkSpent(dir) { try { fs.rmSync(`${dir}.spent`, { force: true }); } catch {} }
+function removeUpload(dir) { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(`${dir}.spent`, { force: true }); }
 
 export function touchUpload(dir, now = Date.now()) {
   try { const t = new Date(now); fs.utimesSync(dir, t, t); } catch {}
@@ -51,11 +60,13 @@ export function touchUpload(dir, now = Date.now()) {
 // Deletes uploads idle longer than idleMs (never when UPLOAD_IDLE_MS=off). Returns how many were deleted.
 export function sweepUploads(root, { env = process.env, now = Date.now() } = {}) {
   const cfg = uploadConfig(env);
+  // markers whose upload is gone
+  try { for (const f of fs.readdirSync(root)) { const m = /^([a-f0-9]{16,64})\.spent$/.exec(f); if (m && !fs.existsSync(path.join(root, m[1]))) fs.rmSync(path.join(root, f), { force: true }); } } catch {}
   if (cfg.idleMs === Infinity) return 0;
   let n = 0;
   for (const e of entries(root)) {
     if (now - e.last > cfg.idleMs) {
-      try { fs.rmSync(e.dir, { recursive: true, force: true }); n++; } catch {}
+      try { removeUpload(e.dir); n++; } catch {}
     }
   }
   stats.expired += n;
@@ -74,7 +85,16 @@ export function freeMb(root, statfs = fs.statfsSync) {
 export function checkUploadPiece(root, { id, isNew, addBytes, replacesBytes = 0, env = process.env, now = Date.now(), statfs } = {}) {
   sweepUploads(root, { env, now });
   const cfg = uploadConfig(env);
-  const all = entries(root);
+  let all = entries(root);
+  // Make room by deleting spent uploads (oldest first, never the one being written) before refusing anything.
+  const over = (list) => (isNew && list.length >= cfg.maxOpen) || list.reduce((s, e) => s + e.bytes, 0) - replacesBytes + addBytes > cfg.maxTotalMb * MB;
+  if (over(all)) {
+    for (const e of all.filter((x) => x.spent && x.id !== id).sort((x, y) => x.last - y.last)) {
+      try { removeUpload(e.dir); stats.evicted_spent++; } catch { continue; }
+      all = all.filter((x) => x !== e);
+      if (!over(all)) break;
+    }
+  }
   const refuse = (why) => {
     stats.refused++;
     stats.last_refusal = new Date(now).toISOString();
@@ -95,11 +115,11 @@ export function uploadStats(root, env = process.env) {
   const cfg = uploadConfig(env);
   const all = entries(root);
   return {
-    open: all.length, bytes: all.reduce((s, e) => s + e.bytes, 0), free_mb: freeMb(root),
-    expired: stats.expired, refused: stats.refused, last_refusal: stats.last_refusal,
+    open: all.length, spent: all.filter((e) => e.spent).length, bytes: all.reduce((s, e) => s + e.bytes, 0), free_mb: freeMb(root),
+    expired: stats.expired, evicted_spent: stats.evicted_spent, refused: stats.refused, last_refusal: stats.last_refusal,
     idle_minutes: cfg.idleMs === Infinity ? "off" : Math.round(cfg.idleMs / 60000), max_open: show(cfg.maxOpen),
     max_total_mb: show(cfg.maxTotalMb), min_free_mb: cfg.minFreeMb,
     config_warnings: cfg.warnings,
   };
 }
-export function _resetUploadStats() { stats.expired = 0; stats.refused = 0; stats.last_refusal = null; }
+export function _resetUploadStats() { stats.expired = 0; stats.refused = 0; stats.last_refusal = null; stats.evicted_spent = 0; }

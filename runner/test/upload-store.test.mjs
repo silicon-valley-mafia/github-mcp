@@ -80,3 +80,80 @@ test("uploadStats reports the pool", async () => {
   assert.equal(st.max_open, 50);
   assert.ok(st.free_mb === null || st.free_mb > 0);
 });
+
+// ---- #79 part 7 (live 2026-12-02): committed uploads no longer block new ones ----
+function commitGh() {
+  return async (method, url, body) => {
+    if (url.includes("/git/ref/heads/")) return { status: 200, data: { object: { sha: "h" } } };
+    if (url.includes("/git/commits/") && method === "GET") return { status: 200, data: { tree: { sha: "t" } } };
+    if (url.endsWith("/git/blobs")) { const b = Buffer.from(body.content, "base64"); return { status: 201, data: { sha: (await import("node:crypto")).createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${b.length}\0`), b])).digest("hex") } }; }
+    if (url.endsWith("/git/trees")) return { status: 201, data: { sha: "t2" } };
+    if (url.endsWith("/git/commits")) return { status: 201, data: { sha: "c" } };
+    if (method === "PATCH") return { status: 200, data: {} };
+    throw new Error(`unexpected ${method} ${url}`);
+  };
+}
+
+test("commit_files marks its uploads spent; they stay readable", async () => {
+  reset();
+  const tc = A.makeTools({ gh: commitGh() });
+  const u = await tc.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const prev = process.env.ALLOWED_OWNERS;
+  process.env.ALLOWED_OWNERS = "o";
+  try { await tc.commit_files({ owner: "o", repo: "r", branch: "main", message: "m", files: [{ path: "x.bin", upload_id: u.upload_id }] }); }
+  finally { if (prev === undefined) delete process.env.ALLOWED_OWNERS; else process.env.ALLOWED_OWNERS = prev; }
+  assert.equal(fs.existsSync(path.join(ROOT, `${u.upload_id}.spent`)), true);
+  assert.equal(A.readUpload(u.upload_id).length, 10, "still usable for a repeated commit");
+  assert.equal(S.uploadStats(ROOT).spent, 1);
+});
+
+test("at UPLOAD_MAX_OPEN a new upload deletes the OLDEST spent upload instead of being refused", async () => {
+  reset({ UPLOAD_MAX_OPEN: "3" });
+  const a = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const b = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  const c = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  S.markSpent(path.join(ROOT, b.upload_id));
+  S.markSpent(path.join(ROOT, c.upload_id));
+  const old = Date.now() - 60000;
+  fs.utimesSync(path.join(ROOT, c.upload_id), new Date(old), new Date(old)); // c is the older spent one
+  const d = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  assert.equal(d.stored, true);
+  assert.equal(fs.existsSync(path.join(ROOT, c.upload_id)), false, "oldest spent deleted");
+  assert.equal(fs.existsSync(path.join(ROOT, `${c.upload_id}.spent`)), false, "its marker too");
+  assert.equal(fs.existsSync(path.join(ROOT, b.upload_id)), true, "only as many as needed");
+  assert.equal(fs.existsSync(path.join(ROOT, a.upload_id)), true, "unfinished upload never deleted");
+  assert.equal(S.uploadStats(ROOT).evicted_spent, 1);
+});
+
+test("no spent uploads -> still refused as before; unfinished uploads are never evicted", async () => {
+  reset({ UPLOAD_MAX_OPEN: "2" });
+  await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  await assert.rejects(t.upload_chunk({ seq: 0, data_base64: b64(10) }), /UPLOAD_MAX_OPEN = 2/);
+});
+
+test("UPLOAD_MAX_TOTAL_MB: spent uploads are deleted to make room for bytes too", async () => {
+  reset({ UPLOAD_MAX_TOTAL_MB: "50" });
+  const big = await t.upload_chunk({ seq: 0, data_base64: Buffer.alloc(30 * 1048576, 1).toString("base64") });
+  S.markSpent(path.join(ROOT, big.upload_id));
+  const n = await t.upload_chunk({ seq: 0, data_base64: Buffer.alloc(30 * 1048576, 2).toString("base64") });
+  assert.equal(n.stored, true);
+  assert.equal(fs.existsSync(path.join(ROOT, big.upload_id)), false);
+});
+
+test("writing a new piece to a spent upload makes it unspent (and it is never evicted for itself)", async () => {
+  reset({ UPLOAD_MAX_OPEN: "1" });
+  const u = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
+  S.markSpent(path.join(ROOT, u.upload_id));
+  await t.upload_chunk({ upload_id: u.upload_id, seq: 1, data_base64: b64(10) });
+  assert.equal(fs.existsSync(path.join(ROOT, `${u.upload_id}.spent`)), false);
+  assert.equal(A.readUpload(u.upload_id).length, 20);
+  await assert.rejects(t.upload_chunk({ seq: 0, data_base64: b64(10) }), /UPLOAD_MAX_OPEN = 1/, "no longer spent -> protected");
+});
+
+test("sweep removes markers whose upload is gone", () => {
+  reset();
+  fs.writeFileSync(path.join(ROOT, `${"ab".repeat(16)}.spent`), "");
+  S.sweepUploads(ROOT);
+  assert.equal(fs.readdirSync(ROOT).length, 0);
+});

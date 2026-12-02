@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { checkUploadPiece, touchUpload } from "./upload-store.mjs";
+import { checkUploadPiece, touchUpload, markSpent, unmarkSpent } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 
 export const VERSION = "0.2.1";
@@ -387,6 +387,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         return { written: false, reason: "sha256 mismatch, nothing written", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
       }
       const r = await commitChanges(gh, { owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, build: async () => [{ path: a.path, bytes }] });
+      if (a.upload_id) markSpent(uploadDir(a.upload_id)); // #79: may be deleted first when room is needed
       return {
         written: true, commit: r.commit, branch: a.branch, path: a.path, bytes: bytes.length, sha256: h,
         sha256_match: a.expected_sha256 ? true : null, git_blob_sha: r.files[a.path].blob_sha, attempts: r.attempts,
@@ -416,6 +417,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(piece, bytes);
       touchUpload(dir);
+      unmarkSpent(dir);
       const names = fs.readdirSync(dir).sort();
       return { stored: true, upload_id: id, seq, chunk_bytes: bytes.length, chunk_sha256: sha256(bytes), pieces: names.length, total_bytes: total };
     },
@@ -435,6 +437,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const r = await commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files,
       });
+      for (const f of a.files) if (f && f.upload_id && !f.delete) markSpent(uploadDir(f.upload_id)); // #79
       return {
         written: !r.nothing_to_do, commit: r.commit, parent: r.parent, branch: a.branch, files: r.files,
         deleted: r.deleted, not_found: r.not_found, attempts: r.attempts,
