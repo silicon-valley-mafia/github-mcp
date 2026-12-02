@@ -132,6 +132,7 @@ test("pure helpers", () => {
   assert.equal(layoutOf({ RUNNER_LAYOUT: "SPLIT" }), "split");
   assert.equal(layoutOf({ RUNNER_LAYOUT: "two" }), "single");
   assert.equal(roleFor({ RUNNER_LAYOUT: "split" }, "git_push"), "b");
+  assert.equal(roleFor({ RUNNER_LAYOUT: "split" }, "git_branch_transfer"), "b");
   assert.equal(roleFor({ RUNNER_LAYOUT: "split" }, "commit_files"), "a");
   assert.equal(roleFor({}, "git_push"), "a");
 });
