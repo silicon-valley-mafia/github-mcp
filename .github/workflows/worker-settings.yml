@@ -1,6 +1,6 @@
 name: "custom GitHub MCP - Worker settings"
-# Applies the repository variables DEFAULT_TIER, PROFILES, AUDIT and MCP_ALLOWED_ORIGINS to the running Worker within
-# ~30 s, WITHOUT a redeploy (docs/OWNER-SETUP.md section 3). Empty / unset variable = built-in default.
+# Applies the repository variables DEFAULT_TIER, PROFILES, AUDIT, MCP_ALLOWED_ORIGINS and TOOL_LISTING to the running
+# Worker within ~30 s, WITHOUT a redeploy (docs/OWNER-SETUP.md section 3). Empty / unset variable = built-in default.
 # Every deploy does the same, so the two never disagree. The log shows the values (MCP_ALLOWED_ORIGINS only as set /
 # empty), never a secret or the Worker address.
 on:
@@ -38,9 +38,10 @@ jobs:
           PROFILES: ${{ vars.PROFILES }}
           AUDIT: ${{ vars.AUDIT }}
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
+          TOOL_LISTING: ${{ vars.TOOL_LISTING }}
         run: |
-          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" \
-            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o}}' > set.json
+          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" --arg l "$TOOL_LISTING" \
+            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o, TOOL_LISTING: $l}}' > set.json
           r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)
           rm -f set.json
           echo "$r" | jq '{ok, error, updated_at, applied: (.applied // {} | with_entries(if .key == "MCP_ALLOWED_ORIGINS" then .value |= (if . == "" then "" else "[set]" end) else . end))}'
