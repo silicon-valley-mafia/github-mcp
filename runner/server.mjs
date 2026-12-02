@@ -7,6 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
+import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
@@ -30,7 +31,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.20.0";
+export const SERVER_VERSION = "0.21.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -262,6 +263,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
   const tokenNow = () => pool.current();
   const gh = makeGh(token, (url, init) => pool.fetch(url, init));
+  // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
+  setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.

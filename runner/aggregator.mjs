@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload } from "./upload-store.mjs";
+import { GIT_BLOB_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 
 export const VERSION = "0.2.1";
 const API = "https://api.github.com";
@@ -117,6 +118,17 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
   let lastErr;
+  // Big files go through git (big-blobs.mjs): pushed once per call to a throwaway ref, which is deleted at the end.
+  const carried = new Set(); // git blob shas already on GitHub through a carrier ref
+  const carriers = [];
+  const viaGit = async (bufs) => {
+    const p = bigBlobPusher();
+    if (!p) throw new Error("file too large for GitHub's REST blob API and no git pusher is set up");
+    const c = await p({ owner, repo, blobs: bufs });
+    carriers.push(c);
+    for (const b of bufs) carried.add(gitBlobSha(b));
+  };
+  try {
   for (let i = 0; i < attempts; i++) {
     const ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`);
     const head = ref.data.object.sha;
@@ -129,6 +141,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     const blobs = {};
     const deleted = [];
     const notFound = [];
+    const big = files.filter((f) => !f.delete && f.bytes && f.bytes.length >= GIT_BLOB_MIN_BYTES && f.bytes.length <= MAX_FILE && !carried.has(gitBlobSha(f.bytes)));
+    if (big.length && bigBlobPusher()) await viaGit(big.map((f) => f.bytes));
     for (const f of files) {
       checkWritePath(f.path);
       if (f.delete) {
@@ -141,10 +155,20 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
         continue;
       }
       if (f.bytes.length > MAX_FILE) throw new Error(`${f.path}: ${f.bytes.length} bytes is over GitHub's 100 MB file limit`);
-      const b = await gh("POST", `/repos/${owner}/${repo}/git/blobs`, { content: f.bytes.toString("base64"), encoding: "base64" });
-      if (b.data.sha !== gitBlobSha(f.bytes)) throw new Error(`${f.path}: blob sha mismatch after upload`);
-      blobs[f.path] = { blob_sha: b.data.sha, bytes: f.bytes.length, sha256: sha256(f.bytes) };
-      tree.push({ path: f.path, mode: "100644", type: "blob", sha: b.data.sha });
+      const want = gitBlobSha(f.bytes);
+      let sha = carried.has(want) ? want : null;
+      if (!sha) {
+        try {
+          sha = (await gh("POST", `/repos/${owner}/${repo}/git/blobs`, { content: f.bytes.toString("base64"), encoding: "base64" })).data.sha;
+        } catch (e) {
+          if (!isTooLarge(e) || !bigBlobPusher()) throw e;
+          await viaGit([f.bytes]);
+          sha = want;
+        }
+      }
+      if (sha !== want) throw new Error(`${f.path}: blob sha mismatch after upload`);
+      blobs[f.path] = { blob_sha: sha, bytes: f.bytes.length, sha256: sha256(f.bytes), ...(carried.has(want) ? { via: "git" } : {}) };
+      tree.push({ path: f.path, mode: "100644", type: "blob", sha });
     }
     if (!tree.length) {
       if (notFound.length) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true };
@@ -167,6 +191,9 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     }
   }
   throw lastErr || new Error("could not update the branch");
+  } finally {
+    for (const c of carriers) await c.cleanup().catch(() => false);
+  }
 }
 
 // "file" | "dir" | "none" for a path at a commit, via the parent folder listing (does not download the file).
