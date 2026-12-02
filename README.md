@@ -1,0 +1,70 @@
+# custom GitHub MCP
+
+One MCP server for GitHub that any agent or platform can use (Copilot Studio, Claude, ChatGPT connectors, VS Code,
+scripts). It serves **every tool of GitHub's official MCP server** (all toolsets, writes run directly with no
+confirmation forms, plus the tools only GitHub's hosted server has) **and about 30 tools of its own** for what the
+official one can't do: exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder
+downloads, real git (merges, tags, executable bits, LFS, moving branches between repos), the raw REST / GraphQL API
+and the `gh` CLI.
+
+It costs nothing to run: the tools run on a **GitHub Actions job that starts only when called** (and stops after
+15 idle minutes), behind a **free Cloudflare Worker** that gives it one fixed address. No server to rent, no domain.
+
+```
+any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key and the connection's permissions)
+                                    | tools/call                     ^ registers itself
+                                    v                                |
+                               GitHub Actions job "runner" (started on demand, Quick Tunnel)
+                                    official github-mcp-server + hosted-only tools + this repo's tools
+```
+
+## Start here
+
+| You want to | Read |
+|---|---|
+| run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
+| connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |
+| look up one tool (arguments, permission class) | [docs/TOOLS.md](docs/TOOLS.md) (generated from the code) |
+| give an AI agent the rules for using this server | [docs/AGENT-INSTRUCTIONS.md](docs/AGENT-INSTRUCTIONS.md) |
+| fix something that does not work | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
+| understand keys and tokens | [docs/AUTH.md](docs/AUTH.md), [docs/PERMISSIONS.md](docs/PERMISSIONS.md) |
+| understand how it is built | [docs/DESIGN.md](docs/DESIGN.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| (an LLM) find everything quickly | [llms.txt](llms.txt) |
+
+## In five steps
+
+1. Fork or copy this repository into your account.
+2. Create the environment `custom-github-mcp` with five secrets: `MCP_KEY`, `RUNNER_KEY`, `MCP_GH_PAT`,
+   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` ([SETUP.md](docs/SETUP.md) step 2 says how to make each).
+3. Actions → **"custom GitHub MCP - test and deploy Worker"** → Run workflow.
+4. Your server is `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/mcp`. Clients send the header
+   `Authorization` with the value `Bearer`, one space, and one of your `MCP_KEY` keys.
+5. Call `wake_runner`, then any tool. The first call after a sleep takes 1–2 minutes; an answer starting with
+   `RUNNER_STARTING` means "repeat the same call in about a minute".
+
+## What keeps it safe
+
+- Clients use your own random keys, never the GitHub token. Each key is one **connection** with its own level
+  (`read-only` / `read-write` / `full`), repositories, branches, protected paths and calls-per-minute limit; new keys
+  start read-only. An optional admin page (off by default) edits them.
+- This repo's tools only touch owners listed in `ALLOWED_OWNERS` (default: you) and never write `.github/workflows/`,
+  `.git/` or paths with `..`.
+- Every call can be written to an audit log in a private repository you name.
+- Nothing deployment-specific is in the code; no address, name or secret is printed in the public run logs.
+
+## Limits worth knowing
+
+- GitHub: 100 MB per file; 5,000 API calls per hour **per GitHub account** (all tokens of one account share it).
+- Cloudflare free plan: 100,000 Worker requests per day.
+- A runner job lives at most 345 minutes; uploads in progress (`upload_chunk`) are lost when it stops.
+- More: [USAGE.md](docs/USAGE.md) "Limits", [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+## Repository map
+
+| Path | What |
+|---|---|
+| `worker/` | the Cloudflare Worker (front door: keys, permissions, wake-up, listing) and its tests |
+| `runner/` | the runner: `server.mjs` (entry), `aggregator.mjs` (official server + hosted bridge), one module per tool group, tests, live end-to-end suites (`e2e-*.mjs`) |
+| `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md` |
+| `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, housekeeping |
+| `docs/` | everything above |

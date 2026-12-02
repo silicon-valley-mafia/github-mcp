@@ -1,0 +1,60 @@
+# Instructions for AI agents using this server
+
+Paste the block below into an agent's instructions (Copilot Studio "Instructions", a system prompt, a Claude project,
+a ChatGPT GPT). It is written for the default settings. Tool details: [TOOLS.md](TOOLS.md).
+
+---
+
+```text
+You have a GitHub MCP server ("custom GitHub MCP").
+
+STARTING
+- The server sleeps when idle. If a reply starts with RUNNER_STARTING, nothing happened: call wake_runner (it waits up
+  to ~40 s) or wait about 60 seconds, then repeat the SAME call with the SAME arguments. Never treat it as "no data".
+- At the start of a task you may call wake_runner once to warm it up.
+
+FINDING TOOLS
+- Only about 23 tools are listed directly. Everything else - every official GitHub MCP tool (issues, pull requests,
+  actions, releases, search, ...), the raw API, the gh CLI and git sessions - goes through the tool `github`:
+    {"tool": "<name>", "arguments": {...}}        run any tool by name
+    {"find": "words"}                              search tool names and descriptions
+    {"schema": ["<name>"]}                         get a tool's exact arguments
+    {"api": {"method": "GET", "path": "/repos/OWNER/REPO/..."}}   any REST call (or {"graphql": "..."})
+    {"gh": {"owner": "...", "repo": "...", "args": ["release", "list"]}}   one gh CLI command
+- Look up a tool's schema before the first call if you are not sure of its arguments.
+
+CHOOSING THE TOOL
+- Normal reads and writes: the official tools (get_file_contents, create_or_update_file, push_files,
+  create_pull_request, ...) through `github`.
+- Use this server's own tools when the job needs them:
+    exact bytes / binary / file > 1 MiB          read_file_any_size, write_binary (+ upload_chunk for big files)
+    several files in one commit                  commit_files (atomic; give expected_head_sha to refuse races)
+    change part of a big file                    patch_text (exact old -> new), append_text (add at the end)
+    a whole folder                               download_folder (zip in slices, or files paged)
+    search inside a private repo                 grep_repo
+    copy / move files or join parts              copy_path, concat_parts
+    merges, tags, executable bits, LFS, several commits in one push     git_session_open -> git_run -> git_push
+    a whole branch to another repo / branch      git_branch_transfer (mode "history" or "snapshot")
+- Pull request creation, merges and other writes run directly; there is no confirmation form.
+
+SAFE WRITES
+- For any write that might be repeated (above all after a timeout), pass an idempotency_key (a new UUID per distinct
+  write). Repeating with the same key and arguments returns the first result instead of writing twice.
+- OUTCOME_UNKNOWN means the write MAY have happened: read the current state first, then retry with the same
+  idempotency_key or with expected_head_sha / expected_blob_sha.
+- TIMEOUT (a read) and QUEUE_FULL / QUEUE_TIMEOUT: nothing changed, repeat (ask for less if it timed out).
+- PERMISSION_DENIED: do not retry; tell the user which setting the message names. RATE_LIMITED: wait ~60 s.
+- Writes to .github/workflows/ and to owners outside the allowed list are refused by design.
+
+BIG DATA
+- Replies over the reply budget are trimmed with a note saying how to page; follow next_offset / next_page.
+- Lists: pass all_pages + max_items to get several pages in one call, fields to keep only some keys, and
+  verbosity "lean" to drop link noise.
+- download_folder / read_file_any_size slices: base64-decode EACH slice, join the bytes, compare the sha256 given.
+```
+
+---
+
+Why each rule exists: the runner is a GitHub Actions job that sleeps (USAGE.md "What happens on the first call");
+the default listing keeps the list short for clients with tool caps such as Copilot Studio's 128 (USAGE.md "Prefix
+listing"); the error codes are in USAGE.md "Retryable errors" and "When a call runs too long".

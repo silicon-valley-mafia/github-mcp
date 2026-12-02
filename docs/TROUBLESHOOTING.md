@@ -1,0 +1,68 @@
+# Troubleshooting
+
+Find the symptom, check the cause, apply the fix. First check is always the health page:
+`https://github-mcp.<your-cloudflare-subdomain>.workers.dev/health` (no key needed) shows `runner`: `up` /
+`starting` / `sleeping`. With your key (header `Authorization`, value `Bearer` + space + key) it also shows which
+secrets are set (true / false only), the layout and the cached tool count.
+
+## Connecting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| HTTP **401** `unauthorized` | wrong or missing key; the word `Bearer` and one space missing from the header value; key shorter than 16 characters | Header `Authorization`, value `Bearer <key>`, key exactly as in `MCP_KEY` (one of the comma-separated keys). |
+| HTTP **403** `Forbidden: this Origin is not allowed` | a browser-based client sends an `Origin` header | Add that origin to the variable `MCP_ALLOWED_ORIGINS`, run **"custom GitHub MCP - Worker settings"**. |
+| HTTP **405** | a GET to `/mcp` | MCP uses POST; set the client's transport to "Streamable HTTP". |
+| HTTP 400 with code `-32022` / `-32020` | protocol version not supported / headers don't match the body (modern clients) | See [PROTOCOL.md](PROTOCOL.md); update the client. |
+| The client lists only ~23 tools | default `prefix` listing | Intended: everything else goes through `github` {tool, arguments}. Other modes: USAGE.md "Prefix listing" / "Compact tool listing". |
+| A new tool is missing in the client | the client cached the old list | Start a new chat / reconnect / republish the agent. Meanwhile call it through `github` {tool: "<name>", arguments}. |
+| Copilot Studio refuses the server (too many tools) | Copilot Studio caps a server at 128 tools | Keep the default `prefix` listing (setting `TOOL_LISTING`). |
+
+## Waking up
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `RUNNER_STARTING` | the runner was asleep | Normal. Call `wake_runner` or wait ~60 s, repeat the same call. |
+| `RUNNER_STARTING` again and again for more than 3 minutes | the runner job fails to start | Actions → **"custom GitHub MCP - runner"**: open the newest run and read the failed step. Common: `MCP_GH_PAT` expired or without **Actions: Read and write** on this repo; a download failed (re-run). |
+| `Could not start the runner: error: GH_REPO is not set` | the Worker was not deployed by the workflow | Run **"custom GitHub MCP - test and deploy Worker"**. |
+| `Could not start the runner: error: GitHub answered 401/403/404` | `MCP_GH_PAT` can't start workflows here | Give it **Actions: Read and write** on this repository; update the secret; redeploy. |
+| `Runner refused the request (runner key mismatch)` | `RUNNER_KEY` changed but only one side picked it up | Redeploy (the Worker gets the new key), then let the runner restart (15 idle minutes, or cancel its run). |
+| `wake_runner` says "up" but calls fail | before Worker 0.7.5 a cancelled run's registration could linger | Update to the current code; 0.7.5 checks the runner answers before saying "up". |
+| Two runner runs at the same time | a spare start | Harmless (the later one exits or idles out). Cancel the older one if you want. |
+
+## Calls
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `PERMISSION_DENIED (<code>, connection <id>)` | this key's profile forbids it; the message names the setting | Change it on the admin page or in `PROFILES_CONFIG` ([OWNER-SETUP.md](OWNER-SETUP.md) section 5). New keys start `read-only`. |
+| `RATE_LIMITED` | the connection's calls-per-minute limit | Wait ~60 s, or raise the limit. |
+| `owner "x" is not allowed (ALLOWED_OWNERS: ...)` | this repo's own tools only touch listed owners | Add the owner to the variable `ALLOWED_OWNERS`; the next runner start uses it. |
+| `... workflow files are off limits` | writes to `.github/workflows/` are refused by design | Change workflow files yourself, outside this server. |
+| GitHub `403 Resource not accessible by personal access token` | `MCP_GH_PAT` lacks that permission (or the feature needs a classic token, e.g. notifications) | Add the permission ([PERMISSIONS.md](PERMISSIONS.md)), update the secret, restart the runner. |
+| GitHub `403 API rate limit exceeded` | 5,000 calls per hour per **GitHub account**; every token of one account shares it | Wait for the reset time in the message. A second token of the same account does not help; one of another account (or a GitHub App) does. |
+| `TIMEOUT (retryable)` | a read took over ~110 s | Repeat, or ask for less (smaller slice, fewer pages, `fields`, `verbosity: "lean"`). |
+| `OUTCOME_UNKNOWN` | a write took over ~110 s; it may have landed | Read the state (branch head / file) before retrying; retry with the same `idempotency_key` or `expected_head_sha`. |
+| Reply ends with a "trimmed" note | the reply budget (`OUTPUT_MAX_CHARS`, default 100,000) | Follow the paging hint in the note. |
+| `upload <id> not found (uploads live only while this runner is up)` | the runner stopped (15 idle minutes) or restarted | Upload again; finish an upload within one runner run. |
+| `git_push` rejected | the branch moved | `git_run ["fetch","origin","<branch>"]`, then rebase / merge, push again. |
+| `git_branch_transfer`: "never rewrites a branch" | the target branch has commits the source lacks | Pick another target branch, or `mode: "snapshot"` to add one commit on top. |
+| `git session "..." not found` | idle 15 minutes, closed, or the runner restarted | Open a new session; push before long pauses. |
+
+## Deploying
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Deploy fails at "Check secrets" | a required secret is missing or in the wrong place | The five secrets go into the **environment** `custom-github-mcp`, not repository secrets ([SETUP.md](SETUP.md) step 2). |
+| Deploy fails at "Cloudflare token check" | token not made from the "Edit Cloudflare Workers" template, or wrong account id | Make a new token from that template; copy the account id again. |
+| Tests fail after you changed a tool: "docs/TOOLS.md is out of date" | the tool reference is generated from the code | `node scripts/gen-tools-doc.mjs`, commit `docs/TOOLS.md`. |
+| A variable change has no effect | Worker settings apply after **"custom GitHub MCP - Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
+
+## Still stuck
+
+Run the live checks in the Actions tab; each acts as a real client against your deployment and the run summary names
+the failing step:
+
+- **"custom GitHub MCP - protocol check"**: connect, list, call (no writes).
+- **"custom GitHub MCP - end-to-end test"**: binary writes / reads on branch `e2e-test` of this repo.
+- **"custom GitHub MCP - tool matrix"** and **"custom GitHub MCP - git sessions test"**: every tool / git sessions.
+  They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
+  the name must contain "sandbox").
