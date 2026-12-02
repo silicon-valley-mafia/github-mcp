@@ -48,7 +48,7 @@ same tool again with the same arguments."*
 |---|---|
 | `read_file_any_size` | any file up to 100 MB, exact bytes; always size, SHA-256, git blob sha; content inline when the slice is at most `max_inline_bytes` (default 30000, max 200000); `offset` / `length` for slices; `as`: auto / text / base64 / none |
 | `write_binary` | one file with exact bytes; source `content_base64`, `url` (https, the runner downloads it) or `upload_id`; `expected_sha256` refuses on mismatch; never forced |
-| `upload_chunk` | big files in small pieces (e.g. 3,600 base64 characters); start with `seq` 0 and no `upload_id`; pieces live only while the runner is up |
+| `upload_chunk` | big files in small pieces (e.g. 3,600 base64 characters); start with `seq` 0 and no `upload_id`; pieces live only while the runner is up; store limits: see "Uploading more" |
 | `commit_files` | many files in one atomic commit (text, base64, upload_id, delete); retries if the branch moved, unless `expected_head_sha` is given; deleting a path that is not there is skipped and listed in `not_found` |
 | `append_text` | append on the server side (old content never passes through the client); safe with parallel writers |
 | `list_files` | files under a folder with size, blob sha, MIME type, over-1-MiB flag |
@@ -65,6 +65,26 @@ Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of yo
   (only wake / register / unregister write).
 - Each client has its own limit on tool argument size; use `upload_chunk` when a file does not fit in one call.
 - Notifications tools need a classic token (GitHub does not accept fine-grained tokens there).
+
+## Uploading more — upload store limits (runner 0.16.1 / Worker 0.7.6)
+
+`upload_chunk` keeps pieces on the runner's disk in ONE pool for the whole runner. Defaults: an upload unused for **60 min** is deleted, at most **50** uploads and **2000 MB** together, and **256 MB** of disk must stay free (the runner has about 88 GB free). A piece over a limit is refused with `upload_chunk refused, piece not stored: ...` (nothing written; send it again later).
+
+| Variable | Default | Allowed | `off` means |
+|---|---|---|---|
+| `UPLOAD_IDLE_MS` | 3600000 (60 min) | 60000 .. 604800000 (7 days) | never delete idle uploads |
+| `UPLOAD_MAX_OPEN` | 50 | 1 .. 1000000 | no count limit |
+| `UPLOAD_MAX_TOTAL_MB` | 2000 | 50 .. 10000000 | no total limit (only the free-disk floor) |
+| `UPLOAD_MIN_FREE_MB` | 256 | 0 .. 1000000 | no floor: the disk may fill and other tools fail |
+
+Three ways to change them, all writing the same **repo variables** (the single source of truth):
+1. **Admin page → Runner settings** — shows the current values, refuses invalid ones before anything is written; empty = default.
+2. **GitHub** → Settings → Secrets and variables → Actions → Variables.
+3. **An LLM**: `gh_run` with `["variable","set","UPLOAD_MAX_OPEN","--body","500"]` (or `github_api` PATCH `/repos/<owner>/github-mcp/actions/variables/UPLOAD_MAX_OPEN`).
+
+The runner reads them **when it starts**: a running runner keeps its old values until it stops (15 idle minutes) or is restarted. Check with `server_info` → `uploads` (current limits, `free_mb`, and `config_warnings` listing any value that was invalid and replaced by the default).
+
+Other limits that usually bite first: GitHub refuses a single file over 100 MB without Git LFS (`concat_parts` / `write_binary` results are capped at 100 MB); one `upload_chunk` piece given as a `file://` path is at most 4 MiB; uploads never survive the runner (throwaway VM), so finish an upload within one runner run.
 
 ## Health
 
