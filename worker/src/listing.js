@@ -1,15 +1,37 @@
-// Compact tool listing (TODO-6 #93). Some clients cap how many tools they accept (Copilot Studio: 128) and every listed
-// tool costs context. In "compact" mode tools/list shows a core set (<= 40 tools) plus two dispatchers:
-//   github_tools  {query?, names?, limit?}  search the hidden tools / get their full input schemas (answered by the Worker)
-//   github_call   {name, arguments}         run any tool by name (the Worker unwraps it into a normal tools/call, so the
-//                                           connection's permissions, audit log and timeouts apply to the INNER tool)
-// Nothing is removed: every tool stays callable by its own name too. "full" (default) lists everything.
+// Tool listing (TODO-6 #93, reshaped by #102). Every listed tool costs the client context and some clients cap the
+// count (Copilot Studio: 128). Three modes:
+//   prefix  (DEFAULT, owner ruling 2026-12-02) - list ONLY a few mandatory tools + our own tools that do something the
+//           generic channels can't (exact bytes, > 1 MiB, atomic multi-file commits, in-place edits, ...). Everything
+//           generic - every official GitHub MCP tool, the REST/GraphQL API, the gh CLI, git sessions - goes through ONE
+//           prefix tool:
+//             github {tool, arguments}   run any tool by name
+//             github {api: {...}}        = github_api (REST / GraphQL)
+//             github {gh: {owner, repo, args:[...]}}  = gh_run (gh CLI)
+//             github {find: "words"}     search the tools reachable this way
+//             github {schema: ["name"]}  their full input schemas
+//   compact - the #93 layout: a core of <= 40 tools + github_tools / github_call.
+//   full    - every tool listed (old behaviour; escape hatch).
+// The Worker unwraps github / github_call into a normal tools/call of the INNER tool before permissions, rate limits,
+// the audit log, routing and forwarding, so rules and results are exactly those of the inner tool. Nothing is removed:
+// every tool stays callable by its own name too, in every mode.
 // Mode: the connection's profile field "listing" (admin page) wins; else the setting / variable TOOL_LISTING.
 
-export const LISTING_MODES = ["full", "compact"];
+export const LISTING_MODES = ["prefix", "compact", "full"];
+export const DEFAULT_MODE = "prefix";
 export const COMPACT_MAX = 40;
 
-// The core set: our own tools that the official server lacks + the everyday official tools. Order = listing order.
+// prefix mode: mandatory tools + our tools with a real advantage over the generic ones. Order = listing order.
+export const PREFIX_CORE = [
+  // mandatory
+  "server_info", "wake_runner",
+  // reads the generic tools can't do (exact bytes, > 1 MiB, whole trees, private-repo grep)
+  "read_file_any_size", "read_blob", "list_files", "grep_repo",
+  // writes the generic tools can't do (binary-exact, chunked, atomic multi-file, server-side edits, CAS refs)
+  "write_binary", "upload_chunk", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts",
+  "update_ref", "delete_branch",
+];
+
+// compact mode (#93): our tools + the everyday official tools.
 export const DEFAULT_CORE = [
   // ours
   "server_info", "wake_runner", "read_file_any_size", "list_files", "grep_repo", "write_binary", "upload_chunk",
@@ -20,6 +42,31 @@ export const DEFAULT_CORE = [
   "get_commit", "search_code", "create_pull_request", "pull_request_read", "update_pull_request", "merge_pull_request",
   "issue_read", "issue_write", "list_issues", "add_issue_comment",
 ];
+
+export const GITHUB_TOOL = {
+  name: "github",
+  description:
+    "The one entry point for everything not listed here: every official GitHub MCP tool (issues, pull requests, " +
+    "actions, releases, search, security, projects, ...), the GitHub REST/GraphQL API, the gh CLI and git sessions. " +
+    "Give exactly ONE of: {tool, arguments} run a tool by name | {api: {...}} REST/GraphQL call (github_api " +
+    "arguments, e.g. {method:\"GET\", path:\"/repos/o/r/releases\"}) | {gh: {owner, repo, args:[...]}} gh CLI " +
+    "(gh_run arguments) | {find: \"words\"} search the tools | {schema: [\"name\"]} their full argument " +
+    "schemas. Same permissions, limits, audit and results as calling the tool itself.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      tool: { type: "string", description: "Tool to run, e.g. \"list_issues\", \"get_job_logs\", \"git_session_open\"" },
+      arguments: { type: "object", description: "That tool's own arguments (with \"tool\" only)" },
+      api: { type: "object", description: "github_api arguments: a REST or GraphQL call" },
+      gh: { type: "object", description: "gh_run arguments: {owner, repo, args:[...]}" },
+      find: { type: "string", description: "Words to look for in tool names and descriptions (all must match)" },
+      schema: { type: "array", items: { type: "string" }, maxItems: 20, description: "Exact tool names: return their full input schemas" },
+      limit: { type: "integer", minimum: 1, maximum: 200, description: "With find: most results (default 50)" },
+    },
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+};
 
 export const GITHUB_TOOLS_TOOL = {
   name: "github_tools",
@@ -56,16 +103,16 @@ export const GITHUB_CALL_TOOL = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 };
 
-const DISPATCHERS = new Set([GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
+const DISPATCHERS = new Set([GITHUB_TOOL.name, GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
 
 export function listingMode(env = {}, profile = null) {
   const p = profile && String(profile.listing || "").toLowerCase();
   if (LISTING_MODES.includes(p)) return p;
   const e = String(env.TOOL_LISTING || "").toLowerCase();
-  return LISTING_MODES.includes(e) ? e : "full";
+  return LISTING_MODES.includes(e) ? e : DEFAULT_MODE;
 }
 
-// visible = the tools this connection may see (already filtered and sorted). Returns the compact list.
+// visible = the tools this connection may see (already filtered and sorted).
 export function compactList(visible, core = DEFAULT_CORE) {
   const want = new Set(core);
   const listed = visible.filter((t) => want.has(t.name) && !DISPATCHERS.has(t.name));
@@ -81,7 +128,22 @@ export function compactList(visible, core = DEFAULT_CORE) {
   return out;
 }
 
-// github_tools: search within `visible` (never shows a tool the connection can't see).
+export function prefixList(visible, core = PREFIX_CORE) {
+  const want = new Set(core);
+  const listed = visible.filter((t) => want.has(t.name) && !DISPATCHERS.has(t.name));
+  const hidden = visible.filter((t) => !want.has(t.name) && !DISPATCHERS.has(t.name));
+  if (!hidden.length) return listed;
+  const rest = hidden.map((t) => t.name).sort();
+  return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${rest.join(", ")}.` }];
+}
+
+export function listFor(mode, visible) {
+  if (mode === "prefix") return prefixList(visible);
+  if (mode === "compact") return compactList(visible);
+  return visible;
+}
+
+// github_tools / github {find|schema}: search within `visible` (never shows a tool the connection can't see).
 export function searchTools(visible, args = {}) {
   const pool = visible.filter((t) => !DISPATCHERS.has(t.name));
   const limit = Math.min(200, Math.max(1, Number(args.limit) || 50));
@@ -102,19 +164,53 @@ export function searchTools(visible, args = {}) {
     tools: hits.slice(0, limit).map((t) => ({ name: t.name, description: String(t.description || "").slice(0, 300),
       read_only: !!(t.annotations && t.annotations.readOnlyHint) })),
     ...(hits.length > limit ? { note: `${hits.length - limit} more; narrow the query or raise limit` } : {}),
-    next: "get full argument schemas with github_tools {names:[...]}, then run github_call {name, arguments}",
+    next: "get full argument schemas with github {schema:[...]}, then run github {tool, arguments}",
   };
 }
 
+const isObj = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+
 // github_call -> the inner tools/call params, or { error }.
 export function unwrapCall(params = {}) {
-  const a = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+  const a = isObj(params.arguments) ? params.arguments : {};
   const name = typeof a.name === "string" ? a.name.trim() : "";
   if (!name) return { error: "give \"name\" (the tool to run) and \"arguments\" (its arguments)" };
   if (DISPATCHERS.has(name)) return { error: `"${name}" can't be run through github_call; call it directly` };
-  if (a.arguments !== undefined && (typeof a.arguments !== "object" || a.arguments === null || Array.isArray(a.arguments))) {
-    return { error: "\"arguments\" must be an object" };
+  if (a.arguments !== undefined && !isObj(a.arguments)) return { error: "\"arguments\" must be an object" };
+  return { params: { ...params, name, arguments: a.arguments || {} } };
+}
+
+// github (the prefix tool) -> the inner tools/call params, or { error }. find/schema become a github_tools call.
+const PREFIX_KEYS = ["tool", "api", "gh", "find", "schema"];
+export function unwrapPrefix(params = {}) {
+  const a = isObj(params.arguments) ? params.arguments : {};
+  const given = PREFIX_KEYS.filter((k) => a[k] !== undefined && a[k] !== null && a[k] !== "");
+  if (given.length !== 1) {
+    return { error: `give exactly one of tool / api / gh / find / schema (got ${given.length ? given.join(" + ") : "none"})` };
   }
-  const inner = { ...params, name, arguments: a.arguments || {} };
-  return { params: inner };
+  const k = given[0];
+  if (a.arguments !== undefined && k !== "tool") return { error: "\"arguments\" goes with \"tool\" only" };
+  if (a.limit !== undefined && k !== "find") return { error: "\"limit\" goes with \"find\" only" };
+  const inner = (name, args) => ({ params: { ...params, name, arguments: args } });
+  if (k === "find") {
+    if (typeof a.find !== "string") return { error: "\"find\" must be a string" };
+    return inner(GITHUB_TOOLS_TOOL.name, { query: a.find, ...(a.limit !== undefined ? { limit: a.limit } : {}) });
+  }
+  if (k === "schema") {
+    if (!Array.isArray(a.schema) || !a.schema.length) return { error: "\"schema\" must be a non-empty list of tool names" };
+    return inner(GITHUB_TOOLS_TOOL.name, { names: a.schema });
+  }
+  if (k === "api") {
+    if (!isObj(a.api)) return { error: "\"api\" must be an object (the github_api arguments)" };
+    return inner("github_api", a.api);
+  }
+  if (k === "gh") {
+    if (!isObj(a.gh)) return { error: "\"gh\" must be an object (the gh_run arguments: {owner, repo, args:[...]})" };
+    return inner("gh_run", a.gh);
+  }
+  const name = typeof a.tool === "string" ? a.tool.trim() : "";
+  if (!name) return { error: "\"tool\" must be a tool name" };
+  if (DISPATCHERS.has(name)) return { error: `"${name}" can't be run through github; call it directly` };
+  if (a.arguments !== undefined && !isObj(a.arguments)) return { error: "\"arguments\" must be an object" };
+  return inner(name, a.arguments || {});
 }

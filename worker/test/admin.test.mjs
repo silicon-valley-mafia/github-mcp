@@ -16,7 +16,7 @@ function kv() {
 }
 function setup(extra = {}) {
   _resetMemory();
-  return { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: "pat", STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, ...extra };
+  return { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: "pat", STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, TOOL_LISTING: "full", ...extra };
 }
 const ctx = { waitUntil() {} };
 const base = "https://x.workers.dev";

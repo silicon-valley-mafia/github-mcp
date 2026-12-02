@@ -173,6 +173,32 @@ try {
   check("listing: github_call runs the inner tool", !!(gc && gc.server === "custom-github-mcp"), gc ? gc.runner_version : apiText(r).slice(0, 120));
   r = await post("tools/call", { name: "github_call", arguments: { name: "github_call", arguments: {} } }, L);
   check("listing: github_call refuses nesting", !!(r.body && r.body.result && r.body.result.isError && /^github_call: /.test(apiText(r))), apiText(r).slice(0, 80));
+
+  // prefix listing (Worker 0.7.0, #102): the default. One `github` tool fronts every generic tool / API / gh / git.
+  r = await post("tools/list", {}, L);
+  const pl = r.body && r.body.result && Array.isArray(r.body.result.tools) ? r.body.result.tools.map((t) => t.name) : [];
+  const mode = pl.includes("github") ? "prefix" : pl.includes("github_call") ? "compact" : "full";
+  check(`listing: tools/list shape (${mode})`, mode === "prefix" ? (pl.length <= 20 && pl.includes("commit_files") && !pl.includes("get_file_contents") && !pl.includes("github_api"))
+    : mode === "compact" ? pl.length <= 40 : pl.length > 100, `${pl.length} tools listed`);
+  r = await post("tools/call", { name: "github", arguments: { find: "workflow job logs" } }, L);
+  const pf = textJson(r);
+  check("prefix: github {find}", !!(pf && Array.isArray(pf.tools) && pf.tools.some((t) => t.name === "get_job_logs")), `${pf && pf.total} hits`);
+  r = await post("tools/call", { name: "github", arguments: { schema: ["gh_run"] } }, L);
+  const ps = textJson(r);
+  check("prefix: github {schema}", !!(ps && ps.tools && ps.tools[0] && ps.tools[0].inputSchema && ps.tools[0].inputSchema.properties.args), "");
+  r = await post("tools/call", { name: "github", arguments: { tool: "server_info", arguments: {} } }, L);
+  const pt = textJson(r);
+  check("prefix: github {tool} runs the inner tool", !!(pt && pt.server === "custom-github-mcp"), pt ? pt.runner_version : apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github", arguments: { tool: "list_commits", arguments: { ...ca, perPage: 5 } } }, L);
+  const pc = textJson(r);
+  check("prefix: github {tool} = official tool", Array.isArray(pc) ? pc.length === 5 : !!(pc && JSON.stringify(pc).includes("sha")), apiText(r).slice(0, 80));
+  r = await post("tools/call", { name: "github", arguments: { api: { path: `/repos/${repo[0]}/${repo[1]}/commits`, query: { per_page: 5 } } } }, L);
+  const pa = textJson(r);
+  check("prefix: github {api} = github_api", !!(pa && pa.status === 200 && Array.isArray(pa.data) && pa.data.map((c) => c.sha).join() === gaShas.join()), `status ${pa && pa.status}`);
+  r = await post("tools/call", { name: "github", arguments: { api: { path: "/repos/octocat/Hello-World" } } }, L);
+  check("prefix: github {api} keeps github_api's owner guard", !!(r.body && r.body.result && r.body.result.isError && /not allowed/.test(apiText(r))), apiText(r).slice(0, 120));
+  r = await post("tools/call", { name: "github", arguments: { tool: "server_info", api: {} } }, L);
+  check("prefix: github refuses two modes", !!(r.body && r.body.result && r.body.result.isError && /^github: give exactly one/.test(apiText(r))), apiText(r).slice(0, 80));
 } catch (e) {
   check("run", false, e && e.message);
 }

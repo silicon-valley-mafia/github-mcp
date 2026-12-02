@@ -360,6 +360,26 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
 - Live test: workflow "custom GitHub MCP - gh CLI test" (`e2e-gh.yml`) on the sandbox repo.
 
+## Prefix listing — one `github` tool (Worker 0.7.0, TODO-6 #102) — THE DEFAULT
+
+Owner ruling 2026-12-02: tools that only duplicate a generic channel are not listed. `tools/list` shows:
+
+- **mandatory:** `server_info`, `wake_runner`
+- **our tools with a real advantage:** `read_file_any_size`, `read_blob`, `list_files`, `grep_repo`, `write_binary`, `upload_chunk`, `commit_files`, `append_text`, `patch_text`, `copy_path`, `concat_parts`, `update_ref`, `delete_branch`
+- **`github`** — the single prefix command for everything generic. Give exactly one of:
+
+| form | goes to |
+|---|---|
+| `github {tool: "list_issues", arguments: {...}}` | any tool by name (every official GitHub MCP tool, git sessions, `actions_cleanup`, ...) |
+| `github {api: {method, path, query, body} }` or `{api: {graphql: "..."}}` | `github_api` (REST / GraphQL) |
+| `github {gh: {owner, repo, args: [...]}}` | `gh_run` (gh CLI) |
+| `github {find: "actions logs", limit?}` | search the reachable tools (answered by the Worker, no runner) |
+| `github {schema: ["get_job_logs"]}` | their full input schemas |
+
+The Worker unwraps `github` into a normal call of the inner tool **before** permissions, rate limits, the audit log, routing (#95) and forwarding: rules and results are exactly the inner tool's, and the audit log records the inner tool. Its description lists every reachable tool name. Nothing is removed: every tool is still callable by its own name, and `github_call` / `github_tools` keep working as aliases for older clients.
+
+Modes (`TOOL_LISTING` variable / setting, or the per-connection `listing` column on the admin page, which wins): `prefix` (default, also when empty) · `compact` (the #93 layout below) · `full` (every tool listed).
+
 ## Compact tool listing — `github_tools` / `github_call` (Worker 0.5.8, TODO-6 #93)
 
 Some clients accept only so many tools (Copilot Studio: 128; this server has ~146) and every listed tool costs context. In **compact** mode `tools/list` shows a core set (at most 40) plus two dispatchers; nothing is removed:
@@ -369,7 +389,7 @@ Some clients accept only so many tools (Copilot Studio: 128; this server has ~14
 - Every tool also stays callable by its own name. Both dispatchers work in full mode too.
 - Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
 
-**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `full` (default) or `compact`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
+**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
 
 ## Runner layout — one or two GitHub Actions runners (Worker 0.6.0 / runner 0.13.0, TODO-6 #95)
 
