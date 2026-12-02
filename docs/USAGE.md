@@ -86,6 +86,19 @@ The runner reads them **when it starts**: a running runner keeps its old values 
 
 Other limits that usually bite first: GitHub refuses a single file over 100 MB without Git LFS (`concat_parts` / `write_binary` results are capped at 100 MB); one `upload_chunk` piece given as a `file://` path is at most 4 MiB; uploads never survive the runner (throwaway VM), so finish an upload within one runner run.
 
+## Memory guard — no crash on big files (runner 0.17.0)
+
+Some tools hold whole files in memory (`concat_parts`, `copy_path` across repos, `grep_repo`, `download_folder`: up to 100–300 MB each). Several at once used to risk the runner server dying mid-call. Now:
+
+| Variable | Default | Allowed | What happens |
+|---|---|---|---|
+| `MEM_REFUSE_PCT` | 85 | 30 .. 99, `off` | above this % of memory a NEW tool call is refused before it starts: `RUNNER_LOW_MEMORY (retryable)`, nothing read or changed; running calls finish |
+| `MEM_RESTART_PCT` | 92 | 30 .. 99, `off` | above this % and with NO call running, the server restarts itself at once (same tunnel, same registration); calls in that second get `RUNNER_RESTARTING (retryable)` |
+
+Memory % = the higher of JS heap used / heap limit and process memory / machine RAM. A forced garbage collection is tried before refusing or restarting. A restart keeps uploads (on disk) but drops in-memory state: open git sessions (their folders are deleted), idempotency keys, the call queue. At most 5 restarts per runner (`SUPERVISE_MAX_RESTARTS`); after that the run ends red so it shows in the Actions list. `server_info` → `memory` shows `pct`, heap / RSS / machine MB, `peak_pct`, `refused`, `restarts`, the limits and any `config_warnings`. Change the limits like the upload limits: admin page → Runner settings, repo variable, or `gh variable set MEM_REFUSE_PCT --body 90`; next runner start.
+
+Scratch folders (`git-sessions`, `gh-cli`, uploads) are deleted when the runner stops and, for git / gh, after every planned restart; each `gh_run` call already deletes its own folder.
+
 ## Health
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or

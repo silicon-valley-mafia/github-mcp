@@ -23,8 +23,11 @@ import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
+import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
+import fs from "node:fs";
+import path from "node:path";
 
-export const SERVER_VERSION = "0.16.1";
+export const SERVER_VERSION = "0.17.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -138,7 +141,7 @@ export function makeCallOfficial(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null }) {
+  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -174,6 +177,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
     uploads: uploadStats(UPLOADS_ROOT),
+    memory: memory ? memory.stats() : { enabled: false },
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
@@ -206,18 +210,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
   const queue = makeQueue(queueConfig());
   const idem = makeIdempotencyStore();
-  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem });
+  // #79 part 6: memory guard. Refuses new calls above MEM_REFUSE_PCT; above MEM_RESTART_PCT with nothing running it
+  // exits 75 and runner/supervise.mjs starts a fresh server (audit flushed first when the log is on).
+  let auditRef = null;
+  const memory = makeMemoryGuard({ onRestart: () => {
+    console.log("memory above MEM_RESTART_PCT with no call running: restarting the runner server");
+    const done = () => process.exit(75);
+    if (auditRef && auditRef.enabled) Promise.race([auditRef.flush().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]).finally(done);
+    else done();
+  } });
+  // After a planned restart the old git sessions / gh scratch folders belong to nobody: delete them (#79 part 5).
+  if (Number(process.env.RUNNER_RESTARTS) > 0) {
+    for (const d of ["git-sessions", "gh-cli"]) { try { fs.rmSync(path.join(process.env.RUNNER_TEMP || "/tmp", d), { recursive: true, force: true }); } catch {} }
+  }
+  const h = buildHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory });
+  auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
   // straight to h, which refuses them.
   const keyOk = runnerKeyMatches(runnerKey);
   const queued = withQueue((req, res) => h.http(req, res), queue);
   const deduped = withIdempotency(queued, idem);
-  const gated = (req, res) => (keyOk(req) ? deduped(req, res) : h.http(req, res));
+  const guarded = withMemoryGuard(deduped, memory);
+  const gated = (req, res) => (keyOk(req) ? guarded(req, res) : h.http(req, res));
   const serve = withAudit(gated, audit, keyOk);
   const port = Number(process.env.PORT || 8090);
   // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).
   setInterval(() => { try { sweepUploads(UPLOADS_ROOT); } catch {} }, 300000).unref();
+  setInterval(() => { try { memory.tick(); } catch {} }, 10000).unref();
   http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : "off"})`));
   if (audit.enabled) {
