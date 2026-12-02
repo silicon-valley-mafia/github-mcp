@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.7.3";
+export const VERSION = "0.7.4";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -33,7 +33,7 @@ let mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } };
 // runner B = github_api + git sessions + gh CLI, started only when one of those is called. Both runners run the same
 // code (each can serve every tool), so routing is the only difference and every result is identical. A tool always
 // goes to the same runner, so each runner's idempotency store and write lock see every call of that tool.
-export const LAYER_B_TOOLS = new Set(["github_api", "git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "gh_run"]);
+export const LAYER_B_TOOLS = new Set(["github_api", "git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer", "gh_run"]);
 export function layoutOf(env) { return String(env.RUNNER_LAYOUT || "").toLowerCase() === "split" ? "split" : "single"; }
 export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B_TOOLS.has(String(tool || "")) ? "b" : "a"; }
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
