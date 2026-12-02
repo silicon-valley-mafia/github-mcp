@@ -165,6 +165,28 @@ async function main() {
   await t("patch_text", async () => { const r = await call("patch_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/log.md`, message: "e2e: patch", edits: [{ old: "line 2", new: "line two" }] }); ok(r.written, "not written"); });
   await t("grep_repo", async () => { const r = await call("grep_repo", { owner: O, repo: R, ref: B, pattern: "line two", path_prefix: `x/${RUN}/` }); ok(JSON.stringify(r).includes("log.md"), "no match"); });
   await t("copy_path", async () => { const r = await call("copy_path", { owner: O, repo: R, branch: B, message: "e2e: copy", items: [{ from: `x/${RUN}/b.bin`, to: `x/${RUN}/copy/b.bin` }] }); ok(r.written && r.files[0].blob_sha === gitBlobSha(bin), "copy wrong"); });
+  await t("download_folder", async () => {
+    // TODO-6 #101: the whole x/RUN folder as zip slices (same commit, same SHA-256), files paging, save_to
+    const first = await call("download_folder", { owner: O, repo: R, path: `x/${RUN}`, ref: B, max_inline_bytes: 3000 });
+    ok(first.file_count >= 4 && first.zip && /^[0-9a-f]{40}$/.test(first.commit), "no zip");
+    const parts = [Buffer.from(first.content_base64, "base64")];
+    let off = first.next_offset, slices = 1;
+    while (off !== null && slices < 200) {
+      const r = await call("download_folder", { owner: O, repo: R, path: `x/${RUN}`, ref: first.commit, offset: off, max_inline_bytes: 3000, expected_sha256: first.zip.sha256, manifest_limit: 0 });
+      parts.push(Buffer.from(r.content_base64, "base64")); off = r.next_offset; slices++;
+    }
+    const zip = Buffer.concat(parts);
+    ok(slices >= 2, `only ${slices} slice(s)`);
+    ok(zip.length === first.zip.bytes && sha256(zip) === first.zip.sha256, "zip bytes differ");
+    const cb = first.manifest.find((m) => m.path === "copy/b.bin");
+    ok(cb && cb.git_blob_sha === gitBlobSha(bin), "copy/b.bin blob sha differs");
+    const seen = [];
+    let fo = 0;
+    while (fo !== null) { const p = await call("download_folder", { owner: O, repo: R, path: `x/${RUN}`, ref: first.commit, format: "files", file_offset: fo, file_limit: 2 }); seen.push(...p.files.map((f) => f.path)); fo = p.next_file_offset; }
+    ok(seen.length === first.file_count && new Set(seen).size === seen.length, "files paging wrong");
+    const s = await call("download_folder", { owner: O, repo: R, path: `x/${RUN}`, ref: first.commit, save_to: { owner: O, repo: R, branch: B, path: `x/${RUN}-dl/folder.zip` } });
+    ok(s.saved && s.saved.git_blob_sha === gitBlobSha(zip), "saved zip differs");
+  });
   await t("concat_parts", async () => {
     const p1 = crypto.randomBytes(500), p2 = crypto.randomBytes(700);
     await call("write_binary", { owner: O, repo: R, branch: B, path: `x/${RUN}/j.001`, message: "e2e: part 1", content_base64: p1.toString("base64") });
