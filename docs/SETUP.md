@@ -54,6 +54,12 @@ Actions -> **"custom GitHub MCP - end-to-end test"** -> Run workflow. It acts as
 writes and reads binary files on branch `e2e-test` only, checks the guards and a hosted-only tool. The result is in the
 run summary (and in `e2e/result.json` on branch `e2e-test`). Expect `"result": "PASS"`.
 
+## If a step fails
+
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) ("Deploying" and "Waking up"). Optional extras (admin page, audit log,
+per-connection permissions, settings): [OWNER-SETUP.md](OWNER-SETUP.md). Rules for the agents that will use it:
+[AGENT-INSTRUCTIONS.md](AGENT-INSTRUCTIONS.md).
+
 ## Updating
 
 Pull the newest code from the original repository into yours; the deploy workflow redeploys by itself.
