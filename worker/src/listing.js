@@ -58,7 +58,7 @@ export const DEFAULT_CORE = [
   // ours
   "server_info", "wake_runner", "read_file_any_size", "list_files", "grep_repo", "write_binary", "upload_chunk",
   "commit_files", "append_text", "patch_text", "copy_path", "update_ref", "delete_branch", "github_api",
-  "git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "gh_run",
+  "git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer", "gh_run",
   // official, everyday
   "get_file_contents", "create_or_update_file", "push_files", "create_branch", "list_branches", "list_commits",
   "get_commit", "search_code", "create_pull_request", "pull_request_read", "update_pull_request", "merge_pull_request",
