@@ -327,3 +327,35 @@ write, `force_with_lease` is destructive. Repo lists apply to `git_session_open`
 `git_push` (tags can't be pushed by branch-limited connections), and connections with protected paths can't use
 `git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (4), `GIT_SESSION_IDLE_MS` (900000),
 `GIT_SESSION_MAX_MB` (2000 per session), 100 s per command.
+
+## GitHub CLI — `gh_run` (runner 0.12.0, TODO-6 #94c)
+
+One allow-listed `gh` command per call, always against `owner`/`repo` (set as `GH_REPO`; `-R` / `--repo` / `--hostname` / `--web` are refused).
+
+```json
+{ "owner": "OWNER", "repo": "REPO",
+  "args": ["release", "create", "v1.2.0", "dist/app.zip", "--notes", "Fixes"],
+  "files": [{ "name": "dist/app.zip", "content_base64": "..." }] }
+{ "owner": "OWNER", "repo": "REPO", "args": ["secret", "set", "API_KEY"], "stdin_text": "the value" }
+```
+
+| Group | Sub-commands (effect) |
+|---|---|
+| release | list, view (read) · create, upload, edit (write) · delete, delete-asset (destructive) |
+| secret | list (read) · set (write; value only in `stdin_text`) · delete (destructive) — repository level only |
+| variable | list, get (read) · set (write) · delete (destructive) — repository level only |
+| workflow | list, view (read) · enable, disable, run (write) |
+| run | list, view (read) · rerun, cancel (write) · delete (destructive) |
+| cache | list (read) · delete (destructive) |
+| label | list (read) · create, edit (write) · delete (destructive) |
+| ruleset | list, view, check (read) |
+| repo | view (read) · sync (write; `--force` = destructive; may only name owner/repo) |
+| pr | list, view, checks, diff, status (read) · comment, edit, ready, close, reopen, review (write) · merge (destructive) |
+| issue | list, view, status (read) · create, comment, edit, close, reopen, pin, unpin, lock, unlock (write) · delete (destructive) |
+
+- Not available: `gh api` (use `github_api`), `auth`, `config`, `extension`, `alias`, downloads, clone / checkout (use git sessions).
+- Rules: argv only, no shell; short options stand alone (`-y -t "x"`, not `-yt`); no absolute / `~` / `../` paths, no URLs or `other/repo#N` targets (text after `--body` / `--notes` / `--title` may contain anything); org / user secrets and variables are refused.
+- Each call runs in a new empty folder (no git repo, no gh config, aliases or extensions); `files` (≤ 50, ≤ 100 MB total, relative names) are written there first; the folder is deleted afterwards. The token and `stdin_text` are scrubbed from stdout / stderr. 100 s per command.
+- Reply: `{ exit_code, command, effect, repo, stdout, stderr }` — a failing gh command is a normal reply with `exit_code` ≠ 0.
+- Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
+- Live test: workflow "custom GitHub MCP - gh CLI test" (`e2e-gh.yml`) on the sandbox repo.
