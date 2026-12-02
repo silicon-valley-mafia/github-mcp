@@ -23,6 +23,14 @@ export const RUNNER_SETTINGS = {
     def: 256, lo: 0, hi: 1000000, off: 0, unit: "MB",
     help: "Refuse a piece that would leave less free runner disk than this (0 .. 1000000; off or 0 = no floor - the disk can fill up).",
   },
+  MEM_REFUSE_PCT: {
+    def: 85, lo: 30, hi: 99, off: Infinity, unit: "%",
+    help: "Refuse new tool calls (retryable, nothing done) while the runner uses more than this % of its memory (30 .. 99; off = never refuse).",
+  },
+  MEM_RESTART_PCT: {
+    def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
+    help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",
+  },
 };
 export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
 const OFF_WORDS = /^(off|unlimited|none)$/i;
