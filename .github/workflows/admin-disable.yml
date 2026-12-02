@@ -1,6 +1,6 @@
 name: "admin page - DISABLE"
 # Turns the Worker's /admin page OFF (every admin route answers 404, all admin sessions end, the passcode stops
-# working) and deletes admin/PASSCODE.md from the private repo named by the secret AUDIT_LOG_REPO.
+# working) and deletes admin/PASSCODE.md from the private repo named by the secret CONFIG_REPO (else AUDIT_LOG_REPO).
 # Connection permissions stay exactly as they were set.
 on:
   workflow_dispatch:
@@ -18,8 +18,10 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
-      AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
-      AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
+      # Where admin/PASSCODE.md lives (#91): environment secret CONFIG_REPO (github-mcp-config), else AUDIT_LOG_REPO.
+      AUDIT_LOG_REPO: ${{ secrets.CONFIG_REPO || secrets.AUDIT_LOG_REPO }}
+      # Optional narrow token for that repo: CONFIG_TOKEN when CONFIG_REPO is used, else AUDIT_LOG_TOKEN; empty = MCP_GH_PAT.
+      AUDIT_LOG_TOKEN: ${{ secrets.CONFIG_REPO != '' && secrets.CONFIG_TOKEN || (secrets.CONFIG_REPO == '' && secrets.AUDIT_LOG_TOKEN || '') }}
       WORKER_URL_VAR: ${{ secrets.WORKER_URL }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -45,7 +47,7 @@ jobs:
         run: |
           api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
           tok="${AUDIT_LOG_TOKEN:-$MCP_GH_PAT}"
-          gh_h=(-H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          gh_h=(--oauth2-bearer "$tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
           sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
           if [ -z "$sha" ]; then echo "no passcode file (already gone)"; exit 0; fi
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "${gh_h[@]}" "$api" --data "{\"message\":\"admin page disabled: passcode removed\",\"sha\":\"$sha\"}")
