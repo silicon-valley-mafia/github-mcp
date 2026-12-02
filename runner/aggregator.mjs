@@ -205,7 +205,7 @@ function uploadDir(id) {
 }
 export function readUpload(id) {
   const dir = uploadDir(id);
-  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min)`);
+  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting)`);
   touchUpload(dir);
   const names = fs.readdirSync(dir).filter((n) => /^\d{6}$/.test(n)).sort();
   names.forEach((n, i) => { if (Number(n) !== i) throw new Error(`upload ${id}: chunk ${i} is missing`); });
@@ -276,7 +276,7 @@ export const CUSTOM_TOOLS = [
     description:
       "Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call " +
       "with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary or " +
-      "commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted; the runner also caps how many uploads and bytes it keeps (server_info shows the numbers).",
+      "commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers).",
     inputSchema: S({
       upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
       data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),
@@ -377,7 +377,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
         return { stored: false, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
       }
-      if (a.upload_id && !fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min); start again with seq 0 and no upload_id`);
+      if (a.upload_id && !fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting); start again with seq 0 and no upload_id`);
       const piece = path.join(dir, String(seq).padStart(6, "0"));
       const old = fs.existsSync(piece) ? fs.statSync(piece).size : 0;
       const own = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))

@@ -1,0 +1,49 @@
+// custom GitHub MCP - runner settings that live as repo variables (single source of truth for their rules).
+// Used by BOTH sides: the runner reads the values from its environment at start (runner.yml passes the repo variables),
+// the Worker's admin page validates and writes the same repo variables. Keep this file dependency-free (plain JS):
+// the runner imports it straight from the checkout (../worker/src/runner-settings.js).
+//
+// Each rule: default, lo..hi (inclusive, whole numbers), and `off` = the value used when the variable is
+// "off" / "unlimited" / "none" (no limit). An invalid value falls back to the default AND is reported
+// (runner: server_info -> uploads.config_warnings; admin page: refused before anything is written).
+export const RUNNER_SETTINGS = {
+  UPLOAD_IDLE_MS: {
+    def: 3600000, lo: 60000, hi: 7 * 24 * 3600000, off: Infinity, unit: "ms",
+    help: "Delete an upload not written or read for this long (60000 = 1 min .. 604800000 = 7 days; off = never; the runner itself lives at most 345 min).",
+  },
+  UPLOAD_MAX_OPEN: {
+    def: 50, lo: 1, hi: 1000000, off: Infinity, unit: "uploads",
+    help: "Most uploads kept at once on one runner (1 .. 1000000; off = no count limit).",
+  },
+  UPLOAD_MAX_TOTAL_MB: {
+    def: 2000, lo: 50, hi: 10000000, off: Infinity, unit: "MB",
+    help: "Most MB of all uploads together (50 .. 10000000; off = no total limit, only the free-disk floor applies).",
+  },
+  UPLOAD_MIN_FREE_MB: {
+    def: 256, lo: 0, hi: 1000000, off: 0, unit: "MB",
+    help: "Refuse a piece that would leave less free runner disk than this (0 .. 1000000; off or 0 = no floor - the disk can fill up).",
+  },
+};
+export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
+const OFF_WORDS = /^(off|unlimited|none)$/i;
+
+// -> { value, source: "default" | "set" | "off", error? }. Empty / unset = default (no error).
+export function parseRunnerSetting(name, raw) {
+  const r = RUNNER_SETTINGS[name];
+  if (!r) return { value: undefined, source: "default", error: `${name}: not a runner setting` };
+  const s = raw === undefined || raw === null ? "" : String(raw).trim();
+  if (s === "") return { value: r.def, source: "default" };
+  if (OFF_WORDS.test(s)) return { value: r.off, source: "off" };
+  if (!/^\d+$/.test(s)) return { value: r.def, source: "default", error: `${name}: "${s.slice(0, 40)}" is not a whole number or "off" (default ${r.def} used)` };
+  const x = Number(s);
+  if (x < r.lo || x > r.hi) return { value: r.def, source: "default", error: `${name}: ${s} is outside ${r.lo}..${r.hi} (default ${r.def} used)` };
+  return { value: x, source: "set" };
+}
+
+// Canonical text to store in the repo variable: "" (= default, variable deleted), "off", or the number.
+export function canonicalRunnerSetting(name, raw) {
+  const p = parseRunnerSetting(name, raw);
+  if (p.error) return { error: p.error };
+  const s = raw === undefined || raw === null ? "" : String(raw).trim();
+  return { value: s === "" ? "" : p.source === "off" ? "off" : String(p.value) };
+}
