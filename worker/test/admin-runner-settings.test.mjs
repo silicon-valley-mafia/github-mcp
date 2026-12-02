@@ -1,0 +1,128 @@
+// Owner 2026-12-02: runner settings (upload limits, #79) editable on the admin page AND by an LLM (repo variables).
+// The page reads/writes the repo variables only; the runner applies them at its next start.
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+import { sha256hex, getRepoVariables } from "../src/admin.js";
+import { RUNNER_SETTING_NAMES } from "../src/runner-settings.js";
+
+const KEY = "client-key-aaaaaaaaaaaaaaaa";
+const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
+const PASSCODE = "one-time-passcode-123456";
+const SALT = "00112233445566778899aabbccddeeff";
+const MASTER = "master-password-long-enough";
+function kv(init = {}) {
+  const m = new Map(Object.entries(init).map(([k, v]) => [k, JSON.stringify(v)]));
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+}
+const setup = () => { _resetMemory(); _resetSettings(); return { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv() }; };
+let calls = [];
+let repoVars = {};
+let failWrites = false;
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url), method = init.method || "GET";
+  const body = init.body ? JSON.parse(init.body) : null;
+  calls.push({ url: u, method, body });
+  if (u.includes("/actions/variables")) {
+    if (method === "GET") return new Response(JSON.stringify({ total_count: Object.keys(repoVars).length, variables: Object.entries(repoVars).map(([name, value]) => ({ name, value })) }), { status: 200 });
+    if (failWrites) return new Response(null, { status: 403 });
+    const name = u.split("/actions/variables")[1].replace(/^\//, "") || (body && body.name);
+    if (method === "DELETE") { if (!(name in repoVars)) return new Response(null, { status: 404 }); delete repoVars[name]; return new Response(null, { status: 204 }); }
+    if (method === "PATCH") { if (!(name in repoVars)) return new Response(null, { status: 404 }); repoVars[name] = body.value; return new Response(null, { status: 204 }); }
+    if (method === "POST") { repoVars[body.name] = body.value; return new Response(null, { status: 201 }); }
+  }
+  return new Response(null, { status: 204 });
+};
+const ctx = { waitUntil() {} };
+async function call(env, path, { method = "POST", body, headers = {}, cookie } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
+  if (cookie) h.cookie = cookie;
+  const r = await worker.fetch(new Request("https://x.workers.dev" + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }), env, ctx);
+  let d = null; try { d = await r.clone().json(); } catch {}
+  return { r, d };
+}
+async function loggedIn(env) {
+  await call(env, "/admin/control", { body: { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }, headers: { "x-runner-key": RUNNER_KEY } });
+  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  return (lg.r.headers.get("set-cookie") || "").split(";")[0];
+}
+const writes = () => calls.filter((c) => c.url.includes("/actions/variables") && c.method !== "GET");
+
+test("needs the admin page and a login", async () => {
+  const env = setup();
+  assert.equal((await call(env, "/admin/api/runner-settings", { method: "GET" })).r.status, 404, "page off");
+  await loggedIn(env);
+  assert.equal((await call(env, "/admin/api/runner-settings", { method: "GET" })).r.status, 401, "no session");
+  assert.equal((await call(env, "/admin/api/runner-settings", { body: { values: { UPLOAD_MAX_OPEN: "9" } } })).r.status, 401);
+});
+
+test("GET shows every runner setting with its current repo variable value and rules", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  repoVars = { UPLOAD_MAX_OPEN: "500", OTHER: "x" };
+  const d = (await call(env, "/admin/api/runner-settings", { method: "GET", cookie })).d;
+  assert.deepEqual(d.settings.map((s) => s.name), RUNNER_SETTING_NAMES);
+  const open = d.settings.find((s) => s.name === "UPLOAD_MAX_OPEN");
+  assert.equal(open.value, "500");
+  assert.equal(open.default, 50);
+  assert.equal(open.hi, 1000000);
+  assert.equal(d.settings.find((s) => s.name === "UPLOAD_MAX_TOTAL_MB").value, "");
+});
+
+test("POST: create / update / off / default(delete); all values checked before anything is written", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  repoVars = { UPLOAD_MAX_OPEN: "500", UPLOAD_IDLE_MS: "120000" };
+  calls = [];
+  let r = await call(env, "/admin/api/runner-settings", { cookie, body: { values: { UPLOAD_MAX_OPEN: "5000", UPLOAD_MAX_TOTAL_MB: "unlimited", UPLOAD_IDLE_MS: "" } } });
+  assert.equal(r.r.status, 200);
+  assert.deepEqual(r.d.values, { UPLOAD_MAX_OPEN: "5000", UPLOAD_MAX_TOTAL_MB: "off", UPLOAD_IDLE_MS: "" });
+  assert.deepEqual(r.d.variables, { UPLOAD_MAX_OPEN: "updated", UPLOAD_MAX_TOTAL_MB: "created", UPLOAD_IDLE_MS: "deleted" });
+  assert.deepEqual(repoVars, { UPLOAD_MAX_OPEN: "5000", UPLOAD_MAX_TOTAL_MB: "off" });
+  assert.match(r.d.note, /next start|when it starts/);
+  const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+  assert.match(st.log[0].what, /runner settings: UPLOAD_MAX_OPEN=5000 \(updated\)/);
+
+  calls = [];
+  r = await call(env, "/admin/api/runner-settings", { cookie, body: { values: { UPLOAD_MAX_OPEN: "7", UPLOAD_MAX_TOTAL_MB: "20000000" } } });
+  assert.equal(r.r.status, 400);
+  assert.match(r.d.error, /UPLOAD_MAX_TOTAL_MB: 20000000 is outside 50\.\.10000000/);
+  assert.equal(writes().length, 0, "one bad value = nothing written");
+  r = await call(env, "/admin/api/runner-settings", { cookie, body: { values: { QUEUE: "on" } } });
+  assert.equal(r.r.status, 400);
+  assert.match(r.d.error, /not a runner setting/);
+  r = await call(env, "/admin/api/runner-settings", { cookie, body: { values: {} } });
+  assert.equal(r.r.status, 400);
+  assert.equal(writes().length, 0);
+  assert.deepEqual(repoVars, { UPLOAD_MAX_OPEN: "5000", UPLOAD_MAX_TOTAL_MB: "off" });
+});
+
+test("GitHub refuses the write: 502 with a warning naming the setting", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  repoVars = {}; failWrites = true;
+  const r = await call(env, "/admin/api/runner-settings", { cookie, body: { values: { UPLOAD_MAX_OPEN: "100" } } });
+  failWrites = false;
+  assert.equal(r.r.status, 502);
+  assert.match(r.d.warning, /not saved: UPLOAD_MAX_OPEN/);
+  assert.match(r.d.variables.UPLOAD_MAX_OPEN, /^error: GitHub answered 403/);
+});
+
+test("getRepoVariables: no PAT -> error, no call", async () => {
+  calls = [];
+  const r = await getRepoVariables({ GH_REPO: "o/r" }, ["UPLOAD_MAX_OPEN"]);
+  assert.match(r.error, /not set/);
+  assert.equal(calls.length, 0);
+});
+
+test("the admin page script is valid JavaScript and has the Runner settings section (ids unique)", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /<h2>Runner settings<\/h2>/);
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(js));
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");
+});

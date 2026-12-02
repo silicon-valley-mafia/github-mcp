@@ -7,6 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys } from "./profiles.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
+import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, canonicalRunnerSetting } from "./runner-settings.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -191,6 +192,28 @@ export async function setRepoVariable(env, name, value) {
   return `error: GitHub answered ${st || "no response"}`;
 }
 
+// Reads the current values of the given repo variables (one list call per 100 variables, at most 3 pages).
+// Returns { values: {NAME: "text"} (missing = not set), error? }.
+export async function getRepoVariables(env, names) {
+  const repo = env.GH_REPO;
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return { values: {}, error: "GH_REPO / MCP_GH_PAT not set" };
+  const h = { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" };
+  const want = new Set(names), values = {};
+  for (let page = 1; page <= 3; page++) {
+    let d;
+    try {
+      const r = await fetch(`https://api.github.com/repos/${repo}/actions/variables?per_page=100&page=${page}`, { headers: h, signal: AbortSignal.timeout(15000) });
+      if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { values, error: `GitHub answered ${r.status}` }; }
+      d = await r.json();
+    } catch { return { values, error: "no answer from GitHub" }; }
+    const vars = Array.isArray(d && d.variables) ? d.variables : [];
+    for (const v of vars) if (want.has(v.name)) values[v.name] = String(v.value ?? "");
+    if (vars.length < 100) break;
+  }
+  return { values };
+}
+
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
 function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
 
@@ -370,6 +393,39 @@ export async function handleAdmin(request, env, path, deps) {
       ...(variable.startsWith("error") ? { warning: "applied now, but the repo variable LISTED_TOOLS was not updated: the next worker-settings run or deploy will put back its value" } : {}) });
   }
 
+  if (path === "/admin/api/runner-settings" && request.method === "GET") {
+    // Runner settings (#79): repo variables the runner reads when it STARTS. Shown with their rules.
+    const r = await getRepoVariables(env, RUNNER_SETTING_NAMES);
+    return j({ settings: RUNNER_SETTING_NAMES.map((name) => ({ name, value: r.values[name] ?? "", default: RUNNER_SETTINGS[name].def,
+      lo: RUNNER_SETTINGS[name].lo, hi: RUNNER_SETTINGS[name].hi, unit: RUNNER_SETTINGS[name].unit, help: RUNNER_SETTINGS[name].help })),
+      ...(r.error ? { error: `could not read the repo variables: ${r.error}` } : {}) });
+  }
+
+  if (path === "/admin/api/runner-settings" && request.method === "POST") {
+    // Body: { values: { UPLOAD_MAX_OPEN: "500" | "off" | "" (= default, variable deleted), ... } }. ALL values are checked
+    // first; one bad value = nothing written. Only the repo variables change: the runner reads them at its next start.
+    const b = await readBody(request);
+    const given = b && typeof b.values === "object" && b.values ? b.values : {};
+    const names = Object.keys(given);
+    if (!names.length) return j({ error: "values: give at least one runner setting" }, 400);
+    const canon = {};
+    for (const name of names) {
+      if (!RUNNER_SETTINGS[name]) return j({ error: `${name}: not a runner setting (known: ${RUNNER_SETTING_NAMES.join(", ")})` }, 400);
+      const c = canonicalRunnerSetting(name, given[name]);
+      if (c.error) return j({ error: c.error }, 400);
+      canon[name] = c.value;
+    }
+    const results = {};
+    for (const name of names) results[name] = await setRepoVariable(env, name, canon[name]);
+    const failed = names.filter((n) => results[n].startsWith("error"));
+    const s2 = (await env.STATE.get("admin", "json")) || s;
+    logEvent(s2, `runner settings: ${names.map((n) => `${n}=${canon[n] || "default"} (${results[n]})`).join(", ")}`);
+    await saveState(env, s2);
+    return j({ ok: failed.length === 0, values: canon, variables: results,
+      note: "the runner reads these when it starts: a running runner keeps its old values until it stops (15 idle minutes) or is restarted",
+      ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
+  }
+
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
@@ -434,7 +490,10 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>API rules</th><th>listing</th><th>allow tools</th><th>deny tools</th><th>expires (ISO)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
-<p id="lchecks"></p><p>Other tools: <input id="lextra" style="width:28rem" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lmsg"></span></p>
+<p id="lchecks"></p><p>Other tools: <input id="lextra" style="width:28rem" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
+<h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
+<table><thead><tr><th>variable</th><th>value</th><th>default</th><th>allowed</th><th>meaning</th></tr></thead><tbody id="rsrows"></tbody></table>
+<p><button id="rssave">Save runner settings</button> <span id="rsmsg"></span></p>
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" style="width:7rem" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
 <input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
@@ -452,9 +511,16 @@ $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input cl
 return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td>'+t("expires_at",p.expires_at??"")+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label style="margin-right:1rem"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
-$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ")}
-let lst={defaults:[],names:[]};
-const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("lmsg").innerHTML=s===200?'<span class="'+(d.warning?"err":"ok")+'">'+esc(d.warning||("saved ("+(d.value||"default")+"); repo variable "+d.variable))+"</span>":'<span class="err">'+esc(d.error)+"</span>";load()};
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(!rsLoaded){rsLoaded=true;rsLoad()}}
+let rsLoaded=false;
+let lst={defaults:[],names:[]};let rsOld={};
+async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
+$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" style="width:9rem"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+', off</td><td class="muted">'+esc(x.help)+'</td></tr>'}).join("");
+if(d.error)$("rsmsg").innerHTML='<span class="err">'+esc(d.error)+'</span>'}
+$("rssave").onclick=async()=>{const values={};for(const i of document.querySelectorAll("#rsrows input")){const v=i.value.trim();if(v!==(rsOld[i.dataset.rs]||""))values[i.dataset.rs]=v}
+if(!Object.keys(values).length){$("rsmsg").innerHTML='<span class="muted">nothing changed</span>';return}
+const {s,d}=await api("/admin/api/runner-settings",{values});$("rsmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+" — next runner start</span>":'<span class="err">'+esc(d.error||d.warning)+"</span>";rsLoad();load()};
+const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("lsmsg").innerHTML=s===200?'<span class="'+(d.warning?"err":"ok")+'">'+esc(d.warning||("saved ("+(d.value||"default")+"); repo variable "+d.variable))+"</span>":'<span class="err">'+esc(d.error)+"</span>";load()};
 $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")].filter((c)=>c.checked).map((c)=>c.dataset.t);const all=[...new Set([...on,...csv($("lextra").value)])];
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};
 $("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
