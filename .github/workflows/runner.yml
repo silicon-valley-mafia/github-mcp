@@ -67,6 +67,16 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
+      # Private repo pointers (#91/#92): environment secret -> environment variable -> TEMPORARY branch "pointers"
+      # (pointers.env). Owner 2026-12-02: the branch is only a stop-gap until the secrets/variables are added; then the
+      # branch fallback is removed. See scripts/resolve-pointers.sh.
+      - name: "Private repo pointers"
+        env:
+          SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
+          VAR_AUDIT: ${{ vars.AUDIT_LOG_REPO }}
+          SEC_CONFIG: ${{ secrets.CONFIG_REPO }}
+          VAR_CONFIG: ${{ vars.CONFIG_REPO }}
+        run: bash scripts/resolve-pointers.sh
       - name: "Worker address"
         env:
           GIVEN: ${{ secrets.WORKER_URL }}
@@ -87,7 +97,8 @@ jobs:
           # Optional audit log (TODO #76 Part B): "owner/repo" of a PRIVATE repo, kept only as a secret. It may belong to
           # any account; if that is not the MCP_GH_PAT account, also set AUDIT_LOG_TOKEN (a token of that account with
           # Contents RW on that repo only). Unset = no audit log.
-          AUDIT_LOG_REPO: ${{ secrets.AUDIT_LOG_REPO }}
+          AUDIT_LOG_REPO: ${{ env.PTR_AUDIT_LOG_REPO }}
+          CONFIG_REPO: ${{ env.PTR_CONFIG_REPO }}
           AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
           # Optional variables (docs/OWNER-SETUP.md); unset or invalid = defaults (30 s, github-mcp-audit, default branch).
           AUDIT_LOG_DIR: ${{ vars.AUDIT_LOG_DIR }}
