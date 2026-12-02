@@ -86,6 +86,12 @@ The runner reads them **when it starts**: a running runner keeps its old values 
 
 Other limits that usually bite first: GitHub refuses a single file over 100 MB without Git LFS (`concat_parts` / `write_binary` results are capped at 100 MB); one `upload_chunk` piece given as a `file://` path is at most 4 MiB; uploads never survive the runner (throwaway VM), so finish an upload within one runner run.
 
+### Big files (runner 0.21.0) and measured upload speed
+
+GitHub's REST blob API refuses large files ("Sorry, your input was too large to process": 48 MB refused, 24 MB accepted, measured 2026-12-02) although git itself allows up to 100 MB per file. Since runner 0.21.0 every committing tool (`write_binary`, `commit_files`, `concat_parts`, `copy_path`, ...) sends files of 30 MB or more — and any file GitHub calls too large — with **git** instead: a temporary carrier commit is pushed to a hidden ref `refs/mcp-tmp/blobs-<random>` (a tag `mcp-tmp-blobs-<random>` only if GitHub refuses that namespace), the real commit is then made exactly as before (atomic, never forced, `expected_head_sha` and retries unchanged), and the carrier ref is deleted. The result shows `"via": "git"` for such files. No push workflow fires for the hidden ref.
+
+Load test (workflow "custom GitHub MCP - upload load test", `e2e-load.yml`, sizes are inputs): 24 MB in 1 MB pieces uploaded at ~11.5 MB/s; 8 uploads × 4 × 768 KB in parallel at ~21.6 MB/s; piece latency p50 ~360 ms, p95 ~650 ms; 90 pieces of 1 MB p50 ~190 ms; runner memory peak 2.1 %; no errors, no retries. Note: an upload stays on the runner after it was committed (until `UPLOAD_IDLE_MS`, so a commit can be repeated), and it counts toward `UPLOAD_MAX_OPEN` / `UPLOAD_MAX_TOTAL_MB` until then.
+
 ## Memory guard — no crash on big files (runner 0.17.0)
 
 Some tools hold whole files in memory (`concat_parts`, `copy_path` across repos, `grep_repo`, `download_folder`: up to 100–300 MB each). Several at once used to risk the runner server dying mid-call. Now:
