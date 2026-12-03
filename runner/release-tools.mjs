@@ -47,7 +47,12 @@ export const RELEASE_TOOLS = [
   },
 ];
 
-export function makeReleaseTools({ gh, fetchImpl = fetch }) {
+// A release created a moment ago can be missing from the list for a second or two (seen live 2026-12-03 in e2e-tools:
+// draft created, then "no release with tag"). The tag lookup tries again after these pauses before giving up.
+export const TAG_RETRY_MS = [1500, 3000];
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function makeReleaseTools({ gh, fetchImpl = fetch, sleep = pause, retryMs = TAG_RETRY_MS }) {
   let calls = 0, uploaded = 0, bytesTotal = 0, replaced = 0;
 
   async function findRelease(a) {
@@ -58,16 +63,19 @@ export function makeReleaseTools({ gh, fetchImpl = fetch }) {
         throw e;
       }
     }
-    // /releases/tags/{tag} only sees PUBLISHED releases; look through the list (drafts included) first.
-    for (let page = 1; page <= 3; page++) {
-      const list = (await gh("GET", `${base}?per_page=100&page=${page}`)).data || [];
-      const hit = list.find((r) => r.tag_name === a.tag);
-      if (hit) return hit;
-      if (list.length < 100) break;
-    }
-    try { return (await gh("GET", `${base}/tags/${enc(a.tag)}`)).data; } catch (e) {
-      if (e.status === 404) throw new Error(`no release with tag "${a.tag}" in ${a.owner}/${a.repo} (create it first: github_api POST /repos/${a.owner}/${a.repo}/releases {"tag_name": "${a.tag}"})`);
-      throw e;
+    for (let attempt = 0; ; attempt++) {
+      // /releases/tags/{tag} only sees PUBLISHED releases; look through the list (drafts included) first.
+      for (let page = 1; page <= 3; page++) {
+        const list = (await gh("GET", `${base}?per_page=100&page=${page}`)).data || [];
+        const hit = list.find((r) => r.tag_name === a.tag);
+        if (hit) return hit;
+        if (list.length < 100) break;
+      }
+      try { return (await gh("GET", `${base}/tags/${enc(a.tag)}`)).data; } catch (e) {
+        if (e.status !== 404) throw e;
+        if (attempt < retryMs.length) { await sleep(retryMs[attempt]); continue; }
+        throw new Error(`no release with tag "${a.tag}" in ${a.owner}/${a.repo} (create it first: github_api POST /repos/${a.owner}/${a.repo}/releases {"tag_name": "${a.tag}"})`);
+      }
     }
   }
 
