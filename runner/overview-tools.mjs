@@ -1,0 +1,188 @@
+// custom GitHub MCP - repo_overview (research #83 item 26 "repo overview": tree + important files + short summaries;
+// prior art mcp-git-ingest + an HN commenter). One call tells an agent what a repository IS before it starts reading
+// files: facts (description, default branch, visibility, size, topics, license), languages in %, the last commit, the
+// latest release, a folder outline with file counts and bytes per folder, files per extension, the well-known files
+// found (README, manifests, CI workflows, Dockerfile, agent instructions ...), the start of the README and a summary of
+// package.json. About 7 GitHub calls, run in parallel; a part that fails is reported in `errors`, the rest still comes
+// back. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
+import { checkRepo } from "./aggregator.mjs";
+
+export const OV_LIMITS = { readmeDefault: 1500, readmeMax: 8000, depthDefault: 1, depthMax: 3, entriesDefault: 100, entriesMax: 300, extTop: 15, keyMax: 60 };
+const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d; };
+const short = (e) => String((e && e.message) || e).slice(0, 200);
+const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
+
+// Well-known files, matched on the full path (case-insensitive). Order = how they are listed.
+export const KEY_PATTERNS = [
+  ["readme", /^readme(\.[a-z]+)?$/i], ["license", /^(license|licence|copying)(\.[a-z]+)?$/i],
+  ["contributing", /^(\.github\/)?contributing(\.[a-z]+)?$/i], ["changelog", /^(changelog|changes|history)(\.[a-z]+)?$/i],
+  ["agent_instructions", /^(agents\.md|claude\.md|llms\.txt|\.github\/copilot-instructions\.md|\.cursorrules|gemini\.md)$/i],
+  ["node", /^(package\.json|tsconfig\.json|deno\.jsonc?|bun\.lockb?)$/i], ["python", /^(pyproject\.toml|setup\.py|setup\.cfg|requirements[^/]*\.txt|pipfile)$/i],
+  ["go", /^go\.mod$/i], ["rust", /^cargo\.toml$/i], ["java", /^(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?)$/i],
+  ["dotnet", /^[^/]+\.(sln|csproj|fsproj)$/i], ["c_cpp", /^(cmakelists\.txt|makefile|meson\.build|configure\.ac)$/i],
+  ["ruby", /^gemfile$/i], ["php", /^composer\.json$/i], ["dart", /^pubspec\.yaml$/i],
+  ["container", /^(dockerfile|containerfile|docker-compose[^/]*\.ya?ml|compose\.ya?ml|\.dockerignore)$/i],
+  ["ci", /^(\.github\/workflows\/[^/]+\.ya?ml|\.gitlab-ci\.yml|azure-pipelines\.yml|\.circleci\/config\.yml|jenkinsfile)$/i],
+  ["cloud", /^(wrangler\.(toml|jsonc?)|vercel\.json|netlify\.toml|fly\.toml|serverless\.ya?ml|app\.yaml)$/i],
+  ["git", /^(\.gitattributes|\.gitmodules|\.gitignore)$/i],
+];
+
+export const OV_TOOLS = [
+  {
+    name: "repo_overview",
+    description:
+      "One-call overview of a repository before reading its files: description, default branch, visibility, size, " +
+      "topics, license, languages (%), last commit, latest release, a folder outline (depth 1-3) with file counts and " +
+      "bytes per folder, files per extension, the well-known files found (README, license, manifests like " +
+      "package.json / pyproject.toml / go.mod, CI workflows, Dockerfile, agent instructions like AGENTS.md / llms.txt), " +
+      "the start of the README and a package.json summary. A part that fails is listed in `errors`; the rest still " +
+      "comes back. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", description: "Repository owner" },
+        repo: { type: "string", description: "Repository name" },
+        ref: { type: "string", description: "Branch, tag or commit (default: the default branch)" },
+        depth: { type: "integer", description: "Folder outline depth (1-3, default 1)" },
+        max_entries: { type: "integer", description: "Most outline entries (1-300, default 100)" },
+        readme_chars: { type: "integer", description: "README characters returned (0-8000, default 1500; 0 = none)" },
+      },
+      required: ["owner", "repo"],
+      additionalProperties: false,
+    },
+  },
+];
+
+// Folder outline + per-extension counts from a recursive git tree.
+export function outline(tree, depth, maxEntries) {
+  const files = tree.filter((e) => e.type === "blob");
+  const dirs = new Map(); // dir path -> { files, bytes }
+  const ext = new Map();
+  let bytes = 0;
+  for (const f of files) {
+    const size = f.size || 0;
+    bytes += size;
+    const parts = f.path.split("/");
+    for (let i = 1; i < parts.length && i <= depth; i++) {
+      const d = parts.slice(0, i).join("/");
+      const x = dirs.get(d) || { files: 0, bytes: 0 };
+      x.files++; x.bytes += size; dirs.set(d, x);
+    }
+    const name = parts[parts.length - 1];
+    const dot = name.lastIndexOf(".");
+    const e = dot > 0 ? name.slice(dot + 1).toLowerCase() : "(none)";
+    ext.set(e, (ext.get(e) || 0) + 1);
+  }
+  const entries = [];
+  for (const e of tree) {
+    const lvl = e.path.split("/").length;
+    if (lvl > depth) continue;
+    if (e.type === "tree") { const x = dirs.get(e.path) || { files: 0, bytes: 0 }; entries.push({ path: e.path + "/", type: "dir", files: x.files, bytes: x.bytes }); }
+    else if (e.type === "blob") entries.push({ path: e.path, type: "file", bytes: e.size || 0 });
+    else if (e.type === "commit") entries.push({ path: e.path, type: "submodule" });
+  }
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const by_extension = Object.fromEntries([...ext.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, OV_LIMITS.extTop));
+  const out = { files: files.length, bytes, by_extension, entries: entries.slice(0, maxEntries) };
+  if (entries.length > maxEntries) out.entries_truncated = entries.length - maxEntries;
+  return out;
+}
+
+// Well-known files: top-level ones by pattern, plus CI workflows wherever the pattern allows a folder.
+export function keyFiles(tree) {
+  const found = {};
+  let n = 0;
+  for (const e of tree) {
+    if (e.type !== "blob") continue;
+    for (const [kind, re] of KEY_PATTERNS) {
+      if (re.test(e.path)) {
+        if (n >= OV_LIMITS.keyMax) return { ...found, truncated: true };
+        (found[kind] = found[kind] || []).push(e.path); n++;
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+export function summarisePackage(text) {
+  let p;
+  try { p = JSON.parse(text); } catch { return { error: "package.json is not valid JSON" }; }
+  if (!p || typeof p !== "object") return { error: "package.json is not an object" };
+  const keys = (o) => (o && typeof o === "object" ? Object.keys(o) : []);
+  const out = { name: p.name || null, version: p.version || null, type: p.type || null, private: !!p.private };
+  if (p.engines) out.engines = p.engines;
+  out.scripts = keys(p.scripts);
+  out.dependencies = keys(p.dependencies);
+  out.dev_dependencies = keys(p.devDependencies).length;
+  if (p.workspaces) out.workspaces = Array.isArray(p.workspaces) ? p.workspaces : keys(p.workspaces);
+  return out;
+}
+
+export function makeOverviewTools({ gh }) {
+  let calls = 0;
+  return {
+    stats: () => ({ calls }),
+    tools: {
+      async repo_overview(a = {}) {
+        checkRepo(a.owner, a.repo);
+        if (a.ref !== undefined && (typeof a.ref !== "string" || !a.ref)) throw new Error("ref must be a non-empty branch, tag or commit");
+        const depth = clamp(a.depth, 1, OV_LIMITS.depthMax, OV_LIMITS.depthDefault);
+        const maxEntries = clamp(a.max_entries, 1, OV_LIMITS.entriesMax, OV_LIMITS.entriesDefault);
+        const readmeChars = clamp(a.readme_chars, 0, OV_LIMITS.readmeMax, OV_LIMITS.readmeDefault);
+        calls++;
+        const base = `/repos/${a.owner}/${a.repo}`;
+        // The repository itself must exist; everything else is best effort.
+        const r = (await gh("GET", base)).data || {};
+        const ref = a.ref || r.default_branch;
+        const q = `ref=${encodeURIComponent(ref)}`;
+        const errors = {};
+        const part = async (name, fn) => { try { return await fn(); } catch (e) { errors[name] = short(e); return undefined; } };
+        const [langs, commit, release, tree, readme, pkg] = await Promise.all([
+          part("languages", async () => (await gh("GET", `${base}/languages`)).data || {}),
+          part("last_commit", async () => ((await gh("GET", `${base}/commits?sha=${encodeURIComponent(ref)}&per_page=1`)).data || [])[0] || null),
+          part("latest_release", async () => { const x = await gh("GET", `${base}/releases/latest`, undefined, { allow: [404] }); return x.status === 404 ? null : x.data; }),
+          part("tree", async () => (await gh("GET", `${base}/git/trees/${enc(ref)}?recursive=1`)).data || {}),
+          readmeChars > 0
+            ? part("readme", async () => { try { return (await gh("GET", `${base}/readme?${q}`, undefined, { accept: "application/vnd.github.raw", raw: true })).toString("utf8"); } catch (e) { if (e.status === 404) return null; throw e; } })
+            : undefined,
+          part("package_json", async () => { try { return (await gh("GET", `${base}/contents/package.json?${q}`, undefined, { accept: "application/vnd.github.raw", raw: true })).toString("utf8"); } catch (e) { if (e.status === 404) return null; throw e; } }),
+        ]);
+        const out = {
+          repository: {
+            full_name: r.full_name, description: r.description || null, url: r.html_url, private: !!r.private,
+            visibility: r.visibility || (r.private ? "private" : "public"), default_branch: r.default_branch, ref,
+            fork: !!r.fork, archived: !!r.archived, is_template: !!r.is_template, homepage: r.homepage || null,
+            topics: r.topics || [], license: (r.license && (r.license.spdx_id || r.license.name)) || null,
+            size_kb: r.size, stars: r.stargazers_count, forks: r.forks_count, open_issues_and_prs: r.open_issues_count,
+            has: { issues: !!r.has_issues, wiki: !!r.has_wiki, discussions: !!r.has_discussions, pages: !!r.has_pages },
+            created_at: r.created_at, pushed_at: r.pushed_at,
+          },
+        };
+        if (langs) {
+          const total = Object.values(langs).reduce((s, x) => s + x, 0);
+          out.languages = Object.fromEntries(Object.entries(langs).sort((x, y) => y[1] - x[1]).map(([k, v]) => [k, total ? Math.round((v / total) * 1000) / 10 : 0]));
+        }
+        if (commit !== undefined) out.last_commit = commit && {
+          sha: commit.sha, message: String((commit.commit && commit.commit.message) || "").split("\n")[0].slice(0, 200),
+          author: (commit.author && commit.author.login) || (commit.commit && commit.commit.author && commit.commit.author.name) || null,
+          date: (commit.commit && commit.commit.committer && commit.commit.committer.date) || null,
+        };
+        if (release !== undefined) out.latest_release = release && { tag: release.tag_name, name: release.name || null, published_at: release.published_at || null, assets: (release.assets || []).length };
+        if (tree) {
+          const entries = tree.tree || [];
+          out.tree = outline(entries, depth, maxEntries);
+          if (tree.truncated) out.tree.github_truncated = true; // over GitHub's 100,000 entries / 7 MB limit: counts are partial
+          out.key_files = keyFiles(entries);
+        }
+        if (readme !== undefined) {
+          if (readme === null) out.readme = null;
+          else { out.readme = readme.slice(0, readmeChars); if (readme.length > readmeChars) out.readme_truncated = readme.length - readmeChars; }
+        }
+        if (pkg) out.package_json = summarisePackage(pkg);
+        if (Object.keys(errors).length) out.errors = errors;
+        return out;
+      },
+    },
+  };
+}

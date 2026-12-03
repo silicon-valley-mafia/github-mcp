@@ -233,6 +233,19 @@ async function main() {
       ok(!a.body || a.body.length <= 50, "body not trimmed");
       return `PR #1 ${a.state}${a.merged ? " (merged)" : ""}, ${a.files.length} files; #999999 -> error`;
     }, { label: "read_pull_requests" });
+    // Read-only: this repository's own overview must show its real layout.
+    await t("repo_overview (this repository, read-only)", async () => {
+      const [ow, rp] = process.env.GITHUB_REPOSITORY.split("/");
+      const r = await call("repo_overview", { owner: ow, repo: rp, ref: process.env.GITHUB_SHA, depth: 2, readme_chars: 200 });
+      ok(r.repository && r.repository.full_name === `${ow}/${rp}`, "repository facts missing");
+      ok(r.last_commit && r.last_commit.sha === process.env.GITHUB_SHA, `last_commit is not this commit: ${r.last_commit && r.last_commit.sha}`);
+      ok(r.tree && r.tree.files > 50 && r.tree.entries.some((e) => e.path === "runner/") && r.tree.entries.some((e) => e.path === "runner/test/"), "outline lacks runner/ or runner/test/");
+      ok(r.key_files && (r.key_files.ci || []).some((p) => p.endsWith("e2e-tools.yml")), "CI workflows not found");
+      ok(r.key_files.readme && r.readme && r.readme.length <= 200, "README missing or not trimmed");
+      ok(r.languages && r.languages.JavaScript > 50, `languages: ${JSON.stringify(r.languages)}`);
+      ok(!r.errors, `errors: ${JSON.stringify(r.errors)}`);
+      return `${r.tree.files} files, ${Object.keys(r.languages).length} languages, ${r.key_files.ci.length} workflows`;
+    }, { label: "repo_overview" });
   }
   await t("concat_parts", async () => {
     const p1 = crypto.randomBytes(500), p2 = crypto.randomBytes(700);

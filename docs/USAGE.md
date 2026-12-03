@@ -525,6 +525,30 @@ keeps only the facts an agent usually needs (GitHub's full PR object is about 25
   `reviews_error`, `checks_error`); a 403 on one kind of check is a `checks.warnings` entry, as in `wait_for_checks`.
 - Reads at most 5 PRs at a time. Read-only; reach it through `github` or add it to `LISTED_TOOLS`.
 
+## What is this repository? — `repo_overview` (runner 0.25.0)
+
+One call gives an agent the picture of a repository before it starts opening files.
+
+```json
+{"tool": "repo_overview", "arguments": {"owner": "OWNER", "repo": "REPO", "depth": 2}}
+```
+
+| part of the reply | what it holds |
+|---|---|
+| `repository` | full name, description, link, visibility, default branch, the `ref` used, fork / archived / template, homepage, topics, license (SPDX id), size in KB, stars, forks, open issues + PRs, which features are on, created / last push |
+| `languages` | languages in % of code bytes, largest first |
+| `last_commit` | SHA, first line of the message, author, date (of `ref`) |
+| `latest_release` | tag, name, date, number of assets; `null` when there is no release |
+| `tree` | `files`, `bytes`, `by_extension` (15 most common), `entries` = folder outline to `depth` (1–3, default 1): each folder with the files and bytes below it, each file with its size, submodules; at most `max_entries` (1–300, default 100), `entries_truncated` = how many more; `github_truncated` when GitHub cut the tree (over 100,000 entries) |
+| `key_files` | well-known files found, grouped: readme, license, contributing, changelog, agent_instructions (AGENTS.md, CLAUDE.md, llms.txt, copilot-instructions), node / python / go / rust / java / dotnet / c_cpp / ruby / php / dart manifests, container, ci (workflow files), cloud (wrangler, vercel, netlify, fly ...), git — top-level files only, except CI paths |
+| `readme` | the first `readme_chars` characters of the README (0–8000, default 1500; `0` = skip), `readme_truncated`; `null` when there is none |
+| `package_json` | name, version, type, private, engines, script names, dependency names, number of dev dependencies, workspaces |
+| `errors` | a part that failed (e.g. `{"tree": "GitHub API 409: Git Repository is empty."}`); the other parts are still returned |
+
+- Give `ref` (branch, tag or commit) to look at another branch; default = the default branch.
+- About 7 GitHub API calls, run in parallel. Only a missing repository fails the whole call. Read-only; reach it
+  through `github` or add it to `LISTED_TOOLS`.
+
 ## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
 
 Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"profiles - snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
