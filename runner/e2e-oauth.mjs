@@ -2,7 +2,7 @@
 // Does what Claude / ChatGPT do: 401 challenge -> metadata -> register -> approval (master password) -> token ->
 // /mcp -> refresh -> revoke. Never writes to GitHub: the one write it tries must be REFUSED (new sign-ins are
 // read-only). Never prints a token, the password or the Worker address. Needs OAUTH=on on the Worker.
-// Env: WORKER_URL, ADMIN_MASTER_PASSWORD. Each run leaves one revoked connection "OAuth: e2e-oauth probe".
+// Env: WORKER_URL, ADMIN_MASTER_PASSWORD. The final revoke also removes the probe's connection "OAuth: e2e-oauth probe" (Worker 0.9.1+).
 import crypto from "node:crypto";
 import fs from "node:fs";
 

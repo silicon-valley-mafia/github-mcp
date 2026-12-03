@@ -370,7 +370,10 @@ async function token(request, env) {
     // Label the new connection on the admin page; its permissions = the default tier (read-only unless changed).
     const data = await loadProfiles(env);
     if (!data.connections[conn]) {
-      data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `OAuth: ${k.n}`.slice(0, 120) });
+      data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `${OAUTH_LABEL}${k.n}`.slice(0, 120) });
+      // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
+      data.oauth = data.oauth && typeof data.oauth === "object" ? data.oauth : {};
+      data.oauth[conn] = { g: k.g, at: new Date().toISOString() };
       await saveProfiles(env, data);
     }
     return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() });
@@ -405,8 +408,89 @@ async function revoke(request, env) {
     const g = v ? await env.STATE.get(`oauth_grant:${v.g}`, "json") : null;
     if (g && g.client_id === a.client.id.slice(0, 600)) gid = v.g;
   }
-  if (gid) { await env.STATE.delete(`oauth_grant:${gid}`); grantSeen.set(gid, { ok: false, at: Date.now() }); }
+  if (gid) {
+    await env.STATE.delete(`oauth_grant:${gid}`);
+    grantSeen.set(gid, { ok: false, at: Date.now() });
+    try { await forgetSignIn(env, await keyId(`oauth:${gid}`)); } catch {} // the sign-in is already ended; tidy-up only
+  }
   return new Response(null, { status: 200, headers: { "cache-control": "no-store", ...CORS } });
+}
+
+// ---------- connection rows of ended sign-ins ----------
+// A sign-in's connection id is keyId("oauth:<grant id>"), new for every sign-in, so once its grant is gone (revoked, or
+// unused for 30 days and expired in KV) that row on the admin page can never be used again. Revoke removes it at once;
+// the cron sweep (at most every 6 h) removes the expired ones. Only rows whose label starts with "OAuth: " are removed.
+// Rows from before the index existed are found by listing live grants, and removed only when a second sweep (6 h+
+// later) still finds no grant for them: KV list can lag ~60 s behind a brand-new sign-in.
+export const OAUTH_LABEL = "OAuth: ";
+const SWEEP_EVERY_MS = 6 * 3600 * 1000;
+const SWEEP_MIN_AGE_MS = 10 * 60 * 1000; // never judge a sign-in in its first minutes (row is saved just before the grant)
+
+function dropRow(data, conn) {
+  let changed = false, removed = false;
+  const row = data.connections[conn];
+  if (row && String(row.label || "").startsWith(OAUTH_LABEL)) { delete data.connections[conn]; changed = removed = true; }
+  if (data.oauth && conn in data.oauth) { delete data.oauth[conn]; changed = true; }
+  if (data.oauth_dead && conn in data.oauth_dead) { delete data.oauth_dead[conn]; changed = true; }
+  return { changed, removed };
+}
+
+export async function forgetSignIn(env, conn) {
+  if (!env.STATE) return false;
+  const data = await loadProfiles(env);
+  const d = dropRow(data, conn);
+  if (d.changed) await saveProfiles(env, data);
+  return d.removed;
+}
+
+async function liveConns(env) {
+  if (typeof env.STATE.list !== "function") return null;
+  const live = new Set();
+  let cursor;
+  for (let page = 0; page < 50; page++) {
+    const r = await env.STATE.list({ prefix: "oauth_grant:", ...(cursor ? { cursor } : {}) });
+    for (const k of r.keys || []) live.add(await keyId(`oauth:${String(k.name).slice("oauth_grant:".length)}`));
+    if (r.list_complete || !r.cursor) return live;
+    cursor = r.cursor;
+  }
+  return null; // too many to be sure: leave the old rows alone
+}
+
+export async function oauthSweep(env, now = Date.now()) {
+  if (!env.STATE) return { skipped: "no KV" };
+  const last = Number(await env.STATE.get("oauth_sweep_at").catch(() => null)) || 0;
+  if (now - last < SWEEP_EVERY_MS) return { skipped: "ran recently" };
+  await env.STATE.put("oauth_sweep_at", String(now));
+  const data = await loadProfiles(env);
+  const removed = [];
+  let changed = false;
+  for (const [conn, e] of Object.entries(data.oauth || {})) {
+    const at = Date.parse(e && e.at);
+    if (!e || !e.g || !Number.isFinite(at) || now - at < SWEEP_MIN_AGE_MS) continue;
+    if (await env.STATE.get(`oauth_grant:${e.g}`)) continue;
+    const d = dropRow(data, conn);
+    changed = changed || d.changed;
+    if (d.removed) removed.push(conn);
+  }
+  // Rows from before the index: OAuth-labelled, not indexed.
+  const old = Object.keys(data.connections).filter((c) => String(data.connections[c].label || "").startsWith(OAUTH_LABEL) && !(data.oauth && c in data.oauth));
+  if (old.length) {
+    const live = await liveConns(env);
+    if (live) {
+      data.oauth_dead = data.oauth_dead && typeof data.oauth_dead === "object" ? data.oauth_dead : {};
+      for (const c of old) {
+        if (live.has(c)) { if (c in data.oauth_dead) { delete data.oauth_dead[c]; changed = true; } continue; }
+        const seen = Date.parse(data.oauth_dead[c]);
+        if (Number.isFinite(seen) && now - seen >= SWEEP_EVERY_MS) {
+          const d = dropRow(data, c);
+          changed = changed || d.changed;
+          if (d.removed) removed.push(c);
+        } else if (!Number.isFinite(seen)) { data.oauth_dead[c] = new Date(now).toISOString(); changed = true; }
+      }
+    }
+  }
+  if (changed) await saveProfiles(env, data);
+  return { removed };
 }
 
 // Router. Returns null when the path is not an OAuth path, or OAUTH is off (the caller answers 404 as before).

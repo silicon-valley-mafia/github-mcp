@@ -11,13 +11,13 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
-import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey } from "./oauth.js";
+import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
@@ -740,5 +740,6 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
     ctx.waitUntil(snapshotTick(env).catch(() => {}));
+    ctx.waitUntil(oauthSweep(env).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
   },
 };

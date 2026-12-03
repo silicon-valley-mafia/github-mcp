@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
-import { _resetOAuth, sign, redirectOk, redirectMatches, authServerMetadata } from "../src/oauth.js";
+import { _resetOAuth, sign, redirectOk, redirectMatches, authServerMetadata, oauthSweep } from "../src/oauth.js";
 import { applySettings } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
 
@@ -19,6 +19,7 @@ function kv() {
     async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); },
     async put(k, v) { m.set(k, v); },
     async delete(k) { m.delete(k); },
+    async list({ prefix = "" } = {}) { return { keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }; },
   };
 }
 function setup(over = {}) {
@@ -343,4 +344,105 @@ test("OAUTH runtime setting: on / off / empty accepted, anything else refused; h
   const on = setup();
   const h = await (await call(on.env, on.ctx, "/health", { headers: { authorization: `Bearer ${MCP_KEY}` } })).json();
   assert.equal(h.configured.oauth, true);
+});
+
+// ---- connection rows of ended sign-ins: removed on revoke and by the cron sweep ----
+const profilesOf = (env) => JSON.parse(env.STATE.m.get("profiles") || "{\"connections\":{}}");
+const MIN = 60000, HOUR = 3600000;
+async function connOf(env, tok) {
+  const gid = /^gmr\.([a-f0-9]{32})\./.exec(tok.refresh_token)[1];
+  return { gid, conn: await keyId(`oauth:${gid}`) };
+}
+
+test("sign-in indexes its connection; revoke removes the row at once, other rows untouched", async () => {
+  const { env, ctx } = setup();
+  const other = await keyId(MCP_KEY);
+  const { client, tok } = await signIn(env, ctx);
+  const { gid, conn } = await connOf(env, tok);
+  let p = profilesOf(env);
+  assert.match(p.connections[conn].label, /^OAuth: Claude/);
+  assert.equal(p.oauth[conn].g, gid);
+  p.connections[other] = { tier: "full", label: "my key" };
+  env.STATE.m.set("profiles", JSON.stringify(p));
+  const rv = await call(env, ctx, "/oauth/revoke", form({ token: tok.refresh_token, client_id: client.client_id }));
+  assert.equal(rv.status, 200);
+  p = profilesOf(env);
+  assert.equal(p.connections[conn], undefined, "row of the revoked sign-in is gone");
+  assert.equal(p.oauth[conn], undefined, "index entry is gone");
+  assert.equal(p.connections[other].label, "my key", "a non-OAuth row is never touched");
+  // revoking an unknown / already-revoked token changes nothing and still answers 200
+  assert.equal((await call(env, ctx, "/oauth/revoke", form({ token: tok.refresh_token, client_id: client.client_id }))).status, 200);
+});
+
+test("sweep: expired sign-in removed after 10 min; live and brand-new kept; runs at most every 6 h", async () => {
+  const { env, ctx } = setup();
+  const a = await connOf(env, (await signIn(env, ctx)).tok);
+  const b = await connOf(env, (await signIn(env, ctx)).tok);
+  env.STATE.m.delete(`oauth_grant:${a.gid}`); // KV expired it (30 days unused)
+  const t0 = Date.now();
+  assert.deepEqual((await oauthSweep(env, t0 + 2 * MIN)).removed, [], "too new to judge");
+  assert.ok(profilesOf(env).connections[a.conn]);
+  assert.equal((await oauthSweep(env, t0 + 3 * HOUR)).skipped, "ran recently");
+  const r = await oauthSweep(env, t0 + 7 * HOUR);
+  assert.deepEqual(r.removed, [a.conn]);
+  const p = profilesOf(env);
+  assert.equal(p.connections[a.conn], undefined);
+  assert.equal(p.oauth[a.conn], undefined);
+  assert.ok(p.connections[b.conn], "live sign-in kept");
+  assert.ok(p.oauth[b.conn]);
+});
+
+test("sweep: a raised (read-write) row of an ended sign-in is removed too; a renamed row (not 'OAuth: ') is kept", async () => {
+  const { env, ctx } = setup();
+  const a = await connOf(env, (await signIn(env, ctx)).tok);
+  const b = await connOf(env, (await signIn(env, ctx)).tok);
+  const p = profilesOf(env);
+  p.connections[a.conn].tier = "read-write";
+  p.connections[b.conn].label = "Claude on my laptop";
+  env.STATE.m.set("profiles", JSON.stringify(p));
+  env.STATE.m.delete(`oauth_grant:${a.gid}`);
+  env.STATE.m.delete(`oauth_grant:${b.gid}`);
+  const r = await oauthSweep(env, Date.now() + 7 * HOUR);
+  assert.deepEqual(r.removed, [a.conn]);
+  const q = profilesOf(env);
+  assert.ok(q.connections[b.conn], "owner-renamed row stays");
+  assert.equal(q.oauth[b.conn], undefined, "its index entry is dropped (sign-in is over)");
+});
+
+test("sweep: rows from before the index - removed only when two sweeps 6 h apart find no grant; live ones kept", async () => {
+  const { env, ctx } = setup();
+  const live = await connOf(env, (await signIn(env, ctx)).tok);
+  const p = profilesOf(env);
+  delete p.oauth[live.conn]; // pretend it was created before the index existed
+  const dead = "00000000000000aa";
+  p.connections[dead] = { tier: "read-only", label: "OAuth: e2e-oauth probe" };
+  p.connections["00000000000000bb"] = { tier: "full", label: "my key" };
+  env.STATE.m.set("profiles", JSON.stringify(p));
+  const t0 = Date.now();
+  let r = await oauthSweep(env, t0 + 7 * HOUR);
+  assert.deepEqual(r.removed, [], "first sighting only marks it");
+  assert.ok(profilesOf(env).oauth_dead[dead]);
+  r = await oauthSweep(env, t0 + 14 * HOUR);
+  assert.deepEqual(r.removed, [dead]);
+  const q = profilesOf(env);
+  assert.equal(q.connections[dead], undefined);
+  assert.ok(q.connections[live.conn], "old row with a live grant kept");
+  assert.equal((q.oauth_dead || {})[live.conn], undefined);
+  assert.equal(q.connections["00000000000000bb"].label, "my key");
+});
+
+test("sweep: old rows are left alone when KV cannot list; cron handler runs the sweep", async () => {
+  const { env, ctx } = setup();
+  const p = { version: 1, connections: { "00000000000000aa": { tier: "read-only", label: "OAuth: x" } } };
+  env.STATE.m.set("profiles", JSON.stringify(p));
+  const noList = { ...env, STATE: { ...env.STATE, list: undefined } };
+  await oauthSweep(noList, Date.now() + 7 * HOUR);
+  await oauthSweep(noList, Date.now() + 14 * HOUR);
+  assert.ok(profilesOf(env).connections["00000000000000aa"], "no list -> no guessing");
+  // cron: scheduled() starts the sweep (sweep mark written)
+  env.STATE.m.delete("oauth_sweep_at");
+  const waits = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) });
+  await Promise.all(waits);
+  assert.ok(env.STATE.m.get("oauth_sweep_at"), "scheduled() ran the sweep");
 });
