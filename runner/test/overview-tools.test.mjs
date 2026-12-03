@@ -175,6 +175,17 @@ test("summarisePackage: bad JSON, workspaces, engines", () => {
   assert.deepEqual(summarisePackage(JSON.stringify({ workspaces: { packages: ["x"] } })).workspaces, ["packages"]);
 });
 
+test("keyFiles: manifests one folder down count (monorepos); README/license/CI/git there do not; two down do not", () => {
+  const k = keyFiles([
+    blob("worker/package.json"), blob("worker/wrangler.toml"), blob("api/go.mod"), blob("web/Dockerfile"), blob("tools/AGENTS.md"),
+    blob("docs/README.md"), blob("sub/LICENSE"), blob("sub/.gitignore"), blob("x/ci.yml"), blob("a/b/package.json"),
+  ]);
+  assert.deepEqual(k, {
+    node: ["worker/package.json"], cloud: ["worker/wrangler.toml"], go: ["api/go.mod"], container: ["web/Dockerfile"],
+    agent_instructions: ["tools/AGENTS.md"],
+  });
+});
+
 test("keyFiles: folders never count as key files, even with a key-file name", () => {
   const k = keyFiles([dir("README"), dir("Makefile"), blob("x.txt")]);
   assert.deepEqual(k, {});
