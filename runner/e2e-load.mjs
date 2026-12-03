@@ -7,6 +7,9 @@
 // Measures per-piece latency (p50 / p95 / max), throughput, errors by code, retries, and server_info before / after
 // (uploads, memory peak, restarts, refusals). Writes only to a temporary branch "load/<run>" of the throwaway
 // repository E2E_REPO (name must contain "sandbox") and deletes it. Needs WORKER_URL, MCP_KEY, GITHUB_REPOSITORY_OWNER.
+// Cleanup (2026-12-03): the delete is retried on 429 / busy (run 46874307620 left a 90 MB load/74307620 behind after
+// one HTTP 429), and each run first removes load/<digits> branches left by earlier runs - safe because load tests never
+// overlap (concurrency group custom-github-mcp-load). LOAD_CLEAN_WAIT_MS = first retry wait (default 20000).
 import fs from "node:fs";
 import crypto from "node:crypto";
 
@@ -24,6 +27,7 @@ const BIG_PAR = int(process.env.LOAD_BIG_PARALLEL, 4, 1, 16);
 const PAR = int(process.env.LOAD_PARALLEL, 8, 0, 48);
 const PIECES = int(process.env.LOAD_PIECES, 4, 1, 50);
 const PIECE_KB = int(process.env.LOAD_PIECE_KB, 768, 1, 1400); // 1400 KB raw = ~1.87 MB base64, under the 2 MB cap
+const CLEAN_WAIT_MS = int(process.env.LOAD_CLEAN_WAIT_MS, 20000, 0, 120000);
 const RUN = String(process.env.GITHUB_RUN_ID || Date.now()).slice(-8);
 const B = `load/${RUN}`;
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
@@ -91,6 +95,20 @@ async function sendUpload(buf, pieceBytes, parallel) {
   return { uid, pieces: parts.length };
 }
 
+// Delete a scratch branch, retrying when the Worker / GitHub is only busy. Uses rpc() directly so cleanup errors don't
+// count in the load metrics. Returns true when deleted.
+const CLEAN_RETRY = /HTTP 429|RATE_LIMITED|RUNNER_BUSY|RUNNER_STARTING|RUNNER_RESTARTING|RUNNER_LOW_MEMORY|TIMEOUT|HTTP 5\d\d|fetch failed/;
+async function removeBranch(name, sha) {
+  const args = sha ? { owner: O, repo: R, branch: name, expected_sha: sha } : { owner: O, repo: R, branch: name };
+  for (let i = 1; ; i++) {
+    let r;
+    try { r = await rpc("delete_branch", args); } catch (e) { r = { err: `fetch failed: ${e.message}` }; }
+    if (!r.err) { console.log(`cleanup: ${name} deleted`); return true; }
+    if (i >= 4 || !CLEAN_RETRY.test(r.err)) { console.log(`cleanup: ${name} NOT deleted - ${String(r.err).slice(0, 120)}`); return false; }
+    await sleep(CLEAN_WAIT_MS * i);
+  }
+}
+
 const rows = [];
 let failed = 0;
 const check = (name, ok, detail = "") => {
@@ -106,6 +124,14 @@ try {
   const before = await info();
   metrics.runner = `${before.runner_version} run ${before.run_id}`;
   const main = await call("github_api", { path: `/repos/${O}/${R}/git/ref/heads/main` });
+  // Housekeeping uses rpc() (not call()) so its errors never count in the load metrics / 5xx check.
+  let old;
+  try { old = await rpc("github_api", { path: `/repos/${O}/${R}/git/matching-refs/heads/load/` }); } catch (e) { old = { err: `fetch failed: ${e.message}` }; }
+  if (old.err) console.log(`cleanup: could not list old load/ branches - ${String(old.err).slice(0, 120)}`);
+  for (const ref of Array.isArray(old.ok && old.ok.data) ? old.ok.data : []) {
+    const name = String(ref.ref || "").replace(/^refs\/heads\//, "");
+    if (/^load\/\d+$/.test(name) && name !== B) await removeBranch(name, ref.object && ref.object.sha);
+  }
   await call("github_api", { method: "POST", path: `/repos/${O}/${R}/git/refs`, body: { ref: `refs/heads/${B}`, sha: main.data.object.sha } });
 
   if (BIG_MB > 0) {
@@ -149,7 +175,7 @@ try {
 } catch (e) {
   check("run", false, e.message);
 }
-try { await call("delete_branch", { owner: O, repo: R, branch: B }); console.log(`cleanup: ${B} deleted`); } catch (e) { console.log(`cleanup: ${e.message.slice(0, 120)}`); }
+if (!(await removeBranch(B))) rows.push(`| WARN | cleanup | ${B} was not deleted; the next load run removes it |`);
 
 metrics.latency_ms = { pieces: lat.piece.length, p50: pct(lat.piece, 0.5), p95: pct(lat.piece, 0.95), max: pct(lat.piece, 1) };
 metrics.errors = errors;
