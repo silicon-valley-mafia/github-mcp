@@ -33,7 +33,8 @@ so the Worker picks it up.
   write to another person's repo even if you are a collaborator there.
 
 ## 3. Optional variables
-**When a change takes effect.** After changing `DEFAULT_TIER`, `PROFILES`, `AUDIT` or `MCP_ALLOWED_ORIGINS`, run
+**When a change takes effect.** After changing a Worker setting (`DEFAULT_TIER`, `PROFILES`, `AUDIT`,
+`MCP_ALLOWED_ORIGINS`, `TOOL_LISTING`, `RUNNER_LAYOUT`, `LISTED_TOOLS`, `MCP_MAX_BODY_MB`, `OAUTH`), run
 **"custom GitHub MCP - Worker settings"** (Actions → Run workflow, ~20 s, no redeploy): the Worker uses the new values
 within about 30 seconds. Every deploy sends them too, so the two never disagree. Deleting a variable and running it
 again returns that setting to its default. `ADMIN_LOGIN_MODE` is sent by every **ENABLE** run, so re-running ENABLE
@@ -46,6 +47,7 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
 | `PROFILES` | `on` (default) / `off` | `off` = emergency switch: no per-connection limits at all (every key acts as full). |
 | `AUDIT` | `on` (default) / `off` | `off` = the Worker sends no audit events. |
 | `MCP_ALLOWED_ORIGINS` | origins, comma separated (default: none) / `*` | `/mcp` refuses (403) any request that carries a browser `Origin` header other than the Worker's own, before the key is checked (MCP rule against DNS rebinding / web pages). Server-side clients (Copilot Studio, ChatGPT and Claude connectors, SDKs) send no `Origin` and are not affected. List a browser-based client here, e.g. `http://localhost:6274` for the MCP Inspector; `*` turns the check off. |
+| `OAUTH` | `on` / `off` or unset (default off) | OAuth 2.1 sign-in for chat apps that only offer a sign-in button (Claude.ai, ChatGPT, Gemini app, grok.com, Perplexity). The Worker becomes its own authorization server for `/mcp`; approving an app needs `ADMIN_MASTER_PASSWORD`; every sign-in is a new **read-only** connection. The API-key header keeps working. Off = OAuth addresses answer 404 and existing sign-ins stop at once. Details: [AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1). Live check: workflow **"custom GitHub MCP - OAuth sign-in check"**. |
 | `OUTPUT_MAX_CHARS` | `10000` .. `2000000` (default `100000`), or `off` | Reply budget per tool call (runner 0.9.0). A bigger reply is trimmed honestly: the biggest list is shortened (JSON stays valid) or a long text/log keeps its head and tail, and a note says what was cut and how to page for the rest. Exact-bytes tools (`read_file_any_size`, `read_blob`, `read_file_padded`) are never trimmed. Takes effect on the next runner start. |
 | `AUTO_PAGING_MS` | `5000` .. `110000` (default `40000`) | Time budget for one `all_pages` call (runner 0.9.2): paging stops between pages when it runs out and the reply says where to continue. Keep it under your client's tool timeout (ChatGPT ~60 s, Copilot Studio 120 s). Takes effect on the next runner start. |
 | `DEFAULT_VERBOSITY` | `full` (default) / `lean` / `minimal` | Detail level for official / hosted tool replies when a call does not pass `verbosity` (runner 0.9.4; docs/USAGE.md). `lean` cut a pull request object by more than 70% in the tests (mostly link keys and repeated user / repository objects). Invalid = `full`. Takes effect on the next runner start. |
@@ -72,6 +74,23 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
 | `AUDIT_FLUSH_MS` | `5000` .. `3600000` (default `30000`) | How often the runner writes audit events (one commit per write while busy). E.g. `300000` = every 5 min = less history noise, but up to 5 min of events lost if the runner is killed. Invalid = default. |
 | `AUDIT_LOG_DIR` | folder (default `github-mcp-audit`) | Folder inside the log repo. Plain relative path only; invalid = default. |
 | `AUDIT_LOG_BRANCH` | branch (default: the log repo's default branch) | Branch the audit log is written to. Invalid = default. |
+
+## 3a. Repository variable or environment variable?
+
+Every workflow that reads these settings runs in the environment `custom-github-mcp`. If a variable with the same
+name exists both in the repository and in that environment, **the environment value wins** (GitHub Docs, Actions
+→ Variables reference → "Configuration variable precedence"; checked live 2026-12-03: environment `OAUTH=on` beat
+repository `OAUTH=off`). So a setting can live in either place:
+
+| Where | Good for | Watch out |
+|---|---|---|
+| **Repository variables** (Settings → Secrets and variables → Actions → Variables) | the default; the admin page writes here | nothing special |
+| **Environment variables** (Settings → Environments → `custom-github-mcp` → Environment variables) | keeping every server setting next to its secrets, under the environment's protection rules | 1. A value here **hides** the repository value of the same name. 2. The admin page writes **repository** variables only (`LISTED_TOOLS` and the Runner settings rows such as `UPLOAD_MAX_OPEN`, `MAX_MINUTES`, `MCP_MAX_BODY_MB`). If one of those names also exists in the environment, the admin page change is undone at the next "Worker settings" run or runner start. Keep those names in one place only. 3. A workflow without `environment: custom-github-mcp` would not see it (every settings workflow here has it). |
+
+**Moving a variable** (for example `OAUTH`): create it in the environment with the same value → delete the
+repository one → run **"custom GitHub MCP - Worker settings"** (Worker settings) or let the runner restart (runner
+settings) → the run summary lists the value that was applied. The order (create first, then delete) means the
+setting is never missing.
 
 ## 4. Turning the admin page on and off
 - **On:** Actions → **"admin page - ENABLE"** → Run workflow. Read the passcode from `admin/PASSCODE.md` in your
@@ -104,6 +123,9 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
     ```
 - A refused call answers `PERMISSION_DENIED (<code>, connection <id>): <reason>. Nothing was read or changed.` and
   names the setting to change. Too many calls answer `RATE_LIMITED`.
+- **OAuth sign-ins** (`OAUTH=on`): every app you approve is its own connection, shown as `OAuth: <app name>` with the
+  note "(OAuth sign-in)". It starts at `DEFAULT_TIER` and is edited like any other connection. Switching it off ends
+  that sign-in at once. With `PROFILES=off` a sign-in still never gets more than read-only.
 
 ## Token expiry reminder (optional, nothing to set up)
 

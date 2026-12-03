@@ -50,6 +50,30 @@ repository variable `OAUTH=on` (then run "custom GitHub MCP - Worker settings") 
 
 The `GitHub` OAuth app cannot be used for this: GitHub has no DCR.
 
+### Step by step per app (menus checked 2026-12-03; they move often)
+
+Everywhere: the address is `https://<worker>/mcp`, the approval page needs the master password, the new connection
+is read-only until you raise it on the admin page.
+
+- **Claude (claude.ai, Desktop, phone; Free = 1 custom connector):** Connectors directory (claude.ai → Plugins /
+  Customize → Connectors) → **Add** → **Add custom connector** → name + address → **Continue** → keep the settings
+  marked **Detected** (Authentication "Sign in now") → **Add** → **Connect** → approve.
+  - OAuth client: "Use Claude's published identity" (a client metadata document) and "Register automatically"
+    (DCR) both work with this server. If the first one fails, remove the connector and add it again with
+    "Register automatically".
+  - Claude's own "Request headers" option (API key) is a beta for some organisations only; use the sign-in.
+  - Claude cannot change a connector's sign-in settings later: remove it and add it again.
+  - Turn it on per chat: **+** → Plugins / Connectors.
+- **ChatGPT (web):** chatgpt.com/plugins → **Add** → **Create custom MCP server** → address, authentication **OAuth**
+  → save → sign in → approve. Which plans may add custom servers changes often (see the table).
+- **Grok (grok.com):** grok.com/connectors → **New Connector** → **Custom** → address → sign in → approve.
+- **Gemini app:** gemini.google.com → Settings → **Connected Apps** → **Custom apps** → address (DCR) → sign in →
+  approve. Limits in the table (US, English, personal account).
+- **Perplexity:** custom remote connector, OAuth → address → sign in → approve.
+
+After connecting, ask the app to call `server_info`: it works on a read-only connection and shows the server is
+reachable. Then decide on the admin page what that app may do.
+
 ## Per-client notes
 
 - **Browser-based clients** (a page that calls `/mcp` from JavaScript, e.g. a browser MCP inspector): the Worker refuses a
