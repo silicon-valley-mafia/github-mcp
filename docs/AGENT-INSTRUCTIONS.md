@@ -35,6 +35,7 @@ CHOOSING THE TOOL
     wait for CI / see why a check failed         wait_for_checks (call again with its `next` while not finished)
     several pull requests at once                read_pull_requests (up to 30; include files/reviews/checks)
     what is this repository (before reading)     repo_overview (facts, languages, outline, key files, README start)
+    attach a file to a release                   upload_release_asset (release itself: github_api /releases)
     copy / move files or join parts              copy_path, concat_parts
     merges, tags, executable bits, LFS, several commits in one push     git_session_open -> git_run -> git_push
     a whole branch to another repo / branch      git_branch_transfer (mode "history" or "snapshot")
