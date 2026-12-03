@@ -16,6 +16,7 @@ const EXPLICIT = {
   wait_for_checks: "read", // waits for CI + reads failed-job logs (runner/ci-tools.mjs)
   read_pull_requests: "read", // many PRs in one call (runner/pr-tools.mjs)
   repo_overview: "read", // repository overview in one call (runner/overview-tools.mjs)
+  upload_release_asset: "write", // overwrite:true is upgraded to destructive by effectOf()
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
@@ -105,6 +106,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
+  if (tool === "upload_release_asset" && args.overwrite === true) return "destructive"; // deletes the old asset
   if (tool === "download_folder" && args.save_to) return "write"; // commits the zip to save_to
   if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;

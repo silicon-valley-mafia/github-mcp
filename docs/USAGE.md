@@ -556,6 +556,30 @@ One call gives an agent the picture of a repository before it starts opening fil
 - About 7 GitHub API calls, run in parallel. Only a missing repository fails the whole call. Read-only; reach it
   through `github` or add it to `LISTED_TOOLS`.
 
+## Release assets — `upload_release_asset` (runner 0.27.0)
+
+Create, edit and publish the release itself with `github_api` (`POST /repos/OWNER/REPO/releases`, `PATCH .../releases/ID`).
+What `github_api` can't do is the **asset upload**: GitHub takes the raw file bytes at `uploads.github.com`. This tool
+does that part.
+
+```json
+{"tool": "upload_release_asset", "arguments": {"owner": "OWNER", "repo": "REPO", "tag": "v1.2.0", "from_path": "dist/app-linux-x64.zip", "from_ref": "v1.2.0"}}
+```
+
+- The release: `tag` (draft releases are found too, by looking through the release list) **or** `release_id`.
+- The bytes: exactly one of `content_base64` (small files), `url` (an https download, `max_bytes` up to 100 MB),
+  `upload_id` (big files sent in pieces with `upload_chunk`), `from_path` (+ `from_ref`) = a file already in the
+  repository. Up to 100 MB per call (GitHub itself allows 2 GiB per asset).
+- `name`: the asset file name (default: the `from_path` file name); plain name only, no `/`. Optional `label`.
+  `content_type` is guessed from the name (`.zip` → `application/zip`, unknown → `application/octet-stream`).
+- An asset with the same name is **refused** (`uploaded: false`, `existing_asset_id`) unless `overwrite: true`, which
+  deletes the old asset first — so `overwrite: true` counts as a **destructive** call for connection permissions.
+- `expected_sha256`: nothing is uploaded when the bytes differ. After the upload, GitHub's stored size is compared with
+  the bytes sent; a difference is an error, not a success.
+- Reply: `asset` (id, name, label, size, content_type, state, download_url), `sha256`, `bytes`, `release` (id, tag,
+  draft, prerelease, url), and `replaced` when an old asset was deleted.
+- Token: a fine-grained token needs **Contents: write** on the repository.
+
 ## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
 
 Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"profiles - snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
