@@ -152,3 +152,33 @@ Not everyone runs this on GitHub Actions + Cloudflare. Every place the server wr
 - File layout is the same as in the log repo: `<AUDIT_FILE_DIR>/<AUDIT_LOG_DIR>/<yyyy-mm>/<yyyy-mm-dd>.jsonl`. Events never contain argument values or tokens.
 - A wrong value never crashes the server and never writes somewhere unexpected: the log is switched **off** and `server_info.audit_log.warning` says why (e.g. `AUDIT_SINK=repo` without `AUDIT_LOG_REPO`).
 - `server_info` shows `audit_log.sink` (`repo` / `file` / `off`) and `storage` (the folders in use).
+
+## Runner tunnel: Quick Tunnel or named tunnel (optional, #104)
+
+By default the runner is reached through a Cloudflare **Quick Tunnel** (random `trycloudflare.com` address, no setup).
+Quick Tunnels are sometimes refused at start (`429 Tunnelstore request failed`). A **named tunnel** reached by the
+Worker through a **Workers VPC** binding avoids that, needs **no domain** and has **no public address**.
+
+Switch with the repository variable **`RUNNER_TUNNEL`** (no redeploy needed; the next runner start uses it):
+
+| value | behaviour |
+|---|---|
+| `quick` or unset | Quick Tunnel only (default) |
+| `named` | named tunnel only; the runner stops with the reason if it can't use it |
+| `auto` | named tunnel first; Quick Tunnel by itself if the named one fails or the Worker refuses it |
+
+**Fallback toggle:** set `RUNNER_TUNNEL` back to `quick` (or delete it) and restart the runner.
+
+One-time setup:
+1. Give the deploy token (`CLOUDFLARE_API_TOKEN`) these extra permissions (editing a token keeps its value):
+   **Account > Cloudflare Tunnel: Edit** and **Account > Connectivity Directory: Admin** (includes Bind/Read).
+2. Run the workflow **"VPC probe"** (`vpc-probe.yml`). It creates two tunnels (`github-mcp-runner`,
+   `github-mcp-runner-h`, one per hand-over slot) and one VPC Service each (http, `127.0.0.1:8090`), then proves the
+   route end to end with a throw-away Worker that it deletes again. Safe to re-run; it only creates what is missing.
+3. Re-run **"custom GitHub MCP - test and deploy Worker"** once: the deploy adds the bindings `RUNNER_VPC` /
+   `RUNNER_VPC_H` (step "Workers VPC bindings"). Without them a `named` runner is refused (HTTP 409) and `auto` falls back.
+4. Set `RUNNER_TUNNEL=auto`, then restart the runner (cancel its run; the next call starts a new one).
+
+Check: `wake_runner` answers `runner is up (named tunnel via Workers VPC, slot default)` or `(Quick Tunnel)`.
+No new secrets: the runner fetches the tunnel's run token at start with the deploy token, masked, and deletes it
+after handing it to cloudflared. Runner B (split layout) always uses a Quick Tunnel. Workers VPC is in beta.
