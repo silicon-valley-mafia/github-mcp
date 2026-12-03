@@ -1,0 +1,99 @@
+# Hosting it yourself (HTTP mode)
+
+Three ways to run this server:
+
+| Way | Runs on | Reached by | Sign-in | Guide |
+|---|---|---|---|---|
+| **Hosted** | Cloudflare Worker + GitHub Actions runner (free tiers) | anything on the internet | API key, or OAuth for chat apps | [SETUP.md](SETUP.md), [AUTH.md](AUTH.md) |
+| **Local (stdio)** | your computer, started by the client | that one client | none (your token) | [LOCAL.md](LOCAL.md) |
+| **Self-hosted (HTTP)** | any machine with Node 20+: VPS, home server, container, PaaS | whoever can reach your HTTPS address | API key (`MCP_KEY`) | this page |
+
+HTTP mode is local mode with a network door: the same tools and settings as [LOCAL.md](LOCAL.md), served at
+`POST /mcp` (MCP Streamable HTTP, JSON replies) instead of stdin / stdout. No Cloudflare account, no Actions minutes,
+no wake-up delay.
+
+## Start it
+
+```sh
+export MCP_GH_PAT=github_pat_...                     # the GitHub token (its rights are the upper limit)
+export MCP_KEY=$(openssl rand -hex 24)                # client key(s), comma separated, 16+ characters each
+export MCP_HTTP_PORT=8080
+node runner/local.mjs
+# -> ready on http://127.0.0.1:8080/mcp (HTTP mode, 1 key(s)) ...
+```
+
+Windows PowerShell: `$env:MCP_HTTP_PORT="8080"` etc., then `node runner\local.mjs`.
+
+Check: `curl http://127.0.0.1:8080/health` answers `{"ok":true,...,"mode":"local-http"}`. Then from a client call
+`server_info`: `http.enabled` is `true`.
+
+## Settings (in addition to LOCAL.md's)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MCP_HTTP_PORT` | unset = stdio mode | Port for HTTP mode. `0` = any free port (printed at start). |
+| `MCP_KEY` | **required** | Client keys, comma separated, each 16+ characters. Clients send `Authorization: Bearer <key>`. HTTP mode refuses to start without one. One key per client: audit lines show `conn: "http:<16-hex id>"` (first 16 hex of the key's SHA-256), never the key. |
+| `MCP_HTTP_HOST` | `127.0.0.1` | Address to listen on. Keep the default and let an HTTPS proxy on the same machine forward to it. `0.0.0.0` only inside a container or a private network. |
+| `MCP_ALLOWED_ORIGINS` | none | Browser pages allowed to call `/mcp` (a request **with** an `Origin` header is refused otherwise; server-side clients send none). `*` = check off. |
+| `MCP_MAX_BODY_MB` | `8` | Largest call accepted (1..100, or `off`). Bigger ones get HTTP 413 before they are read; send big files with `upload_chunk`. |
+| `RUN_COMMAND_HTTP` | off | `run_command` ([LOCAL.md](LOCAL.md)) is also off in HTTP mode unless this is `on` **and** `RUN_COMMAND=on`: callers may be on other machines. |
+
+Not here: OAuth sign-in and per-connection permissions (Worker features, [AUTH.md](AUTH.md)). Every key gets the same
+tools; the GitHub token and `ALLOWED_OWNERS` are the limits. For a read-only server, give the token read-only rights.
+
+## Put HTTPS in front
+
+Chat apps and other machines need `https://`. Pick one:
+
+- **Caddy** (gets a certificate by itself) - `Caddyfile`:
+  ```
+  mcp.example.com {
+      reverse_proxy 127.0.0.1:8080
+  }
+  ```
+- **nginx**: a normal TLS server block with `location /mcp { proxy_pass http://127.0.0.1:8080; proxy_read_timeout 300s; }`
+  and `client_max_body_size` at least `MCP_MAX_BODY_MB`.
+- **Cloudflare Tunnel** (no open port, no own domain needed for a quick test):
+  `cloudflared tunnel --url http://127.0.0.1:8080` prints an `https://<name>.trycloudflare.com` address.
+- **Tailscale**: `tailscale serve 8080` (your tailnet only) or `tailscale funnel 8080` (public).
+
+Then the client address is `https://<your host>/mcp` with header `Authorization: Bearer <key>`.
+
+## Keep it running
+
+- **Linux (systemd)** - `/etc/systemd/system/github-mcp.service`:
+  ```ini
+  [Unit]
+  Description=custom GitHub MCP (HTTP mode)
+  After=network-online.target
+
+  [Service]
+  WorkingDirectory=/opt/github-mcp
+  ExecStart=/usr/bin/node runner/local.mjs
+  EnvironmentFile=/etc/github-mcp.env
+  Restart=on-failure
+  User=github-mcp
+
+  [Install]
+  WantedBy=multi-user.target
+  ```
+  `/etc/github-mcp.env` (mode 600) holds `MCP_GH_PAT=...`, `MCP_KEY=...`, `MCP_HTTP_PORT=8080`.
+  `systemctl enable --now github-mcp`; logs: `journalctl -u github-mcp`.
+- **Container**: any `node:22` image; copy the repository, `CMD ["node", "runner/local.mjs"]`, set the variables at
+  run time (never bake the token into the image), `MCP_HTTP_HOST=0.0.0.0` inside the container and publish the port
+  only to the proxy (`-p 127.0.0.1:8080:8080`). Add `git` (and `gh`) to the image if you want git sessions / `gh_run`.
+- **PaaS** (Render, Railway, Fly.io ...): start command `node runner/local.mjs`, variables in the dashboard,
+  `MCP_HTTP_HOST=0.0.0.0`, `MCP_HTTP_PORT` = the port the platform gives (often `$PORT`). The platform's HTTPS is
+  the front. Uploads and git sessions live on its disk until a restart.
+- **Windows**: Task Scheduler "At startup" running `node runner\local.mjs` with the variables set for that user, or
+  a service wrapper such as NSSM.
+
+Logs go to stderr. `AUDIT_SINK=file` keeps an audit trail on the machine ([LOCAL.md](LOCAL.md)).
+
+## Security checklist
+
+1. Long random key per client (`openssl rand -hex 24`); remove a key from `MCP_KEY` and restart to cut a client off.
+2. Keep `MCP_HTTP_HOST=127.0.0.1` behind a proxy; never expose plain HTTP to the internet.
+3. Give `MCP_GH_PAT` only the repositories and permissions the clients need; set `ALLOWED_OWNERS`.
+4. Leave `RUN_COMMAND_HTTP` off unless every key holder may run programs on that machine.
+5. Watch `server_info` -> `http`: counts of refused keys / origins / oversize calls since start.
