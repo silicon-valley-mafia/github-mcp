@@ -57,6 +57,8 @@ export function runCommandConfig(env = process.env, cwd = process.cwd()) {
   else if (env.MCP_MODE !== "local") cfg.reason = "only available in local mode (runner/local.mjs)";
   else if (String(env.GITHUB_ACTIONS || "") === "true" && String(env.RUNNER_ENVIRONMENT || "") !== "self-hosted")
     cfg.reason = "refused on a GitHub-hosted runner";
+  else if (env.MCP_TRANSPORT === "http" && String(env.RUN_COMMAND_HTTP || "").trim().toLowerCase() !== "on")
+    cfg.reason = "off in HTTP mode: callers may be remote (owner: also set RUN_COMMAND_HTTP=on)";
   else if (allow !== "*" && !allow.length) cfg.reason = "no programs allowed (owner: set RUN_COMMAND_ALLOW, e.g. npm,node,python)";
   else if (!fs.existsSync(cfg.dir) || !fs.statSync(cfg.dir).isDirectory()) cfg.reason = `RUN_COMMAND_DIR ${cfg.dir} is not a folder`;
   else cfg.enabled = true;

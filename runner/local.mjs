@@ -39,9 +39,15 @@ const { sweepUploads } = await import("./upload-store.mjs");
 const { uploadDir, scratchRoot } = await import("./paths.mjs");
 const { makeTokenPool } = await import("./token-pool.mjs");
 const { makeRunCommand } = await import("./run-command.mjs");
+const { httpConfig, makeHttpFront } = await import("./local-http.mjs");
+const http = await import("node:http");
 
 const env = process.env;
 const log = (m) => console.error(`[custom-github-mcp local] ${m}`);
+// Self-hosted HTTP mode (MCP_HTTP_PORT): checked first, so a bad setup never starts half-open.
+const httpCfg = httpConfig(env);
+if (httpCfg.error) { log(`HTTP mode not started: ${httpCfg.error}`); process.exit(1); }
+if (httpCfg.enabled) env.MCP_TRANSPORT = "http";
 const { token, from } = tokenFromEnv(env);
 if (!token) {
   log("no GitHub token: set MCP_GH_PAT (or GITHUB_PERSONAL_ACCESS_TOKEN / GITHUB_TOKEN / GH_TOKEN) in the client's env settings.");
@@ -83,10 +89,13 @@ const idem = makeIdempotencyStore();
 // #85 run_command: off unless RUN_COMMAND=on + RUN_COMMAND_ALLOW (runner/run-command.mjs, docs/LOCAL.md).
 const runCmd = makeRunCommand({ env });
 if (String(env.RUN_COMMAND || "").trim()) log(`run_command: ${runCmd.enabled ? `on (allowed: ${[].concat(runCmd.stats().allow).join(", ")}; folder ${runCmd.stats().dir})` : runCmd.stats().reason}`);
+// server_info.http: the HTTP front's settings + counters (an "extra" that adds no tool: enabled stays false).
+let front = null;
+const httpInfo = { tool: { name: "http" }, enabled: false, stats: () => (front ? front.stats() : { enabled: false, transport: "stdio" }) };
 const runnerKey = crypto.randomBytes(24).toString("hex"); // in-process only; never leaves this process
 const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_URL : "local:none",
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
-  callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd] });
+  callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd, httpInfo] });
 const keyOk = runnerKeyMatches(runnerKey);
 const chain = withIdempotency(withQueue((req, res) => h.http(req, res), queue), idem);
 const serve = withAudit(chain, audit, keyOk);
@@ -113,6 +122,25 @@ function finish() {
 process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
 
+if (httpCfg.enabled) {
+  front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: audit.enabled, version: SERVER_VERSION, log });
+  const srv = http.createServer((req, res) => { front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); });
+  srv.requestTimeout = 0; // long tool calls (big pushes) must not be cut by Node's 5-minute default
+  srv.on("error", (e) => { // port in use / no permission: a clear reason, never a stack trace
+    log(`HTTP mode could not listen on ${httpCfg.host}:${httpCfg.port}: ${e.code || ""} ${String(e.message || e).slice(0, 200)}`);
+    process.exit(1);
+  });
+  srv.listen(httpCfg.port, httpCfg.host, () => {
+    const a = srv.address();
+    log(`${SERVER_VERSION} ready on http://${httpCfg.host}:${a.port}/mcp (HTTP mode, ${httpCfg.keys.length} key(s)). Token from ${from}; ` +
+      `owners: ${env.ALLOWED_OWNERS || "(none)"}; audit: ${audit.enabled ? sink.mode : "off"}. Put HTTPS in front before exposing it.`);
+  });
+  const stop = () => { srv.close(); finish(); };
+  process.removeListener("SIGTERM", finish);
+  process.removeListener("SIGINT", finish);
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+} else {
 const pending = new Set();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -124,3 +152,4 @@ rl.on("close", async () => { await Promise.allSettled([...pending]); finish(); }
 
 log(`${SERVER_VERSION} ready on stdio. Token from ${from}; owners: ${env.ALLOWED_OWNERS || "(none)"}; official tools: ` +
   `${useGms ? "GMS_URL" : remote ? "GitHub hosted MCP" : "off"}; audit: ${audit.enabled ? sink.mode : "off"}; scratch: ${scratchRoot()}`);
+}

@@ -32,13 +32,13 @@ export function tokenFromEnv(env = process.env) {
 
 // One audit event per local tools/call: the same short fields the Worker sends (never argument values beyond
 // owner/repo, branch and path). conn = "local". withAudit adds outcome + ms after the call.
-export function auditEventFor(msg, now = new Date()) {
+export function auditEventFor(msg, now = new Date(), conn = "local") {
   if (!msg || msg.method !== "tools/call" || !msg.params || typeof msg.params !== "object") return null;
   const name = String(msg.params.name || "");
   if (!name) return null;
   const a = msg.params.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {};
   const s = (v) => (typeof v === "string" && v ? v : undefined);
-  const ev = { at: now.toISOString(), conn: "local", tool: name, decision: "allow" };
+  const ev = { at: now.toISOString(), conn, tool: name, decision: "allow" };
   if (s(a.owner) && s(a.repo)) ev.repo = `${a.owner}/${a.repo}`;
   if (s(a.branch) || s(a.ref)) ev.branch = s(a.branch) || s(a.ref);
   if (s(a.path)) ev.path = a.path;
@@ -70,7 +70,7 @@ export function fakeExchange(body, headers = {}) {
 // Turns stdin lines into handler calls and handler replies into stdout messages.
 // serve(req, res) = the runner chain; write(obj) prints one message; runnerKey = this process's random key;
 // audit = true to attach an X-Audit event to every tools/call.
-export function makeLineHandler({ serve, write, runnerKey, audit = false, now = () => new Date() }) {
+export function makeLineHandler({ serve, write, runnerKey, audit = false, now = () => new Date(), conn = "local" }) {
   async function one(msg) {
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
       return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
@@ -78,7 +78,7 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     // A reply from the client (we never send requests to it): nothing to do.
     if (!("method" in msg) && ("result" in msg || "error" in msg)) return null;
     const headers = { "x-runner-key": runnerKey };
-    const ev = audit ? auditEventFor(msg, now()) : null;
+    const ev = audit ? auditEventFor(msg, now(), conn) : null;
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);
     await serve(x.req, x.res);
