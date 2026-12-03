@@ -174,6 +174,9 @@ test("consent: wrong password re-shows the page; 5 failures lock; deny returns a
   const locked = await approve(env, ctx, req, PW);
   assert.equal(locked.status, 429, "even the right password waits for the lock");
   env.STATE.m.delete("oauth_fail");
+  assert.equal((await approve(env, ctx, req, "wrong")).status, 401);
+  assert.equal((await approve(env, ctx, req, PW)).status, 302);
+  assert.equal(env.STATE.m.has("oauth_fail"), false, "a right password clears earlier misses");
   const deny = await approve(env, ctx, req, "", "deny");
   assert.equal(new URL(deny.headers.get("location")).searchParams.get("error"), "access_denied");
   const old = await sign(env, "gmq", { c: j.client_id, n: "x", ru: CB, ch: "c".repeat(43), st: "", exp: Date.now() - 1 });
