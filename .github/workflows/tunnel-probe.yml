@@ -1,0 +1,68 @@
+name: "tunnel probe (named tunnel / Workers VPC feasibility)"
+# Read-only feasibility check for a named Cloudflare Tunnel reached through Workers VPC (owner has no domain).
+# 1. Can a GitHub-hosted runner reach Cloudflare's tunnel edge on port 7844 (QUIC over UDP, which Workers VPC
+#    requires; TCP = the HTTP/2 fallback)?
+# 2. What can the deploy token (CLOUDFLARE_API_TOKEN) already see: tunnels, Workers VPC services?
+# Creates nothing, changes nothing, prints no secret or response body. Results are annotations, so they can be read
+# through the check-run API even while the MCP runner is down.
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [tunnel-probe]
+  push:
+    branches: [main]
+    paths: [".github/workflows/tunnel-probe.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: custom-github-mcp
+    steps:
+      - name: "Edge reachability (UDP/QUIC + TCP, port 7844)"
+        run: |
+          python3 -m venv qv && qv/bin/pip install --quiet "aioquic>=1.0,<2"
+          cat > quic_probe.py <<'PY'
+          import asyncio, ssl, sys
+          from aioquic.asyncio import connect
+          from aioquic.quic.configuration import QuicConfiguration
+
+          async def one(host):
+              cfg = QuicConfiguration(is_client=True, alpn_protocols=["argotunnel"], server_name="quic.cftunnel.com")
+              cfg.verify_mode = ssl.CERT_NONE
+              try:
+                  async with connect(host, 7844, configuration=cfg, wait_connected=True):
+                      return "handshake OK (UDP reachable)"
+              except asyncio.TimeoutError:
+                  return "TIMEOUT (no UDP answer)"
+              except ConnectionError as e:
+                  return f"peer closed the handshake (UDP reachable): {e}"
+              except Exception as e:
+                  return f"error {type(e).__name__}: {str(e)[:120]}"
+
+          async def main():
+              for host in ("region1.v2.argotunnel.com", "region2.v2.argotunnel.com"):
+                  try:
+                      r = await asyncio.wait_for(one(host), 15)
+                  except asyncio.TimeoutError:
+                      r = "TIMEOUT (no UDP answer)"
+                  lvl = "warning" if "TIMEOUT" in r or r.startswith("error") else "notice"
+                  print(f"::{lvl} title=QUIC 7844 {host}::{r}")
+          asyncio.run(main())
+          PY
+          qv/bin/python quic_probe.py
+          for h in region1.v2.argotunnel.com region2.v2.argotunnel.com; do
+            if timeout 8 bash -c "</dev/tcp/$h/7844" 2>/dev/null; then echo "::notice title=TCP 7844 $h::connect OK"
+            else echo "::warning title=TCP 7844 $h::connect failed"; fi
+          done
+      - name: "What the deploy token can see (status codes only)"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "::warning title=API::token or account id missing"; exit 0; }
+          api() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4$1" || echo 000; }
+          echo "::notice title=API token verify::HTTP $(api /user/tokens/verify)"
+          echo "::notice title=API list tunnels (needs Cloudflare Tunnel Read)::HTTP $(api "/accounts/$CLOUDFLARE_ACCOUNT_ID/cfd_tunnel?per_page=1&is_deleted=false")"
+          echo "::notice title=API list Workers VPC services (needs Connectivity Directory)::HTTP $(api "/accounts/$CLOUDFLARE_ACCOUNT_ID/connectivity/directory/services")"
