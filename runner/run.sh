@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # custom GitHub MCP - runner job (started on demand by the Worker; stops after IDLE_MINUTES without requests).
 # Public repo: logs are public. Never print the tunnel URL, tokens or file contents.
-# Needs env: RUNNER_KEY, MCP_GH_PAT, WORKER_URL. Optional: IDLE_MINUTES (15), MAX_MINUTES (345).
+# Needs env: RUNNER_KEY, MCP_GH_PAT, WORKER_URL. Optional: IDLE_MINUTES (15), MAX_MINUTES (345),
+# RUNNER_TUNNEL quick (default) | named | auto (#104; named = token file from the workflow step "Named tunnel token").
 set -uo pipefail
 T0=$(date +%s)
 IDLE_MINUTES=${IDLE_MINUTES:-15}
@@ -152,6 +153,42 @@ log "servers up"
 #    (TODO #86, seen twice on 2026-12-01: cloudflared exited within ~2 s three times in 13 s). Up to TUNNEL_TRIES
 #    fresh tunnels with growing pauses (5, 10, 20, 30, 45 s ... ~2 min in total) before giving up; each failure
 #    prints cloudflared's own error lines with every address blanked, so the reason is visible in the public log.
+# 3a. Tunnel mode (#104), repository variable RUNNER_TUNNEL:
+#   quick (default) = Quick Tunnel only (the steps below); named = named tunnel only, reached by the Worker through a
+#   Workers VPC binding (no public address); auto = named first, Quick Tunnel when the named one fails or the Worker
+#   refuses it. The named tunnel's run token comes from a file written (masked) by the workflow step "Named tunnel
+#   token" and is deleted at once; cloudflared gets it through its environment only.
+TUNNEL_MODE=$(printf '%s' "${RUNNER_TUNNEL:-quick}" | tr 'A-Z' 'a-z')
+case "$TUNNEL_MODE" in quick|named|auto) ;; *) log "RUNNER_TUNNEL '$TUNNEL_MODE' is not quick/named/auto; using quick"; TUNNEL_MODE=quick;; esac
+if [ "$ROLE" = b ] && [ "$TUNNEL_MODE" != quick ]; then log "runner B always uses a Quick Tunnel"; TUNNEL_MODE=quick; fi
+TRANSPORT=quick
+VPC_SLOT=$([ "${RUNNER_SLOT:-}" = h ] && echo h || echo "")
+TOKEN_FILE=${NAMED_TUNNEL_TOKEN_FILE:-${RUNNER_TEMP:-/tmp}/named-tunnel.token}
+NAMED_WHY=""
+start_named() {
+  [ -s "$TOKEN_FILE" ] || { NAMED_WHY="no tunnel token (workflow step 'Named tunnel token' wrote none)"; return 1; }
+  TUNNEL_TOKEN="$(cat "$TOKEN_FILE")" ./bin/cloudflared tunnel --no-autoupdate --protocol quic run > cf.log 2>&1 &
+  CF_PID=$!
+  rm -f "$TOKEN_FILE"
+  for i in $(seq 1 45); do
+    grep -q 'Registered tunnel connection' cf.log && return 0
+    kill -0 "$CF_PID" 2>/dev/null || break
+    sleep 1
+  done
+  NAMED_WHY="named tunnel did not connect in 45 s"
+  why=$(cf_reason)
+  [ -n "$why" ] && echo "$why"
+  return 1
+}
+# The tool list for the Worker's cache, read locally (a named tunnel has no public address to test through; the
+# Worker tests the VPC route itself when this runner registers).
+local_tools() {
+  code=$(curl -sS -o tools.json -w '%{http_code}' -X POST "http://127.0.0.1:$AGG_PORT/mcp" -H 'Content-Type: application/json' \
+    -H "X-Runner-Key: $RUNNER_KEY" --max-time 25 --data "$LIST" 2>/dev/null || echo 000)
+  [ "$code" = "200" ] && jq -e '.result.tools | length > 0' tools.json > /dev/null 2>&1
+}
+stop_tunnel() { [ -n "$CF_PID" ] && { kill "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null; }; CF_PID=""; }
+
 TUNNEL_TRIES=${TUNNEL_TRIES:-6}
 TUNNEL_WAITS=(5 10 20 30 45 60)
 cf_reason() {
@@ -189,6 +226,8 @@ self_test() {
   done
   return 1
 }
+quick_tunnel() {
+OK=0
 for t in $(seq 1 "$TUNNEL_TRIES"); do
   if start_tunnel; then
     log "tunnel registered (try $t/$TUNNEL_TRIES)"
@@ -208,22 +247,59 @@ for t in $(seq 1 "$TUNNEL_TRIES"); do
     nap "$w"
   fi
 done
-[ "$OK" = 1 ] || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
+[ "$OK" = 1 ]
+}
+if [ "$TUNNEL_MODE" != quick ]; then
+  if start_named && local_tools; then
+    TRANSPORT=vpc
+    log "named tunnel connected (slot ${VPC_SLOT:-default}, $(grep -c 'Registered tunnel connection' cf.log) connections)"
+  else
+    [ -n "$NAMED_WHY" ] || NAMED_WHY="runner server did not list its tools (HTTP $code)"
+    stop_tunnel
+    [ "$TUNNEL_MODE" = named ] && die "RUNNER_TUNNEL=named: $NAMED_WHY"
+    log "named tunnel not used ($NAMED_WHY); falling back to a Quick Tunnel"
+    ann warning "named tunnel not used, Quick Tunnel instead" "$NAMED_WHY"
+  fi
+fi
+[ "$TRANSPORT" = vpc ] || quick_tunnel || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
 log "self-test ok: $(jq '.result.tools | length' tools.json) tools"
 log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.hosted // "?"')"
 
 # 5. register with the Worker
-jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap"], tools:$t[0].result.tools}' > register.json
-for i in $(seq 1 5); do
-  code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
-    -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
-  [ "$code" = "200" ] && break
-  sleep 3
-done
-rm -f register.json
+#    vpc (#104): no address is sent; the Worker tests GET /status through its VPC binding first (HTTP 409 = no binding,
+#    502 = route not working yet) and those are retried for ~40 s while the new connector spreads.
+register_once() {
+  if [ "$TRANSPORT" = vpc ]; then
+    jq -n --arg run "$RUN_ID" --arg role "$ROLE" --arg slot "$VPC_SLOT" --slurpfile t tools.json \
+      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap"], tools:$t[0].result.tools}' > register.json
+  else
+    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap"], tools:$t[0].result.tools}' > register.json
+  fi
+  local tries=5 pause=3
+  [ "$TRANSPORT" = vpc ] && { tries=8; pause=5; }
+  for i in $(seq 1 "$tries"); do
+    code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
+      -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
+    [ "$code" = "200" ] && break
+    [ "$TRANSPORT" = vpc ] && [ "$code" = 409 ] && break   # this Worker has no VPC binding: retrying will not help
+    sleep "$pause"
+  done
+  rm -f register.json
+}
+register_once
+if [ "$code" != "200" ] && [ "$TRANSPORT" = vpc ]; then
+  why="Worker refused the named tunnel (HTTP $code: $(head -c 200 reg.out))"
+  [ "$TUNNEL_MODE" = named ] && die "RUNNER_TUNNEL=named: $why"
+  log "$why; falling back to a Quick Tunnel"
+  ann warning "named tunnel refused, Quick Tunnel instead" "$why"
+  stop_tunnel
+  TRANSPORT=quick
+  quick_tunnel || die "no working tunnel after $TUNNEL_TRIES tries (last HTTP $code)"
+  register_once
+fi
 [ "$code" = "200" ] || die "Worker refused registration (HTTP $code: $(head -c 200 reg.out))"
 REGISTERED=1
-log "registered with the Worker as runner $ROLE ($(cat reg.out))"
+log "registered with the Worker as runner $ROLE via $([ "$TRANSPORT" = vpc ] && echo "named tunnel (slot ${VPC_SLOT:-default})" || echo "Quick Tunnel") ($(cat reg.out))"
 
 # 6. watchdog: stop after IDLE_MINUTES without requests, or MAX_MINUTES total (before GitHub's 6 h cap).
 #    Hand-over (#79 part 3): at MAX_MINUTES - HANDOVER_MINUTES start the next runner in the other concurrency slot; it
