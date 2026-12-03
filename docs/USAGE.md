@@ -479,11 +479,15 @@ the older commit statuses.
 - When the state is not final, the reply has `next`: the exact arguments for the next call, pinned to the same commit
   SHA, so a push in between doesn't change what is watched. After `failing`, `next` has `fail_fast: false`.
 - `counts` (total / success / failure / pending / skipped) and `checks` (name, kind, status, conclusion, link).
-- For failed **GitHub Actions** jobs, `failed` lists the failed step, up to 20 error lines and the last `log_lines`
-  lines of the job log (default 40, max 200, `0` = don't download logs), with colours and timestamps removed. Logs of
-  at most `max_failed_jobs` jobs are read (default 3, max 10). An expired log is reported in `log_error`, not as an
-  error.
-- `names`: only checks whose name contains one of these texts (not case-sensitive).
+- For failed **GitHub Actions** jobs, `failed` lists the failed step, the error lines (up to 20, the ones nearest the
+  failure) and the `log_lines` lines just before the job stopped (default 40, max 200, `0` = don't download logs),
+  with colours and timestamps removed. "Stopped" = the first `##[error]` line, so the later "Post job cleanup" output
+  is not shown. Error lines are lines that state a failure (`##[error]`, `✖`, `not ok`, `FAIL`, `SomethingError:`,
+  `npm ERR!`, `error TS1234:`, `Traceback`, `panic:`); lines of passing tests are skipped even when their names
+  contain "fail" or "error". Logs of at most `max_failed_jobs` jobs are read (default 3, max 10). An expired log is
+  reported in `log_error`, not as an error.
+- `names`: only checks whose name contains one of these texts (not case-sensitive). It is a plain "contains":
+  `"test"` also matches `ubuntu-latest`.
 - Cost: about 2 GitHub API calls per look (more with over 100 check runs), plus 2 per failed job read.
 - Read-only. It isn't listed directly by default; call it through `github` (as above) or add it to `LISTED_TOOLS`.
 
