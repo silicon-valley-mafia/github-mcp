@@ -52,13 +52,18 @@ narrow it or switch it off. Even with `PROFILES=off` a sign-in never gets more t
 **Ending a sign-in:** switch the connection off on the admin page (at once), or the app's own "disconnect" (it calls
 `/oauth/revoke`; the Worker stops accepting that sign-in's tokens). Changing `RUNNER_KEY` signs out every app.
 
+**Old connections are tidied up:** a sign-in that was revoked, or not used for 30 days, can never come back (a new
+sign-in always gets a new connection). Its `OAuth: <app name>` row disappears from the admin page: at once on revoke,
+within about 6 hours (cron) when it expired. Rows you renamed (label no longer starting with `OAuth: `) are kept.
+Permissions you raised belong to that one sign-in: if an app connects again, raise the new row again.
+
 **Rules the Worker enforces:** PKCE with S256 (required); exact redirect addresses (http only to `localhost` /
 `127.0.0.1` / `[::1]`, any port); codes valid 2 minutes and only once; access tokens only for this Worker's `/mcp`
 (audience check); refresh tokens rotate (the previous one works 2 more minutes, for retries) and are stored only as a
 hash; confidential clients (registered with `client_secret_post` / `client_secret_basic`) must send their secret.
 
 **Cost:** registrations write nothing (the client id is signed, not stored). Each sign-in writes 2 KV entries, each
-refresh 1. KV free plan: 1,000 writes per day.
+refresh 1, each revoke 1; the 6-hourly cleanup writes at most 2 (only when something changed). KV free plan: 1,000 writes per day.
 
 | Address | What |
 |---|---|
