@@ -9,13 +9,20 @@
 //   * GraphQL mutations only when the variable API_GRAPHQL_WRITES=on (their target owner can't be checked here);
 //   * no writes to .github/workflows through the contents API (same rule as our file tools).
 // Extras: query object, JSON body, accept (raw / diff / patch media types), all_pages + max_items for list GETs,
-// verbosity (full | lean | minimal, shared with verbosity.mjs). The reply budget (shaping.mjs) still applies.
+// verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
+// in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
+// worked). The reply budget (shaping.mjs) still applies.
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 
 export const GLOBAL_WRITES = ["/user/repos", "/gists", "/notifications", "/markdown"];
 const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
 const MAX_PAGES = 20;
+const FIELDS_MAX = 50;
+const UNSAFE = new Set(["__proto__", "constructor", "prototype"]);
+const FIELD_RE = /^[A-Za-z0-9_@$-]+(\.[A-Za-z0-9_@$-]+){0,4}$/;
+// Arguments the wrappers may still pass through (idempotency.mjs normally removes idempotency_key first).
+const PASS_THROUGH = ["idempotency_key"];
 
 export const GITHUB_API_TOOL = {
   name: "github_api",
@@ -39,6 +46,7 @@ export const GITHUB_API_TOOL = {
       all_pages: { type: "boolean", description: "GET only: follow page=1,2,... and merge list results in whole pages (max_items, at most 20 pages); _auto_paging.next_page continues" },
       max_items: { type: "integer", minimum: 1, maximum: 5000, description: "With all_pages: stop after this many items (default 1000)" },
       verbosity: { type: "string", enum: LEVELS, description: "full (default) | lean: no API links, users -> login, repos -> full_name | minimal: lean + long text cut" },
+      fields: { type: "array", items: { type: "string" }, description: "REST only: keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. [\"number\",\"title\",\"head.sha\"]; max 50" },
     },
     additionalProperties: false,
   },
@@ -49,6 +57,14 @@ const allowedOwners = (env) => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).
 // Server-wide checks on a parsed call. Returns an error message or null.
 export function guard(call, args, env = process.env) {
   if (call.error) return call.error;
+  const known = Object.keys(GITHUB_API_TOOL.inputSchema.properties);
+  const unknown = Object.keys(args).filter((k) => !known.includes(k) && !PASS_THROUGH.includes(k));
+  if (unknown.length) return `unknown argument(s) ${unknown.join(", ")}; github_api takes ${known.join(", ")}`;
+  if (args.fields !== undefined) {
+    if (call.graphql) return "fields works with REST paths only; a GraphQL query already picks its fields";
+    let err; try { parseApiFields(args.fields); } catch (e) { err = e.message; }
+    if (err) return err;
+  }
   if (call.graphql) {
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
@@ -87,6 +103,51 @@ export function guard(call, args, env = process.env) {
   return null;
 }
 
+// fields: array or comma text -> list of dotted paths (deduplicated). Throws on bad input.
+export function parseApiFields(raw) {
+  const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : null;
+  if (!list) throw new Error("fields must be a list of key names, e.g. [\"number\", \"title\", \"head.sha\"]");
+  const names = [...new Set(list.map((s) => String(s).trim()).filter(Boolean))];
+  if (!names.length) throw new Error("fields is empty; leave it out to get every key");
+  if (names.length > FIELDS_MAX) throw new Error(`fields: at most ${FIELDS_MAX} names`);
+  const bad = names.filter((n) => !FIELD_RE.test(n) || n.split(".").some((p) => UNSAFE.has(p)));
+  if (bad.length) throw new Error(`fields: bad name(s) ${bad.join(", ")} (letters, digits, _ - @ $, up to 5 dotted levels)`);
+  return names;
+}
+
+// Keep only `paths` of one object. A path that is missing is simply left out; arrays on the way are mapped.
+export function pick(obj, paths) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const out = {};
+  for (const p of paths) {
+    const [head, ...rest] = p.split(".");
+    if (!Object.hasOwn(obj, head)) continue; // own keys only (never inherited ones)
+    const v = obj[head];
+    if (!rest.length) { out[head] = v; continue; }
+    const sub = rest.join(".");
+    const prev = out[head];
+    if (Array.isArray(v)) out[head] = v.map((x, i) => merge(prev && prev[i], pick(x, [sub])));
+    else if (v && typeof v === "object") out[head] = merge(prev, pick(v, [sub]));
+    else if (!Object.hasOwn(out, head)) out[head] = v; // asked for a.b but a is a plain value (e.g. null): show it
+  }
+  return out;
+}
+function merge(a, b) {
+  if (!a || typeof a !== "object" || !b || typeof b !== "object" || Array.isArray(b)) return b;
+  const o = { ...a };
+  for (const [k, v] of Object.entries(b)) o[k] = Object.hasOwn(o, k) ? merge(o[k], v) : v;
+  return o;
+}
+
+// Apply fields to a REST reply: every item of its list (the reply itself or its one array property), else the object.
+export function projectReply(data, paths) {
+  if (!paths) return data;
+  const l = listOf(data);
+  if (!l) return pick(data, paths);
+  const items = l.items.map((it) => pick(it, paths));
+  return l.key === null ? items : { ...data, [l.key]: items };
+}
+
 function withQuery(path, query) {
   const [base, q0] = path.split("?");
   const sp = new URLSearchParams(q0 || "");
@@ -113,6 +174,8 @@ export function makeGithubApi({ gh, env = process.env }) {
     if (why) { stats.refused++; throw new Error(`github_api: ${why}. Nothing was read or changed.`); }
     stats.calls++;
     const level = args.verbosity === undefined ? "full" : String(args.verbosity).toLowerCase();
+    const paths = args.fields === undefined ? null : parseApiFields(args.fields);
+    const shape = (d) => projectReply(slim(d, level), paths);
     const opts = args.accept ? { accept: args.accept } : {};
     if (call.graphql) {
       const r = await gh("POST", "/graphql", { query: args.graphql, variables: args.variables || {} }, opts);
@@ -125,7 +188,7 @@ export function makeGithubApi({ gh, env = process.env }) {
     const query = { ...(args.query || {}) };
     if (!args.all_pages) {
       const r = await gh(call.method, withQuery(args.path, query), args.body, opts);
-      return { status: r.status, method: call.method, path: call.path, data: slim(r.data, level) };
+      return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}) };
     }
     const per = Math.min(100, Math.max(1, Number(query.per_page) || 100));
     const max = Math.min(5000, Math.max(1, Number(args.max_items) || 1000));
@@ -135,7 +198,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       const r = await gh("GET", withQuery(args.path, { ...query, per_page: per, page }), undefined, opts);
       stats.pages++; pages++;
       const l = listOf(r.data);
-      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: slim(r.data, level), note: "not a list reply; all_pages ignored" }; break; }
+      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}) }; break; }
       if (pages === 1) { merged = r.data; key = l.key; }
       items.push(...l.items);
       if (l.items.length < per) break; // a short page is the last one
@@ -145,7 +208,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       page++;
     }
     const data = key ? { ...merged, [key]: items } : items;
-    return { status: 200, method: "GET", path: call.path, data: slim(data, level),
+    return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}),
       _auto_paging: { pages, items: items.length, per_page: per, stopped, next_page: next } };
   }
   return { tools: { github_api }, stats: () => ({ ...stats, graphql_writes: String(env.API_GRAPHQL_WRITES || "").toLowerCase() === "on" }) };
