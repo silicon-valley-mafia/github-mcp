@@ -195,9 +195,53 @@ test("pages check runs (up to 300) and reports stats", async () => {
   assert.equal(t.stats().calls, 1);
 });
 
-test("triageLog keeps at most 20 error lines and cuts long lines", () => {
-  const t = triageLog(Array.from({ length: 30 }, (_, i) => `error ${i} ` + "x".repeat(400)).join("\n"), 2);
+test("triageLog keeps the LAST 20 error lines and cuts long lines", () => {
+  const t = triageLog(Array.from({ length: 30 }, (_, i) => `Error: n${i} ` + "x".repeat(400)).join("\n"), 2);
   assert.equal(t.error_lines.length, 20);
+  assert.ok(t.error_lines[0].startsWith("Error: n10 "));
   assert.ok(t.error_lines[0].length < 320 && t.error_lines[0].endsWith(" ..."));
   assert.equal(t.tail.length, 2);
+});
+
+// Shape of a real node:test job log (github-mcp PR #88's red run): passing tests whose NAMES contain "fail" must not
+// count, the failure summary repeats the ✖ line, and the log goes on with "Post job cleanup." after the error.
+test("triageLog on a real-shaped log: only failure lines, deduplicated; tail ends where the job stopped", () => {
+  const log = [
+    "##[group]Run node --test",
+    "# Subtest: failed flush keeps events",
+    "ok 10 - failed flush keeps events",
+    "✔ failed flush keeps events, hides the repo name in the error, and retries (0.4ms)",
+    "✔ a non-retryable delete error is not retried (51ms)",
+    "✔ rejects bad input with TypeError: x is not a string (1ms)",
+    "ok 11 - npm ERR! lines are parsed",
+    "✖ HTTP mode end to end: health, keys (310ms)",
+    "  AssertionError [ERR_ASSERTION]: The input was expected to not match the regular expression /me/",
+    "# fail 0",
+    "ℹ fail 1",
+    "✖ failing tests:",
+    "✖ HTTP mode end to end: health, keys (310ms)",
+    "  error: 'The input was expected to not match'",
+    "##[endgroup]",
+    "##[error]Process completed with exit code 1.",
+    "Post job cleanup.",
+    "[command]/usr/bin/git version",
+    "##[error]a later post-step error",
+  ].join("\n");
+  const t = triageLog(log, 3);
+  assert.deepEqual(t.error_lines, [
+    "✖ HTTP mode end to end: health, keys (310ms)",
+    "  AssertionError [ERR_ASSERTION]: The input was expected to not match the regular expression /me/",
+    "✖ failing tests:",
+    "  error: 'The input was expected to not match'",
+    "Process completed with exit code 1.",
+  ]);
+  assert.deepEqual(t.tail, ["✖ HTTP mode end to end: health, keys (310ms)", "  error: 'The input was expected to not match'", "##[error]Process completed with exit code 1."]);
+  // no ##[error]: the tail stops before "Post job cleanup."
+  const t2 = triageLog("step output\nTypeError: x is undefined\nPost job cleanup.\ngit version 2.56.1", 5);
+  assert.deepEqual(t2.tail, ["step output", "TypeError: x is undefined"]);
+  assert.deepEqual(t2.error_lines, ["TypeError: x is undefined"]);
+  // other runners' failure words
+  const t3 = triageLog("npm ERR! code ELIFECYCLE\nsrc/a.ts(1,1): error TS2304: Cannot find name 'x'.\nFAIL src/a.test.js\nTraceback (most recent call last):\npanic: boom\n", 0);
+  assert.equal(t3.error_lines.length, 5);
+  assert.deepEqual(t3.tail, []);
 });
