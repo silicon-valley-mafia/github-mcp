@@ -11,6 +11,7 @@
 //   GMS_URL          use a github-mcp-server you run yourself (http mode) for the official tools instead
 //   AUDIT_SINK       off (default unless AUDIT_LOG_REPO is set) | file | repo;  AUDIT_FILE_DIR = where file logs go
 //   MCP_SCRATCH_DIR, UPLOAD_DIR, MCP_DATA_DIR   where scratch / uploads / data live (runner/paths.mjs)
+//   RUN_COMMAND=on + RUN_COMMAND_ALLOW=npm,node,...   the run_command tool (#85; off by default)
 //
 // stdout carries ONLY MCP messages, so every log line (ours and the shared modules') goes to stderr.
 for (const k of ["log", "info", "debug"]) console[k] = (...a) => console.error(...a);
@@ -26,7 +27,7 @@ if (arg === "--help" || arg === "-h") {
 
 const crypto = await import("node:crypto");
 const readline = await import("node:readline");
-const { tokenFromEnv, makeLineHandler, localOfficial } = await import("./local-core.mjs");
+const { tokenFromEnv, makeLineHandler, localOfficial, flushStream } = await import("./local-core.mjs");
 const { buildHandler, runnerKeyMatches, SERVER_VERSION, shutdownMs } = await import("./server.mjs");
 const { makeGh, makeRemote, commitChanges } = await import("./aggregator.mjs");
 const { setBigBlobPusher, makeGitBlobPusher } = await import("./big-blobs.mjs");
@@ -37,6 +38,7 @@ const { makeIdempotencyStore, withIdempotency } = await import("./idempotency.mj
 const { sweepUploads } = await import("./upload-store.mjs");
 const { uploadDir, scratchRoot } = await import("./paths.mjs");
 const { makeTokenPool } = await import("./token-pool.mjs");
+const { makeRunCommand } = await import("./run-command.mjs");
 
 const env = process.env;
 const log = (m) => console.error(`[custom-github-mcp local] ${m}`);
@@ -78,10 +80,13 @@ const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: mak
 const queue = makeQueue(queueConfig());
 const idem = makeIdempotencyStore();
 
+// #85 run_command: off unless RUN_COMMAND=on + RUN_COMMAND_ALLOW (runner/run-command.mjs, docs/LOCAL.md).
+const runCmd = makeRunCommand({ env });
+if (String(env.RUN_COMMAND || "").trim()) log(`run_command: ${runCmd.enabled ? `on (allowed: ${[].concat(runCmd.stats().allow).join(", ")}; folder ${runCmd.stats().dir})` : runCmd.stats().reason}`);
 const runnerKey = crypto.randomBytes(24).toString("hex"); // in-process only; never leaves this process
 const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_URL : "local:none",
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
-  callOfficial: useGms ? null : localOfficial({ remote, log }) });
+  callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd] });
 const keyOk = runnerKeyMatches(runnerKey);
 const chain = withIdempotency(withQueue((req, res) => h.http(req, res), queue), idem);
 const serve = withAudit(chain, audit, keyOk);
@@ -100,7 +105,9 @@ function finish() {
   if (finishing) return finishing;
   finishing = (audit.enabled
     ? Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(env)))])
-    : Promise.resolve()).finally(() => process.exit(0));
+    : Promise.resolve())
+    .then(() => (closed ? null : flushStream(process.stdout, shutdownMs(env))))
+    .finally(() => process.exit(0));
   return finishing;
 }
 process.on("SIGTERM", finish);

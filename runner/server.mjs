@@ -201,7 +201,9 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null }) {
+  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [] }) {
+  // extras: tools only some modes offer, e.g. run_command in local mode (#85): [{ tool, tools, stats? , enabled }].
+  for (const x of extras) if (x && x.enabled && x.tool && !CUSTOM_TOOLS.some((c) => c.name === x.tool.name)) CUSTOM_TOOLS.push(x.tool);
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -220,6 +222,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
   const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, ghC.tools);
+  for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
@@ -242,6 +245,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     git_sessions: gitS.stats(),
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
+    ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
     lifecycle: lifecycle(),

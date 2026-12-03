@@ -10,6 +10,18 @@
 
 // First set variable wins. MCP_GH_PAT is ours; the others are the names other GitHub MCP setups already use.
 export const TOKEN_VARS = ["MCP_GH_PAT", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
+// Resolves once everything written to the stream so far has been handed to the OS
+// (or after ms, or at once if the stream is gone). process.exit() right after a write
+// loses the tail on macOS, where stdout into a pipe is asynchronous.
+export function flushStream(stream, ms = 5000) {
+  return new Promise((resolve) => {
+    if (!stream || stream.destroyed || stream.writableEnded) return resolve("gone");
+    const t = setTimeout(() => resolve("timeout"), ms); // kept ref'd: the time limit must always fire
+    try { stream.write("", () => { clearTimeout(t); resolve("flushed"); }); }
+    catch { clearTimeout(t); resolve("gone"); }
+  });
+}
+
 export function tokenFromEnv(env = process.env) {
   for (const k of TOKEN_VARS) {
     const v = String(env[k] || "").trim();
@@ -30,6 +42,8 @@ export function auditEventFor(msg, now = new Date()) {
   if (s(a.owner) && s(a.repo)) ev.repo = `${a.owner}/${a.repo}`;
   if (s(a.branch) || s(a.ref)) ev.branch = s(a.branch) || s(a.ref);
   if (s(a.path)) ev.path = a.path;
+  // run_command (#85): which program in which folder - the program NAME only, never its arguments or input.
+  if (name === "run_command") ev.path = `${s(a.cwd) || "."} $ ${String(a.command || "").split(/[\\/]/).pop()}`;
   return ev;
 }
 
