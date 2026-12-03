@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.9.6";
+export const VERSION = "0.10.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -19,6 +19,7 @@ import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOO
 import { parseRunnerSetting } from "./runner-settings.js";
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
+import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -123,7 +124,7 @@ async function sendQueuedAudit(env, runner) {
   const events = auditQueue;
   auditQueue = [];
   try {
-    const r = await fetch(`${runner.url}/audit`, {
+    const r = await runnerFetch(env, runner, "/audit", {
       method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
       body: JSON.stringify({ events }), signal: AbortSignal.timeout(10000),
     });
@@ -347,7 +348,7 @@ function tooLargeReply(env, r) {
 }
 
 async function forward(env, runner, bodyText, protocol, extra = {}) {
-  return fetch(`${runner.url}/mcp`, {
+  return runnerFetch(env, runner, "/mcp", {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -374,7 +375,7 @@ const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 
 async function runnerAlive(env, runner) {
   try {
-    const r = await fetch(`${runner.url}/status`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(8000) });
+    const r = await runnerFetch(env, runner, "/status", { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(8000) });
     try { await r.body?.cancel(); } catch {}
     return r.status === 200;
   } catch { return false; }
@@ -590,11 +591,26 @@ async function handleRegister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
   let b;
   try { b = await request.json(); } catch { return json({ error: "bad json" }, 400); }
-  const url = String((b && b.url) || "").replace(/\/+$/, "");
-  if (!TUNNEL_RE.test(url)) return json({ error: "url must be https://<name>.trycloudflare.com" }, 400);
   const role = roleOf(b && b.role);
+  // #104: a runner on a named tunnel has no public address; the Worker reaches it through a Workers VPC binding and
+  // tests that route before accepting it (refused = the runner falls back to a Quick Tunnel when RUNNER_TUNNEL=auto).
+  const vpc = !!(b && b.transport === "vpc");
+  const runId = String((b && b.run_id) || "");
+  const slot = vpcSlot(b && b.slot);
+  let url;
+  if (vpc) {
+    if (role === "b") return json({ error: "transport vpc is for runner A only (layout split: runner B uses a Quick Tunnel)", vpc_unavailable: true }, 400);
+    if (!/^[0-9]{1,20}$/.test(runId)) return json({ error: "transport vpc needs the numeric run_id" }, 400);
+    const st = await vpcSelfTest(env, slot, runId);
+    if (!st.ok) return json({ error: `vpc: ${st.detail}`, vpc_unavailable: true }, st.missing ? 409 : 502);
+    url = `vpc://${slot || "default"}/${runId}`;
+  } else {
+    url = String((b && b.url) || "").replace(/\/+$/, "");
+    if (!TUNNEL_RE.test(url)) return json({ error: "url must be https://<name>.trycloudflare.com" }, 400);
+  }
   const caps = Array.isArray(b && b.caps) ? b.caps.filter((c) => typeof c === "string" && /^[a-z0-9_-]{1,40}$/.test(c)).slice(0, 20) : [];
-  const runner = { url, run_id: String(b.run_id || ""), at: Date.now(), ...(role === "b" ? { role } : {}), ...(caps.length ? { caps } : {}) };
+  const runner = { url, run_id: runId, at: Date.now(), ...(role === "b" ? { role } : {}), ...(caps.length ? { caps } : {}),
+    ...(vpc ? { transport: "vpc", slot } : {}) };
   await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
@@ -614,7 +630,7 @@ async function handleRegister(request, env) {
   await lockCall(env, "served", runner.at, role);
   wakeMem[role] = 0;
   mems[role] = { runner, at: Date.now() };
-  return json({ ok: true, role, tools_saved: toolsSaved });
+  return json({ ok: true, role, tools_saved: toolsSaved, transport: vpc ? "vpc" : "quick" });
 }
 
 async function handleUnregister(request, env) {
@@ -675,6 +691,9 @@ async function handleHealth(request, env) {
     runner_since: r ? new Date(r.at).toISOString() : null,
     // #79 part 3: an old runner sees it was replaced (another run_id registered) and stops after draining.
     runner_run_id: r && r.run_id ? String(r.run_id) : null,
+    // #104: how the Worker reaches runner A (quick = Quick Tunnel, vpc = named tunnel via Workers VPC) + bindings present.
+    runner_transport: r ? (r.transport === "vpc" ? `vpc${r.slot ? ":" + r.slot : ""}` : "quick") : null,
+    vpc_bindings: vpcBindings(env),
     layout: layoutOf(env),
     runner_b: stateB,
     runner_b_since: rb ? new Date(rb.at).toISOString() : null,
