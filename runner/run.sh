@@ -20,7 +20,10 @@ ROLE=${RUNNER_ROLE:-a}
 HKEY=$([ "$ROLE" = b ] && echo runner_b || echo runner)
 
 log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
-die() { log "ERROR: $*"; exit 1; }
+# ann LEVEL TITLE TEXT: a GitHub annotation, readable through the API (check-run annotations) even when the runner
+# is down and reading its log would need the runner (TODO #86). One line, max 400 chars; masked values stay masked.
+ann() { printf '::%s title=%s::%s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\r\n' '  ' | cut -c1-400 | sed 's/%/%25/g')"; }
+die() { log "ERROR: $*"; ann error "runner start failed" "$*"; exit 1; }
 nap() { sleep "$1" & wait $! 2>/dev/null; }  # interruptible sleep: a trapped signal ends the wait at once
 # Lifetime (#79 part 3): same rules as the admin page (runner/print-setting.mjs). HANDOVER_MINUTES before MAX_MINUTES a
 # busy runner starts its successor (reason=handover, the other concurrency slot) and stops once the Worker routes to it.
@@ -191,9 +194,12 @@ for t in $(seq 1 "$TUNNEL_TRIES"); do
     log "tunnel registered (try $t/$TUNNEL_TRIES)"
     if self_test 20; then OK=1; break; fi
     log "self-test through the tunnel failed (try $t/$TUNNEL_TRIES, last HTTP $code)"
+    ann warning "tunnel try $t/$TUNNEL_TRIES: self-test failed" "last HTTP $code"
   else
     log "no tunnel URL (try $t/$TUNNEL_TRIES)"
-    cf_reason
+    why=$(cf_reason)
+    [ -n "$why" ] && echo "$why"
+    ann warning "tunnel try $t/$TUNNEL_TRIES: no URL" "${why:-cloudflared gave no address and no error line}"
   fi
   kill "$CF_PID" 2>/dev/null; wait "$CF_PID" 2>/dev/null
   if [ "$t" -lt "$TUNNEL_TRIES" ]; then
