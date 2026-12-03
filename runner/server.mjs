@@ -13,6 +13,8 @@ import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
+import { auditSink, makeFileAppend } from "./audit-sink.mjs";
+import { uploadDir, scratchRoot } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
 import { makeShaper } from "./shaping.mjs";
@@ -39,7 +41,7 @@ export function shutdownMs(env = {}) {
 }
 const STARTED_AT = new Date().toISOString();
 // Same folder the upload tools use (aggregator.mjs UPLOAD_DIR).
-const UPLOADS_ROOT = process.env.UPLOAD_DIR || "/tmp/custom-mcp-uploads";
+const UPLOADS_ROOT = uploadDir(); // #82 step 1: UPLOAD_DIR, else <MCP_SCRATCH_DIR or OS temp>/custom-mcp-uploads
 
 // #79 part 3: when this runner stops or hands over. run.sh exports RUNNER_T0 (job start, seconds) and uses the same
 // MAX_MINUTES / HANDOVER_MINUTES rules (runner/print-setting.mjs).
@@ -220,7 +222,10 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
-    audit_log: audit ? (({ enabled, buffered, written, failures }) => ({ enabled, buffered, written, failures }))(audit.stats()) : { enabled: false },
+    audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures }) => ({ enabled, sink, buffered, written, failures }))(audit.stats()) : { enabled: false, sink: "off" }),
+      ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
+    // #82 step 1: where this server keeps its files (MCP_SCRATCH_DIR / UPLOAD_DIR / AUDIT_FILE_DIR change them).
+    storage: { scratch_dir: scratchRoot(), upload_dir: UPLOADS_ROOT, ...(auditSink().mode === "file" ? { audit_dir: auditSink().dir } : {}) },
     queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },
     idempotency: idem ? idem.stats() : null,
     output_budget: shaper ? shaper.stats() : { enabled: false },
@@ -269,8 +274,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : gh;
-  const audit = makeAuditLog({
-    repoSpec: process.env.AUDIT_LOG_REPO, appendText: makeAuditAppend(auditGh, commitChanges),
+  // #82 step 1: AUDIT_SINK = repo (AUDIT_LOG_REPO) | file (AUDIT_FILE_DIR, default <MCP_DATA_DIR>/audit) | off;
+  // unset = repo when AUDIT_LOG_REPO is set, else off (existing deployments unchanged).
+  const sink = auditSink();
+  if (sink.warning) console.log(`audit log: ${sink.warning}`);
+  const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
+    repoSpec: sink.mode === "repo" ? process.env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, commitChanges),
     getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
   });
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
@@ -287,7 +296,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } });
   // After a planned restart the old git sessions / gh scratch folders belong to nobody: delete them (#79 part 5).
   if (Number(process.env.RUNNER_RESTARTS) > 0) {
-    for (const d of ["git-sessions", "gh-cli"]) { try { fs.rmSync(path.join(process.env.RUNNER_TEMP || "/tmp", d), { recursive: true, force: true }); } catch {} }
+    for (const d of ["git-sessions", "gh-cli"]) { try { fs.rmSync(path.join(scratchRoot(), d), { recursive: true, force: true }); } catch {} }
   }
   const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool });
   auditRef = audit;
