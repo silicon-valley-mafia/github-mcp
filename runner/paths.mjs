@@ -30,6 +30,21 @@ export function uploadDir(env = process.env, { platform = process.platform, tmpd
   return p.join(clean(env.MCP_SCRATCH_DIR) || osTemp(platform, tmpdir), "custom-mcp-uploads");
 }
 
+// Base environment for the git / gh child processes (they get a minimal env, never the server's secrets).
+// Windows: the variable is usually spelled "Path" (a copied env object loses Node's case-insensitive lookup), and
+// Git for Windows needs SystemRoot (networking), PATHEXT and TEMP. Found by local-mode.yml's Windows leg (#82).
+const WIN_KEEP = ["SystemRoot", "windir", "PATHEXT", "ComSpec", "TEMP", "TMP", "ProgramData", "ProgramFiles"];
+export function envGet(env, name) {
+  if (env[name] !== undefined) return env[name];
+  const k = Object.keys(env).find((x) => x.toLowerCase() === name.toLowerCase());
+  return k === undefined ? undefined : env[k];
+}
+export function childEnvBase(env = process.env, platform = process.platform) {
+  const out = { PATH: envGet(env, "PATH") || (platform === "win32" ? "" : "/usr/bin:/bin") };
+  if (platform === "win32") for (const k of WIN_KEEP) { const v = envGet(env, k); if (v) out[k] = v; }
+  return out;
+}
+
 export function dataDir(env = process.env, { platform = process.platform, home = os.homedir() } = {}) {
   if (clean(env.MCP_DATA_DIR)) return clean(env.MCP_DATA_DIR);
   if (platform === "win32") {
