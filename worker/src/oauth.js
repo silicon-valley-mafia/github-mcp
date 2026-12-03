@@ -1,0 +1,429 @@
+// custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
+// Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
+// connect to remote MCP servers that sign in with OAuth; they have no field for our API-key header. With OAUTH=on the
+// Worker is its own small authorization server for the /mcp resource:
+//   * discovery: /.well-known/oauth-protected-resource[/mcp] (RFC 9728) and /.well-known/oauth-authorization-server
+//     (RFC 8414); a 401 from /mcp names the resource metadata in WWW-Authenticate, which is how clients start.
+//   * clients: Dynamic Client Registration (RFC 7591, /oauth/register) AND Client ID Metadata Documents (client_id is
+//     an https URL). A registered client_id is SIGNED, not stored: registrations cost no KV writes (free plan: 1,000/day).
+//   * /oauth/authorize: consent page; approving needs the owner's master password (secret ADMIN_MASTER_PASSWORD).
+//     PKCE S256 is required. 5 wrong passwords lock approval for 15 minutes.
+//   * /oauth/token: authorization_code (+ PKCE) and refresh_token (rotated, old one valid 2 more minutes for retries).
+//     Access tokens are signed and live 1 hour; refresh tokens are random and kept only as a hash (KV, 30 days, renewed
+//     on use). /oauth/revoke ends a sign-in at once.
+//   * every sign-in is its own CONNECTION (#76 Part B profiles) and starts with the default tier (read-only unless the
+//     owner changed DEFAULT_TIER). The admin page shows it as "OAuth: <app name>" and can widen, narrow or switch it off.
+// Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
+// The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
+// Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
+import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile } from "./profiles.js";
+
+const enc = new TextEncoder();
+const ACCESS_TTL_S = 3600;
+const CODE_TTL_MS = 120000;
+const CONSENT_TTL_MS = 15 * 60000;
+const REFRESH_TTL_S = 30 * 86400;
+const REFRESH_GRACE_MS = 120000;
+const FAIL_WINDOW_MS = 15 * 60000;
+const FAIL_MAX = 5;
+const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
+
+export const oauthOn = (env) => String(env.OAUTH || "").toLowerCase() === "on" && !!env.RUNNER_KEY && !!env.STATE;
+
+// ---------- encoding / signing ----------
+const b64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const b64uStr = (s) => b64u(enc.encode(s));
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const sha256hex = async (s) => hex(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
+const randomHex = (n) => { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); };
+
+const keyCache = new Map();
+async function hmacKey(env) {
+  const secret = String(env.RUNNER_KEY || "");
+  if (!secret) return null;
+  if (!keyCache.has(secret)) {
+    const raw = await crypto.subtle.digest("SHA-256", enc.encode(`github-mcp oauth v1\n${secret}`));
+    keyCache.set(secret, await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]));
+  }
+  return keyCache.get(secret);
+}
+async function mac(env, text) { return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(env), enc.encode(text)))); }
+// kind is part of what is signed, so a token of one kind (e.g. a consent request) is never accepted as another.
+export async function sign(env, kind, obj) {
+  const body = b64uStr(JSON.stringify(obj));
+  return `${kind}.${body}.${await mac(env, `${kind}.${body}`)}`;
+}
+export async function verify(env, kind, tok, now = Date.now()) {
+  if (typeof tok !== "string" || tok.length > 12000) return null;
+  const p = tok.split(".");
+  if (p.length !== 3 || p[0] !== kind) return null;
+  const k = await hmacKey(env);
+  if (!k) return null;
+  let o;
+  try {
+    if (!(await crypto.subtle.verify("HMAC", k, unb64u(p[2]), enc.encode(`${kind}.${p[1]}`)))) return null;
+    o = JSON.parse(new TextDecoder().decode(unb64u(p[1])));
+  } catch { return null; }
+  if (!o || typeof o !== "object" || (o.exp && now > o.exp)) return null;
+  return o;
+}
+
+// ---------- helpers ----------
+const originOf = (request) => new URL(request.url).origin;
+export const resourceOf = (o) => `${o}/mcp`;
+function sameResource(given, o) {
+  const g = String(given || "").replace(/\/+$/, "");
+  return g === resourceOf(o) || g === o;
+}
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type, mcp-protocol-version", "access-control-max-age": "86400" };
+function json(obj, status = 200, extra = {}) {
+  return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", ...CORS, ...extra } });
+}
+const oauthError = (error, description, status = 400, extra = {}) => json({ error, error_description: description }, status, extra);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
+function htmlPage(title, body, status = 200) {
+  return new Response(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>${esc(title)}</title><style>body{font:16px system-ui,sans-serif;max-width:34em;margin:3em auto;padding:0 1em;color:#222}` +
+    `.box{border:1px solid #ccc;border-radius:8px;padding:1em 1.2em}.err{color:#b00020}.muted{color:#666;font-size:.9em}` +
+    `input[type=password]{width:100%;padding:.5em;margin:.4em 0 1em;box-sizing:border-box}button{padding:.5em 1.2em;margin-right:.5em}</style>` +
+    `</head><body><h2>${esc(title)}</h2>${body}</body></html>`, { status, headers: PAGE_HEADERS });
+}
+
+// Redirect URIs: https anywhere; http only to this computer (loopback); custom app schemes (e.g. cursor://) allowed,
+// script-like schemes never. No fragments.
+const BAD_SCHEMES = new Set(["javascript:", "data:", "file:", "vbscript:", "blob:", "about:", "http:", "https:"]);
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+export function redirectOk(u) {
+  if (typeof u !== "string" || !u || u.length > 512) return false;
+  let x;
+  try { x = new URL(u); } catch { return false; }
+  if (x.hash || x.username || x.password) return false;
+  if (x.protocol === "https:") return true;
+  if (x.protocol === "http:") return LOOPBACK.has(x.hostname);
+  return /^[a-z][a-z0-9+.-]*:$/.test(x.protocol) && !BAD_SCHEMES.has(x.protocol);
+}
+// Exact match; for http loopback the port may differ (RFC 8252 7.3: native apps pick a free port each time).
+export function redirectMatches(registered, given) {
+  if (registered === given) return true;
+  let a, b;
+  try { a = new URL(registered); b = new URL(given); } catch { return false; }
+  return a.protocol === "http:" && b.protocol === "http:" && LOOPBACK.has(a.hostname) && a.hostname === b.hostname &&
+    a.pathname === b.pathname && a.search === b.search && !b.hash;
+}
+
+// ---------- clients ----------
+async function clientSecretFor(env, clientId) { return mac(env, `gms.${clientId}`); }
+
+const cimdCache = new Map();
+async function cimdClient(url) {
+  let x;
+  try { x = new URL(url); } catch { return { error: "client_id is not a valid URL" }; }
+  if (x.protocol !== "https:" || x.pathname === "/" || x.hash || x.username || x.password || url.length > 512) {
+    return { error: "a URL client_id must be an https URL with a path (Client ID Metadata Document)" };
+  }
+  const c = cimdCache.get(url);
+  if (c && Date.now() - c.at < 300000) return c.v;
+  let v;
+  try {
+    const r = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (Number(r.headers.get("content-length") || 0) > 20000) throw new Error("document too large");
+    const text = await r.text();
+    if (text.length > 20000) throw new Error("document too large");
+    const d = JSON.parse(text);
+    if (!d || d.client_id !== url) throw new Error("its client_id does not equal its URL");
+    const uris = Array.isArray(d.redirect_uris) ? d.redirect_uris : [];
+    if (!uris.length || uris.length > 10 || !uris.every(redirectOk)) throw new Error("redirect_uris missing or not allowed");
+    const m = d.token_endpoint_auth_method || "none";
+    if (m !== "none") throw new Error(`token_endpoint_auth_method ${m} is not supported (use none + PKCE)`);
+    v = { id: url, name: String(d.client_name || x.hostname).slice(0, 100), uris, method: "none", kind: "cimd" };
+  } catch (e) {
+    v = { error: `client metadata document ${url}: ${String(e.message || e).slice(0, 200)}` };
+  }
+  cimdCache.set(url, { at: Date.now(), v });
+  return v;
+}
+export function _resetOAuth() { cimdCache.clear(); grantSeen.clear(); }
+
+async function resolveClient(env, clientId) {
+  const id = String(clientId || "");
+  if (!id) return { error: "client_id is required" };
+  if (id.startsWith("gmc.")) {
+    const c = await verify(env, "gmc", id);
+    if (!c || !Array.isArray(c.r)) return { error: "unknown client_id (registered with another key? register again)" };
+    return { id, name: String(c.n || "unnamed app"), uris: c.r, method: AUTH_METHODS.includes(c.m) ? c.m : "none", kind: "dcr" };
+  }
+  if (/^https:\/\//i.test(id)) return cimdClient(id);
+  return { error: "unknown client_id" };
+}
+
+// ---------- metadata ----------
+export function protectedResourceMetadata(o) {
+  return { resource: resourceOf(o), authorization_servers: [o], bearer_methods_supported: ["header"], scopes_supported: ["mcp"],
+    resource_name: "custom GitHub MCP" };
+}
+export function authServerMetadata(o) {
+  return {
+    issuer: o,
+    authorization_endpoint: `${o}/oauth/authorize`,
+    token_endpoint: `${o}/oauth/token`,
+    registration_endpoint: `${o}/oauth/register`,
+    revocation_endpoint: `${o}/oauth/revoke`,
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: AUTH_METHODS,
+    revocation_endpoint_auth_methods_supported: AUTH_METHODS,
+    scopes_supported: ["mcp"],
+    client_id_metadata_document_supported: true,
+    authorization_response_iss_parameter_supported: true,
+  };
+}
+// WWW-Authenticate for a 401 on /mcp: tells OAuth clients where to start.
+export function challenge(request, env, hadToken) {
+  if (!oauthOn(env)) return "Bearer";
+  const o = originOf(request);
+  return `Bearer resource_metadata="${o}/.well-known/oauth-protected-resource/mcp"` + (hadToken ? ', error="invalid_token"' : "");
+}
+
+// ---------- /mcp: access tokens ----------
+const grantSeen = new Map(); // gid -> { ok, at }  (instant revoke within this instance, KV re-read every 60 s)
+async function grantAlive(env, gid) {
+  const c = grantSeen.get(gid);
+  if (c && Date.now() - c.at < (c.ok ? 60000 : 5000)) return c.ok;
+  let ok = false;
+  try { ok = !!(await env.STATE.get(`oauth_grant:${gid}`, "json")); } catch { ok = !!(c && c.ok); }
+  grantSeen.set(gid, { ok, at: Date.now() });
+  if (grantSeen.size > 5000) grantSeen.delete(grantSeen.keys().next().value);
+  return ok;
+}
+// Returns the connection key ("oauth:<grant id>") for a valid access token, else null.
+export async function oauthBearer(request, env) {
+  if (!oauthOn(env)) return null;
+  const m = /^Bearer\s+(gma\.\S+)$/i.exec((request.headers.get("authorization") || "").trim());
+  if (!m) return null;
+  const t = await verify(env, "gma", m[1]);
+  if (!t || !/^[a-f0-9]{32}$/.test(String(t.g)) || t.aud !== resourceOf(originOf(request))) return null;
+  return (await grantAlive(env, t.g)) ? `oauth:${t.g}` : null;
+}
+export const isOAuthKey = (k) => typeof k === "string" && k.startsWith("oauth:");
+
+// ---------- endpoints ----------
+async function readForm(request) {
+  const ct = request.headers.get("content-type") || "";
+  const text = (await request.text()).slice(0, 20000);
+  if (/json/i.test(ct)) { try { const o = JSON.parse(text); return o && typeof o === "object" ? o : {}; } catch { return {}; } }
+  return Object.fromEntries(new URLSearchParams(text));
+}
+
+async function register(request, env) {
+  let b;
+  try { b = await request.json(); } catch { return oauthError("invalid_client_metadata", "send the registration as JSON"); }
+  if (!b || typeof b !== "object") return oauthError("invalid_client_metadata", "send the registration as JSON");
+  const uris = Array.isArray(b.redirect_uris) ? b.redirect_uris.map(String) : [];
+  if (!uris.length || uris.length > 10 || uris.join("").length > 2000) return oauthError("invalid_redirect_uri", "redirect_uris: 1 to 10 addresses are required");
+  const bad = uris.find((u) => !redirectOk(u));
+  if (bad) return oauthError("invalid_redirect_uri", `redirect_uri not allowed: ${bad.slice(0, 120)} (https, http://localhost or an app scheme; no fragment)`);
+  const method = b.token_endpoint_auth_method || "none";
+  if (!AUTH_METHODS.includes(method)) return oauthError("invalid_client_metadata", `token_endpoint_auth_method must be one of ${AUTH_METHODS.join(", ")}`);
+  if (Array.isArray(b.grant_types) && b.grant_types.some((g) => !["authorization_code", "refresh_token"].includes(g))) {
+    return oauthError("invalid_client_metadata", "grant_types: only authorization_code and refresh_token");
+  }
+  if (Array.isArray(b.response_types) && b.response_types.some((g) => g !== "code")) return oauthError("invalid_client_metadata", "response_types: only code");
+  const name = String(b.client_name || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 100) || "unnamed app";
+  const now = Date.now();
+  const clientId = await sign(env, "gmc", { r: uris, n: name, m: method, t: now });
+  return json({
+    client_id: clientId, client_id_issued_at: Math.floor(now / 1000), client_name: name, redirect_uris: uris,
+    grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: method,
+    ...(method === "none" ? {} : { client_secret: await clientSecretFor(env, clientId), client_secret_expires_at: 0 }),
+  }, 201);
+}
+
+function redirectWith(uri, params) {
+  const u = new URL(uri);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, v);
+  return new Response(null, { status: 302, headers: { location: u.toString(), "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+}
+
+function consentPage(q, req, o, error) {
+  let host = q.ru;
+  try { const u = new URL(q.ru); host = u.host || u.protocol; } catch {}
+  return htmlPage("Connect an app to custom GitHub MCP",
+    `<div class="box"><p><b>${esc(q.n)}</b> wants to use the custom GitHub MCP at <b>${esc(new URL(o).host)}</b>.</p>` +
+    `<p class="muted">After approval you are sent back to: ${esc(host)}</p>` +
+    `<p>The new connection starts with the <b>default permissions</b> (read-only unless the owner changed them). ` +
+    `The owner can widen, narrow or switch it off on the admin page, where it shows as "OAuth: ${esc(q.n)}".</p>` +
+    (error ? `<p class="err">${esc(error)}</p>` : "") +
+    `<form method="post" action="/oauth/authorize"><input type="hidden" name="req" value="${esc(req)}">` +
+    `<label>Owner's master password<input type="password" name="password" autocomplete="current-password" autofocus></label>` +
+    `<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button>` +
+    `</form><p class="muted">Only approve apps you started the connection from yourself.</p></div>`, error ? 401 : 200);
+}
+
+async function authorizeGet(request, env) {
+  const o = originOf(request);
+  const p = Object.fromEntries(new URL(request.url).searchParams);
+  const client = await resolveClient(env, p.client_id);
+  if (client.error) return htmlPage("Cannot connect", `<p class="err">${esc(client.error)}</p>`, 400);
+  let ru = p.redirect_uri;
+  if (!ru && client.uris.length === 1) ru = client.uris[0];
+  if (!ru || !client.uris.some((r) => redirectMatches(r, ru))) {
+    return htmlPage("Cannot connect", `<p class="err">redirect_uri is missing or not registered for this app.</p>`, 400);
+  }
+  const back = (error, description) => redirectWith(ru, { error, error_description: description, state: p.state, iss: o });
+  if (p.response_type !== "code") return back("unsupported_response_type", "only response_type=code");
+  if (!p.code_challenge || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge)) {
+    return back("invalid_request", "PKCE with code_challenge_method=S256 is required");
+  }
+  if (p.resource && !sameResource(p.resource, o)) return back("invalid_target", `resource must be ${resourceOf(o)}`);
+  const q = { c: client.id, n: client.name, ru, ch: p.code_challenge, st: p.state || "", exp: Date.now() + CONSENT_TTL_MS };
+  return consentPage(q, await sign(env, "gmq", q), o);
+}
+
+async function authorizePost(request, env) {
+  const o = originOf(request);
+  const f = await readForm(request);
+  const q = await verify(env, "gmq", f.req);
+  if (!q) return htmlPage("Cannot connect", `<p class="err">This approval page expired. Start the connection again from the app.</p>`, 400);
+  if (f.decision !== "approve") return redirectWith(q.ru, { error: "access_denied", error_description: "the owner denied the request", state: q.st, iss: o });
+  if (!env.ADMIN_MASTER_PASSWORD) {
+    return htmlPage("Cannot connect", `<p class="err">Approving needs the owner's master password, and the secret ADMIN_MASTER_PASSWORD is not set (docs/OWNER-SETUP.md).</p>`, 503);
+  }
+  const fail = (await env.STATE.get("oauth_fail", "json")) || { n: 0, since: Date.now() };
+  if (Date.now() - fail.since > FAIL_WINDOW_MS) { fail.n = 0; fail.since = Date.now(); }
+  if (fail.n >= FAIL_MAX) {
+    return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.ceil((fail.since + FAIL_WINDOW_MS - Date.now()) / 60000)} minutes.</p>`, 429);
+  }
+  const pw = String(f.password || "");
+  const ok = !!pw && hex(await crypto.subtle.digest("SHA-256", enc.encode(pw))) === hex(await crypto.subtle.digest("SHA-256", enc.encode(String(env.ADMIN_MASTER_PASSWORD))));
+  if (!ok) {
+    fail.n += 1;
+    await env.STATE.put("oauth_fail", JSON.stringify(fail), { expirationTtl: 3600 });
+    return consentPage(q, f.req, o, `Wrong password (${FAIL_MAX - fail.n} tries left before a 15-minute lock).`);
+  }
+  const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
+  return redirectWith(q.ru, { code, state: q.st, iss: o });
+}
+
+// Client authentication at /token and /revoke: public clients send only client_id; DCR clients registered with a
+// secret method must send the secret (form or HTTP Basic).
+async function authClient(request, env, f) {
+  let id = f.client_id, secret = f.client_secret;
+  const basic = /^Basic\s+(\S+)$/i.exec(request.headers.get("authorization") || "");
+  if (basic) {
+    try {
+      const s = atob(basic[1]);
+      const i = s.indexOf(":");
+      id = decodeURIComponent(s.slice(0, i));
+      secret = decodeURIComponent(s.slice(i + 1));
+    } catch { return { error: "bad Basic authorization" }; }
+  }
+  const client = await resolveClient(env, id);
+  if (client.error) return { error: client.error };
+  if (client.method !== "none") {
+    const want = await clientSecretFor(env, client.id);
+    if (!secret || hex(await crypto.subtle.digest("SHA-256", enc.encode(String(secret)))) !== hex(await crypto.subtle.digest("SHA-256", enc.encode(want)))) {
+      return { error: "client authentication failed" };
+    }
+  }
+  return { client };
+}
+
+async function issueTokens(env, o, grant) {
+  const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
+  grant.prev_hash = grant.refresh_hash || null;
+  grant.prev_until = grant.refresh_hash ? Date.now() + REFRESH_GRACE_MS : 0;
+  grant.refresh_hash = await sha256hex(refresh);
+  grant.last_used = new Date().toISOString();
+  await env.STATE.put(`oauth_grant:${grant.gid}`, JSON.stringify(grant), { expirationTtl: REFRESH_TTL_S });
+  grantSeen.set(grant.gid, { ok: true, at: Date.now() });
+  const access = await sign(env, "gma", { g: grant.gid, aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
+  return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
+}
+
+async function token(request, env) {
+  const o = originOf(request);
+  const f = await readForm(request);
+  const a = await authClient(request, env, f);
+  if (a.error) return oauthError("invalid_client", a.error, 401);
+  const client = a.client;
+  if (f.resource && !sameResource(f.resource, o)) return oauthError("invalid_target", `resource must be ${resourceOf(o)}`);
+
+  if (f.grant_type === "authorization_code") {
+    const k = await verify(env, "gmk", f.code);
+    if (!k || k.c !== client.id) return oauthError("invalid_grant", "code is invalid, expired or for another app");
+    if (f.redirect_uri && f.redirect_uri !== k.ru) return oauthError("invalid_grant", "redirect_uri differs from the authorization request");
+    const v = String(f.code_verifier || "");
+    if (!/^[A-Za-z0-9._~-]{43,128}$/.test(v) || b64u(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(v)))) !== k.ch) {
+      return oauthError("invalid_grant", "code_verifier does not match the code_challenge (PKCE)");
+    }
+    if (await env.STATE.get(`oauth_grant:${k.g}`)) return oauthError("invalid_grant", "code was already used");
+    const conn = await keyId(`oauth:${k.g}`);
+    // Label the new connection on the admin page; its permissions = the default tier (read-only unless changed).
+    const data = await loadProfiles(env);
+    if (!data.connections[conn]) {
+      data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `OAuth: ${k.n}`.slice(0, 120) });
+      await saveProfiles(env, data);
+    }
+    return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() });
+  }
+
+  if (f.grant_type === "refresh_token") {
+    const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(String(f.refresh_token || ""));
+    const grant = m ? await env.STATE.get(`oauth_grant:${m[1]}`, "json") : null;
+    if (!grant || grant.client_id !== client.id.slice(0, 600)) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    const h = await sha256hex(f.refresh_token);
+    if (!(h === grant.refresh_hash || (h === grant.prev_hash && Date.now() < grant.prev_until))) {
+      return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    }
+    return issueTokens(env, o, grant);
+  }
+  return oauthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
+}
+
+// RFC 7009: always 200 (even for unknown tokens); a valid token of this client ends its whole sign-in.
+async function revoke(request, env) {
+  const f = await readForm(request);
+  const a = await authClient(request, env, f);
+  if (a.error) return oauthError("invalid_client", a.error, 401);
+  const t = String(f.token || "");
+  let gid = null;
+  const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
+  if (m) {
+    const g = await env.STATE.get(`oauth_grant:${m[1]}`, "json");
+    if (g && g.client_id === a.client.id.slice(0, 600) && (await sha256hex(t)) === g.refresh_hash) gid = m[1];
+  } else if (t.startsWith("gma.")) {
+    const v = await verify(env, "gma", t);
+    const g = v ? await env.STATE.get(`oauth_grant:${v.g}`, "json") : null;
+    if (g && g.client_id === a.client.id.slice(0, 600)) gid = v.g;
+  }
+  if (gid) { await env.STATE.delete(`oauth_grant:${gid}`); grantSeen.set(gid, { ok: false, at: Date.now() }); }
+  return new Response(null, { status: 200, headers: { "cache-control": "no-store", ...CORS } });
+}
+
+// Router. Returns null when the path is not an OAuth path, or OAUTH is off (the caller answers 404 as before).
+export async function handleOAuth(request, env, path) {
+  if (!oauthOn(env)) return null;
+  const o = originOf(request);
+  const m = request.method;
+  const known = ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration",
+    "/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke"];
+  if (!known.includes(path)) return null;
+  if (m === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  if (path.startsWith("/.well-known/oauth-protected-resource")) return m === "GET" ? json(protectedResourceMetadata(o), 200, { "cache-control": "public, max-age=3600" }) : null;
+  if (path.startsWith("/.well-known/")) return m === "GET" ? json(authServerMetadata(o), 200, { "cache-control": "public, max-age=3600" }) : null;
+  if (path === "/oauth/register" && m === "POST") return register(request, env);
+  if (path === "/oauth/authorize" && m === "GET") return authorizeGet(request, env);
+  if (path === "/oauth/authorize" && m === "POST") return authorizePost(request, env);
+  if (path === "/oauth/token" && m === "POST") return token(request, env);
+  if (path === "/oauth/revoke" && m === "POST") return revoke(request, env);
+  return new Response("Method Not Allowed", { status: 405, headers: CORS });
+}
