@@ -88,14 +88,21 @@ export function outline(tree, depth, maxEntries) {
   return out;
 }
 
-// Well-known files: top-level ones by pattern, plus CI workflows wherever the pattern allows a folder.
+// Kinds also looked for ONE folder down (monorepos: worker/package.json, api/go.mod, web/Dockerfile ...).
+// README / license / changelog / CI / git files stay top-level only (docs/README.md is not "the" README).
+export const SUBDIR_KINDS = new Set(["agent_instructions", "node", "python", "go", "rust", "java", "dotnet", "c_cpp", "ruby", "php", "dart", "container", "cloud"]);
+
+// Well-known files: top-level ones by pattern, plus CI workflows wherever the pattern allows a folder, plus
+// SUBDIR_KINDS one folder down.
 export function keyFiles(tree) {
   const found = {};
   let n = 0;
   for (const e of tree) {
     if (e.type !== "blob") continue;
+    const parts = e.path.split("/");
+    const sub = parts.length === 2 ? parts[1] : null;
     for (const [kind, re] of KEY_PATTERNS) {
-      if (re.test(e.path)) {
+      if (re.test(e.path) || (sub !== null && SUBDIR_KINDS.has(kind) && re.test(sub))) {
         if (n >= OV_LIMITS.keyMax) return { ...found, truncated: true };
         (found[kind] = found[kind] || []).push(e.path); n++;
         break;
