@@ -1,0 +1,208 @@
+// custom GitHub MCP - wait_for_checks (research #83 item 24 "server-side CI waiter" + item 25 "CI failure triage";
+// owner ruling 2026-12-01 09:20 IST: implement the listed features). One call waits ON THE SERVER for the checks of a
+// commit / branch / pull request to finish (instead of the agent polling list tools again and again), and for failed
+// GitHub Actions jobs it returns the failed step plus the error lines and the end of the job log (ANSI colours and
+// timestamps removed), so the agent can see WHY without downloading whole logs.
+// A call never waits longer than timeout_s (max 90 s: under the Worker's 110 s forward limit and the 120 s tool limit
+// of Copilot Studio; the 45 s default also fits ChatGPT's ~60 s). When checks are still running the reply has
+// `next` = the exact arguments for the next call. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
+import { checkRepo } from "./aggregator.mjs";
+
+export const CI_LIMITS = {
+  timeoutDefault: 45, timeoutMax: 90, pollDefault: 10, pollMin: 5, pollMax: 30,
+  logLinesDefault: 40, logLinesMax: 200, jobsDefault: 3, jobsMax: 10, errorLinesMax: 20, lineMax: 300, checksMax: 300,
+};
+// Conclusions that count as failed. neutral / skipped / success / stale count as passed.
+const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+const SHA_RE = /^[0-9a-f]{40}$/i;
+const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
+const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d; };
+
+export const CI_TOOLS = [
+  {
+    name: "wait_for_checks",
+    description:
+      "Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request " +
+      "finish, then return one state: success / failure / failing (a check failed, others still running) / pending / " +
+      "no_checks, a count per state and each check " +
+      "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
+      "lines and the last lines of the job log. Waits at most timeout_s (default 45, max 90; 0 = report now); if " +
+      "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
+      "soon as one check fails. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", description: "Repository owner" },
+        repo: { type: "string", description: "Repository name" },
+        ref: { type: "string", description: "Commit SHA, branch or tag (give ref OR pull_number)" },
+        pull_number: { type: "integer", description: "Pull request number: its current head commit is checked" },
+        timeout_s: { type: "integer", description: "Longest wait in seconds (0-90, default 45; 0 = report now)" },
+        poll_s: { type: "integer", description: "Seconds between looks (5-30, default 10)" },
+        fail_fast: { type: "boolean", description: "Return as soon as one check fails (default true)" },
+        names: { type: "array", items: { type: "string" }, description: "Only checks whose name contains one of these texts (case-insensitive)" },
+        log_lines: { type: "integer", description: "Last log lines per failed Actions job (0-200, default 40; 0 = no logs)" },
+        max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
+      },
+      required: ["owner", "repo"],
+      additionalProperties: false,
+    },
+  },
+];
+
+// One list of checks from check runs + legacy commit statuses.
+export function normalise(runs = [], statuses = []) {
+  const out = [];
+  for (const r of runs) {
+    const actions = r.app && r.app.slug === "github-actions";
+    out.push({
+      name: r.name, kind: "check_run", status: r.status, conclusion: r.conclusion || null,
+      url: r.html_url || r.details_url || null, app: (r.app && r.app.slug) || null,
+      ...(actions ? { job_id: r.id } : {}), started_at: r.started_at || null, completed_at: r.completed_at || null,
+    });
+  }
+  for (const s of statuses) {
+    const st = s.state; // success | failure | error | pending
+    out.push({
+      name: s.context, kind: "status", status: st === "pending" ? "in_progress" : "completed",
+      conclusion: st === "pending" ? null : st === "error" ? "failure" : st,
+      url: s.target_url || null, description: s.description || undefined,
+    });
+  }
+  return out;
+}
+
+export function verdict(checks) {
+  const n = { total: checks.length, success: 0, failure: 0, pending: 0, skipped: 0 };
+  for (const c of checks) {
+    if (c.status !== "completed") n.pending++;
+    else if (FAILED.has(c.conclusion)) n.failure++;
+    else if (c.conclusion === "skipped" || c.conclusion === "neutral") n.skipped++;
+    else n.success++;
+  }
+  const state = !n.total ? "no_checks" : n.failure ? (n.pending ? "failing" : "failure") : n.pending ? "pending" : "success";
+  return { state, counts: n };
+}
+
+// Job log -> { error_lines, tail }: timestamps + ANSI removed, GitHub's ##[group] markers dropped.
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ?/;
+const ERR_RE = /##\[error\]|\berror\b|\bfailed\b|\bfail\b|not ok\b|assert|exception|traceback|panic|✖|✗/i;
+export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
+  const lines = String(text || "").split(/\r?\n/).map((l) => l.replace(TS_RE, "").replace(ANSI_RE, "").replace(/\s+$/, ""))
+    .filter((l) => l && !/^##\[(group|endgroup)\]/.test(l));
+  const cut = (l) => (l.length > CI_LIMITS.lineMax ? l.slice(0, CI_LIMITS.lineMax) + " ..." : l);
+  const errs = [];
+  for (const l of lines) if (ERR_RE.test(l) && errs.length < CI_LIMITS.errorLinesMax) errs.push(cut(l.replace(/^##\[error\]/, "")));
+  return { error_lines: errs, tail: tailLines > 0 ? lines.slice(-tailLines).map(cut) : [], log_lines_total: lines.length };
+}
+
+export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() }) {
+  let calls = 0, waitedMs = 0;
+
+  async function resolve(a) {
+    if (a.pull_number !== undefined && a.ref !== undefined) throw new Error("give ref OR pull_number, not both");
+    if (a.pull_number !== undefined) {
+      const n = Number(a.pull_number);
+      if (!Number.isInteger(n) || n < 1) throw new Error("pull_number must be a positive integer");
+      const pr = (await gh("GET", `/repos/${a.owner}/${a.repo}/pulls/${n}`)).data;
+      return { sha: pr.head.sha, pull_number: n, pr_state: pr.merged_at ? "merged" : pr.state, head_ref: pr.head.ref };
+    }
+    if (a.ref === undefined || a.ref === "") throw new Error("ref or pull_number is required");
+    if (typeof a.ref !== "string" || a.ref.length > 250 || a.ref.includes("..")) throw new Error("bad ref");
+    if (SHA_RE.test(a.ref)) return { sha: a.ref.toLowerCase() };
+    const r = await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${enc(a.ref)}`, undefined, { accept: "application/vnd.github.sha" });
+    const sha = String(r.data || "").trim();
+    if (!SHA_RE.test(sha)) throw new Error(`could not resolve ref "${a.ref}"`);
+    return { sha: sha.toLowerCase() };
+  }
+
+  async function look(a, sha, names) {
+    const runs = [];
+    for (let page = 1; page <= 3; page++) { // up to 300 check runs (latest attempt of each)
+      const d = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`)).data || {};
+      runs.push(...(d.check_runs || []));
+      if (!d.check_runs || d.check_runs.length < 100) break;
+    }
+    const st = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/status?per_page=100`)).data || {};
+    let checks = normalise(runs, st.statuses || []);
+    if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
+    return checks;
+  }
+
+  async function failureLogs(a, failed, logLines, maxJobs) {
+    const out = [];
+    for (const c of failed.filter((x) => x.job_id).slice(0, maxJobs)) {
+      const item = { name: c.name, job_id: c.job_id, url: c.url };
+      try {
+        const job = (await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${c.job_id}`)).data || {};
+        const step = (job.steps || []).find((s) => FAILED.has(s.conclusion));
+        if (step) item.failed_step = step.name;
+      } catch (e) { item.steps_error = String(e.message || e).slice(0, 200); }
+      if (logLines > 0) {
+        try {
+          const buf = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${c.job_id}/logs`, undefined, { raw: true });
+          Object.assign(item, triageLog(buf.toString("utf8"), logLines));
+        } catch (e) { item.log_error = String(e.message || e).slice(0, 200); }
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  return {
+    stats: () => ({ calls, waited_s: Math.round(waitedMs / 1000) }),
+    tools: {
+      async wait_for_checks(a = {}) {
+        checkRepo(a.owner, a.repo);
+        calls++;
+        const timeout = clamp(a.timeout_s, 0, CI_LIMITS.timeoutMax, CI_LIMITS.timeoutDefault);
+        const poll = clamp(a.poll_s, CI_LIMITS.pollMin, CI_LIMITS.pollMax, CI_LIMITS.pollDefault);
+        const failFast = a.fail_fast !== false;
+        const logLines = clamp(a.log_lines, 0, CI_LIMITS.logLinesMax, CI_LIMITS.logLinesDefault);
+        const maxJobs = clamp(a.max_failed_jobs, 0, CI_LIMITS.jobsMax, CI_LIMITS.jobsDefault);
+        if (a.names !== undefined && (!Array.isArray(a.names) || a.names.some((n) => typeof n !== "string" || !n))) throw new Error("names must be a list of non-empty texts");
+        const names = (a.names || []).map((n) => n.toLowerCase());
+        const target = await resolve(a);
+        const t0 = now();
+        const deadline = t0 + timeout * 1000;
+        let polls = 0, checks, v;
+        for (;;) {
+          checks = await look(a, target.sha, names);
+          polls++;
+          v = verdict(checks);
+          const done = v.state === "success" || v.state === "failure" || (failFast && v.state === "failing");
+          const left = deadline - now();
+          if (done || left <= 0) break;
+          const nap = Math.min(poll * 1000, left);
+          await sleep(nap);
+        }
+        const waited = now() - t0;
+        waitedMs += waited;
+        const failed = checks.filter((c) => c.status === "completed" && FAILED.has(c.conclusion));
+        const finished = v.state === "success" || v.state === "failure";
+        const res = {
+          state: v.state, finished, sha: target.sha,
+          ...(target.pull_number ? { pull_number: target.pull_number, pr_state: target.pr_state, head_ref: target.head_ref } : {}),
+          ...(a.ref !== undefined ? { ref: a.ref } : {}),
+          counts: v.counts, waited_s: Math.round(waited / 1000), polls,
+          checks: checks.slice(0, CI_LIMITS.checksMax).map(({ started_at, completed_at, ...c }) => c),
+          ...(checks.length > CI_LIMITS.checksMax ? { checks_truncated: checks.length - CI_LIMITS.checksMax } : {}),
+        };
+        if (failed.length) res.failed = await failureLogs(a, failed, logLines, maxJobs);
+        if (!finished) {
+          // Same commit next time, so a push in between doesn't silently switch what is being watched.
+          const next = { owner: a.owner, repo: a.repo, ref: target.sha };
+          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = a[k];
+          if (v.state === "failing") next.fail_fast = false;
+          res.next = next;
+          res.note = v.state === "no_checks"
+            ? "No checks reported for this commit yet (they can take a few seconds to appear, or the repository has no CI). Call again with `next` to keep waiting."
+            : v.state === "failing"
+              ? "At least one check failed; others are still running. Call again with `next` (fail_fast: false) to wait for all."
+              : "Checks are still running. Call again with `next` to keep waiting.";
+        }
+        return res;
+      },
+    },
+  };
+}
