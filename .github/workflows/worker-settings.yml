@@ -6,6 +6,7 @@ name: "custom GitHub MCP - Worker settings"
 # LISTED_TOOLS (which extra tools the prefix listing shows directly): "" = defaults, "none", or a comma list of tool
 # names. The admin page writes the same variable, so either way the variable stays the source of truth.
 # MCP_MAX_BODY_MB (largest MCP call the Worker accepts, #79 part 4): "" = 2, 1..100, or "off". Also on the admin page.
+# OAUTH (#76 A1, sign-in for Claude / ChatGPT / Gemini / Grok / Perplexity): "on" or "" / "off" (default). docs/AUTH.md.
 on:
   workflow_dispatch:
 permissions:
@@ -45,16 +46,17 @@ jobs:
           RUNNER_LAYOUT: ${{ vars.RUNNER_LAYOUT }}
           LISTED_TOOLS: ${{ vars.LISTED_TOOLS }}
           MCP_MAX_BODY_MB: ${{ vars.MCP_MAX_BODY_MB }}
+          OAUTH: ${{ vars.OAUTH }}
         run: |
-          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" --arg l "$TOOL_LISTING" --arg r "$RUNNER_LAYOUT" --arg x "$LISTED_TOOLS" --arg b "$MCP_MAX_BODY_MB" \
-            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o, TOOL_LISTING: $l, RUNNER_LAYOUT: $r, LISTED_TOOLS: $x, MCP_MAX_BODY_MB: $b}}' > set.json
+          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" --arg l "$TOOL_LISTING" --arg r "$RUNNER_LAYOUT" --arg x "$LISTED_TOOLS" --arg b "$MCP_MAX_BODY_MB" --arg z "$OAUTH" \
+            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o, TOOL_LISTING: $l, RUNNER_LAYOUT: $r, LISTED_TOOLS: $x, MCP_MAX_BODY_MB: $b, OAUTH: $z}}' > set.json
           r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)
           rm -f set.json
           echo "$r" | jq '{ok, error, updated_at, applied: (.applied // {} | with_entries(if .key == "MCP_ALLOWED_ORIGINS" then .value |= (if . == "" then "" else "[set]" end) else . end))}'
           [ "$(echo "$r" | jq -r '.ok')" = "true" ]
           sleep 2
           h=$(curl -sS -H "x-runner-key: $RUNNER_KEY" "$WORKER_URL/health")
-          echo "$h" | jq '{version, layout, runner, runner_b, settings: .settings, profiles_enforced: .configured.profiles, audit: .configured.audit}'
+          echo "$h" | jq '{version, layout, runner, runner_b, settings: .settings, profiles_enforced: .configured.profiles, audit: .configured.audit, oauth: .configured.oauth}'
           {
             echo "### Worker settings applied"
             echo "$r" | jq -r '.applied // {} | to_entries[] | "- \(.key): \(if .key == "MCP_ALLOWED_ORIGINS" then (if .value == "" then "(empty)" else "[set]" end) elif .value == "" then "(default)" else .value end)"'

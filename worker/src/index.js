@@ -11,12 +11,14 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.8.2";
+export const VERSION = "0.9.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
+import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey } from "./oauth.js";
+import { normalizeProfile } from "./profiles.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -73,7 +75,11 @@ export async function clientKeyMatch(request, env) {
 
 // Permission profile of the calling connection (TODO #76 Part B). PROFILES=off disables enforcement (rollback switch).
 async function connectionProfile(env, key) {
-  if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) return null;
+  // OAuth sign-ins (#76 A1) never get more than read-only when profiles are switched off (the rollback switch is for
+  // the owner's own keys, not for apps that signed in).
+  if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) {
+    return isOAuthKey(key) ? { id: await keyId(key), profile: normalizeProfile({ tier: "read-only" }) } : null;
+  }
   let data = await loadProfiles(env);
   if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
@@ -393,7 +399,14 @@ async function handleMcp(request, env, ctx) {
     return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Forbidden: this Origin is not allowed (owner: add it to the variable MCP_ALLOWED_ORIGINS and redeploy)" } }, 403);
   }
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
-  const clientKey = await clientKeyMatch(request, env);
+  let clientKey = await clientKeyMatch(request, env);
+  if (clientKey === null) clientKey = await oauthBearer(request, env); // OAuth sign-in (#76 A1): "oauth:<grant id>"
+  if (clientKey === null && oauthOn(env)) {
+    // The challenge names the resource metadata: that is how Claude / ChatGPT / Gemini / Grok start signing in.
+    const hadToken = /^Bearer\s+\S/i.test((request.headers.get("authorization") || "").trim());
+    return json({ error: "unauthorized: sign in with OAuth, or send an API key as a Bearer token" }, 401,
+      { "www-authenticate": challenge(request, env, hadToken) });
+  }
   if (clientKey === null) {
     return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
   }
@@ -671,7 +684,7 @@ async function handleHealth(request, env) {
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
       default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env),
       max_body_mb: maxBodyBytes(env) === Infinity ? "off" : maxBodyBytes(env) / 1048576 } : null,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off" },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
   });
 }
 
@@ -679,7 +692,7 @@ async function handleHealth(request, env) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
@@ -713,6 +726,10 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
+      if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
+        const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before
+        if (r) return r;
+      }
       return json({ error: "not found" }, 404);
     } catch (e) {
       return json({ error: "internal error" }, 500);

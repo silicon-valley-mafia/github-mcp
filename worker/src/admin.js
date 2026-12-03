@@ -138,6 +138,7 @@ export const SETTING_RULES = {
   MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
   LISTED_TOOLS: (x) => !parseListed(x).error,
   MCP_MAX_BODY_MB: (x) => !canonicalRunnerSetting("MCP_MAX_BODY_MB", x).error,
+  OAUTH: (x) => ["", "on", "off"].includes(x), // #76 A1 sign-in for chat apps; "" = off
 };
 export async function applySettings(env, values, source, onSettings) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
@@ -256,7 +257,10 @@ async function connectionsView(env, clientKeys) {
     rows.push({ id, present: true, stored: !!data.connections[id], profile: profileFor(data, id, env) });
   }
   for (const id of Object.keys(data.connections)) {
-    if (!present.has(id)) rows.push({ id, present: false, stored: true, profile: profileFor(data, id, env) });
+    if (present.has(id)) continue;
+    const profile = profileFor(data, id, env);
+    // OAuth sign-ins (#76 A1) have no MCP_KEY entry; they are labelled "OAuth: <app>" when the app first signs in.
+    rows.push({ id, present: false, stored: true, profile, ...(/^OAuth: /.test(profile.label) ? { oauth: true } : {}) });
   }
   return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null };
 }
@@ -520,7 +524,7 @@ async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("l
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
-return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
+return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in)</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label style="margin-right:1rem"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(!rsLoaded){rsLoaded=true;rsLoad()}}
