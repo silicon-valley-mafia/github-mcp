@@ -216,6 +216,22 @@ test("triageLog: a results-table row with FAIL / ERROR in a cell is an error lin
   assert.deepEqual(t.error_lines, ["| wait_for_checks | FAIL | 565 | 403 |", "Process completed with exit code 1."]);
 });
 
+// Found live 2026-12-03: on github-mcp main the long-running MCP `runner` job keeps every commit "pending".
+test("ignore: exact names skipped (case-insensitive), kept in next; not a contains match; validated", async () => {
+  const frames = [[run("runner", "in_progress", null), run("Test", "completed", "success"), run("local (ubuntu-latest, 22)", "completed", "success")]];
+  const r = rig({ frames });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["Runner"] });
+  assert.equal(res.state, "success");
+  assert.equal(res.counts.total, 2);
+  const r2 = rig({ frames });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["test"], timeout_s: 0 });
+  assert.equal(res2.counts.total, 2); // "test" drops only "Test", not "...ubuntu-latest..."
+  assert.equal(res2.state, "pending");
+  assert.deepEqual(res2.next.ignore, ["test"]);
+  await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: "runner" }), /ignore must be/);
+  await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: [""] }), /ignore must be/);
+});
+
 test("pages check runs (up to 300) and reports stats", async () => {
   let n = 0;
   const gh = async (m, url) => {
