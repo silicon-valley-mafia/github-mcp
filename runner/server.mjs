@@ -37,7 +37,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.27.1";
+export const SERVER_VERSION = "0.28.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -281,7 +281,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   let rem = pager ? pager.remote(remote) : remote;
   if (verbosity) { official = verbosity.official(official); rem = verbosity.remote(rem); }
   // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
-  const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null });
+  // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
+  const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null });
   if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus });
   return createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
     callOfficialImpl: shaper.official(official), extraStatus });
