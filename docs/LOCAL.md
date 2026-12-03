@@ -79,6 +79,37 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 The audit log records who / what / where (tool, repository, branch, path, result, duration), never file contents.
 Each line has `"conn": "local"`.
 
+## Running programs: `run_command` (off by default)
+
+Lets the AI run programs on your computer, e.g. `npm test` in a project. It is **off** unless you switch it on, and only
+exists in local mode. It is never offered by the hosted runner: GitHub's terms do not allow GitHub-hosted runners to be
+used as a general computer.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `RUN_COMMAND` | off | `on` offers the `run_command` tool |
+| `RUN_COMMAND_ALLOW` | - (nothing runs) | programs it may start, comma separated: `npm,node,python,make`. `*` = any program (not recommended) |
+| `RUN_COMMAND_DIR` | the folder the server was started in | programs run in this folder or a folder inside it, never outside (symbolic links included) |
+| `RUN_COMMAND_TIMEOUT_S` | 60 | default time limit (1-600 s; the AI may ask for up to 600 per call) |
+| `RUN_COMMAND_MAX_CHARS` | 200000 | output kept per stream; the rest is cut with a note |
+| `RUN_COMMAND_ENV` | - | extra environment variables the programs may see. Names starting with `MCP_`, `GH_`, `GITHUB_` and the server's other secrets are never passed |
+
+Rules the server enforces whatever the AI asks:
+
+- **No shell.** The program and its arguments are passed as a list, so `;`, `|`, `&&` and `$( )` are plain text. To
+  allow a shell anyway, put `bash`, `cmd` or `pwsh` in `RUN_COMMAND_ALLOW` yourself.
+- **Program names only** (found on `PATH`), no paths like `/bin/sh` or `..\tool`.
+- **The program never sees your GitHub token** or any other secret of this server: it gets `PATH`, `HOME` and the
+  operating system basics only.
+- **Time limit**: the program and everything it started are stopped when it runs out.
+- **Audit**: with `AUDIT_SINK=file` or `repo`, every call is logged as folder + program name (never the arguments or
+  input).
+- On Windows, `.cmd` / `.bat` programs (e.g. `npm`) need a shell: allow `cmd` and run
+  `{"command":"cmd","args":["/c","npm","test"]}`.
+
+Example (Claude Desktop `env`): `"RUN_COMMAND": "on", "RUN_COMMAND_ALLOW": "npm,node", "RUN_COMMAND_DIR": "/home/me/code"`.
+Check with `server_info`: the `run_command` section shows whether it is on, why not, and what is allowed.
+
 ## How it differs from the hosted server
 
 - **No Worker in front.** The Worker's per-connection profiles, read-only connections, write confirmations and
