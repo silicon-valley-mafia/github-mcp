@@ -17,6 +17,24 @@ secrets are set (true / false only), the layout and the cached tool count.
 | A new tool is missing in the client | the client cached the old list | Start a new chat / reconnect / republish the agent. Meanwhile call it through `github` {tool: "<name>", arguments}. |
 | Copilot Studio refuses the server (too many tools) | Copilot Studio caps a server at 128 tools | Keep the default `prefix` listing (setting `TOOL_LISTING`). |
 
+## Signing in (OAuth, chat apps)
+
+Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1)). Quick check:
+`<worker>/.well-known/oauth-protected-resource` must answer JSON, not 404.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The app finds no sign-in / "no authorization server" / plain 401 | `OAUTH` is off (the 401 then has no `resource_metadata`) | Set the variable `OAUTH=on`, run **"custom GitHub MCP - Worker settings"**, add the connector again. |
+| Approval page: `unknown client_id (registered with another key? register again)` | `RUNNER_KEY` changed after the app registered (client ids are signed with it) | Remove the connector in the app and add it again. |
+| Approval page: `redirect_uri is missing or not registered for this app` | the app's return address is not one it registered (or not in its client metadata document) | Remove and re-add the connector. http return addresses are only allowed to `localhost` / `127.0.0.1` / `[::1]`. |
+| Approval page answers 503 "ADMIN_MASTER_PASSWORD is not set" | approving needs the master password | Add the secret `ADMIN_MASTER_PASSWORD` ([OWNER-SETUP.md](OWNER-SETUP.md) section 1) and redeploy. |
+| "Too many wrong passwords" (HTTP 429) | 5 wrong passwords in 15 minutes | Wait the minutes shown; a right password afterwards clears the count. |
+| "This approval page expired" | the page was open longer than 15 minutes | Start the connection again from the app. |
+| The app gets `invalid_request` "PKCE ... S256 is required" | the app did not send PKCE (S256) | Use a current version of the app; PKCE is required by OAuth 2.1. |
+| The app gets `invalid_target` | it asked for another resource than `<worker>/mcp` | Give the app the exact address ending in `/mcp`. |
+| Signed in, reads work, writes answer `PERMISSION_DENIED (tier_too_low ...)` | every new sign-in is read-only | Admin page → the connection `OAuth: <app>` → raise its level, if you want that app to write. |
+| The app asks to sign in again | refresh token unused for 30 days; the connection was switched off or revoked; `OAUTH` was turned off; `RUNNER_KEY` changed | Sign in again (approve with the master password). |
+
 ## Waking up
 
 | Symptom | Cause | Fix |
@@ -74,6 +92,8 @@ Run the live checks in the Actions tab; each acts as a real client against your 
 the failing step:
 
 - **"custom GitHub MCP - protocol check"**: connect, list, call (no writes).
+- **"custom GitHub MCP - OAuth sign-in check"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; leaves one
+  revoked connection "OAuth: e2e-oauth probe").
 - **"custom GitHub MCP - end-to-end test"**: binary writes / reads on branch `e2e-test` of this repo.
 - **"custom GitHub MCP - tool matrix"** and **"custom GitHub MCP - git sessions test"**: every tool / git sessions.
   They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
