@@ -23,7 +23,9 @@ export function auditSink(env = process.env, opts = {}) {
     warning = "AUDIT_SINK=repo but AUDIT_LOG_REPO is not set: audit log is off";
     mode = "off";
   }
-  const dir = mode === "file" ? (String(env.AUDIT_FILE_DIR ?? "").trim() || path.join(dataDir(env, opts), "audit")) : null;
+  // Join with the target platform's separators (opts.platform in tests), not the host's.
+  const p = (opts.platform ?? process.platform) === "win32" ? path.win32 : path.posix;
+  const dir = mode === "file" ? (String(env.AUDIT_FILE_DIR ?? "").trim() || p.join(dataDir(env, opts), "audit")) : null;
   return { mode, dir, warning };
 }
 

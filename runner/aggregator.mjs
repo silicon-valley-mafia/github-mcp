@@ -640,8 +640,9 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         state.remoteNote = `hosted server unavailable: ${String(e.message || e).slice(0, 120)}`;
       }
     }
-    state.officialTools = list;
-    return state.officialTools;
+    // An empty list is not cached (local mode #82: official tools unreachable for now -> the next tools/list retries).
+    if (list.length) state.officialTools = list;
+    return list;
   }
 
   async function handle(msg) {
