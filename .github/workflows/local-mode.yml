@@ -50,4 +50,5 @@ jobs:
           node -e "const l=require('fs').readFileSync('out.jsonl','utf8').trim().split('\n').map(JSON.parse); const i=JSON.parse(l[1].result.content[0].text); if(l.length!==2||i.mode!=='local'){process.exit(1)} console.log('ok', process.platform, i.storage)"
       - name: Full test suite (informational)
         continue-on-error: true
-        run: node --test "worker/test/*.test.mjs" "runner/test/*.test.mjs"
+        # spec reporter: the list of failing tests is printed at the END of the log (easy to read from the tail).
+        run: node --test --test-reporter=spec "worker/test/*.test.mjs" "runner/test/*.test.mjs"
