@@ -16,8 +16,7 @@ export const TOKEN_VARS = ["MCP_GH_PAT", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB
 export function flushStream(stream, ms = 5000) {
   return new Promise((resolve) => {
     if (!stream || stream.destroyed || stream.writableEnded) return resolve("gone");
-    const t = setTimeout(() => resolve("timeout"), ms);
-    t.unref?.();
+    const t = setTimeout(() => resolve("timeout"), ms); // kept ref'd: the time limit must always fire
     try { stream.write("", () => { clearTimeout(t); resolve("flushed"); }); }
     catch { clearTimeout(t); resolve("gone"); }
   });
