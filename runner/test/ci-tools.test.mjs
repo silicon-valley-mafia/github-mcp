@@ -9,13 +9,16 @@ const SHA = "b".repeat(40);
 const run = (name, status, conclusion, extra = {}) => ({ id: extra.id || 1, name, status, conclusion, html_url: `https://x/${name}`, app: { slug: extra.app || "github-actions" } });
 
 // Fake clock + GitHub: `frames` = what check-runs returns on each look (last one repeats).
-function rig({ frames, statuses = [], sha = SHA, pr = null, jobs = {}, logs = {}, logFail = false }) {
+function rig({ frames, statuses = [], sha = SHA, pr = null, jobs = {}, logs = {}, logFail = false, deny = [] }) {
+  const forbidden = () => { const e = new Error("GitHub API 403: Resource not accessible by personal access token"); e.status = 403; return e; };
   let t = 0, i = 0;
   const calls = [];
   const gh = async (method, url, body, opts = {}) => {
     calls.push(url);
     if (url.includes("/pulls/")) return { status: 200, data: pr };
     if (/\/commits\/[^/]+$/.test(url) && opts.accept === "application/vnd.github.sha") return { status: 200, data: sha };
+    if (url.includes("/check-runs") && deny.includes("runs")) throw forbidden();
+    if (url.endsWith("/status?per_page=100") && deny.includes("statuses")) throw forbidden();
     if (url.includes("/check-runs")) { const f = frames[Math.min(i, frames.length - 1)]; i++; return { status: 200, data: { check_runs: f } }; }
     if (url.endsWith("/status?per_page=100")) return { status: 200, data: { statuses } };
     const lm = url.match(/\/actions\/jobs\/(\d+)\/logs$/);
@@ -180,6 +183,37 @@ test("no checks yet -> no_checks with next; names filter; owner check; bad ref",
   await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, names: [""] }), /names/);
   const r3 = rig({ frames: [[]], sha: "not-a-sha" });
   await assert.rejects(r3.tools.wait_for_checks({ owner: O, repo: R, ref: "nope" }), /could not resolve/);
+});
+
+// Found live 2026-12-03 (e2e-tools on the private sandbox): a fine-grained PAT without "Checks: read" gets 403 for
+// check runs of a PRIVATE repo (public repos need no permission).
+test("token without Checks: read -> statuses only + warning; without both -> clear error; other errors still throw", async () => {
+  const r = rig({ frames: [[]], statuses: [{ context: "ci/x", state: "success" }], deny: ["runs"] });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(res.state, "success");
+  assert.equal(res.counts.total, 1);
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /Checks: read/);
+  const r2 = rig({ frames: [[run("t", "completed", "success")]], deny: ["statuses"] });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(res2.state, "success");
+  assert.match(res2.warnings[0], /Commit statuses: read/);
+  const ok = await rig({ frames: [[run("t", "completed", "success")]] }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(ok.warnings, undefined);
+  const r3 = rig({ frames: [[]], deny: ["runs", "statuses"] });
+  await assert.rejects(r3.tools.wait_for_checks({ owner: O, repo: R, ref: SHA }), /neither the check runs nor the commit statuses/);
+  for (const where of ["/check-runs", "/status?"]) {
+    const gh = async (m, url) => {
+      if (url.includes(where)) { const e = new Error("GitHub API 500: boom"); e.status = 500; throw e; }
+      return { data: url.includes("/check-runs") ? { check_runs: [] } : { statuses: [] } };
+    };
+    await assert.rejects(makeCiTools({ gh, now: () => 0, sleep: async () => {} }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, timeout_s: 0 }), /500/, where);
+  }
+});
+
+test("triageLog: a results-table row with FAIL / ERROR in a cell is an error line; PASS / LIMITED rows are not", () => {
+  const t = triageLog("| get_me | PASS | 294 | ok |\n| wait_for_checks | FAIL | 565 | 403 |\n| x | LIMITED | 1 | Resource not accessible |\n##[error]Process completed with exit code 1.", 0);
+  assert.deepEqual(t.error_lines, ["| wait_for_checks | FAIL | 565 | 403 |", "Process completed with exit code 1."]);
 });
 
 test("pages check runs (up to 300) and reports stats", async () => {
