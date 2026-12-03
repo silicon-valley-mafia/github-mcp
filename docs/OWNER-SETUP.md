@@ -104,3 +104,13 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
     ```
 - A refused call answers `PERMISSION_DENIED (<code>, connection <id>): <reason>. Nothing was read or changed.` and
   names the setting to change. Too many calls answer `RATE_LIMITED`.
+
+## Token expiry reminder (optional, nothing to set up)
+
+Tokens without an expiry date are fine: they show as "never expires". If you give a token an expiry date, you get a reminder before it runs out:
+
+- **`server_info` → `tokens`** shows, for each GitHub token the runner uses, `token_expires_at` (date, `never`, or `null` = not checked yet), `days_left` and `expiry_warning`. GitHub reports the date itself (reply header `github-authentication-token-expiration`), so there is nothing to type in.
+- **Workflow "custom GitHub MCP - token expiry reminder"** (`token-expiry.yml`) runs every Monday 03:30 UTC and by hand. It checks `MCP_GH_PAT`, `MCP_GH_PAT_B`, `AUDIT_LOG_TOKEN`, `CONFIG_TOKEN` (whichever are set) and **fails** when one expires within the warning window, has expired, or is refused. GitHub then e-mails you about the failed run. The job summary shows a table; token values are never printed.
+- **Tokens GitHub cannot report** (for example `CLOUDFLARE_API_TOKEN`): add the date by hand in the repository variable `TOKEN_EXPIRY_DATES`, one per line, `NAME YYYY-MM-DD` (`#` starts a comment).
+- **Warning window:** repository variable `TOKEN_EXPIRY_WARN_DAYS` (0..365, default 14).
+- **Local machine:** `node scripts/token-expiry-check.mjs` with the tokens in the environment does the same check.
