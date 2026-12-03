@@ -350,6 +350,12 @@ branch merges / compare, Actions variables, collaborators, milestones, commit st
 | `graphql` + `variables` | A GraphQL document instead of `method` + `path` |
 | `all_pages` + `max_items` | `GET` lists only: follows `page=1,2,...` in whole pages (at most 20), merges the list (also `{total_count, items}`-style replies); `_auto_paging.next_page` says where to continue |
 | `verbosity` | `full` / `lean` / `minimal`, as for the official tools |
+| `fields` | (runner 0.26.0) REST only: keep just these keys in every list item, or in the single object, e.g. `["number", "title", "head.sha"]`. Dotted paths go into objects and through arrays (`labels.name`); a missing key is left out; up to 50 names, also as comma text. The reply echoes `fields`. Applied after `verbosity`, so with `lean` a user is already its login (`"user"`, not `"user.login"`). |
+
+Unknown arguments are refused with the list of valid ones (runner 0.26.0) - before that, a typo such as `feilds`
+or a `fields` on an older runner was silently ignored and the full reply came back.
+
+Smallest replies: `verbosity: "minimal"` alone turns a ~25 KB pull request into ~1.5 KB; add `fields` for less.
 
 Examples:
 
@@ -358,6 +364,7 @@ Examples:
 {"method": "POST", "path": "/repos/OWNER/REPO/releases", "body": {"tag_name": "v1.2.0", "generate_release_notes": true}}
 {"method": "POST", "path": "/repos/OWNER/REPO/merges", "body": {"base": "main", "head": "feature"}}
 {"path": "/repos/OWNER/REPO/compare/main...feature"}
+{"path": "/repos/OWNER/REPO/actions/runs", "query": {"per_page": 10}, "verbosity": "lean", "fields": ["id", "name", "status", "conclusion", "head_sha"]}
 {"graphql": "query($o:String!,$r:String!){ repository(owner:$o,name:$r){ stargazerCount } }", "variables": {"o": "OWNER", "r": "REPO"}}
 ```
 
