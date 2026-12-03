@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { scratchRoot, uploadDir, dataDir, osTemp } from "../paths.mjs";
+import { scratchRoot, uploadDir, dataDir, osTemp, childEnvBase, envGet } from "../paths.mjs";
 import { auditSink, makeFileAppend } from "../audit-sink.mjs";
 
 // TODO-6 #82 step 1 (owner 2026-12-03): every location configurable, logging switchable, nothing Linux-only.
@@ -82,4 +82,19 @@ test("file append: creates folders, appends, never leaves the folder", async () 
     }
     assert.deepEqual(fs.readdirSync(root), ["github-mcp-audit"], "nothing written outside");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// Found by local-mode.yml's Windows leg (#82 step 2): git / gh child processes got PATH "/usr/bin:/bin" because a copied
+// Windows env spells it "Path", and they lost SystemRoot (Git for Windows needs it for networking).
+test("childEnvBase: PATH found whatever its case; Windows keeps SystemRoot etc.; never copies secrets", () => {
+  const win = { Path: "C:\\Program Files\\Git\\cmd;C:\\Windows", SystemRoot: "C:\\Windows", PATHEXT: ".COM;.EXE", TEMP: "C:\\T",
+    MCP_GH_PAT: "secret", RUNNER_KEY: "secret2" };
+  const w = childEnvBase(win, "win32");
+  assert.deepEqual(w, { PATH: "C:\\Program Files\\Git\\cmd;C:\\Windows", SystemRoot: "C:\\Windows", PATHEXT: ".COM;.EXE", TEMP: "C:\\T" });
+  assert.ok(!JSON.stringify(w).includes("secret"));
+  assert.deepEqual(childEnvBase({ PATH: "/opt/bin:/usr/bin", MCP_GH_PAT: "secret", SystemRoot: "x" }, "linux"), { PATH: "/opt/bin:/usr/bin" });
+  assert.deepEqual(childEnvBase({}, "linux"), { PATH: "/usr/bin:/bin" });
+  assert.equal(envGet({ pAtH: "a" }, "PATH"), "a");
+  assert.equal(envGet({ PATH: "exact", Path: "other" }, "PATH"), "exact");
+  assert.equal(envGet({}, "PATH"), undefined);
 });
