@@ -87,10 +87,11 @@ export function verdict(checks) {
 // The failure is where the job STOPPED, not the end of the log (the end is "Post job cleanup" of the later steps), so
 // both lists only look at the log up to the first "##[error]" line (inclusive), else up to "Post job cleanup.".
 // Error lines = lines that state a failure (GitHub ##[error], test-runner ✖ / not ok / FAIL, "<Something>Error:",
-// npm ERR!, "error TS1234:", Traceback, panic:), never passing-test lines or "# fail 0" summaries; duplicates once.
+// npm ERR!, "error TS1234:", Traceback, panic:, a "| name | FAIL |" results-table row), never passing-test lines or
+// "# fail 0" summaries; duplicates once.
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ?/;
-const ERR_RE = /^##\[error\]|^\s*[✖✗×]\s|^\s*not ok\b|^\s*(FAIL|FAILED|ERROR)\b|\b\w*(Error|Exception)\b( \[[A-Z_]+\])?:|npm ERR!|\berror(\s+[A-Z]+\d+)?:|^Traceback \(|^\s*panic:|^\s*E\s{2,}/;
+const ERR_RE = /^##\[error\]|^\s*\|.*\|\s*(FAIL|FAILED|ERROR)\s*\||^\s*[✖✗×]\s|^\s*not ok\b|^\s*(FAIL|FAILED|ERROR)\b|\b\w*(Error|Exception)\b( \[[A-Z_]+\])?:|npm ERR!|\berror(\s+[A-Z]+\d+)?:|^Traceback \(|^\s*panic:|^\s*E\s{2,}/;
 const OK_RE = /^\s*(✔|ok \d|# (pass|fail|tests|suites|skipped|todo|cancelled|duration_ms|Subtest)\b)/;
 export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.replace(TS_RE, "").replace(ANSI_RE, "").replace(/\s+$/, ""))
@@ -129,17 +130,33 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     return { sha: sha.toLowerCase() };
   }
 
+  // A fine-grained token reads check runs / statuses of PRIVATE repositories only with "Checks: read" / "Commit
+  // statuses: read" (public repositories need neither). A 403 on one kind is reported as a warning and the other kind is
+  // still used; only when both are refused does the call fail.
   async function look(a, sha, names) {
-    const runs = [];
-    for (let page = 1; page <= 3; page++) { // up to 300 check runs (latest attempt of each)
-      const d = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`)).data || {};
-      runs.push(...(d.check_runs || []));
-      if (!d.check_runs || d.check_runs.length < 100) break;
+    const runs = [], warnings = [];
+    let refused = 0;
+    try {
+      for (let page = 1; page <= 3; page++) { // up to 300 check runs (latest attempt of each)
+        const d = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`)).data || {};
+        runs.push(...(d.check_runs || []));
+        if (!d.check_runs || d.check_runs.length < 100) break;
+      }
+    } catch (e) {
+      if (e.status !== 403) throw e;
+      refused++;
+      warnings.push("Check runs (GitHub Actions and apps) can't be read with this token: it needs the \"Checks: read\" permission for this repository. Only commit statuses are shown.");
     }
-    const st = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/status?per_page=100`)).data || {};
+    let st = {};
+    try { st = (await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${sha}/status?per_page=100`)).data || {}; } catch (e) {
+      if (e.status !== 403) throw e;
+      refused++;
+      warnings.push("Commit statuses can't be read with this token: it needs the \"Commit statuses: read\" permission for this repository.");
+    }
+    if (refused === 2) throw new Error(`this token can read neither the check runs nor the commit statuses of ${a.owner}/${a.repo}: give it "Checks: read" and "Commit statuses: read"`);
     let checks = normalise(runs, st.statuses || []);
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
-    return checks;
+    return { checks, warnings };
   }
 
   async function failureLogs(a, failed, logLines, maxJobs) {
@@ -178,9 +195,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const target = await resolve(a);
         const t0 = now();
         const deadline = t0 + timeout * 1000;
-        let polls = 0, checks, v;
+        let polls = 0, checks, v, warnings;
         for (;;) {
-          checks = await look(a, target.sha, names);
+          ({ checks, warnings } = await look(a, target.sha, names));
           polls++;
           v = verdict(checks);
           const done = v.state === "success" || v.state === "failure" || (failFast && v.state === "failing");
@@ -200,6 +217,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           counts: v.counts, waited_s: Math.round(waited / 1000), polls,
           checks: checks.slice(0, CI_LIMITS.checksMax).map(({ started_at, completed_at, ...c }) => c),
           ...(checks.length > CI_LIMITS.checksMax ? { checks_truncated: checks.length - CI_LIMITS.checksMax } : {}),
+          ...(warnings.length ? { warnings } : {}),
         };
         if (failed.length) res.failed = await failureLogs(a, failed, logLines, maxJobs);
         if (!finished) {
