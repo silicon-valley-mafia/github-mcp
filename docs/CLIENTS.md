@@ -26,21 +26,29 @@ show which tool did what, and one key can be removed without touching the others
 | **Grok (xAI API)** | hosted | `tools: [{ type: "mcp", server_url, authorization }]` or custom headers | API account | not tried live; Bearer should work today |
 | **Grok (grok.com)** | hosted | connector sign-in (OAuth) or headers | one source says paid plans only; **public addresses only** (localhost / private IPs refused) | not tried live |
 | **Gemini CLI** | hosted or local | config file; remote with headers, or stdio | Google account | not tried live; both routes should work today |
-| **Gemini app** (gemini.google.com) | hosted | custom app: MCP URL + DCR, or entered OAuth credentials | **US only, English**, personal Google account, 18+, activity history on | needs OAuth (#76 A1) |
-| **Gemini Enterprise** | hosted | admin-added data store; OAuth client id / secret or none | Streamable HTTP only (no SSE): fine, that is what we serve | needs OAuth (#76 A1) |
-| **Perplexity** | hosted | OAuth 2.0 (other options listed) | Pro / Max / Enterprise | needs OAuth (#76 A1) |
-| **Claude.ai** (web, phone) | hosted | OAuth with DCR or CIMD, or none; the static-header beta is limited to some organisations | Free = 1 custom connector | needs OAuth (#76 A1) |
-| **ChatGPT** (web, phone) | hosted | OAuth, none, or mixed | Plus / Pro / Business / Enterprise / Edu (Go not listed; check chatgpt.com -> Apps -> Create) | needs OAuth (#76 A1) |
+| **Gemini app** (gemini.google.com) | hosted | custom app: MCP URL + DCR, or entered OAuth credentials | **US only, English**, personal Google account, 18+, activity history on | sign-in works with `OAUTH=on`; not tried live |
+| **Gemini Enterprise** | hosted | admin-added data store; OAuth client id / secret or none | Streamable HTTP only (no SSE): fine, that is what we serve | sign-in works with `OAUTH=on`; not tried live |
+| **Perplexity** | hosted | OAuth 2.0 (other options listed) | Pro / Max / Enterprise | sign-in works with `OAUTH=on`; not tried live |
+| **Claude.ai** (web, phone) | hosted | OAuth with DCR or CIMD, or none; the static-header beta is limited to some organisations | Free = 1 custom connector | sign-in works with `OAUTH=on`; not tried live |
+| **ChatGPT** (web, phone) | hosted | OAuth, none, or mixed | Plus / Pro / Business / Enterprise / Edu (Go not listed; check chatgpt.com -> Apps -> Create) | sign-in works with `OAUTH=on`; not tried live |
 | **Claude Desktop** | local | token in `env` | works on Free | config in [LOCAL.md](LOCAL.md) |
 | **VS Code + Copilot, Cursor, Windsurf, Zed, Cline, Continue, LM Studio** | local (or hosted with a header) | token in `env` / header | - | config in [LOCAL.md](LOCAL.md) |
 | **Meta AI** | - | no custom MCP | - | not possible |
 
-### What "needs OAuth" means
+### Apps that only offer a sign-in button
 
-These apps only offer a sign-in button. They cannot store a fixed header. Until the Worker can act as its own OAuth
-server (TODO-6 #76 A1: metadata + 401 challenge, PKCE, DCR and CIMD, an owner-passcode consent page, new connections
-read-only), use them through a client from the other rows. The `GitHub` OAuth app cannot be used directly: GitHub has no
-DCR ([AUTH.md](AUTH.md)).
+Claude.ai, ChatGPT, the Gemini app, Gemini Enterprise, Perplexity and grok.com cannot store a fixed header. With the
+repository variable `OAUTH=on` (then run "custom GitHub MCP - Worker settings") the Worker is its own OAuth server
+([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1)):
+
+1. In the app, add a custom connector / MCP server with the address `https://<worker>/mcp`. Leave client id and secret
+   empty (the app registers itself), unless the app insists; then register once with `POST /oauth/register` and paste
+   what it returns.
+2. The app opens the approval page. Check the app name and the "sent back to" address, enter the **master password**
+   (`ADMIN_MASTER_PASSWORD`) and press Approve.
+3. The new connection is **read-only** until you raise it on the admin page (it shows as `OAuth: <app name>`).
+
+The `GitHub` OAuth app cannot be used for this: GitHub has no DCR.
 
 ## Per-client notes
 
