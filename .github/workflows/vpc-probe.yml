@@ -1,0 +1,110 @@
+name: "VPC probe (named tunnel through Workers VPC, end to end)"
+# #104 step 2. Proves the RUNNER_TUNNEL=named path before the real Worker/runner use it:
+#   1. find or create the two named tunnels + Workers VPC Services (scripts/cf-vpc.sh ensure; idempotent),
+#   2. run a stand-in server on 127.0.0.1:8090 and cloudflared with the "default" tunnel's token,
+#   3. deploy a throw-away Worker "github-mcp-vpc-probe" bound to the "default" VPC Service and call it (GET + 1 MB POST),
+#   4. delete the throw-away Worker again (always).
+# Results are annotations (readable through the check-run API). Prints no token, id or address.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/vpc-probe.yml", "scripts/vpc-probe/**", "scripts/cf-vpc.sh"]
+permissions:
+  contents: read
+concurrency:
+  group: vpc-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: custom-github-mcp
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CF_VER: "2026.11.2"
+      CF_SHA: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: "Tunnels + VPC Services (find or create)"
+        run: |
+          out=$(bash scripts/cf-vpc.sh ensure 2> ensure.err) || { cat ensure.err; echo "::error title=ensure::$(tr '\n' ' ' < ensure.err | cut -c1-300)"; exit 1; }
+          cat ensure.err
+          while read -r slot t s; do
+            for v in "$t" "$s"; do [ "$v" = - ] || echo "::add-mask::$v"; done
+            ok=$([ "$t" != - ] && [ "$s" != - ] && echo yes || echo no)
+            echo "::notice title=slot $slot::tunnel $([ "$t" = - ] && echo missing || echo ok), VPC service $([ "$s" = - ] && echo missing || echo ok)"
+            if [ "$slot" = default ]; then
+              echo "SVC_ID=$s" >> "$GITHUB_ENV"
+              [ "$ok" = yes ] || exit 1
+            fi
+          done <<< "$out"
+          grep -q '^SVC_ID=.\+' "$GITHUB_ENV"
+      - name: "Stand-in server + cloudflared (named tunnel, QUIC)"
+        run: |
+          python3 scripts/vpc-probe/echo.py > echo.log 2>&1 &
+          curl -fsSL --retry 4 -o cloudflared "https://github.com/cloudflare/cloudflared/releases/download/${CF_VER}/cloudflared-linux-amd64"
+          echo "$CF_SHA  cloudflared" | sha256sum -c --status || { echo "::error title=cloudflared::checksum mismatch"; exit 1; }
+          chmod +x cloudflared
+          tok=$(bash scripts/cf-vpc.sh token default)
+          [ -n "$tok" ] || { echo "::error title=token::no tunnel token"; exit 1; }
+          echo "::add-mask::$tok"
+          TUNNEL_TOKEN="$tok" nohup ./cloudflared tunnel --no-autoupdate --protocol quic run > cf.log 2>&1 &
+          for i in $(seq 1 45); do grep -q 'Registered tunnel connection' cf.log && break; sleep 1; done
+          if grep -q 'Registered tunnel connection' cf.log; then
+            echo "::notice title=cloudflared::named tunnel connected ($(grep -c 'Registered tunnel connection' cf.log) connection(s), protocol $(grep -o 'protocol=[a-z0-9]*' cf.log | head -1))"
+          else
+            echo "::error title=cloudflared::named tunnel did not connect in 45 s: $(grep -iE 'ERR|error' cf.log | tail -n 2 | sed -E 's#([0-9]{1,3}\.){3}[0-9]{1,3}#<ip>#g' | tr '\n' ' ' | cut -c1-300)"
+            exit 1
+          fi
+          curl -s http://127.0.0.1:8090/local-check | jq -c .
+      - name: "Throw-away Worker with the VPC binding"
+        working-directory: scripts/vpc-probe
+        run: |
+          key=$(openssl rand -hex 16)
+          echo "::add-mask::$key"
+          echo "PROBE_KEY=$key" >> "$GITHUB_ENV"
+          printf '%s\n' 'name = "github-mcp-vpc-probe"' 'main = "index.js"' 'compatibility_date = "2026-11-01"' 'workers_dev = true' '' \
+            '[[vpc_services]]' 'binding = "RUNNER_VPC"' "service_id = \"$SVC_ID\"" > wrangler.toml
+          rc=0
+          npx --yes wrangler@4.169.1 deploy > deploy.log 2>&1 || rc=$?
+          sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<address>#g; s#[0-9a-f]{32}#<id>#g; s#[0-9a-f-]{36}#<id>#g' deploy.log | tail -n 25
+          [ "$rc" = 0 ] || { echo "::error title=deploy::throw-away Worker deploy failed (see log)"; exit 1; }
+          printf '%s' "$key" | npx --yes wrangler@4.169.1 secret put PROBE_KEY > /dev/null 2>&1
+          base=$(bash ../worker-url.sh)
+          url="${base/\/\/github-mcp./\/\/github-mcp-vpc-probe.}"
+          echo "::add-mask::$url"
+          echo "PROBE_URL=$url" >> "$GITHUB_ENV"
+      - name: "Call through the binding"
+        run: |
+          res() { curl -sS --max-time 40 "$PROBE_URL/?k=$PROBE_KEY&bytes=$1" 2>/dev/null || echo '{"error":"curl failed"}'; }
+          r=""
+          for i in $(seq 1 12); do
+            r=$(res 0)
+            echo "$r" | jq -e '.status == 200' > /dev/null 2>&1 && break
+            sleep 10
+          done
+          echo "GET:  $(echo "$r" | jq -c '{status, error, ms, body}' 2>/dev/null || echo "$r" | head -c 200)"
+          if echo "$r" | jq -e '.status == 200' > /dev/null 2>&1; then
+            echo "::notice title=VPC GET::OK in $(echo "$r" | jq -r .ms) ms; runner saw $(echo "$r" | jq -r '.body' | jq -c '{host, path, probe_header}')"
+          else
+            echo "::error title=VPC GET::$(echo "$r" | jq -c '{status, error}' 2>/dev/null | cut -c1-300)"
+            exit 1
+          fi
+          for n in 1 2 3; do
+            r=$(res 0); echo "::notice title=VPC GET repeat $n::$(echo "$r" | jq -c '{status, ms, error}')"
+          done
+          r=$(res 1048576)
+          echo "::notice title=VPC POST 1 MB::$(echo "$r" | jq -c '{status, ms, error, received: (.body | fromjson? | .received)}')"
+      - name: "Clean up (delete the throw-away Worker, stop cloudflared)"
+        if: always()
+        working-directory: scripts/vpc-probe
+        run: |
+          [ -f wrangler.toml ] && npx --yes wrangler@4.169.1 delete --name github-mcp-vpc-probe --force > /dev/null 2>&1 && echo "throw-away Worker deleted" || echo "nothing to delete"
+          pkill -f 'cloudflared tunnel' || true
