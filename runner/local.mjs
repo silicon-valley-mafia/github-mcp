@@ -27,7 +27,7 @@ if (arg === "--help" || arg === "-h") {
 
 const crypto = await import("node:crypto");
 const readline = await import("node:readline");
-const { tokenFromEnv, makeLineHandler, localOfficial } = await import("./local-core.mjs");
+const { tokenFromEnv, makeLineHandler, localOfficial, flushStream } = await import("./local-core.mjs");
 const { buildHandler, runnerKeyMatches, SERVER_VERSION, shutdownMs } = await import("./server.mjs");
 const { makeGh, makeRemote, commitChanges } = await import("./aggregator.mjs");
 const { setBigBlobPusher, makeGitBlobPusher } = await import("./big-blobs.mjs");
@@ -105,7 +105,9 @@ function finish() {
   if (finishing) return finishing;
   finishing = (audit.enabled
     ? Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(env)))])
-    : Promise.resolve()).finally(() => process.exit(0));
+    : Promise.resolve())
+    .then(() => (closed ? null : flushStream(process.stdout, shutdownMs(env))))
+    .finally(() => process.exit(0));
   return finishing;
 }
 process.on("SIGTERM", finish);
