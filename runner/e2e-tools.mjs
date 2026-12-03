@@ -213,6 +213,30 @@ async function main() {
     ok(r3.state === "success" && r3.counts.success === 1, `success: ${JSON.stringify(r3).slice(0, 160)}`);
     return `statuses pending -> failure -> success${r0.warnings ? " (token can't read check runs here: " + r0.warnings.length + " warning)" : ""}`;
   }, { soft: true }); // LIMITED when the token lacks "Commit statuses: write" on the sandbox
+  await t("upload_release_asset", async () => {
+    // research #83 item 20: a DRAFT release on the sandbox (no tag is created until publish), one asset uploaded,
+    // a same-name upload refused, then replaced from an upload_chunk upload; the release is deleted at the end.
+    const tag = `e2e-asset-${RUN}`;
+    const rel = await call("github_api", { method: "POST", path: `/repos/${O}/${R}/releases`, body: { tag_name: tag, name: tag, draft: true, target_commitish: B }, verbosity: "minimal", fields: ["id", "tag_name", "draft"] });
+    const id = rel.data && rel.data.id;
+    ok(id && rel.data.draft === true, `draft release not created: ${JSON.stringify(rel).slice(0, 160)}`);
+    try {
+      const a1 = crypto.randomBytes(3000);
+      const u1 = await call("upload_release_asset", { owner: O, repo: R, tag, name: "e2e.bin", content_base64: a1.toString("base64"), expected_sha256: sha256(a1) });
+      ok(u1.uploaded && u1.asset.size === 3000 && u1.sha256 === sha256(a1) && u1.release.id === id && u1.release.draft, `upload 1: ${JSON.stringify(u1).slice(0, 200)}`);
+      const dup = await call("upload_release_asset", { owner: O, repo: R, release_id: id, name: "e2e.bin", content_base64: "eA==" });
+      ok(dup.uploaded === false && dup.existing_asset_id === u1.asset.id, `same name not refused: ${JSON.stringify(dup).slice(0, 160)}`);
+      const a2 = crypto.randomBytes(5000);
+      const up = await call("upload_chunk", { seq: 0, data_base64: a2.toString("base64") });
+      const u2 = await call("upload_release_asset", { owner: O, repo: R, release_id: id, name: "e2e.bin", upload_id: up.upload_id, overwrite: true });
+      ok(u2.uploaded && u2.asset.size === 5000 && u2.replaced && u2.replaced.id === u1.asset.id, `overwrite: ${JSON.stringify(u2).slice(0, 200)}`);
+      const list = await call("github_api", { path: `/repos/${O}/${R}/releases/${id}/assets`, fields: ["id", "name", "size"] });
+      ok(Array.isArray(list.data) && list.data.length === 1 && list.data[0].size === 5000, `asset list: ${JSON.stringify(list.data)}`);
+      return `draft ${tag}: 3000 B uploaded, same name refused, replaced by 5000 B from upload_chunk`;
+    } finally {
+      try { await call("github_api", { method: "DELETE", path: `/repos/${O}/${R}/releases/${id}` }); } catch {}
+    }
+  }, { soft: true }); // LIMITED when the token can't write releases (Contents: write) on the sandbox
   if (process.env.GITHUB_REPOSITORY && process.env.GITHUB_SHA) {
     // Read-only: this very workflow run is a check run of the commit it tests, so it must show as still running.
     await t("wait_for_checks (this run's own commit, read-only)", async () => {
