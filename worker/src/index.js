@@ -372,6 +372,8 @@ const INSTRUCTIONS =
   "owner's setting LISTED_TOOLS (admin page, or repo variable + workflow worker-settings.yml). The runner sleeps when idle; an error starting with " +
   "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
+// wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
+const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
 
 async function runnerAlive(env, runner) {
   try {
@@ -503,12 +505,12 @@ async function handleMcp(request, env, ctx) {
     // after a sign-off). Live 2026-12-02: wake_runner said "up" twice after a cancel while every call got
     // RUNNER_STARTING. So ask the runner itself (/status) before saying "up"; two tries so one network blip doesn't
     // replace a healthy runner.
-    if (r && ((await runnerAlive(env, r)) || (await runnerAlive(env, r)))) return tt("custom GitHub MCP runner is up.", false);
+    if (r && ((await runnerAlive(env, r)) || (await runnerAlive(env, r)))) return tt(upText(r), false);
     if (r) await forgetRunner(env, r);
     const w = await wake(env);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
     r = await waitForRunner(env);
-    return tt(r ? "custom GitHub MCP runner is up." : "Runner is starting; it should be up within about 60 seconds.", false);
+    return tt(r ? upText(r) : "Runner is starting; it should be up within about 60 seconds.", false);
   }
 
   // Everything else needs the runner (split layout: the one serving this tool's layer).
