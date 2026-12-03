@@ -52,10 +52,41 @@ narrow it or switch it off. Even with `PROFILES=off` a sign-in never gets more t
 **Ending a sign-in:** switch the connection off on the admin page (at once), or the app's own "disconnect" (it calls
 `/oauth/revoke`; the Worker stops accepting that sign-in's tokens). Changing `RUNNER_KEY` signs out every app.
 
-**Old connections are tidied up:** a sign-in that was revoked, or not used for 30 days, can never come back (a new
-sign-in always gets a new connection). Its `OAuth: <app name>` row disappears from the admin page: at once on revoke,
-within about 6 hours (cron) when it expired. Rows you renamed (label no longer starting with `OAuth: `) are kept.
-Permissions you raised belong to that one sign-in: if an app connects again, raise the new row again.
+### Sessions, reconnects and permissions
+
+One **sign-in** = one connection row = one set of permissions. A sign-in lasts as long as the app keeps using it.
+
+**These do NOT end a sign-in** (the app keeps its row and its permissions):
+
+| Event | Why nothing changes |
+|---|---|
+| new chat / conversation in the same app | the app reuses its saved sign-in |
+| the hourly access-token expiry | the app renews it silently with its refresh token; every renewal restarts the 30-day clock |
+| runner restart, hand-over, sleep | sign-ins live in the Worker (Cloudflare KV), not in the runner |
+| Worker deploy / update | the signing key comes from `RUNNER_KEY`, which a deploy does not change |
+| `OAUTH` switched off, then on again within 30 days | apps are refused while it is off and work again afterwards |
+
+**These END a sign-in** (the next connection is a **reconnect**: a new row with the default permissions):
+
+1. you remove the connector in the app and add it again, or press the app's "disconnect" (the app calls `/oauth/revoke`);
+2. the app is not used for **30 days** (its refresh token expires);
+3. `RUNNER_KEY` changes (signs **every** app out).
+
+**Old rows are tidied up:** the row of an ended sign-in can never be used again, so it disappears from the admin page -
+at once on revoke, within about 6 hours (cron) when it expired. Rows you renamed (label no longer starting with
+`OAuth: `) are kept.
+
+**Restoring permissions after a reconnect (asks you first):** a reconnect always starts with the default permissions
+(read-only). If an earlier sign-in of the **same app name** had permissions you changed, the new row on the admin page
+shows a yellow **"Reconnected?"** box with those permissions and two buttons:
+
+- **Restore these permissions** - copies them onto the new row (its label stays); asks for confirmation;
+- **Dismiss** - stops offering them for this row; nothing changes.
+
+Nothing is ever copied without that click. The app name is chosen by the app itself, so the box also shows where each
+sign-in sent you back to (for example `claude.ai`) and warns in red when the two differ - check before restoring then.
+The Worker remembers the last changed permissions of up to 50 app names. If the earlier sign-in is still listed (you
+added the connector again without disconnecting), its current row is offered instead.
 
 **Rules the Worker enforces:** PKCE with S256 (required); exact redirect addresses (http only to `localhost` /
 `127.0.0.1` / `[::1]`, any port); codes valid 2 minutes and only once; access tokens only for this Worker's `/mcp`
