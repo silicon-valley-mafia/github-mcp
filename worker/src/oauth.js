@@ -308,6 +308,7 @@ async function authorizePost(request, env) {
     await env.STATE.put("oauth_fail", JSON.stringify(fail), { expirationTtl: 3600 });
     return consentPage(q, f.req, o, `Wrong password (${FAIL_MAX - fail.n} tries left before a 15-minute lock).`);
   }
+  if (fail.n) await env.STATE.delete("oauth_fail"); // a right password clears earlier misses (as the admin login does)
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   return redirectWith(q.ru, { code, state: q.st, iss: o });
 }
