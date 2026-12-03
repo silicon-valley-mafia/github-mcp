@@ -2,7 +2,8 @@
 // custom GitHub MCP - full tool matrix, acting as an MCP client through this deployment's Worker (no other GitHub
 // connection involved, so every result is about THIS server). Works ONLY in the throwaway repository given in
 // E2E_REPO (default: mcp-tool-sandbox, same owner as this repository); never touches another repository except a
-// temporary "<E2E_REPO>-tmp-<id>" it creates and deletes itself (delete_repository test).
+// temporary "<E2E_REPO>-tmp-<id>" it creates and deletes itself (delete_repository test). Exception, read-only: the
+// wait_for_checks test reads the checks of this workflow's own commit (GITHUB_REPOSITORY @ GITHUB_SHA).
 // Result per tool: PASS, FAIL, LIMITED (the call reached GitHub but the account/plan/token or GitHub's search index
 // can't do it here, e.g. 403 Administration, not indexed yet) or SKIP. Prints JSON + Markdown; no secrets, no file
 // contents. Needs: WORKER_URL, MCP_KEY, GITHUB_REPOSITORY_OWNER (or E2E_OWNER).
@@ -194,6 +195,33 @@ async function main() {
     const s = await call("download_folder", { owner: O, repo: R, path: `x/${RUN}`, ref: first.commit, save_to: { owner: O, repo: R, branch: B, path: `x/${RUN}-dl/folder.zip` } });
     ok(s.saved && s.saved.git_blob_sha === gitBlobSha(zip), "saved zip differs");
   });
+  await t("wait_for_checks", async () => {
+    // research #83 item 24: commit statuses on the throwaway branch drive pending -> failure -> success.
+    const ctx = `e2e/wfc-${RUN}`;
+    const r0 = await call("wait_for_checks", { owner: O, repo: R, ref: B, timeout_s: 0 });
+    const S = r0.sha;
+    ok(/^[0-9a-f]{40}$/.test(S || ""), "ref not resolved");
+    const status = (state) => call("github_api", { method: "POST", path: `/repos/${O}/${R}/statuses/${S}`, body: { state, context: ctx, description: "e2e wait_for_checks" } });
+    await status("pending");
+    const r1 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 0, names: [ctx] });
+    ok(r1.state === "pending" && r1.counts.total === 1 && r1.next && r1.next.ref === S, `pending: ${JSON.stringify(r1).slice(0, 160)}`);
+    await status("failure");
+    const r2 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
+    ok(r2.state === "failure" && r2.finished && !r2.next, `failure: ${JSON.stringify(r2).slice(0, 160)}`);
+    await status("success");
+    const r3 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
+    ok(r3.state === "success" && r3.counts.success === 1, `success: ${JSON.stringify(r3).slice(0, 160)}`);
+    return "statuses pending -> failure -> success";
+  });
+  if (process.env.GITHUB_REPOSITORY && process.env.GITHUB_SHA) {
+    // Read-only: this very workflow run is a check run of the commit it tests, so it must show as still running.
+    await t("wait_for_checks (this run's own commit, read-only)", async () => {
+      const [ow, rp] = process.env.GITHUB_REPOSITORY.split("/");
+      const r = await call("wait_for_checks", { owner: ow, repo: rp, ref: process.env.GITHUB_SHA, timeout_s: 0, log_lines: 0 });
+      ok(r.counts.total >= 1 && r.counts.pending >= 1 && r.checks.some((c) => c.kind === "check_run" && c.status !== "completed"), `own run not seen: ${JSON.stringify(r.counts)}`);
+      return `${r.counts.total} checks, ${r.counts.pending} running`;
+    }, { label: "wait_for_checks (own commit)" });
+  }
   await t("concat_parts", async () => {
     const p1 = crypto.randomBytes(500), p2 = crypto.randomBytes(700);
     await call("write_binary", { owner: O, repo: R, branch: B, path: `x/${RUN}/j.001`, message: "e2e: part 1", content_base64: p1.toString("base64") });

@@ -32,6 +32,7 @@ CHOOSING THE TOOL
     change part of a big file                    patch_text (exact old -> new), append_text (add at the end)
     a whole folder                               download_folder (zip in slices, or files paged)
     search inside a private repo                 grep_repo
+    wait for CI / see why a check failed         wait_for_checks (call again with its `next` while not finished)
     copy / move files or join parts              copy_path, concat_parts
     merges, tags, executable bits, LFS, several commits in one push     git_session_open -> git_run -> git_push
     a whole branch to another repo / branch      git_branch_transfer (mode "history" or "snapshot")

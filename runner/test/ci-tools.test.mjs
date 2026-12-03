@@ -1,0 +1,203 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CI_TOOLS, CI_LIMITS, makeCiTools, normalise, verdict, triageLog } from "../ci-tools.mjs";
+import { baseEffect } from "../../worker/src/profiles.js";
+
+process.env.ALLOWED_OWNERS = "zq-owner-7731";
+const O = "zq-owner-7731", R = "r";
+const SHA = "b".repeat(40);
+const run = (name, status, conclusion, extra = {}) => ({ id: extra.id || 1, name, status, conclusion, html_url: `https://x/${name}`, app: { slug: extra.app || "github-actions" } });
+
+// Fake clock + GitHub: `frames` = what check-runs returns on each look (last one repeats).
+function rig({ frames, statuses = [], sha = SHA, pr = null, jobs = {}, logs = {}, logFail = false }) {
+  let t = 0, i = 0;
+  const calls = [];
+  const gh = async (method, url, body, opts = {}) => {
+    calls.push(url);
+    if (url.includes("/pulls/")) return { status: 200, data: pr };
+    if (/\/commits\/[^/]+$/.test(url) && opts.accept === "application/vnd.github.sha") return { status: 200, data: sha };
+    if (url.includes("/check-runs")) { const f = frames[Math.min(i, frames.length - 1)]; i++; return { status: 200, data: { check_runs: f } }; }
+    if (url.endsWith("/status?per_page=100")) return { status: 200, data: { statuses } };
+    const lm = url.match(/\/actions\/jobs\/(\d+)\/logs$/);
+    if (lm) { if (logFail) throw new Error("GitHub API 410: gone"); return Buffer.from(logs[lm[1]] || ""); }
+    const jm = url.match(/\/actions\/jobs\/(\d+)$/);
+    if (jm) return { status: 200, data: jobs[jm[1]] || { steps: [] } };
+    throw new Error("unexpected " + url);
+  };
+  const naps = [];
+  const tools = makeCiTools({ gh, now: () => t, sleep: async (ms) => { naps.push(ms); t += ms; } });
+  return { tools: tools.tools, stats: tools.stats, calls, naps, looks: () => i };
+}
+
+test("schema: read-only tool, owner+repo required, no extra args", () => {
+  const s = CI_TOOLS[0];
+  assert.equal(s.name, "wait_for_checks");
+  assert.deepEqual(s.inputSchema.required, ["owner", "repo"]);
+  assert.equal(s.inputSchema.additionalProperties, false);
+  assert.equal(baseEffect("wait_for_checks"), "read");
+});
+
+test("verdict: success / failure / failing / pending / no_checks; skipped+neutral pass", () => {
+  assert.equal(verdict([]).state, "no_checks");
+  assert.equal(verdict(normalise([run("a", "completed", "success"), run("b", "completed", "skipped")])).state, "success");
+  assert.equal(verdict(normalise([run("a", "completed", "neutral")])).state, "success");
+  assert.equal(verdict(normalise([run("a", "completed", "failure"), run("b", "completed", "success")])).state, "failure");
+  assert.equal(verdict(normalise([run("a", "completed", "timed_out"), run("b", "in_progress", null)])).state, "failing");
+  assert.equal(verdict(normalise([run("a", "queued", null)])).state, "pending");
+  assert.equal(verdict(normalise([run("a", "completed", "cancelled")])).state, "failure");
+  const v = verdict(normalise([run("a", "completed", "success"), run("b", "completed", "skipped"), run("c", "in_progress", null), run("d", "completed", "failure")]));
+  assert.deepEqual(v.counts, { total: 4, success: 1, failure: 1, pending: 1, skipped: 1 });
+  assert.deepEqual(verdict(normalise([run("n", "completed", "neutral")])).counts, { total: 1, success: 0, failure: 0, pending: 0, skipped: 1 });
+});
+
+test("triageLog strips ANSI colour codes from every kept line", () => {
+  const t = triageLog("2026-12-03T07:00:01.0000000Z \u001b[32mok 1 - fine\u001b[0m\n\u001b[31mError: boom\u001b[0m", 5);
+  assert.deepEqual(t.tail, ["ok 1 - fine", "Error: boom"]);
+  assert.deepEqual(t.error_lines, ["Error: boom"]);
+});
+
+test("commit statuses count too: pending waits, error = failure", () => {
+  assert.equal(verdict(normalise([], [{ context: "ci/x", state: "pending" }])).state, "pending");
+  assert.equal(verdict(normalise([], [{ context: "ci/x", state: "error" }])).state, "failure");
+  assert.equal(verdict(normalise([run("a", "completed", "success")], [{ context: "ci/x", state: "success" }])).state, "success");
+});
+
+test("waits on the server until checks finish, then stops polling", async () => {
+  const r = rig({ frames: [[run("t", "queued", null)], [run("t", "in_progress", null)], [run("t", "completed", "success")]] });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: "main", poll_s: 5 });
+  assert.equal(res.state, "success");
+  assert.equal(res.finished, true);
+  assert.equal(res.sha, SHA);
+  assert.equal(res.polls, 3);
+  assert.deepEqual(r.naps, [5000, 5000]);
+  assert.equal(res.waited_s, 10);
+  assert.equal(res.next, undefined);
+  assert.equal(res.checks[0].name, "t");
+  assert.equal(res.checks[0].started_at, undefined); // lean
+});
+
+test("timeout: returns pending with `next` pinned to the SHA; never naps past the deadline", async () => {
+  const r = rig({ frames: [[run("t", "in_progress", null)]] });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: "main", timeout_s: 12, poll_s: 5, names: ["T"] });
+  assert.equal(res.state, "pending");
+  assert.equal(res.finished, false);
+  assert.deepEqual(r.naps, [5000, 5000, 2000]);
+  assert.equal(res.waited_s, 12);
+  assert.deepEqual(res.next, { owner: O, repo: R, ref: SHA, timeout_s: 12, poll_s: 5, names: ["T"] });
+  assert.match(res.note, /still running/);
+});
+
+test("timeout_s 0 = one look, no wait; limits clamp (90 s max, 5 s min poll)", async () => {
+  const r = rig({ frames: [[run("t", "in_progress", null)]] });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, timeout_s: 0 });
+  assert.equal(res.polls, 1);
+  assert.deepEqual(r.naps, []);
+  const r2 = rig({ frames: [[run("t", "in_progress", null)]] });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, timeout_s: 9999, poll_s: 1 });
+  assert.equal(res2.waited_s, CI_LIMITS.timeoutMax);
+  assert.ok(r2.naps.every((n) => n <= 5000) && r2.naps[0] === 5000);
+  // a full SHA is not resolved again
+  assert.ok(!r.calls.some((u) => /\/commits\/[^/]+$/.test(u)));
+});
+
+test("fail_fast (default) returns at the first failure; fail_fast false keeps waiting", async () => {
+  const frames = [[run("a", "completed", "failure", { id: 7 }), run("b", "in_progress", null, { id: 8 })], [run("a", "completed", "failure", { id: 7 }), run("b", "completed", "success", { id: 8 })]];
+  const r = rig({ frames, jobs: { 7: { steps: [{ name: "Set up", conclusion: "success" }, { name: "Run tests", conclusion: "failure" }] } }, logs: { 7: "x" } });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, fail_fast: true });
+  assert.equal(res.state, "failing");
+  assert.equal(res.polls, 1);
+  assert.equal(res.next.fail_fast, false);
+  assert.match(res.note, /fail_fast: false/);
+  const r2 = rig({ frames, logs: { 7: "x" } });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, fail_fast: false });
+  assert.equal(res2.state, "failure");
+  assert.equal(res2.finished, true);
+  assert.equal(res2.polls, 2);
+  assert.equal(res.failed[0].failed_step, "Run tests");
+});
+
+test("failed Actions job: failed step, error lines and log tail (ANSI + timestamps stripped); others skipped", async () => {
+  const log = [
+    "2026-12-03T07:00:00.0000000Z ##[group]Run npm test",
+    "2026-12-03T07:00:01.0000000Z \u001b[32mok 1 - fine\u001b[0m",
+    "2026-12-03T07:00:02.0000000Z not ok 2 - adds numbers",
+    "2026-12-03T07:00:02.1000000Z   AssertionError: 3 !== 4",
+    "2026-12-03T07:00:03.0000000Z ##[endgroup]",
+    "2026-12-03T07:00:04.0000000Z ##[error]Process completed with exit code 1.",
+  ].join("\n");
+  const frames = [[run("test", "completed", "failure", { id: 42 }), run("ext", "completed", "failure", { id: 43, app: "other-ci" })]];
+  const r = rig({ frames, jobs: { 42: { steps: [{ name: "Run tests", conclusion: "failure" }] } }, logs: { 42: log } });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, log_lines: 3 });
+  assert.equal(res.state, "failure");
+  assert.equal(res.failed.length, 1); // only GitHub Actions jobs have logs here
+  const f = res.failed[0];
+  assert.equal(f.job_id, 42);
+  assert.equal(f.failed_step, "Run tests");
+  assert.deepEqual(f.error_lines, ["not ok 2 - adds numbers", "  AssertionError: 3 !== 4", "Process completed with exit code 1."]);
+  assert.deepEqual(f.tail, ["not ok 2 - adds numbers", "  AssertionError: 3 !== 4", "##[error]Process completed with exit code 1."]);
+  assert.ok(!JSON.stringify(f).includes("\u001b"));
+  assert.equal(f.log_lines_total, 4);
+});
+
+test("log_lines 0 = no log download; max_failed_jobs caps; an expired log is reported, not thrown", async () => {
+  const frames = [[1, 2, 3, 4].map((id) => run("j" + id, "completed", "failure", { id }))];
+  const r = rig({ frames });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, log_lines: 0, max_failed_jobs: 2 });
+  assert.equal(res.failed.length, 2);
+  assert.ok(!r.calls.some((u) => u.endsWith("/logs")));
+  const r2 = rig({ frames, logFail: true });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(res2.failed.length, 3);
+  assert.match(res2.failed[0].log_error, /410/);
+});
+
+test("pull_number: head SHA of the PR is checked; ref + pull_number refused", async () => {
+  const pr = { head: { sha: "c".repeat(40), ref: "feat/x" }, state: "open", merged_at: null };
+  const r = rig({ frames: [[run("t", "completed", "success")]], pr });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, pull_number: 5 });
+  assert.equal(res.sha, "c".repeat(40));
+  assert.equal(res.pull_number, 5);
+  assert.equal(res.head_ref, "feat/x");
+  assert.equal(res.pr_state, "open");
+  assert.ok(r.calls.some((u) => u.includes(`/commits/${"c".repeat(40)}/check-runs`)));
+  await assert.rejects(r.tools.wait_for_checks({ owner: O, repo: R, pull_number: 5, ref: "main" }), /not both/);
+  await assert.rejects(r.tools.wait_for_checks({ owner: O, repo: R, pull_number: 0 }), /positive integer/);
+  await assert.rejects(r.tools.wait_for_checks({ owner: O, repo: R }), /required/);
+});
+
+test("no checks yet -> no_checks with next; names filter; owner check; bad ref", async () => {
+  const r = rig({ frames: [[]] });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, timeout_s: 0 });
+  assert.equal(res.state, "no_checks");
+  assert.ok(res.next);
+  assert.match(res.note, /No checks/);
+  const r2 = rig({ frames: [[run("lint", "completed", "failure"), run("Unit tests", "completed", "success")]] });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, names: ["unit"] });
+  assert.equal(res2.state, "success");
+  assert.equal(res2.counts.total, 1);
+  await assert.rejects(r2.tools.wait_for_checks({ owner: "someone-else", repo: R, ref: SHA }), /not allowed/);
+  await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: "a..b" }), /bad ref/);
+  await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, names: [""] }), /names/);
+  const r3 = rig({ frames: [[]], sha: "not-a-sha" });
+  await assert.rejects(r3.tools.wait_for_checks({ owner: O, repo: R, ref: "nope" }), /could not resolve/);
+});
+
+test("pages check runs (up to 300) and reports stats", async () => {
+  let n = 0;
+  const gh = async (m, url) => {
+    if (url.includes("/check-runs")) { n++; const page = Number(url.match(/page=(\d+)/)[1]); return { data: { check_runs: Array.from({ length: page < 3 ? 100 : 100 }, (_, i) => run(`c${page}-${i}`, "completed", "success")) } }; }
+    return { data: { statuses: [] } };
+  };
+  const t = makeCiTools({ gh, now: () => 0, sleep: async () => {} });
+  const res = await t.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(n, 3);
+  assert.equal(res.counts.total, 300);
+  assert.equal(t.stats().calls, 1);
+});
+
+test("triageLog keeps at most 20 error lines and cuts long lines", () => {
+  const t = triageLog(Array.from({ length: 30 }, (_, i) => `error ${i} ` + "x".repeat(400)).join("\n"), 2);
+  assert.equal(t.error_lines.length, 20);
+  assert.ok(t.error_lines[0].length < 320 && t.error_lines[0].endsWith(" ..."));
+  assert.equal(t.tail.length, 2);
+});
