@@ -92,9 +92,11 @@ export function makeGh(token, fetchImpl = fetch) {
       "x-github-api-version": "2022-11-28",
       "user-agent": "custom-github-mcp",
     };
-    if (body !== undefined) headers["content-type"] = "application/json";
+    const rawBody = opts.rawBody !== undefined; // Buffer sent as-is (release asset uploads), with opts.contentType
+    if (rawBody) { headers["content-type"] = opts.contentType || "application/octet-stream"; headers["content-length"] = String(opts.rawBody.length); }
+    else if (body !== undefined) headers["content-type"] = "application/json";
     const res = await fetchImpl(url.startsWith("http") ? url : API + url, {
-      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers, body: rawBody ? opts.rawBody : body === undefined ? undefined : JSON.stringify(body),
     });
     if (opts.raw) {
       if (!res.ok) throw ghError(res.status, await res.text().catch(() => ""));
@@ -224,7 +226,7 @@ export async function pathKind(gh, owner, repo, p, ref) {
   return r.data.length >= 1000 ? "file" : "none"; // listing capped at 1,000 entries: let GitHub decide
 }
 
-async function readRaw(gh, owner, repo, p, ref) {
+export async function readRaw(gh, owner, repo, p, ref) {
   const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
   return gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
 }
@@ -245,6 +247,8 @@ function uploadDir(id) {
   if (!/^[a-f0-9]{16,64}$/.test(id || "")) throw new Error("bad upload_id");
   return path.join(UPLOAD_DIR, id);
 }
+// After a successful use the upload is marked spent (#79: may be deleted first when room is needed).
+export function markUploadSpent(id) { markSpent(uploadDir(id)); }
 export function readUpload(id) {
   const dir = uploadDir(id);
   if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting)`);
@@ -271,7 +275,7 @@ async function fetchUrl(url, maxBytes, fetchImpl = fetch) {
   return buf;
 }
 
-async function sourceBytes(args, fetchImpl) {
+export async function sourceBytes(args, fetchImpl) {
   const given = ["content_base64", "url", "upload_id"].filter((k) => args[k] !== undefined && args[k] !== null && args[k] !== "");
   if (given.length !== 1) throw new Error("give exactly one of content_base64, url, upload_id");
   if (args.content_base64 !== undefined && given[0] === "content_base64") return decodeBase64Strict(args.content_base64, "content_base64");
