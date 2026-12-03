@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { scratchRoot } from "./paths.mjs";
+import { scratchRoot, childEnvBase } from "./paths.mjs";
 import crypto from "node:crypto";
 import { spawnGit } from "./git-sessions.mjs";
 
@@ -30,7 +30,7 @@ export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(scr
   const scrub = (s) => { let out = String(s || ""); const t = tok(); if (t) for (const x of [t, basicOf(t)]) out = out.split(x).join("***"); return out.slice(0, 400); };
   function gitEnv(home) {
     return {
-      PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "true",
+      ...childEnvBase(env), HOME: home, LANG: "C.UTF-8", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "true",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
       GIT_AUTHOR_NAME: "custom-github-mcp", GIT_AUTHOR_EMAIL: "custom-github-mcp@users.noreply.github.com",
       GIT_COMMITTER_NAME: "custom-github-mcp", GIT_COMMITTER_EMAIL: "custom-github-mcp@users.noreply.github.com",
