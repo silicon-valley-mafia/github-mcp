@@ -167,15 +167,21 @@ TOKEN_FILE=${NAMED_TUNNEL_TOKEN_FILE:-${RUNNER_TEMP:-/tmp}/named-tunnel.token}
 NAMED_WHY=""
 start_named() {
   [ -s "$TOKEN_FILE" ] || { NAMED_WHY="no tunnel token (workflow step 'Named tunnel token' wrote none)"; return 1; }
-  TUNNEL_TOKEN="$(cat "$TOKEN_FILE")" ./bin/cloudflared tunnel --no-autoupdate --protocol quic run > cf.log 2>&1 &
-  CF_PID=$!
+  # Read the token HERE, before starting cloudflared in the background: an expansion inside the background command
+  # runs in the forked child, and the rm below won that race live (run 47132592495: cloudflared started without a token).
+  local tok
+  tok=$(cat "$TOKEN_FILE")
   rm -f "$TOKEN_FILE"
+  TUNNEL_TOKEN="$tok" ./bin/cloudflared tunnel --no-autoupdate --protocol quic run > cf.log 2>&1 &
+  CF_PID=$!
+  tok=""
   for i in $(seq 1 45); do
     grep -q 'Registered tunnel connection' cf.log && return 0
     kill -0 "$CF_PID" 2>/dev/null || break
     sleep 1
   done
-  NAMED_WHY="named tunnel did not connect in 45 s"
+  if kill -0 "$CF_PID" 2>/dev/null; then NAMED_WHY="named tunnel did not connect in 45 s"
+  else NAMED_WHY="cloudflared (named tunnel) exited at once"; fi
   why=$(cf_reason)
   [ -n "$why" ] && echo "$why"
   return 1
