@@ -79,9 +79,17 @@ Then the client address is `https://<your host>/mcp` with header `Authorization:
   ```
   `/etc/github-mcp.env` (mode 600) holds `MCP_GH_PAT=...`, `MCP_KEY=...`, `MCP_HTTP_PORT=8080`.
   `systemctl enable --now github-mcp`; logs: `journalctl -u github-mcp`.
-- **Container**: any `node:22` image; copy the repository, `CMD ["node", "runner/local.mjs"]`, set the variables at
-  run time (never bake the token into the image), `MCP_HTTP_HOST=0.0.0.0` inside the container and publish the port
-  only to the proxy (`-p 127.0.0.1:8080:8080`). Add `git` (and `gh`) to the image if you want git sessions / `gh_run`.
+- **Container**: the repository has a ready [`Dockerfile`](../Dockerfile) (node:22-slim + git, runs as the
+  unprivileged `node` user, listens on 8080 inside, keeps data in the `/data` volume, has a healthcheck, no secrets
+  baked in). Build and run:
+  ```sh
+  docker build -t github-mcp .
+  docker run -d --name github-mcp --init --restart unless-stopped -p 127.0.0.1:8080:8080 \
+    -e MCP_GH_PAT=... -e MCP_KEY=... -e ALLOWED_OWNERS=you -v github-mcp-data:/data github-mcp
+  ```
+  Publish the port only to the proxy (`127.0.0.1:8080`), or pass variables with `--env-file` (mode 600) so they stay
+  out of your shell history. `gh` is not in the image (`gh_run` reports it missing); add it in your own layer if needed.
+  The `container` workflow builds this image on every change and runs the smoke check below against it.
 - **PaaS** (Render, Railway, Fly.io ...): start command `node runner/local.mjs`, variables in the dashboard,
   `MCP_HTTP_HOST=0.0.0.0`, `MCP_HTTP_PORT` = the port the platform gives (often `$PORT`). The platform's HTTPS is
   the front. Uploads and git sessions live on its disk until a restart.
@@ -89,6 +97,18 @@ Then the client address is `https://<your host>/mcp` with header `Authorization:
   a service wrapper such as NSSM.
 
 Logs go to stderr. `AUDIT_SINK=file` keeps an audit trail on the machine ([LOCAL.md](LOCAL.md)).
+
+## Check a deployment
+
+`scripts/http-smoke.mjs` runs read-only checks against any running server (health, key refused / accepted,
+`initialize`, `tools/list`, `server_info` in HTTP mode, no key echoed back):
+
+```sh
+SMOKE_KEY=<one of your MCP_KEY values> SMOKE_OWNER=<your owner name> node scripts/http-smoke.mjs https://mcp.example.com
+```
+
+It prints `PASS` / `FAIL` per check and exits 1 if anything failed. `SMOKE_OWNER` is optional: it checks that the
+public `/health` page does not show that name.
 
 ## Security checklist
 
