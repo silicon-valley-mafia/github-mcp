@@ -114,3 +114,19 @@ Tokens without an expiry date are fine: they show as "never expires". If you giv
 - **Tokens GitHub cannot report** (for example `CLOUDFLARE_API_TOKEN`): add the date by hand in the repository variable `TOKEN_EXPIRY_DATES`, one per line, `NAME YYYY-MM-DD` (`#` starts a comment).
 - **Warning window:** repository variable `TOKEN_EXPIRY_WARN_DAYS` (0..365, default 14).
 - **Local machine:** `node scripts/token-expiry-check.mjs` with the tokens in the environment does the same check.
+
+## Audit log: GitHub repo, local file, or off — and where files go
+
+Not everyone runs this on GitHub Actions + Cloudflare. Every place the server writes to can be changed, and the audit log can be switched off. Nothing has to be set for the GitHub setup: it keeps working exactly as before.
+
+| Variable | Values | Default |
+|---|---|---|
+| `AUDIT_SINK` | `repo` (JSON lines into the private repo named by `AUDIT_LOG_REPO`), `file` (JSON lines into local files), `off` (no audit log) | `repo` when `AUDIT_LOG_REPO` is set, else `off` |
+| `AUDIT_FILE_DIR` | folder for `AUDIT_SINK=file` | `<MCP_DATA_DIR>/audit` |
+| `MCP_DATA_DIR` | folder for files that should outlive a restart | Windows `%LOCALAPPDATA%\github-mcp` · macOS `~/Library/Application Support/github-mcp` · Linux `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` |
+| `MCP_SCRATCH_DIR` | temporary work folders (git sessions, gh CLI, big-file pushes) | `RUNNER_TEMP`, else the OS temp folder (`/tmp` on Linux/macOS, `%TEMP%` on Windows) |
+| `UPLOAD_DIR` | `upload_chunk` pieces | `<MCP_SCRATCH_DIR>/custom-mcp-uploads` if set, else `<OS temp>/custom-mcp-uploads` |
+
+- File layout is the same as in the log repo: `<AUDIT_FILE_DIR>/<AUDIT_LOG_DIR>/<yyyy-mm>/<yyyy-mm-dd>.jsonl`. Events never contain argument values or tokens.
+- A wrong value never crashes the server and never writes somewhere unexpected: the log is switched **off** and `server_info.audit_log.warning` says why (e.g. `AUDIT_SINK=repo` without `AUDIT_LOG_REPO`).
+- `server_info` shows `audit_log.sink` (`repo` / `file` / `off`) and `storage` (the folders in use).

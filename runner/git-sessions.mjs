@@ -22,6 +22,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { scratchRoot } from "./paths.mjs";
 
 export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
@@ -164,7 +165,7 @@ export function spawnGit(args, { cwd, env, timeoutMs }) {
   });
 }
 
-export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "git-sessions"),
+export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(scratchRoot(env), "git-sessions"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env) } = {}) {
   const sessions = new Map();
   const stats = { opened: 0, closed: 0, expired: 0, runs: 0, refused: 0, pushes: 0 };

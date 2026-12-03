@@ -55,13 +55,14 @@ export function auditSettings(env = process.env) {
   return { flushMs, dir: dirOk ? d : AUDIT_DEFAULTS.dir, branch: branchOk ? b : AUDIT_DEFAULTS.branch };
 }
 
-export function makeAuditLog({ repoSpec, appendText, branch = auditSettings().branch, dir = auditSettings().dir, getDefaultBranch, now = () => new Date() }) {
-  const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
+// local = true: the file sink (audit-sink.mjs makeFileAppend); repoSpec / branch are not used.
+export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, getDefaultBranch, now = () => new Date() }) {
+  const m = local ? ["local", "local", "local"] : /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
   const enabled = !!m && typeof appendText === "function";
   const buf = [];
   const stats = { written: 0, dropped: 0, failures: 0, last_error: null, last_flush: null };
   let flushing = null;
-  let resolvedBranch = branch;
+  let resolvedBranch = local ? "local" : branch;
 
   function add(events) {
     if (!enabled) return 0;
@@ -100,7 +101,7 @@ export function makeAuditLog({ repoSpec, appendText, branch = auditSettings().br
         written += evs.length;
       } catch (e) {
         stats.failures++;
-        stats.last_error = String(e.message || e).split(m[0]).join("<audit repo>").slice(0, 200);
+        stats.last_error = (local ? String(e.message || e) : String(e.message || e).split(m[0]).join("<audit repo>")).slice(0, 200);
         const room = Math.max(0, MAX_BUFFER - buf.length);
         stats.dropped += Math.max(0, evs.length - room);
         buf.unshift(...evs.slice(0, room)); // keep for the next try
@@ -115,7 +116,7 @@ export function makeAuditLog({ repoSpec, appendText, branch = auditSettings().br
     enabled,
     add,
     size: () => buf.length,
-    stats: () => ({ enabled, buffered: buf.length, ...stats }),
+    stats: () => ({ enabled, sink: enabled ? (local ? "file" : "repo") : "off", buffered: buf.length, ...stats }),
     // Serialised: one flush at a time (later callers wait for the running one, then flush what arrived since).
     async flush() {
       while (flushing) await flushing.catch(() => {});

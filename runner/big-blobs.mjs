@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { scratchRoot } from "./paths.mjs";
 import crypto from "node:crypto";
 import { spawnGit } from "./git-sessions.mjs";
 
@@ -22,7 +23,7 @@ let pusher = null;
 export function setBigBlobPusher(fn) { pusher = fn; }
 export function bigBlobPusher() { return pusher; }
 
-export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "big-blobs"),
+export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(scratchRoot(), "big-blobs"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, env = process.env, timeoutMs = 600000 } = {}) {
   const tok = () => (typeof token === "function" ? token() : token);
   const basicOf = (t) => Buffer.from(`x-access-token:${t}`).toString("base64");

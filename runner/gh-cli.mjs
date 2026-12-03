@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { scratchRoot } from "./paths.mjs";
 import { parseGhCall, GH_COMMANDS } from "../worker/src/profiles.js";
 
 const MAX_OUT = 60000;
@@ -59,7 +60,7 @@ export function spawnGh(args, { cwd, env, timeoutMs, input }) {
   });
 }
 
-export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(env.RUNNER_TEMP || "/tmp", "gh-cli"), exec = spawnGh, timeoutMs = 100000 } = {}) {
+export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000 } = {}) {
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; throw new Error(`gh_run: ${m}. Nothing was changed.`); };

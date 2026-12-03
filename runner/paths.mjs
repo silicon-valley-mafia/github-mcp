@@ -1,0 +1,42 @@
+// custom GitHub MCP - where the runner keeps things (TODO-6 #82 step 1; owner ruling 2026-12-03: "in the event this
+// mcp server is run locally it should have an option to turn off the logging or change paths").
+// Defaults keep today's GitHub-runner behaviour exactly (Linux: /tmp, RUNNER_TEMP); every location can be changed with
+// an environment variable, and Windows / macOS get their own OS defaults.
+//   MCP_SCRATCH_DIR  temporary work folders (git sessions, gh CLI, big-file pushes). Default: RUNNER_TEMP, else the
+//                    OS temp folder (/tmp on Linux and macOS, %TEMP% on Windows).
+//   UPLOAD_DIR       upload_chunk pieces. Default: <MCP_SCRATCH_DIR>/custom-mcp-uploads when MCP_SCRATCH_DIR is set,
+//                    else <OS temp folder>/custom-mcp-uploads.
+//   MCP_DATA_DIR     files that should outlive a restart (the local audit log). Default per OS: Windows
+//                    %LOCALAPPDATA%\github-mcp; macOS ~/Library/Application Support/github-mcp; others
+//                    $XDG_STATE_HOME/github-mcp or ~/.local/state/github-mcp.
+import os from "node:os";
+import path from "node:path";
+
+export const APP_DIR_NAME = "github-mcp";
+const clean = (v) => String(v ?? "").trim();
+
+// /tmp on Linux and macOS (unchanged from before; run.sh cleans the same folder), the OS temp folder on Windows.
+export function osTemp(platform = process.platform, tmpdir = os.tmpdir()) {
+  return platform === "win32" ? tmpdir : "/tmp";
+}
+
+export function scratchRoot(env = process.env, { platform = process.platform, tmpdir = os.tmpdir() } = {}) {
+  return clean(env.MCP_SCRATCH_DIR) || clean(env.RUNNER_TEMP) || osTemp(platform, tmpdir);
+}
+
+export function uploadDir(env = process.env, { platform = process.platform, tmpdir = os.tmpdir() } = {}) {
+  if (clean(env.UPLOAD_DIR)) return clean(env.UPLOAD_DIR);
+  const p = platform === "win32" ? path.win32 : path.posix;
+  return p.join(clean(env.MCP_SCRATCH_DIR) || osTemp(platform, tmpdir), "custom-mcp-uploads");
+}
+
+export function dataDir(env = process.env, { platform = process.platform, home = os.homedir() } = {}) {
+  if (clean(env.MCP_DATA_DIR)) return clean(env.MCP_DATA_DIR);
+  if (platform === "win32") {
+    const p = path.win32;
+    return p.join(clean(env.LOCALAPPDATA) || clean(env.APPDATA) || p.join(home, "AppData", "Local"), APP_DIR_NAME);
+  }
+  const p = path.posix;
+  if (platform === "darwin") return p.join(home, "Library", "Application Support", APP_DIR_NAME);
+  return p.join(clean(env.XDG_STATE_HOME) || p.join(home, ".local", "state"), APP_DIR_NAME);
+}
