@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { scratchRoot } from "./paths.mjs";
+import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { parseGhCall, GH_COMMANDS } from "../worker/src/profiles.js";
 
 const MAX_OUT = 60000;
@@ -98,7 +98,7 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       }
       const tok = typeof token === "function" ? token() : token;
       const cenv = {
-        PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
+        ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
         GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
         GH_CONFIG_DIR: path.join(home, "gh"), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1",
         GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "cat", PAGER: "cat", NO_COLOR: "1",
