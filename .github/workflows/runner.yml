@@ -80,6 +80,9 @@ jobs:
       MEM_RESTART_PCT: ${{ vars.MEM_RESTART_PCT }}
       # Reserve token (runner 0.18.0, #103): switch to the reserve when the main token has this many calls left (100).
       TOKEN_RESERVE_SWITCH_AT: ${{ vars.TOKEN_RESERVE_SWITCH_AT }}
+      # Tunnel (#104): quick (default) = Quick Tunnel; named = named tunnel reached by the Worker through Workers VPC;
+      # auto = named, else Quick Tunnel. Fallback toggle = set it back to quick (or delete the variable).
+      RUNNER_TUNNEL: ${{ vars.RUNNER_TUNNEL }}
     steps:
       # Latest main, not the commit from when the run was queued (a queued run must never serve old code).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -109,6 +112,22 @@ jobs:
           echo "::add-mask::${url#https://}"
           case "$url" in https://*) ;; *) echo "Worker address must start with https://"; exit 1;; esac
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      # #104: the named tunnel's run token, fetched with the deploy token (no extra secret), masked, kept in a file only
+      # run.sh reads (and deletes). Skipped unless RUNNER_TUNNEL is named/auto; a failure here never stops the job:
+      # run.sh then falls back to a Quick Tunnel (auto) or stops with the reason (named).
+      - name: "Named tunnel token"
+        if: ${{ (vars.RUNNER_TUNNEL == 'named' || vars.RUNNER_TUNNEL == 'auto') && inputs.role != 'b' }}
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SLOT: ${{ inputs.slot == 'h' && 'h' || 'default' }}
+        run: |
+          tok=$(bash scripts/cf-vpc.sh token "$SLOT")
+          echo "::add-mask::$tok"
+          umask 077
+          printf '%s' "$tok" > "$RUNNER_TEMP/named-tunnel.token"
+          echo "named tunnel token ready (slot $SLOT)"
       - name: "Serve"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
