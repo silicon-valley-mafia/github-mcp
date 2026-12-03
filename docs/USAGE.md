@@ -488,6 +488,9 @@ the older commit statuses.
   reported in `log_error`, not as an error.
 - `names`: only checks whose name contains one of these texts (not case-sensitive). It is a plain "contains":
   `"test"` also matches `ubuntu-latest`.
+- `ignore` (runner 0.23.3): skip checks whose name is **exactly** one of these (not case-sensitive). Use it for jobs
+  that never finish soon, e.g. a long-running service job that runs on the same commit (in this repository: the MCP
+  `runner` job, so `"ignore": ["runner"]`). Kept in `next`.
 - Token permissions: on **private** repositories a fine-grained token needs **Checks: read** (check runs, i.e.
   GitHub Actions jobs) and **Commit statuses: read**; public repositories need neither. If one kind is refused, the
   other is still used and `warnings` says which permission is missing; only when both are refused does the call fail.
