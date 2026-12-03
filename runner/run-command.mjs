@@ -79,7 +79,8 @@ export function resolveCwd(root, rel) {
   try { real = fs.realpathSync(full); realRoot = fs.realpathSync(root); } catch { return { error: `cwd ${r || "."} does not exist` }; }
   if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return { error: "cwd leaves the allowed folder" };
   if (!fs.statSync(real).isDirectory()) return { error: `cwd ${r} is not a folder` };
-  return { dir: real };
+  // rel is measured from the REAL root too (macOS: /var is a link to /private/var)
+  return { dir: real, rel: path.relative(realRoot, real) || "." };
 }
 
 function cap(s, max) {
@@ -146,7 +147,7 @@ export function makeRunCommand({ env = process.env, cwd = process.cwd(), platfor
         if (killed) stats.timed_out++;
         const o = cap(out, cfg.maxChars), e2 = cap(err, cfg.maxChars);
         resolve({
-          ran: true, command: key, cwd: path.relative(cfg.dir, where.dir) || ".", exit_code: code,
+          ran: true, command: key, cwd: where.rel, exit_code: code,
           ...(signal ? { signal } : {}), ...(killed ? { timed_out: true, note: `stopped after ${timeoutMs / 1000} s` } : {}),
           duration_ms: Date.now() - t0, stdout: o.text, stderr: e2.text,
           ...(o.truncated || e2.truncated ? { truncated: true } : {}),
