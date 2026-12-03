@@ -373,7 +373,7 @@ async function token(request, env) {
       data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `${OAUTH_LABEL}${k.n}`.slice(0, 120) });
       // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
       data.oauth = data.oauth && typeof data.oauth === "object" ? data.oauth : {};
-      data.oauth[conn] = { g: k.g, at: new Date().toISOString() };
+      data.oauth[conn] = { g: k.g, at: new Date().toISOString(), name: String(k.n || "").slice(0, 120), via: hostOf(k.ru) };
       await saveProfiles(env, data);
     }
     return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() });
@@ -426,19 +426,84 @@ export const OAUTH_LABEL = "OAuth: ";
 const SWEEP_EVERY_MS = 6 * 3600 * 1000;
 const SWEEP_MIN_AGE_MS = 10 * 60 * 1000; // never judge a sign-in in its first minutes (row is saved just before the grant)
 
-function dropRow(data, conn) {
+function dropRow(data, conn, env = {}, now = Date.now()) {
   let changed = false, removed = false;
   const row = data.connections[conn];
-  if (row && String(row.label || "").startsWith(OAUTH_LABEL)) { delete data.connections[conn]; changed = removed = true; }
-  if (data.oauth && conn in data.oauth) { delete data.oauth[conn]; changed = true; }
-  if (data.oauth_dead && conn in data.oauth_dead) { delete data.oauth_dead[conn]; changed = true; }
+  if (row && String(row.label || "").startsWith(OAUTH_LABEL)) {
+    rememberRaised(data, conn, env, now); // so a later sign-in of the same app can offer "restore" on the admin page
+    delete data.connections[conn]; changed = removed = true;
+  }
+  for (const k of ["oauth", "oauth_dead", "oauth_nores"]) if (data[k] && conn in data[k]) { delete data[k][conn]; changed = true; }
   return { changed, removed };
+}
+
+// ---------- restoring the permissions of an earlier sign-in (owner ruling 2026-12-03: option B, with confirmation) ----------
+// A reconnecting app always starts with the default permissions (read-only). If an earlier sign-in of the SAME app name
+// had raised permissions, the admin page offers "Restore" next to the new row; nothing changes until the owner clicks it
+// (the app name is chosen by the app, so it is only a hint - the page also shows where each sign-in sent the user back).
+const PREV_MAX = 50;
+const hostOf = (u) => { try { return new URL(String(u)).host.slice(0, 120); } catch { return ""; } };
+const appKeyOf = (name) => String(name || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 120);
+const nameOfRow = (data, conn) => (data.oauth && data.oauth[conn] && data.oauth[conn].name) ||
+  String((data.connections[conn] || {}).label || "").slice(OAUTH_LABEL.length);
+const permsOf = (row, env) => { const { label, ...rest } = profileFor({ connections: { x: row || {} } }, "x", env); return rest; };
+export function isRaised(row, env = {}) {
+  return JSON.stringify(permsOf(row, env)) !== JSON.stringify(permsOf({}, env));
+}
+function rememberRaised(data, conn, env, now) {
+  const row = data.connections[conn];
+  if (!row || !isRaised(row, env)) return;
+  const app = appKeyOf(nameOfRow(data, conn));
+  if (!app) return;
+  data.oauth_prev = data.oauth_prev && typeof data.oauth_prev === "object" ? data.oauth_prev : {};
+  data.oauth_prev[app] = { profile: permsOf(row, env), from: conn, name: nameOfRow(data, conn).slice(0, 120),
+    via: (data.oauth && data.oauth[conn] && data.oauth[conn].via) || "", ended: new Date(now).toISOString() };
+  const keys = Object.keys(data.oauth_prev);
+  if (keys.length > PREV_MAX) {
+    keys.sort((a, b) => String(data.oauth_prev[a].ended).localeCompare(String(data.oauth_prev[b].ended)));
+    for (const k of keys.slice(0, keys.length - PREV_MAX)) delete data.oauth_prev[k];
+  }
+}
+
+// What the admin page offers for a row: null, or { profile, from, from_label, via, ended?, live }.
+export function restoreFor(data, conn, env = {}) {
+  const row = data.connections[conn];
+  if (!row || !String(row.label || "").startsWith(OAUTH_LABEL)) return null;
+  if (isRaised(row, env) || (data.oauth_nores && data.oauth_nores[conn])) return null;
+  const app = appKeyOf(nameOfRow(data, conn));
+  if (!app) return null;
+  // 1. another sign-in of the same app that is still listed and was raised (newest first)
+  const live = Object.keys(data.connections)
+    .filter((c) => c !== conn && String(data.connections[c].label || "").startsWith(OAUTH_LABEL) && appKeyOf(nameOfRow(data, c)) === app && isRaised(data.connections[c], env))
+    .sort((a, b) => String((data.oauth && data.oauth[b] && data.oauth[b].at) || "").localeCompare(String((data.oauth && data.oauth[a] && data.oauth[a].at) || "")));
+  if (live.length) {
+    const c = live[0];
+    return { profile: permsOf(data.connections[c], env), from: c, from_label: data.connections[c].label, via: (data.oauth && data.oauth[c] && data.oauth[c].via) || "", live: true };
+  }
+  // 2. the last raised sign-in of this app that has ended
+  const p = data.oauth_prev && data.oauth_prev[app];
+  return p ? { profile: p.profile, from: p.from, from_label: `${OAUTH_LABEL}${p.name}`, via: p.via || "", ended: p.ended, live: false } : null;
+}
+
+// Owner clicked Restore (admin page, logged in): copy the suggested permissions onto the row, keep its label.
+export function applyRestore(data, conn, env = {}) {
+  const r = restoreFor(data, conn, env);
+  if (!r) return { error: "nothing to restore for this connection" };
+  data.connections[conn] = normalizeProfile({ ...r.profile, label: data.connections[conn].label }, permsOf({}, env).tier);
+  return { restored: r };
+}
+// Owner clicked Dismiss: stop offering it for this row.
+export function dismissRestore(data, conn) {
+  if (!data.connections[conn]) return { error: "unknown connection" };
+  data.oauth_nores = data.oauth_nores && typeof data.oauth_nores === "object" ? data.oauth_nores : {};
+  data.oauth_nores[conn] = new Date().toISOString();
+  return { dismissed: true };
 }
 
 export async function forgetSignIn(env, conn) {
   if (!env.STATE) return false;
   const data = await loadProfiles(env);
-  const d = dropRow(data, conn);
+  const d = dropRow(data, conn, env);
   if (d.changed) await saveProfiles(env, data);
   return d.removed;
 }
@@ -468,7 +533,7 @@ export async function oauthSweep(env, now = Date.now()) {
     const at = Date.parse(e && e.at);
     if (!e || !e.g || !Number.isFinite(at) || now - at < SWEEP_MIN_AGE_MS) continue;
     if (await env.STATE.get(`oauth_grant:${e.g}`)) continue;
-    const d = dropRow(data, conn);
+    const d = dropRow(data, conn, env, now);
     changed = changed || d.changed;
     if (d.removed) removed.push(conn);
   }
@@ -482,7 +547,7 @@ export async function oauthSweep(env, now = Date.now()) {
         if (live.has(c)) { if (c in data.oauth_dead) { delete data.oauth_dead[c]; changed = true; } continue; }
         const seen = Date.parse(data.oauth_dead[c]);
         if (Number.isFinite(seen) && now - seen >= SWEEP_EVERY_MS) {
-          const d = dropRow(data, c);
+          const d = dropRow(data, c, env, now);
           changed = changed || d.changed;
           if (d.removed) removed.push(c);
         } else if (!Number.isFinite(seen)) { data.oauth_dead[c] = new Date(now).toISOString(); changed = true; }

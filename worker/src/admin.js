@@ -7,6 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys } from "./profiles.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
+import { restoreFor, applyRestore, dismissRestore } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -260,7 +261,10 @@ async function connectionsView(env, clientKeys) {
     if (present.has(id)) continue;
     const profile = profileFor(data, id, env);
     // OAuth sign-ins (#76 A1) have no MCP_KEY entry; they are labelled "OAuth: <app>" when the app first signs in.
-    rows.push({ id, present: false, stored: true, profile, ...(/^OAuth: /.test(profile.label) ? { oauth: true } : {}) });
+    const oauth = /^OAuth: /.test(profile.label);
+    const restore = oauth ? restoreFor(data, id, env) : null;
+    const via = oauth && data.oauth && data.oauth[id] ? data.oauth[id].via || "" : "";
+    rows.push({ id, present: false, stored: true, profile, ...(oauth ? { oauth: true, via } : {}), ...(restore ? { restore } : {}) });
   }
   return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null };
 }
@@ -445,6 +449,16 @@ export async function handleAdmin(request, env, path, deps) {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    if (b.restore || b.dismiss_restore) {
+      // OAuth reconnect: copy (restore) or stop offering (dismiss) the permissions of an earlier sign-in of the same app.
+      const r = b.restore ? applyRestore(data, b.id, env) : dismissRestore(data, b.id);
+      if (r.error) return j({ error: r.error }, 409);
+      logEvent(s, b.restore ? `connection ${b.id} restored from ${r.restored.from}: tier=${data.connections[b.id].tier}` : `connection ${b.id}: restore offer dismissed`);
+      await saveProfiles(env, data);
+      await saveState(env, s);
+      const snapshot = b.restore ? await requestSnapshot(env, "admin page: permissions restored") : "unchanged";
+      return j({ ok: true, profile: data.connections[b.id], snapshot });
+    }
     if (b.reset) { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
     else {
       const p = b.profile || {};
@@ -496,7 +510,7 @@ function page(mode) {
 <meta name="robots" content="noindex"><title>github-mcp admin</title><style nonce="${nonce}">
 body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
-th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}code{background:#f6f8fa;padding:0 .2rem}
+th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
 #app{display:none}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
@@ -520,11 +534,14 @@ const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
 let tiers=[];
+const psum=(p)=>[p.tier,p.enabled===false?"disabled":"",p.repos&&p.repos.length?"repos "+p.repos.join(", "):"",p.write_branches&&p.write_branches.length?"branches "+p.write_branches.join(", "):"",p.deny_paths&&p.deny_paths.length?"deny "+p.deny_paths.join(", "):"",p.api_rules&&p.api_rules.length?"api "+p.api_rules.join(", "):"",p.allow_tools&&p.allow_tools.length?"only "+p.allow_tools.join(", "):"",p.deny_tools&&p.deny_tools.length?"no "+p.deny_tools.join(", "):"",p.calls_per_minute?p.calls_per_minute+"/min":"",p.listing?"listing "+p.listing:"",p.expires_at?"expires "+p.expires_at:""].filter(Boolean).join(" · ");
+const rbox=(r)=>{if(!r.restore)return"";const x=r.restore;const warn=x.via&&r.via&&x.via!==r.via;
+return '<div class="rst"><b>Reconnected?</b> '+(x.live?"Another sign-in":"An earlier sign-in")+' of this app (<code>'+esc(x.from)+'</code>'+(x.ended?", ended "+esc(x.ended):"")+(x.via?", sent back to <code>"+esc(x.via)+"</code>":"")+') had: <b>'+esc(psum(x.profile))+'</b>'+(warn?' <span class="err">— different site than this sign-in ('+esc(r.via)+'): check before restoring</span>':'')+'<br><button data-a="restore">Restore these permissions</button> <button data-a="dismiss">Dismiss</button></div>'};
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
-return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in)</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
+return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+rbox(r)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label style="margin-right:1rem"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(!rsLoaded){rsLoaded=true;rsLoad()}}
@@ -541,8 +558,9 @@ $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};
 $("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
 $("rows").addEventListener("click",async(ev)=>{const a=ev.target.dataset.a;if(!a)return;const tr=ev.target.closest("tr");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
+if((a==="restore"||a==="dismiss")&&!confirm(a==="restore"?"Give this sign-in the permissions shown?":"Stop offering these permissions for this sign-in?"))return;
 if(a==="noexp"){g("expires_at").value="";return}
-const body=a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),api_rules:csv(g("api_rules").value),listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value)}};
+const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),api_rules:csv(g("api_rules").value),listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value)}};
 const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200)load();else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};

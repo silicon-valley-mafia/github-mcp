@@ -33,6 +33,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | The app gets `invalid_request` "PKCE ... S256 is required" | the app did not send PKCE (S256) | Use a current version of the app; PKCE is required by OAuth 2.1. |
 | The app gets `invalid_target` | it asked for another resource than `<worker>/mcp` | Give the app the exact address ending in `/mcp`. |
 | Signed in, reads work, writes answer `PERMISSION_DENIED (tier_too_low ...)` | every new sign-in is read-only | Admin page → the connection `OAuth: <app>` → raise its level, if you want that app to write. |
+| The app could write before, now it is read-only again | it **reconnected** (connector removed/re-added, "disconnect", 30 days unused, or `RUNNER_KEY` changed) - a new sign-in starts read-only ([AUTH.md](AUTH.md#sessions-reconnects-and-permissions)) | Admin page → the new `OAuth: <app>` row → yellow **Reconnected?** box → **Restore these permissions** (check the site it shows first). New chats, runner restarts and deploys never cause this. |
 | The app asks to sign in again | refresh token unused for 30 days; the connection was switched off or revoked; `OAUTH` was turned off; `RUNNER_KEY` changed | Sign in again (approve with the master password). |
 
 ## Waking up
@@ -92,8 +93,8 @@ Run the live checks in the Actions tab; each acts as a real client against your 
 the failing step:
 
 - **"custom GitHub MCP - protocol check"**: connect, list, call (no writes).
-- **"custom GitHub MCP - OAuth sign-in check"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; leaves one
-  revoked connection "OAuth: e2e-oauth probe").
+- **"custom GitHub MCP - OAuth sign-in check"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; its final
+  revoke removes its own connection "OAuth: e2e-oauth probe" again).
 - **"custom GitHub MCP - end-to-end test"**: binary writes / reads on branch `e2e-test` of this repo.
 - **"custom GitHub MCP - tool matrix"** and **"custom GitHub MCP - git sessions test"**: every tool / git sessions.
   They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
