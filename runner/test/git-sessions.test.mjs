@@ -263,7 +263,8 @@ function fixture2() {
   G(seed, "checkout", "-b", "feat");
   fs.writeFileSync(path.join(seed, "run.sh"), "#!/bin/sh\necho hi\n");
   fs.chmodSync(path.join(seed, "run.sh"), 0o755);
-  G(seed, "add", "-A"); G(seed, "commit", "-m", "exec");
+  // update-index: Windows ignores chmod, so the exec bit is recorded in git's index directly (same result on Linux).
+  G(seed, "add", "-A"); G(seed, "update-index", "--chmod=+x", "run.sh"); G(seed, "commit", "-m", "exec");
   fs.writeFileSync(path.join(seed, "b.txt"), "two\n");
   G(seed, "add", "-A"); G(seed, "commit", "-m", "second");
   G(seed, "push", src, "feat", "feat:refs/heads/feat2");

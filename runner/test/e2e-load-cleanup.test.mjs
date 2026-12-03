@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("../e2e-load.mjs", import.meta.url));
 
@@ -48,7 +48,8 @@ function run(state) {
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state));
   const logf = path.join(dir, "calls.log");
   fs.writeFileSync(logf, "");
-  const r = spawnSync(process.execPath, ["--import", mock, SCRIPT], {
+  // --import needs a file:// URL on Windows (a bare "C:\..." path is read as URL scheme "c:").
+  const r = spawnSync(process.execPath, ["--import", pathToFileURL(mock).href, SCRIPT], {
     cwd: dir, encoding: "utf8", timeout: 30000,
     env: { PATH: process.env.PATH, WORKER_URL: "http://fake", MCP_KEY: "k", GITHUB_REPOSITORY_OWNER: "o", GITHUB_REPOSITORY: "o/github-mcp",
       GITHUB_RUN_ID: "46999999123", LOAD_BIG_MB: "0", LOAD_PARALLEL: "0", LOAD_CLEAN_WAIT_MS: "0",

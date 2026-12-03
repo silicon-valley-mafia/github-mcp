@@ -1,14 +1,14 @@
 # TODO-6 #82 step 2: local mode (runner/local.mjs) must work on the user's own computer - Linux, macOS and Windows.
-# Required: the local-mode tests, the path / audit-file tests and the git /dev/null probe on all three.
-# Informational: the full test suite on each OS (shows what still assumes Linux; does not fail the job).
+# Required on all three, Node 20 and 22: the local-mode tests, the git /dev/null probe, a start-up smoke test and the
+# FULL test suite (514/514 on every OS since 2026-12-03).
 name: local-mode
 
 on:
   pull_request:
-    paths: ["runner/**", "scripts/git-devnull-probe.mjs", "worker/src/**", ".github/workflows/local-mode.yml"]
+    paths: ["runner/**", "scripts/git-devnull-probe.mjs", "worker/**", ".gitattributes", ".github/workflows/local-mode.yml"]
   push:
     branches: [main]
-    paths: ["runner/**", "scripts/git-devnull-probe.mjs", "worker/src/**", ".github/workflows/local-mode.yml"]
+    paths: ["runner/**", "scripts/git-devnull-probe.mjs", "worker/**", ".gitattributes", ".github/workflows/local-mode.yml"]
   workflow_dispatch:
 
 permissions:
@@ -32,11 +32,11 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node }}
-      - name: Local-mode tests (required)
+      - name: Local-mode tests
         run: node --test runner/test/local.test.mjs runner/test/paths.test.mjs runner/test/audit-file.test.mjs
-      - name: git /dev/null probe (required)
+      - name: git /dev/null probe
         run: node scripts/git-devnull-probe.mjs
-      - name: Start-up smoke (required)
+      - name: Start-up smoke
         shell: bash
         env:
           MCP_GH_PAT: not-a-real-token
@@ -48,6 +48,8 @@ jobs:
             | node runner/local.mjs > out.jsonl
           cat out.jsonl | head -c 600; echo
           node -e "const l=require('fs').readFileSync('out.jsonl','utf8').trim().split('\n').map(JSON.parse); const i=JSON.parse(l[1].result.content[0].text); if(l.length!==2||i.mode!=='local'){process.exit(1)} console.log('ok', process.platform, i.storage)"
-      - name: Full test suite (informational)
-        continue-on-error: true
-        run: node --test "worker/test/*.test.mjs" "runner/test/*.test.mjs"
+      - name: Full test suite
+        shell: bash
+        # Globs expanded by bash (Node 20's test runner does not expand them). spec reporter: the list of failing tests
+        # is printed at the END of the log.
+        run: node --test --test-reporter=spec worker/test/*.test.mjs runner/test/*.test.mjs

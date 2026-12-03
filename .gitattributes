@@ -1,0 +1,8 @@
+# Same bytes on every OS (#82 local mode). Git for Windows checks text out with CRLF by default, which broke the tests
+# that read source text and would break the shell scripts for anyone who clones on Windows.
+* text=auto eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.yml text eol=lf
+*.md text eol=lf

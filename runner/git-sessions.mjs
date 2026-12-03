@@ -22,7 +22,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { scratchRoot } from "./paths.mjs";
+import { scratchRoot, childEnvBase } from "./paths.mjs";
 
 export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
@@ -184,7 +184,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   function baseEnv(home) {
     const basic = basicOf(tokNow());
     const e = {
-      PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
+      ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
       GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
       GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "0",
@@ -200,7 +200,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   let lfsPre = null;
   async function lfsArgs() {
     if (lfsPre === null) {
-      const v = await exec(["lfs", "version"], { cwd: root, env: { PATH: env.PATH || "/usr/bin:/bin", HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
+      const v = await exec(["lfs", "version"], { cwd: root, env: { ...childEnvBase(env), HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
       lfsPre = v.code === 0 ? ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.smudge=git-lfs smudge -- %f",
         "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"] : [];
     }
@@ -315,8 +315,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           if (buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
           fs.writeFileSync(full, buf);
         } else if (!fs.existsSync(full)) refuse(`git_session_write: ${f.path} does not exist (executable alone needs an existing file)`);
-        if (f.executable !== undefined) fs.chmodSync(full, f.executable ? 0o755 : 0o644);
-        done.push({ path: f.path, bytes: fs.statSync(full).size, executable: !!(fs.statSync(full).mode & 0o100) });
+        let indexed = false;
+        if (f.executable !== undefined) {
+          fs.chmodSync(full, f.executable ? 0o755 : 0o644);
+          // Windows (local mode #82): the file system has no exec bit, so chmod is ignored and `git add` would record
+          // 100644. Then record the mode in git's index instead (stages this file; a later `add -A` keeps the mode).
+          if (!!(fs.statSync(full).mode & 0o100) !== !!f.executable) {
+            const r = await git(s, ["update-index", "--add", `--chmod=${f.executable ? "+" : "-"}x`, "--", f.path]);
+            if (r.code !== 0) refuse(`git_session_write: ${f.path}: could not record the executable bit (${(r.stderr || r.stdout).trim().slice(0, 200)})`);
+            indexed = true;
+          }
+        }
+        const st = fs.statSync(full);
+        done.push({ path: f.path, bytes: st.size, executable: indexed ? !!f.executable : !!(st.mode & 0o100), ...(indexed ? { mode_set_in_index: true } : {}) });
       }
       return { session_id: s.id, written: done, size_mb: checkSize(s), next: "git_run [\"add\",\"-A\"] then [\"commit\",\"-m\",\"...\"]" };
     });
