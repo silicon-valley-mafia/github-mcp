@@ -6,7 +6,9 @@ no tunnel and no client key**. Use it with any client that can start a local MCP
 free plan), VS Code + GitHub Copilot, Cursor, Windsurf, Zed, Cline, Continue, Gemini CLI, LM Studio and others.
 
 For web chat apps (ChatGPT, Claude.ai, Gemini, Grok, Le Chat, Perplexity, Copilot Studio) use the hosted server
-instead: they can only reach a public HTTPS address ([SETUP.md](SETUP.md), [AUTH.md](AUTH.md)).
+instead: they can only reach a public HTTPS address ([SETUP.md](SETUP.md), [AUTH.md](AUTH.md)). To serve other
+machines from your own server without Cloudflare / GitHub Actions, use **HTTP mode** (`MCP_HTTP_PORT`):
+[HOSTING.md](HOSTING.md).
 
 ## What you need
 
