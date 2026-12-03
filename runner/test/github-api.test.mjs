@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeGithubApi, guard, GITHUB_API_TOOL, GLOBAL_WRITES } from "../github-api.mjs";
+import { makeGithubApi, guard, GITHUB_API_TOOL, GLOBAL_WRITES, pick, projectReply, parseApiFields } from "../github-api.mjs";
 import { parseApiCall } from "../../worker/src/profiles.js";
 
 const ENV = { ALLOWED_OWNERS: "me, Other" };
