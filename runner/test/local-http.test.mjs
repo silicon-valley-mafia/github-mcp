@@ -99,7 +99,7 @@ test("in-process front: auth, origin, method, size, notifications, audit conn id
 function start(extraEnv) {
   const env = { PATH: process.env.PATH, Path: process.env.Path, SYSTEMROOT: process.env.SYSTEMROOT, SystemRoot: process.env.SystemRoot,
     TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
-    MCP_GH_PAT: "ghp_local_test_not_real", REMOTE_MCP_URL: "off", ALLOWED_OWNERS: "me", MCP_HTTP_PORT: "0", MCP_KEY: `${KEY},${KEY2}`, ...extraEnv };
+    MCP_GH_PAT: "ghp_local_test_not_real", REMOTE_MCP_URL: "off", ALLOWED_OWNERS: "zq-owner-7731", MCP_HTTP_PORT: "0", MCP_KEY: `${KEY},${KEY2}`, ...extraEnv };
   const child = spawn(process.execPath, [LOCAL], { env, stdio: ["ignore", "pipe", "pipe"] });
   let err = "";
   const ready = new Promise((resolve, reject) => {
@@ -124,7 +124,7 @@ test("HTTP mode end to end: health, keys, Origin, method, notifications, tools, 
     const base = await s.ready;
     const h = await (await fetch(`${base}/health`)).json();
     assert.equal(h.mode, "local-http");
-    assert.equal(JSON.stringify(h).includes("me"), false, "health tells nothing about the account");
+    assert.equal(JSON.stringify(h).includes("zq-owner-7731"), false, "health tells nothing about the account");
 
     let r = await post(base, rpc("tools/list"));
     assert.equal(r.status, 401);
