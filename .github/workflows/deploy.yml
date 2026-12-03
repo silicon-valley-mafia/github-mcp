@@ -65,20 +65,20 @@ jobs:
           echo "All 5 secrets present."
       - name: "Cloudflare token check"
         run: |
-          r=$(curl -sS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          r=$(curl -sS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" --oauth2-bearer "$CLOUDFLARE_API_TOKEN")
           if [ "$(echo "$r" | jq -r '.success')" != "true" ]; then
-            r=$(curl -sS "https://api.cloudflare.com/client/v4/user/tokens/verify" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+            r=$(curl -sS "https://api.cloudflare.com/client/v4/user/tokens/verify" --oauth2-bearer "$CLOUDFLARE_API_TOKEN")
           fi
           echo "token verify: success=$(echo "$r" | jq -r '.success') status=$(echo "$r" | jq -r '.result.status // empty') errors=$(echo "$r" | jq -c '[.errors[]?.message]')"
           [ "$(echo "$r" | jq -r '.success')" = "true" ] || exit 1
       - name: "KV namespace (find or create custom-github-mcp-state)"
         run: |
           api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
-          list=$(curl -sS "$api?per_page=100" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          list=$(curl -sS "$api?per_page=100" --oauth2-bearer "$CLOUDFLARE_API_TOKEN")
           [ "$(echo "$list" | jq -r '.success')" = "true" ] || { echo "KV list failed: $(echo "$list" | jq -c '[.errors[]?.message]')"; exit 1; }
           id=$(echo "$list" | jq -r '.result[] | select(.title=="custom-github-mcp-state") | .id' | head -1)
           if [ -z "$id" ]; then
-            made=$(curl -sS -X POST "$api" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data '{"title":"custom-github-mcp-state"}')
+            made=$(curl -sS -X POST "$api" --oauth2-bearer "$CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data '{"title":"custom-github-mcp-state"}')
             id=$(echo "$made" | jq -r '.result.id // empty')
             [ -n "$id" ] || { echo "KV create failed: $(echo "$made" | jq -c '[.errors[]?.message]')"; exit 1; }
             echo "created KV namespace"
@@ -87,6 +87,21 @@ jobs:
           fi
           sed -i "s/__KV_ID__/$id/" worker/wrangler.toml
           grep -q "__KV_ID__" worker/wrangler.toml && exit 1 || true
+      - name: "Workers VPC bindings (#104: runner on a named tunnel)"
+        run: |
+          # Bindings RUNNER_VPC / RUNNER_VPC_H for the VPC Services that scripts/cf-vpc.sh made (vpc-probe.yml runs it).
+          # Looked up on every deploy, so RUNNER_TUNNEL can be switched later without a redeploy. None found, or a token
+          # without the Part G permissions = no bindings: runners then use Quick Tunnels only (RUNNER_TUNNEL=auto falls back).
+          out=$(bash scripts/cf-vpc.sh lookup 2> vpc.err) || { echo "::notice title=VPC bindings::lookup failed, deploying without them: $(tr '\n' ' ' < vpc.err | cut -c1-200)"; exit 0; }
+          n=0
+          while read -r slot t s; do
+            [ "$s" = - ] && continue
+            echo "::add-mask::$s"
+            b=$([ "$slot" = h ] && echo RUNNER_VPC_H || echo RUNNER_VPC)
+            printf '\n[[vpc_services]]\nbinding = "%s"\nservice_id = "%s"\n' "$b" "$s" >> worker/wrangler.toml
+            n=$((n + 1))
+          done <<< "$out"
+          echo "Workers VPC bindings added: $n"
       - name: "Deploy Worker"
         working-directory: worker
         env:
