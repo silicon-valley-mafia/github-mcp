@@ -12,8 +12,9 @@ const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
 // Fake GitHub: releases (list incl. drafts, by id, by tag), assets, raw contents, uploads.github.com.
 function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "https://r/v1" }, { id: 12, tag_name: "v2-draft", draft: true, html_url: "https://r/v2" }],
-  assets = { 11: [], 12: [] }, files = {}, storedSize = null, many = 0 } = {}) {
-  const calls = [];
+  assets = { 11: [], 12: [] }, files = {}, storedSize = null, many = 0, hiddenLists = 0, tagStatus = 0 } = {}) {
+  const calls = [], sleeps = [];
+  let lists = 0;
   const gh = async (method, url, body, opts = {}) => {
     calls.push({ method, url, opts });
     let m;
@@ -31,11 +32,12 @@ function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "ht
     if ((m = url.match(/\/releases\/(\d+)\/assets\?/))) return { status: 200, data: assets[m[1]] || [] };
     if ((m = url.match(/\/releases\?per_page=100&page=(\d+)$/))) {
       const filler = Array.from({ length: many }, (_, i) => ({ id: 5000 + i, tag_name: `old-${i}` }));
-      const all = [...filler, ...releases];
+      // hiddenLists: the first N list calls don't show the releases yet (a release created a moment ago)
+      const all = [...filler, ...(lists++ < hiddenLists ? [] : releases)];
       const p = Number(m[1]);
       return { status: 200, data: all.slice((p - 1) * 100, p * 100) };
     }
-    if ((m = url.match(/\/releases\/tags\/(.+)$/))) { const r = releases.find((x) => x.tag_name === decodeURIComponent(m[1]) && !x.draft); if (!r) throw err(404); return { status: 200, data: r }; }
+    if ((m = url.match(/\/releases\/tags\/(.+)$/))) { if (tagStatus) throw err(tagStatus, "boom"); const r = releases.find((x) => x.tag_name === decodeURIComponent(m[1]) && !x.draft); if (!r) throw err(404); return { status: 200, data: r }; }
     if ((m = url.match(/\/releases\/(\d+)$/))) { const r = releases.find((x) => String(x.id) === m[1]); if (!r) throw err(404); return { status: 200, data: r }; }
     if ((m = url.match(/\/contents\/([^?]+)(\?ref=(.*))?$/))) {
       const key = decodeURIComponent(m[1]) + (m[3] ? `@${decodeURIComponent(m[3])}` : "");
@@ -44,8 +46,8 @@ function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "ht
     }
     throw new Error("unexpected " + method + " " + url);
   };
-  const t = makeReleaseTools({ gh, fetchImpl: async () => { throw new Error("no network in tests"); } });
-  return { call: t.tools.upload_release_asset, stats: t.stats, calls, assets };
+  const t = makeReleaseTools({ gh, fetchImpl: async () => { throw new Error("no network in tests"); }, sleep: async (ms) => { sleeps.push(ms); } });
+  return { call: t.tools.upload_release_asset, stats: t.stats, calls, assets, sleeps };
 }
 const uploads = (r) => r.calls.filter((c) => c.url.startsWith("https://uploads.github.com/"));
 
@@ -96,9 +98,26 @@ test("tag lookup pages through up to 3 list pages, then falls back to /releases/
 test("missing release: clear error with the github_api call to create it; nothing uploaded", async () => {
   const r = rig();
   await assert.rejects(r.call({ owner: O, repo: R, tag: "v9", name: "a", content_base64: b64("x") }), /no release with tag "v9".*POST \/repos\/zq-owner-7731\/r\/releases/);
-  assert.equal(r.calls.filter((c) => /\/releases\?per_page/.test(c.url)).length, 1, "a short page is the last one: no extra list calls");
+  // a short page is the last one: one list call per attempt; 3 attempts (2 pauses) before giving up
+  assert.equal(r.calls.filter((c) => /\/releases\?per_page/.test(c.url)).length, 3);
+  assert.deepEqual(r.sleeps, [1500, 3000]);
   await assert.rejects(r.call({ owner: O, repo: R, release_id: 77, name: "a", content_base64: b64("x") }), /release id 77 not found/);
   assert.equal(uploads(r).length, 0);
+});
+
+test("a release created a moment ago (missing from the first list) is found on the next look", async () => {
+  const r = rig({ hiddenLists: 1 });
+  const out = await r.call({ owner: O, repo: R, tag: "v2-draft", name: "a.txt", content_base64: b64("hi") });
+  assert.equal(out.uploaded, true);
+  assert.equal(out.release.id, 12);
+  assert.deepEqual(r.sleeps, [1500], "one pause, then found");
+  const r2 = rig();
+  await r2.call({ owner: O, repo: R, tag: "v1", name: "a.txt", content_base64: b64("hi") });
+  assert.deepEqual(r2.sleeps, [], "found at once: no pause");
+  // only "not found" is retried; any other error is reported at once
+  const r3 = rig({ tagStatus: 502 });
+  await assert.rejects(r3.call({ owner: O, repo: R, tag: "v9", name: "a", content_base64: b64("x") }), /502/);
+  assert.deepEqual(r3.sleeps, []);
 });
 
 test("release_id path; from_path copies a repo file (name defaults to its file name, from_ref used)", async () => {
