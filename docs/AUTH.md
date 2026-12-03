@@ -63,7 +63,7 @@ Permissions you raised belong to that one sign-in: if an app connects again, rai
 hash; confidential clients (registered with `client_secret_post` / `client_secret_basic`) must send their secret.
 
 **Cost:** registrations write nothing (the client id is signed, not stored). Each sign-in writes 2 KV entries, each
-refresh 1, each revoke 1; the 6-hourly cleanup writes at most 2 (only when something changed). KV free plan: 1,000 writes per day.
+refresh 1, each revoke 1; the cleanup runs every 6 hours and writes 1 (its time stamp) plus 1 only when it removes something. KV free plan: 1,000 writes per day.
 
 | Address | What |
 |---|---|
