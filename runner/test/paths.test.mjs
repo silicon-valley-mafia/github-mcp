@@ -49,7 +49,15 @@ test("audit sink: off wins even with a log repo; file uses AUDIT_FILE_DIR or <da
   assert.equal(auditSink({ AUDIT_SINK: "OFF " }, LINUX).mode, "off");
   assert.deepEqual(auditSink({ AUDIT_SINK: "file" }, LINUX), { mode: "file", dir: "/home/u/.local/state/github-mcp/audit", warning: null });
   assert.equal(auditSink({ AUDIT_SINK: "file", AUDIT_FILE_DIR: "/var/log/mcp" }, LINUX).dir, "/var/log/mcp");
-  assert.equal(auditSink({ AUDIT_SINK: "file", MCP_DATA_DIR: "/d" }, LINUX).dir, path.join("/d", "audit"));
+  assert.equal(auditSink({ AUDIT_SINK: "file", MCP_DATA_DIR: "/d" }, LINUX).dir, "/d/audit");
+});
+
+// Found by the Windows leg of local-mode.yml (#82 step 2): the audit folder must be joined with the target platform's
+// separators, not the host's, so the result is the same on every machine.
+test("audit sink: file folder uses the platform's own separators whatever the host is", () => {
+  assert.equal(auditSink({ AUDIT_SINK: "file", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }, WIN).dir, "C:\\Users\\u\\AppData\\Local\\github-mcp\\audit");
+  assert.equal(auditSink({ AUDIT_SINK: "file" }, MAC).dir, "/Users/u/Library/Application Support/github-mcp/audit");
+  assert.equal(auditSink({ AUDIT_SINK: "file", MCP_DATA_DIR: "D:\\mcp" }, WIN).dir, "D:\\mcp\\audit");
 });
 
 test("audit sink: bad values fall back to off WITH a warning (never a crash, never a silent repo write)", () => {
