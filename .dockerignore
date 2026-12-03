@@ -1,0 +1,10 @@
+# Only runner/ and worker/src are needed in the image (see Dockerfile).
+.git
+.github
+docs
+scripts
+**/test
+**/node_modules
+*.md
+llms.txt
+worker/wrangler.toml
