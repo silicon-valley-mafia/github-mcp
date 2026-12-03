@@ -315,8 +315,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           if (buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
           fs.writeFileSync(full, buf);
         } else if (!fs.existsSync(full)) refuse(`git_session_write: ${f.path} does not exist (executable alone needs an existing file)`);
-        if (f.executable !== undefined) fs.chmodSync(full, f.executable ? 0o755 : 0o644);
-        done.push({ path: f.path, bytes: fs.statSync(full).size, executable: !!(fs.statSync(full).mode & 0o100) });
+        let indexed = false;
+        if (f.executable !== undefined) {
+          fs.chmodSync(full, f.executable ? 0o755 : 0o644);
+          // Windows (local mode #82): the file system has no exec bit, so chmod is ignored and `git add` would record
+          // 100644. Then record the mode in git's index instead (stages this file; a later `add -A` keeps the mode).
+          if (!!(fs.statSync(full).mode & 0o100) !== !!f.executable) {
+            const r = await git(s, ["update-index", "--add", `--chmod=${f.executable ? "+" : "-"}x`, "--", f.path]);
+            if (r.code !== 0) refuse(`git_session_write: ${f.path}: could not record the executable bit (${(r.stderr || r.stdout).trim().slice(0, 200)})`);
+            indexed = true;
+          }
+        }
+        const st = fs.statSync(full);
+        done.push({ path: f.path, bytes: st.size, executable: indexed ? !!f.executable : !!(st.mode & 0o100), ...(indexed ? { mode_set_in_index: true } : {}) });
       }
       return { session_id: s.id, written: done, size_mb: checkSize(s), next: "git_run [\"add\",\"-A\"] then [\"commit\",\"-m\",\"...\"]" };
     });
