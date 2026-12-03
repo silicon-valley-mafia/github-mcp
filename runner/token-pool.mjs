@@ -30,10 +30,40 @@ export const isRateLimited = (status, headers, text) =>
   (status === 403 || status === 429) && (String(headerOf(headers, "x-ratelimit-remaining")) === "0" || /rate limit/i.test(String(text || "")));
 function headerOf(h, k) { if (!h) return null; return typeof h.get === "function" ? h.get(k) : (h[k] ?? h[k.toLowerCase()] ?? null); }
 
+// Token expiry reminder. GitHub adds "github-authentication-token-expiration" (e.g. "2026-03-01 12:00:00 UTC" or
+// "2026-03-01 12:00:00 +0100") to every reply for a token that expires; no header = the token never expires.
+// server_info.tokens shows token_expires_at (ISO / "never" / null = not checked yet), days_left and expiry_warning
+// (true when days_left <= TOKEN_EXPIRY_WARN_DAYS, default 14; 0..365).
+export const TOKEN_EXPIRY_HEADER = "github-authentication-token-expiration";
+export function parseTokenExpiry(v) {
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*(UTC|Z|[+-]\d{2}:?\d{2})?$/.exec(String(v ?? "").trim());
+  if (!m) return NaN;
+  let z = m[3] || "Z";
+  if (z === "UTC") z = "Z"; else if (/^[+-]\d{4}$/.test(z)) z = z.slice(0, 3) + ":" + z.slice(3);
+  return Date.parse(m[1] + "T" + m[2] + z);
+}
+export function expiryWarnDays(env = process.env) {
+  const s = String(env.TOKEN_EXPIRY_WARN_DAYS ?? "").trim();
+  const n = s === "" ? NaN : Number(s);
+  return Number.isInteger(n) && n >= 0 && n <= 365 ? n : 14;
+}
+export function expiryInfo(at, nowMs, warnDays) {
+  if (at === "never") return { token_expires_at: "never", days_left: null, expiry_warning: false };
+  if (typeof at !== "number" || !Number.isFinite(at)) return { token_expires_at: null, days_left: null, expiry_warning: false };
+  const days = Math.floor((at - nowMs) / 86400000);
+  return { token_expires_at: new Date(at).toISOString(), days_left: days, expiry_warning: days <= warnDays };
+}
+// What a reply says about the token's expiry: a time (ms), "never" (successful reply without the header), or null.
+export function expiryFromReply(status, headers) {
+  const v = headerOf(headers, TOKEN_EXPIRY_HEADER);
+  if (v) { const t = parseTokenExpiry(v); return Number.isFinite(t) ? t : null; }
+  return status >= 200 && status < 300 ? "never" : null;
+}
+
 export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
   fetchImpl = fetch, now = () => Date.now(), log = () => {} } = {}) {
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
-    login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0 });
+    login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
   const sources = [src("primary", "pat", primary)];
   if (reservePat) sources.push(src("reserve_pat", "pat", reservePat));
   if (appId || appKey) {
@@ -53,6 +83,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (!s) return false;
     const rem = headerOf(headers, "x-ratelimit-remaining"), lim = headerOf(headers, "x-ratelimit-limit"), rst = headerOf(headers, "x-ratelimit-reset");
     const res = String(headerOf(headers, "x-ratelimit-resource") || "core");
+    if (s.kind === "pat") { const ex = headerOf(headers, TOKEN_EXPIRY_HEADER); if (ex) { const t = parseTokenExpiry(ex); if (Number.isFinite(t)) s.patExpiry = t; } }
     if (rem !== null && rem !== undefined && res === "core") {
       s.remaining = Number(rem); if (lim) s.limit = Number(lim); if (rst) s.resetAt = Number(rst) * 1000;
     }
@@ -121,12 +152,12 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         const r = await fetchImpl(API + "/user", { headers: { authorization: "Bearer " + tok, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp" } });
         if (r.status !== 200) return null;
         const d = await r.json().catch(() => null);
-        return d && d.login ? String(d.login) : null;
+        return d && d.login ? { login: String(d.login), exp: expiryFromReply(r.status, r.headers) } : null;
       };
-      try { sources[0].login = await who(sources[0].token); } catch {}
+      try { const w = await who(sources[0].token); if (w) { sources[0].login = w.login; sources[0].patExpiry = w.exp; } } catch {}
       const rp = byName("reserve_pat");
       if (rp) {
-        try { rp.login = await who(rp.token); } catch {}
+        try { const w = await who(rp.token); if (w) { rp.login = w.login; rp.patExpiry = w.exp; } } catch {}
         if (!rp.login) { rp.enabled = false; rp.reason = "GitHub did not accept this token"; }
         else if (sources[0].login && rp.login.toLowerCase() === sources[0].login.toLowerCase()) {
           rp.enabled = false;
@@ -164,13 +195,15 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       }
     },
     stats() {
-      const sa = switchAt(), t = now();
+      const sa = switchAt(), t = now(), wd = expiryWarnDays(env);
+      const ex = (s) => (s.kind === "pat" && s.enabled ? expiryInfo(s.patExpiry, t, wd) : null);
       return {
         active, switch_at: sa < 0 ? "off" : sa, has_reserve: pool.hasReserve(), ...stats,
+        expiry_warn_days: wd, expiry_warning: sources.some((s) => { const e = ex(s); return !!(e && e.expiry_warning); }),
         sources: sources.map((s) => ({ name: s.name, kind: s.kind, enabled: s.enabled, reason: s.reason, account: s.login,
           remaining: s.remaining, limit: s.limit, reset_at: s.resetAt ? new Date(s.resetAt).toISOString() : null,
           exhausted_until: s.exhaustedUntil > t ? new Date(s.exhaustedUntil).toISOString() : null,
-          ...(s.kind === "app" ? { token_expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null } : {}) })),
+          ...(s.kind === "app" ? { token_expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null } : (ex(s) || {})) })),
       };
     },
   };

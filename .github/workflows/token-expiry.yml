@@ -1,0 +1,37 @@
+name: "custom GitHub MCP - token expiry reminder"
+# Weekly (Monday 03:30 UTC = 09:00 IST) and by hand: asks GitHub when each GitHub token of this deployment expires
+# (MCP_GH_PAT, MCP_GH_PAT_B, AUDIT_LOG_TOKEN, CONFIG_TOKEN - whichever are set; GitHub reports it in a reply header,
+# none = never expires) plus dates entered by hand in the repository variable TOKEN_EXPIRY_DATES ("NAME YYYY-MM-DD"
+# per line, for tokens GitHub cannot report such as CLOUDFLARE_API_TOKEN). The run FAILS when a token expires within
+# TOKEN_EXPIRY_WARN_DAYS (variable, default 14), has expired, or is refused - GitHub then e-mails the owner.
+# Token values are never printed. Tokens without an expiry simply show "never expires".
+on:
+  schedule:
+    - cron: "30 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-token-expiry
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: custom-github-mcp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+      - name: "Check token expiry"
+        env:
+          MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+          MCP_GH_PAT_B: ${{ secrets.MCP_GH_PAT_B }}
+          AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
+          CONFIG_TOKEN: ${{ secrets.CONFIG_TOKEN }}
+          TOKEN_EXPIRY_DATES: ${{ vars.TOKEN_EXPIRY_DATES }}
+          TOKEN_EXPIRY_WARN_DAYS: ${{ vars.TOKEN_EXPIRY_WARN_DAYS }}
+        run: node scripts/token-expiry-check.mjs
