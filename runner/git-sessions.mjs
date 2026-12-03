@@ -22,7 +22,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { scratchRoot } from "./paths.mjs";
+import { scratchRoot, childEnvBase } from "./paths.mjs";
 
 export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
@@ -184,7 +184,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   function baseEnv(home) {
     const basic = basicOf(tokNow());
     const e = {
-      PATH: env.PATH || "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8",
+      ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
       GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
       GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "0",
@@ -200,7 +200,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   let lfsPre = null;
   async function lfsArgs() {
     if (lfsPre === null) {
-      const v = await exec(["lfs", "version"], { cwd: root, env: { PATH: env.PATH || "/usr/bin:/bin", HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
+      const v = await exec(["lfs", "version"], { cwd: root, env: { ...childEnvBase(env), HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
       lfsPre = v.code === 0 ? ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.smudge=git-lfs smudge -- %f",
         "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"] : [];
     }
