@@ -93,5 +93,7 @@ Each line has `"conn": "local"`.
 ## Tested on
 
 Every change to `runner/` runs [`.github/workflows/local-mode.yml`](../.github/workflows/local-mode.yml) on Linux,
-macOS and Windows with Node 20 and 22: the local-mode tests, a start-up smoke test, and a check that git accepts the
-runner's isolation settings (`GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath=/dev/null`) on that system.
+macOS and Windows with Node 20 and 22: the whole test suite (including the real-git tests), a start-up smoke test, and
+a check that git accepts the runner's isolation settings (`GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath=/dev/null`) on
+that system. On Windows, `git_session_write` with `executable: true` records the mode in git's index (the Windows file
+system has no executable bit), so scripts keep mode 100755 on GitHub.
