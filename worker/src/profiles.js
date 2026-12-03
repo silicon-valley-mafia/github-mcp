@@ -14,6 +14,7 @@ const EXPLICIT = {
   download_folder: "read", // save_to is upgraded to write by effectOf()
   server_info: "read", wake_runner: "read",
   wait_for_checks: "read", // waits for CI + reads failed-job logs (runner/ci-tools.mjs)
+  read_pull_requests: "read", // many PRs in one call (runner/pr-tools.mjs)
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",

@@ -13,6 +13,7 @@ import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
 import { CI_TOOLS, makeCiTools } from "./ci-tools.mjs";
+import { PR_TOOLS, makePrTools } from "./pr-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
 import { uploadDir, scratchRoot } from "./paths.mjs";
@@ -34,7 +35,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.23.3";
+export const SERVER_VERSION = "0.24.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -89,7 +90,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -217,6 +218,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   const ciT = makeCiTools({ gh });
   Object.assign(tools, ciT.tools);
+  // read_pull_requests (research #83 item 22): many PRs of one repo in one call, per-item errors.
+  const prT = makePrTools({ gh });
+  Object.assign(tools, prT.tools);
   // github_api (TODO-6 #94a): any REST / GraphQL call, judged per call by the Worker and guarded here.
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
@@ -250,6 +254,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
     wait_for_checks: ciT.stats(),
+    read_pull_requests: prT.stats(),
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },

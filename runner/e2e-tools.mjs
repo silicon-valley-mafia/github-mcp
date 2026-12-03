@@ -221,6 +221,18 @@ async function main() {
       ok(r.counts.total >= 1 && r.counts.pending >= 1 && r.checks.some((c) => c.kind === "check_run" && c.status !== "completed"), `own run not seen: ${JSON.stringify(r.counts)}`);
       return `${r.counts.total} checks, ${r.counts.pending} running`;
     }, { label: "wait_for_checks (own commit)" });
+    // Read-only: PR #1 of this repository + a number that can't exist -> one item, one per-item error.
+    await t("read_pull_requests (this repository, read-only)", async () => {
+      const [ow, rp] = process.env.GITHUB_REPOSITORY.split("/");
+      const r = await call("read_pull_requests", { owner: ow, repo: rp, numbers: [1, 999999], include: ["files", "reviews", "checks"], body_chars: 50 });
+      const [a, b] = r.pull_requests || [];
+      ok(r.requested === 2 && r.read === 1 && r.failed === 1, `totals: ${JSON.stringify({ requested: r.requested, read: r.read, failed: r.failed })}`);
+      ok(a && a.number === 1 && typeof a.title === "string" && /^[0-9a-f]{40}$/.test(a.head.sha) && Array.isArray(a.files) && Array.isArray(a.reviews), "PR #1 facts/files/reviews missing");
+      ok(a.checks || a.checks_error, "PR #1 has neither checks nor checks_error");
+      ok(b && b.number === 999999 && /not found/.test(b.error), `bad number not reported: ${JSON.stringify(b)}`);
+      ok(!a.body || a.body.length <= 50, "body not trimmed");
+      return `PR #1 ${a.state}${a.merged ? " (merged)" : ""}, ${a.files.length} files; #999999 -> error`;
+    }, { label: "read_pull_requests" });
   }
   await t("concat_parts", async () => {
     const p1 = crypto.randomBytes(500), p2 = crypto.randomBytes(700);

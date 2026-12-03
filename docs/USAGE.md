@@ -498,6 +498,33 @@ the older commit statuses.
 - Cost: about 2 GitHub API calls per look (more with over 100 check runs), plus 2 per failed job read.
 - Read-only. It isn't listed directly by default; call it through `github` (as above) or add it to `LISTED_TOOLS`.
 
+## Many pull requests in one call — `read_pull_requests` (runner 0.24.0)
+
+Reads up to 30 pull requests of one repository in one call, instead of one `pull_request_read` per PR. Each item
+keeps only the facts an agent usually needs (GitHub's full PR object is about 25 KB, mostly repository copies).
+
+```json
+{"tool": "read_pull_requests", "arguments": {"owner": "OWNER", "repo": "REPO", "numbers": [12, 15, 18], "include": ["checks"]}}
+```
+
+- `numbers`: 1–30 PR numbers, no repeats (numeric strings like `"12"` are accepted). Items come back in the same order.
+- Each item: `number`, `title`, `state`, `draft`, `merged`, `mergeable`, `mergeable_state`, `author`,
+  `head` (`ref`, `sha`, `repo`), `base.ref`, `labels`, `additions`, `deletions`, `changed_files`, `commits`,
+  `comments`, `review_comments`, `created_at`, `updated_at`, `closed_at`, `merged_at`, `merged_by`, `url`, and `body`
+  cut to `body_chars` (0–5000, default 300; `0` = no body; `body_truncated` = characters cut).
+- `include` (any of):
+
+  | value | adds | extra GitHub calls per PR |
+  |---|---|---|
+  | `files` | `files`: path, status, additions, deletions (+ `previous_path` for renames); max 100, `files_truncated` = how many more | 1 |
+  | `reviews` | `reviews`: the latest review of each reviewer (a later comment doesn't hide an approval or change request), `requested_reviewers` (teams as `team:<slug>`) | 1 |
+  | `checks` | `checks`: `state` + `counts` like `wait_for_checks` (no waiting) and the names of failed checks | 2 |
+
+- A PR that can't be read comes back as `{number, error}` (e.g. "pull request #99 not found"); the others are still
+  returned. Totals: `requested`, `read`, `failed`. A failing extra part is reported on the item (`files_error`,
+  `reviews_error`, `checks_error`); a 403 on one kind of check is a `checks.warnings` entry, as in `wait_for_checks`.
+- Reads at most 5 PRs at a time. Read-only; reach it through `github` or add it to `LISTED_TOOLS`.
+
 ## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
 
 Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"profiles - snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
