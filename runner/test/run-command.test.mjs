@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCommandConfig, programKey, resolveCwd, makeRunCommand, RUN_COMMAND_TOOL } from "../run-command.mjs";
-import { auditEventFor } from "../local-core.mjs";
+import { auditEventFor, flushStream } from "../local-core.mjs";
+import { Writable } from "node:stream";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL = path.join(HERE, "..", "local.mjs");
@@ -173,4 +174,33 @@ test("local.mjs end to end: listed only when on; runs; server_info shows the set
   assert.ok(!m2.get(1).result.tools.some((t) => t.name === "run_command"), "not listed when off");
   assert.equal(m2.get(2).result.isError, true);
   assert.equal(JSON.parse(m2.get(3).result.content[0].text).run_command.enabled, false);
+});
+
+test("cwd is reported relative to the REAL folder (macOS: /var -> /private/var); a linked root still works", async (t) => {
+  const real = tmp();
+  fs.mkdirSync(path.join(real, "proj"));
+  const link = path.join(tmp(), "link");
+  try { fs.symlinkSync(real, link, "junction"); } catch { t.skip("no symlinks here"); return; }
+  const w = resolveCwd(link, "proj");
+  assert.equal(w.rel, "proj");
+  assert.equal(resolveCwd(link, "").rel, ".");
+  const rc = makeRunCommand({ env: ON(link), cwd: link });
+  const r = await rc.tools.run_command({ command: NODE, args: ["-e", "1"], cwd: "proj" });
+  assert.equal(r.cwd, "proj");
+  const r2 = await rc.tools.run_command({ command: NODE, args: ["-e", "1"] });
+  assert.equal(r2.cwd, ".");
+});
+
+test("flushStream waits for a slow stream before exit; gone stream / timeout never hang", async () => {
+  const got = [];
+  const slow = new Writable({ highWaterMark: 1, write(c, _e, cb) { setTimeout(() => { got.push(String(c)); cb(); }, 30); } });
+  slow.write("a"); slow.write("b"); slow.write("c");
+  assert.equal(await flushStream(slow, 2000), "flushed");
+  assert.equal(got.join(""), "abc", "everything written before is out");
+  const stuck = new Writable({ write() {} });
+  stuck.write("x");
+  assert.equal(await flushStream(stuck, 50), "timeout");
+  const ended = new Writable({ write(_c, _e, cb) { cb(); } }); ended.end();
+  assert.equal(await flushStream(ended, 50), "gone");
+  assert.equal(await flushStream(null, 50), "gone");
 });
