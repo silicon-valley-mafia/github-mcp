@@ -26,7 +26,7 @@ export const CI_TOOLS = [
       "finish, then return one state: success / failure / failing (a check failed, others still running) / pending / " +
       "no_checks, a count per state and each check " +
       "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
-      "lines and the last lines of the job log. Waits at most timeout_s (default 45, max 90; 0 = report now); if " +
+      "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90; 0 = report now); if " +
       "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
       "soon as one check fails. Read-only.",
     inputSchema: {
@@ -84,16 +84,29 @@ export function verdict(checks) {
 }
 
 // Job log -> { error_lines, tail }: timestamps + ANSI removed, GitHub's ##[group] markers dropped.
+// The failure is where the job STOPPED, not the end of the log (the end is "Post job cleanup" of the later steps), so
+// both lists only look at the log up to the first "##[error]" line (inclusive), else up to "Post job cleanup.".
+// Error lines = lines that state a failure (GitHub ##[error], test-runner ✖ / not ok / FAIL, "<Something>Error:",
+// npm ERR!, "error TS1234:", Traceback, panic:), never passing-test lines or "# fail 0" summaries; duplicates once.
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ?/;
-const ERR_RE = /##\[error\]|\berror\b|\bfailed\b|\bfail\b|not ok\b|assert|exception|traceback|panic|✖|✗/i;
+const ERR_RE = /^##\[error\]|^\s*[✖✗×]\s|^\s*not ok\b|^\s*(FAIL|FAILED|ERROR)\b|\b\w*(Error|Exception)\b( \[[A-Z_]+\])?:|npm ERR!|\berror(\s+[A-Z]+\d+)?:|^Traceback \(|^\s*panic:|^\s*E\s{2,}/;
+const OK_RE = /^\s*(✔|ok \d|# (pass|fail|tests|suites|skipped|todo|cancelled|duration_ms|Subtest)\b)/;
 export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.replace(TS_RE, "").replace(ANSI_RE, "").replace(/\s+$/, ""))
     .filter((l) => l && !/^##\[(group|endgroup)\]/.test(l));
+  let end = lines.findIndex((l) => l.startsWith("##[error]"));
+  if (end >= 0) end += 1;
+  else { end = lines.findIndex((l) => l === "Post job cleanup."); if (end < 0) end = lines.length; }
   const cut = (l) => (l.length > CI_LIMITS.lineMax ? l.slice(0, CI_LIMITS.lineMax) + " ..." : l);
   const errs = [];
-  for (const l of lines) if (ERR_RE.test(l) && errs.length < CI_LIMITS.errorLinesMax) errs.push(cut(l.replace(/^##\[error\]/, "")));
-  return { error_lines: errs, tail: tailLines > 0 ? lines.slice(-tailLines).map(cut) : [], log_lines_total: lines.length };
+  for (const l of lines.slice(0, end)) {
+    if (OK_RE.test(l) || !ERR_RE.test(l)) continue;
+    const x = cut(l.replace(/^##\[error\]/, ""));
+    if (!errs.includes(x)) errs.push(x);
+  }
+  // The LAST ones: the lines nearest to where the job stopped.
+  return { error_lines: errs.slice(-CI_LIMITS.errorLinesMax), tail: tailLines > 0 ? lines.slice(Math.max(0, end - tailLines), end).map(cut) : [], log_lines_total: lines.length };
 }
 
 export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() }) {
