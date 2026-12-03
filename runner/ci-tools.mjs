@@ -40,6 +40,7 @@ export const CI_TOOLS = [
         poll_s: { type: "integer", description: "Seconds between looks (5-30, default 10)" },
         fail_fast: { type: "boolean", description: "Return as soon as one check fails (default true)" },
         names: { type: "array", items: { type: "string" }, description: "Only checks whose name contains one of these texts (case-insensitive)" },
+        ignore: { type: "array", items: { type: "string" }, description: "Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job" },
         log_lines: { type: "integer", description: "Last log lines per failed Actions job (0-200, default 40; 0 = no logs)" },
         max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
       },
@@ -133,7 +134,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
   // A fine-grained token reads check runs / statuses of PRIVATE repositories only with "Checks: read" / "Commit
   // statuses: read" (public repositories need neither). A 403 on one kind is reported as a warning and the other kind is
   // still used; only when both are refused does the call fail.
-  async function look(a, sha, names) {
+  async function look(a, sha, names, ignore = []) {
     const runs = [], warnings = [];
     let refused = 0;
     try {
@@ -156,6 +157,8 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     if (refused === 2) throw new Error(`this token can read neither the check runs nor the commit statuses of ${a.owner}/${a.repo}: give it "Checks: read" and "Commit statuses: read"`);
     let checks = normalise(runs, st.statuses || []);
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
+    // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test").
+    if (ignore.length) checks = checks.filter((c) => !ignore.includes(String(c.name || "").toLowerCase()));
     return { checks, warnings };
   }
 
@@ -192,12 +195,14 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const maxJobs = clamp(a.max_failed_jobs, 0, CI_LIMITS.jobsMax, CI_LIMITS.jobsDefault);
         if (a.names !== undefined && (!Array.isArray(a.names) || a.names.some((n) => typeof n !== "string" || !n))) throw new Error("names must be a list of non-empty texts");
         const names = (a.names || []).map((n) => n.toLowerCase());
+        if (a.ignore !== undefined && (!Array.isArray(a.ignore) || a.ignore.some((n) => typeof n !== "string" || !n))) throw new Error("ignore must be a list of non-empty check names");
+        const ignore = (a.ignore || []).map((n) => n.toLowerCase());
         const target = await resolve(a);
         const t0 = now();
         const deadline = t0 + timeout * 1000;
         let polls = 0, checks, v, warnings;
         for (;;) {
-          ({ checks, warnings } = await look(a, target.sha, names));
+          ({ checks, warnings } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
           const done = v.state === "success" || v.state === "failure" || (failFast && v.state === "failing");
@@ -223,7 +228,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
-          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = a[k];
+          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = a[k];
           if (v.state === "failing") next.fail_fast = false;
           res.next = next;
           res.note = v.state === "no_checks"
