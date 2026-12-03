@@ -144,6 +144,10 @@ export function projectReply(data, paths) {
   if (!paths) return data;
   const l = listOf(data);
   if (!l) return pick(data, paths);
+  // One object with one array property is either a list wrapper ({total_count, items}) or a single object that
+  // happens to carry one list (a release and its assets). When every path names one of the object's own keys, the
+  // object is meant: project it (seen live 2026-12-03: fields ["id","tag_name"] on a new release came back whole).
+  if (l.key !== null && paths.every((x) => Object.hasOwn(data, x.split(".")[0]))) return pick(data, paths);
   const items = l.items.map((it) => pick(it, paths));
   return l.key === null ? items : { ...data, [l.key]: items };
 }
