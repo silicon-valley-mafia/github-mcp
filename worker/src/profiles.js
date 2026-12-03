@@ -13,6 +13,7 @@ const EXPLICIT = {
   read_file_any_size: "read", list_files: "read", read_blob: "read", grep_repo: "read", read_file_padded: "read",
   download_folder: "read", // save_to is upgraded to write by effectOf()
   server_info: "read", wake_runner: "read",
+  wait_for_checks: "read", // waits for CI + reads failed-job logs (runner/ci-tools.mjs)
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
