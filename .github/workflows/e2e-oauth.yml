@@ -1,8 +1,8 @@
 name: "custom GitHub MCP - OAuth sign-in check"
 # Live check of the Worker's OAuth sign-in for chat apps (#76 A1, docs/AUTH.md): challenge, metadata, registration,
 # approval with the master password, tokens, /mcp, refresh, revoke. Needs the variable OAUTH=on (then "Worker
-# settings"). Never writes to GitHub; prints no token, password or Worker address. Leaves one revoked connection
-# "OAuth: e2e-oauth probe" on the admin page.
+# settings"). Never writes to GitHub; prints no token, password or Worker address. Its final revoke also removes the
+# probe's connection "OAuth: e2e-oauth probe" from the admin page (Worker 0.9.1+), so runs leave nothing behind.
 on:
   workflow_dispatch:
 permissions:
