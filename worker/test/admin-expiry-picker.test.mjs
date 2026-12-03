@@ -96,10 +96,6 @@ test("the value the page sends is accepted by the API and shown back", async () 
   const { r } = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
   const cookie = (r.headers.get("set-cookie") || "").split(";")[0];
   const id = await keyId(KEY);
-  const h = withTZ("Asia/Kolkata", () => helpers("\n" + ("const isoToLocal=" + (/const isoToLocal=(.*)\n/.exec("x") ? "" : ""))));
-  void h;
-  const sent = withTZ("Asia/Kolkata", async () => null);
-  void sent;
   const html = await pageHtml();
   const value = withTZ("Asia/Kolkata", () => helpers(html).localToIso("2099-01-31T18:45"));
   assert.equal(value, "2099-01-31T13:15:00.000Z");
