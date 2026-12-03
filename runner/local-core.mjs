@@ -30,6 +30,8 @@ export function auditEventFor(msg, now = new Date()) {
   if (s(a.owner) && s(a.repo)) ev.repo = `${a.owner}/${a.repo}`;
   if (s(a.branch) || s(a.ref)) ev.branch = s(a.branch) || s(a.ref);
   if (s(a.path)) ev.path = a.path;
+  // run_command (#85): which program in which folder - the program NAME only, never its arguments or input.
+  if (name === "run_command") ev.path = `${s(a.cwd) || "."} $ ${String(a.command || "").split(/[\\/]/).pop()}`;
   return ev;
 }
 
