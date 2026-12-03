@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeGithubApi, guard, GITHUB_API_TOOL, GLOBAL_WRITES } from "../github-api.mjs";
+import { makeGithubApi, guard, GITHUB_API_TOOL, GLOBAL_WRITES, pick, projectReply, parseApiFields } from "../github-api.mjs";
 import { parseApiCall } from "../../worker/src/profiles.js";
 
 const ENV = { ALLOWED_OWNERS: "me, Other" };
@@ -132,4 +132,75 @@ test("all_pages stops after 20 pages with next_page", async () => {
   assert.equal(calls.length, 20);
   assert.equal(r._auto_paging.stopped, "max_pages");
   assert.equal(r._auto_paging.next_page, 21);
+});
+
+// ---- fields + unknown arguments (runner 0.26.0) ----
+
+test("guard: unknown arguments are refused (an ignored argument looks like it worked)", () => {
+  assert.match(g({ path: "/repos/me/r", feilds: ["a"] }), /unknown argument\(s\) feilds; github_api takes .*fields/);
+  assert.match(g({ path: "/repos/me/r", per_page: 5 }), /unknown argument\(s\) per_page/);
+  assert.equal(g({ path: "/repos/me/r", idempotency_key: "k" }), null, "idempotency_key passes");
+});
+
+test("guard: fields shape - list or comma text, not empty, max 50, safe names, REST only", () => {
+  assert.equal(g({ path: "/repos/me/r", fields: ["name", "owner.login"] }), null);
+  assert.equal(g({ path: "/repos/me/r", fields: "name, owner.login" }), null);
+  assert.match(g({ path: "/repos/me/r", fields: [] }), /empty/);
+  assert.match(g({ path: "/repos/me/r", fields: 5 }), /list of key names/);
+  assert.match(g({ path: "/repos/me/r", fields: Array.from({ length: 51 }, (_, i) => `k${i}`) }), /at most 50/);
+  assert.match(g({ path: "/repos/me/r", fields: ["a..b"] }), /bad name/);
+  assert.match(g({ path: "/repos/me/r", fields: ["a.b.c.d.e.f"] }), /bad name/);
+  assert.match(g({ path: "/repos/me/r", fields: ["__proto__ x"] }), /bad name/);
+  assert.match(g({ path: "/repos/me/r", fields: ["__proto__"] }), /bad name/);
+  assert.match(g({ path: "/repos/me/r", fields: ["a.constructor.prototype"] }), /bad name/);
+  assert.match(g({ graphql: "{ viewer { login } }", fields: ["x"] }), /REST paths only/);
+  assert.deepEqual(parseApiFields(["a", " a ", "b"]), ["a", "b"]);
+});
+
+test("pick: top-level, dotted, through arrays, missing keys skipped, null parents shown", () => {
+  const pr = { number: 1, title: "t", head: { sha: "s", ref: "r", repo: { full_name: "o/r", big: 1 } }, labels: [{ name: "a", id: 1 }, { name: "b", id: 2 }], merged_by: null, x: 9 };
+  assert.deepEqual(pick(pr, ["number", "head.sha", "head.repo.full_name", "labels.name", "merged_by.login", "nope"]),
+    { number: 1, head: { sha: "s", repo: { full_name: "o/r" } }, labels: [{ name: "a" }, { name: "b" }], merged_by: null });
+  assert.deepEqual(pick(pr, ["head.sha", "head.ref"]), { head: { sha: "s", ref: "r" } }, "two paths into one object merge");
+  assert.deepEqual(pick(pr, ["head.repo.full_name", "head.repo.big"]), { head: { repo: { full_name: "o/r", big: 1 } } }, "merge is deep (2 shared levels)");
+  assert.deepEqual(pick(pr, ["labels.name", "labels.id"]), { labels: [{ name: "a", id: 1 }, { name: "b", id: 2 }] }, "two paths into one array merge");
+  assert.equal(pick("text", ["a"]), "text");
+  assert.deepEqual(pick({ a: 1 }, ["toString", "hasOwnProperty"]), {}, "inherited keys are never picked");
+  assert.deepEqual(pick({ a: [1, 2] }, ["a.b"]), { a: [1, 2] }, "array of plain values stays");
+});
+
+test("projectReply: bare list, wrapped list ({total_count, items}) keeps the wrapper, single object", () => {
+  assert.deepEqual(projectReply([{ a: 1, b: 2 }, { a: 3, b: 4 }], ["a"]), [{ a: 1 }, { a: 3 }]);
+  assert.deepEqual(projectReply({ total_count: 2, workflow_runs: [{ id: 1, name: "n", big: 1 }] }, ["id"]), { total_count: 2, workflow_runs: [{ id: 1 }] });
+  assert.deepEqual(projectReply({ id: 1, name: "n", big: 1 }, ["id", "name"]), { id: 1, name: "n" });
+  assert.deepEqual(projectReply({ a: 1 }, null), { a: 1 });
+});
+
+test("github_api: fields applied to a list reply, after verbosity, and echoed back", async () => {
+  const { gh } = fakeGh(() => ({ status: 200, data: { total_count: 1, workflow_runs: [{ id: 7, status: "completed", url: "https://api", actor: { login: "me", id: 1, avatar_url: "https://a" } }] } }));
+  const api = makeGithubApi({ gh, env: ENV });
+  const r = await api.tools.github_api({ path: "/repos/me/r/actions/runs", fields: ["id", "status", "actor"], verbosity: "lean" });
+  assert.deepEqual(r.data, { total_count: 1, workflow_runs: [{ id: 7, status: "completed", actor: "me" }] });
+  assert.deepEqual(r.fields, ["id", "status", "actor"]);
+});
+
+test("github_api: fields on a single object and with all_pages", async () => {
+  let n = 0;
+  const { gh } = fakeGh(({ url }) => {
+    if (url.includes("/pulls/1")) return { status: 201, data: { number: 1, title: "t", body: "long", head: { sha: "s" } } };
+    n++; return { status: 200, data: n === 1 ? [{ id: 1, x: 1 }, { id: 2, x: 2 }] : [{ id: 3, x: 3 }] };
+  });
+  const api = makeGithubApi({ gh, env: ENV });
+  const one = await api.tools.github_api({ method: "PATCH", path: "/repos/me/r/pulls/1", body: { title: "t" }, fields: "number,head.sha" });
+  assert.deepEqual(one.data, { number: 1, head: { sha: "s" } });
+  const all = await api.tools.github_api({ path: "/repos/me/r/issues", all_pages: true, query: { per_page: 2 }, fields: ["id"] });
+  assert.deepEqual(all.data, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+  assert.equal(all._auto_paging.pages, 2);
+});
+
+test("github_api: unknown argument never reaches GitHub", async () => {
+  const { gh, calls } = fakeGh(() => ({ status: 200, data: {} }));
+  const api = makeGithubApi({ gh, env: ENV });
+  await assert.rejects(api.tools.github_api({ path: "/repos/me/r", fileds: ["x"] }), /unknown argument.*Nothing was read or changed/);
+  assert.equal(calls.length, 0);
 });
