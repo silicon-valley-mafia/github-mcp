@@ -211,8 +211,8 @@ async function main() {
     await status("success");
     const r3 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
     ok(r3.state === "success" && r3.counts.success === 1, `success: ${JSON.stringify(r3).slice(0, 160)}`);
-    return "statuses pending -> failure -> success";
-  });
+    return `statuses pending -> failure -> success${r0.warnings ? " (token can't read check runs here: " + r0.warnings.length + " warning)" : ""}`;
+  }, { soft: true }); // LIMITED when the token lacks "Commit statuses: write" on the sandbox
   if (process.env.GITHUB_REPOSITORY && process.env.GITHUB_SHA) {
     // Read-only: this very workflow run is a check run of the commit it tests, so it must show as still running.
     await t("wait_for_checks (this run's own commit, read-only)", async () => {
