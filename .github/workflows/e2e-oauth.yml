@@ -1,0 +1,39 @@
+name: "custom GitHub MCP - OAuth sign-in check"
+# Live check of the Worker's OAuth sign-in for chat apps (#76 A1, docs/AUTH.md): challenge, metadata, registration,
+# approval with the master password, tokens, /mcp, refresh, revoke. Needs the variable OAUTH=on (then "Worker
+# settings"). Never writes to GitHub; prints no token, password or Worker address. Leaves one revoked connection
+# "OAuth: e2e-oauth probe" on the admin page.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custom-github-mcp-oauth-check
+  cancel-in-progress: false
+jobs:
+  oauth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: custom-github-mcp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+      - name: "Worker address"
+        env:
+          GIVEN: ${{ secrets.WORKER_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="$GIVEN"
+          [ -n "$url" ] || url=$(bash scripts/worker-url.sh)
+          echo "::add-mask::$url"
+          echo "::add-mask::${url#https://}"
+          echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: "Run the OAuth sign-in check"
+        env:
+          ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
+        run: node runner/e2e-oauth.mjs
