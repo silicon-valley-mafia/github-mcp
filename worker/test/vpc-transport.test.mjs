@@ -61,6 +61,11 @@ test("vpc runner registers after a self-test through the binding, then calls go 
   const h = await (await worker.fetch(new Request("https://w.example.workers.dev/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, { waitUntil() {} })).json();
   assert.equal(h.runner_transport, "vpc");
   assert.deepEqual(h.vpc_bindings, { default: true, h: false });
+  const w = await (await worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+    method: "POST", headers: { "content-type": "application/json", authorization: AUTH, "mcp-protocol-version": "2025-06-18" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "wake_runner", arguments: {} } }),
+  }), env, { waitUntil() {} })).json();
+  assert.equal(w.result.content[0].text, "custom GitHub MCP runner is up (named tunnel via Workers VPC, slot default).");
 });
 
 test("slot h uses RUNNER_VPC_H", async () => {
