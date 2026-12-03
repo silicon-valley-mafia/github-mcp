@@ -10,6 +10,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { uploadDir } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
@@ -20,7 +21,7 @@ const API = "https://api.github.com";
 const MAX_FILE = 100 * 1024 * 1024; // GitHub hard limit per file
 const DEFAULT_INLINE = 30000;
 const MAX_INLINE = 200000;
-const UPLOAD_DIR = process.env.UPLOAD_DIR || "/tmp/custom-mcp-uploads";
+const UPLOAD_DIR = uploadDir(); // UPLOAD_DIR, else <MCP_SCRATCH_DIR or OS temp>/custom-mcp-uploads (runner/paths.mjs)
 
 // ---------- helpers ----------
 export const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
