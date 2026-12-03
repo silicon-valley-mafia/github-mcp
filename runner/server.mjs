@@ -46,6 +46,11 @@ const UPLOADS_ROOT = uploadDir(); // #82 step 1: UPLOAD_DIR, else <MCP_SCRATCH_D
 // #79 part 3: when this runner stops or hands over. run.sh exports RUNNER_T0 (job start, seconds) and uses the same
 // MAX_MINUTES / HANDOVER_MINUTES rules (runner/print-setting.mjs).
 export function lifecycle(env = process.env, now = Date.now()) {
+  // #82 step 2: a local server (runner/local.mjs) has no job time limit and never hands over.
+  if (env.MCP_MODE === "local") {
+    return { mode: "local", max_minutes: "off", handover_minutes: "off", started_by: "local", ends_by: null, handover_at: null,
+      minutes_left: null, note: "Local server: runs until its client closes it. Uploads and git sessions are kept until then." };
+  }
   const t0 = Number(env.RUNNER_T0) > 0 ? Number(env.RUNNER_T0) * 1000 : Date.parse(STARTED_AT);
   const max = parseRunnerSetting("MAX_MINUTES", env.MAX_MINUTES).value;
   const ho = parseRunnerSetting("HANDOVER_MINUTES", env.HANDOVER_MINUTES).value;
@@ -65,7 +70,7 @@ export function withLifecycleWarning(fn, env = process.env, now = () => Date.now
   return async (a) => {
     const r = await fn(a);
     const l = lifecycle(env, now());
-    if (!r || typeof r !== "object" || l.minutes_left >= 20) return r;
+    if (!r || typeof r !== "object" || l.mode === "local" || l.minutes_left >= 20) return r;
     const what = l.handover_at ? "hands over to a new runner" : "stops";
     return { ...r, warning: `This runner ${what} in about ${l.minutes_left} min and uploads are not carried over: finish this upload and use it (write_binary / commit_files) before then.` };
   };
@@ -196,7 +201,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null }) {
+  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null }) {
   const names = addExtraTools();
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
@@ -218,6 +223,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
   tools.server_info = async () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
+    // #82 step 2: "local" = runner/local.mjs on the user's own machine (stdio), "runner" = behind the Worker.
+    mode: process.env.MCP_MODE === "local" ? "local" : "runner",
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
@@ -244,7 +251,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
   // Auto-paging (pager.mjs) sits INSIDE the budget: it adds whole pages only while they fit, so the shaper rarely cuts.
   // Detail levels (verbosity.mjs) sit outside the pager (slim the merged pages) and inside the budget.
-  let official = pager ? pager.official(makeCallOfficial(fetch, pool)) : makeCallOfficial(fetch, pool);
+  // callOfficial: local mode (#82 step 2) passes its own (hosted GitHub MCP or none) when no official binary runs.
+  const baseOfficial = callOfficial || makeCallOfficial(fetch, pool);
+  let official = pager ? pager.official(baseOfficial) : baseOfficial;
   let rem = pager ? pager.remote(remote) : remote;
   if (verbosity) { official = verbosity.official(official); rem = verbosity.remote(rem); }
   // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
