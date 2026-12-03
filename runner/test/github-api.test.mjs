@@ -174,6 +174,17 @@ test("projectReply: bare list, wrapped list ({total_count, items}) keeps the wra
   assert.deepEqual(projectReply({ total_count: 2, workflow_runs: [{ id: 1, name: "n", big: 1 }] }, ["id"]), { total_count: 2, workflow_runs: [{ id: 1 }] });
   assert.deepEqual(projectReply({ id: 1, name: "n", big: 1 }, ["id", "name"]), { id: 1, name: "n" });
   assert.deepEqual(projectReply({ a: 1 }, null), { a: 1 });
+  // a single object with ONE array property (release + assets): its own keys asked -> the object is projected
+  const rel = { id: 7, tag_name: "v1", draft: true, body: "x".repeat(50), assets: [{ id: 1, name: "a.zip", size: 3 }] };
+  assert.deepEqual(projectReply(rel, ["id", "tag_name", "draft"]), { id: 7, tag_name: "v1", draft: true });
+  assert.deepEqual(projectReply(rel, ["id", "assets.name"]), { id: 7, assets: [{ name: "a.zip" }] });
+  // a path that is not an own key -> still the list wrapper (item keys), wrapper kept
+  assert.deepEqual(projectReply({ total_count: 1, items: [{ number: 5, t: 1 }] }, ["number"]), { total_count: 1, items: [{ number: 5 }] });
+  assert.deepEqual(projectReply({ total_count: 1, items: [{ number: 5 }] }, ["total_count"]), { total_count: 1 });
+  // mixed (one own key, one item key) -> list mode, as before: wrapper kept whole, items projected
+  assert.deepEqual(projectReply(rel, ["id", "name"]), { ...rel, assets: [{ id: 1, name: "a.zip" }] });
+  // a bare list is always list mode, even for a name arrays own ("length")
+  assert.deepEqual(projectReply([{ length: 1, a: 2 }], ["length"]), [{ length: 1 }]);
 });
 
 test("github_api: fields applied to a list reply, after verbosity, and echoed back", async () => {
