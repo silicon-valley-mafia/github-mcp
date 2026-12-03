@@ -1,0 +1,76 @@
+# Self-hosted HTTP mode in a container (Dockerfile, docs/HOSTING.md): build the image, start it the way the docs say,
+# run scripts/http-smoke.mjs against it, then check the image's own healthcheck, non-root user, no tests inside,
+# no secrets in its logs, and a clean stop (exit 0 on SIGTERM, no 10-second kill).
+name: container
+
+on:
+  pull_request:
+    paths: ["Dockerfile", ".dockerignore", "runner/**", "worker/src/**", "worker/package.json", "scripts/http-smoke.mjs", ".github/workflows/container.yml"]
+  push:
+    branches: [main]
+    paths: ["Dockerfile", ".dockerignore", "runner/**", "worker/src/**", "worker/package.json", "scripts/http-smoke.mjs", ".github/workflows/container.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SMOKE_KEY: ci-container-key-0123456789abcdef
+      SMOKE_OWNER: zq-owner-7731
+      FAKE_PAT: ghp_container_ci_not_a_real_token
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: Build
+        run: docker build -t github-mcp:ci .
+      - name: Image contents
+        run: |
+          uid=$(docker run --rm github-mcp:ci id -u)
+          echo "uid=$uid"; test "$uid" != "0"
+          docker run --rm github-mcp:ci sh -c 'test ! -e runner/test && test ! -e worker/test && test -f runner/local.mjs && test -f worker/src/runner-settings.js && git --version && node --version'
+          size=$(docker image inspect github-mcp:ci --format '{{.Size}}'); echo "image size: $((size/1024/1024)) MB"
+      - name: Start (as in docs/HOSTING.md)
+        run: |
+          docker run -d --name gmcp -p 127.0.0.1:8080:8080 \
+            -e MCP_GH_PAT="$FAKE_PAT" -e MCP_KEY="$SMOKE_KEY" -e ALLOWED_OWNERS="$SMOKE_OWNER" -e REMOTE_MCP_URL=off \
+            github-mcp:ci
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/health && echo && break; sleep 1; done
+          docker logs gmcp
+      - name: Smoke (scripts/http-smoke.mjs)
+        run: node scripts/http-smoke.mjs http://127.0.0.1:8080
+      - name: Image healthcheck turns healthy
+        run: |
+          for i in $(seq 1 30); do
+            st=$(docker inspect -f '{{.State.Health.Status}}' gmcp); echo "health: $st"
+            [ "$st" = healthy ] && exit 0
+            [ "$st" = unhealthy ] && exit 1
+            sleep 3
+          done
+          exit 1
+      - name: Logs carry no secrets
+        run: |
+          docker logs gmcp > logs.txt 2>&1
+          grep -q "ready on http://0.0.0.0:8080/mcp" logs.txt
+          if grep -q -e "$FAKE_PAT" -e "$SMOKE_KEY" logs.txt; then echo "secret in logs"; exit 1; fi
+          echo "logs clean"
+      - name: Clean stop
+        run: |
+          start=$(date +%s)
+          docker stop gmcp
+          took=$(( $(date +%s) - start ))
+          code=$(docker inspect -f '{{.State.ExitCode}}' gmcp)
+          echo "exit $code after ${took}s"
+          test "$code" = 0 && test "$took" -lt 9
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs gmcp || true
