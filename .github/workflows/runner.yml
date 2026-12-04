@@ -63,6 +63,8 @@ jobs:
       DEFAULT_VERBOSITY: ${{ vars.DEFAULT_VERBOSITY }}
       # #83 item 34: secret shapes in replies - logs (default: log tools only) | on (all but exact-content tools) | off
       REDACT_PATTERNS: ${{ vars.REDACT_PATTERNS }}
+      # #83 item 33: IFC labels (result._meta.ifc) on every tool result - on (default) | off
+      IFC_LABELS: ${{ vars.IFC_LABELS }}
       # github_api: GraphQL mutations are refused unless this is "on" (their target owner can't be checked).
       API_GRAPHQL_WRITES: ${{ vars.API_GRAPHQL_WRITES }}
       # git sessions (runner 0.11.0): force_with_lease pushes are refused unless GIT_FORCE_PUSH=on; limits per runner.
