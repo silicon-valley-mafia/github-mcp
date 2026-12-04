@@ -210,7 +210,9 @@ async function main() {
     const r2 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
     ok(r2.state === "failure" && r2.finished && !r2.next, `failure: ${JSON.stringify(r2).slice(0, 160)}`);
     await status("success");
-    const r3 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
+    // GitHub's combined status can lag a write by a moment (seen 2026-12-04: "failure" read right after "success" was set).
+    let r3;
+    for (let i = 0; i < 4; i++) { r3 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] }); if (r3.state === "success") break; await sleep(2000); }
     ok(r3.state === "success" && r3.counts.success === 1, `success: ${JSON.stringify(r3).slice(0, 160)}`);
     return `statuses pending -> failure -> success${r0.warnings ? " (token can't read check runs here: " + r0.warnings.length + " warning)" : ""}`;
   }, { soft: true }); // LIMITED when the token lacks "Commit statuses: write" on the sandbox
@@ -540,7 +542,7 @@ async function main() {
   try {
     const gone = [];
     for (const dir of [`x/${RUN}`, `x/${RUN}-dl`]) {
-      try { const ls = await call("list_files", { owner: O, repo: R, ref: "main", path: dir, fields: ["path", "type"] }); gone.push(...(ls.files || []).filter((f) => f.type !== "tree").map((f) => f.path)); } catch {}
+      try { const ls = await call("list_files", { owner: O, repo: R, ref: "main", path: dir, fields: ["path", "type"] }); gone.push(...(ls.files || []).filter((f) => f.type === "file").map((f) => f.path)); // list_files types: file | folder } catch {}
     }
     if (gone.length) { await call("commit_files", { owner: O, repo: R, branch: "main", message: `e2e ${RUN}: remove this run's merged test files`, files: gone.map((p) => ({ path: p, delete: true })) }); }
     cleanup.push(`main: ${gone.length} test files removed`);
