@@ -204,7 +204,9 @@ async function main() {
     ok(/^[0-9a-f]{40}$/.test(S || ""), "ref not resolved");
     const status = (state) => call("github_api", { method: "POST", path: `/repos/${O}/${R}/statuses/${S}`, body: { state, context: ctx, description: "e2e wait_for_checks" } });
     await status("pending");
-    const r1 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 0, names: [ctx] });
+    // A status just written can be missing for a moment (seen 2026-12-04 run 47317580948: no_checks right after "pending").
+    let r1;
+    for (let i = 0; i < 4; i++) { r1 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 0, names: [ctx] }); if (r1.counts && r1.counts.total === 1) break; await sleep(2000); }
     ok(r1.state === "pending" && r1.counts.total === 1 && r1.next && r1.next.ref === S, `pending: ${JSON.stringify(r1).slice(0, 160)}`);
     await status("failure");
     const r2 = await call("wait_for_checks", { owner: O, repo: R, ref: S, timeout_s: 10, names: [ctx] });
