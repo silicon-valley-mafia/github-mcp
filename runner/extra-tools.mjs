@@ -597,7 +597,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       let report = [];
       let before = 0;
       const pa = planArgs(a);
-      const r = await commitChanges(gh, {
+      const once = () => commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
           let old;
@@ -626,6 +626,15 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           return [{ path: a.path, bytes }];
         },
       });
+      // Live 2026-12-04 (e2e-tools 47308728197): patch_text right after the write that CREATED the file said "not found":
+      // GitHub can answer a branch read with the previous commit for a moment after a write. One retry after 1.5 s
+      // re-reads the branch; a file that is really missing still fails (1.5 s later).
+      let r;
+      try { r = await once(); } catch (e) {
+        if (!/ not found on /.test(String(e && e.message))) throw e;
+        await sleep(1500);
+        r = await once();
+      }
       if (pa.dryRun) return { ...r, edits: report };
       const f = r.files[a.path];
       return { written: true, commit: r.commit, path: a.path, edits: report, bytes_before: before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256, attempts: r.attempts };
