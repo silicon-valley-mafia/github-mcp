@@ -121,6 +121,22 @@ try {
     check("resources: missing file -> -32002", !!(r.body && r.body.error && r.body.error.code === -32002), JSON.stringify(r.body && r.body.error).slice(0, 140));
     r = await post("resources/read", { uri: `github://${ro}/${rr}/a/../b` }, L0);
     check("resources: bad uri -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), r.body && r.body.error && r.body.error.message);
+    // runner 0.38.0: a file over the inline limit comes back with a resource_link item; reading that link must give
+    // exactly the bytes the tool reported (slice sha256) - the runner's link builder and the Worker's parser agree.
+    const { createHash } = await import("node:crypto");
+    r = await post("tools/call", { name: "read_file_any_size", arguments: { owner: ro, repo: rr, path: "runner/aggregator.mjs", ref: "main" } }, L0);
+    const items = (r.body && r.body.result && r.body.result.content) || [];
+    const rl = items.find((c) => c && c.type === "resource_link");
+    let facts = null; try { facts = JSON.parse(items[0].text); } catch {}
+    check("resources: big read returns a resource_link item", !!(rl && /^github:\/\//.test(rl.uri) && facts && !facts.text && rl.size === Math.min(200000, facts.size)),
+      rl ? `${rl.uri.slice(0, 90)} (${rl.size} B)` : JSON.stringify(items.map((c) => c && c.type)));
+    if (rl) {
+      r = await post("resources/read", { uri: rl.uri }, L0);
+      const back = r.body && r.body.result && r.body.result.contents && r.body.result.contents[0];
+      const got = back && typeof back.text === "string" ? createHash("sha256").update(Buffer.from(back.text, "utf8")).digest("hex") : null;
+      check("resources: the link reads back the same bytes", !!(got && facts && facts.slice && got === facts.slice.sha256),
+        got ? `sha256 ${got.slice(0, 12)} vs ${facts && facts.slice && String(facts.slice.sha256).slice(0, 12)}` : JSON.stringify(r.body && r.body.error).slice(0, 140));
+    }
   }
 
   r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" });
