@@ -55,6 +55,8 @@ jobs:
       QUEUE_CONCURRENCY: ${{ vars.QUEUE_CONCURRENCY }}
       QUEUE_MAX_PENDING: ${{ vars.QUEUE_MAX_PENDING }}
       QUEUE_MAX_WAIT_MS: ${{ vars.QUEUE_MAX_WAIT_MS }}
+      # One write at a time per owner/repo/branch even with the queue off (#83 item 7). Unset = on; "off" = off.
+      BRANCH_LOCK: ${{ vars.BRANCH_LOCK }}
       # Reply budget per tool call (output shaping): 10000..2000000 characters, default 100000; "off" = no budget.
       OUTPUT_MAX_CHARS: ${{ vars.OUTPUT_MAX_CHARS }}
       # Time budget for one all_pages call (auto-paging): 5000..110000 ms, default 40000.
