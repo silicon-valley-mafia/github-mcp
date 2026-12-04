@@ -35,11 +35,12 @@ import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool } from "./token-pool.mjs";
+import { makeRedactor, withRedaction } from "./redact.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.30.0";
+export const SERVER_VERSION = "0.31.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -207,7 +208,9 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [] }) {
+  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null }) {
+  // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
+  const red = redactor || makeRedactor({ extraSecrets: () => [...(pool ? pool.secrets() : []), ...(typeof token === "string" ? [token] : [])] });
   // extras: tools only some modes offer, e.g. run_command in local mode (#85): [{ tool, tools, stats? , enabled }].
   for (const x of extras) if (x && x.enabled && x.tool && !CUSTOM_TOOLS.some((c) => c.name === x.tool.name)) CUSTOM_TOOLS.push(x.tool);
   const names = addExtraTools();
@@ -280,6 +283,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     memory: memory ? memory.stats() : { enabled: false },
     lifecycle: lifecycle(),
     tokens: pool ? pool.stats() : { reserve: "not set up" },
+    redaction: red.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
@@ -293,9 +297,10 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
   // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
   const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null });
-  if (!shaper) return createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus });
-  return createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
-    callOfficialImpl: shaper.official(official), extraStatus });
+  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus })
+    : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
+      callOfficialImpl: shaper.official(official), extraStatus });
+  return { ...h, http: withRedaction(h.http, red) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
