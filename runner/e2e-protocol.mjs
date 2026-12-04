@@ -137,6 +137,18 @@ try {
       check("resources: the link reads back the same bytes", !!(got && facts && facts.slice && got === facts.slice.sha256),
         got ? `sha256 ${got.slice(0, 12)} vs ${facts && facts.slice && String(facts.slice.sha256).slice(0, 12)}` : JSON.stringify(r.body && r.body.error).slice(0, 140));
     }
+    // completions (Worker 0.14.0, #83 P2): owner / repo suggestions from one github_api listing, filtered per connection.
+    check("completions: initialize advertises completions", !!(i && i.capabilities && i.capabilities.completions), "");
+    r = await post("completion/complete", { ref: { type: "ref/prompt", name: "repo_tour" }, argument: { name: "repo", value: rr.slice(0, 6) }, context: { arguments: { owner: ro } } }, L0);
+    const cv = r.body && r.body.result && r.body.result.completion;
+    check("completions: repo of a prompt", !!(cv && Array.isArray(cv.values) && cv.values.includes(rr) && cv.values.every((v) => v.toLowerCase().includes(rr.slice(0, 6).toLowerCase()))),
+      JSON.stringify(cv || (r.body && r.body.error)).slice(0, 140));
+    r = await modern("completion/complete", { ref: { type: "ref/resource", uri: "github://{owner}/{repo}/{+path}" }, argument: { name: "owner", value: ro.slice(0, 3) } });
+    const co = r.body && r.body.result;
+    check("completions: modern, owner of the resource template", r.status === 200 && !!(co && co.resultType === "complete" && co.completion && co.completion.values.includes(ro)),
+      `status ${r.status} ${JSON.stringify(co && co.completion).slice(0, 100)}`);
+    r = await post("completion/complete", { ref: { type: "ref/prompt", name: "no_such_prompt" }, argument: { name: "owner", value: "" } }, L0);
+    check("completions: unknown prompt -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), r.body && r.body.error && r.body.error.message);
   }
 
   r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" });
