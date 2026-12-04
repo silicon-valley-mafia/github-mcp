@@ -14,6 +14,7 @@ import { uploadDir as uploadRoot } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
+import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planDigest, previewChanges } from "./plan.mjs";
 const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
@@ -118,9 +119,16 @@ function ghError(status, data) {
 
 // Atomic multi-file commit with retry when the branch moved (never forced).
 // build(headSha) -> [{path, bytes: Buffer} | {path, delete: true}] (re-run on every attempt, so appends stay correct).
-export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4 }) {
+// #83 item 30: dryRun -> previewChanges() reply, nothing written (not even blobs); plan -> write only at the planned
+// head and only exactly the planned changes (runner/plan.mjs).
+export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
+  const planned = plan ? parsePlan(plan) : null;
+  if (planned) {
+    if (expectedHead && expectedHead !== planned.head) throw new Error(`expected_head_sha ${expectedHead} differs from the plan's head ${planned.head}; nothing written`);
+    expectedHead = planned.head;
+  }
   let lastErr;
   // Big files go through git (big-blobs.mjs): pushed once per call to a throwaway ref, which is deleted at the end.
   const carried = new Set(); // git blob shas already on GitHub through a carrier ref
@@ -137,10 +145,19 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     const ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`);
     const head = ref.data.object.sha;
     if (expectedHead && head !== expectedHead) {
+      if (planned) throw new Error(`stale plan: branch ${branch} moved to ${head} after the plan was made at ${planned.head}; nothing written - run dry_run again`);
       throw new Error(`branch ${branch} is at ${head}, not the expected ${expectedHead}; nothing written`);
+    }
+    if (dryRun) {
+      const files = await build(head);
+      for (const f of files) checkWritePath(f.path);
+      return previewChanges(gh, { owner, repo, branch, head, message, files });
     }
     const commit = await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`);
     const files = await build(head);
+    if (planned && planDigest(message, files) !== planned.digest) {
+      throw new Error("these changes differ from the plan (other arguments, message or upload content); nothing written - run dry_run again");
+    }
     const tree = [];
     const blobs = {};
     const deleted = [];
@@ -346,10 +363,11 @@ export const CUSTOM_TOOLS = [
     name: "commit_files",
     description:
       "One atomic commit with many files (text, base64 binary, uploads, deletions). Retries by itself if someone else " +
-      "pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced.",
+      "pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced. " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, branch: str("Branch to commit to"), message: str("Commit message"),
       expected_head_sha: str("Optional: only commit if the branch is exactly at this commit"),
+      ...DRY_RUN_PROPS,
       files: {
         type: "array", minItems: 1, maxItems: 200,
         items: S({
@@ -363,10 +381,11 @@ export const CUSTOM_TOOLS = [
     name: "append_text",
     description:
       "Append text to the end of a file on the server side (the old content never passes through you). Creates the file " +
-      "if missing. Adds a newline first if the file does not end with one. Safe with parallel writers (re-applied on retry).",
+      "if missing. Adds a newline first if the file does not end with one. Safe with parallel writers (re-applied on retry). " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       text: str("Text to append"), expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
+      ...DRY_RUN_PROPS,
     }, ["owner", "repo", "path", "branch", "message", "text"]),
   },
   {
@@ -486,9 +505,11 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           : src[0] === "content_base64" ? decodeBase64Strict(f.content_base64, `${f.path} content_base64`) : readUpload(f.upload_id);
         return { path: f.path, bytes };
       });
+      const pa = planArgs(a);
       const r = await commitChanges(gh, {
-        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files,
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, ...pa,
       });
+      if (pa.dryRun) return r; // uploads stay usable for the real call
       for (const f of a.files) if (f && f.upload_id && !f.delete) markSpent(uploadDir(f.upload_id)); // #79
       return {
         written: !r.nothing_to_do, commit: r.commit, parent: r.parent, branch: a.branch, files: r.files,
@@ -500,8 +521,9 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     async append_text(a) {
       checkRepo(a.owner, a.repo); checkWritePath(a.path);
       let before = 0;
+      const pa = planArgs(a);
       const r = await commitChanges(gh, {
-        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
           let old = Buffer.alloc(0);
           try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) { if (e.status !== 404) throw e; }
@@ -513,6 +535,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           return [{ path: a.path, bytes: Buffer.concat([old, Buffer.from(sep + String(a.text), "utf8")]) }];
         },
       });
+      if (pa.dryRun) return r;
       return { written: true, commit: r.commit, path: a.path, bytes_before: before, bytes_after: r.files[a.path].bytes, sha256: r.files[a.path].sha256, attempts: r.attempts };
     },
 
