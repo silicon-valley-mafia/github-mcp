@@ -13,7 +13,7 @@ A request is treated as modern when it is `server/discover`, carries the modern 
 
 ## Modern requests
 
-- `server/discover` → supported versions (`2026-07-28`), capabilities (`tools`), instructions, server identity;
+- `server/discover` → supported versions (`2026-07-28`), capabilities (`tools`, `prompts`, `resources`, `completions`), instructions, server identity;
   cacheable for 5 minutes (`cacheScope: public`). Answered by the Worker itself, so it works while the runner sleeps
   (it also starts the runner in the background, like `initialize`).
 - `tools/list`, `resources/list`, `prompts/list` → `ttlMs: 60000`, `cacheScope: private` (the tool list depends on
@@ -21,6 +21,16 @@ A request is treated as modern when it is `server/discover`, carries the modern 
 - `tools/call` → forwarded to the runner exactly as before (permission profiles, audit, queue and idempotency all
   apply). The runner's reply (JSON or a stream) comes back as **one JSON object**; progress notifications are not
   passed on.
+
+## Prompts, resources and completions (both eras)
+
+Answered by the Worker; none of them grants anything a tool call would not.
+
+| Feature | Since | What it does | Clients that use it |
+|---|---|---|---|
+| Prompts (`prompts/list`, `prompts/get`) | Worker 0.12.0 | `review_pr`, `triage_ci`, `repo_tour`, `safe_edit`: a ready-made first message naming the right tools. No runner, nothing read. | Claude, VS Code, Cursor (slash commands). Copilot Studio / ChatGPT ignore them. |
+| Resources (`resources/templates/list`, `resources/read`) | Worker 0.13.0 | `github://{owner}/{repo}/{+path}?ref=&offset=&length=` read through `read_file_any_size` (same permissions, ≤ 200000 bytes per read). Tools hand these out as `resource_link` items for big files. `resources/list` is empty. | Clients that follow `resource_link`s. Clients that can't also get `read_calls` (exact tool calls) in the same reply. |
+| Completions (`completion/complete`) | Worker 0.14.0 | Suggests `owner` / `repo` values for the prompts and the resource template. Source: one `github_api` `GET /user/repos?affiliation=owner` call through the normal permission path, cached 10 min, then filtered per connection (only repos the connection may read). Other arguments, a refused or failed listing, or a runner that is still starting give an empty list, never an error. | Claude, VS Code, Cursor (argument autocomplete). |
 
 ## Errors (all with HTTP status as the spec requires)
 
