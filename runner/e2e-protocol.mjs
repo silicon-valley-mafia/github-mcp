@@ -100,6 +100,29 @@ try {
   check("legacy: initialize", r.status === 200 && i && i.protocolVersion === "2025-06-18" && i.resultType === undefined, `server ${i && JSON.stringify(i.serverInfo)}`);
   check("legacy: initialize advertises prompts", !!(i && i.capabilities && i.capabilities.prompts), i && JSON.stringify(i.capabilities));
 
+  // resources (Worker 0.13.0, #83 P2): github://owner/repo/path = read_file_any_size through the normal tool path.
+  {
+    const L0 = { "mcp-protocol-version": "2025-06-18" };
+    const [ro, rr] = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+    check("resources: initialize advertises resources", !!(i && i.capabilities && i.capabilities.resources), "");
+    r = await post("resources/templates/list", {}, L0);
+    const tl = r.body && r.body.result && r.body.result.resourceTemplates;
+    check("resources: templates/list", Array.isArray(tl) && tl.some((t) => t.uriTemplate === "github://{owner}/{repo}/{+path}"), JSON.stringify(tl && tl.map((t) => t.uriTemplate)));
+    const uri = `github://${ro}/${rr}/worker/package.json?ref=main`;
+    r = await post("resources/read", { uri }, L0);
+    const rc = r.body && r.body.result && r.body.result.contents && r.body.result.contents[0];
+    let pk = null; try { pk = JSON.parse(rc.text); } catch {}
+    const fm = r.body && r.body.result && r.body.result._meta && r.body.result._meta["custom-github-mcp/file"];
+    check("resources: read a repo file", !!(rc && rc.uri === uri && pk && typeof pk.name === "string" && fm && /^[0-9a-f]{40}$/.test(String(fm.git_blob_sha))),
+      rc ? `${rc.mimeType}, ${rc.text && rc.text.length} chars, blob ${fm && fm.git_blob_sha}` : JSON.stringify(r.body && r.body.error).slice(0, 120));
+    r = await modern("resources/read", { uri }, uri);
+    check("resources: modern read", r.status === 200 && !!(r.body && r.body.result && r.body.result.resultType === "complete" && r.body.result.contents[0].text === (rc && rc.text)), `status ${r.status}`);
+    r = await post("resources/read", { uri: `github://${ro}/${rr}/no/such/file-${Date.now()}.txt` }, L0);
+    check("resources: missing file -> -32002", !!(r.body && r.body.error && r.body.error.code === -32002), JSON.stringify(r.body && r.body.error).slice(0, 140));
+    r = await post("resources/read", { uri: `github://${ro}/${rr}/a/../b` }, L0);
+    check("resources: bad uri -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), r.body && r.body.error && r.body.error.message);
+  }
+
   r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" });
   const ll = r.body && r.body.result;
   check("legacy: tools/list unchanged", r.status === 200 && ll && Array.isArray(ll.tools) && ll.ttlMs === undefined && ll.resultType === undefined, `${ll && ll.tools && ll.tools.length} tools`);
