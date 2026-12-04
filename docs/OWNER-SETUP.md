@@ -182,3 +182,17 @@ One-time setup:
 Check: `wake_runner` answers `runner is up (named tunnel via Workers VPC, slot default)` or `(Quick Tunnel)`.
 No new secrets: the runner fetches the tunnel's run token at start with the deploy token, masked, and deletes it
 after handing it to cloudflared. Runner B (split layout) always uses a Quick Tunnel. Workers VPC is in beta.
+
+Measured 2026-12-04 (same load profile as the Quick Tunnel run of 2026-12-02: 90 MB in 1 MB pieces 8 at a time, then
+30 uploads x 10 pieces x 768 KB all in flight):
+
+| | Quick Tunnel (run 46883228605) | named tunnel via Workers VPC (run 47238996498) |
+|---|---|---|
+| runner start to registered | 44 s (incl. two 429 retries, run 47132592495) | 7–8 s |
+| 30 parallel uploads, 225 MB | 7.1 s (31.8 MB/s) | 4.9 s (45.6 MB/s) |
+| piece latency p50 / p95 / max | 1369 / 5167 / 5710 ms | 1562 / 3004 / 3649 ms |
+| RUNNER_BUSY retries (edge limit of ~200 in flight) | 37 | 0 |
+| 90 MB big file upload / commit | 4.4 s / 12.7 s | 5.8 s / 11.9 s |
+
+Hand-over works in both directions on the named tunnel (slot default to h: runs 47238297481 to 47240109239; h to default:
+47240109239 to 47242411264), each taking over about 60 s after the successor started, with old runners drained and signed off.
