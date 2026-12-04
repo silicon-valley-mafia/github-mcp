@@ -663,7 +663,10 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
     if (method === "tools/call" && params && custom.has(params.name)) {
       try {
         const out = await tools[params.name](params.arguments || {});
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false } };
+        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false };
+        // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
+        if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
+        return { jsonrpc: "2.0", id, result };
       } catch (e) {
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
       }

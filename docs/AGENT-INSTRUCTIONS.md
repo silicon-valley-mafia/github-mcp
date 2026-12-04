@@ -38,6 +38,7 @@ CHOOSING THE TOOL
     milestones (list/create/update/close)        milestones (action ...)
     comments of one issue/PR, by author or text  read_issue_comments (authors, exclude_authors, contains, sort)
     new repo from a template repository          create_repository_from_template
+    find anything, then read one result whole    search (query, GitHub syntax) -> fetch (id: o/r, o/r#12, o/r:path)
     attach a file to a release                   upload_release_asset (release itself: github_api /releases)
     copy / move files or join parts              copy_path, concat_parts
     merges, tags, executable bits, LFS, several commits in one push     git_session_open -> git_run -> git_push
