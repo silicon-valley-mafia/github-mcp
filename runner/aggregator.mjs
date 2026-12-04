@@ -650,6 +650,19 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
   };
 }
 
+// Own tools declare additionalProperties:false; until now only github_api enforced it, so a misspelt or invented
+// argument (e.g. gh_run {grep}) was silently ignored and the caller trusted a result it did not ask for.
+// Arguments owned by the wrapper layers (idempotency, verbosity, fields, auto-paging) are never refused here.
+export const WRAPPER_ARGS = ["idempotency_key", "verbosity", "fields", "all_pages", "max_items"];
+export function unknownArgs(tool, args) {
+  const s = tool && tool.inputSchema;
+  if (!s || s.additionalProperties !== false || !s.properties || !args || typeof args !== "object" || Array.isArray(args)) return null;
+  const known = Object.keys(s.properties);
+  const unknown = Object.keys(args).filter((k) => !known.includes(k) && !WRAPPER_ARGS.includes(k));
+  if (!unknown.length) return null;
+  return `unknown argument(s) ${unknown.join(", ")}; ${tool.name} takes ${known.join(", ")}. Nothing was read or changed.`;
+}
+
 export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
@@ -687,6 +700,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [...(await officialTools()), ...CUSTOM_TOOLS] } };
     if (method === "tools/call" && params && custom.has(params.name)) {
+      const bad = unknownArgs(custom.get(params.name), params.arguments);
+      if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
       try {
         const out = await tools[params.name](params.arguments || {});
         const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false };
