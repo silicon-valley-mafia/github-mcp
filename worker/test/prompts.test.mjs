@@ -89,7 +89,7 @@ test("Worker: initialize advertises prompts; prompts/list + prompts/get answered
 
 test("Worker: modern prompts/list + prompts/get (discover lists prompts; mcp-name required for get)", async () => {
   assert.ok(MODERN_METHODS.has("prompts/list") && MODERN_METHODS.has("prompts/get"));
-  assert.deepEqual(discoverResult({ name: "s", version: "1" }, "i").capabilities, { tools: {}, prompts: {}, resources: {} });
+  assert.deepEqual(discoverResult({ name: "s", version: "1" }, "i").capabilities, { tools: {}, prompts: {}, resources: {}, completions: {} });
   const e = env();
   const H = (m, name) => ({ "mcp-protocol-version": "2026-07-28", "mcp-method": m, ...(name ? { "mcp-name": name } : {}) });
   let r = await rpc(e, "prompts/list", { _meta: META }, H("prompts/list"));
