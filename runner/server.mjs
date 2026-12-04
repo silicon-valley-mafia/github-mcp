@@ -18,6 +18,7 @@ import { OV_TOOLS, makeOverviewTools } from "./overview-tools.mjs";
 import { RELEASE_TOOLS, makeReleaseTools } from "./release-tools.mjs";
 import { ISSUE_TOOLS, makeIssueTools } from "./issue-tools.mjs";
 import { RESEARCH_TOOLS, makeResearchTools } from "./research-tools.mjs";
+import { WIKI_TOOLS, makeWikiTools } from "./wiki-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
 import { uploadDir, scratchRoot } from "./paths.mjs";
@@ -41,7 +42,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.32.0";
+export const SERVER_VERSION = "0.33.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -96,7 +97,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, ...WIKI_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -209,7 +210,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null }) {
+  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
   // #83 item 33: _meta.ifc labels on our own tools' results (official tools are labelled by the official server).
   const ifcL = makeLabeler({ gh });
@@ -249,6 +250,12 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, gitS.tools);
+  // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
+  const wikiRoot = path.join(scratchRoot(), "wiki-sessions");
+  const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
+    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git` });
+  const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot });
+  Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
   const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null });
   Object.assign(tools, ghC.tools);
@@ -281,6 +288,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     upload_release_asset: relT.stats(),
     issue_tools: issT.stats(),
     research_tools: resT.stats(),
+    wiki: { ...wikiT.stats(), sessions_open: wikiG.stats().open },
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
@@ -349,7 +357,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } });
   // After a planned restart the old git sessions / gh scratch folders belong to nobody: delete them (#79 part 5).
   if (Number(process.env.RUNNER_RESTARTS) > 0) {
-    for (const d of ["git-sessions", "gh-cli"]) { try { fs.rmSync(path.join(scratchRoot(), d), { recursive: true, force: true }); } catch {} }
+    for (const d of ["git-sessions", "wiki-sessions", "gh-cli"]) { try { fs.rmSync(path.join(scratchRoot(), d), { recursive: true, force: true }); } catch {} }
   }
   const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool });
   auditRef = audit;
