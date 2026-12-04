@@ -125,7 +125,7 @@ test("Worker: early refusals on the tool path (runner starting) reach resources/
 
 test("Worker: modern resources/read + discover lists resources", async () => {
   assert.ok(["resources/list", "resources/templates/list", "resources/read"].every((m) => MODERN_METHODS.has(m)));
-  assert.deepEqual(discoverResult({ name: "s", version: "1" }, "i").capabilities, { tools: {}, prompts: {}, resources: {} });
+  assert.deepEqual(discoverResult({ name: "s", version: "1" }, "i").capabilities, { tools: {}, prompts: {}, resources: {}, completions: {} });
   const e = await env();
   const uri = "github://o/r/a.txt";
   runnerReply = toolText({ text: "A" });

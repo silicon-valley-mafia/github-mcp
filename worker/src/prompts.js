@@ -71,6 +71,8 @@ export const PROMPTS = [
 ];
 
 const BY_NAME = new Map(PROMPTS.map((p) => [p.name, p]));
+// prompt name -> its argument names (used by completions.js)
+export const PROMPTS_ARGS = Object.fromEntries(PROMPTS.map((p) => [p.name, p.arguments.map((a) => a.name)]));
 
 export function listPrompts() {
   return PROMPTS.map(({ name, title, description, arguments: args }) => ({ name, title, description, arguments: args }));
