@@ -66,6 +66,10 @@ is read-only until you raise it on the admin page.
   - Turn it on per chat: **+** → Plugins / Connectors.
 - **ChatGPT (web):** chatgpt.com/plugins → **Add** → **Create custom MCP server** → address, authentication **OAuth**
   → save → sign in → approve. Which plans may add custom servers changes often (see the table).
+  Deep research and company knowledge use only two tools, `search` and `fetch` (GitHub search over the allowed
+  owners + the full text of one repository / issue / pull request / file). They are not listed by default: add
+  them to LISTED_TOOLS (admin page → Tools listed directly, or the repo variable), e.g.
+  `delete_repository,update_repository,issue_dependencies,sub_issues,actions_cleanup,read_file_padded,search,fetch`.
 - **Grok (grok.com):** grok.com/connectors → **New Connector** → **Custom** → address → sign in → approve.
 - **Gemini app:** gemini.google.com → Settings → **Connected Apps** → **Custom apps** → address (DCR) → sign in →
   approve. Limits in the table (US, English, personal account).
