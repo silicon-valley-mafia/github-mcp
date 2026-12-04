@@ -117,7 +117,7 @@ const check = (name, ok, detail = "") => {
   rows.push(`| ${ok ? "PASS" : "**FAIL**"} | ${name} | ${String(detail).replace(/\|/g, "/").slice(0, 200)} |`);
 };
 const metrics = {};
-const info = async () => (await call("server_info", { verbosity: "minimal" }));
+const info = async () => (await call("server_info", {})); // server_info takes no arguments (refused since runner 0.37.1)
 
 try {
   await call("wake_runner", {});
