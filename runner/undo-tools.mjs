@@ -87,8 +87,18 @@ export function makeUndoTools({ gh }) {
     st.calls++;
     const base = `/repos/${a.owner}/${a.repo}`;
     const branch = a.branch || (await gh("GET", base)).data.default_branch;
-    const c = (await gh("GET", `${base}/git/commits/${want}`, undefined, { allow: [404, 422] }));
-    if (c.status !== 200 || !c.data || !c.data.sha) throw new Error(`commit ${want} not found in ${a.owner}/${a.repo}`);
+    const notFound = () => new Error(`commit ${want} not found in ${a.owner}/${a.repo}`);
+    // The git database API takes full shas only; a short sha is resolved first (this media type returns just the sha).
+    let full = want.toLowerCase();
+    if (full.length < 40) {
+      try { full = String(await gh("GET", `${base}/commits/${full}`, undefined, { accept: "application/vnd.github.sha", raw: true })).trim(); } catch (e) {
+        if (e.status === 404 || e.status === 422) throw notFound();
+        throw e;
+      }
+      if (!/^[0-9a-f]{40}$/.test(full)) throw notFound();
+    }
+    const c = (await gh("GET", `${base}/git/commits/${full}`, undefined, { allow: [404, 422] }));
+    if (c.status !== 200 || !c.data || !c.data.sha) throw notFound();
     const sha = c.data.sha;
     const parents = c.data.parents || [];
     if (parents.length !== 1) throw new Error(parents.length ? `${sha.slice(0, 7)} is a merge commit (${parents.length} parents); undo_commit takes ordinary commits only (git sessions: git revert -m 1)` : `${sha.slice(0, 7)} is the first commit of the repository; there is nothing before it to go back to`);
