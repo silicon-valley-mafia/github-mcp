@@ -137,6 +137,31 @@ test("patch_text: exact replacements in one commit; wrong count writes nothing",
   await assert.rejects(t.patch_text({ owner: "me", repo: "r", path: ".github/workflows/x.yml", branch: "main", message: "m", edits: [{ old: "a", new: "b" }] }), /refused/);
 });
 
+test("patch_text: a file missing on the first branch read (read-after-write lag) is retried once after 1.5 s", async () => {
+  const file = Buffer.from("a: 1\n");
+  const lagging = (misses) => {
+    let n = 0;
+    const lag = ["GET", /\/contents\/notes\.md\?ref=/, () => { if (n++ < misses) { const e = new Error("GitHub API 404"); e.status = 404; throw e; } return file; }];
+    const cap = {};
+    return { gh: fakeGh([lag, ...commitRoutes(file, cap)]), cap, reads: () => n };
+  };
+  const args = { owner: "me", repo: "r", path: "notes.md", branch: "main", message: "m", edits: [{ old: "a: 1", new: "a: 2" }] };
+  let waits = [];
+  let f = lagging(1);
+  const out = await makeExtraTools({ gh: f.gh, sleep: async (ms) => { waits.push(ms); } }).patch_text(args);
+  assert.equal(out.written, true);
+  assert.equal(f.cap.bytes.toString(), "a: 2\n");
+  assert.deepEqual(waits, [1500]);
+  assert.equal(f.gh.calls.filter((c) => /\/git\/ref\/heads\/main$/.test(c.url)).length >= 2, true, "branch re-read");
+  waits = []; f = lagging(5);
+  await assert.rejects(makeExtraTools({ gh: f.gh, sleep: async (ms) => { waits.push(ms); } }).patch_text(args), /notes\.md not found on main; nothing written/);
+  assert.deepEqual(waits, [1500], "only one retry");
+  assert.equal(f.reads(), 2);
+  waits = []; f = lagging(0);
+  await assert.rejects(makeExtraTools({ gh: f.gh, sleep: async (ms) => { waits.push(ms); } }).patch_text({ ...args, edits: [{ old: "zzz", new: "y" }] }), /found 0 time/);
+  assert.deepEqual(waits, [], "other errors are not retried");
+});
+
 test("delete_repository needs confirm = owner/repo", async () => {
   const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ full_name: "me/r", private: true, size: 1 })], ["DELETE", /^\/repos\/me\/r$/, () => ok(null, 204)]]);
   const t = makeExtraTools({ gh });
