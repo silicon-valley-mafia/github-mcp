@@ -17,6 +17,9 @@ const EXPLICIT = {
   read_pull_requests: "read", // many PRs in one call (runner/pr-tools.mjs)
   repo_overview: "read", // repository overview in one call (runner/overview-tools.mjs)
   upload_release_asset: "write", // overwrite:true is upgraded to destructive by effectOf()
+  // runner/issue-tools.mjs (#83 items 19, 21, 23)
+  milestones: "write", // action list is read, delete is destructive (effectOf())
+  create_repository_from_template: "write",
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
@@ -48,7 +51,7 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api", "gh_run"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
 export function graphqlIsWrite(q) {
@@ -107,6 +110,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
   if (tool === "upload_release_asset" && args.overwrite === true) return "destructive"; // deletes the old asset
+  if (tool === "milestones") return args.action === "list" ? "read" : args.action === "delete" ? "destructive" : "write";
   if (tool === "download_folder" && args.save_to) return "write"; // commits the zip to save_to
   if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;
@@ -182,6 +186,9 @@ export function reposOf(tool, args) {
     if (!c.error && c.owner) add(c.owner, c.repo || "*");
     return out;
   }
+  // the template is read and the new repository is created: both must be on the connection's repo list (no
+  // "owner/*" entry: owner here is the NEW repository's owner, not a repo scope)
+  if (tool === "create_repository_from_template") { add(args.template_owner, args.template_repo); add(args.owner || args.template_owner, args.name); return out; }
   add(args.owner, args.repo);
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
   if (tool === "download_folder" && args.save_to && typeof args.save_to === "object") add(args.save_to.owner, args.save_to.repo);
