@@ -127,7 +127,10 @@ log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
 #    the flag, start without it.
 export GITHUB_TOOLSETS="${GMS_TOOLSETS:-all}"
 gms_up() { for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
-./bin/github-mcp-server http --features mcp_apps_disable_form_deferral > gms.log 2>&1 &
+# #83 item 33: also ifc_labels (result._meta.ifc integrity/confidentiality labels) unless IFC_LABELS=off.
+GMS_FEATURES="mcp_apps_disable_form_deferral"
+[ "$(printf '%s' "${IFC_LABELS:-}" | tr '[:upper:]' '[:lower:]')" = "off" ] || GMS_FEATURES="$GMS_FEATURES,ifc_labels"
+./bin/github-mcp-server http --features "$GMS_FEATURES" > gms.log 2>&1 &
 GMS_PID=$!
 sleep 2
 if ! kill -0 "$GMS_PID" 2>/dev/null || ! gms_up; then
