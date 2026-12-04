@@ -16,6 +16,7 @@ import { CI_TOOLS, makeCiTools } from "./ci-tools.mjs";
 import { PR_TOOLS, makePrTools } from "./pr-tools.mjs";
 import { OV_TOOLS, makeOverviewTools } from "./overview-tools.mjs";
 import { RELEASE_TOOLS, makeReleaseTools } from "./release-tools.mjs";
+import { ISSUE_TOOLS, makeIssueTools } from "./issue-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
 import { uploadDir, scratchRoot } from "./paths.mjs";
@@ -37,7 +38,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.28.0";
+export const SERVER_VERSION = "0.29.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -92,7 +93,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -229,6 +230,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // upload_release_asset (research #83 item 20): release asset upload to uploads.github.com.
   const relT = makeReleaseTools({ gh, fetchImpl: makeSafeFetch() });
   Object.assign(tools, relT.tools);
+  // milestones / read_issue_comments / create_repository_from_template (research #83 items 19, 21, 23).
+  const issT = makeIssueTools({ gh });
+  Object.assign(tools, issT.tools);
   // github_api (TODO-6 #94a): any REST / GraphQL call, judged per call by the Worker and guarded here.
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
@@ -265,6 +269,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     read_pull_requests: prT.stats(),
     repo_overview: ovT.stats(),
     upload_release_asset: relT.stats(),
+    issue_tools: issT.stats(),
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
