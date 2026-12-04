@@ -227,6 +227,24 @@ test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", 
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "e.txt", as: "link" });
   assert.equal(r.resource_links, undefined);
   assert.match(r.content_note, /slice is empty/);
+  assert.equal(r.read_calls, undefined, "empty slice: no calls");
+  // #83 P2: every not-inlined reply also lists the exact read_file_any_size calls (clients without resources/read)
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", ref: "main" });
+  assert.equal(r.read_calls.length, 8, "capped at READ_CALLS_MAX");
+  assert.equal(A.READ_CALLS_MAX, 8);
+  assert.deepEqual(r.read_calls[0], { tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", ref: "main", offset: 0, length: 30000 } });
+  assert.deepEqual(r.read_calls[7].arguments.offset, 210000);
+  assert.equal(r.read_calls_next_offset, 240000);
+  let parts = [];
+  for (const c of r.read_calls) { const p = await t[c.tool](c.arguments); assert.equal(p.read_calls, undefined); parts.push(p.text); }
+  assert.equal(parts.join(""), "B".repeat(240000));
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 449000, as: "link" });
+  assert.deepEqual(r.read_calls, [{ tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", offset: 449000, length: 1000 } }]);
+  assert.equal(r.read_calls_next_offset, null);
+  assert.match(r.content_note, /read_calls/);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 0, length: 500, max_inline_bytes: 200 });
+  assert.deepEqual(r.read_calls.map((c) => c.arguments.length), [200, 200, 100], "parts follow max_inline_bytes");
+  assert.deepEqual(A.readCalls("t", { a: 1 }, 5, 0, 10), { read_calls: [], read_calls_next_offset: null });
   assert.equal(A.fileLink({ owner: "o", repo: "r", path: "x", length: 0 }), null);
   assert.equal(A.fileLink({ owner: "o", repo: "r", path: "a/b c+d", ref: "feat/x", offset: 7, length: 3 }).uri, "github://o/r/a/b%20c%2Bd?ref=feat%2Fx&offset=7&length=3");
   assert.equal(A.fileLink({ owner: "o", repo: "r", path: "x", length: 5 }).mimeType, "application/octet-stream");
