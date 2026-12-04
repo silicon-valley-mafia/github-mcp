@@ -8,7 +8,7 @@
 // Every slice call of the same commit returns the same bytes (cached for 15 minutes; rebuilt identically otherwise).
 // Loaded by runner/server.mjs. Checks ALLOWED_OWNERS; save_to also follows the write-path rules.
 import zlib from "node:zlib";
-import { checkRepo, checkReadPath, checkWritePath, commitChanges, pathKind, gitBlobSha, sha256 } from "./aggregator.mjs";
+import { checkRepo, checkReadPath, checkWritePath, commitChanges, pathKind, gitBlobSha, sha256, readCalls } from "./aggregator.mjs";
 
 export const LIMITS = {
   tarball: 500 * 1024 * 1024, // compressed archive download
@@ -162,7 +162,7 @@ export const FOLDER_TOOLS = [
       "(path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and " +
       "ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip " +
       "is committed to a repository instead (for chats that can't take big replies). format \"files\": the manifest plus " +
-      "the content of small files, paged with file_offset. path \"\" = whole repository. Limits: folder <= 200 MB, " +
+      "the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path \"\" = whole repository. Limits: folder <= 200 MB, " +
       "<= 20,000 files; Git LFS files come back as pointer files.",
     inputSchema: S({
       owner: str("Repository owner (user or organization)"), repo: str("Repository name"),
@@ -301,7 +301,13 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
       let budget = maxInline;
       const out = page.map((f) => {
         const m = { ...meta(f), sha256: sha256(f.data) };
-        if (f.data.length > budget) { m.content_note = `not inline (${f.bytes} bytes; budget left ${budget}); read it with read_file_any_size path ${folder ? `${folder}/` : ""}${f.path} ref ${commit}`; return m; }
+        if (f.data.length > budget) {
+          const p = `${folder ? `${folder}/` : ""}${f.path}`;
+          m.content_note = `not inline (${f.bytes} bytes; budget left ${budget}); run the read_calls in order`;
+          // Pinned to the commit, so the parts match this listing even if the branch moves.
+          Object.assign(m, readCalls("read_file_any_size", { owner: a.owner, repo: a.repo, path: p, ref: commit }, 0, f.data.length, maxInline || undefined));
+          return m;
+        }
         budget -= f.data.length;
         if (isUtf8Text(f.data)) m.text = f.data.toString("utf8"); else m.content_base64 = f.data.toString("base64");
         return m;

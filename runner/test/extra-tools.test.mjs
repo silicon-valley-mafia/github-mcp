@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
-import { gitBlobSha, CUSTOM_TOOLS } from "../aggregator.mjs";
+import { gitBlobSha, sha256, CUSTOM_TOOLS } from "../aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools, untar } from "../extra-tools.mjs";
 import { addExtraTools, buildHandler } from "../server.mjs";
 
@@ -92,6 +92,27 @@ test("read_blob: exact bytes by sha, flags a mismatch", async () => {
   assert.equal(bad.matches_sha, false);
   await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "abc" }), /40-character/);
   await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "other", repo: "r", blob_sha: sha }), /not allowed/);
+});
+
+test("read_blob: too-big slice lists the exact read_blob calls; following them rebuilds the bytes (#83 P2)", async () => {
+  const bytes = Buffer.alloc(70000);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) & 255;
+  const sha = gitBlobSha(bytes);
+  const gh = fakeGh([["GET", /\/git\/blobs\//, () => bytes]]);
+  const t = makeExtraTools({ gh });
+  const out = await t.read_blob({ owner: "me", repo: "r", blob_sha: sha, name_hint: "x.bin" });
+  assert.equal(out.content_base64, undefined);
+  assert.match(out.content_note, /run the read_calls in order/);
+  assert.deepEqual(out.read_calls.map((c) => [c.arguments.offset, c.arguments.length]), [[0, 30000], [30000, 30000], [60000, 10000]]);
+  assert.deepEqual(out.read_calls[0], { tool: "read_blob", arguments: { owner: "me", repo: "r", blob_sha: sha, name_hint: "x.bin", offset: 0, length: 30000 } });
+  assert.equal(out.read_calls_next_offset, null);
+  const parts = [];
+  for (const c of out.read_calls) parts.push(Buffer.from((await t[c.tool](c.arguments)).content_base64, "base64"));
+  assert.equal(sha256(Buffer.concat(parts)), out.sha256);
+  const small = await t.read_blob({ owner: "me", repo: "r", blob_sha: sha, length: 10 });
+  assert.equal(small.read_calls, undefined, "inline slices carry no calls");
+  const none = await t.read_blob({ owner: "me", repo: "r", blob_sha: sha, as: "none" });
+  assert.equal(none.read_calls, undefined);
 });
 
 test("untar: ustar names, pax long names, skips headers", () => {

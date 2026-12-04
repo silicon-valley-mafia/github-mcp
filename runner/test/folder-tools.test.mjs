@@ -222,7 +222,14 @@ test("files: every file exactly once across pages, budget respected", async () =
   assert.equal(new Set(seen).size, 7);
   const big = await t.download_folder({ owner: "me", repo: "r", path: "docs/sub/deeper", format: "files", max_inline_bytes: 100 });
   const c = big.files.find((f) => f.path === "c.bin");
-  assert.match(c.content_note, /read_file_any_size path docs\/sub\/deeper\/c\.bin ref a{40}/);
+  assert.match(c.content_note, /not inline .*run the read_calls in order/);
+  // #83 P2: exact follow-up calls, pinned to the listed commit, parts of max_inline_bytes covering the whole file
+  assert.ok(c.read_calls.length >= 1);
+  assert.deepEqual(c.read_calls[0], { tool: "read_file_any_size", arguments: { owner: "me", repo: "r", path: "docs/sub/deeper/c.bin", ref: big.commit, offset: 0, length: Math.min(100, c.bytes) } });
+  assert.match(big.commit, /^a{40}$/);
+  const covered = c.read_calls.reduce((n, k) => n + k.arguments.length, 0);
+  assert.equal(c.read_calls_next_offset === null ? covered : c.read_calls_next_offset, c.read_calls_next_offset === null ? c.bytes : covered);
+  assert.equal(big.files.find((f) => f.path === "run.sh").read_calls, undefined, "inline files carry no calls");
   assert.equal(big.files.find((f) => f.path === "run.sh").text, "#!/bin/sh\necho hi\n");
   // the budget is shared by the page: b.txt (1200 B) uses it up, so run.sh (18 B) no longer fits in 1210
   const sub = await t.download_folder({ owner: "me", repo: "r", path: "docs/sub", format: "files", max_inline_bytes: 1210 });
