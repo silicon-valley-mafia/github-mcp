@@ -54,6 +54,9 @@ SAFE WRITES
 - TIMEOUT (a read) and QUEUE_FULL / QUEUE_TIMEOUT: nothing changed, repeat (ask for less if it timed out).
 - PERMISSION_DENIED: do not retry; tell the user which setting the message names. RATE_LIMITED: wait ~60 s.
 - Writes to .github/workflows/ and to owners outside the allowed list are refused by design.
+- To check a change first: commit_files / patch_text / append_text with dry_run:true write nothing and show a diff per
+  file plus a plan token; then repeat the same call with plan:<token> (no dry_run). "stale plan" = the branch moved:
+  run dry_run again. A read-only connection may run dry runs (through `github` {tool, arguments}).
 
 BIG DATA
 - Replies over the reply budget are trimmed with a note saying how to page; follow next_offset / next_page.
