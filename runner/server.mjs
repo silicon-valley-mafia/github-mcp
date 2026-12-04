@@ -36,11 +36,12 @@ import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool } from "./token-pool.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
+import { makeLabeler } from "./ifc.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.31.0";
+export const SERVER_VERSION = "0.32.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -210,6 +211,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
   verbosity = makeVerbosity(), git = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
+  // #83 item 33: _meta.ifc labels on our own tools' results (official tools are labelled by the official server).
+  const ifcL = makeLabeler({ gh });
   const red = redactor || makeRedactor({ extraSecrets: () => [...(pool ? pool.secrets() : []), ...(typeof token === "string" ? [token] : [])] });
   // extras: tools only some modes offer, e.g. run_command in local mode (#85): [{ tool, tools, stats? , enabled }].
   for (const x of extras) if (x && x.enabled && x.tool && !CUSTOM_TOOLS.some((c) => c.name === x.tool.name)) CUSTOM_TOOLS.push(x.tool);
@@ -284,6 +287,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     lifecycle: lifecycle(),
     tokens: pool ? pool.stats() : { reserve: "not set up" },
     redaction: red.stats(),
+    ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
@@ -297,9 +301,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
   // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
   const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null });
-  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus })
+  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor })
     : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
-      callOfficialImpl: shaper.official(official), extraStatus });
+      callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor });
   return { ...h, http: withRedaction(h.http, red) };
 }
 
