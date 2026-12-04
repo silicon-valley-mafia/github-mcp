@@ -2,7 +2,8 @@
 // custom GitHub MCP - full tool matrix, acting as an MCP client through this deployment's Worker (no other GitHub
 // connection involved, so every result is about THIS server). Works ONLY in the throwaway repository given in
 // E2E_REPO (default: mcp-tool-sandbox, same owner as this repository); never touches another repository except a
-// temporary "<E2E_REPO>-tmp-<id>" it creates and deletes itself (delete_repository test). Exception, read-only: the
+// temporary "<E2E_REPO>-tmp-<id>" it creates and deletes itself (delete_repository test) and the temporary
+// "<E2E_REPO>-tpl-<id>" / "<E2E_REPO>-tplcopy-<id>" pair (create_repository_from_template test). Exception, read-only: the
 // wait_for_checks test reads the checks of this workflow's own commit (GITHUB_REPOSITORY @ GITHUB_SHA).
 // Result per tool: PASS, FAIL, LIMITED (the call reached GitHub but the account/plan/token or GitHub's search index
 // can't do it here, e.g. 403 Administration, not indexed yet) or SKIP. Prints JSON + Markdown; no secrets, no file
@@ -322,6 +323,62 @@ async function main() {
   let commentId;
   await t("add_issue_comment", async () => { const r = await call("add_issue_comment", { owner: O, repo: R, issue_number: i1, body: "e2e comment" }); commentId = r.id || Number(String(r.url || "").split("-").pop()); });
   await t("update_issue_comment", async () => { ok(commentId, "no comment id"); await call("update_issue_comment", { owner: O, repo: R, comment_id: commentId, body: "e2e comment (edited)" }); });
+  await t("read_issue_comments", async () => {
+    // research #83 item 21: a second comment, then the filters (contains / authors / exclude_authors / newest+limit).
+    ok(i1 && commentId, "needs the e2e issue and its comment");
+    await call("add_issue_comment", { owner: O, repo: R, issue_number: i1, body: `e2e second ${RUN}` });
+    const me = String(meta.login || O);
+    const all = await call("read_issue_comments", { owner: O, repo: R, number: i1, authors: [me] });
+    ok(all.scanned >= 2 && all.matched >= 2 && all.returned === all.comments.length, `authors: ${JSON.stringify(all).slice(0, 200)}`);
+    const hit = await call("read_issue_comments", { owner: O, repo: R, number: i1, contains: "(EDITED)" });
+    ok(hit.matched === 1 && hit.comments.length === 1, `contains (case-insensitive): ${JSON.stringify(hit).slice(0, 200)}`);
+    const none = await call("read_issue_comments", { owner: O, repo: R, number: i1, exclude_authors: [me] });
+    ok(none.matched === 0 && none.comments.length === 0, `exclude_authors: ${JSON.stringify(none).slice(0, 200)}`);
+    const last = await call("read_issue_comments", { owner: O, repo: R, number: i1, sort: "newest", limit: 1 });
+    ok(last.returned === 1 && last.more_matched === true && JSON.stringify(last.comments[0]).includes(`e2e second ${RUN}`), `newest+limit: ${JSON.stringify(last).slice(0, 200)}`);
+    return `${all.scanned} comments; contains 1, exclude 0, newest+limit 1`;
+  });
+  await t("milestones", async () => {
+    // research #83 item 19: create -> update -> close -> list -> delete. A date-only due_on must stay on that day
+    // (live 2026-12-04: sent as 00:00 UTC GitHub stored the day before; the tool now sends 12:00 UTC).
+    const title = `e2e ${RUN} milestone`;
+    const c = await call("milestones", { owner: O, repo: R, action: "create", title, description: "e2e", due_on: "2026-12-31" });
+    const n = c.milestone && c.milestone.number;
+    ok(n && String(c.milestone.due_on).startsWith("2026-12-31"), `create / due date: ${JSON.stringify(c).slice(0, 200)}`);
+    try {
+      const u = await call("milestones", { owner: O, repo: R, action: "update", number: n, due_on: "2027-01-05", title: `${title} (u)` });
+      ok(String(u.milestone.due_on).startsWith("2027-01-05") && u.milestone.title === `${title} (u)`, `update: ${JSON.stringify(u).slice(0, 200)}`);
+      const cl = await call("milestones", { owner: O, repo: R, action: "close", number: n });
+      ok(cl.milestone.state === "closed", `close: ${JSON.stringify(cl).slice(0, 160)}`);
+      const l = await call("milestones", { owner: O, repo: R, action: "list", state: "closed" });
+      ok(l.milestones.some((m) => m.number === n), `list closed: ${JSON.stringify(l).slice(0, 200)}`);
+      let bad = false; try { await call("milestones", { owner: O, repo: R, action: "create" }); } catch (e) { bad = /title/i.test(e.message); }
+      ok(bad, "create without title not refused");
+    } finally {
+      try { await call("milestones", { owner: O, repo: R, action: "delete", number: n }); } catch {}
+    }
+    const after = await call("milestones", { owner: O, repo: R, action: "list", state: "all" });
+    ok(!after.milestones.some((m) => m.number === n), "milestone not deleted");
+    return `#${n}: due 2026-12-31 kept, update/close/list/delete`;
+  }, { soft: true }); // LIMITED when the token can't write issues on the sandbox
+  await t("create_repository_from_template", async () => {
+    // research #83 item 23: the sandbox is not a template -> refused; then a temporary repository is made a template,
+    // a second temporary repository is generated from it, and both are deleted.
+    let refused = false;
+    try { await call("create_repository_from_template", { template_owner: O, template_repo: R, name: `${R}-tpl-x-${RUN}` }); } catch (e) { refused = /not marked as a template/i.test(e.message); }
+    ok(refused, "non-template repository not refused");
+    if (!has("create_repository")) return "non-template refused; create_repository missing, real copy skipped";
+    const tpl = `${R}-tpl-${RUN}`, copy = `${R}-tplcopy-${RUN}`;
+    await call("create_repository", { name: tpl, private: true, autoInit: true, description: "temporary template, deleted by e2e" });
+    try {
+      await call("update_repository", { owner: O, repo: tpl, is_template: true });
+      const r = await call("create_repository_from_template", { template_owner: O, template_repo: tpl, name: copy, description: "temporary copy, deleted by e2e" });
+      ok(r.created && r.full_name === `${O}/${copy}` && r.private === true, `generate: ${JSON.stringify(r).slice(0, 200)}`);
+      return `non-template refused; ${tpl} -> ${copy} (private)`;
+    } finally {
+      for (const n of [copy, tpl]) { try { await call("delete_repository", { owner: O, repo: n, confirm: `${O}/${n}` }); } catch {} }
+    }
+  }, { soft: true }); // LIMITED when the token lacks Administration: write (create/delete repositories)
   await t("issue_read", async () => { for (const m of ["get", "get_comments", "get_labels", "get_sub_issues"]) await call("issue_read", { method: m, owner: O, repo: R, issue_number: i1 }); return "get, comments, labels, sub_issues"; });
   await t("list_issues", async () => { await call("list_issues", { owner: O, repo: R, state: "OPEN" }); });
   await t("search_issues", async () => { await call("search_issues", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
