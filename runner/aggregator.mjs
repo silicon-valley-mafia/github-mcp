@@ -314,12 +314,14 @@ export const CUSTOM_TOOLS = [
       "Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob " +
       "sha, type and whether the bytes match GitHub's blob sha. Content is included only when the requested slice is " +
       "small (max_inline_bytes, default 30000): text as text, binary as base64. Use offset/length to read big files in " +
-      "slices, or as=\"none\" to get only the facts (e.g. to verify a checksum).",
+      "slices, or as=\"none\" to get only the facts (e.g. to verify a checksum). as=\"link\" (or a slice too big to " +
+      "inline) adds a resource_link github://owner/repo/path?ref=&offset=&length= that MCP clients read with resources/read " +
+      "(up to 200000 bytes per link) - the content then stays out of the conversation until needed.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
       offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
       max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
-      as: { type: "string", enum: ["auto", "text", "base64", "none"], description: "auto (default): text if UTF-8, else base64" },
+      as: { type: "string", enum: ["auto", "text", "base64", "none", "link"], description: "auto (default): text if UTF-8, else base64; none: facts only; link: facts + a resource_link instead of the content" },
     }, ["owner", "repo", "path"]),
   },
   {
@@ -401,6 +403,23 @@ export const CUSTOM_TOOLS = [
   },
 ];
 
+// A github:// resource uri for one part (<= MAX_INLINE bytes) of a file, as served by the Worker's resources/read
+// (worker/src/resources.js). Returns null for an empty part.
+export function fileLink({ owner, repo, path, ref, offset = 0, length, mime, size }) {
+  const part = Math.min(MAX_INLINE, Math.max(0, Number(length) || 0));
+  if (!part) return null;
+  const enc = String(path).split("/").map(encodeURIComponent).join("/");
+  const q = [ref ? `ref=${encodeURIComponent(ref)}` : "", `offset=${offset}`, `length=${part}`].filter(Boolean).join("&");
+  const more = Number(length) > part;
+  return {
+    uri: `github://${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${enc}?${q}`,
+    name: String(path).split("/").pop() || String(path),
+    mimeType: mime || "application/octet-stream",
+    description: `${path} bytes ${offset}-${offset + part - 1} of ${size}` + (more ? `; next part: offset=${offset + part}` : ""),
+    size: part,
+  };
+}
+
 export function makeTools({ gh, fetchImpl = fetch }) {
   return {
     async read_file_any_size(a) {
@@ -418,9 +437,17 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         slice: { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) },
       };
       const as = a.as || "auto";
+      const link = () => fileLink({ owner: a.owner, repo: a.repo, path: a.path, ref: a.ref, offset: out.slice.offset, length: slice.length, mime: out.mime, size: buf.length });
       if (as === "none") out.content_note = "content not requested";
-      else if (slice.length > maxInline) {
-        out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length`;
+      else if (as === "link") {
+        const l = link();
+        out.content_note = l ? "content not inlined (as=link): read it with resources/read on resource_links[0].uri, or read_file_any_size with offset/length"
+          : "content not inlined (as=link): the slice is empty";
+        if (l) out.resource_links = [l];
+      } else if (slice.length > maxInline) {
+        out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length` +
+          " (or resources/read on resource_links[0].uri)";
+        out.resource_links = [link()];
       } else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) {
         out.content_base64 = slice.toString("base64");
       } else if (!isUtf8Text(slice)) {
@@ -722,6 +749,11 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       try {
         const out = await tools[params.name](params.arguments || {});
         const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false };
+        // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
+        // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
+        if (out && Array.isArray(out.resource_links)) {
+          for (const l of out.resource_links) if (l && typeof l.uri === "string") result.content.push({ type: "resource_link", ...l });
+        }
         // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
         if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
         // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.
