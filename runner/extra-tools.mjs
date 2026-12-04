@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256, mimeOf } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256, mimeOf, readCalls } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 
 const MAX_INLINE = 200000;
@@ -39,7 +39,7 @@ const leanIssue = (i) => ({
 });
 
 // Same slice / inline rules as read_file_any_size.
-function sliceOut(buf, a, out) {
+function sliceOut(buf, a, out, callFor) {
   const offset = Math.max(0, Number(a.offset) || 0);
   const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
   const slice = buf.subarray(Math.min(offset, buf.length), end);
@@ -47,7 +47,10 @@ function sliceOut(buf, a, out) {
   out.slice = { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) };
   const as = a.as || "auto";
   if (as === "none") out.content_note = "content not requested";
-  else if (slice.length > maxInline) out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length`;
+  else if (slice.length > maxInline) {
+    out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; ` + (callFor ? "read it in slices: run the read_calls in order" : "read it in slices with offset/length");
+    if (callFor) Object.assign(out, readCalls(callFor.tool, callFor.args, out.slice.offset, slice.length, maxInline || undefined));
+  }
   else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) out.content_base64 = slice.toString("base64");
   else if (!isUtf8Text(slice)) out.content_note = "slice is not valid UTF-8 text; use as=base64";
   else out.text = slice.toString("utf8");
@@ -105,7 +108,7 @@ export const EXTRA_TOOLS = [
     description:
       "Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a file, or a blob sha from " +
       "list_files / a tree. Returns size, SHA-256 and whether the bytes hash back to the sha; content inline for small " +
-      "slices (offset/length like read_file_any_size).",
+      "slices (offset/length like read_file_any_size); a bigger slice lists read_calls, the exact calls that return it in parts.",
     inputSchema: S({
       owner: OWNER, repo: REPO, blob_sha: str("Full 40-character blob sha"),
       offset: num("Start byte (default 0)"), length: num("Number of bytes (default: rest)"),
@@ -300,7 +303,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         mime: a.name_hint ? mimeOf(a.name_hint) : null, is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))),
         over_1mib: buf.length > 1048576,
       };
-      return sliceOut(buf, a, out);
+      return sliceOut(buf, a, out, { tool: "read_blob", args: { owner: a.owner, repo: a.repo, blob_sha: sha, ...(a.name_hint ? { name_hint: a.name_hint } : {}) } });
     },
 
     async delete_branch(a) {
