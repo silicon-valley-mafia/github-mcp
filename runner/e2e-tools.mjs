@@ -119,7 +119,7 @@ async function main() {
   let headSha;
   await t("list_commits", async () => { const c = arr(await call("list_commits", { owner: O, repo: R, sha: B, perPage: 5 })); headSha = c[0]?.sha; ok(c.length >= 3, `only ${c.length} commits`); });
   await t("get_commit", async () => { const c = await call("get_commit", { owner: O, repo: R, sha: headSha || B }); ok(c.sha || c.commit, "no commit"); });
-  await t("get_repository_tree", async () => { const r = await call("get_repository_tree", { owner: O, repo: R, tree_sha: B, recursive: true }); ok(JSON.stringify(r).includes(`x/${RUN}/a.txt`), "file not in tree"); });
+  await t("get_repository_tree", async () => { const r = await call("get_repository_tree", { owner: O, repo: R, tree_sha: B, recursive: true, path_filter: `x/${RUN}/` }); ok(JSON.stringify(r).includes(`x/${RUN}/a.txt`), "file not in tree"); }); // path_filter: the official tool lists ~500 entries at most
   await t("search_repositories", async () => { const r = await call("search_repositories", { query: `repo:${O}/${R}` }); ok(JSON.stringify(r).includes(R), "repo not found"); }, { soft: true });
   await t("search_code", async () => { await call("search_code", { query: `alpha repo:${O}/${R}` }); return "called (private repos are often not indexed)"; }, { soft: true });
   await t("search_commits", async () => { await call("search_commits", { query: `repo:${O}/${R} e2e` }); }, { soft: true });
@@ -535,6 +535,16 @@ async function main() {
   for (const n of [i1, i2].filter(Boolean)) { try { await call("issue_write", { method: "update", owner: O, repo: R, issue_number: n, state: "closed" }); cleanup.push(`closed #${n}`); } catch (e) { cleanup.push(`close #${n} failed`); } }
   try { await call("label_write", { method: "delete", owner: O, repo: R, name: `e2e-${RUN}` }); cleanup.push("label deleted"); } catch { cleanup.push("label delete failed"); }
   try { await call("delete_branch", { owner: O, repo: R, branch: B }); cleanup.push("branch deleted"); } catch (e) { cleanup.push(/not found/i.test(e.message) ? "branch already gone" : "branch delete failed"); }
+  // The test PR is merged into the sandbox's main: remove this run's folders again, or main grows every run
+  // (70 leftover run folders pushed get_repository_tree past its ~500-entry cap on 2026-12-04).
+  try {
+    const gone = [];
+    for (const dir of [`x/${RUN}`, `x/${RUN}-dl`]) {
+      try { const ls = await call("list_files", { owner: O, repo: R, ref: "main", path: dir, fields: ["path", "type"] }); gone.push(...(ls.files || []).filter((f) => f.type !== "tree").map((f) => f.path)); } catch {}
+    }
+    if (gone.length) { await call("commit_files", { owner: O, repo: R, branch: "main", message: `e2e ${RUN}: remove this run's merged test files`, files: gone.map((p) => ({ path: p, delete: true })) }); }
+    cleanup.push(`main: ${gone.length} test files removed`);
+  } catch (e) { cleanup.push("main cleanup failed"); }
 
   // ---------------- report ----------------
   const tested = new Set(Object.values(results).flatMap((r) => [r.tool, ...String(r.tool).split(/\s*\+\s*/)]));
