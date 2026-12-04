@@ -42,9 +42,17 @@ function fakeRepo() {
     const ok = (data, status = 200) => ({ status, data });
     const no = (status = 404) => { if (opts.allow && opts.allow.includes(status)) return { status, data: null }; const e = new Error(`GitHub API ${status}`); e.status = status; throw e; };
     if (method === "GET" && u === "") return ok({ default_branch: "main" });
+    if (method === "GET" && (m = /^\/commits\/([0-9a-f]+)$/.exec(u)) && opts.accept === "application/vnd.github.sha" && opts.raw) {
+      // like GitHub: resolves a short sha; unknown -> 422 (raw requests throw)
+      const full = [...R.commits.keys()].filter((k) => k.startsWith(m[1]));
+      if (full.length !== 1) { const e = new Error("GitHub API 422"); e.status = 422; throw e; }
+      R.resolved = (R.resolved || 0) + 1;
+      return Buffer.from(full[0]);
+    }
     if (method === "GET" && (m = /^\/git\/commits\/([0-9a-f]+)$/.exec(u))) {
-      const full = [...R.commits.keys()].find((k) => k.startsWith(m[1]));
-      if (!full) return no(404);
+      // like GitHub: the git database API takes FULL shas only
+      const full = m[1].length === 40 && R.commits.has(m[1]) ? m[1] : null;
+      if (!full) return no(m[1].length === 40 ? 404 : 422);
       const c = R.commits.get(full);
       return ok({ sha: full, tree: { sha: c.tree }, parents: c.parents.map((sha) => ({ sha })), message: c.message });
     }
@@ -103,7 +111,8 @@ test("schema and permissions: write; dry_run:true is a read; IFC metadata / cont
 
 test("undo: restores modified, deletes added, brings back deleted; later work kept; one commit on top", async () => {
   const { R, undo } = setup();
-  const r = await U(undo, { commit: R.c1.slice(0, 7) });
+  const r = await U(undo, { commit: R.c1.slice(0, 7).toUpperCase() });
+  assert.equal(R.resolved, 1, "short sha resolved through /commits/{ref} (git/commits takes full shas only)");
   assert.equal(r.written, true); assert.equal(r.undo_of, R.c1); assert.equal(r.branch, "main"); assert.equal(r.parent, R.c2);
   assert.deepEqual(r.undone, [{ path: "a.txt", action: "restored" }, { path: "b/new.txt", action: "deleted" }, { path: "c.txt", action: "restored" }]);
   assert.deepEqual(r.skipped, []); assert.deepEqual(r.already_undone, []);
@@ -190,7 +199,8 @@ test("paths: at most 300", async () => {
 test("refusals: bad sha, unknown commit, root commit, merge commit, not on branch, unknown branch, truncated tree", async () => {
   const { R, undo } = setup();
   await assert.rejects(U(undo, { commit: "xyz" }), /commit must be a commit sha/);
-  await assert.rejects(U(undo, { commit: "abcdef0" }), /not found/);
+  await assert.rejects(U(undo, { commit: "abcdef0" }), /commit abcdef0 not found/);
+  await assert.rejects(U(undo, { commit: "a".repeat(40) }), /not found/);
   await assert.rejects(U(undo, { commit: R.c0 }), /first commit of the repository/);
   await assert.rejects(U(undo, { commit: R.c1, paths: [] }), /paths must list/);
   await assert.rejects(U(undo, { commit: R.c1, message: " " }), /message must be/);
