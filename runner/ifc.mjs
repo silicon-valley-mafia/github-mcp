@@ -24,7 +24,7 @@ const CONTENT = new Set(["read_file_any_size", "read_blob", "read_file_padded", 
   "read_pull_requests", "repo_overview", "read_issue_comments", "wait_for_checks", "fetch", "git_session_open", "gh_run"]);
 const METADATA = new Set(["write_binary", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts", "update_ref",
   "delete_branch", "update_repository", "issue_dependencies", "sub_issues", "actions_cleanup", "upload_release_asset",
-  "milestones", "git_push", "git_branch_transfer", "delete_repository"]);
+  "milestones", "git_push", "git_branch_transfer", "delete_repository", "wiki"]);
 const SERVER = new Set(["server_info", "wake_runner", "delete_upload", "upload_chunk"]);
 
 export const contentLabel = (isPrivate) => (isPrivate ? PT : UU);
@@ -85,7 +85,9 @@ export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttl
     } else if (CONTENT.has(tool) || METADATA.has(tool) || tool === "github_api") {
       const r = repoOf(tool, args);
       const priv = r ? await isPrivate(r.owner, r.repo) : null;
-      const content = CONTENT.has(tool) || tool === "github_api" || (tool === "milestones" && args.action === "list");
+      const content = CONTENT.has(tool) || tool === "github_api" || (tool === "milestones" && args.action === "list") ||
+        (tool === "wiki" && ["list", "read", "search"].includes(args.action)); // wiki pages are user content
+
       if (priv !== null) label = content ? contentLabel(priv) : metadataLabel(priv);
     }
     if (label) st.labelled++; else st.unlabelled++;
