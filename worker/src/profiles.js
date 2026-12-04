@@ -22,6 +22,7 @@ const EXPLICIT = {
   milestones: "write", // action list is read, delete is destructive (effectOf())
   create_repository_from_template: "write",
   search: "read", fetch: "read", // runner/research-tools.mjs (#83 item 27, ChatGPT deep research interface)
+  wiki: "write", // runner/wiki-tools.mjs (#83 item 18): list/read/search are read, delete is destructive (effectOf())
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
@@ -53,7 +54,7 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
 export function graphqlIsWrite(q) {
@@ -113,6 +114,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
   if (tool === "upload_release_asset" && args.overwrite === true) return "destructive"; // deletes the old asset
   if (tool === "milestones") return args.action === "list" ? "read" : args.action === "delete" ? "destructive" : "write";
+  if (tool === "wiki") return ["list", "read", "search"].includes(args.action) ? "read" : args.action === "delete" ? "destructive" : "write";
   if (tool === "download_folder" && args.save_to) return "write"; // commits the zip to save_to
   if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;
