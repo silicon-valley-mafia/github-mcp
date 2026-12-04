@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.11.2";
+export const VERSION = "0.12.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -20,6 +20,7 @@ import { parseRunnerSetting } from "./runner-settings.js";
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
+import { listPrompts, getPrompt } from "./prompts.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -460,14 +461,19 @@ async function handleMcp(request, env, ctx) {
     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
-      capabilities: { tools: { listChanged: false } },
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions: INSTRUCTIONS,
     });
   }
   if (method === "ping") return rpcResult(id, {});
   if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
-  if (method === "prompts/list") return reply({ prompts: [] }, LIST_CACHE);
+  // Prompts (#83 P2, src/prompts.js): the same for every connection, answered here without the runner.
+  if (method === "prompts/list") return reply({ prompts: listPrompts() }, { ttlMs: 300000, cacheScope: "public" });
+  if (method === "prompts/get") {
+    const g = getPrompt(params || {});
+    return g.error ? json({ jsonrpc: "2.0", id, error: g.error }) : reply(g.result);
+  }
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await env.STATE.get("tools", "json");
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
