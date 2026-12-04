@@ -80,10 +80,25 @@ try {
   r = await modern("ping");
   check("modern: ping -> 404 / -32601", r.status === 404 && r.body && r.body.error && r.body.error.code === -32601, `status ${r.status}`);
 
+  // prompts (Worker 0.12.0, #83 P2): served by the Worker alone; discover + initialize advertise them.
+  check("prompts: discover advertises prompts", !!(d && d.capabilities && d.capabilities.prompts), d && JSON.stringify(d.capabilities));
+  r = await modern("prompts/list");
+  const pls = r.body && r.body.result;
+  const pnames = pls && Array.isArray(pls.prompts) ? pls.prompts.map((p) => p.name) : [];
+  check("prompts: modern prompts/list", r.status === 200 && pls && pls.resultType === "complete" && ["review_pr", "triage_ci", "repo_tour", "safe_edit"].every((n) => pnames.includes(n)),
+    `status ${r.status}, ${pnames.join(",")}`);
+  r = await modern("prompts/get", { name: "triage_ci", arguments: { owner: "o", repo: "r", ref: "#12" } }, "triage_ci");
+  const pg = r.body && r.body.result;
+  const pgt = pg && pg.messages && pg.messages[0] && pg.messages[0].content && pg.messages[0].content.text;
+  check("prompts: modern prompts/get builds the text", r.status === 200 && /wait_for_checks \{owner:"o", repo:"r", pull_number:12\}/.test(String(pgt)), String(pgt).slice(0, 100));
+  r = await post("prompts/get", { name: "review_pr", arguments: { owner: "o", repo: "r" } }, { "mcp-protocol-version": "2025-06-18" });
+  check("prompts: missing argument -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602 && /pull_number/.test(r.body.error.message)), r.body && r.body.error && r.body.error.message);
+
   // legacy (unchanged)
   r = await post("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e-protocol", version: "1" } }, {});
   const i = r.body && r.body.result;
   check("legacy: initialize", r.status === 200 && i && i.protocolVersion === "2025-06-18" && i.resultType === undefined, `server ${i && JSON.stringify(i.serverInfo)}`);
+  check("legacy: initialize advertises prompts", !!(i && i.capabilities && i.capabilities.prompts), i && JSON.stringify(i.capabilities));
 
   r = await post("tools/list", {}, { "mcp-protocol-version": "2025-06-18" });
   const ll = r.body && r.body.result;
