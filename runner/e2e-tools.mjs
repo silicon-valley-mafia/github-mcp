@@ -310,7 +310,9 @@ async function main() {
     ok(JSON.stringify(d.skipped.map((s) => s.path)) === JSON.stringify([f("k.txt")]), `skipped ${JSON.stringify(d.skipped)}`);
     const u = await call("undo_commit", { owner: O, repo: R, branch: B, commit: c.commit.slice(0, 7), plan: d.plan });
     ok(u.written && u.undone.length === 2, `undo ${JSON.stringify(u).slice(0, 200)}`);
-    const ls = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}/u` });
+    // Live 2026-12-04 (run 47304676753): listing by branch name right after the undo saw the OLD tree once (GitHub's
+    // read-after-write lag on refs); the undo commit's own sha is exact.
+    const ls = await call("list_files", { owner: O, repo: R, ref: u.commit || B, path: `x/${RUN}/u` });
     const blob = (n) => (ls.files || []).find((x) => x.path === f(n))?.git_blob_sha;
     ok(blob("a.txt") === gitBlobSha(Buffer.from("one\n")) && !blob("n.txt") && blob("k.txt") === gitBlobSha(Buffer.from("k3\n")), "tree after undo wrong");
     const again = await call("undo_commit", { owner: O, repo: R, branch: B, commit: c.commit });
