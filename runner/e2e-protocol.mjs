@@ -94,6 +94,21 @@ try {
   r = await post("prompts/get", { name: "review_pr", arguments: { owner: "o", repo: "r" } }, { "mcp-protocol-version": "2025-06-18" });
   check("prompts: missing argument -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602 && /pull_number/.test(r.body.error.message)), r.body && r.body.error && r.body.error.message);
 
+  // images (runner 0.41.0, #105): as=image -> JSON facts without base64 + an MCP image item with the exact bytes.
+  {
+    const [io, ir] = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+    r = await post("tools/call", { name: "read_file_any_size", arguments: { owner: io, repo: ir, path: "runner/test/fixtures/pixel.png", as: "image" } },
+      { "mcp-protocol-version": "2025-06-18" });
+    const items = (r.body && r.body.result && r.body.result.content) || [];
+    const im = items.find((c) => c && c.type === "image");
+    let facts = null; try { facts = JSON.parse(items[0].text); } catch {}
+    const bytes = im ? Buffer.from(im.data, "base64") : Buffer.alloc(0);
+    const sha = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+    check("images: as=image returns an exact MCP image item", !!(im && im.mimeType === "image/png" && facts && facts.image &&
+      !facts.content_base64 && sha === facts.sha256 && bytes.length === facts.size),
+      im ? `${im.mimeType} ${bytes.length} B, sha256 ${sha === (facts && facts.sha256) ? "equal" : "DIFFERENT"}` : JSON.stringify(items.map((c) => c && c.type)));
+  }
+
   // legacy (unchanged)
   r = await post("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e-protocol", version: "1" } }, {});
   const i = r.body && r.body.result;
