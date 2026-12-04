@@ -316,7 +316,9 @@ export const CUSTOM_TOOLS = [
       "small (max_inline_bytes, default 30000): text as text, binary as base64. Use offset/length to read big files in " +
       "slices, or as=\"none\" to get only the facts (e.g. to verify a checksum). as=\"link\" (or a slice too big to " +
       "inline) adds a resource_link github://owner/repo/path?ref=&offset=&length= that MCP clients read with resources/read " +
-      "(up to 200000 bytes per link) - the content then stays out of the conversation until needed.",
+      "(up to 200000 bytes per link) - the content then stays out of the conversation until needed. Such replies also " +
+      "list read_calls: the exact read_file_any_size calls (max 8, parts of max_inline_bytes) that return the content " +
+      "inline, for clients that cannot use resources/read; read_calls_next_offset says where to go on.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
       offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
@@ -403,6 +405,24 @@ export const CUSTOM_TOOLS = [
   },
 ];
 
+// #83 P2 (Coach review 2026-12-04): some clients (Copilot Studio agents) cannot call resources/read, so a bare
+// resource_link is a dead end for them. Every reply that leaves content out therefore also lists the exact tool
+// calls that return it inline: parts of at most `part` bytes covering [offset, offset+length), at most READ_CALLS_MAX
+// calls; read_calls_next_offset says where to continue when the list was cut short.
+export const READ_CALLS_MAX = 8;
+export function readCalls(tool, args, offset, length, part) {
+  const step = Math.max(1, Math.min(MAX_INLINE, Number(part) || DEFAULT_INLINE));
+  const end = offset + Math.max(0, Number(length) || 0);
+  const calls = [];
+  let o = offset;
+  while (o < end && calls.length < READ_CALLS_MAX) {
+    const n = Math.min(step, end - o);
+    calls.push({ tool, arguments: { ...args, offset: o, length: n } });
+    o += n;
+  }
+  return { read_calls: calls, read_calls_next_offset: o < end ? o : null };
+}
+
 // A github:// resource uri for one part (<= MAX_INLINE bytes) of a file, as served by the Worker's resources/read
 // (worker/src/resources.js). Returns null for an empty part.
 export function fileLink({ owner, repo, path, ref, offset = 0, length, mime, size }) {
@@ -438,16 +458,19 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       };
       const as = a.as || "auto";
       const link = () => fileLink({ owner: a.owner, repo: a.repo, path: a.path, ref: a.ref, offset: out.slice.offset, length: slice.length, mime: out.mime, size: buf.length });
+      const calls = () => Object.assign(out, readCalls("read_file_any_size",
+        { owner: a.owner, repo: a.repo, path: a.path, ...(a.ref ? { ref: a.ref } : {}) }, out.slice.offset, slice.length, maxInline || DEFAULT_INLINE));
       if (as === "none") out.content_note = "content not requested";
       else if (as === "link") {
         const l = link();
-        out.content_note = l ? "content not inlined (as=link): read it with resources/read on resource_links[0].uri, or read_file_any_size with offset/length"
+        out.content_note = l ? "content not inlined (as=link): run the read_calls in order (or resources/read on resource_links[0].uri)"
           : "content not inlined (as=link): the slice is empty";
-        if (l) out.resource_links = [l];
+        if (l) { out.resource_links = [l]; calls(); }
       } else if (slice.length > maxInline) {
-        out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices with offset/length` +
+        out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; read it in slices: run the read_calls in order` +
           " (or resources/read on resource_links[0].uri)";
         out.resource_links = [link()];
+        calls();
       } else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) {
         out.content_base64 = slice.toString("base64");
       } else if (!isUtf8Text(slice)) {
