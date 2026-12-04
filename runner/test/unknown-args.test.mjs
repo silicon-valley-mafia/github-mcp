@@ -8,8 +8,15 @@ test("unknownArgs: declared args and wrapper args pass; anything else is named, 
   assert.equal(A.unknownArgs(T, { owner: "o", repo: "r" }), null);
   assert.equal(A.unknownArgs(T, {}), null);
   assert.equal(A.unknownArgs(T, undefined), null);
-  for (const w of A.WRAPPER_ARGS) assert.equal(A.unknownArgs(T, { owner: "o", [w]: 1 }), null, w);
-  assert.deepEqual(A.WRAPPER_ARGS, ["idempotency_key", "verbosity", "fields", "all_pages", "max_items"]);
+  assert.deepEqual(A.OWN_PASS_ARGS, ["idempotency_key"]);
+  assert.deepEqual(A.OFFICIAL_PASS_ARGS, ["idempotency_key", "verbosity", "all_pages", "max_items"]);
+  assert.equal(A.unknownArgs(T, { owner: "o", idempotency_key: "k" }), null);
+  // wrapper args of the OFFICIAL path are not consumed for own tools: refused, not silently ignored
+  for (const w of ["verbosity", "all_pages", "max_items", "fields"]) {
+    assert.equal(A.unknownArgs(T, { owner: "o", [w]: 1 }), `unknown argument(s) ${w}; zz_args takes owner, repo. Nothing was read or changed.`, w);
+  }
+  // an own tool that DECLARES one of them (github_api: verbosity / fields / all_pages) keeps it
+  assert.equal(A.unknownArgs({ ...T, inputSchema: { ...T.inputSchema, properties: { ...T.inputSchema.properties, verbosity: {} } } }, { verbosity: "lean" }), null);
   assert.equal(A.unknownArgs(T, { owner: "o", grep: "x", Repo: "r" }),
     "unknown argument(s) grep, Repo; zz_args takes owner, repo. Nothing was read or changed.");
   // schemas that allow extra properties (or have none) are not checked
@@ -26,6 +33,8 @@ test("unknownArgs official: schemas without additionalProperties are strict; exp
   assert.equal(A.unknownArgs(O, { owner: "o", label: "bug" }, { official: true }),
     "unknown argument(s) label; list_issues takes owner, repo, state. Nothing was read or changed.");
   assert.equal(A.unknownArgs(O, { owner: "o", state: "OPEN", all_pages: true, verbosity: "lean" }, { official: true }), null);
+  assert.equal(A.unknownArgs(O, { owner: "o", fields: ["x"] }, { official: true }),
+    "unknown argument(s) fields; list_issues takes owner, repo, state. Nothing was read or changed.", "fields is no wrapper arg");
   assert.equal(A.unknownArgs({ ...O, inputSchema: { ...O.inputSchema, additionalProperties: true } }, { x: 1 }, { official: true }), null);
   assert.equal(A.unknownArgs({ name: "get_me", inputSchema: { type: "object", properties: {} } }, { x: 1 }, { official: true }),
     "unknown argument(s) x; get_me takes no arguments. Nothing was read or changed.");

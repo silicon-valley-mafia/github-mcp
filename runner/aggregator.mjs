@@ -653,14 +653,20 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
 // Own tools declare additionalProperties:false; until now only github_api enforced it, so a misspelt or invented
 // argument (e.g. gh_run {grep}) was silently ignored and the caller trusted a result it did not ask for.
 // Arguments owned by the wrapper layers (idempotency, verbosity, fields, auto-paging) are never refused here.
-export const WRAPPER_ARGS = ["idempotency_key", "verbosity", "fields", "all_pages", "max_items"];
+// Only arguments a wrapper layer really consumes on that path: own tools get idempotency (fields lives in the
+// list_files / grep_repo schemas); verbosity + auto-paging wrap official / hosted calls only (verbosity.mjs, pager.mjs).
+// Letting e.g. `verbosity` through on an own tool was a silent ignore again (found live 2026-12-04, wait_for_checks).
+export const OWN_PASS_ARGS = ["idempotency_key"];
+export const OFFICIAL_PASS_ARGS = ["idempotency_key", "verbosity", "all_pages", "max_items"];
+export const WRAPPER_ARGS = OFFICIAL_PASS_ARGS;
 // official = a tool of GitHub's server: its schemas leave additionalProperties out, so only an explicit `true` opts out.
 export function unknownArgs(tool, args, { official = false } = {}) {
   const s = tool && tool.inputSchema;
   if (!s || !s.properties || typeof s.properties !== "object" || !args || typeof args !== "object" || Array.isArray(args)) return null;
   if (official ? s.additionalProperties === true : s.additionalProperties !== false) return null;
   const known = Object.keys(s.properties);
-  const unknown = Object.keys(args).filter((k) => !known.includes(k) && !WRAPPER_ARGS.includes(k));
+  const pass = official ? OFFICIAL_PASS_ARGS : OWN_PASS_ARGS;
+  const unknown = Object.keys(args).filter((k) => !known.includes(k) && !pass.includes(k));
   if (!unknown.length) return null;
   return `unknown argument(s) ${unknown.join(", ")}; ${tool.name} takes ${known.length ? known.join(", ") : "no arguments"}. Nothing was read or changed.`;
 }
