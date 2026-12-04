@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  baseEffect, effectOf, annotationsFor, normalizeProfile, glob, toolVisible, filterTools, checkCall,
+  baseEffect, effectOf, annotationsFor, titleFor, normalizeProfile, glob, toolVisible, filterTools, checkCall,
   keyId, loadProfiles, profileFor, seedExistingKeys, rateOk, _resetRate,
 } from "../src/profiles.js";
 
@@ -26,7 +26,9 @@ test("arguments can upgrade a write to destructive", () => {
 });
 
 test("annotations follow the classification", () => {
-  assert.deepEqual(annotationsFor("get_me"), { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
+  assert.deepEqual(annotationsFor("get_me"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
+  assert.equal(annotationsFor("commit_files").idempotentHint, false);
+  assert.equal(annotationsFor("delete_branch").idempotentHint, false);
   assert.equal(annotationsFor("delete_branch").destructiveHint, true);
 });
 
@@ -66,7 +68,24 @@ test("tools/list is filtered and annotated per profile", () => {
   const all = filterTools(normalizeProfile({ tier: "full" }), tools);
   assert.equal(all.length, 4);
   assert.equal(all[3].annotations.title, "X");
+  assert.equal(all[3].title, "X", "a server-given title is kept, also as the tool's top-level title");
   assert.equal(all[3].annotations.readOnlyHint, true);
+  // ours get a generated title in both places (MCP 2025-06-18 Tool.title; older clients read annotations.title)
+  assert.equal(all[0].title, "Get me"); assert.equal(all[0].annotations.title, "Get me");
+  assert.equal(all[1].annotations.idempotentHint, false);
+  // official hints win over ours
+  const off = filterTools(normalizeProfile({ tier: "full" }), [{ name: "get_y", title: "Y tool", annotations: { idempotentHint: false, readOnlyHint: true } }])[0];
+  assert.equal(off.title, "Y tool"); assert.equal(off.annotations.title, "Y tool"); assert.equal(off.annotations.idempotentHint, false);
+});
+
+test("titleFor: words, acronyms, first word capitalised", () => {
+  assert.equal(titleFor("read_file_any_size"), "Read file any size");
+  assert.equal(titleFor("github_api"), "GitHub API");
+  assert.equal(titleFor("gh_run"), "gh CLI run");
+  assert.equal(titleFor("read_pull_requests"), "Read pull requests");
+  assert.equal(titleFor("wait_for_checks"), "Wait for checks");
+  assert.equal(titleFor("undo_commit"), "Undo commit");
+  assert.equal(titleFor(""), "");
   assert.equal(toolVisible(normalizeProfile({ tier: "full", deny_tools: ["commit_*"] }), "commit_files"), false);
 });
 

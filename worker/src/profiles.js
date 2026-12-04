@@ -129,7 +129,16 @@ export function effectOf(tool, args = {}) {
 // MCP tool annotations derived from the same table (clients treat them as hints only; we still enforce).
 export function annotationsFor(tool) {
   const e = baseEffect(tool);
-  return { readOnlyHint: e === "read", destructiveHint: e === "destructive", openWorldHint: true };
+  // idempotentHint (#83 item 2): repeating a read changes nothing; writes are not assumed idempotent (an identical
+  // second create/append/commit makes a second change) - callers get that only by passing idempotency_key.
+  return { readOnlyHint: e === "read", destructiveHint: e === "destructive", idempotentHint: e === "read", openWorldHint: true };
+}
+
+// Human title (#83 item 2) for tools that ship without one (ours): "read_file_any_size" -> "Read file any size".
+const TITLE_WORDS = { github: "GitHub", api: "API", gh: "gh CLI", pr: "PR", prs: "PRs", ci: "CI", ref: "ref", sha: "SHA", mcp: "MCP" };
+export function titleFor(name) {
+  const parts = String(name || "").split("_").filter(Boolean);
+  return parts.map((w, i) => TITLE_WORDS[w] || (i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
 }
 
 const TIER_ALLOWS = {
@@ -234,10 +243,13 @@ export function toolVisible(profile, tool) {
 
 export function filterTools(profile, tools, now = Date.now()) {
   if (!profile.enabled || (profile.expires_at && !(Date.parse(profile.expires_at) > now))) return [];
-  return (tools || []).filter((t) => toolVisible(profile, t.name)).map((t) => ({
-    ...t,
-    annotations: { ...annotationsFor(t.name), ...(t.annotations || {}) },
-  }));
+  return (tools || []).filter((t) => toolVisible(profile, t.name)).map((t) => {
+    // The server's own hints/titles win (official tools ship good ones); ours fill only what is missing.
+    const annotations = { ...annotationsFor(t.name), ...(t.annotations || {}) };
+    const title = t.title || annotations.title || titleFor(t.name);
+    if (!annotations.title) annotations.title = title;
+    return { ...t, title, annotations };
+  });
 }
 
 // Decide one tools/call. Returns { ok:true, effect } or { ok:false, code, reason } — reason names the setting to change.
