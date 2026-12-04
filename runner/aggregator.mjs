@@ -584,6 +584,9 @@ async function readMcpReply(res, who) {
 // search). We bridge to it with the same PAT for every tool the local server lacks, so ours is never a subset.
 export const REMOTE_URL = process.env.REMOTE_MCP_URL || "https://api.githubcopilot.com/mcp/";
 export const REMOTE_TOOLSETS = process.env.REMOTE_TOOLSETS || "all,copilot,copilot_spaces,github_support_docs_search";
+// Official server features: writes run directly (no MCP Apps form) + IFC labels on results unless IFC_LABELS=off.
+export const gmsFeatures = (env = process.env) => String(env.IFC_LABELS ?? "").trim().toLowerCase() === "off"
+  ? "mcp_apps_disable_form_deferral" : "mcp_apps_disable_form_deferral,ifc_labels";
 export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
   let session; // undefined = not initialized; null = server is stateless
   const post = (body, sid) => fetchImpl(url, {
@@ -591,7 +594,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
       authorization: "Bearer " + (typeof token === "function" ? token() : token), "mcp-protocol-version": "2025-06-18",
-      "x-mcp-toolsets": toolsets, "x-mcp-features": "mcp_apps_disable_form_deferral",
+      "x-mcp-toolsets": toolsets, "x-mcp-features": gmsFeatures(),
       ...(sid ? { "mcp-session-id": sid } : {}),
     },
     body: JSON.stringify(body),
@@ -624,7 +627,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
   };
 }
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -666,6 +669,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false };
         // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
         if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
+        // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.
+        if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
       } catch (e) {
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
