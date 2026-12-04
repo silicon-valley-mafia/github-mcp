@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { addExtraTools, SERVER_VERSION } from "../runner/server.mjs";
 import { CUSTOM_TOOLS } from "../runner/aggregator.mjs";
-import { baseEffect, ARG_DEPENDENT } from "../worker/src/profiles.js";
+import { baseEffect, ARG_DEPENDENT, DRY_RUN_TOOLS } from "../worker/src/profiles.js";
 import { PREFIX_CORE, DEFAULT_LISTED, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "../worker/src/listing.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,6 +35,7 @@ function effect(name) {
   // The Worker unwraps these BEFORE the permission check (worker/src/index.js), so they carry no class of their own.
   if (name === GITHUB_TOOL.name || name === GITHUB_CALL_TOOL.name) return "that of the tool it runs (`find` / `schema`: read, metadata only)";
   if (name === GITHUB_TOOLS_TOOL.name) return "read (metadata from the cached tool list; nothing is read from GitHub)";
+  if (DRY_RUN_TOOLS.has(name)) return `${baseEffect(name)} (with \`dry_run: true\`: read)`;
   if (ARG_DEPENDENT.has(name)) return "depends on the arguments (judged per call)";
   return baseEffect(name);
 }
@@ -73,7 +74,7 @@ export function renderToolsDoc() {
     "",
     "Permission class = the class of a plain call. Some arguments raise it: `update_ref force`, `git_push force_with_lease`,",
     "`git_branch_transfer delete_source`, `copy_path delete_source`, `concat_parts delete_parts`, `commit_files` with a",
-    "deletion -> destructive; `download_folder save_to` -> write; `actions_cleanup` is a read unless `dry_run: false`.",
+    "deletion -> destructive; `download_folder save_to` -> write; `actions_cleanup` is a read unless `dry_run: false`; `commit_files` / `patch_text` / `append_text` with `dry_run: true` are reads.",
     "",
     "## Contents",
     "",
