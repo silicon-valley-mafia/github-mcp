@@ -45,7 +45,7 @@ function tracker() {
 test("config: off by default; numbers validated with safe fallbacks", () => {
   assert.equal(queueConfig({}).enabled, false);
   assert.deepEqual(queueConfig({ QUEUE: "ON", QUEUE_CONCURRENCY: "2", QUEUE_MAX_PENDING: "5", QUEUE_MAX_WAIT_MS: "1000" }),
-    { enabled: true, concurrency: 2, maxPending: 5, maxWaitMs: 1000 });
+    { enabled: true, branchLock: true, mode: "queue", concurrency: 2, maxPending: 5, maxWaitMs: 1000 });
   const bad = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "0", QUEUE_MAX_WAIT_MS: "999999" });
   assert.equal(bad.concurrency, 4);
   assert.equal(bad.maxWaitMs, 60000);
@@ -53,7 +53,7 @@ test("config: off by default; numbers validated with safe fallbacks", () => {
 
 test("config: unset workflow variables arrive as empty strings -> defaults (live bug 2026-12-01: '' became maxPending 0)", () => {
   const c = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "", QUEUE_MAX_PENDING: "", QUEUE_MAX_WAIT_MS: "  " });
-  assert.deepEqual(c, { enabled: true, concurrency: 4, maxPending: 100, maxWaitMs: 60000 });
+  assert.deepEqual(c, { enabled: true, branchLock: true, mode: "queue", concurrency: 4, maxPending: 100, maxWaitMs: 60000 });
   assert.equal(queueConfig({ QUEUE: "on", QUEUE_MAX_PENDING: "0" }).maxPending, 0, "an explicit 0 is still allowed");
 });
 
@@ -63,6 +63,51 @@ test("lock keys: reads none; writes per owner/repo#branch (case-insensitive); re
   assert.equal(lockKeyFor(call("commit_files", { owner: "o", repo: "r" })), "o/r#*");
   assert.equal(lockKeyFor(call("create_gist", {})), "tool:create_gist");
   assert.equal(lockKeyFor({ method: "tools/list" }), null);
+});
+
+test("BRANCH_LOCK: on by default (also when the variable arrives empty), off only when set to off", () => {
+  assert.equal(queueConfig({}).mode, "branch_lock");
+  assert.equal(queueConfig({ BRANCH_LOCK: "" }).mode, "branch_lock");
+  assert.equal(queueConfig({ BRANCH_LOCK: " ON " }).mode, "branch_lock");
+  assert.equal(queueConfig({ BRANCH_LOCK: "Off" }).mode, "off");
+  assert.equal(queueConfig({ BRANCH_LOCK: "off", QUEUE: "on" }).mode, "queue", "the queue always locks branches");
+  assert.equal(queueConfig({}).enabled, false, "the full queue stays off by default");
+});
+
+test("lock keys in branch-lock mode: only writes that name a branch", () => {
+  assert.equal(lockKeyFor(call("create_or_update_file", { owner: "O", repo: "R", branch: "refs/heads/dev" }), true), "o/r#dev");
+  assert.equal(lockKeyFor(call("update_ref", { owner: "o", repo: "r", ref: "heads/x", sha: "a" }), true), "o/r#x");
+  assert.equal(lockKeyFor(call("upload_chunk", { seq: 0, data_base64: "AA==" }), true), null, "uploads never wait");
+  assert.equal(lockKeyFor(call("issue_write", { owner: "o", repo: "r", method: "create" }), true), null);
+  assert.equal(lockKeyFor(call("create_gist", {}), true), null);
+  assert.equal(lockKeyFor(call("get_file_contents", { owner: "o", repo: "r", ref: "main" }), true), null, "reads never lock");
+});
+
+test("branch-lock mode: same-branch writes one at a time in order; everything else unlimited", async () => {
+  const q = makeQueue({ enabled: false, branchLock: true, mode: "branch_lock", concurrency: 1, maxPending: 100, maxWaitMs: 5000 });
+  const same = tracker();
+  await Promise.all([1, 2, 3, 4].map((i) => q.run("o/r#main", same.task(i))));
+  assert.equal(same.max, 1);
+  assert.deepEqual(same.order.filter((s) => s.startsWith("start:")), ["start:1", "start:2", "start:3", "start:4"]);
+  const other = tracker();
+  await Promise.all(Array.from({ length: 20 }, (_, i) => q.run(i < 10 ? null : `o/r#b${i}`, other.task(i))));
+  assert.equal(other.max, 20, "concurrency 1 is ignored: reads + different branches all overlap");
+  assert.equal(q.stats().mode, "branch_lock");
+  assert.equal(q.stats().started, 14, "4 same-branch + 10 branch writes counted; key-less calls are not");
+});
+
+test("withQueue in branch-lock mode: two writes to one branch reach the tool one at a time; uploads in parallel", async () => {
+  let active = 0, max = 0;
+  const inner = async (req, res) => { for await (const _ of req) {} active++; max = Math.max(max, active); await sleep(15); active--; res.writeHead(200); res.end("{}"); };
+  const h = withQueue(inner, makeQueue(queueConfig({})));
+  assert.notEqual(h, inner, "default config wraps the handler");
+  const send = (name, args) => h(fakeReq(JSON.stringify(call(name, args))), fakeRes());
+  await Promise.all([1, 2, 3].map(() => send("commit_files", { owner: "o", repo: "r", branch: "main" })));
+  assert.equal(max, 1);
+  max = 0;
+  await Promise.all([1, 2, 3].map((i) => send("upload_chunk", { seq: i, data_base64: "AA==" })));
+  assert.equal(max, 3);
+  assert.equal(withQueue(inner, makeQueue(queueConfig({ BRANCH_LOCK: "off" }))), inner, "BRANCH_LOCK=off: untouched");
 });
 
 test("off: run() calls straight through, no limits", async () => {
