@@ -280,6 +280,46 @@ async function main() {
     const r = await call("concat_parts", { owner: O, repo: R, branch: B, message: "e2e: join", parts: [`x/${RUN}/j.001`, `x/${RUN}/j.002`], target: `x/${RUN}/j.bin`, expected_sha256: sha256(whole), delete_parts: true });
     ok(r.sha256 === sha256(whole) && r.parts_deleted, "join wrong");
   });
+  // research #83 item 30: dry_run writes nothing and returns a plan; the plan applies exactly that; a moved branch makes it stale.
+  await t("dry_run + plan", async () => {
+    const args = { owner: O, repo: R, branch: B, message: "e2e: planned", files: [{ path: `x/${RUN}/u/plan.txt`, text: "planned\n" }] };
+    const d = await call("commit_files", { ...args, dry_run: true });
+    ok(d.dry_run === true && d.written === false && /^p1\./.test(d.plan || ""), `bad dry run ${JSON.stringify(d).slice(0, 160)}`);
+    ok(d.files?.[0]?.change === "create" && d.files[0].blob_after === gitBlobSha(Buffer.from("planned\n")), "dry run file wrong");
+    let absent = false; try { await call("read_file_any_size", { owner: O, repo: R, path: `x/${RUN}/u/plan.txt`, ref: B, as: "none" }); } catch { absent = true; }
+    ok(absent, "dry run WROTE the file");
+    const w = await call("commit_files", { ...args, plan: d.plan });
+    ok(w.written && w.files[`x/${RUN}/u/plan.txt`]?.blob_sha === gitBlobSha(Buffer.from("planned\n")), "plan not applied as previewed");
+    const p = await call("patch_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/u/plan.txt`, message: "e2e: planned patch", edits: [{ old: "planned", new: "PLANNED" }], dry_run: true });
+    ok(p.written === false && /-planned\n\+PLANNED/.test(p.files?.[0]?.diff || ""), "patch dry run diff wrong");
+    await call("append_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/u/other.txt`, message: "e2e: move branch", text: "x" });
+    let stale = false; try { await call("patch_text", { owner: O, repo: R, branch: B, path: `x/${RUN}/u/plan.txt`, message: "e2e: planned patch", edits: [{ old: "planned", new: "PLANNED" }], plan: p.plan }); } catch (e) { stale = /stale plan/i.test(e.message); }
+    ok(stale, "moved branch did NOT make the plan stale");
+    return "preview, apply, stale refused";
+  });
+  // research #83 item 31: undo one commit by SHORT sha; later-changed files are kept; a second undo writes nothing.
+  await t("undo_commit", async () => {
+    const f = (n) => `x/${RUN}/u/${n}`;
+    await call("commit_files", { owner: O, repo: R, branch: B, message: "e2e: undo base", files: [{ path: f("a.txt"), text: "one\n" }, { path: f("k.txt"), text: "k1\n" }] });
+    const c = await call("commit_files", { owner: O, repo: R, branch: B, message: "e2e: to undo", files: [{ path: f("a.txt"), text: "two\n" }, { path: f("n.txt"), text: "new\n" }, { path: f("k.txt"), text: "k2\n" }] });
+    await call("patch_text", { owner: O, repo: R, branch: B, path: f("k.txt"), message: "e2e: later edit", edits: [{ old: "k2", new: "k3" }] });
+    const d = await call("undo_commit", { owner: O, repo: R, branch: B, commit: c.commit.slice(0, 7), dry_run: true });
+    ok(d.undo_of === c.commit && d.written === false && d.plan, "short sha not resolved / no plan");
+    ok(JSON.stringify(d.skipped.map((s) => s.path)) === JSON.stringify([f("k.txt")]), `skipped ${JSON.stringify(d.skipped)}`);
+    const u = await call("undo_commit", { owner: O, repo: R, branch: B, commit: c.commit.slice(0, 7), plan: d.plan });
+    ok(u.written && u.undone.length === 2, `undo ${JSON.stringify(u).slice(0, 200)}`);
+    const ls = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}/u` });
+    const blob = (n) => (ls.files || []).find((x) => x.path === f(n))?.git_blob_sha;
+    ok(blob("a.txt") === gitBlobSha(Buffer.from("one\n")) && !blob("n.txt") && blob("k.txt") === gitBlobSha(Buffer.from("k3\n")), "tree after undo wrong");
+    const again = await call("undo_commit", { owner: O, repo: R, branch: B, commit: c.commit });
+    ok(again.written === false && again.already_undone.length === 2 && /nothing left to undo/.test(again.note || ""), `second undo ${JSON.stringify(again).slice(0, 200)}`);
+    return "short sha, 2 restored, 1 kept, repeat = no-op";
+  });
+  // research #83 item 18: the sandbox is private (no wiki on GitHub Free) -> the clear "no wiki yet" answer, or a page list.
+  await t("wiki", async () => {
+    try { const r = await call("wiki", { owner: O, repo: R, action: "list" }); ok(Array.isArray(r.pages), "no pages array"); return `${r.pages.length} pages`; }
+    catch (e) { ok(/has no wiki yet/i.test(e.message), e.message); return "no wiki yet (expected on a private Free repo)"; }
+  });
   await t("read_file_padded", async () => { const r = await call("read_file_padded", { owner: O, repo: R, path: `x/${RUN}/b.bin`, ref: B }); ok(sha256(Buffer.from(r.content_base64, "base64")) === sha256(bin), "bytes differ"); ok(callLog.at(-1).bytes >= 60000, `result only ${callLog.at(-1).bytes} B`); });
   await t("update_ref", async () => {
     await call("update_ref", { owner: O, repo: R, ref: `heads/${B}-ref`, sha: main0.commit?.sha || main0.sha, create_if_missing: true });
