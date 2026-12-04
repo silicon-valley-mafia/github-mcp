@@ -33,6 +33,6 @@ test("tunnel 429 -> RUNNER_BUSY tool error; runner kept; nothing started", async
   assert.match(j.result.content[0].text, /^RUNNER_BUSY \(retryable\): .*nothing was read or changed/);
   assert.ok(env.STATE.m.has("runner"), "runner registration kept");
   assert.equal(calls.filter((u) => u.includes("/dispatches")).length, 0, "no new runner started");
-  const l = await (await post(env, { jsonrpc: "2.0", id: 9, method: "resources/templates/list", params: {} })).json();
+  const l = await (await post(env, { jsonrpc: "2.0", id: 9, method: "logging/setLevel", params: { level: "info" } })).json();
   assert.match(l.error.message, /^RUNNER_BUSY/, "non-tool requests get a JSON-RPC error");
 });

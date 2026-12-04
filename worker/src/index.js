@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.12.0";
+export const VERSION = "0.13.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -21,6 +21,7 @@ import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } 
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
+import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -420,7 +421,8 @@ async function handleMcp(request, env, ctx) {
   let msg;
   try { msg = JSON.parse(bodyText); } catch { return rpcError(null, -32700, "Parse error", 400); }
   if (Array.isArray(msg)) return rpcError(null, -32600, "Batch requests are not supported", 400);
-  const { id, method } = msg || {};
+  const { id } = msg || {};
+  let method = (msg || {}).method; // resources/read becomes a tools/call below
   let params = (msg || {}).params;
   let bodyOut = bodyText;
   let unwrapped = false; // github / github_call: re-encoded only for a runner that can't unwrap itself (see forward below)
@@ -441,7 +443,11 @@ async function handleMcp(request, env, ctx) {
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
-  const tt = (text, isError) => reply({ content: [{ type: "text", text }], isError: !!isError });
+  // resources/read runs as a read_file_any_size tools/call (src/resources.js); its early refusals (permission, rate,
+  // runner starting) must reach the client as JSON-RPC errors, not tool results.
+  let resourceUri = null;
+  const tt = (text, isError) => (resourceUri ? json({ jsonrpc: "2.0", id, error: { code: -32603, message: text } })
+    : reply({ content: [{ type: "text", text }], isError: !!isError }));
   const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
   // github_call (compact listing, #93): unwrapped here, so everything below (permissions, audit, forwarding,
   // timeouts) sees the INNER tool exactly as if it had been called by its own name.
@@ -453,6 +459,14 @@ async function handleMcp(request, env, ctx) {
     params = u.params;
     unwrapped = true;
   }
+  if (method === "resources/read") {
+    const rc = resourceCall(params);
+    if (rc.error) return json({ jsonrpc: "2.0", id, error: rc.error });
+    resourceUri = rc.uri;
+    method = "tools/call";
+    params = rc.params;
+    bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+  }
   const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
   if (method === "initialize") {
@@ -461,13 +475,14 @@ async function handleMcp(request, env, ctx) {
     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
-      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
       serverInfo: SERVER_INFO,
       instructions: INSTRUCTIONS,
     });
   }
   if (method === "ping") return rpcResult(id, {});
   if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
+  if (method === "resources/templates/list") return reply({ resourceTemplates: RESOURCE_TEMPLATES }, { ttlMs: 300000, cacheScope: "public" });
   // Prompts (#83 P2, src/prompts.js): the same for every connection, answered here without the runner.
   if (method === "prompts/list") return reply({ prompts: listPrompts() }, { ttlMs: 300000, cacheScope: "public" });
   if (method === "prompts/get") {
@@ -582,6 +597,14 @@ async function handleMcp(request, env, ctx) {
   }
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
+  }
+  if (resourceUri) {
+    const text = await res.text();
+    const m = pickMessage(text, res.headers.get("content-type"), id);
+    if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
+    if (m.error) return json({ jsonrpc: "2.0", id, error: m.error });
+    const r = resourceResult(resourceUri, m.result);
+    return r.error ? json({ jsonrpc: "2.0", id, error: r.error }) : reply(r.result);
   }
   if (modern) {
     const text = await res.text();
