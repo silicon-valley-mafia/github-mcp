@@ -2,6 +2,7 @@
 // A "connection" = one client key from MCP_KEY. It is identified by a short SHA-256 id of the key, never the key
 // itself. A profile can only NARROW what the server's GitHub token allows; it never widens it.
 // Pure functions + a tiny KV store wrapper, so the Worker and the tests share the same logic.
+import { parseResearchId, searchScopes } from "./research-ids.js";
 
 export const TIERS = ["read-only", "read-write", "full"];
 export const DEFAULT_TIER = "read-only";
@@ -20,6 +21,7 @@ const EXPLICIT = {
   // runner/issue-tools.mjs (#83 items 19, 21, 23)
   milestones: "write", // action list is read, delete is destructive (effectOf())
   create_repository_from_template: "write",
+  search: "read", fetch: "read", // runner/research-tools.mjs (#83 item 27, ChatGPT deep research interface)
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
   copy_path: "write", concat_parts: "write", update_repository: "write", issue_dependencies: "write", sub_issues: "write",
@@ -188,6 +190,16 @@ export function reposOf(tool, args) {
   }
   // the template is read and the new repository is created: both must be on the connection's repo list (no
   // "owner/*" entry: owner here is the NEW repository's owner, not a repo scope)
+  // search / fetch: the repositories are inside the query (repo:/user:/org:) or the id. A search without a scope
+  // covers every allowed owner, so it counts as "*/*" (a connection with a repo list must name a repo: in the query).
+  if (tool === "search") {
+    const s = searchScopes(args.query);
+    for (const r of s.repos) add(r.owner, r.repo);
+    for (const o of s.owners) add(o, "*");
+    if (!s.repos.length && !s.owners.length) out.push("*/*");
+    return out;
+  }
+  if (tool === "fetch") { const p = parseResearchId(args.id); if (!p.error) add(p.owner, p.repo); else out.push("*/*"); return out; }
   if (tool === "create_repository_from_template") { add(args.template_owner, args.template_repo); add(args.owner || args.template_owner, args.name); return out; }
   add(args.owner, args.repo);
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
