@@ -201,6 +201,60 @@ test("read_file_any_size: facts, slices, text vs base64, inline limit", async ()
   assert.equal(Buffer.from(r.content_base64, "base64").toString(), "héllo");
 });
 
+test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", async () => {
+  const big = Buffer.alloc(450000, 0x42);
+  const g = fakeGitHub({ files: { "d/a b.txt": "hi", "big.txt": big.toString(), "e.txt": "" } });
+  const t = A.makeTools({ gh: g.gh });
+  let r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "d/a b.txt", as: "link", ref: "main" });
+  assert.equal(r.text, undefined);
+  assert.match(r.content_note, /as=link/);
+  assert.deepEqual(r.resource_links, [{ uri: `github://${base.owner}/${base.repo}/d/a%20b.txt?ref=main&offset=0&length=2`, name: "a b.txt",
+    mimeType: "text/plain", description: "d/a b.txt bytes 0-1 of 2", size: 2 }]);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt" });
+  assert.equal(r.text, undefined);
+  assert.match(r.content_note, /over max_inline_bytes 30000[\s\S]*resources\/read/);
+  assert.equal(r.resource_links.length, 1);
+  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?offset=0&length=200000`);
+  assert.equal(r.resource_links[0].description, "big.txt bytes 0-199999 of 450000; next part: offset=200000");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 400000, max_inline_bytes: 100 });
+  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?offset=400000&length=50000`);
+  assert.equal(r.resource_links[0].description, "big.txt bytes 400000-449999 of 450000");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 0, length: 10 });
+  assert.equal(r.text, "BBBBBBBBBB");
+  assert.equal(r.resource_links, undefined, "small slices stay inline, no link");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", as: "none" });
+  assert.equal(r.resource_links, undefined, "as=none: facts only");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "e.txt", as: "link" });
+  assert.equal(r.resource_links, undefined);
+  assert.match(r.content_note, /slice is empty/);
+  assert.equal(A.fileLink({ owner: "o", repo: "r", path: "x", length: 0 }), null);
+  assert.equal(A.fileLink({ owner: "o", repo: "r", path: "a/b c+d", ref: "feat/x", offset: 7, length: 3 }).uri, "github://o/r/a/b%20c%2Bd?ref=feat%2Fx&offset=7&length=3");
+  assert.equal(A.fileLink({ owner: "o", repo: "r", path: "x", length: 5 }).mimeType, "application/octet-stream");
+});
+
+test("handler: resource_links become resource_link content items after the JSON text", async () => {
+  const link = { uri: "github://o/r/a.txt?offset=0&length=3", name: "a.txt", mimeType: "text/plain", description: "a.txt bytes 0-2 of 3", size: 3 };
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x",
+    tools: { read_file_any_size: async () => ({ size: 3, resource_links: [link, null, { uri: 5 }] }), write_binary: async () => ({ ok: 1 }) },
+    callOfficialImpl: async (_u, _t, msg) => ({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }),
+  });
+  const call = async (name) => {
+    let out = "";
+    const req = (async function* () { yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } })); })();
+    req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+    await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+    return JSON.parse(out).result;
+  };
+  let r = await call("read_file_any_size");
+  assert.equal(r.content.length, 2, "bad entries skipped");
+  assert.equal(r.content[0].type, "text");
+  assert.deepEqual(JSON.parse(r.content[0].text).resource_links[0], link, "JSON copy kept for text-only clients");
+  assert.deepEqual(r.content[1], { type: "resource_link", ...link });
+  r = await call("write_binary");
+  assert.equal(r.content.length, 1);
+});
+
 test("list_files", async () => {
   const g = fakeGitHub({ files: { "docs/a.md": "1", "docs/b.png": "22", "x.txt": "3" } });
   const r = await A.makeTools({ gh: g.gh }).list_files({ owner: base.owner, repo: base.repo, path: "docs" });
