@@ -7,6 +7,12 @@
 //   QUEUE_MAX_WAIT_MS   longest wait before giving up (default 60000, below the Worker's 110 s forward limit)
 // Writes to the same owner/repo/branch run one at a time (in arrival order); reads and writes elsewhere overlap.
 // A refused call never reached GitHub: the error says "Nothing was read or changed" and is safe to repeat.
+//
+// BRANCH_LOCK (#83 item 7, owner ruling 2026-12-04: ON by default) - with QUEUE off, still let only ONE write at a time
+// touch a given owner/repo/branch (others wait their turn, up to QUEUE_MAX_WAIT_MS), so parallel agents writing to
+// the same branch do not race each other into "branch moved" retries. No limit on anything else: reads, writes to
+// other branches and writes that name no branch (issues, uploads, gists...) never wait. BRANCH_LOCK=off turns it
+// off; QUEUE=on includes it anyway. Scope: one runner (split layout / a hand-over overlap = two independent locks).
 import { effectOf } from "../worker/src/profiles.js";
 
 export function queueConfig(env = process.env) {
@@ -16,8 +22,12 @@ export function queueConfig(env = process.env) {
     const n = Number(v);
     return Number.isFinite(n) && n >= lo && n <= hi ? Math.floor(n) : d;
   };
+  const enabled = String(env.QUEUE || "off").toLowerCase() === "on";
+  const branchLock = String(env.BRANCH_LOCK ?? "").trim().toLowerCase() !== "off"; // unset / "" / on = on
   return {
-    enabled: String(env.QUEUE || "off").toLowerCase() === "on",
+    enabled,
+    branchLock,
+    mode: enabled ? "queue" : branchLock ? "branch_lock" : "off",
     concurrency: num(env.QUEUE_CONCURRENCY, 4, 1, 64),
     maxPending: num(env.QUEUE_MAX_PENDING, 100, 0, 10000),
     maxWaitMs: num(env.QUEUE_MAX_WAIT_MS, 60000, 100, 105000),
@@ -25,15 +35,18 @@ export function queueConfig(env = process.env) {
 }
 
 // Lock key for a tools/call: writes lock their branch (or the whole repo when no branch is given); reads lock nothing.
-export function lockKeyFor(msg) {
+// branchOnly (BRANCH_LOCK mode): only writes that NAME a branch lock it; everything else passes (null).
+export function lockKeyFor(msg, branchOnly = false) {
   if (!msg || msg.method !== "tools/call" || !msg.params) return null;
   const name = String(msg.params.name || "");
   const a = msg.params.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {};
   let effect;
   try { effect = effectOf(name, a); } catch { effect = "write"; }
   if (effect === "read") return null;
+  const named = a.branch || a.ref || a.head;
+  if (branchOnly && (!a.owner || !a.repo || !named)) return null;
   if (!a.owner || !a.repo) return `tool:${name}`; // writes without a repo (gists, notifications...) serialise per tool
-  const branch = String(a.branch || a.ref || a.head || "*").replace(/^(refs\/)?heads\//, "");
+  const branch = String(named || "*").replace(/^(refs\/)?heads\//, "");
   return `${String(a.owner).toLowerCase()}/${String(a.repo).toLowerCase()}#${branch}`;
 }
 
@@ -42,17 +55,19 @@ export class QueueError extends Error {
 }
 
 export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
+  const mode = cfg.mode || (cfg.enabled ? "queue" : "off");
+  const limit = mode === "branch_lock" ? Infinity : cfg.concurrency; // branch lock: no overall limit
   let running = 0;
   const locked = new Set();
   const waiting = []; // { key, start, resolve, reject, timer }
   const stats = { started: 0, finished: 0, failed: 0, refused_full: 0, timed_out: 0, dropped_gone: 0, max_waiting: 0, max_wait_ms: 0 };
 
-  const runnable = (key) => running < cfg.concurrency && (key === null || !locked.has(key));
+  const runnable = (key) => running < limit && (key === null || !locked.has(key));
   // The slot (and the lock) is taken at hand-off time, so a burst of releases can never overshoot the limit.
   const reserve = (key) => { running++; if (key !== null) locked.add(key); };
 
   function pump() {
-    for (let i = 0; i < waiting.length && running < cfg.concurrency; i++) {
+    for (let i = 0; i < waiting.length && running < limit; i++) {
       const w = waiting[i];
       if (!runnable(w.key)) continue;
       // Same-key arrival order: an earlier waiter for this key always goes first (it is earlier in the array).
@@ -98,10 +113,12 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
 
   return {
     config: cfg,
-    stats: () => ({ enabled: cfg.enabled, running, waiting: waiting.length, locked: locked.size, ...stats }),
+    mode,
+    stats: () => ({ enabled: cfg.enabled, mode, running, waiting: waiting.length, locked: locked.size, ...stats }),
     // Runs fn when allowed. Errors from fn pass through unchanged; the slot and the lock are always released.
     async run(key, fn, signal) {
-      if (!cfg.enabled) return fn();
+      if (mode === "off") return fn();
+      if (mode === "branch_lock" && key === null) return fn(); // nothing to lock: not counted, never waits
       const t0 = now();
       await acquire(key, signal);
       stats.max_wait_ms = Math.max(stats.max_wait_ms, now() - t0);
@@ -122,10 +139,11 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
   };
 }
 
-// Wraps the runner's http handler. Queue off -> untouched. Queue on -> POST /mcp tools/call waits for its turn;
+// Wraps the runner's http handler. Mode off -> untouched. Queue / branch lock -> POST /mcp tools/call waits for its turn;
 // a refusal is answered as a normal tool error (retryable) without calling the tool.
 export function withQueue(httpHandler, queue) {
-  if (!queue.config.enabled) return httpHandler;
+  const mode = queue.mode || (queue.config.enabled ? "queue" : "off");
+  if (mode === "off") return httpHandler;
   return async (req, res) => {
     const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
     if (url !== "/mcp" || req.method !== "POST") return httpHandler(req, res);
@@ -146,7 +164,7 @@ export function withQueue(httpHandler, queue) {
     const ev = typeof res.on === "function" && typeof res.off === "function";
     if (ev) res.on("close", onClose);
     try {
-      return await queue.run(lockKeyFor(msg), () => httpHandler(replay, res), gone.signal);
+      return await queue.run(lockKeyFor(msg, mode === "branch_lock"), () => httpHandler(replay, res), gone.signal);
     } catch (e) {
       if (!(e instanceof QueueError)) throw e;
       if (e.code === "CLIENT_GONE") return; // nobody is listening any more

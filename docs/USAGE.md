@@ -201,11 +201,13 @@ Use it when a write might be repeated, above all after a timeout, where you cann
 | Text starts with | Meaning | What to do |
 |---|---|---|
 | `RUNNER_STARTING` | the runner is waking up | call `wake_runner` or wait ~60 s, then repeat the same call |
-| `QUEUE_FULL` / `QUEUE_TIMEOUT` | the optional call queue is busy (only when `QUEUE=on`) | wait a few seconds, repeat |
+| `QUEUE_FULL` / `QUEUE_TIMEOUT` | the optional call queue is busy (`QUEUE=on`), or another write to the same branch held it longer than `QUEUE_MAX_WAIT_MS` (branch lock, on by default) | wait a few seconds, repeat |
 | `RATE_LIMITED` | this connection's calls-per-minute limit | wait ~60 s, repeat |
 | `PERMISSION_DENIED` | this connection may not do that | do not repeat; ask the owner to change the setting named in the message |
 
 All of these mean **nothing was read or changed**.
+
+**One writer per branch (on by default).** When several agents write to the same branch at the same time, the runner lets one write through and holds the others until it finishes (in arrival order, at most `QUEUE_MAX_WAIT_MS`, default 60 s). Reads, writes to other branches and writes that name no branch (issues, uploads, gists) never wait. Turn it off with the repository variable `BRANCH_LOCK=off` (then restart the runner). `QUEUE=on` always includes it. It covers one runner: in the split layout, or during the short hand-over overlap, two runners lock independently.
 
 ## When a call runs too long or ends unclearly (Worker 0.5.1 / runner 0.8.1)
 
