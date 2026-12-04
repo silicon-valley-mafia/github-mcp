@@ -22,6 +22,7 @@ const EXPLICIT = {
   milestones: "write", // action list is read, delete is destructive (effectOf())
   create_repository_from_template: "write",
   search: "read", fetch: "read", // runner/research-tools.mjs (#83 item 27, ChatGPT deep research interface)
+  undo_commit: "write", // runner/undo-tools.mjs (#83 item 31): one new commit; dry_run:true is a read
   wiki: "write", // runner/wiki-tools.mjs (#83 item 18): list/read/search are read, delete is destructive (effectOf())
   write_binary: "write", upload_chunk: "write", delete_upload: "write", // runner-local scratch, not GitHub
   commit_files: "write", append_text: "write", patch_text: "write",
@@ -57,7 +58,7 @@ export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki"]);
 // Write tools with dry_run (runner/plan.mjs, #83 item 30): {dry_run: true} is a read. They stay unlisted for read-only
 // connections (tool lists unchanged), which can still preview through `github` {tool, arguments}.
-export const DRY_RUN_TOOLS = new Set(["commit_files", "patch_text", "append_text"]);
+export const DRY_RUN_TOOLS = new Set(["commit_files", "patch_text", "append_text", "undo_commit"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
 export function graphqlIsWrite(q) {
@@ -220,7 +221,7 @@ export function reposOf(tool, args) {
 // Tools that write git content to a branch; with write_branches set they must name the branch.
 const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
   "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder",
-  "git_branch_transfer"]);
+  "git_branch_transfer", "undo_commit"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.
 export function toolVisible(profile, tool) {

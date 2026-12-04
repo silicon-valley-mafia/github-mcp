@@ -14,6 +14,7 @@
 // Repository visibility is looked up (GET /repos/o/r) and cached for 10 minutes; a failed lookup leaves the label out
 // rather than guess. Error results are never labelled. Setting IFC_LABELS: on (default) | off.
 import { parseResearchId } from "../worker/src/research-ids.js";
+import { DRY_RUN_TOOLS } from "../worker/src/profiles.js";
 
 export const PT = Object.freeze({ integrity: "trusted", confidentiality: "private" });
 export const PU = Object.freeze({ integrity: "untrusted", confidentiality: "private" });
@@ -24,7 +25,7 @@ const CONTENT = new Set(["read_file_any_size", "read_blob", "read_file_padded", 
   "read_pull_requests", "repo_overview", "read_issue_comments", "wait_for_checks", "fetch", "git_session_open", "gh_run"]);
 const METADATA = new Set(["write_binary", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts", "update_ref",
   "delete_branch", "update_repository", "issue_dependencies", "sub_issues", "actions_cleanup", "upload_release_asset",
-  "milestones", "git_push", "git_branch_transfer", "delete_repository", "wiki"]);
+  "milestones", "git_push", "git_branch_transfer", "delete_repository", "wiki", "undo_commit"]);
 const SERVER = new Set(["server_info", "wake_runner", "delete_upload", "upload_chunk"]);
 
 export const contentLabel = (isPrivate) => (isPrivate ? PT : UU);
@@ -87,7 +88,7 @@ export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttl
       const priv = r ? await isPrivate(r.owner, r.repo) : null;
       const content = CONTENT.has(tool) || tool === "github_api" || (tool === "milestones" && args.action === "list") ||
         (tool === "wiki" && ["list", "read", "search"].includes(args.action)) || // wiki pages are user content
-        (args.dry_run === true && ["commit_files", "patch_text", "append_text"].includes(tool)); // a dry run shows file text (diffs)
+        (args.dry_run === true && DRY_RUN_TOOLS.has(tool)); // a dry run shows file text (diffs)
 
       if (priv !== null) label = content ? contentLabel(priv) : metadataLabel(priv);
     }

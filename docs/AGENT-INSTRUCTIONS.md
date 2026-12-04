@@ -39,6 +39,7 @@ CHOOSING THE TOOL
     comments of one issue/PR, by author or text  read_issue_comments (authors, exclude_authors, contains, sort)
     new repo from a template repository          create_repository_from_template
     find anything, then read one result whole    search (query, GitHub syntax) -> fetch (id: o/r, o/r#12, o/r:path)
+    undo a commit (unchanged files only)         undo_commit (commit = the sha a write returned; dry_run first)
     a repository's wiki (list/read/search/write) wiki (action ...; the wiki needs a first page made on github.com)
     attach a file to a release                   upload_release_asset (release itself: github_api /releases)
     copy / move files or join parts              copy_path, concat_parts

@@ -74,7 +74,7 @@ export function renderToolsDoc() {
     "",
     "Permission class = the class of a plain call. Some arguments raise it: `update_ref force`, `git_push force_with_lease`,",
     "`git_branch_transfer delete_source`, `copy_path delete_source`, `concat_parts delete_parts`, `commit_files` with a",
-    "deletion -> destructive; `download_folder save_to` -> write; `actions_cleanup` is a read unless `dry_run: false`; `commit_files` / `patch_text` / `append_text` with `dry_run: true` are reads.",
+    "deletion -> destructive; `download_folder save_to` -> write; `actions_cleanup` is a read unless `dry_run: false`; `commit_files` / `patch_text` / `append_text` / `undo_commit` with `dry_run: true` are reads.",
     "",
     "## Contents",
     "",
