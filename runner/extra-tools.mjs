@@ -5,6 +5,7 @@
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256, mimeOf } from "./aggregator.mjs";
+import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 
 const MAX_INLINE = 200000;
 const DEFAULT_INLINE = 30000;
@@ -209,10 +210,11 @@ export const EXTRA_TOOLS = [
     description:
       "Edit a text file in place on the server side: each edit replaces an exact string (old) with new. By default old " +
       "must occur exactly once; set count to the exact number expected, or 0 for every occurrence (at least one). All " +
-      "edits land in one commit or none. Only the edits travel through you, not the file.",
+      "edits land in one commit or none. Only the edits travel through you, not the file. " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
+      ...DRY_RUN_PROPS,
       edits: {
         type: "array", minItems: 1, maxItems: 50,
         items: S({ old: str("Exact text to find"), new: str("Replacement text"), count: num("Expected occurrences (default 1; 0 = all)") }, ["old", "new"]),
@@ -594,8 +596,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       });
       let report = [];
       let before = 0;
+      const pa = planArgs(a);
       const r = await commitChanges(gh, {
-        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
           let old;
           try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) {
@@ -623,6 +626,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           return [{ path: a.path, bytes }];
         },
       });
+      if (pa.dryRun) return { ...r, edits: report };
       const f = r.files[a.path];
       return { written: true, commit: r.commit, path: a.path, edits: report, bytes_before: before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256, attempts: r.attempts };
     },
