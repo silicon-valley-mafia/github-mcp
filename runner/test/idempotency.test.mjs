@@ -59,6 +59,20 @@ test("no key: passes straight through (key never required)", async () => {
   assert.equal(s.runs, 2);
 });
 
+test("dry_run:true never takes the key: every dry run runs, the real call with the same key then runs once (#83 item 30)", async () => {
+  const s = toolServer();
+  const h = withIdempotency(s.http, makeIdempotencyStore());
+  const r1 = fakeRes(); await h(fakeReq(call(1, "commit_files", { title: "x", dry_run: true, [ARG]: "k-9" })), r1);
+  await h(fakeReq(call(2, "commit_files", { title: "x", dry_run: true, [ARG]: "k-9" })), fakeRes());
+  assert.equal(s.runs, 2);
+  assert.deepEqual(s.seen[0], { title: "x", dry_run: true }, "key removed before the tool sees the arguments");
+  assert.equal(JSON.parse(r1.body).id, 1);
+  const r3 = fakeRes(); await h(fakeReq(call(3, "commit_files", { title: "x", plan: "p", [ARG]: "k-9" })), r3);
+  await h(fakeReq(call(4, "commit_files", { title: "x", plan: "p", [ARG]: "k-9" })), fakeRes());
+  assert.equal(s.runs, 3, "real call ran once, its repeat was a replay (no conflict with the dry runs)");
+  assert.equal(text(r3), "created #3");
+});
+
 test("same key + same args: runs once, repeat gets the first reply (new id, marked replay); key never reaches the tool", async () => {
   const s = toolServer();
   const h = withIdempotency(s.http, makeIdempotencyStore());

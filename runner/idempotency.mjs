@@ -152,6 +152,11 @@ export function withIdempotency(httpHandler, store) {
 
     const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
     if (!args || typeof args !== "object" || args[ARG] === undefined) return httpHandler(replay(raw), res);
+    // #83 item 30: a dry run writes nothing, so it must not take the key (the real call that follows may use it).
+    if (args.dry_run === true) {
+      const { [ARG]: _k, ...plain } = args;
+      return httpHandler(replay(Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: plain } }))), res);
+    }
 
     const key = String(args[ARG]);
     const id = msg.id;
