@@ -318,12 +318,14 @@ export const CUSTOM_TOOLS = [
       "inline) adds a resource_link github://owner/repo/path?ref=&offset=&length= that MCP clients read with resources/read " +
       "(up to 200000 bytes per link) - the content then stays out of the conversation until needed. Such replies also " +
       "list read_calls: the exact read_file_any_size calls (max 8, parts of max_inline_bytes) that return the content " +
-      "inline, for clients that cannot use resources/read; read_calls_next_offset says where to go on.",
+      "inline, for clients that cannot use resources/read; read_calls_next_offset says where to go on. as=\"image\" " +
+      "(PNG/JPEG/GIF/WebP up to 1 MiB, whole file) returns the picture as an MCP image item that vision-capable " +
+      "clients show directly (e.g. GUI screenshots of an interactive-runner session), plus the facts as text.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
       offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
       max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
-      as: { type: "string", enum: ["auto", "text", "base64", "none", "link"], description: "auto (default): text if UTF-8, else base64; none: facts only; link: facts + a resource_link instead of the content" },
+      as: { type: "string", enum: ["auto", "text", "base64", "none", "link", "image"], description: "auto (default): text if UTF-8, else base64; none: facts only; link: facts + a resource_link instead of the content; image: an MCP image item (PNG/JPEG/GIF/WebP, whole file, max 1 MiB)" },
     }, ["owner", "repo", "path"]),
   },
   {
@@ -440,6 +442,20 @@ export function fileLink({ owner, repo, path, ref, offset = 0, length, mime, siz
   };
 }
 
+// as="image": the picture travels as an MCP image content item (handler below), not as base64 inside the JSON text,
+// so vision-capable clients see it and text-only clients are not flooded. Symbol keys are skipped by JSON.stringify.
+export const IMAGE_ITEM = Symbol("image item");
+export const IMAGE_MAX_BYTES = 1048576;
+const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+// The real type from the first bytes (a wrong extension must not reach a client as the wrong mimeType).
+export function imageMime(buf) {
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 6 && /^GIF8[79]a$/.test(buf.subarray(0, 6).toString("latin1"))) return "image/gif";
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return null;
+}
+
 export function makeTools({ gh, fetchImpl = fetch }) {
   return {
     async read_file_any_size(a) {
@@ -460,7 +476,21 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const link = () => fileLink({ owner: a.owner, repo: a.repo, path: a.path, ref: a.ref, offset: out.slice.offset, length: slice.length, mime: out.mime, size: buf.length });
       const calls = () => Object.assign(out, readCalls("read_file_any_size",
         { owner: a.owner, repo: a.repo, path: a.path, ...(a.ref ? { ref: a.ref } : {}) }, out.slice.offset, slice.length, maxInline || DEFAULT_INLINE));
-      if (as === "none") out.content_note = "content not requested";
+      if (as === "image") {
+        const kind = imageMime(buf);
+        if (!kind || !IMAGE_MIMES.has(kind)) {
+          out.content_note = `not a PNG/JPEG/GIF/WebP image (by its bytes; extension says ${out.mime}); use as=auto or as=base64`;
+        } else if (out.slice.offset !== 0 || slice.length !== buf.length) {
+          out.content_note = "as=image needs the whole file: leave out offset/length";
+        } else if (buf.length > IMAGE_MAX_BYTES) {
+          out.content_note = `image is ${buf.length} bytes, over the ${IMAGE_MAX_BYTES}-byte image limit; take a smaller ` +
+            "or scaled screenshot, or read it as base64 with the read_calls";
+          calls();
+        } else {
+          out.image = { mime: kind, bytes: buf.length, note: "the picture follows as an MCP image content item" };
+          out[IMAGE_ITEM] = { type: "image", data: buf.toString("base64"), mimeType: kind };
+        }
+      } else if (as === "none") out.content_note = "content not requested";
       else if (as === "link") {
         const l = link();
         out.content_note = l ? "content not inlined (as=link): run the read_calls in order (or resources/read on resource_links[0].uri)"
@@ -777,6 +807,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         if (out && Array.isArray(out.resource_links)) {
           for (const l of out.resource_links) if (l && typeof l.uri === "string") result.content.push({ type: "resource_link", ...l });
         }
+        // read_file_any_size as=image: the picture itself (MCP ImageContent), after the facts.
+        if (out && out[IMAGE_ITEM]) result.content.push(out[IMAGE_ITEM]);
         // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
         if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
         // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.

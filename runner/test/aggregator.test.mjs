@@ -250,6 +250,58 @@ test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", 
   assert.equal(A.fileLink({ owner: "o", repo: "r", path: "x", length: 5 }).mimeType, "application/octet-stream");
 });
 
+test("read_file_any_size: as=image (type by bytes, whole file, size cap) + handler image item", async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40, 7)]);
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(20, 1)]);
+  const gif = Buffer.concat([Buffer.from("GIF89a", "latin1"), Buffer.alloc(10, 2)]);
+  const webp = Buffer.concat([Buffer.from("RIFF", "latin1"), Buffer.alloc(4, 0), Buffer.from("WEBPVP8 ", "latin1")]);
+  const huge = Buffer.concat([png.subarray(0, 8), Buffer.alloc(A.IMAGE_MAX_BYTES, 0)]);
+  assert.equal(A.imageMime(png), "image/png");
+  assert.equal(A.imageMime(jpg), "image/jpeg");
+  assert.equal(A.imageMime(gif), "image/gif");
+  assert.equal(A.imageMime(webp), "image/webp");
+  assert.equal(A.imageMime(Buffer.from("<svg/>")), null);
+  const g = fakeGitHub({ files: { "s.png": png, "wrong.jpg": png, "t.png": "not an image",
+    "big.png": huge } });
+  const t = A.makeTools({ gh: g.gh });
+  let r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "s.png", as: "image" });
+  const raw = r[A.IMAGE_ITEM] ? Buffer.from(r[A.IMAGE_ITEM].data, "base64") : null;
+  assert.ok(raw, "image item attached");
+  assert.equal(r[A.IMAGE_ITEM].type, "image");
+  assert.equal(r[A.IMAGE_ITEM].mimeType, "image/png");
+  assert.equal(r.image.bytes, r.size);
+  assert.equal(r.content_base64, undefined, "no base64 in the JSON facts");
+  assert.ok(!JSON.stringify(r).includes(r[A.IMAGE_ITEM].data), "picture not inside the JSON text");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "wrong.jpg", as: "image" });
+  assert.equal(r[A.IMAGE_ITEM] && r[A.IMAGE_ITEM].mimeType, "image/png", "type from the bytes, not the extension");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "t.png", as: "image" });
+  assert.equal(r[A.IMAGE_ITEM], undefined);
+  assert.match(r.content_note, /not a PNG\/JPEG\/GIF\/WebP/);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "s.png", as: "image", offset: 4 });
+  assert.equal(r[A.IMAGE_ITEM], undefined);
+  assert.match(r.content_note, /whole file/);
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.png", as: "image" });
+  assert.equal(r[A.IMAGE_ITEM], undefined);
+  assert.match(r.content_note, /over the 1048576-byte image limit/);
+  assert.ok(r.read_calls.length > 0, "a way to still get the bytes");
+
+  const img = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x",
+    tools: { read_file_any_size: async () => ({ size: 8, image: { mime: "image/png", bytes: 8 }, [A.IMAGE_ITEM]: img }) },
+    callOfficialImpl: async (_u, _t, msg) => ({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }),
+  });
+  let out = "";
+  const req = (async function* () { yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_file_any_size", arguments: {} } })); })();
+  req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+  await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+  const res = JSON.parse(out).result;
+  assert.equal(res.content.length, 2);
+  assert.equal(res.content[0].type, "text");
+  assert.equal(JSON.parse(res.content[0].text).image.mime, "image/png");
+  assert.deepEqual(res.content[1], img);
+});
+
 test("handler: resource_links become resource_link content items after the JSON text", async () => {
   const link = { uri: "github://o/r/a.txt?offset=0&length=3", name: "a.txt", mimeType: "text/plain", description: "a.txt bytes 0-2 of 3", size: 3 };
   const h = A.createHandler({
