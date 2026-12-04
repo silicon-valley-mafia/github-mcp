@@ -44,7 +44,7 @@ async function headOf(gh, owner, repo, ref) {
   return { head, tree };
 }
 
-async function rawBlob(gh, owner, repo, sha) {
+export async function rawBlob(gh, owner, repo, sha) {
   let buf = await gh("GET", `/repos/${owner}/${repo}/git/blobs/${sha}`, undefined, { accept: "application/vnd.github.raw+json", raw: true });
   if (gitBlobSha(buf) !== sha) {
     try {
