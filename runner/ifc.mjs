@@ -86,7 +86,8 @@ export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttl
       const r = repoOf(tool, args);
       const priv = r ? await isPrivate(r.owner, r.repo) : null;
       const content = CONTENT.has(tool) || tool === "github_api" || (tool === "milestones" && args.action === "list") ||
-        (tool === "wiki" && ["list", "read", "search"].includes(args.action)); // wiki pages are user content
+        (tool === "wiki" && ["list", "read", "search"].includes(args.action)) || // wiki pages are user content
+        (args.dry_run === true && ["commit_files", "patch_text", "append_text"].includes(tool)); // a dry run shows file text (diffs)
 
       if (priv !== null) label = content ? contentLabel(priv) : metadataLabel(priv);
     }
