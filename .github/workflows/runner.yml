@@ -65,6 +65,8 @@ jobs:
       REDACT_PATTERNS: ${{ vars.REDACT_PATTERNS }}
       # #83 item 33: IFC labels (result._meta.ifc) on every tool result - on (default) | off
       IFC_LABELS: ${{ vars.IFC_LABELS }}
+      # unknown tool arguments are refused - all (default: own + official tools) | own (own tools only) | off
+      STRICT_ARGS: ${{ vars.STRICT_ARGS }}
       # github_api: GraphQL mutations are refused unless this is "on" (their target owner can't be checked).
       API_GRAPHQL_WRITES: ${{ vars.API_GRAPHQL_WRITES }}
       # git sessions (runner 0.11.0): force_with_lease pushes are refused unless GIT_FORCE_PUSH=on; limits per runner.
