@@ -542,7 +542,7 @@ async function main() {
   try {
     const gone = [];
     for (const dir of [`x/${RUN}`, `x/${RUN}-dl`]) {
-      try { const ls = await call("list_files", { owner: O, repo: R, ref: "main", path: dir, fields: ["path", "type"] }); gone.push(...(ls.files || []).filter((f) => f.type === "file").map((f) => f.path)); // list_files types: file | folder } catch {}
+      try { const ls = await call("list_files", { owner: O, repo: R, ref: "main", path: dir, fields: ["path", "type"] }); gone.push(...(ls.files || []).filter((f) => f.type === "file" /* list_files types: file | folder */).map((f) => f.path)); } catch {}
     }
     if (gone.length) { await call("commit_files", { owner: O, repo: R, branch: "main", message: `e2e ${RUN}: remove this run's merged test files`, files: gone.map((p) => ({ path: p, delete: true })) }); }
     cleanup.push(`main: ${gone.length} test files removed`);
