@@ -249,9 +249,11 @@ try {
   // Content-Length anyway, so the cheap pre-read check refused it ("3.0 MB"). The streaming counter ("more than 2 MB")
   // stays as the fallback for platforms that pass chunked bodies through; either refusal is correct.
   check("size cap: 3 MB streamed call (no Content-Length) refused", b.j && b.j.id === 9002 && /^REQUEST_TOO_LARGE: this call is (more than 2 MB|3\.0 MB)/.test(bt), `status ${b.status}: ${bt.slice(0, 100)}`);
-  b = await rawPost(big(9003, 1.5, (pad) => ({ tool: "server_info", arguments: { verbosity: "minimal", note: "A".repeat(pad) } })), false);
+  // Since runner 0.36/0.37 (strict args) server_info refuses the undeclared pad argument by name - that refusal can only
+  // come from the runner after it received, unwrapped and parsed the whole 1.5 MB call, so it is the exact proof wanted.
+  b = await rawPost(big(9003, 1.5, (pad) => ({ tool: "server_info", arguments: { pad_e2e: "A".repeat(pad) } })), false);
   bt = b.j && b.j.result && b.j.result.content && b.j.result.content[0] ? b.j.result.content[0].text : b.text.slice(0, 160);
-  check(`size cap: 1.5 MB github {tool} call passes (< ${capMb} MB, within Worker CPU) and the runner unwraps it`, b.status === 200 && b.j && b.j.id === 9003 && !/REQUEST_TOO_LARGE/.test(bt) && /custom-github-mcp|server_info/.test(bt), `status ${b.status}: ${bt.slice(0, 100)}`);
+  check(`size cap: 1.5 MB github {tool} call passes (< ${capMb} MB, within Worker CPU) and the runner unwraps it`, b.status === 200 && b.j && b.j.id === 9003 && !/REQUEST_TOO_LARGE/.test(bt) && /unknown argument\(s\) pad_e2e/.test(bt), `status ${b.status}: ${bt.slice(0, 100)}`);
 } catch (e) {
   check("run", false, e && e.message);
 }
