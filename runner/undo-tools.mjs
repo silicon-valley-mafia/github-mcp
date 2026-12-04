@@ -139,7 +139,9 @@ export function makeUndoTools({ gh }) {
     } catch (e) {
       if (!e.nothingToUndo) throw e;
       st.files_skipped += decision.skipped.length;
-      return { written: false, ...report(), note: decision.skipped.length ? "nothing can be undone: every changed file was changed again since (see skipped)" : "nothing to undo: every file is already back as before the commit" };
+      return { written: false, ...report(), note: !decision.skipped.length ? "nothing to undo: every file is already back as before the commit"
+        : decision.already.length ? `nothing left to undo: ${decision.already.length} file(s) already back as before the commit; the other ${decision.skipped.length} changed again since (see skipped)`
+        : "nothing can be undone: every changed file was changed again since (see skipped)" };
     }
     if (pa.dryRun) return { ...r, ...report() };
     st.undone_commits++; st.files_restored += decision.restore.length; st.files_skipped += decision.skipped.length;

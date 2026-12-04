@@ -137,11 +137,15 @@ test("files changed since are skipped and reported, the rest undone; all changed
   assert.match(r.note, /NOT undone/);
   assert.equal(R.files()["a.txt"], "a3\n");
   assert.equal(R.commits.get(r.commit).message, "my undo");
+  // undo again: 2 already back + 1 changed since -> the note says both (found live on 0.35.1)
+  const again = await U(undo, { commit: R.c1 });
+  assert.equal(again.written, false); assert.deepEqual(again.already_undone, ["b/new.txt", "c.txt"]);
+  assert.match(again.note, /^nothing left to undo: 2 file\(s\) already back as before the commit; the other 1 changed again since/);
   const { R: R2, undo: u2 } = setup();
   R2.commit(R2.refs.main, { "a.txt": "x\n", "b/new.txt": "y\n", "c.txt": "z\n" }, "all changed");
   const before = R2.writes.length;
   const n = await U(u2, { commit: R2.c1 });
-  assert.equal(n.written, false); assert.match(n.note, /changed again since/); assert.equal(n.skipped.length, 3);
+  assert.equal(n.written, false); assert.match(n.note, /^nothing can be undone: every changed file was changed again since/); assert.equal(n.skipped.length, 3);
   assert.equal(R2.writes.length, before);
   assert.equal(u2.stats().files_skipped, 3);
 });
