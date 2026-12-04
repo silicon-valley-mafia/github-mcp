@@ -55,6 +55,9 @@ export function baseEffect(tool) {
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
 export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki"]);
+// Write tools with dry_run (runner/plan.mjs, #83 item 30): {dry_run: true} is a read. They stay unlisted for read-only
+// connections (tool lists unchanged), which can still preview through `github` {tool, arguments}.
+export const DRY_RUN_TOOLS = new Set(["commit_files", "patch_text", "append_text"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
 export function graphqlIsWrite(q) {
@@ -105,6 +108,8 @@ export function effectOf(tool, args = {}) {
     return c.error ? "write" : c.effect;
   }
   const base = baseEffect(tool);
+  // #83 item 30: a dry run writes nothing (runner/plan.mjs), so read-only connections may preview changes.
+  if (DRY_RUN_TOOLS.has(tool) && args.dry_run === true) return "read";
   if (tool === "update_ref" && args.force) return "destructive";
   if (tool === "git_push" && args.force_with_lease) return "destructive";
   if (tool === "git_branch_transfer" && args.delete_source) return "destructive"; // deletes the source branch
