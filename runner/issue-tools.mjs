@@ -24,6 +24,14 @@ const date = (v, name) => {
   return new Date(v.length === 10 ? `${v}T00:00:00Z` : v).toISOString();
 };
 
+// Milestone due dates (live 2026-12-04, sandbox milestone #1): GitHub stores only the DATE, taken in US Pacific time,
+// so 2026-12-31T00:00:00Z came back as 2026-12-30. A date-only due_on is therefore sent as 12:00 UTC (the same date in
+// every time zone from UTC-12 to UTC+11); an explicit time is passed on unchanged.
+export const dueDate = (v) => {
+  const iso = date(v, "due_on");
+  return iso && String(v).length === 10 ? `${v}T12:00:00.000Z` : iso;
+};
+
 export const ISSUE_TOOLS = [
   {
     name: "milestones",
@@ -31,7 +39,7 @@ export const ISSUE_TOOLS = [
       "Milestones of one repository. action: list (state open|closed|all, sort due_on|completeness, direction), " +
       "create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen " +
       "(number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date " +
-      "(2026-12-31) or a time; null/\"\" in update clears it. Replies are compact: number, title, state, due_on, " +
+      "(2026-12-31, kept as that day) or a time; null/\"\" in update clears it. Replies are compact: number, title, state, due_on, " +
       "open/closed issues, % done, dates, url. To put an issue in a milestone use issue_write with milestone: <number>.",
     inputSchema: {
       type: "object",
@@ -148,7 +156,7 @@ export function makeIssueTools({ gh }) {
       if (typeof a.title !== "string" || !a.title.trim()) throw new Error("create needs a title");
       const body = { title: a.title };
       if (a.description !== undefined) body.description = String(a.description);
-      if (a.due_on) body.due_on = date(a.due_on, "due_on");
+      if (a.due_on) body.due_on = dueDate(a.due_on);
       if (a.state !== undefined) { if (!["open", "closed"].includes(a.state)) throw new Error("state: open or closed"); body.state = a.state; }
       return { action: "create", milestone: slimMilestone((await gh("POST", base, body)).data) };
     }
@@ -164,7 +172,7 @@ export function makeIssueTools({ gh }) {
     } else {
       if (a.title !== undefined) { if (typeof a.title !== "string" || !a.title.trim()) throw new Error("title can't be empty"); body.title = a.title; }
       if (a.description !== undefined) body.description = String(a.description);
-      if (a.due_on !== undefined) body.due_on = a.due_on === null || a.due_on === "" ? null : date(a.due_on, "due_on");
+      if (a.due_on !== undefined) body.due_on = a.due_on === null || a.due_on === "" ? null : dueDate(a.due_on);
       if (a.state !== undefined) { if (!["open", "closed"].includes(a.state)) throw new Error("state: open or closed"); body.state = a.state; }
       if (!Object.keys(body).length) throw new Error("update needs at least one of title, description, due_on, state");
     }

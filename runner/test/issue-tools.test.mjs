@@ -53,8 +53,11 @@ test("milestones list: compact items, query, percent", async () => {
 test("milestones create / update / close / reopen / delete send the right requests", async () => {
   const t = rig((m, url, body) => (m === "DELETE" ? { data: null } : { data: ms(7, body || {}) }));
   const c = await t.milestones({ owner: O, repo: R, action: "create", title: "v1", description: "d", due_on: "2026-12-31" });
-  assert.deepEqual(t.calls[0], { method: "POST", url: `/repos/${O}/${R}/milestones`, body: { title: "v1", description: "d", due_on: "2026-12-31T00:00:00.000Z" } });
+  assert.deepEqual(t.calls[0], { method: "POST", url: `/repos/${O}/${R}/milestones`, body: { title: "v1", description: "d", due_on: "2026-12-31T12:00:00.000Z" } });
   assert.equal(c.milestone.number, 7);
+  await t.milestones({ owner: O, repo: R, action: "update", number: 7, due_on: "2027-01-05T18:30:00+05:30" });
+  assert.equal(t.calls.at(-1).body.due_on, "2027-01-05T13:00:00.000Z", "an explicit time is kept (as UTC)");
+  t.calls.pop();
   await t.milestones({ owner: O, repo: R, action: "update", number: 7, due_on: null, title: "v1.1" });
   assert.deepEqual(t.calls[1], { method: "PATCH", url: `/repos/${O}/${R}/milestones/7`, body: { title: "v1.1", due_on: null } });
   await t.milestones({ owner: O, repo: R, action: "close", number: 7 });
