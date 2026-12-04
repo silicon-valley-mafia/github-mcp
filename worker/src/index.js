@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.13.0";
+export const VERSION = "0.14.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -22,6 +22,7 @@ import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
+import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -446,8 +447,14 @@ async function handleMcp(request, env, ctx) {
   // resources/read runs as a read_file_any_size tools/call (src/resources.js); its early refusals (permission, rate,
   // runner starting) must reach the client as JSON-RPC errors, not tool results.
   let resourceUri = null;
-  const tt = (text, isError) => (resourceUri ? json({ jsonrpc: "2.0", id, error: { code: -32603, message: text } })
+  // completion/complete (src/completions.js) may run as a github_api tools/call; any refusal or failure on that path
+  // answers an empty suggestion list (a convenience must never show an error to the person typing).
+  let completion = null;
+  const tt = (text, isError) => (completion ? reply(EMPTY_COMPLETION)
+    : resourceUri ? json({ jsonrpc: "2.0", id, error: { code: -32603, message: text } })
     : reply({ content: [{ type: "text", text }], isError: !!isError }));
+  // A repo name is suggested only if this connection could read that repo (same check as a real read).
+  const readable = (c) => (c ? (o, r) => checkCall(c.profile, "list_files", { owner: o, repo: r }).ok : () => true);
   const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
   // github_call (compact listing, #93): unwrapped here, so everything below (permissions, audit, forwarding,
   // timeouts) sees the INNER tool exactly as if it had been called by its own name.
@@ -467,6 +474,17 @@ async function handleMcp(request, env, ctx) {
     params = rc.params;
     bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   }
+  if (method === "completion/complete") {
+    const plan = completionPlan(params);
+    if (plan.error) return json({ jsonrpc: "2.0", id, error: plan.error });
+    if (plan.empty) return reply(EMPTY_COMPLETION);
+    const hit = cachedList();
+    if (hit) return reply(suggest(plan, hit, readable(await connectionProfile(env, clientKey))));
+    completion = { plan };
+    method = "tools/call";
+    params = LIST_CALL;
+    bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+  }
   const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
 
   if (method === "initialize") {
@@ -475,7 +493,7 @@ async function handleMcp(request, env, ctx) {
     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
-      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {} },
       serverInfo: SERVER_INFO,
       instructions: INSTRUCTIONS,
     });
@@ -537,6 +555,10 @@ async function handleMcp(request, env, ctx) {
   // Everything else needs the runner (split layout: the one serving this tool's layer).
   const role = method === "tools/call" && params ? roleFor(env, params.name) : "a";
   let runner = await getRunner(env, false, role);
+  if (!runner && completion) { // never make the person typing wait for a runner start
+    ctx.waitUntil(wake(env, role).catch(() => {}));
+    return reply(EMPTY_COMPLETION);
+  }
   if (!runner) {
     const w = await wake(env, role);
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
@@ -597,6 +619,14 @@ async function handleMcp(request, env, ctx) {
   }
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
+  }
+  if (completion) {
+    const text = await res.text();
+    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const list = m && !m.error ? parseList(m.result) : null;
+    if (!list) return reply(EMPTY_COMPLETION);
+    storeList(list);
+    return reply(suggest(completion.plan, list, readable(conn)));
   }
   if (resourceUri) {
     const text = await res.text();
