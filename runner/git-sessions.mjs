@@ -14,7 +14,7 @@
 // from all output); no hooks (core.hooksPath=/dev/null), no global / system config, no editor, no prompts; git_run
 // takes only allow-listed subcommands and refuses options that run programs or reach outside the work tree (-c,
 // --exec, -x, --upload-pack, --git-dir, absolute or ../ paths, URLs); nothing is written under .git/; git_push refuses
-// commits that touch .github/workflows (same rule as every write tool), never uses plain --force, and
+// commits that touch .github/workflows unless the connection may (admin page -> workflows), never uses plain --force, and
 // force_with_lease needs the variable GIT_FORCE_PUSH=on (the Worker also treats it as destructive). Owner must be in
 // ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 4), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
 // GIT_SESSION_MAX_MB (default 2000 per session), 100 s per command, output capped.
@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
+import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
 
 export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
@@ -66,7 +67,7 @@ export const GIT_TOOLS = [
       session_id: { type: "string" },
       args: { type: "array", minItems: 1, maxItems: 200, items: { type: "string" } },
     }, required: ["session_id", "args"], additionalProperties: false } },
-  { name: "git_push", description: "Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused. Git LFS objects are uploaded first.",
+  { name: "git_push", description: "Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused unless the connection may write workflows (admin page). Git LFS objects are uploaded first.",
     inputSchema: { type: "object", properties: {
       session_id: { type: "string" }, owner: { type: "string" }, repo: { type: "string" },
       branch: { type: "string", description: "Target branch (created if missing)" },
@@ -360,13 +361,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       await git(s, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
       const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
       if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
-      const bad = files.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
-      if (bad) refuse(`git_push: a commit to push changes ${bad}; workflow files are off limits`);
+      const wfOk = workflowsAllowed();
+      const bad = wfOk ? null : files.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
+      if (bad) refuse(`git_push: a commit to push changes ${bad}; ${WORKFLOWS_OFF_TEXT}`);
       for (const t of tags) {
         const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
         if (tf.code !== 0) refuse(`git_push: tag ${t} not found in this session`);
-        const tb = tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
-        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; workflow files are off limits`);
+        const tb = wfOk ? null : tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
+        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; ${WORKFLOWS_OFF_TEXT}`);
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
@@ -448,8 +450,9 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         const prev = tv.code === 0 && /^[0-9a-f]{40,64}$/.test(tv.stdout.trim()) ? tv.stdout.trim() : null;
         const result = (extra) => ({ mode, source: { owner: so, repo: sr, branch: sb, commit: srcSha }, target: { owner: to, repo: tr, branch: tb, previous: prev, ...extra.target }, ...extra.rest });
         const wfCheck = (names, what) => {
-          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => /^\.github\/workflows\//i.test(p));
-          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; workflow files are off limits`);
+          if (workflowsAllowed()) return;
+          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
+          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; ${WORKFLOWS_OFF_TEXT}`);
         };
         let newSha, commits;
         if (mode === "history") {
