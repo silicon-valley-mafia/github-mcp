@@ -236,6 +236,7 @@ test("a 'rate limit' text with calls left is a refusal: no switch; the limit is 
   assert.equal(pool.current(), "APPTOKEN");
   assert.equal(pool.current("create_repository"), "P", "repos in the user account need the user token");
   assert.equal(pool.current("fork_repository"), "P");
+  for (const t of ["github_support_docs_search", "list_copilot_spaces", "get_copilot_space", "projects_list", "projects_get", "projects_write"]) assert.equal(pool.current(t), "P", t);
   const seen = [];
   let reply = "failed to create: POST https://api.github.com/x: 403 Rate Limit Exceeded []";
   const official = async (url, init) => {

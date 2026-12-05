@@ -373,7 +373,9 @@ async function main() {
     // research #83 item 21: a second comment, then the filters (contains / authors / exclude_authors / newest+limit).
     ok(i1 && commentId, "needs the e2e issue and its comment");
     await call("add_issue_comment", { owner: O, repo: R, issue_number: i1, body: `e2e second ${RUN}` });
-    const me = String(meta.login || O);
+    // #125: on the App reserve the comments are by "<app>[bot]", not get_me's login: use the author GitHub recorded
+    const first = await call("read_issue_comments", { owner: O, repo: R, number: i1, limit: 1 });
+    const me = String((first.comments && first.comments[0] && first.comments[0].author) || meta.login || O);
     const all = await call("read_issue_comments", { owner: O, repo: R, number: i1, authors: [me] });
     ok(all.scanned >= 2 && all.matched >= 2 && all.returned === all.comments.length, `authors: ${JSON.stringify(all).slice(0, 200)}`);
     const hit = await call("read_issue_comments", { owner: O, repo: R, number: i1, contains: "(EDITED)" });
@@ -459,7 +461,7 @@ async function main() {
   let pr;
   await t("create_pull_request", async () => { const r = await call("create_pull_request", { owner: O, repo: R, title: `e2e ${RUN}`, head: B, base: "main", body: "e2e test PR" }); pr = r.number ?? Number(String(r.url || r.html_url || "").split("/").pop()); ok(pr, `no PR number (${JSON.stringify(r).slice(0, 120)})`); return `#${pr}; no form`; });
   await t("pull_request_read get_check_runs", async () => { await call("pull_request_read", { method: "get_check_runs", owner: O, repo: R, pullNumber: pr }); }, { soft: true, label: "pull_request_read get_check_runs" });
-  await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments"]; const bad = []; for (const x of m) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); } catch (e) { bad.push(`${x}: ${e.message.slice(0, 60)}`); } } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
+  await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments"]; const bad = []; for (const x of m) { let err = null; for (let i = 0; i < 2; i++) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); err = null; break; } catch (e) { err = e; await sleep(3000); } } if (err) bad.push(`${x}: ${err.message.slice(0, 160)}`); /* #125: one retry - a fresh PR's files can briefly fail */ } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
   await t("update_pull_request", async () => { await call("update_pull_request", { owner: O, repo: R, pullNumber: pr, title: `e2e ${RUN} (edited)` }); });
   await t("list_pull_requests", async () => { await call("list_pull_requests", { owner: O, repo: R, state: "open" }); });
   await t("search_pull_requests", async () => { await call("search_pull_requests", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
