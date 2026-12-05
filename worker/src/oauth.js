@@ -16,13 +16,15 @@
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
-import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile } from "./profiles.js";
+import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
 const ACCESS_TTL_S = 3600;
 const CODE_TTL_MS = 120000;
 const CONSENT_TTL_MS = 15 * 60000;
-const REFRESH_TTL_S = 30 * 86400;
+// A sign-in (its refresh grant in KV) ends after N days without a refresh. N per connection: profile.oauth_idle_days
+// (null = OAUTH_IDLE_DAYS_DEFAULT = 30, 0 = never), set on the admin page; each refresh (about hourly while used) restarts it.
+const DAY_S = 86400;
 const REFRESH_GRACE_MS = 120000;
 const FAIL_WINDOW_MS = 15 * 60000;
 const FAIL_MAX = 5;
@@ -339,13 +341,48 @@ async function authClient(request, env, f) {
   return { client };
 }
 
-async function issueTokens(env, o, grant) {
+// Idle limit (days) of a connection: 0 = never ends for inactivity.
+export function idleDaysOf(data, conn, env = {}) {
+  const v = conn ? profileFor(data, conn, env).oauth_idle_days : null;
+  return v === null || v === undefined ? OAUTH_IDLE_DAYS_DEFAULT : v;
+}
+// Write a grant with the KV expiry that matches its connection's idle limit (no expiry when the limit is off).
+async function putGrant(env, grant, days) {
+  grant.idle_days = days;
+  await env.STATE.put(`oauth_grant:${grant.gid}`, JSON.stringify(grant), days > 0 ? { expirationTtl: days * DAY_S } : {});
+}
+// Admin page changed (or reset) a connection: re-write its live grant at once so the new idle limit applies now,
+// counted from now. Returns { days } or null when the row is not a live OAuth sign-in.
+export async function applyIdleLimit(env, data, conn) {
+  const gid = data.oauth && data.oauth[conn] && data.oauth[conn].g;
+  if (!gid) return null;
+  const grant = await env.STATE.get(`oauth_grant:${gid}`, "json");
+  if (!grant) return null;
+  const days = idleDaysOf(data, conn, env);
+  await putGrant(env, grant, days);
+  return { days };
+}
+// For the admin page: when an OAuth row ends if not used again (null = never / not live).
+export async function idleInfo(env, data, conn) {
+  const gid = data.oauth && data.oauth[conn] && data.oauth[conn].g;
+  if (!gid) return null;
+  const grant = await env.STATE.get(`oauth_grant:${gid}`, "json");
+  if (!grant) return { live: false };
+  const days = idleDaysOf(data, conn, env);
+  const last = Date.parse(grant.last_used || grant.created || "");
+  return { live: true, last_used: grant.last_used || null, days,
+    ends_if_unused: days > 0 && Number.isFinite(last) ? new Date(last + days * DAY_S * 1000).toISOString() : null };
+}
+
+async function issueTokens(env, o, grant, data = null) {
   const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
   grant.prev_hash = grant.refresh_hash || null;
   grant.prev_until = grant.refresh_hash ? Date.now() + REFRESH_GRACE_MS : 0;
   grant.refresh_hash = await sha256hex(refresh);
   grant.last_used = new Date().toISOString();
-  await env.STATE.put(`oauth_grant:${grant.gid}`, JSON.stringify(grant), { expirationTtl: REFRESH_TTL_S });
+  let days = OAUTH_IDLE_DAYS_DEFAULT;
+  try { days = idleDaysOf(data || (await loadProfiles(env)), grant.conn, env); } catch {} // profiles unreadable: keep the default
+  await putGrant(env, grant, days);
   grantSeen.set(grant.gid, { ok: true, at: Date.now() });
   const access = await sign(env, "gma", { g: grant.gid, aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
   return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
@@ -378,7 +415,7 @@ async function token(request, env) {
       data.oauth[conn] = { g: k.g, at: new Date().toISOString(), name: String(k.n || "").slice(0, 120), via: hostOf(k.ru) };
       await saveProfiles(env, data);
     }
-    return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() });
+    return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() }, data);
   }
 
   if (f.grant_type === "refresh_token") {
@@ -420,7 +457,7 @@ async function revoke(request, env) {
 
 // ---------- connection rows of ended sign-ins ----------
 // A sign-in's connection id is keyId("oauth:<grant id>"), new for every sign-in, so once its grant is gone (revoked, or
-// unused for 30 days and expired in KV) that row on the admin page can never be used again. Revoke removes it at once;
+// unused for its idle limit - 30 days by default - and expired in KV) that row on the admin page can never be used again. Revoke removes it at once;
 // the cron sweep (at most every 6 h) removes the expired ones. Only rows whose label starts with "OAuth: " are removed.
 // Rows from before the index existed are found by listing live grants, and removed only when a second sweep (6 h+
 // later) still finds no grant for them: KV list can lag ~60 s behind a brand-new sign-in.
