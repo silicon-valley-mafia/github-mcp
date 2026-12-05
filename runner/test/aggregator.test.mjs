@@ -183,6 +183,8 @@ test("commit_files: content that is already there makes no commit", async () => 
   const r = await t.commit_files({ ...base, files: [{ path: "a.txt", text: "same" }] });
   assert.equal(r.written, false);
   assert.equal(r.commit, null);
+  assert.equal(r.unchanged, true);
+  assert.match(r.note, /already has this content/);
   assert.equal(g.refs.main, before, "branch not moved");
   const w = await t.commit_files({ ...base, files: [{ path: "a.txt", text: "same" }, { path: "b.txt", text: "new" }] });
   assert.equal(w.written, true);
