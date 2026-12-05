@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256, mimeOf, readCalls } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 
 const MAX_INLINE = 200000;
@@ -616,6 +616,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const once = () => commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
+          await checkWriteTargets(gh, a.owner, a.repo, a.branch, [a.path], head);
           let old;
           try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) {
             if (e.status === 404) throw new Error(`${a.path} not found on ${a.branch}; nothing written`);
