@@ -648,23 +648,41 @@ test("append_text keeps CRLF files CRLF, leaves LF/mixed files alone, refuses bi
 
 test("patch_text matches and writes CRLF in a CRLF file; LF files unchanged behaviour", async () => {
   const X = await import("../extra-tools.mjs");
+  // #118 added kind + at (place report) to every edit report; these checks look at the original keys only
+  const core = (es) => es.map(({ edit, replaced, line_endings }) => ({ edit, replaced, ...(line_endings ? { line_endings } : {}) }));
   const g = fakeGitHub({ files: { "c.txt": "alpha\r\nbeta\r\ngamma\r\n", "l.txt": "alpha\nbeta\n" } });
   const x = X.makeExtraTools({ gh: g.gh, sleep: async () => {} });
   const r = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "alpha\nbeta", new: "alpha\nBETA\nmid" }, { old: "gamma", new: "GAMMA" }] });
   assert.equal(g.fileAt("c.txt").toString(), "alpha\r\nBETA\r\nmid\r\nGAMMA\r\n");
-  assert.deepEqual(r.edits, [{ edit: 1, replaced: 1, line_endings: "crlf" }, { edit: 2, replaced: 1 }]);
+  assert.deepEqual(core(r.edits), [{ edit: 1, replaced: 1, line_endings: "crlf" }, { edit: 2, replaced: 1 }]);
   const r1 = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "GAMMA", new: "g1\ng2" }] });
-  assert.deepEqual(r1.edits, [{ edit: 1, replaced: 1, line_endings: "crlf" }], "converting only new is reported too");
+  assert.deepEqual(core(r1.edits), [{ edit: 1, replaced: 1, line_endings: "crlf" }], "converting only new is reported too");
   assert.equal(g.fileAt("c.txt").toString(), "alpha\r\nBETA\r\nmid\r\ng1\r\ng2\r\n", "new text with breaks gets CRLF too");
   await x.patch_text({ ...base, path: "l.txt", edits: [{ old: "alpha\nbeta", new: "A\nB" }] });
   assert.equal(g.fileAt("l.txt").toString(), "A\nB\n");
   await assert.rejects(x.patch_text({ ...base, path: "l.txt", edits: [{ old: "A\r\nB", new: "x" }] }), /found 0 time/, "an LF file is never converted");
   const r2 = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "\r\n", new: "\n", count: 0 }] });
   assert.equal(g.fileAt("c.txt").toString(), "alpha\nBETA\nmid\ng1\ng2\n", "explicit CRLF -> LF still works");
-  assert.deepEqual(r2.edits, [{ edit: 1, replaced: 5 }]);
+  assert.deepEqual(core(r2.edits), [{ edit: 1, replaced: 5 }]);
   const g2 = fakeGitHub({ files: { "w.txt": "a\r\nb\r\n" } });
   await X.makeExtraTools({ gh: g2.gh, sleep: async () => {} }).patch_text({ ...base, path: "w.txt", edits: [{ old: "a\nb", new: "A\r\nB" }] });
   assert.equal(g2.fileAt("w.txt").toString(), "A\r\nB\r\n", "old with \\n still matches when only new spells CRLF");
+});
+
+test("patch_text #118: line range + regex + insert in ONE commit; a failing edit writes nothing", async () => {
+  const X = await import("../extra-tools.mjs");
+  const g = fakeGitHub({ files: { "s.md": "# T\nv: 1\nold line\nend\n" } });
+  const x = X.makeExtraTools({ gh: g.gh, sleep: async () => {} });
+  const r = await x.patch_text({ ...base, path: "s.md", edits: [
+    { lines: "3", expect: "old line", new: "new line" },
+    { regex: "v: (\\d+)", new: "v: $1.1" },
+    { after: "# T\n", new: "intro\n" },
+  ] });
+  assert.equal(g.fileAt("s.md").toString(), "# T\nintro\nv: 1.1\nnew line\nend\n");
+  assert.deepEqual(r.edits.map((e) => [e.kind, Array.isArray(e.at) ? e.at[0].line : e.at.line]), [["lines", 3], ["regex", 2], ["after", 2]]);
+  const before = g.fileAt("s.md").toString();
+  await assert.rejects(x.patch_text({ ...base, path: "s.md", edits: [{ at_line: 1, new: "x" }, { lines: "2", expect: "stale", new: "y" }] }), /do not hold the expected text/);
+  assert.equal(g.fileAt("s.md").toString(), before, "nothing written");
 });
 
 // #114: a 404 names what is missing - the repository, the branch/tag/commit, or the path.
