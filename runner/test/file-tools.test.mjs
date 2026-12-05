@@ -125,6 +125,15 @@ test("copy_path move: a swap keeps both files (a source that is also a destinati
   assert.ok(!tree.some((e) => (e.path === "a.txt" || e.path === "b.txt") && e.sha === null), "no delete entry for a written path");
 });
 
+test("copy_path never replaces a folder with a file (even with overwrite)", async () => {
+  const repos = { "me/r": fakeRepo({ "log.txt": "L", "dir/x.txt": "X", "dir/sub/y.txt": "Y" }) };
+  const gh = fakeGh(repos);
+  const t = makeFileTools({ gh });
+  await assert.rejects(t.copy_path({ owner: "me", repo: "r", branch: "main", message: "m", overwrite: true, items: [{ from: "log.txt", to: "dir" }] }), /dir is a folder/);
+  await assert.rejects(t.copy_path({ owner: "me", repo: "r", branch: "main", message: "m", overwrite: true, items: [{ from: "log.txt", to: "dir/sub" }] }), /dir\/sub is a folder/);
+  assert.equal(gh.posted.trees.length, 0, "no tree written");
+});
+
 test("copy_path refuses overwrite, missing source, workflows, and moves across repos", async () => {
   const repos = { "me/r": fakeRepo({ "a.txt": "1", "b.txt": "2" }), "me/s": fakeRepo({ "z.bin": "zz" }) };
   const t = makeFileTools({ gh: fakeGh(repos) });
