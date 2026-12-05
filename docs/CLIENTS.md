@@ -38,7 +38,7 @@ show which tool did what, and one key can be removed without touching the others
 ### Apps that only offer a sign-in button
 
 Claude.ai, ChatGPT, the Gemini app, Gemini Enterprise, Perplexity and grok.com cannot store a fixed header. With the
-repository variable `OAUTH=on` (then run "custom GitHub MCP - Worker settings") the Worker is its own OAuth server
+repository variable `OAUTH=on` (then run "ops: apply Worker settings") the Worker is its own OAuth server
 ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1)):
 
 1. In the app, add a custom connector / MCP server with the address `https://<worker>/mcp`. Leave client id and secret
