@@ -347,8 +347,10 @@ drain() {
 }
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
 STOP_RC=0
+LOOP=0
 while true; do
   nap 20
+  LOOP=$(( LOOP + 1 ))
   if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
   idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
   [ -n "$idle" ] || { log "ERROR: runner server not answering"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; }
@@ -356,7 +358,10 @@ while true; do
   if [ "$HANDOVER_AT" -gt 0 ] && [ "$HANDED" = 0 ] && [ $(( $(date +%s) - T0 )) -ge "$HANDOVER_AT" ]; then
     if handover_dispatch; then HANDED=1; else HANDED=2; fi
   fi
-  if [ "$HANDED" = 1 ] && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
+  # Replaced by a hand-over this run started: check every 20 s. Replaced by one started by hand (gh workflow run
+  # runner.yml -f reason=handover) or by another runner: check every minute (live 2026-12-05: without this the old run
+  # kept its concurrency slot until the idle timeout, so the next hand-over into that slot stayed queued).
+  if { [ "$HANDED" = 1 ] || [ $(( LOOP % 3 )) = 0 ]; } && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
 reqs=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.requests // "?"')
