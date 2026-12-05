@@ -143,8 +143,12 @@ async function cimdClient(url) {
     if (!d || d.client_id !== url) throw new Error("its client_id does not equal its URL");
     const uris = Array.isArray(d.redirect_uris) ? d.redirect_uris : [];
     if (!uris.length || uris.length > 10 || !uris.every(redirectOk)) throw new Error("redirect_uris missing or not allowed");
-    const m = d.token_endpoint_auth_method || "none";
-    if (m !== "none") throw new Error(`token_endpoint_auth_method ${m} is not supported (use none + PKCE)`);
+    // Auth-method negotiation (MCP SEP-3149, used by ChatGPT): the plural token_endpoint_auth_methods_supported lists every
+    // method the client can use; the singular field is only its preference. We accept only "none" (+ PKCE) for
+    // documents, so a document is fine when "none" is in its list. Without the plural field the singular is binding.
+    const can = Array.isArray(d.token_endpoint_auth_methods_supported)
+      ? d.token_endpoint_auth_methods_supported.map(String) : [d.token_endpoint_auth_method || "none"];
+    if (!can.includes("none")) throw new Error(`token_endpoint_auth_method ${can.join(", ") || "(none listed)"} is not supported (use none + PKCE)`);
     v = { id: url, name: String(d.client_name || x.hostname).slice(0, 100), uris, method: "none", kind: "cimd" };
   } catch (e) {
     v = { error: `client metadata document ${url}: ${String(e.message || e).slice(0, 200)}` };
