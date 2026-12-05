@@ -337,6 +337,55 @@ test("issue_dependencies and sub_issues: resolve ids, lean output", async () => 
   assert.ok(JSON.stringify(s).length < 400, "lean output");
 });
 
+test("sub_issues add/remove: a 5xx is settled by reading the list (applied = done, not applied = one resend)", async () => {
+  const issue = (n) => ({ number: n, id: 1000 + n, title: `t${n}`, state: "open", repository_url: "https://api.github.com/repos/me/r", html_url: `h${n}` });
+  const mk = ({ applyOnFail, failTimes, method }) => {
+    const kids = new Set(method === "DELETE" ? [1009] : []);
+    let fails = failTimes; let sends = 0; const slept = [];
+    const apply = () => { if (method === "POST") kids.add(1009); else kids.delete(1009); };
+    const send = () => { sends++; if (fails > 0) { fails--; if (applyOnFail) apply(); const e = new Error("GitHub API 500: "); e.status = 500; throw e; } apply(); return ok({}); };
+    const gh = fakeGh([
+      ["GET", /\/issues\/\d+$/, (u) => ok(issue(Number(u.split("/").pop())))],
+      ["POST", /\/sub_issues$/, send],
+      ["DELETE", /\/sub_issue$/, send],
+      ["GET", /\/sub_issues\?/, () => ok([...kids].map((id) => issue(id - 1000)))],
+    ]);
+    const t = makeExtraTools({ gh, sleep: async (ms) => { slept.push(ms); } });
+    return { t, kids, sends: () => sends, slept };
+  };
+  const args = (action) => ({ owner: "me", repo: "r", issue_number: 3, action, sub_issue_number: 9 });
+  // add: 500 but applied -> no resend
+  let f = mk({ applyOnFail: true, failTimes: 1, method: "POST" });
+  let out = await f.t.sub_issues(args("add"));
+  assert.equal(f.sends(), 1); assert.deepEqual(f.slept, [1500]); assert.deepEqual(out.sub_issues.map((s) => s.number), [9]);
+  // add: 500 not applied -> one resend
+  f = mk({ applyOnFail: false, failTimes: 1, method: "POST" });
+  out = await f.t.sub_issues(args("add"));
+  assert.equal(f.sends(), 2); assert.deepEqual(out.sub_issues.map((s) => s.number), [9]);
+  // add: 500 twice -> error surfaces, only 2 sends
+  f = mk({ applyOnFail: false, failTimes: 2, method: "POST" });
+  await assert.rejects(f.t.sub_issues(args("add")), /500/);
+  assert.equal(f.sends(), 2);
+  // remove: 500 but applied -> no resend
+  f = mk({ applyOnFail: true, failTimes: 1, method: "DELETE" });
+  out = await f.t.sub_issues(args("remove"));
+  assert.equal(f.sends(), 1); assert.deepEqual(out.sub_issues, []);
+  // remove: 500 not applied -> one resend
+  f = mk({ applyOnFail: false, failTimes: 1, method: "DELETE" });
+  out = await f.t.sub_issues(args("remove"));
+  assert.equal(f.sends(), 2); assert.deepEqual(out.sub_issues, []);
+});
+
+test("sub_issues: a 4xx is not retried", async () => {
+  let sends = 0;
+  const gh = fakeGh([
+    ["GET", /\/issues\/\d+$/, (u) => ok({ number: 9, id: 1009 })],
+    ["POST", /\/sub_issues$/, () => { sends++; const e = new Error("GitHub API 422: already a sub-issue"); e.status = 422; throw e; }],
+  ]);
+  await assert.rejects(makeExtraTools({ gh, sleep: async () => {} }).sub_issues({ owner: "me", repo: "r", issue_number: 3, action: "add", sub_issue_number: 9 }), /422/);
+  assert.equal(sends, 1);
+});
+
 // Fake Actions API: runs (newest first), artifacts per run, logs per run; DELETE removes them.
 function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail502 = 0 } = {}) {
   const runs = [];
