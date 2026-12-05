@@ -149,7 +149,21 @@ const TIER_ALLOWS = {
 
 // ---------- profile shape ----------
 // { tier, enabled, label, expires_at (ISO|null), allow_tools[], deny_tools[], repos[], write_branches[],
-//   deny_paths[], calls_per_minute (number|null) }  — every list accepts * wildcards.
+//   deny_paths[], calls_per_minute (number|null), oauth_idle_days (null|0|1..3650) }  — every list accepts * wildcards.
+
+// OAuth sign-ins end after this many days without a token refresh, unless the connection sets oauth_idle_days.
+export const OAUTH_IDLE_DAYS_DEFAULT = 30;
+export const OAUTH_IDLE_DAYS_MAX = 3650;
+// oauth_idle_days input -> null (default, 30 days), 0 (never ends for inactivity), 1..3650 days; undefined = invalid.
+export function parseIdleDays(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim().toLowerCase();
+  if (s === "" || s === "default") return null;
+  if (s === "off" || s === "never" || s === "0" || v === false) return 0;
+  if (!/^\d+$/.test(s)) return undefined;
+  const n = Number(s);
+  return n >= 1 && n <= OAUTH_IDLE_DAYS_MAX ? n : undefined;
+}
 export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
   const tier = TIERS.includes(p.tier) ? p.tier : fallbackTier;
   // A string is accepted as a comma list (never silently dropped: an empty list means "no restriction").
@@ -169,6 +183,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // tools/list for this connection: "prefix" / "compact" / "full" (#93, #102); "" = server default (TOOL_LISTING).
     listing: ["prefix", "full", "compact"].includes(String(p.listing || "").toLowerCase()) ? String(p.listing).toLowerCase() : "",
     calls_per_minute: Number.isFinite(cpm) && cpm > 0 ? cpm : null,
+    // OAuth sign-ins only: days without use before the sign-in ends; null = default (30), 0 = never.
+    oauth_idle_days: parseIdleDays(p.oauth_idle_days) ?? null,
   };
 }
 
