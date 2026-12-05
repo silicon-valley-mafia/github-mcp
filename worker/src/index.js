@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.14.0";
+export const VERSION = "0.15.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -523,9 +523,11 @@ async function handleMcp(request, env, ctx) {
     return reply({ tools: listFor(mode, visible, env) }, LIST_CACHE);
   }
 
+  let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
   if (method === "tools/call" && conn) {
     const name = params && params.name;
     const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
+    workflowsOk = !!(verdict.ok && verdict.workflows);
     const refuse = (code) => {
       if (!auditOn(env)) return;
       queueAudit(auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code));
@@ -576,6 +578,7 @@ async function handleMcp(request, env, ctx) {
   // Re-encoding a big call costs about as much Worker CPU as reading it (#79 part 4), so a runner that says it can
   // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
   // with the same unwrapPrefix / unwrapCall. Older runners still get the re-encoded inner call.
+  if (workflowsOk) auditExtra = { ...auditExtra, "x-mcp-workflows": "1" };
   if (unwrapped) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
     else bodyOut = JSON.stringify({ ...msg, params });

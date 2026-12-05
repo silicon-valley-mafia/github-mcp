@@ -7,13 +7,14 @@
 //   * /repos/OWNER/... and /orgs/OWNER/... must name an owner in ALLOWED_OWNERS (reads too, like our other tools);
 //   * account-wide writes only to a short list (/user/repos, /gists, /notifications, /markdown);
 //   * GraphQL mutations only when the variable API_GRAPHQL_WRITES=on (their target owner can't be checked here);
-//   * no writes to .github/workflows through the contents API (same rule as our file tools).
+//   * no writes to .github/workflows through the contents API unless the connection may (same rule as our file tools).
 // Extras: query object, JSON body, accept (raw / diff / patch media types), all_pages + max_items for list GETs,
 // verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
 // in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
 // worked). The reply budget (shaping.mjs) still applies.
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
+import { workflowsAllowed } from "./call-context.mjs";
 
 export const GLOBAL_WRITES = ["/user/repos", "/gists", "/notifications", "/markdown"];
 const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
@@ -86,7 +87,8 @@ export function guard(call, args, env = process.env) {
     const m = /^\/repos\/[^/]+\/[^/]+\/contents\/(.*)$/.exec(call.path);
     if (m) {
       const p = decodeURIComponent(m[1]).toLowerCase();
-      if (p.startsWith(".github/workflows/") || p === ".git" || p.startsWith(".git/")) return "writes to .github/workflows or .git are off limits";
+      if (p === ".git" || p.startsWith(".git/")) return "writes to .git are off limits";
+      if (p.startsWith(".github/workflows/") && !workflowsAllowed()) return "writes to .github/workflows are refused: workflow files are off limits for this connection (owner: admin page -> workflows)";
     }
   }
   if (args.accept !== undefined && !(typeof args.accept === "string" && ACCEPT_RE.test(args.accept))) {

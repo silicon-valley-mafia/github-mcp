@@ -149,7 +149,46 @@ const TIER_ALLOWS = {
 
 // ---------- profile shape ----------
 // { tier, enabled, label, expires_at (ISO|null), allow_tools[], deny_tools[], repos[], write_branches[],
-//   deny_paths[], calls_per_minute (number|null), oauth_idle_days (null|0|1..3650) }  — every list accepts * wildcards.
+//   deny_paths[], calls_per_minute (number|null), oauth_idle_days (null|0|1..3650),
+//   workflow_writes ("off" | "on" | ["owner/repo" | "!owner/repo", ...]) }  — every list accepts * wildcards.
+
+// Writing .github/workflows/ (TODO #122). A workflow runs code with the repository's secrets, so it is OFF by default
+// for every connection, for our tools AND the official ones called through this server. "on" = any repository the
+// connection may write. A list mixes inclusions (owner/repo) and exclusions (!owner/repo), * wildcards in both:
+// allowed = matches an inclusion (none listed = every repository, e.g. "on, !me/prod") and no exclusion; an
+// exclusion always wins. The Worker tells the runner per call (header x-mcp-workflows: 1), so the runner's own
+// guards (file tools, git_push, github_api) follow the same rule.
+export const WORKFLOW_DIR_RE = /^\.github\/workflows(\/|$)/i;
+const WF_REPO_RE = /^[A-Za-z0-9_.*-]+\/[A-Za-z0-9_.*-]+$/;
+const WF_ALL_RE = /^(on|yes|true|all|\*|\*\/\*)$/i;
+// input -> "off" | "on" | [entries: "owner/repo" inclusions, "!owner/repo" exclusions]; undefined = invalid.
+// "on" inside a list ("on, !me/prod") means "every repository" and is dropped (no inclusion = every repository).
+export function parseWorkflowWrites(v) {
+  if (v === null || v === undefined || v === false) return "off";
+  if (v === true) return "on";
+  const items = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean);
+  if (!items.length) return "off";
+  if (items.length === 1 && /^(off|no|false|none)$/i.test(items[0])) return "off";
+  if (items.length > 100) return undefined;
+  const out = [];
+  let all = false;
+  for (const raw of items) {
+    if (WF_ALL_RE.test(raw)) { all = true; continue; }
+    const x = raw.replace(/^[!-]\s*/, "");
+    if (!WF_REPO_RE.test(x) || x.includes("..")) return undefined;
+    const ex = x !== raw;
+    if (!ex && /^\*\/\*$/.test(x)) { all = true; continue; }
+    out.push(ex ? `!${x}` : x);
+  }
+  if (!out.length) return "on"; // only "on" entries
+  if (all && out.some((x) => !x.startsWith("!"))) return undefined; // "on" + an inclusion is contradictory
+  return out;
+}
+// The two halves of a list setting.
+export function workflowLists(w) {
+  const arr = Array.isArray(w) ? w : [];
+  return { include: arr.filter((x) => !x.startsWith("!")), exclude: arr.filter((x) => x.startsWith("!")).map((x) => x.slice(1)) };
+}
 
 // OAuth sign-ins end after this many days without a token refresh, unless the connection sets oauth_idle_days.
 export const OAUTH_IDLE_DAYS_DEFAULT = 30;
@@ -185,6 +224,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     calls_per_minute: Number.isFinite(cpm) && cpm > 0 ? cpm : null,
     // OAuth sign-ins only: days without use before the sign-in ends; null = default (30), 0 = never.
     oauth_idle_days: parseIdleDays(p.oauth_idle_days) ?? null,
+    // .github/workflows/ writes: "off" (default) | "on" | ["owner/repo", ...]; anything invalid stays off.
+    workflow_writes: parseWorkflowWrites(p.workflow_writes) ?? "off",
   };
 }
 
@@ -241,6 +282,32 @@ export function reposOf(tool, args) {
   if (tool === "git_session_open" && Array.isArray(args.extra_sources)) for (const x of args.extra_sources) add(x && x.owner, x && x.repo);
   if (tool === "create_repository" || tool === "create_repository_using_template") add(args.organization || args.owner, args.name);
   return out;
+}
+
+// Paths under .github/workflows/ that a write call names (github_api: its contents path; download_folder: save_to).
+// git_push / git_branch_transfer / update_ref / undo_commit carry whole commits: the runner checks those.
+export function workflowPathsOf(tool, args = {}) {
+  let paths;
+  if (tool === "github_api") {
+    const c = parseApiCall(args);
+    const m = !c.error && /^\/repos\/[^/]+\/[^/]+\/contents\/(.+)$/.exec(c.path);
+    let p = null;
+    if (m) { try { p = decodeURIComponent(m[1]); } catch { p = m[1]; } }
+    paths = p ? [canonPath(p)] : [];
+  } else if (tool === "download_folder") {
+    paths = pathsOf({ path: args.save_to && args.save_to.path });
+  } else paths = pathsOf(args);
+  return paths.filter((x) => WORKFLOW_DIR_RE.test(x));
+}
+// May this connection write workflow files in every repository this call touches?
+export function workflowsAllowedFor(profile, tool, args = {}) {
+  const w = profile.workflow_writes;
+  if (w === "on") return true;
+  if (!Array.isArray(w) || !w.length) return false;
+  const { include, exclude } = workflowLists(w);
+  const repos = tool === "download_folder" && args.save_to && typeof args.save_to === "object"
+    ? [`${args.save_to.owner || "*"}/${args.save_to.repo || "*"}`] : reposOf(tool, args);
+  return repos.length > 0 && repos.every((r) => !r.includes("*") && (!include.length || anyGlob(include, r)) && !anyGlob(exclude, r));
 }
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
@@ -325,7 +392,17 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
     const bad = (tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path }) : pathsOf(args)).find((x) => anyGlob(p.deny_paths, x));
     if (bad) return no("path_denied", `Path "${bad}" is protected for this connection (admin page → protected paths).`);
   }
-  return { ok: true, effect };
+  const workflows = effect !== "read" && workflowsAllowedFor(p, tool, args);
+  if (effect !== "read" && !workflows) {
+    const wf = workflowPathsOf(tool, args)[0];
+    if (wf) {
+      const l = workflowLists(p.workflow_writes);
+      const what = !Array.isArray(p.workflow_writes) ? "off"
+        : [l.include.length ? `only in ${l.include.join(", ")}` : "every repository", l.exclude.length ? `except ${l.exclude.join(", ")}` : ""].filter(Boolean).join(" ");
+      return no("workflow_not_allowed", `Writing "${wf}" is refused: workflow files are off limits for this connection (workflow writes: ${what}). An admin can allow it (admin page → workflows: on, or a list of owner/repo).`);
+    }
+  }
+  return { ok: true, effect, workflows };
 }
 
 // ---------- connection id ----------
