@@ -6,6 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -79,16 +80,16 @@ export function checkRepo(owner, repo) {
     throw new Error(`owner "${owner}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`);
   }
 }
-// Write paths: no absolute paths, no "..", no empty segments, nothing under .git/ or .github/workflows/.
+// Write paths: no absolute paths, no "..", no empty segments, nothing under .git/; .github/workflows/ only when the
+// Worker said this connection may write workflows for this call (admin page -> workflows, runner/call-context.mjs).
 export function checkWritePath(p) {
   if (typeof p !== "string" || !p || p.length > 1000) throw new Error("bad path");
   if (p.startsWith("/") || p.includes("\\") || p.includes("\0")) throw new Error(`refused path "${p}"`);
   const parts = p.split("/");
   if (parts.some((s) => s === "" || s === "." || s === "..")) throw new Error(`refused path "${p}"`);
   const low = p.toLowerCase();
-  if (low.startsWith(".git/") || low === ".git" || low.startsWith(".github/workflows/")) {
-    throw new Error(`refused path "${p}" (workflows and .git are off limits)`);
-  }
+  if (low.startsWith(".git/") || low === ".git") throw new Error(`refused path "${p}" (.git is off limits)`);
+  if (low.startsWith(".github/workflows/") && !workflowsAllowed()) throw new Error(`refused path "${p}" (${WORKFLOWS_OFF_TEXT})`);
 }
 export function checkReadPath(p) {
   if (typeof p !== "string" || p.length > 1000 || p.split("/").some((s) => s === "..")) throw new Error("bad path");
