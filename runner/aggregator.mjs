@@ -645,6 +645,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 }
 
 // ---------- MCP plumbing ----------
+import { callWithRefRetry } from "./ref-retry.mjs";
 async function callOfficial(gmsUrl, token, body) {
   if (typeof token === "function") token = token();
   const res = await fetch(gmsUrl, {
@@ -842,7 +843,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
       }
     }
-    return callOfficialImpl(gmsUrl, token, msg);
+    // #111: a ref-moving official write refused because GitHub served a stale branch head is repeated (ref-retry.mjs).
+    return callWithRefRetry((m) => callOfficialImpl(gmsUrl, token, m), msg);
   }
 
   return {
