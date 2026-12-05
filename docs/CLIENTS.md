@@ -58,9 +58,10 @@ is read-only until you raise it on the admin page.
 - **Claude (claude.ai, Desktop, phone; Free = 1 custom connector):** Connectors directory (claude.ai → Plugins /
   Customize → Connectors) → **Add** → **Add custom connector** → name + address → **Continue** → keep the settings
   marked **Detected** (Authentication "Sign in now") → **Add** → **Connect** → approve.
-  - OAuth client: "Use Claude's published identity" (a client metadata document) and "Register automatically"
-    (DCR) both work with this server. If the first one fails, remove the connector and add it again with
-    "Register automatically".
+  - Dialog as of 2026-12-05: Sign-in method **OAuth** (Detected); OAuth client **Claude's OAuth client (CIMD)**
+    (default) or **Automatic registration (DCR)** — both work with this server; not "Your own OAuth client". The `⋯`
+    option "Sign in when needed" can stay unticked. If CIMD fails, remove the connector and add it again with DCR.
+    (Older dialog wording: "Use Claude's published identity" = CIMD, "Register automatically" = DCR.)
   - Claude's own "Request headers" option (API key) is a beta for some organisations only; use the sign-in.
   - Claude cannot change a connector's sign-in settings later: remove it and add it again.
   - Turn it on per chat: **+** → Plugins / Connectors.
