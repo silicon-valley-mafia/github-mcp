@@ -56,7 +56,8 @@ same tool again with the same arguments."*
 4. **`wake_runner`** (Worker).
 
 Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of your repository); writes refuse
-`.github/workflows/`, `.git/`, absolute paths, `..`, empty segments and backslashes.
+`.git/`, absolute paths, `..`, empty segments and backslashes, and `.github/workflows/` unless the connection's
+*workflows* setting allows it (admin page; [PERMISSIONS.md](PERMISSIONS.md)).
 
 ## Limits
 
@@ -380,8 +381,8 @@ set, only matching calls are allowed. A connection limited to repositories can't
 one limited to write branches can't use `github_api` writes (a raw call can't be tied to one branch).
 
 **Server-wide guards.** `/repos/OWNER/...` and `/orgs/OWNER/...` must name an owner in `ALLOWED_OWNERS` (reads too);
-account-wide writes only to `/user/repos`, `/gists`, `/notifications`, `/markdown`; no writes to `.github/workflows`
-or `.git` through the contents API; no `..`, empty or encoded separators in paths; GraphQL mutations only with the
+account-wide writes only to `/user/repos`, `/gists`, `/notifications`, `/markdown`; no writes to `.git` through the
+contents API, nor to `.github/workflows` unless the connection's *workflows* setting allows it; no `..`, empty or encoded separators in paths; GraphQL mutations only with the
 variable `API_GRAPHQL_WRITES=on`. Write calls accept `idempotency_key`. The reply budget applies.
 
 ## Git sessions - real git on the server (runner 0.11.0)
@@ -422,7 +423,7 @@ then `add` + `commit`).
 
 **Rules.** The token never touches the disk and is removed from all output; no hooks, no global config, no editor
 (`rebase -i` runs non-interactively). Nothing can be written under `.git/`. `git_push` refuses commits that touch
-`.github/workflows`, never uses plain `--force`, and `force_with_lease` (history rewrite) needs full access **and** the
+`.github/workflows` (unless the connection's *workflows* setting allows it), never uses plain `--force`, and `force_with_lease` (history rewrite) needs full access **and** the
 variable `GIT_FORCE_PUSH=on`. A rejected push (the branch moved) says so: `git_run ["fetch","origin","BRANCH"]`, then
 merge or rebase, then push again. Sessions are deleted after 15 idle minutes or when the runner stops.
 
