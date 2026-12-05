@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - gh CLI test"
+name: "dev: test - gh CLI"
 # Live test of gh_run (runner 0.12.0) through this deployment's Worker (as an MCP client). Creates and deletes a
 # release + tag, an Actions secret and an Actions variable in the throwaway repository (input "repo", default
 # mcp-tool-sandbox, same owner). Never writes to this repository. Result goes to the run summary; no secrets.

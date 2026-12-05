@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - token expiry reminder"
+name: "ops: token expiry reminder"
 # Weekly (Monday 03:30 UTC = 09:00 IST) and by hand: asks GitHub when each GitHub token of this deployment expires
 # (MCP_GH_PAT, MCP_GH_PAT_B, AUDIT_LOG_TOKEN, CONFIG_TOKEN - whichever are set; GitHub reports it in a reply header,
 # none = never expires) plus dates entered by hand in the repository variable TOKEN_EXPIRY_DATES ("NAME YYYY-MM-DD"

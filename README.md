@@ -39,7 +39,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 1. Fork or copy this repository into your account.
 2. Create the environment `custom-github-mcp` with five secrets: `MCP_KEY`, `RUNNER_KEY`, `MCP_GH_PAT`,
    `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` ([SETUP.md](docs/SETUP.md) step 2 says how to make each).
-3. Actions → **"custom GitHub MCP - test and deploy Worker"** → Run workflow.
+3. Actions → **"ops: test + deploy Worker"** → Run workflow.
 4. Your server is `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/mcp`. Clients send the header
    `Authorization` with the value `Bearer`, one space, and one of your `MCP_KEY` keys.
 5. Call `wake_runner`, then any tool. The first call after a sleep takes 1–2 minutes; an answer starting with

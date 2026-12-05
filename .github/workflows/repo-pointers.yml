@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - set private repo pointers"
+name: "setup: private repo pointers (one-time)"
 # Sets the environment secrets that tell the server where its PRIVATE repositories are (TODO-6 #91 / #92):
 #   AUDIT_LOG_REPO = repository for the audit log (runner)
 #   CONFIG_REPO    = repository for the one-time admin passcode and config snapshots

@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - tool matrix"
+name: "dev: test - tool matrix"
 # Calls EVERY tool of this deployment through its Worker (as an MCP client), only in the throwaway repository
 # (input "repo", default mcp-tool-sandbox, same owner). Result per tool (PASS / FAIL / LIMITED / SKIP) goes to the
 # run summary and the log; no secrets, no file contents. Never writes to this repository.

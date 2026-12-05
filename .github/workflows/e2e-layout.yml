@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - layout test"
+name: "dev: test - runner layout"
 # TODO-6 #95 acceptance: switches the Worker to RUNNER_LAYOUT=split, runs the git sessions, gh CLI and protocol
 # suites (their tools then run on runner B, woken on demand), checks runner B registered, then puts the previous value
 # of the variable RUNNER_LAYOUT back and re-applies it. Writes only to the throwaway repository (input "repo").

@@ -1,4 +1,4 @@
-name: "VPC probe (named tunnel through Workers VPC, end to end)"
+name: "dev: probe - Workers VPC end to end"
 # #104 step 2. Proves the RUNNER_TUNNEL=named path before the real Worker/runner use it:
 #   1. find or create the two named tunnels + Workers VPC Services (scripts/cf-vpc.sh ensure; idempotent),
 #   2. run a stand-in server on 127.0.0.1:8090 and cloudflared with the "default" tunnel's token,

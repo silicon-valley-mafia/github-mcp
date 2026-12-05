@@ -1,7 +1,7 @@
 # TODO-6 #82 step 2: local mode (runner/local.mjs) must work on the user's own computer - Linux, macOS and Windows.
 # Required on all three, Node 20 and 22: the local-mode tests, the git /dev/null probe, a start-up smoke test and the
 # FULL test suite (514/514 on every OS since 2026-12-03).
-name: local-mode
+name: "dev: test - local mode (Linux / macOS / Windows)"
 
 on:
   pull_request:

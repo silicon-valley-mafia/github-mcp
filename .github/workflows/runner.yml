@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - runner"
+name: "ops: runner (started by the Worker)"
 # Started on demand by the Worker (workflow_dispatch, reason=wake) or by hand ("Run workflow"). Runs the official
 # github-mcp-server + our tools behind a Quick Tunnel, registers with the Worker, and stops after 15 idle minutes.
 # Public logs: the Worker address is never passed as an input or variable (those are printed); it comes from the

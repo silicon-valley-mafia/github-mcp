@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - end-to-end test"
+name: "dev: test - end-to-end"
 # Acts as an MCP client against this deployment's Worker (wakes the runner, binary write/read, chunks, append,
 # commit_files, guards, hosted-only tools). Writes only to branch e2e-test; the result (no secrets, no file contents)
 # goes to the run summary and to e2e/result.json on branch e2e-test (never main).

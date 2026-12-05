@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - test and deploy Worker"
+name: "ops: test + deploy Worker"
 # Tests the Worker and the runner server, then deploys the Worker (name in worker/wrangler.toml) to the Cloudflare
 # account in the secrets, with GH_REPO = this repository. All secrets live in the environment custom-github-mcp.
 on:
@@ -179,7 +179,7 @@ jobs:
           AUDIT: ${{ vars.AUDIT }}
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
         run: |
-          # Same as the workflow "custom GitHub MCP - Worker settings": the Worker's runtime copy (KV) wins over the
+          # Same as the workflow "ops: apply Worker settings": the Worker's runtime copy (KV) wins over the
           # deploy-time vars, so it is refreshed on every deploy too. Empty = unset (built-in default).
           jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" \
             '{action: "settings", source: "deploy", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o}}' > set.json

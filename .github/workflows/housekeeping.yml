@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - Actions housekeeping"
+name: "ops: Actions housekeeping"
 # Deletes old workflow runs (or only their logs + artifacts) of one repository, through this deployment's Worker
 # and the actions_cleanup tool. Never touches the newest keep_latest runs or runs that are still going.
 # Manual run: dry run by default. Weekly run (Sunday 02:30 UTC): cleans the targets listed in the repository

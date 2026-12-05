@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - OAuth sign-in check"
+name: "dev: test - OAuth sign-in"
 # Live check of the Worker's OAuth sign-in for chat apps (#76 A1, docs/AUTH.md): challenge, metadata, registration,
 # approval with the master password, tokens, /mcp, refresh, revoke. Needs the variable OAUTH=on (then "Worker
 # settings"). Never writes to GitHub; prints no token, password or Worker address. Its final revoke also removes the

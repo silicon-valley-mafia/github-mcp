@@ -1,4 +1,4 @@
-name: "profiles - snapshot"
+name: "ops: profiles snapshot"
 # Versioned copy of the permission profiles and runtime settings (TODO-6 #91). Started by the Worker after every
 # admin-page save / reset, PROFILES_CONFIG import or settings change (and retried by its cron), or by hand.
 # Reads the state back from the Worker (/admin/control export_profiles, runner key) and commits it to the PRIVATE repo

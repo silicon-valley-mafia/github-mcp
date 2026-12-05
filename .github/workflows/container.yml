@@ -1,7 +1,7 @@
 # Self-hosted HTTP mode in a container (Dockerfile, docs/HOSTING.md): build the image, start it the way the docs say,
 # run scripts/http-smoke.mjs against it, then check the image's own healthcheck, non-root user, no tests inside,
 # no secrets in its logs, and a clean stop (exit 0 on SIGTERM, no 10-second kill).
-name: container
+name: "dev: test - container image"
 
 on:
   pull_request:

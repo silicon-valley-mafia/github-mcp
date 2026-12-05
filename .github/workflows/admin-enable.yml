@@ -1,9 +1,9 @@
-name: "admin page - ENABLE"
+name: "admin: turn admin page ON"
 # Turns the Worker's /admin page ON with a fresh one-time passcode (TODO #76 Part B; owner rulings 2026-12-01).
 # - The passcode never appears in this public run: only its salted hash goes to the Worker, and the passcode itself
 #   is written to admin/PASSCODE.md in the PRIVATE repository named by the secret CONFIG_REPO (else AUDIT_LOG_REPO).
 # - Login also needs the master password (secret ADMIN_MASTER_PASSWORD) unless the login mode is "either".
-# - The page stays on until "admin page - DISABLE" runs, or until the auto-off timer set on the page runs out.
+# - The page stays on until "admin: turn admin page OFF" runs, or until the auto-off timer set on the page runs out.
 # - Running this again replaces the passcode and ends every open admin session.
 on:
   workflow_dispatch:
@@ -102,5 +102,5 @@ jobs:
             echo "### Admin page is ON"
             echo "- Open **/admin** on the Worker address (Cloudflare dashboard > Workers & Pages, or docs/OWNER-SETUP.md)."
             echo "- Passcode: file \`admin/PASSCODE.md\` in the private repo named by the secret CONFIG_REPO, else AUDIT_LOG_REPO (not shown here)."
-            echo "- Stays on until **admin page - DISABLE** runs or the auto-off timer set on the page runs out."
+            echo "- Stays on until **admin: turn admin page OFF** runs or the auto-off timer set on the page runs out."
           } >> "$GITHUB_STEP_SUMMARY"

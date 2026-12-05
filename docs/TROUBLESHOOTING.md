@@ -10,7 +10,7 @@ secrets are set (true / false only), the layout and the cached tool count.
 | Symptom | Cause | Fix |
 |---|---|---|
 | HTTP **401** `unauthorized` | wrong or missing key; the word `Bearer` and one space missing from the header value; key shorter than 16 characters | Header `Authorization`, value `Bearer <key>`, key exactly as in `MCP_KEY` (one of the comma-separated keys). |
-| HTTP **403** `Forbidden: this Origin is not allowed` | a browser-based client sends an `Origin` header | Add that origin to the variable `MCP_ALLOWED_ORIGINS`, run **"custom GitHub MCP - Worker settings"**. |
+| HTTP **403** `Forbidden: this Origin is not allowed` | a browser-based client sends an `Origin` header | Add that origin to the variable `MCP_ALLOWED_ORIGINS`, run **"ops: apply Worker settings"**. |
 | HTTP **405** | a GET to `/mcp` | MCP uses POST; set the client's transport to "Streamable HTTP". |
 | HTTP 400 with code `-32022` / `-32020` | protocol version not supported / headers don't match the body (modern clients) | See [PROTOCOL.md](PROTOCOL.md); update the client. |
 | The client lists only ~23 tools | default `prefix` listing | Intended: everything else goes through `github` {tool, arguments}. Other modes: USAGE.md "Prefix listing" / "Compact tool listing". |
@@ -24,7 +24,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| The app finds no sign-in / "no authorization server" / plain 401 | `OAUTH` is off (the 401 then has no `resource_metadata`) | Set the variable `OAUTH=on`, run **"custom GitHub MCP - Worker settings"**, add the connector again. |
+| The app finds no sign-in / "no authorization server" / plain 401 | `OAUTH` is off (the 401 then has no `resource_metadata`) | Set the variable `OAUTH=on`, run **"ops: apply Worker settings"**, add the connector again. |
 | Approval page: `unknown client_id (registered with another key? register again)` | `RUNNER_KEY` changed after the app registered (client ids are signed with it) | Remove the connector in the app and add it again. |
 | Approval page: `redirect_uri is missing or not registered for this app` | the app's return address is not one it registered (or not in its client metadata document) | Remove and re-add the connector. http return addresses are only allowed to `localhost` / `127.0.0.1` / `[::1]`. |
 | Approval page answers 503 "ADMIN_MASTER_PASSWORD is not set" | approving needs the master password | Add the secret `ADMIN_MASTER_PASSWORD` ([OWNER-SETUP.md](OWNER-SETUP.md) section 1) and redeploy. |
@@ -44,8 +44,8 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | `RUNNER_BUSY` | more than 200 calls in flight at the same moment: the runner's Cloudflare quick tunnel refuses the rest at the edge (documented hard limit; seen live with 300 parallel upload pieces) | Nothing happened. Repeat after a few seconds and send fewer calls in parallel (up to ~100 at once is safe). A named Cloudflare Tunnel (needs a Cloudflare account token) would lift the limit. |
 | `REQUEST_TOO_LARGE` (or HTTP 413) | the call is bigger than `MCP_MAX_BODY_MB` (default 2 MB), checked by the Worker before reading it | Nothing happened. Send the content in pieces with `upload_chunk`, then `write_binary` / `commit_files` with the `upload_id`. Owner can raise the limit (admin page → Runner settings, or variable + workflow "Worker settings"); on the free plan above ~4 MB the Worker may run out of CPU (Cloudflare error 1102). |
 | Cloudflare error 1102 "Worker exceeded resource limits" | one call needed more than 10 ms of Worker CPU (free plan) | Usually a big call: lower `MCP_MAX_BODY_MB` back to 2, or send smaller pieces. |
-| `RUNNER_STARTING` again and again for more than 3 minutes | the runner job fails to start | Actions → **"custom GitHub MCP - runner"**: open the newest run and read the failed step. Common: `MCP_GH_PAT` expired or without **Actions: Read and write** on this repo; a download failed (re-run). |
-| `Could not start the runner: error: GH_REPO is not set` | the Worker was not deployed by the workflow | Run **"custom GitHub MCP - test and deploy Worker"**. |
+| `RUNNER_STARTING` again and again for more than 3 minutes | the runner job fails to start | Actions → **"ops: runner (started by the Worker)"**: open the newest run and read the failed step. Common: `MCP_GH_PAT` expired or without **Actions: Read and write** on this repo; a download failed (re-run). |
+| `Could not start the runner: error: GH_REPO is not set` | the Worker was not deployed by the workflow | Run **"ops: test + deploy Worker"**. |
 | `Could not start the runner: error: GitHub answered 401/403/404` | `MCP_GH_PAT` can't start workflows here | Give it **Actions: Read and write** on this repository; update the secret; redeploy. |
 | `Runner refused the request (runner key mismatch)` | `RUNNER_KEY` changed but only one side picked it up | Redeploy (the Worker gets the new key), then let the runner restart (15 idle minutes, or cancel its run). |
 | `wake_runner` says "up" but calls fail | before Worker 0.7.5 a cancelled run's registration could linger | Update to the current code; 0.7.5 checks the runner answers before saying "up". |
@@ -85,17 +85,17 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | Deploy fails at "Check secrets" | a required secret is missing or in the wrong place | The five secrets go into the **environment** `custom-github-mcp`, not repository secrets ([SETUP.md](SETUP.md) step 2). |
 | Deploy fails at "Cloudflare token check" | token not made from the "Edit Cloudflare Workers" template, or wrong account id | Make a new token from that template; copy the account id again. |
 | Tests fail after you changed a tool: "docs/TOOLS.md is out of date" | the tool reference is generated from the code | `node scripts/gen-tools-doc.mjs`, commit `docs/TOOLS.md`. |
-| A variable change has no effect | Worker settings apply after **"custom GitHub MCP - Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
+| A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
 ## Still stuck
 
 Run the live checks in the Actions tab; each acts as a real client against your deployment and the run summary names
 the failing step:
 
-- **"custom GitHub MCP - protocol check"**: connect, list, call (no writes).
-- **"custom GitHub MCP - OAuth sign-in check"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; its final
+- **"dev: test - protocol"**: connect, list, call (no writes).
+- **"dev: test - OAuth sign-in"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; its final
   revoke removes its own connection "OAuth: e2e-oauth probe" again).
-- **"custom GitHub MCP - end-to-end test"**: binary writes / reads on branch `e2e-test` of this repo.
-- **"custom GitHub MCP - tool matrix"** and **"custom GitHub MCP - git sessions test"**: every tool / git sessions.
+- **"dev: test - end-to-end"**: binary writes / reads on branch `e2e-test` of this repo.
+- **"dev: test - tool matrix"** and **"dev: test - git sessions"**: every tool / git sessions.
   They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
   the name must contain "sandbox").
