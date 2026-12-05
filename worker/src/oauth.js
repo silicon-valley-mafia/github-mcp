@@ -130,7 +130,9 @@ async function cimdClient(url) {
   if (c && Date.now() - c.at < 300000) return c.v;
   let v;
   try {
-    const r = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5000) });
+    // redirect:"manual", not "error": Workers reject "error" without the fetch_redirect_error compat flag.
+    const r = await fetch(url, { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(5000) });
+    if (r.status >= 300 && r.status < 400) throw new Error(`redirect (HTTP ${r.status}) not followed`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     if (Number(r.headers.get("content-length") || 0) > 20000) throw new Error("document too large");
     const text = await r.text();

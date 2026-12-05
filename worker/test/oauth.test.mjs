@@ -303,7 +303,14 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
   let fetches = 0;
   let doc = { client_id: DOC, client_name: "Doc App", redirect_uris: [CB], token_endpoint_auth_method: "none" };
   const real = globalThis.fetch;
-  globalThis.fetch = async (url) => { fetches++; assert.equal(String(url), DOC); return new Response(JSON.stringify(doc), { headers: { "content-type": "application/json" } }); };
+  let redirectTo = null;
+  globalThis.fetch = async (url, init = {}) => {
+    fetches++; assert.equal(String(url), DOC);
+    // Workers throw on redirect:"error" (needs a compat flag) - this broke Claude's CIMD sign-in live.
+    assert.equal(init.redirect, "manual", "CIMD fetch must use redirect:manual");
+    if (redirectTo) return new Response(null, { status: 302, headers: { location: redirectTo } });
+    return new Response(JSON.stringify(doc), { headers: { "content-type": "application/json" } });
+  };
   try {
     const page = await consent(env, ctx, DOC);
     assert.equal(page.status, 200);
@@ -321,6 +328,10 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
     assert.equal((await consent(env, ctx, DOC)).status, 400, "redirect_uri must be listed in the document");
     assert.equal((await consent(env, ctx, "https://app.example/")).status, 400, "URL client_id needs a path");
     assert.equal((await consent(env, ctx, "http://app.example/c.json")).status, 400, "https only");
+    redirectTo = "https://evil.example/doc.json"; _resetOAuth();
+    const red = await consent(env, ctx, DOC);
+    assert.equal(red.status, 400, "a redirecting metadata document is refused");
+    assert.match(await red.text(), /redirect \(HTTP 302\) not followed/);
   } finally { globalThis.fetch = real; }
 });
 
