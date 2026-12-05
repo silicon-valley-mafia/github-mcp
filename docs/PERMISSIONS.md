@@ -39,7 +39,8 @@ Hosted-only tools (bridged) use the same token; Copilot Spaces need the Copilot 
 | Our binary tools (git blobs / trees / commits / refs, raw read) | Contents RW on the target repositories (same as repos in A) |
 | The end-to-end test | Contents RW on this repository (branch `e2e-test` only) |
 
-Our tools refuse `.github/workflows/` paths, so they never need Workflows.
+Workflows RW is needed only if you let a connection write workflow files (admin page → *workflows*, below). With
+every connection at the default (off), nothing this server does needs it.
 
 ## Recommended set
 
@@ -65,7 +66,19 @@ enforced in the Worker **before** anything reaches the runner:
 - Level: `read-only` (get/list/search/read tools), `read-write` (+ create/update/commit/append), `full`
   (+ delete, merge, force-move a ref, move or delete files). Unknown tools count as writes. Some arguments raise the
   level of a call (e.g. `update_ref` with `force`, `commit_files` with a delete, `*_write` with method delete).
-- Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute.
+- Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute,
+  workflow writes (below).
+- **Workflow writes** (`workflow_writes`): `off` (default), `on`, or a list of `owner/repo` (`*` wildcards). A
+  workflow runs code with the repository's secrets, so writing `.github/workflows/` is a separate switch. When off,
+  the Worker refuses any write that names a workflow path - our tools **and** the official ones through this server
+  (`create_or_update_file`, `push_files`, `delete_file`, `github_api` contents) - with
+  `PERMISSION_DENIED (workflow_not_allowed)`, and the runner refuses `git_push` / `git_branch_transfer` of commits that
+  change one. When on (or the call's repository is listed) the Worker marks the call (`x-mcp-workflows: 1`, set only
+  by the Worker, never taken from a client) and the runner's guards let it through. It never widens anything else:
+  the level must still allow the write, and repositories, write branches and protected paths still apply. The
+  server's token also needs **Workflows RW**, or GitHub refuses the write. Not covered: merging a pull request that
+  changes workflows, and moving a branch onto such commits with `update_ref` (both need the level that allows them).
+  Local mode always refuses workflow writes.
 - `tools/list` only shows a connection the tools it may call, with `readOnlyHint` / `destructiveHint` annotations
   (ChatGPT treats tools without `readOnlyHint` as writes).
 - Set them on the admin page or with the secret `PROFILES_CONFIG` — see `docs/OWNER-SETUP.md` sections 4–5.
