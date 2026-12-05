@@ -5,7 +5,7 @@ repo. Nothing here contains real names, addresses or secrets.
 
 **Where:** your repo → Settings → **Environments → `custom-github-mcp`** for secrets (next to `MCP_KEY`,
 `RUNNER_KEY`, `MCP_GH_PAT`, …), and Settings → Secrets and variables → Actions → **Variables** for variables.
-After changing a secret or variable, re-run **"custom GitHub MCP - test and deploy Worker"** (Actions → Run workflow)
+After changing a secret or variable, re-run **"ops: test + deploy Worker"** (Actions → Run workflow)
 so the Worker picks it up.
 
 ## 1. Admin page master password — secret `ADMIN_MASTER_PASSWORD`
@@ -17,8 +17,8 @@ so the Worker picks it up.
 - Value: `owner/repo` of a **private** repository. The name is never written in any file or log, so you can switch
   repos by changing the secret.
 - Two uses:
-  1. **"admin page - ENABLE"** writes the one-time passcode to `admin/PASSCODE.md` there (this repo is public: run
-     logs and summaries are readable by others, so the passcode is never shown in the run). **"admin page - DISABLE"**
+  1. **"admin: turn admin page ON"** writes the one-time passcode to `admin/PASSCODE.md` there (this repo is public: run
+     logs and summaries are readable by others, so the passcode is never shown in the run). **"admin: turn admin page OFF"**
      deletes the file.
   2. The **audit log**: one JSON line per tool call, appended every 30 s while the runner is up, to
      `github-mcp-audit/<YYYY-MM>/<YYYY-MM-DD>.jsonl` (folder: variable `AUDIT_LOG_DIR`; branch: default branch, or
@@ -35,7 +35,7 @@ so the Worker picks it up.
 ## 3. Optional variables
 **When a change takes effect.** After changing a Worker setting (`DEFAULT_TIER`, `PROFILES`, `AUDIT`,
 `MCP_ALLOWED_ORIGINS`, `TOOL_LISTING`, `RUNNER_LAYOUT`, `LISTED_TOOLS`, `MCP_MAX_BODY_MB`, `OAUTH`), run
-**"custom GitHub MCP - Worker settings"** (Actions → Run workflow, ~20 s, no redeploy): the Worker uses the new values
+**"ops: apply Worker settings"** (Actions → Run workflow, ~20 s, no redeploy): the Worker uses the new values
 within about 30 seconds. Every deploy sends them too, so the two never disagree. Deleting a variable and running it
 again returns that setting to its default. `ADMIN_LOGIN_MODE` is sent by every **ENABLE** run, so re-running ENABLE
 is enough for it. The `AUDIT_*` runner variables apply to the next runner that starts.
@@ -90,18 +90,18 @@ repository `OAUTH=off`). So a setting can live in either place:
 | **Environment variables** (Settings → Environments → `custom-github-mcp` → Environment variables) | keeping every server setting next to its secrets, under the environment's protection rules | 1. A value here **hides** the repository value of the same name. 2. The admin page writes **repository** variables only (`LISTED_TOOLS` and the Runner settings rows such as `UPLOAD_MAX_OPEN`, `MAX_MINUTES`, `MCP_MAX_BODY_MB`). If one of those names also exists in the environment, the admin page change is undone at the next "Worker settings" run or runner start. Keep those names in one place only. 3. A workflow without `environment: custom-github-mcp` would not see it (every settings workflow here has it). |
 
 **Moving a variable** (for example `OAUTH`): create it in the environment with the same value → delete the
-repository one → run **"custom GitHub MCP - Worker settings"** (Worker settings) or let the runner restart (runner
+repository one → run **"ops: apply Worker settings"** (Worker settings) or let the runner restart (runner
 settings) → the run summary lists the value that was applied. The order (create first, then delete) means the
 setting is never missing.
 
 ## 4. Turning the admin page on and off
-- **On:** Actions → **"admin page - ENABLE"** → Run workflow. Read the passcode from `admin/PASSCODE.md` in your
+- **On:** Actions → **"admin: turn admin page ON"** → Run workflow. Read the passcode from `admin/PASSCODE.md` in your
   private repo, then open `<your worker address>/admin` (address: Cloudflare dashboard → Workers & Pages).
   Each ENABLE run makes a new passcode and ends all open admin sessions.
-- **Off:** Actions → **"admin page - DISABLE"**. `/admin` answers 404, sessions end, the passcode file is deleted.
+- **Off:** Actions → **"admin: turn admin page OFF"**. `/admin` answers 404, sessions end, the passcode file is deleted.
   Permissions you set stay as they are.
 - **Auto-off timer:** set on the admin page; default is none (on until DISABLE runs). When it runs out the page is
-  off at once, and within about 5 minutes the Worker starts **"admin page - DISABLE"** by itself (a Cloudflare cron
+  off at once, and within about 5 minutes the Worker starts **"admin: turn admin page OFF"** by itself (a Cloudflare cron
   trigger, every 5 min), which deletes `admin/PASSCODE.md`. You will see that run in the Actions tab. The server token
   `MCP_GH_PAT` needs **Actions: Read and write** on this repo for that (it already needs it to start the runner).
 - Safety: 5 wrong logins lock the login for 15 minutes; a session lasts 60 minutes.
@@ -134,7 +134,7 @@ setting is never missing.
 Tokens without an expiry date are fine: they show as "never expires". If you give a token an expiry date, you get a reminder before it runs out:
 
 - **`server_info` → `tokens`** shows, for each GitHub token the runner uses, `token_expires_at` (date, `never`, or `null` = not checked yet), `days_left` and `expiry_warning`. GitHub reports the date itself (reply header `github-authentication-token-expiration`), so there is nothing to type in.
-- **Workflow "custom GitHub MCP - token expiry reminder"** (`token-expiry.yml`) runs every Monday 03:30 UTC and by hand. It checks `MCP_GH_PAT`, `MCP_GH_PAT_B`, `AUDIT_LOG_TOKEN`, `CONFIG_TOKEN` (whichever are set) and **fails** when one expires within the warning window, has expired, or is refused. GitHub then e-mails you about the failed run. The job summary shows a table; token values are never printed.
+- **Workflow "ops: token expiry reminder"** (`token-expiry.yml`) runs every Monday 03:30 UTC and by hand. It checks `MCP_GH_PAT`, `MCP_GH_PAT_B`, `AUDIT_LOG_TOKEN`, `CONFIG_TOKEN` (whichever are set) and **fails** when one expires within the warning window, has expired, or is refused. GitHub then e-mails you about the failed run. The job summary shows a table; token values are never printed.
 - **Tokens GitHub cannot report** (for example `CLOUDFLARE_API_TOKEN`): add the date by hand in the repository variable `TOKEN_EXPIRY_DATES`, one per line, `NAME YYYY-MM-DD` (`#` starts a comment).
 - **Warning window:** repository variable `TOKEN_EXPIRY_WARN_DAYS` (0..365, default 14).
 - **Local machine:** `node scripts/token-expiry-check.mjs` with the tokens in the environment does the same check.
@@ -177,7 +177,7 @@ One-time setup:
 2. Run the workflow **"VPC probe"** (`vpc-probe.yml`). It creates two tunnels (`github-mcp-runner`,
    `github-mcp-runner-h`, one per hand-over slot) and one VPC Service each (http, `127.0.0.1:8090`), then proves the
    route end to end with a throw-away Worker that it deletes again. Safe to re-run; it only creates what is missing.
-3. Re-run **"custom GitHub MCP - test and deploy Worker"** once: the deploy adds the bindings `RUNNER_VPC` /
+3. Re-run **"ops: test + deploy Worker"** once: the deploy adds the bindings `RUNNER_VPC` /
    `RUNNER_VPC_H` (step "Workers VPC bindings"). Without them a `named` runner is refused (HTTP 409) and `auto` falls back.
 4. Set `RUNNER_TUNNEL=auto`, then restart the runner (cancel its run; the next call starts a new one).
 
