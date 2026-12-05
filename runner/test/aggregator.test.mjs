@@ -29,7 +29,15 @@ function fakeGitHub({ files = {}, raceOnce = false } = {}) {
     if (method === "POST" && url.endsWith("/git/blobs")) return { status: 201, data: { sha: put(Buffer.from(body.content, "base64")) } };
     if (method === "POST" && url.endsWith("/git/trees")) {
       const t = { ...trees.get(body.base_tree) };
-      for (const e of body.tree) { if (e.sha === null) delete t[e.path]; else t[e.path] = e.sha; }
+      for (const e of body.tree) {
+        const parts = e.path.split("/");
+        for (let i = 1; i < parts.length; i++) if (t[parts.slice(0, i).join("/")]) { const err = new Error("GitHub API 422: GitRPC::BadObjectState"); err.status = 422; throw err; }
+      }
+      for (const e of body.tree) {
+        if (e.sha === null) { delete t[e.path]; continue; }
+        for (const k of Object.keys(t)) if (k.startsWith(e.path + "/")) delete t[k]; // a blob over a folder replaces it, like GitHub
+        t[e.path] = e.sha;
+      }
       const same = (x, y) => JSON.stringify(Object.entries(x).sort()) === JSON.stringify(Object.entries(y).sort());
       if (same(t, trees.get(body.base_tree))) return { status: 201, data: { sha: body.base_tree } };
       const id = `t${++n}`; trees.set(id, t); return { status: 201, data: { sha: id } };
@@ -50,6 +58,7 @@ function fakeGitHub({ files = {}, raceOnce = false } = {}) {
         const rest = p.slice(pre.length); const i = rest.indexOf("/");
         seen.set(i < 0 ? rest : rest.slice(0, i), i < 0 ? { type: "file", sha: t[p] } : { type: "dir" });
       }
+      if (!seen.size && t[dir]) return { status: 200, data: { type: "file", name: dir.split("/").pop(), sha: t[dir] } };
       if (!seen.size) return { status: 404, data: { message: "Not Found" } };
       return { status: 200, data: [...seen].map(([name, v]) => ({ name, ...v })) };
     }
@@ -199,6 +208,37 @@ test("append_text: empty text is refused, nothing written", async () => {
   await assert.rejects(t.append_text({ ...base, path: "log.md", text: "" }), /text is empty/);
   await assert.rejects(t.append_text({ ...base, path: "log.md" }), /text is empty/);
   assert.equal(g.refs.main, before);
+});
+
+test("a file is never written over a folder (whole folder would be replaced) - every write tool", async () => {
+  const files = { "keep/a.txt": "A", "keep/sub/b.txt": "B", "log.txt": "x" };
+  const g = fakeGitHub({ files });
+  const t = A.makeTools({ gh: g.gh });
+  const before = g.refs.main;
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "keep", text: "file" }] }), /is a folder.*nothing written/);
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "ok.txt", text: "1" }, { path: "keep/sub", text: "file" }] }), /keep\/sub is a folder/);
+  await assert.rejects(t.write_binary({ ...base, path: "keep/sub", content_base64: "QUJD" }), /is a folder/);
+  const mark = g.log.length;
+  await assert.rejects(t.append_text({ ...base, path: "keep", text: "line" }), /is a folder/);
+  assert.ok(!g.log.slice(mark).some((l) => /\/contents\/keep\?ref=/.test(l)), "the folder is never read as file content");
+  assert.equal(g.refs.main, before, "nothing committed");
+  assert.equal(g.fileAt("keep/sub/b.txt").toString(), "B");
+  // a normal write next to the folder still works, and so does overwriting a file
+  const ok = await t.commit_files({ ...base, files: [{ path: "keep/c.txt", text: "C" }, { path: "log.txt", text: "y" }] });
+  assert.equal(ok.written, true);
+  assert.equal(g.fileAt("keep/sub/b.txt").toString(), "B");
+});
+
+test("a path inside an existing FILE gets a clear error instead of GitHub's 422 BadObjectState", async () => {
+  const g = fakeGitHub({ files: { "a.txt": "x", "d/f.txt": "y" } });
+  const t = A.makeTools({ gh: g.gh });
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "a.txt/child.txt", text: "1" }] }), /a\.txt is a file on main, so a\.txt\/child\.txt cannot be created inside it/);
+  assert.ok(!g.log.some((l) => l.startsWith("POST") && l.endsWith("/git/trees")), "refused before any tree is made");
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "d/f.txt/x/y.txt", text: "1" }] }), /d\/f\.txt is a file on main/);
+  assert.equal(g.fileAt("a.txt").toString(), "x");
+  // an unrelated 422 is passed through unchanged
+  const other = Object.assign(new Error("GitHub API 422: something else"), { status: 422 });
+  assert.equal(await A.explainBadTree(g.gh, base.owner, base.repo, "main", ["a.txt/q"], "main", other), other);
 });
 
 test("commit_files with expected_head_sha refuses instead of retrying", async () => {
