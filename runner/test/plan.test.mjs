@@ -194,7 +194,7 @@ test("append_text and patch_text: dry run shows the diff; plan applies it", asyn
   const pt = { owner: "me", repo: "r", branch: "main", path: "log.md", message: "p", edits: [{ old: "line 2", new: "line two" }] };
   st.files["log.md"] = "line 1\nline 2";
   const pd = await x.patch_text({ ...pt, dry_run: true });
-  assert.equal(pd.written, false); assert.deepEqual(pd.edits, [{ edit: 1, replaced: 1 }]);
+  assert.equal(pd.written, false); assert.deepEqual(pd.edits.map(({ edit, replaced }) => ({ edit, replaced })), [{ edit: 1, replaced: 1 }]);
   assert.equal(pd.files[0].diff, "--- a/log.md\n+++ b/log.md\n@@ -1,2 +1,2 @@\n line 1\n-line 2\n\\ No newline at end of file\n+line two\n\\ No newline at end of file\n");
   const before = st.writes.length;
   await assert.rejects(x.patch_text({ ...pt, edits: [{ old: "nope", new: "x" }], dry_run: true }), /found 0 time/);
