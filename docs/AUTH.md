@@ -43,7 +43,15 @@ Off = every OAuth address answers 404 and existing sign-ins stop working at once
 4. your browser opens **the approval page** (`/oauth/authorize`): it names the app and where you will be sent back.
    Approving needs the **owner's master password** (secret `ADMIN_MASTER_PASSWORD`, the same as the admin page).
    5 wrong passwords lock approval for 15 minutes;
-5. the app gets an access token (1 hour) and a refresh token (30 days, renewed on use).
+5. the app gets an access token (1 hour) and a refresh token that ends after the connection's **idle limit**
+   (default **30 days** without use, renewed on use; see below).
+
+**Idle limit (per connection).** Admin page → the `OAuth: <app>` row → *sign-in idle limit*: empty = **30 days**
+(default), a number of days **1–3650**, or **off** (the sign-in never ends for inactivity; it still ends on revoke,
+disconnect or a `RUNNER_KEY` change). Saving applies it to the live sign-in **at once**, counted from that moment;
+the row shows *last used* and *ends if unused until*. Reset puts the row back to 30 days. Key connections (MCP_KEY)
+have no idle limit - the box shows — for them. The separate *expires* column is an absolute end date for any
+connection.
 
 **What a signed-in app may do:** every sign-in is its own **connection** with the **default permissions** (read-only
 unless `DEFAULT_TIER` says otherwise). On the admin page it appears as `OAuth: <app name>`, where you can widen it,
@@ -61,15 +69,16 @@ One **sign-in** = one connection row = one set of permissions. A sign-in lasts a
 | Event | Why nothing changes |
 |---|---|
 | new chat / conversation in the same app | the app reuses its saved sign-in |
-| the hourly access-token expiry | the app renews it silently with its refresh token; every renewal restarts the 30-day clock |
+| the hourly access-token expiry | the app renews it silently with its refresh token; every renewal restarts the idle-limit clock (30 days unless changed) |
 | runner restart, hand-over, sleep | sign-ins live in the Worker (Cloudflare KV), not in the runner |
 | Worker deploy / update | the signing key comes from `RUNNER_KEY`, which a deploy does not change |
-| `OAUTH` switched off, then on again within 30 days | apps are refused while it is off and work again afterwards |
+| `OAUTH` switched off, then on again within the idle limit (30 days unless changed) | apps are refused while it is off and work again afterwards |
 
 **These END a sign-in** (the next connection is a **reconnect**: a new row with the default permissions):
 
 1. you remove the connector in the app and add it again, or press the app's "disconnect" (the app calls `/oauth/revoke`);
-2. the app is not used for **30 days** (its refresh token expires);
+2. the app is not used for the connection's **idle limit** - **30 days** unless changed on the admin page, never when
+   it is **off** (its refresh token expires);
 3. `RUNNER_KEY` changes (signs **every** app out).
 
 **Old rows are tidied up:** the row of an ended sign-in can never be used again, so it disappears from the admin page -
