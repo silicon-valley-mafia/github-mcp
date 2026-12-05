@@ -6,6 +6,7 @@
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
+import { applyEdits, editKind } from "./text-edits.mjs";
 
 const MAX_INLINE = 200000;
 const DEFAULT_INLINE = 30000;
@@ -211,18 +212,35 @@ export const EXTRA_TOOLS = [
   {
     name: "patch_text",
     description:
-      "Edit a text file in place on the server side: each edit replaces an exact string (old) with new. By default old " +
-      "must occur exactly once; set count to the exact number expected, or 0 for every occurrence (at least one). All " +
-      "edits land in one commit or none. Only the edits travel through you, not the file. In a file whose line breaks are " +
-      "all CRLF, line breaks in old and new are matched and written as CRLF (the edit report says line_endings: crlf), unless " +
-      "old contains a carriage return: then old and new are used exactly as given (e.g. to convert CRLF to LF). " + DRY_RUN_DOC,
+      "Edit a text file in place on the server side; only the edits travel through you, not the file. Each edit names " +
+      "exactly ONE target: old (exact text to replace), regex (JavaScript regex, flags i/m/s/u, new may use $1 / " +
+      "$<name> / $&), after or before (exact anchor; new is inserted next to it, the anchor stays), lines (\"120-140\": " +
+      "replace whole lines, new \"\" deletes them; add expect = the text those lines must hold now, so a stale line number " +
+      "fails instead of editing the wrong place) or at_line (insert new as whole line(s) before line N; last line + 1 " +
+      "appends). old / regex / after / before must match exactly once unless count is set (0 = every occurrence). Line " +
+      "edits refer to the file BEFORE the call, may not overlap, and are applied first; the other edits then run in order. " +
+      "All edits land in one commit or none. The reply shows where each edit landed (line numbers + 2 lines of context); " +
+      "a target that is not found names the closest line (e.g. whitespace / indentation differences). In a file whose " +
+      "line breaks are all CRLF, line breaks in the edit texts are matched and written as CRLF (line_endings: crlf), " +
+      "unless the target text contains a carriage return: then it is used exactly as given (e.g. to convert CRLF to LF). " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
       ...DRY_RUN_PROPS,
       edits: {
         type: "array", minItems: 1, maxItems: 50,
-        items: S({ old: str("Exact text to find"), new: str("Replacement text"), count: num("Expected occurrences (default 1; 0 = all)") }, ["old", "new"]),
+        items: S({
+          old: str("Exact text to replace"),
+          regex: str("JavaScript regular expression to replace (new may use $1, $<name>, $&)"),
+          flags: str("regex flags: any of i m s u (g is implied)"),
+          after: str("Exact anchor text: insert new right after it"),
+          before: str("Exact anchor text: insert new right before it"),
+          lines: str("Whole lines to replace, 1-based inclusive: \"7\" or \"120-140\" (file before this call)"),
+          expect: str("lines only: the text those lines must hold now (no edit if they differ)"),
+          at_line: num("Insert new as whole line(s) before this line (last line + 1 = append)"),
+          new: str("Replacement / inserted text"),
+          count: num("old / regex / after / before: expected occurrences (default 1; 0 = all)"),
+        }, ["new"]),
       },
     }, ["owner", "repo", "path", "branch", "message", "edits"]),
   },
@@ -608,10 +626,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     async patch_text(a) {
       checkRepo(a.owner, a.repo); checkWritePath(a.path);
       if (!Array.isArray(a.edits) || !a.edits.length || a.edits.length > 50) throw new Error("edits must have 1 to 50 items");
-      a.edits.forEach((e, i) => {
-        if (!e || typeof e.old !== "string" || !e.old) throw new Error(`edit ${i + 1}: old must be a non-empty string`);
-        if (typeof e.new !== "string") throw new Error(`edit ${i + 1}: new must be a string`);
-      });
+      a.edits.forEach((e, i) => editKind(e, i));
       let report = [];
       let before = 0;
       const pa = planArgs(a);
@@ -629,23 +644,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           }
           if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; use write_binary`);
           before = old.length;
-          let s = old.toString("utf8");
-          const eol = eolOf(old);
-          report = [];
-          a.edits.forEach((e0, i) => {
-            // old with a \r in it = the caller handles line endings (e.g. CRLF -> LF): old and new used exactly as given.
-            const raw = /\r/.test(e0.old);
-            const e = raw ? e0 : { ...e0, old: toEol(e0.old, eol), new: toEol(e0.new, eol) };
-            const conv = e.old !== e0.old || e.new !== e0.new;
-            const found = s.split(e.old).length - 1;
-            const want = e.count === undefined || e.count === null ? 1 : Number(e.count);
-            if (want === 0 ? found < 1 : found !== want) {
-              throw new Error(`edit ${i + 1}: old text found ${found} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
-            }
-            s = s.split(e.old).join(e.new);
-            report.push({ edit: i + 1, replaced: found, ...(conv ? { line_endings: "crlf" } : {}) });
-          });
-          const bytes = Buffer.from(s, "utf8");
+          // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
+          const r = applyEdits(old.toString("utf8"), a.edits, eolOf(old));
+          report = r.report;
+          const bytes = Buffer.from(r.text, "utf8");
           if (bytes.equals(old)) throw new Error("the edits change nothing; nothing written");
           return [{ path: a.path, bytes }];
         },
