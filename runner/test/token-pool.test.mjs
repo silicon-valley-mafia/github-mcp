@@ -175,3 +175,47 @@ test("official write refused for rate limit is NOT repeated; caller is told", as
   assert.deepEqual(seen, ["P"]);
   assert.match(w.result.content.at(-1).text, /next call uses the reserve token \(reserve_pat\).*Check whether this write happened/);
 });
+
+// #124: App installation tokens cannot call user-scoped endpoints (GET /user = get_me, notifications, stars, gists).
+test("user-scoped calls stay on the primary while the reserve is active (if the primary has calls left)", async () => {
+  const { isUserScoped } = await import("../token-pool.mjs");
+  assert.equal(isUserScoped({ url: "https://api.github.com/user" }), true);
+  assert.equal(isUserScoped({ url: "https://api.github.com/user/starred/o/r" }), true);
+  assert.equal(isUserScoped({ url: "https://api.github.com/user?x=1" }), true);
+  assert.equal(isUserScoped({ url: "/notifications" }), true);
+  assert.equal(isUserScoped({ url: "https://api.github.com/gists/abc" }), true);
+  assert.equal(isUserScoped({ url: "https://api.github.com/users/octocat" }), false, "another user's profile works with an App token");
+  assert.equal(isUserScoped({ url: "https://api.github.com/repos/o/user" }), false);
+  assert.equal(isUserScoped({ tool: "get_me" }), true);
+  assert.equal(isUserScoped({ tool: "get_file_contents" }), false);
+  assert.equal(isUserScoped({}), false);
+
+  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 } });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  await pool.init();
+  const gh = makeGh("P", (u, i) => pool.fetch(u, i));
+  assert.equal((await gh("GET", "/repos/o/r")).data.by, "APPTOKEN", "normal call: reserve");
+  assert.equal((await gh("GET", "/user")).data.login, "deepesh", "get_me path: primary");
+  assert.equal(pool.current("get_me"), "P");
+  assert.equal(pool.current("list_notifications"), "P");
+  assert.equal(pool.current("get_file_contents"), "APPTOKEN");
+  assert.equal(pool.current(), "APPTOKEN");
+  const st = pool.stats();
+  assert.equal(st.active, "app", "routing a user-scoped call does not switch the pool back");
+  assert.equal(st.user_scoped_on_primary, 3);
+  assert.equal(st.switches, 1);
+
+  // primary completely exhausted: nothing better to do, the reserve is used (GitHub then answers 403 for /user)
+  const g2 = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 0 } });
+  const p2 = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g2.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  await p2.init();
+  assert.equal(p2.current("get_me"), "APPTOKEN");
+
+  // official tools: the tool name reaches the token function
+  const seen = [];
+  const official = async (url, init) => { seen.push(init.headers.authorization.replace("Bearer ", "")); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }); };
+  const call = makeCallOfficial(official, pool);
+  await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_me", arguments: {} } });
+  await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_issues", arguments: {} } });
+  assert.deepEqual(seen, ["P", "APPTOKEN"]);
+});

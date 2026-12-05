@@ -26,6 +26,23 @@ export function appJwt(appId, privateKeyPem, nowSec = Math.floor(Date.now() / 10
   return `${head}.${body}.${b64url(sig)}`;
 }
 
+// #124: calls about "the signed-in user" (GET /user, notifications, starring, gists, the user's teams) cannot be made
+// with a GitHub App installation token (403 "Resource not accessible by integration"). While a reserve is active they
+// still go out with the primary PAT, as long as it has calls left: such calls are rare, so they barely touch the
+// primary's last calls, and get_me / notifications keep working.
+export const USER_SCOPED_TOOLS = new Set(["get_me", "get_teams", "list_notifications", "get_notification_details",
+  "dismiss_notification", "mark_all_notifications_read", "manage_notification_subscription",
+  "manage_repository_notification_subscription", "list_starred_repositories", "star_repository", "unstar_repository",
+  "list_gists", "get_gist", "create_gist", "update_gist"]);
+export const USER_SCOPED_PATH = /^\/(user(?:[/?]|$)|notifications(?:[/?]|$)|gists(?:[/?]|$))/;
+export function isUserScoped({ tool, url } = {}) {
+  if (tool && USER_SCOPED_TOOLS.has(String(tool))) return true;
+  if (!url) return false;
+  let p = String(url);
+  try { p = new URL(p, "https://api.github.com").pathname + (new URL(p, "https://api.github.com").search || ""); } catch {}
+  return USER_SCOPED_PATH.test(p);
+}
+
 export const isRateLimited = (status, headers, text) =>
   (status === 403 || status === 429) && (String(headerOf(headers, "x-ratelimit-remaining")) === "0" || /rate limit/i.test(String(text || "")));
 function headerOf(h, k) { if (!h) return null; return typeof h.get === "function" ? h.get(k) : (h[k] ?? h[k.toLowerCase()] ?? null); }
@@ -72,7 +89,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     a.reason = a.enabled ? "starting" : "needs both GH_APP_ID and GH_APP_PRIVATE_KEY";
     sources.push(a);
   }
-  const stats = { switches: 0, rate_limited: 0, retried: 0, last_switch: null };
+  const stats = { switches: 0, rate_limited: 0, retried: 0, last_switch: null, user_scoped_on_primary: 0 };
   let active = "primary";
   const switchAt = () => parseRunnerSetting("TOKEN_RESERVE_SWITCH_AT", env.TOKEN_RESERVE_SWITCH_AT).value; // -1 = off
   const byName = (n) => sources.find((s) => s.name === n);
@@ -110,6 +127,18 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       stats.switches++; stats.last_switch = { at: new Date(t).toISOString(), from: active, to: choice.name };
       log(`token: switching from ${active} to ${choice.name}`);
       active = choice.name;
+    }
+    return choice;
+  }
+  // #124: like pick(), but a user-scoped call stays on the primary while that still has a call left (the reserve
+  // could not do it anyway). The active source / switch stats are not changed by this.
+  function pickFor(what) {
+    const choice = pick();
+    if (choice.name === "primary" || !what || !isUserScoped(what)) return choice;
+    const p = sources[0], t = now();
+    if (p.enabled && p.token && p.exhaustedUntil <= t && (p.remaining === null || p.remaining > 0)) {
+      stats.user_scoped_on_primary++;
+      return p;
     }
     return choice;
   }
@@ -175,7 +204,8 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       if (ap && ap.enabled && (!ap.token || ap.expiresAt - now() < 600000)) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
       for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
     },
-    current() { return pick().token; },
+    // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
+    current(tool) { return pickFor(tool ? { tool } : null).token; },
     currentName() { return pick().name; },
     secrets() { return sources.map((s) => s.token).filter((x) => typeof x === "string" && x.length >= 4); },
     observe,
@@ -184,13 +214,13 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     async fetch(url, init = {}) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const s = pick();
+        const s = attempt === 0 ? pickFor({ url }) : pick();
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
         const res = await fetchImpl(url, { ...init, headers });
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");
         const limited = observe(s.name, res.headers, res.status, text);
-        if (!limited || attempt === 1 || pick().name === s.name) return res;
+        if (!limited || attempt === 1 || pick().name === s.name || isUserScoped({ url })) return res;
         stats.retried++;
       }
     },
