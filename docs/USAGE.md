@@ -167,7 +167,7 @@ Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-ca
 |---|---|---|---|
 | `read_blob` | exact bytes of a blob by SHA (e.g. old or deleted versions) | **owner, repo, blob_sha**, offset, length, max_inline_bytes, as, name_hint | verifies git blob SHA |
 | `grep_repo` | search a whole repo incl. private ones (official code search can't) | **owner, repo, pattern**, ref, regex, ignore_case, path_prefix, path_regex, context, max_matches, max_file_bytes | 1 tarball download; binary/large files skipped |
-| `patch_text` | edit a big file without re-emitting it | **owner, repo, path, branch, message, edits**, expected_blob_sha; each edit = **one** target + `new`: `old` (exact text), `regex` (+ `flags` i/m/s/u; `$1`, `$<name>`, `$&` in new), `after` / `before` (exact anchor, insert next to it), `lines` (`"7"` or `"120-140"`, new `""` deletes; + `expect`), `at_line` (insert before line N; last + 1 appends); `count` for old/regex/after/before: 1 by default, 0 = all | any failing edit -> nothing written; see [patch_text edit kinds](#patch_text-edit-kinds) |
+| `patch_text` | edit big files without re-emitting them | **owner, repo, branch, message** + **path, edits** (one file) or **files** (`[{path, edits, expected_blob_sha}]`, up to 20 files / 200 edits, one commit), expected_blob_sha; each edit = **one** target + `new`: `old`, `regex` (+ `flags`), `after` / `before`, `between` (`[start, end]`, + `inclusive`), `lines` (`"7"`, `"120-140"`, 7 or `[120, 140]`; + `expect`), `at_line`; `count` (1 by default, 0 = all) or `nth` (1 = first, -1 = last); `ignore_whitespace` | any failing edit in any file -> nothing written; unknown edit fields refused; see [patch_text edit kinds](#patch_text-edit-kinds) |
 | `delete_branch` | delete a branch | **owner, repo, branch**, expected_sha | refuses the default branch; returns the SHA to restore it |
 | `update_ref` | move or rewind a branch or tag | **owner, repo, ref, sha**, force, expected_sha, create_if_missing | fast-forward only unless `force`; returns the old SHA to undo |
 | `update_repository` | settings: name, description, homepage, visibility, default_branch, has_*, is_template, archived, merge options, topics | **owner, repo** + only the fields to change | sends only the given fields; topics via their own endpoint |
@@ -179,23 +179,43 @@ PAT needs: Administration RW for `update_repository` / `delete_repository`; Issu
 
 ## patch_text edit kinds
 
-Runner 0.44.0 (TODO #118). One call = one commit or nothing; `dry_run: true` shows the diff first.
+Runner 0.44.0 (TODO #118), extended in 0.45.0 (`between`, `nth`, `ignore_whitespace`, `files`, more `lines` forms,
+unknown-field check). One call = one commit or nothing; `dry_run: true` shows the diff first.
 
 | edit | does | example |
 |---|---|---|
 | `{old, new, count}` | replace exact text | `{"old": "v: 1", "new": "v: 2"}` |
 | `{regex, new, flags, count}` | replace a JavaScript regex (2 s time limit, empty matches refused) | `{"regex": "^version = \\S+$", "flags": "m", "new": "version = 1.2"}` |
 | `{after, new}` / `{before, new}` | insert next to an exact anchor, anchor kept | `{"after": "## Changes\n", "new": "- fixed X\n"}` |
+| `{between, new, inclusive}` | replace everything between two anchors without quoting it; the end anchor is the first one after the start; `inclusive: true` replaces the anchors too | `{"between": ["<!-- list -->\n", "<!-- /list -->"], "new": "- a\n- b\n"}` |
 | `{lines, new, expect}` | replace whole lines; `new: ""` deletes them; `expect` = what they hold now | `{"lines": "120-122", "expect": "a\nb\nc", "new": "abc"}` |
 | `{at_line, new}` | insert whole line(s) before line N (last + 1 appends) | `{"at_line": 1, "new": "#!/bin/sh"}` |
 
-- `old` / `regex` / `after` / `before` must match exactly once unless `count` is given (0 = every occurrence).
+Options:
+
+- `count` (old / regex / after / before): exact number of occurrences, default 1, 0 = every occurrence.
+- `nth` (old / regex / after / before / between): touch only that occurrence - 1 = first, 2 = second, -1 = last.
+  Instead of `count`; no need to add surrounding text just to make a match unique.
+- `ignore_whitespace: true` (old / after / before / between): every run of spaces, tabs and line breaks in the text
+  matches any such run in the file; leading / trailing whitespace of the text is dropped. The reply's `matched`
+  shows the file text that was hit.
+- `lines` takes `"7"`, `"120-140"`, `7` or `[120, 140]`.
+- Several files: `files: [{path, edits, expected_blob_sha}]` instead of `path` + `edits` (up to 20 files, 200 edits
+  in all). All files land in one commit or none; an error names the file (`b.txt: edit 2: ...`); the reply lists
+  each file's edits, size and blob sha.
+
+Rules:
+
 - Line edits (`lines`, `at_line`) use the line numbers of the file **before** the call, may not overlap, and run
   first; the other edits then run in the order given, each on the previous result.
+- To see line numbers first: `read_file_any_size` with `lines: "100-160"` (or `"100-"` to the end) and
+  `numbered: true` returns `N<tab>line` text plus `lines.total`.
 - Reply: per edit `kind`, how many replaced / inserted / deleted, and `at` = where it landed (line, end_line,
-  2 lines before / after, the new text), line numbers right after that edit.
+  2 lines before / after, the new text), line numbers right after that edit. `between` also gives the anchors'
+  lines and what was removed (chars, lines).
 - Not found: the error names the closest line (same text with other whitespace / indentation, or the most similar
-  line). Found too often: it lists the lines.
+  line). Found too often: it lists the lines (set `count` or `nth`).
+- A misspelt field in an edit (e.g. `exepct`) is refused instead of silently ignored.
 - CRLF files: line breaks in the edit texts are matched and written as CRLF, unless the target text contains a
   carriage return (then used exactly as given). Regex patterns are never changed (use `\r?\n`).
 
