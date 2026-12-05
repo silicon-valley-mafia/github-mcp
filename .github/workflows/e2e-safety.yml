@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - write-safety test"
+name: "dev: test - write safety"
 # Live test of idempotency keys through this deployment's Worker (as an MCP client). Writes only one temporary file
 # in the throwaway repository (input "repo", default mcp-tool-sandbox, same owner) and deletes it. Never writes to
 # this repository. Result goes to the run summary; no secrets, no file contents.

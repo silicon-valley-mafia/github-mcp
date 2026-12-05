@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - git sessions test"
+name: "dev: test - git sessions"
 # Live test of the git session tools (runner 0.11.0) through this deployment's Worker (as an MCP client). Writes only
 # a temporary branch + tag in the throwaway repository (input "repo", default mcp-tool-sandbox, same owner) and
 # deletes both. Never writes to this repository. Result goes to the run summary; no secrets, no file contents.
