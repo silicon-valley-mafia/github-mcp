@@ -44,6 +44,11 @@ test("isRateLimited: 403/429 with remaining 0 or 'rate limit' text; other 403s a
   assert.equal(isRateLimited(429, {}, "You have exceeded a secondary rate limit"), true);
   assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000" }, "Resource not accessible by integration"), false);
   assert.equal(isRateLimited(404, { "x-ratelimit-remaining": "0" }, ""), false);
+  // #125: text alone is not enough while calls are left; secondary limits and retry-after still count
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000" }, "403 Rate Limit Exceeded"), false);
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000" }, "You have exceeded a secondary rate limit"), true);
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000", "retry-after": "60" }, "slow down"), true);
+  assert.equal(isRateLimited(403, {}, "API rate limit exceeded"), true, "no header: the text decides");
 });
 
 test("a second PAT of the SAME account is refused as reserve, with the reason", async () => {
@@ -128,6 +133,7 @@ test("official tool error 'rate limit': a read is repeated with the reserve, a w
   const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
   await pool.init();
+  g.remaining.P = 0; // #125: /rate_limit must confirm the limit
   const seen = [];
   const official = async (url, init) => {
     const tok = init.headers.authorization.replace("Bearer ", "");
@@ -165,6 +171,7 @@ test("official write refused for rate limit is NOT repeated; caller is told", as
   const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
   await pool.init();
+  g.remaining.P = 0; // #125: /rate_limit must confirm the limit
   const seen = [];
   const official = async (url, init) => {
     seen.push(init.headers.authorization.replace("Bearer ", ""));
@@ -218,4 +225,41 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
   await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_me", arguments: {} } });
   await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_issues", arguments: {} } });
   assert.deepEqual(seen, ["P", "APPTOKEN"]);
+});
+
+// #125: e2e on the forced App reserve: create_repository (POST /user/repos) with the App token answered
+// "403 Rate Limit Exceeded" while the App had 7,136 calls left -> the App was marked exhausted for 20 minutes.
+test("a 'rate limit' text with calls left is a refusal: no switch; the limit is blamed on the token really used", async () => {
+  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 } });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  await pool.init();
+  assert.equal(pool.current(), "APPTOKEN");
+  assert.equal(pool.current("create_repository"), "P", "repos in the user account need the user token");
+  assert.equal(pool.current("fork_repository"), "P");
+  const seen = [];
+  let reply = "failed to create: POST https://api.github.com/x: 403 Rate Limit Exceeded []";
+  const official = async (url, init) => {
+    seen.push(init.headers.authorization.replace("Bearer ", ""));
+    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: reply }] } });
+  };
+  const call = makeCallOfficial(official, pool);
+  const w = await call("http://gms/", (t) => pool.current(t), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "push_files", arguments: {} } });
+  assert.deepEqual(seen, ["APPTOKEN"]);
+  assert.match(w.result.content.at(-1).text, /app token still has \d+ calls left.*refusal.*not switched/);
+  let st = pool.stats();
+  assert.equal(st.active, "app");
+  assert.equal(st.rate_limited, 0);
+  assert.equal(st.sources.find((s) => s.name === "app").exhausted_until, null);
+
+  // a user-scoped tool really limited on the PRIMARY: the primary is blamed, the App stays active and usable
+  g.remaining.P = 0; reply = "403 API rate limit exceeded for user ID 1.";
+  seen.length = 0;
+  const r = await call("http://gms/", (t) => pool.current(t), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_me", arguments: {} } });
+  assert.deepEqual(seen, ["P"], "read retry only when the source changed; the App could not do get_me anyway");
+  st = pool.stats();
+  assert.equal(st.rate_limited, 1);
+  assert.notEqual(st.sources.find((s) => s.name === "primary").exhausted_until, null, "primary marked");
+  assert.equal(st.sources.find((s) => s.name === "app").exhausted_until, null, "app NOT marked");
+  assert.equal(st.active, "app");
+  assert.equal(r.result.isError, true);
 });

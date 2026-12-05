@@ -38,14 +38,14 @@ import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
-import { makeTokenPool } from "./token-pool.mjs";
+import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
 import { makeLabeler } from "./ifc.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.46.0";
+export const SERVER_VERSION = "0.46.1";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -172,17 +172,28 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
   const once = makeCallOfficialOnce(fetchImpl);
   if (!pool) return once;
   return async (gmsUrl, token, body) => {
-    const name = pool.currentName();
-    const m = await once(gmsUrl, token, body);
+    const tool = body && body.params && String(body.params.name || "");
+    // #125: resolve the token once and blame the source that was really used (user-scoped tools use the primary).
+    const tok = typeof token === "function" ? token(tool || undefined) : token;
+    const name = (pool.nameOf && pool.nameOf(tok)) || pool.currentName();
+    const m = await once(gmsUrl, tok, body);
     const r = m && m.result;
     const text = r && r.isError && Array.isArray(r.content) ? r.content.map((c) => c && c.text || "").join(" ") : "";
     if (!text || !RATE_LIMIT_TEXT.test(text)) return m;
+    if (pool.confirmLimited) {
+      const c = await pool.confirmLimited(name, text);
+      if (!c.limited) {
+        r.content.push({ type: "text", text: `Note: GitHub answered "rate limit", but the ${name === "primary" ? "main" : name} token still has ${c.remaining} calls left this hour, so this is a refusal (often something this token may not do), not a rate limit. The token was not switched.` });
+        return m;
+      }
+    }
     pool.observe(name, { "x-ratelimit-remaining": "0" }, 403, text);
-    const tool = body && body.params && String(body.params.name || "");
     // Reads are repeated once with the reserve. Writes are not (a tool may make several GitHub calls); the caller is
     // told the next call uses the reserve.
-    if (pool.currentName() !== name && /^(get|list|search)_/.test(tool)) return once(gmsUrl, token, body);
-    if (pool.currentName() !== name) r.content.push({ type: "text", text: `The main GitHub token is rate limited; the next call uses the reserve token (${pool.currentName()}). Check whether this write happened before repeating it.` });
+    // #125: a user-scoped read is not repeated with the App (it could not do it; the real error is the limit)
+    if (pool.currentName() !== name && /^(get|list|search)_/.test(tool) && !isUserScoped({ tool })) return once(gmsUrl, token, body);
+    const next = pool.currentName();
+    if (next !== name) r.content.push({ type: "text", text: `The ${name === "primary" ? "main GitHub" : `reserve (${name})`} token is rate limited; the next call uses ${next === "primary" ? "the main token" : `the reserve token (${next})`}. Check whether this write happened before repeating it.` });
     return m;
   };
 }
