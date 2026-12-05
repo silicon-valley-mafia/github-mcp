@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - upload load test"
+name: "dev: test - upload load"
 # #79 part 7: one big upload (1 MB pieces, several at a time) and many uploads in parallel, through this deployment's
 # Worker, committed to a temporary branch "load/<run>" of the throwaway repository (input "repo", name must contain
 # "sandbox") and deleted again. Reports latency p50 / p95 / max, throughput, errors, retries, runner memory peak.
