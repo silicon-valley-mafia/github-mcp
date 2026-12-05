@@ -599,7 +599,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       return {
         written: !r.nothing_to_do, commit: r.commit, parent: r.parent, branch: a.branch, files: r.files,
         deleted: r.deleted, not_found: r.not_found, attempts: r.attempts,
-        ...(r.nothing_to_do ? { note: "nothing to commit: every path to delete was already absent" } : {}),
+        ...(r.nothing_to_do ? { note: r.unchanged ? "nothing to commit: every file already has this content" : "nothing to commit: every path to delete was already absent" } : {}),
+        ...(r.unchanged ? { unchanged: true } : {}),
       };
     },
 
