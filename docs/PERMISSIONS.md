@@ -68,12 +68,14 @@ enforced in the Worker **before** anything reaches the runner:
   level of a call (e.g. `update_ref` with `force`, `commit_files` with a delete, `*_write` with method delete).
 - Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute,
   workflow writes (below).
-- **Workflow writes** (`workflow_writes`): `off` (default), `on`, or a list of `owner/repo` (`*` wildcards). A
+- **Workflow writes** (`workflow_writes`): `off` (default), `on`, or a list (`*` wildcards) of repositories to
+  include (`owner/repo`) and/or exclude (`!owner/repo`): `me/app, me/site-*` = only those; `on, !me/prod` = every
+  repository except `me/prod`; `me/*, !me/prod` = every `me` repository except `me/prod`. An exclusion always wins. A
   workflow runs code with the repository's secrets, so writing `.github/workflows/` is a separate switch. When off,
   the Worker refuses any write that names a workflow path - our tools **and** the official ones through this server
   (`create_or_update_file`, `push_files`, `delete_file`, `github_api` contents) - with
   `PERMISSION_DENIED (workflow_not_allowed)`, and the runner refuses `git_push` / `git_branch_transfer` of commits that
-  change one. When on (or the call's repository is listed) the Worker marks the call (`x-mcp-workflows: 1`, set only
+  change one. When on (or the call's repository is included and not excluded) the Worker marks the call (`x-mcp-workflows: 1`, set only
   by the Worker, never taken from a client) and the runner's guards let it through. It never widens anything else:
   the level must still allow the write, and repositories, write branches and protected paths still apply. The
   server's token also needs **Workflows RW**, or GitHub refuses the write. Not covered: merging a pull request that
