@@ -273,6 +273,11 @@ test("update_ref: fast-forward only unless force; create_if_missing", async () =
   assert.equal(gh.refs["heads/main"], B);
   assert.deepEqual(out.undo, { tool: "update_ref", ref: "heads/main", sha: C, force: true, expected_sha: B });
   await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: B }), /create_if_missing/);
+  // all-zero sha = delete on GitHub: refused, for branches and tags, with or without force / create_if_missing
+  for (const ref of ["main", "refs/heads/main", "tags/v1"]) {
+    await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref, sha: "0".repeat(40), force: true, create_if_missing: true }), /all zeros/);
+  }
+  assert.equal(gh.refs["heads/main"], B, "main untouched");
   assert.equal((await t.update_ref({ owner: "me", repo: "r", ref: "tags/v1", sha: B, create_if_missing: true })).created, true);
   assert.equal(gh.refs["tags/v1"], B);
   assert.equal((await t.update_ref({ owner: "me", repo: "r", ref: "main", sha: B })).updated, false);

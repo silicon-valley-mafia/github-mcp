@@ -30,6 +30,8 @@ function fakeGitHub({ files = {}, raceOnce = false } = {}) {
     if (method === "POST" && url.endsWith("/git/trees")) {
       const t = { ...trees.get(body.base_tree) };
       for (const e of body.tree) { if (e.sha === null) delete t[e.path]; else t[e.path] = e.sha; }
+      const same = (x, y) => JSON.stringify(Object.entries(x).sort()) === JSON.stringify(Object.entries(y).sort());
+      if (same(t, trees.get(body.base_tree))) return { status: 201, data: { sha: body.base_tree } };
       const id = `t${++n}`; trees.set(id, t); return { status: 201, data: { sha: id } };
     }
     if (method === "POST" && url.endsWith("/git/commits")) { const id = `c${++n}`; commits.set(id, { tree: body.tree, parent: body.parents[0] }); return { status: 201, data: { sha: id } }; }
@@ -162,6 +164,39 @@ test("commit_files: deleting a missing path is skipped and reported (no 422), fo
   assert.equal(only.written, false);
   assert.equal(only.commit, null);
   await assert.rejects(t.commit_files({ ...base, files: [{ path: "e2e", delete: true }] }), /is a folder/);
+});
+
+test("commit_files: the same path twice is refused before anything is written", async () => {
+  const g = fakeGitHub({ files: { "a.txt": "1" } });
+  const t = A.makeTools({ gh: g.gh });
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "d.txt", text: "first" }, { path: "d.txt", text: "second" }] }), /given twice/);
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "a.txt", text: "x" }, { path: "a.txt", delete: true }] }), /given twice/);
+  assert.equal(g.fileAt("d.txt"), undefined);
+  assert.equal(g.fileAt("a.txt").toString(), "1");
+  assert.ok(!g.log.some((l) => l.startsWith("PATCH")), "no branch update");
+});
+
+test("commit_files: content that is already there makes no commit", async () => {
+  const g = fakeGitHub({ files: { "a.txt": "same", "b.txt": "2" } });
+  const t = A.makeTools({ gh: g.gh });
+  const before = g.refs.main;
+  const r = await t.commit_files({ ...base, files: [{ path: "a.txt", text: "same" }] });
+  assert.equal(r.written, false);
+  assert.equal(r.commit, null);
+  assert.equal(g.refs.main, before, "branch not moved");
+  const w = await t.commit_files({ ...base, files: [{ path: "a.txt", text: "same" }, { path: "b.txt", text: "new" }] });
+  assert.equal(w.written, true);
+  assert.notEqual(g.refs.main, before);
+  assert.equal(g.fileAt("b.txt").toString(), "new");
+});
+
+test("append_text: empty text is refused, nothing written", async () => {
+  const g = fakeGitHub({ files: { "log.md": "x" } });
+  const t = A.makeTools({ gh: g.gh });
+  const before = g.refs.main;
+  await assert.rejects(t.append_text({ ...base, path: "log.md", text: "" }), /text is empty/);
+  await assert.rejects(t.append_text({ ...base, path: "log.md" }), /text is empty/);
+  assert.equal(g.refs.main, before);
 });
 
 test("commit_files with expected_head_sha refuses instead of retrying", async () => {

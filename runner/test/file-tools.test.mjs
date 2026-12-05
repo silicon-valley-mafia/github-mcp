@@ -109,6 +109,22 @@ test("copy_path inside one repo re-uses blobs: no bytes uploaded, mode kept, mov
   assert.equal(tree.find((e) => e.path === "run.sh").sha, null);
 });
 
+test("copy_path move: a swap keeps both files (a source that is also a destination is not deleted)", async () => {
+  const repos = { "me/r": fakeRepo({ "a.txt": "AAA", "b.txt": "BB", "c.txt": "C" }) };
+  const gh = fakeGh(repos);
+  const t = makeFileTools({ gh });
+  await t.copy_path({ owner: "me", repo: "r", branch: "main", message: "m", delete_source: true, overwrite: true,
+    items: [{ from: "a.txt", to: "b.txt" }, { from: "b.txt", to: "a.txt" }, { from: "c.txt", to: "d.txt" }] });
+  const tree = gh.posted.trees[0].tree;
+  // GitHub applies entries in order: the last entry per path is the result.
+  const last = new Map(); for (const e of tree) last.set(e.path, e.sha);
+  assert.equal(last.get("a.txt"), gitBlobSha(Buffer.from("BB")));
+  assert.equal(last.get("b.txt"), gitBlobSha(Buffer.from("AAA")));
+  assert.equal(last.get("d.txt"), gitBlobSha(Buffer.from("C")));
+  assert.equal(last.get("c.txt"), null, "a plain move still deletes its source");
+  assert.ok(!tree.some((e) => (e.path === "a.txt" || e.path === "b.txt") && e.sha === null), "no delete entry for a written path");
+});
+
 test("copy_path refuses overwrite, missing source, workflows, and moves across repos", async () => {
   const repos = { "me/r": fakeRepo({ "a.txt": "1", "b.txt": "2" }), "me/s": fakeRepo({ "z.bin": "zz" }) };
   const t = makeFileTools({ gh: fakeGh(repos) });

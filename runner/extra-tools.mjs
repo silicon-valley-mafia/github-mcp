@@ -351,6 +351,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (!/^(heads|tags)\//.test(ref)) ref = `heads/${ref}`;
       checkBranch(ref.replace(/^(heads|tags)\//, ""));
       const sha = checkSha(a.sha, "sha");
+      // GitHub treats the all-zero sha as "delete this ref" (live 2026-12-05: the branch vanished while this tool
+      // answered updated: true). Deleting goes through delete_branch, which never deletes the default branch.
+      if (sha === ZERO_SHA) throw new Error(`sha is all zeros, which would DELETE refs/${ref}; use delete_branch to delete a branch; nothing changed`);
       const expected = a.expected_sha ? checkSha(a.expected_sha, "expected_sha") : null;
       const old = await readRef(gh, a.owner, a.repo, ref);
       if (old === null) {

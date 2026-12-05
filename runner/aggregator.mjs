@@ -121,7 +121,7 @@ function ghError(status, data) {
 // build(headSha) -> [{path, bytes: Buffer} | {path, delete: true}] (re-run on every attempt, so appends stay correct).
 // #83 item 30: dryRun -> previewChanges() reply, nothing written (not even blobs); plan -> write only at the planned
 // head and only exactly the planned changes (runner/plan.mjs).
-export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null }) {
+export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
   const planned = plan ? parsePlan(plan) : null;
@@ -209,6 +209,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
       throw new Error("no files to commit");
     }
     const t = await gh("POST", `/repos/${owner}/${repo}/git/trees`, { base_tree: commit.data.tree.sha, tree });
+    // Same tree as the head = every file already has these bytes: no empty commit (it would only add noise / CI runs).
+    if (skipUnchanged && t.data.sha === commit.data.tree.sha) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true, unchanged: true };
     const c = await gh("POST", `/repos/${owner}/${repo}/git/commits`, { message, tree: t.data.sha, parents: [head] });
     try {
       const u = await gh("PATCH", `/repos/${owner}/${repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
@@ -576,8 +578,11 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     async commit_files(a) {
       checkRepo(a.owner, a.repo);
       if (!Array.isArray(a.files) || !a.files.length) throw new Error("files is empty");
+      const seenPaths = new Set();
       const files = a.files.map((f) => {
         checkWritePath(f.path);
+        if (seenPaths.has(f.path)) throw new Error(`${f.path} is given twice; give each path once; nothing written`);
+        seenPaths.add(f.path);
         const src = ["text", "content_base64", "upload_id"].filter((k) => f[k] !== undefined && f[k] !== null);
         if (f.delete) { if (src.length) throw new Error(`${f.path}: delete cannot have content`); return { path: f.path, delete: true }; }
         if (src.length !== 1) throw new Error(`${f.path}: give exactly one of text, content_base64, upload_id`);
@@ -587,7 +592,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       });
       const pa = planArgs(a);
       const r = await commitChanges(gh, {
-        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, ...pa,
+        owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, skipUnchanged: true, ...pa,
       });
       if (pa.dryRun) return r; // uploads stay usable for the real call
       for (const f of a.files) if (f && f.upload_id && !f.delete) markSpent(uploadDir(f.upload_id)); // #79
@@ -600,6 +605,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 
     async append_text(a) {
       checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      if (a.text === undefined || a.text === null || String(a.text) === "") throw new Error("text is empty; nothing written");
       let before = 0;
       const pa = planArgs(a);
       const r = await commitChanges(gh, {

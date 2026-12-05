@@ -160,7 +160,9 @@ export function makeFileTools({ gh }) {
             sha = b.data.sha;
           }
           tree.push({ path: it.to, mode: e.mode === "100755" ? "100755" : "100644", type: "blob", sha });
-          if (a.delete_source) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
+          // A source that is also a destination (swap a<->b, rotation) is overwritten, not deleted: GitHub applies tree
+          // entries in order, so a later delete would remove the file another item just wrote (live 2026-12-05).
+          if (a.delete_source && !seen.has(it.from)) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
           report.push({ from: it.from, to: it.to, blob_sha: e.sha, bytes: e.size ?? null });
         }
         const t = await gh("POST", `/repos/${a.owner}/${a.repo}/git/trees`, { base_tree: dst.tree, tree });
