@@ -88,6 +88,7 @@ function commitGh() {
     if (url.includes("/git/commits/") && method === "GET") return { status: 200, data: { tree: { sha: "t" } } };
     if (url.endsWith("/git/blobs")) { const b = Buffer.from(body.content, "base64"); return { status: 201, data: { sha: (await import("node:crypto")).createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${b.length}\0`), b])).digest("hex") } }; }
     if (url.endsWith("/git/trees")) return { status: 201, data: { sha: "t2" } };
+    if (method === "GET" && url.includes("/contents")) return { status: 404, data: { message: "Not Found" } }; // folder check: new path
     if (url.endsWith("/git/commits")) return { status: 201, data: { sha: "c" } };
     if (method === "PATCH") return { status: 200, data: {} };
     throw new Error(`unexpected ${method} ${url}`);
