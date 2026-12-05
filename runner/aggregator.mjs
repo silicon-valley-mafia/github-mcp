@@ -168,6 +168,35 @@ export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
   return err;
 }
 
+// Official writes that build a git tree (push_files) or use the contents API (create_or_update_file) are checked the
+// same way before they run (found live 2026-12-05, TODO #113): the official push_files replaced a whole folder with a
+// file of the same name, silently. Only a definite "is a folder" / "is a file" answer refuses the call; any failure of
+// the check itself (404 repo, 403, network) lets the call through so GitHub gives its own answer.
+export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file"]);
+export const officialGuardStats = { checked: 0, refused: 0, last: null };
+
+export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
+  return async (name, args) => {
+    if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;
+    const { owner, repo, branch } = args;
+    if (typeof owner !== "string" || typeof repo !== "string" || typeof branch !== "string" || !owner || !repo || !branch) return null;
+    const raw = name === "push_files" ? (Array.isArray(args.files) ? args.files.map((f) => f && f.path) : []) : [args.path];
+    const paths = [...new Set(raw.filter((p) => typeof p === "string").map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean))];
+    if (!paths.length) return null;
+    stats.checked++;
+    try {
+      await checkWriteTargets(gh, owner, repo, branch, paths, branch);
+      return null;
+    } catch (e) {
+      const m = String((e && e.message) || "");
+      if (!/; nothing written$/.test(m)) return null;
+      stats.refused++;
+      stats.last = { tool: name, at: new Date().toISOString() };
+      return m;
+    }
+  };
+}
+
 export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
@@ -817,7 +846,7 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -895,6 +924,11 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
       }
     }
+    // #113: an official write that would replace a folder with a file (or put a file inside a file) is refused first.
+    if (method === "tools/call" && params && officialWriteGuard && GUARDED_OFFICIAL_WRITES.has(params.name)) {
+      const bad = await officialWriteGuard(params.name, params.arguments || {});
+      if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
+    }
     if (method === "tools/call" && params && state.remoteNames.has(params.name)) {
       try {
         return await remote.call(msg);
@@ -948,7 +982,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const gh = makeGh(token);
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token });
-  const h = createHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", tools: makeTools({ gh }), remote });
+  const h = createHandler({ runnerKey, token, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", tools: makeTools({ gh }), remote, officialWriteGuard: makeOfficialWriteGuard(gh) });
   const port = Number(process.env.PORT || 8090);
   http.createServer((req, res) => { h.http(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner listening on 127.0.0.1:${port}`));

@@ -496,3 +496,71 @@ test("handler: runner key required, tools merged, custom call, forward, errors",
   assert.equal((await call({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "get_me" } })).body.result.from, "official");
   assert.equal((await call({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
 });
+
+// #113: the official push_files replaced a whole folder with a file (found live 2026-12-05).
+function treeGh(tree, { fail = null } = {}) {
+  // tree: { "p2": [{name,type}], "p2/log.txt": {type:"file"} }  (keys are folder or file paths, "" = root)
+  const calls = [];
+  const gh = async (method, path, _body, opts = {}) => {
+    calls.push(`${method} ${path}`);
+    if (fail) { const e = new Error(fail); e.status = 403; throw e; }
+    const m = /^\/repos\/[^/]+\/[^/]+\/contents(?:\/(.*?))?\?ref=/.exec(path);
+    if (!m) throw new Error("unexpected " + path);
+    const key = m[1] ? decodeURIComponent(m[1]) : "";
+    if (!(key in tree)) {
+      if ((opts.allow || []).includes(404)) return { status: 404, data: null };
+      throw new Error("404");
+    }
+    return { status: 200, data: tree[key] };
+  };
+  return { gh, calls };
+}
+const TREE = { "": [{ name: "p2", type: "dir" }], p2: [{ name: "g", type: "dir" }, { name: "log.txt", type: "file" }], "p2/log.txt": { type: "file", name: "log.txt" }, "p2/g": [{ name: "x.txt", type: "file" }] };
+
+test("official write guard: push_files over a folder is refused, nothing sent to GitHub's server", async () => {
+  const { gh } = treeGh(TREE);
+  const stats = { checked: 0, refused: 0, last: null };
+  const guard = A.makeOfficialWriteGuard(gh, stats);
+  const m = await guard("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "p2/new.txt", content: "a" }, { path: "p2/g", content: "boom" }] });
+  assert.match(m, /^p2\/g is a folder on b; writing a file there would replace the whole folder; nothing written$/);
+  assert.equal(stats.refused, 1);
+  assert.equal(await guard("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "/p2/g/", content: "boom" }] }) !== null, true, "slashes trimmed");
+  assert.match(await guard("create_or_update_file", { owner: "o", repo: "r", branch: "b", path: "p2/log.txt/child.txt", content: "c" }),
+    /^p2\/log\.txt is a file on b, so p2\/log\.txt\/child\.txt cannot be created inside it; nothing written$/);
+  assert.equal(await guard("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "p2/new.txt", content: "a" }, { path: "p2/g/x.txt", content: "a" }] }), null, "ordinary writes pass");
+  assert.equal(await guard("create_or_update_file", { owner: "o", repo: "r", branch: "b", path: "p2/log.txt", content: "a" }), null, "updating a file passes");
+});
+
+test("official write guard: other tools and failed lookups are never refused", async () => {
+  const quiet = treeGh(TREE);
+  const guard = A.makeOfficialWriteGuard(quiet.gh, { checked: 0, refused: 0, last: null });
+  assert.equal(await guard("delete_file", { owner: "o", repo: "r", branch: "b", path: "p2/g" }), null);
+  assert.equal(await guard("push_files", { owner: "o", repo: "r", files: [{ path: "p2/g" }] }), null, "no branch: GitHub answers");
+  assert.equal(quiet.calls.length, 0, "no lookups for these");
+  const broken = treeGh(TREE, { fail: "403 forbidden" });
+  assert.equal(await A.makeOfficialWriteGuard(broken.gh, { checked: 0, refused: 0, last: null })("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "p2/g" }] }), null, "fails open");
+});
+
+test("handler: a guarded official write is refused before the official server is called", async () => {
+  const sent = [];
+  const { gh } = treeGh(TREE);
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x", tools: {},
+    callOfficialImpl: async (_u, _t, msg) => { sent.push(msg.method === "tools/call" ? msg.params.name : msg.method); return { jsonrpc: "2.0", id: msg.id, result: msg.method === "tools/list" ? { tools: [] } : { content: [{ type: "text", text: "done" }] } }; },
+    officialWriteGuard: A.makeOfficialWriteGuard(gh, { checked: 0, refused: 0, last: null }),
+  });
+  const call = async (name, args) => {
+    let out = "";
+    const req = (async function* () { yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })); })();
+    req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+    await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+    return JSON.parse(out).result;
+  };
+  let r = await call("push_files", { owner: "o", repo: "r", branch: "b", message: "m", files: [{ path: "p2/g", content: "boom" }] });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /^push_files failed: p2\/g is a folder on b; .*nothing written$/);
+  assert.equal(sent.includes("push_files"), false, "official server never asked to write");
+  r = await call("push_files", { owner: "o", repo: "r", branch: "b", message: "m", files: [{ path: "p2/ok.txt", content: "fine" }] });
+  assert.equal(r.isError, undefined);
+  assert.equal(sent.filter((n) => n === "push_files").length, 1, "ordinary write goes through");
+});

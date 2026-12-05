@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
-import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats } from "./aggregator.mjs";
+import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
@@ -44,7 +44,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.42.4";
+export const SERVER_VERSION = "0.42.5";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -297,6 +297,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     undo_commit: undoT.stats(),
     strict_args: { ...argStats },
     ref_retry: { tries: refRetryTries(), ...refRetryStats },
+    official_write_guard: { ...officialGuardStats },
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
@@ -317,9 +318,10 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // /status in_flight: run.sh waits for running calls to finish before a hand-over stop (#79 part 3).
   // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
   const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null });
-  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor })
+  const officialWriteGuard = makeOfficialWriteGuard(gh);
+  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard })
     : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
-      callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor });
+      callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard });
   return { ...h, http: withRedaction(h.http, red) };
 }
 
