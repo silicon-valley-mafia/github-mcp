@@ -59,7 +59,8 @@ test("run.sh hand-over: dispatch in the other slot, detect replacement by run_id
   assert.match(sh, /--arg k "\$\{HKEY\}_run_id"/);
   assert.match(sh, /drain\(\) \{\n  nap 30/, "30 s grace for Worker instance caches");
   assert.match(sh, /\.in_flight \/\/ 0/);
-  assert.match(sh, /if \[ "\$HANDED" = 1 \] && replaced; then/);
+  assert.match(sh, /if \{ \[ "\$HANDED" = 1 \] \|\| \[ \$\(\( LOOP % 3 \)\) = 0 \]; \} && replaced; then/, "a hand-over started elsewhere also drains this run");
+  assert.match(sh, /LOOP=\$\(\( LOOP \+ 1 \)\)/);
   assert.doesNotMatch(sh, /MAX_MINUTES=\$\{MAX_MINUTES:-345\}/);
   // only wake-started runs do the "still needed?" check: a hand-over run must not exit because a runner is "up"
   assert.match(sh, /if \[ "\$REASON" = "wake" \]; then/);
