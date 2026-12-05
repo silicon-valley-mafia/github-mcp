@@ -826,7 +826,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 // ---------- MCP plumbing ----------
 import { callWithRefRetry } from "./ref-retry.mjs";
 async function callOfficial(gmsUrl, token, body) {
-  if (typeof token === "function") token = token();
+  // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
+  if (typeof token === "function") token = token(body && body.params && body.params.name);
   const res = await fetch(gmsUrl, {
     method: "POST",
     headers: {

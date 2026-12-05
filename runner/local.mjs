@@ -58,7 +58,7 @@ const pool = makeTokenPool({ primary: token, reservePat: env.RESERVE_PAT || "", 
   appKey: env.GH_APP_PRIVATE_KEY || "", appInstallationId: env.GH_APP_INSTALLATION_ID || "", log });
 await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
 setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
-const tokenNow = () => pool.current();
+const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 
 // The custom tools refuse every repository while ALLOWED_OWNERS is empty. Default: the token's own account.

@@ -45,7 +45,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.45.1";
+export const SERVER_VERSION = "0.46.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -188,7 +188,8 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
 }
 function makeCallOfficialOnce(fetchImpl = fetch) {
   return async (gmsUrl, token, body) => {
-    if (typeof token === "function") token = token();
+    // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
+    if (typeof token === "function") token = token(body && body.params && body.params.name);
     const res = await fetchImpl(gmsUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
@@ -338,7 +339,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     appKey: process.env.GH_APP_PRIVATE_KEY || "", appInstallationId: process.env.GH_APP_INSTALLATION_ID || "", log: (m) => console.log(m) });
   await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 20000))]);
   setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
-  const tokenNow = () => pool.current();
+  const tokenNow = (tool) => pool.current(tool);
   const gh = makeGh(token, (url, init) => pool.fetch(url, init));
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
   setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
