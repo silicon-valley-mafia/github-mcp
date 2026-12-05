@@ -15,7 +15,10 @@
 // "not found" error names the closest line (whitespace / indentation differences) so the caller can fix the edit.
 import vm from "node:vm";
 
-const KINDS = ["old", "regex", "after", "before", "lines", "at_line"];
+const KINDS = ["old", "regex", "after", "before", "between", "lines", "at_line"];
+const TEXT_KINDS = ["old", "regex", "after", "before", "between"];
+const WS_KINDS = ["old", "after", "before", "between"];
+export const EDIT_FIELDS = [...KINDS, "new", "count", "nth", "flags", "expect", "inclusive", "ignore_whitespace"];
 export const REGEX_TIME_MS = 2000;
 const CTX = 2;
 const MAX_PLACES = 3;
@@ -24,6 +27,9 @@ const nl = (s) => s.replace(/\r$/, "");
 
 export function editKind(e, i) {
   if (!e || typeof e !== "object" || Array.isArray(e)) throw new Error(`edit ${i + 1}: must be an object`);
+  // a misspelt field (e.g. "exepct") would otherwise be ignored silently - and with it the guard it was meant to add
+  const unknown = Object.keys(e).filter((f) => !EDIT_FIELDS.includes(f));
+  if (unknown.length) throw new Error(`edit ${i + 1}: unknown field(s) ${unknown.join(", ")}; an edit takes ${EDIT_FIELDS.join(", ")}`);
   const kinds = KINDS.filter((k) => e[k] !== undefined && e[k] !== null);
   if (kinds.length !== 1) throw new Error(`edit ${i + 1}: give exactly one of ${KINDS.join(", ")} (got ${kinds.length ? kinds.join(" + ") : "none"})`);
   const k = kinds[0];
@@ -34,8 +40,25 @@ export function editKind(e, i) {
     throw new Error(`edit ${i + 1}: flags only with regex, any of i m s u`);
   }
   if (e.expect !== undefined && (k !== "lines" || typeof e.expect !== "string")) throw new Error(`edit ${i + 1}: expect only with lines (a string)`);
-  if (e.count !== undefined && e.count !== null && (["lines", "at_line"].includes(k) || !Number.isInteger(Number(e.count)) || Number(e.count) < 0)) {
+  const has = (f) => e[f] !== undefined && e[f] !== null;
+  if (has("count") && (!["old", "regex", "after", "before"].includes(k) || !Number.isInteger(Number(e.count)) || Number(e.count) < 0)) {
     throw new Error(`edit ${i + 1}: count only with old / regex / after / before (0 = all, else the exact number)`);
+  }
+  if (k === "between") {
+    const b = e.between;
+    if (!Array.isArray(b) || b.length !== 2 || b.some((x) => typeof x !== "string" || !x)) {
+      throw new Error(`edit ${i + 1}: between must be [start, end]: two non-empty anchor texts`);
+    }
+  }
+  if (has("inclusive") && (k !== "between" || typeof e.inclusive !== "boolean")) throw new Error(`edit ${i + 1}: inclusive only with between (true / false)`);
+  if (has("nth")) {
+    if (!TEXT_KINDS.includes(k) || !Number.isInteger(e.nth) || e.nth === 0) {
+      throw new Error(`edit ${i + 1}: nth only with ${TEXT_KINDS.join(" / ")}: 1 = first occurrence, 2 = second, -1 = last`);
+    }
+    if (has("count")) throw new Error(`edit ${i + 1}: give nth or count, not both`);
+  }
+  if (has("ignore_whitespace") && (!WS_KINDS.includes(k) || typeof e.ignore_whitespace !== "boolean")) {
+    throw new Error(`edit ${i + 1}: ignore_whitespace only with ${WS_KINDS.join(" / ")} (true / false)`);
   }
   return k;
 }
@@ -51,8 +74,10 @@ function lineTable(s) {
 const lineOf = (s, off) => { let n = 1; for (let i = s.indexOf("\n"); i !== -1 && i < off; i = s.indexOf("\n", i + 1)) n++; return n; };
 
 function parseRange(v, total, i) {
-  const m = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(String(v));
-  if (!m) throw new Error(`edit ${i + 1}: lines must be "N" or "N-M" (1-based), got ${JSON.stringify(v)}`);
+  // "7", "120-140", 7, [120, 140] (or ["120", "140"]); [7] = line 7
+  if (Array.isArray(v) && (v.length === 1 || v.length === 2) && v.every((x) => /^\s*\d+\s*$/.test(String(x)))) v = v.map(String).join("-");
+  const m = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(typeof v === "number" || typeof v === "string" ? String(v) : "");
+  if (!m) throw new Error(`edit ${i + 1}: lines must be "N", "N-M", N or [N, M] (1-based), got ${JSON.stringify(v)}`);
   const a = Number(m[1]), b = m[2] === undefined ? a : Number(m[2]);
   if (a < 1 || b < a || b > total) throw new Error(`edit ${i + 1}: lines ${a}-${b} outside the file (it has ${total} lines); nothing written`);
   return [a, b];
@@ -107,7 +132,8 @@ function place(s, from, to) {
 
 // Matches are found inside a vm with a time limit (a runaway pattern stops after REGEX_TIME_MS); the replacement text
 // is then built outside with the usual $ patterns: $$ $& $` $' $1..$99 $<name>.
-function runRegex(s, pattern, flags, replacement, i) {
+// All matches of a regex: [[index, groups[], named|null], ...], time-limited.
+function matchList(s, pattern, flags, i) {
   try { new RegExp(pattern, flags); } catch (e) { throw new Error(`edit ${i + 1}: bad regex: ${e.message}`); }
   const ctx = vm.createContext({ s, pattern, flags, out: null });
   try {
@@ -117,16 +143,44 @@ function runRegex(s, pattern, flags, replacement, i) {
     if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw new Error(`edit ${i + 1}: regex took longer than ${REGEX_TIME_MS / 1000} s (too complex for this file); nothing written`);
     throw e;
   }
-  const matches = JSON.parse(ctx.out);
-  if (matches.some(([, g]) => g[0] === "")) throw new Error(`edit ${i + 1}: regex matches empty text; use after / before / at_line to insert`);
-  let text = "", pos = 0; const hits = [];
-  for (const [off, g, named] of matches) {
-    const one = expand(replacement, g, off, s, named);
-    text += s.slice(pos, off);
-    hits.push({ off: text.length, len: one.length });
-    text += one; pos = off + g[0].length;
+  return JSON.parse(ctx.out);
+}
+
+// ignore_whitespace: the needle with its leading / trailing whitespace dropped and every inner whitespace run
+// matching any run of whitespace (spaces, tabs, line breaks). Exact text otherwise.
+export function wsPattern(needle) {
+  const parts = needle.trim().split(/\s+/).filter(Boolean);
+  return parts.map((p) => p.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")).join("\\s+");
+}
+
+// Non-overlapping occurrences of an exact (or whitespace-tolerant) text: [[from, to], ...]
+function findSpans(s, needle, ws, i, from = 0) {
+  if (ws) {
+    const p = wsPattern(needle);
+    if (!p) throw new Error(`edit ${i + 1}: with ignore_whitespace the text must hold more than whitespace`);
+    return matchList(s.slice(from), p, "", i).map(([off, g]) => [from + off, from + off + g[0].length]);
   }
-  return { text: text + s.slice(pos), hits };
+  const out = [];
+  for (let p = s.indexOf(needle, from); p !== -1; p = s.indexOf(needle, p + needle.length)) out.push([p, p + needle.length]);
+  return out;
+}
+
+// Which occurrences an edit touches: nth (1-based, negative from the end) or all of them after the count check.
+function pick(n, e, i, what, describe) {
+  if (e.nth !== undefined && e.nth !== null) {
+    const idx = e.nth > 0 ? e.nth - 1 : n + e.nth;
+    if (idx < 0 || idx >= n) throw new Error(`edit ${i + 1}: nth ${e.nth} but the ${what} occurs ${n} time(s)${describe(n)}; nothing written`);
+    return [idx];
+  }
+  const want = e.count === undefined || e.count === null ? 1 : Number(e.count);
+  if (want === 0 ? n < 1 : n !== want) return null;
+  return [...Array(n).keys()];
+}
+// Replace [from, to) ranges (ascending, not overlapping) with texts; hits = where each new text now sits.
+function splice(s, list) {
+  let out = "", pos = 0; const hits = [];
+  for (const [f, t, txt] of list) { out += s.slice(pos, f); hits.push([out.length, out.length + txt.length]); out += txt; pos = t; }
+  return { text: out + s.slice(pos), hits };
 }
 export function expand(rep, g, off, s, named) {
   return rep.replace(/\$(\$|&|`|'|<([^>]*)>|(\d\d?))/g, (all, what, name, num) => {
@@ -202,44 +256,81 @@ export function applyEdits(text, edits, eol) {
     if (k === "lines" || k === "at_line") return;
     const e = edits[i];
     const want = e.count === undefined || e.count === null ? 1 : Number(e.count);
-    const bad = (found, needle) => {
-      let msg = `edit ${i + 1}: ${k} text found ${found} time(s), expected ${want === 0 ? "at least 1" : want}`;
-      if (found === 0 && needle !== undefined) { const h = closestHint(s, needle); if (h) msg += `; ${h}`; }
-      if (found > 0) {
-        const lines = []; let p = -1;
-        while (lines.length < 5 && (p = s.indexOf(needle, p + 1)) !== -1) lines.push(lineOf(s, p));
-        if (needle !== undefined && lines.length) msg += ` (at lines ${lines.join(", ")}${found > lines.length ? ", …" : ""}; add surrounding text to make it unique, or set count)`;
+    const ws = e.ignore_whitespace === true;
+    const nth = e.nth !== undefined && e.nth !== null ? { nth: e.nth } : {};
+    const where = (spans) => (n) => {
+      const l = [...new Set(spans.slice(0, 5).map(([p]) => lineOf(s, p)))];
+      return l.length ? ` (at lines ${l.join(", ")}${n > 5 ? ", …" : ""})` : "";
+    };
+    const bad = (spans, needle, what) => {
+      const found = spans.length;
+      let msg = `edit ${i + 1}: ${what} found ${found} time(s), expected ${want === 0 ? "at least 1" : want}`;
+      if (found === 0) { const h = closestHint(s, needle); if (h) msg += `; ${h}`; }
+      else {
+        const l = [...new Set(spans.slice(0, 5).map(([p]) => lineOf(s, p)))];
+        msg += ` (at lines ${l.join(", ")}${found > 5 ? ", …" : ""}; add surrounding text to make it unique, or set count / nth)`;
       }
       return new Error(msg + "; nothing written");
     };
+
     if (k === "regex") {
-      const r = runRegex(s, e.regex, e.flags || "", conv(e.new, false), i);
-      if (want === 0 ? r.hits.length < 1 : r.hits.length !== want) {
-        throw new Error(`edit ${i + 1}: regex matched ${r.hits.length} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
-      }
+      const m = matchList(s, e.regex, e.flags || "", i);
+      if (m.some(([, g]) => g[0] === "")) throw new Error(`edit ${i + 1}: regex matches empty text; use after / before / at_line to insert`);
+      const spans = m.map(([off, g]) => [off, off + g[0].length]);
+      const sel = pick(m.length, e, i, "regex", where(spans));
+      if (!sel) throw new Error(`edit ${i + 1}: regex matched ${m.length} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
+      const rep = conv(e.new, false);
+      const r = splice(s, sel.map((j) => { const [off, g, named] = m[j]; return [off, off + g[0].length, expand(rep, g, off, s, named)]; }));
       s = r.text;
-      report[i] = { edit: i + 1, kind: k, replaced: r.hits.length, at: r.hits.slice(0, MAX_PLACES).map((h) => place(s, h.off, h.off + h.len)) };
+      report[i] = { edit: i + 1, kind: k, replaced: r.hits.length, ...nth, at: r.hits.slice(0, MAX_PLACES).map(([f, t]) => place(s, f, t)) };
       return;
     }
+
+    if (k === "between") {
+      const raw = e.between.some((x) => /\r/.test(x));
+      const [a, b] = e.between.map((x) => conv(x, raw));
+      const add = conv(e.new, raw);
+      const starts = findSpans(s, a, ws, i);
+      const sel = pick(starts.length, e, i, "start anchor", where(starts));
+      if (!sel) throw bad(starts, a, "between start anchor");
+      const [sf, st] = starts[sel[0]];
+      const ends = findSpans(s, b, ws, i, st);
+      if (!ends.length) {
+        let msg = `edit ${i + 1}: between end anchor not found after the start anchor (line ${lineOf(s, sf)})`;
+        const h = closestHint(s.slice(st), b);
+        if (h) msg += `; ${h.replace(/line (\d+)/, (x, n) => `line ${Number(n) + lineOf(s, st) - 1}`)}`;
+        throw new Error(msg + "; nothing written");
+      }
+      const [ef, et] = ends[0];
+      const from = e.inclusive ? sf : st, to = e.inclusive ? et : ef;
+      const startLine = lineOf(s, sf), endLine = lineOf(s, Math.max(ef, et - 1));
+      const removed = s.slice(from, to);
+      const r = splice(s, [[from, to, add]]);
+      s = r.text;
+      report[i] = {
+        edit: i + 1, kind: k, ...nth, anchors: { start_line: startLine, end_line: endLine }, ...(e.inclusive ? { inclusive: true } : {}),
+        removed: { chars: removed.length, lines: removed === "" ? 0 : removed.split("\n").length - (removed.endsWith("\n") ? 1 : 0) },
+        ...(raw === false && (a !== e.between[0] || b !== e.between[1] || add !== e.new) ? { line_endings: "crlf" } : {}),
+        at: [place(s, r.hits[0][0], r.hits[0][1])],
+      };
+      return;
+    }
+
     const raw = /\r/.test(e[k]);
     const needle = conv(e[k], raw);
     const add = conv(e.new, raw);
-    const found = s.split(needle).length - 1;
-    if (want === 0 ? found < 1 : found !== want) throw bad(found, needle);
-    const piece = k === "old" ? add : k === "after" ? needle + add : add + needle;
-    const places = [];
-    let out = "", pos = 0;
-    for (let p = s.indexOf(needle); p !== -1; p = s.indexOf(needle, pos)) {
-      out += s.slice(pos, p);
-      const newFrom = k === "after" ? out.length + needle.length : out.length;
-      places.push([newFrom, newFrom + add.length]);
-      out += piece; pos = p + needle.length;
-    }
-    s = out + s.slice(pos);
+    const spans = findSpans(s, needle, ws, i);
+    const sel = pick(spans.length, e, i, `${k} text`, where(spans));
+    if (!sel) throw bad(spans, needle, `${k} text`);
+    const chosen = sel.map((j) => { const [f, t] = spans[j]; return k === "old" ? [f, t, add] : k === "after" ? [t, t, add] : [f, f, add]; });
+    const firstMatch = s.slice(spans[sel[0]][0], spans[sel[0]][1]);
+    const r = splice(s, chosen);
+    s = r.text;
     report[i] = {
-      edit: i + 1, kind: k, [k === "old" ? "replaced" : "inserted"]: found,
+      edit: i + 1, kind: k, [k === "old" ? "replaced" : "inserted"]: sel.length, ...nth,
+      ...(ws && firstMatch !== needle ? { matched: clip(firstMatch.length > 300 ? firstMatch.slice(0, 300) + "…" : firstMatch) } : {}),
       ...(needle !== e[k] || add !== e.new ? { line_endings: "crlf" } : {}),
-      at: places.slice(0, MAX_PLACES).map(([f, to]) => place(s, f, to)),
+      at: r.hits.slice(0, MAX_PLACES).map(([f, t]) => place(s, f, t)),
     };
   });
   return { text: s, report };
