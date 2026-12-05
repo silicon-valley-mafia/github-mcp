@@ -1,4 +1,4 @@
-name: "tunnel probe (named tunnel / Workers VPC feasibility)"
+name: "dev: probe - named tunnel feasibility"
 # Read-only feasibility check for a named Cloudflare Tunnel reached through Workers VPC (owner has no domain).
 # 1. Can a GitHub-hosted runner reach Cloudflare's tunnel edge on port 7844 (QUIC over UDP, which Workers VPC
 #    requires; TCP = the HTTP/2 fallback)?

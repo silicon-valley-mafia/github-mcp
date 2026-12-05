@@ -1,4 +1,4 @@
-name: "admin page - DISABLE"
+name: "admin: turn admin page OFF"
 # Turns the Worker's /admin page OFF (every admin route answers 404, all admin sessions end, the passcode stops
 # working) and deletes admin/PASSCODE.md from the private repo named by the secret CONFIG_REPO (else AUDIT_LOG_REPO).
 # Connection permissions stay exactly as they were set.
