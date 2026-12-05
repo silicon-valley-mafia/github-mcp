@@ -31,7 +31,7 @@ remote MCP server through a **sign-in button**; they have no field for the heade
 **`OAUTH=on`** the Worker is its own small OAuth 2.1 server for `/mcp`. The header keeps working exactly as before.
 
 **Switch on / off:** set the variable `OAUTH` to `on` (or delete it / set `off`), then run the workflow
-"custom GitHub MCP - Worker settings". No redeploy. `/health` (with a key) shows `configured.oauth`.
+"ops: apply Worker settings". No redeploy. `/health` (with a key) shows `configured.oauth`.
 Off = every OAuth address answers 404 and existing sign-ins stop working at once.
 
 **Connecting an app:** give the app the server address `https://<worker>/mcp`. The app finds everything else itself:
@@ -139,5 +139,5 @@ use this server**; the GitHub work is always done with `MCP_GH_PAT`, limited by 
    `https://<name>.trycloudflare.com`.
 5. Worker -> GitHub: `MCP_GH_PAT` only for `workflow_dispatch` of `runner.yml` in the repository it was deployed from.
 
-Rotating: change the secret and re-run "custom GitHub MCP - test and deploy Worker". For `MCP_KEY`, add the new key
+Rotating: change the secret and re-run "ops: test + deploy Worker". For `MCP_KEY`, add the new key
 next to the old one first, update the clients, then remove the old one.
