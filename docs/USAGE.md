@@ -90,7 +90,7 @@ Other limits that usually bite first: GitHub refuses a single file over 100 MB w
 
 GitHub's REST blob API refuses large files ("Sorry, your input was too large to process": 48 MB refused, 24 MB accepted, measured 2026-12-02) although git itself allows up to 100 MB per file. Since runner 0.21.0 every committing tool (`write_binary`, `commit_files`, `concat_parts`, `copy_path`, ...) sends files of 30 MB or more — and any file GitHub calls too large — with **git** instead: a temporary carrier commit is pushed to a hidden ref `refs/mcp-tmp/blobs-<random>` (a tag `mcp-tmp-blobs-<random>` only if GitHub refuses that namespace), the real commit is then made exactly as before (atomic, never forced, `expected_head_sha` and retries unchanged), and the carrier ref is deleted. The result shows `"via": "git"` for such files. No push workflow fires for the hidden ref.
 
-Load test (workflow "custom GitHub MCP - upload load test", `e2e-load.yml`, sizes are inputs): 24 MB in 1 MB pieces uploaded at ~11.5 MB/s; 8 uploads × 4 × 768 KB in parallel at ~21.6 MB/s; piece latency p50 ~360 ms, p95 ~650 ms; 90 pieces of 1 MB p50 ~190 ms; runner memory peak 2.1 %; no errors, no retries. After a successful `write_binary` / `commit_files` an upload is **spent** (runner 0.21.1): it stays usable, so the commit can be repeated, but when a new upload would cross `UPLOAD_MAX_OPEN` or `UPLOAD_MAX_TOTAL_MB`, spent uploads are deleted first, oldest first, instead of refusing the new one (seen live: committed uploads from one load run blocked the next at 50). Unfinished uploads are never deleted to make room. Sending a new piece to a spent upload makes it unspent. `server_info` → `uploads.spent` / `uploads.evicted_spent`. Parallel calls: the runner's tunnel takes at most 200 calls in flight; more get `RUNNER_BUSY (retryable)`.
+Load test (workflow "dev: test - upload load", `e2e-load.yml`, sizes are inputs): 24 MB in 1 MB pieces uploaded at ~11.5 MB/s; 8 uploads × 4 × 768 KB in parallel at ~21.6 MB/s; piece latency p50 ~360 ms, p95 ~650 ms; 90 pieces of 1 MB p50 ~190 ms; runner memory peak 2.1 %; no errors, no retries. After a successful `write_binary` / `commit_files` an upload is **spent** (runner 0.21.1): it stays usable, so the commit can be repeated, but when a new upload would cross `UPLOAD_MAX_OPEN` or `UPLOAD_MAX_TOTAL_MB`, spent uploads are deleted first, oldest first, instead of refusing the new one (seen live: committed uploads from one load run blocked the next at 50). Unfinished uploads are never deleted to make room. Sending a new piece to a spent upload makes it unspent. `server_info` → `uploads.spent` / `uploads.evicted_spent`. Parallel calls: the runner's tunnel takes at most 200 calls in flight; more get `RUNNER_BUSY (retryable)`.
 
 **Big multi-file commits (runner 0.21.2).** A single `commit_files` of 30 files / 409 MB took longer than the Worker's 110 s limit when every file went through the REST blob API one by one (measured 2026-12-02). Now: when the files that would go through REST add up to **64 MB or more**, all of them are sent in **one git push** (same temporary ref, deleted afterwards); smaller commits create REST blobs **4 at a time**. The resulting commit is the same either way.
 
@@ -242,7 +242,7 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 - Permission profiles: a dry run counts as a **read**; `dry_run: false` is **destructive** (full tier only).
 - The token needs **Actions: Read and write** on the target repository.
 
-**From the Actions tab:** workflow *custom GitHub MCP - Actions housekeeping* (`housekeeping.yml`): inputs `repo`,
+**From the Actions tab:** workflow *ops: Actions housekeeping* (`housekeeping.yml`): inputs `repo`,
 `mode`, `keep_latest`, `workflow`, `dry_run` (ticked by default). It calls the tool through the Worker in batches
 until done and writes counts only to the log (the target repository name is masked; this repository is public).
 
@@ -462,7 +462,7 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Each call runs in a new empty folder (no git repo, no gh config, aliases or extensions); `files` (≤ 50, ≤ 100 MB total, relative names) are written there first; the folder is deleted afterwards. The token and `stdin_text` are scrubbed from stdout / stderr. 100 s per command.
 - Reply: `{ exit_code, command, effect, repo, stdout, stderr }` — a failing gh command is a normal reply with `exit_code` ≠ 0.
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
-- Live test: workflow "custom GitHub MCP - gh CLI test" (`e2e-gh.yml`) on the sandbox repo.
+- Live test: workflow "dev: test - gh CLI" (`e2e-gh.yml`) on the sandbox repo.
 
 ## Waiting for CI — `wait_for_checks` (runner 0.23.0)
 
@@ -586,7 +586,7 @@ does that part.
 
 ## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
 
-Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"profiles - snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
+Every admin-page save / reset, `PROFILES_CONFIG` import and real settings change starts the workflow **"ops: profiles snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` + `profiles/settings.json` to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version: copy its `connections` into the secret `PROFILES_CONFIG` and redeploy (import), or re-enter it on the admin page.
 
 ## Prefix listing — one `github` tool (Worker 0.7.0, TODO-6 #102) — THE DEFAULT
 
@@ -621,11 +621,11 @@ Some clients accept only so many tools (Copilot Studio: 128; this server has ~14
 - Every tool also stays callable by its own name. Both dispatchers work in full mode too.
 - Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
 
-**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "custom GitHub MCP - Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
+**Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "ops: apply Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
 
 ## Runner layout — one or two GitHub Actions runners (Worker 0.6.0 / runner 0.13.0, TODO-6 #95)
 
-Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflow "custom GitHub MCP - Worker settings", no redeploy):
+Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflow "ops: apply Worker settings", no redeploy):
 
 | Layout | Runner A | Runner B |
 |---|---|---|
