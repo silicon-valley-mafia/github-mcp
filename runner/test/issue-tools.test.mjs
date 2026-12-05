@@ -137,3 +137,16 @@ test("create_repository_from_template: checks template flag and owner, sends def
 test("slimMilestone keeps only the facts", () => {
   assert.deepEqual(Object.keys(slimMilestone(ms(1))).sort(), ["closed_at", "closed_issues", "created_at", "description", "due_on", "number", "open_issues", "percent_done", "state", "title", "updated_at", "url"]);
 });
+
+test("read_issue_comments takes issue_number too (the official tools' name); both must agree", async () => {
+  const t = rig((method, url) => ({ status: 200, data: /page=2|page=3/.test(url) ? [] : [cm(1, "a", "2026-01-01T00:00:00Z")] }));
+  const r = await t.read_issue_comments({ owner: O, repo: R, issue_number: 7 });
+  assert.equal(r.number, 7);
+  assert.match(t.calls[0].url, /\/issues\/7\/comments/);
+  await assert.rejects(t.read_issue_comments({ owner: O, repo: R, number: 7, issue_number: 8 }), /number and issue_number differ/);
+  const same = await t.read_issue_comments({ owner: O, repo: R, number: 7, issue_number: 7 });
+  assert.equal(same.number, 7);
+  await assert.rejects(t.read_issue_comments({ owner: O, repo: R }), /number/);
+  const s = ISSUE_TOOLS.find((x) => x.name === "read_issue_comments").inputSchema;
+  assert.ok(s.properties.issue_number, "listed in the schema (strict-args would refuse it otherwise)");
+});

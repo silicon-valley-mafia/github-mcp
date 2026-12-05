@@ -56,6 +56,17 @@ function isUtf8Text(buf) {
   try { new TextDecoder("utf-8", { fatal: true }).decode(buf); return true; } catch { return false; }
 }
 
+// Line endings (TODO #114, live 2026-12-05): append_text added a bare "\n" to a CRLF file (mixed endings) and
+// patch_text never matched an old string written with "\n" in a CRLF file. A file whose every line break is CRLF keeps
+// CRLF: text written into it gets CRLF too. Any other file (LF, mixed, no line breaks) is left exactly as given.
+export function eolOf(buf) {
+  const s = buf.toString("latin1");
+  const lf = (s.match(/\n/g) || []).length;
+  if (!lf) return "\n";
+  return (s.match(/\r\n/g) || []).length === lf ? "\r\n" : "\n";
+}
+export const toEol = (text, eol) => (eol === "\r\n" ? text.replace(/\r?\n/g, "\r\n") : text);
+
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 export function checkRepo(owner, repo) {
@@ -355,6 +366,22 @@ export async function readRaw(gh, owner, repo, p, ref) {
 }
 
 // GitHub's own blob sha for a file, from its folder listing (null if it can't be found).
+// GitHub's 404 says nothing about WHAT is missing: the repository, the branch/tag/commit, or the path (TODO #114, live
+// 2026-12-05: a misspelt branch gave "GitHub API 404: Not Found"). Only after a 404: ask, and name the missing part.
+export async function explain404(gh, owner, repo, ref, path, err) {
+  if (!err || err.status !== 404) return err;
+  try {
+    const r = await gh("GET", `/repos/${owner}/${repo}`, undefined, { allow: [404] });
+    if (r.status === 404) return new Error(`repository ${owner}/${repo} not found (or the token cannot see it)`);
+    if (ref) {
+      const c = await gh("GET", `/repos/${owner}/${repo}/commits/${encPath(ref)}`, undefined, { allow: [404, 422] });
+      if (c.status === 404 || c.status === 422) return new Error(`branch, tag or commit "${ref}" not found in ${owner}/${repo}`);
+    }
+    if (path) return new Error(`${path} not found at ${ref || "the default branch"} in ${owner}/${repo}`);
+  } catch {}
+  return err;
+}
+
 async function githubBlobSha(gh, owner, repo, p, ref) {
   try {
     const i = p.lastIndexOf("/"); const dir = i < 0 ? "" : p.slice(0, i); const name = p.slice(i + 1);
@@ -493,7 +520,7 @@ export const CUSTOM_TOOLS = [
     name: "append_text",
     description:
       "Append text to the end of a file on the server side (the old content never passes through you). Creates the file " +
-      "if missing. Adds a newline first if the file does not end with one. Safe with parallel writers (re-applied on retry). " + DRY_RUN_DOC,
+      "if missing. Adds a newline first if the file does not end with one. In a file whose line breaks are all CRLF the text's line breaks are written as CRLF too. Refuses a binary (non-UTF-8) file. Safe with parallel writers (re-applied on retry). " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       text: str("Text to append"), expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
@@ -567,7 +594,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     async read_file_any_size(a) {
       checkRepo(a.owner, a.repo); checkReadPath(a.path);
       const ghSha = await githubBlobSha(gh, a.owner, a.repo, a.path, a.ref);
-      const buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref);
+      let buf;
+      try { buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, a.path, e); }
       const offset = Math.max(0, Number(a.offset) || 0);
       const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
       const slice = buf.subarray(Math.min(offset, buf.length), end);
@@ -722,9 +750,11 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
             throw new Error(`file changed: blob sha is ${gitBlobSha(old)}, not ${a.expected_blob_sha}; nothing written`);
           }
+          if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; appending text would corrupt it - use write_binary; nothing written`);
           before = old.length;
-          const sep = old.length && old[old.length - 1] !== 0x0a ? "\n" : "";
-          return [{ path: a.path, bytes: Buffer.concat([old, Buffer.from(sep + String(a.text), "utf8")]) }];
+          const eol = eolOf(old);
+          const sep = old.length && old[old.length - 1] !== 0x0a ? eol : "";
+          return [{ path: a.path, bytes: Buffer.concat([old, Buffer.from(sep + toEol(String(a.text), eol), "utf8")]) }];
         },
       });
       if (pa.dryRun) return r;

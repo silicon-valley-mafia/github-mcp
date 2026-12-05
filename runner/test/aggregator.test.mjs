@@ -614,3 +614,93 @@ test("previewChanges: a folder target is refused unless the caller says every fi
   const r = await P.previewChanges(g.gh, { ...args, emptied: new Set(["dir"]) });
   assert.equal(r.summary.create, 1);
 });
+
+// #114 (live 2026-12-05): CRLF files got bare "\n" from append_text, patch_text never matched "\n" in a CRLF file, and
+// append_text wrote text into a binary file (patch_text already refused that).
+test("eolOf: CRLF only when every line break is CRLF", () => {
+  assert.equal(A.eolOf(Buffer.from("a\r\nb\r\n")), "\r\n");
+  assert.equal(A.eolOf(Buffer.from("a\r\nb\n")), "\n", "mixed stays LF");
+  assert.equal(A.eolOf(Buffer.from("a\nb\n")), "\n");
+  assert.equal(A.eolOf(Buffer.from("no breaks")), "\n");
+  assert.equal(A.eolOf(Buffer.alloc(0)), "\n");
+  assert.equal(A.toEol("x\ny\r\nz", "\r\n"), "x\r\ny\r\nz", "never doubles an existing CRLF");
+  assert.equal(A.toEol("x\ny", "\n"), "x\ny");
+});
+
+test("append_text keeps CRLF files CRLF, leaves LF/mixed files alone, refuses binary files", async () => {
+  const bin = Buffer.from([0, 1, 2, 0x50, 0x4e, 0x47, 0x0a]).toString("latin1");
+  const g = fakeGitHub({ files: { "c.txt": "a\r\nb", "l.txt": "a\nb", "m.txt": "a\r\nb\nc", "bin.dat": bin } });
+  const t = A.makeTools({ gh: g.gh });
+  await t.append_text({ ...base, path: "c.txt", text: "x\ny" });
+  assert.equal(g.fileAt("c.txt").toString(), "a\r\nb\r\nx\r\ny");
+  await t.append_text({ ...base, path: "c.txt", text: "z\n" });
+  assert.equal(g.fileAt("c.txt").toString(), "a\r\nb\r\nx\r\ny\r\nz\r\n");
+  await t.append_text({ ...base, path: "l.txt", text: "x\ny" });
+  assert.equal(g.fileAt("l.txt").toString(), "a\nb\nx\ny");
+  await t.append_text({ ...base, path: "m.txt", text: "x" });
+  assert.equal(g.fileAt("m.txt").toString(), "a\r\nb\nc\nx");
+  await t.append_text({ ...base, path: "new.txt", text: "n\nm" });
+  assert.equal(g.fileAt("new.txt").toString(), "n\nm");
+  const head = g.refs.main;
+  await assert.rejects(t.append_text({ ...base, path: "bin.dat", text: "oops" }), /bin\.dat is not UTF-8 text; appending text would corrupt it/);
+  assert.equal(g.refs.main, head, "nothing written");
+});
+
+test("patch_text matches and writes CRLF in a CRLF file; LF files unchanged behaviour", async () => {
+  const X = await import("../extra-tools.mjs");
+  const g = fakeGitHub({ files: { "c.txt": "alpha\r\nbeta\r\ngamma\r\n", "l.txt": "alpha\nbeta\n" } });
+  const x = X.makeExtraTools({ gh: g.gh, sleep: async () => {} });
+  const r = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "alpha\nbeta", new: "alpha\nBETA\nmid" }, { old: "gamma", new: "GAMMA" }] });
+  assert.equal(g.fileAt("c.txt").toString(), "alpha\r\nBETA\r\nmid\r\nGAMMA\r\n");
+  assert.deepEqual(r.edits, [{ edit: 1, replaced: 1, line_endings: "crlf" }, { edit: 2, replaced: 1 }]);
+  const r1 = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "GAMMA", new: "g1\ng2" }] });
+  assert.deepEqual(r1.edits, [{ edit: 1, replaced: 1, line_endings: "crlf" }], "converting only new is reported too");
+  assert.equal(g.fileAt("c.txt").toString(), "alpha\r\nBETA\r\nmid\r\ng1\r\ng2\r\n", "new text with breaks gets CRLF too");
+  await x.patch_text({ ...base, path: "l.txt", edits: [{ old: "alpha\nbeta", new: "A\nB" }] });
+  assert.equal(g.fileAt("l.txt").toString(), "A\nB\n");
+  await assert.rejects(x.patch_text({ ...base, path: "l.txt", edits: [{ old: "A\r\nB", new: "x" }] }), /found 0 time/, "an LF file is never converted");
+  const r2 = await x.patch_text({ ...base, path: "c.txt", edits: [{ old: "\r\n", new: "\n", count: 0 }] });
+  assert.equal(g.fileAt("c.txt").toString(), "alpha\nBETA\nmid\ng1\ng2\n", "explicit CRLF -> LF still works");
+  assert.deepEqual(r2.edits, [{ edit: 1, replaced: 5 }]);
+  const g2 = fakeGitHub({ files: { "w.txt": "a\r\nb\r\n" } });
+  await X.makeExtraTools({ gh: g2.gh, sleep: async () => {} }).patch_text({ ...base, path: "w.txt", edits: [{ old: "a\nb", new: "A\r\nB" }] });
+  assert.equal(g2.fileAt("w.txt").toString(), "A\r\nB\r\n", "old with \\n still matches when only new spells CRLF");
+});
+
+// #114: a 404 names what is missing - the repository, the branch/tag/commit, or the path.
+test("explain404: repository, ref or path - whichever is missing", async () => {
+  const stub = (repoOk, refOk) => async (method, url) => {
+    if (/\/commits\//.test(url)) return { status: refOk ? 200 : 422, data: {} };
+    if (/^\/repos\/[^/]+\/[^/]+$/.test(url)) return { status: repoOk ? 200 : 404, data: {} };
+    throw new Error("unexpected " + url);
+  };
+  const e404 = Object.assign(new Error("GitHub API 404: Not Found"), { status: 404 });
+  assert.match((await A.explain404(stub(false, true), "o", "r", "b", "p.txt", e404)).message, /^repository o\/r not found \(or the token cannot see it\)$/);
+  assert.match((await A.explain404(stub(true, false), "o", "r", "nope", "p.txt", e404)).message, /^branch, tag or commit "nope" not found in o\/r$/);
+  assert.match((await A.explain404(stub(true, true), "o", "r", "b", "p.txt", e404)).message, /^p\.txt not found at b in o\/r$/);
+  assert.match((await A.explain404(stub(true, true), "o", "r", undefined, "p.txt", e404)).message, /^p\.txt not found at the default branch in o\/r$/);
+  assert.equal(await A.explain404(stub(true, true), "o", "r", "b", null, e404), e404, "nothing more to say: original error");
+  const e500 = Object.assign(new Error("boom"), { status: 500 });
+  assert.equal(await A.explain404(stub(false, false), "o", "r", "b", "p", e500), e500, "only 404s are explained");
+  const urls = [];
+  const rec = async (m, url) => { urls.push(url); return /\/commits\//.test(url) ? { status: 200, data: {} } : { status: 200, data: {} }; };
+  await A.explain404(rec, "o", "r", "probe/daily-1205", "p.txt", e404);
+  assert.ok(urls.includes("/repos/o/r/commits/probe/daily-1205"), "a branch with / is asked as-is (GitHub refuses %2F)");
+  const broken = async () => { throw new Error("network"); };
+  assert.equal(await A.explain404(broken, "o", "r", "b", "p", e404), e404, "a failing lookup keeps the original error");
+});
+
+test("read_file_any_size and list_files name the missing ref / path", async () => {
+  const gh = async (method, url, _b, opts = {}) => {
+    if (/\/commits\/main$/.test(url)) return { status: 200, data: {} };
+    if (/\/commits\//.test(url)) return { status: 422, data: {} };
+    if (/^\/repos\/[^/]+\/[^/]+$/.test(url)) return { status: 200, data: { default_branch: "main" } };
+    if (/\/contents(\/|\?)/.test(url) && (opts.allow || []).includes(404)) return { status: 404, data: null };
+    const e = new Error("GitHub API 404: Not Found"); e.status = 404; throw e;
+  };
+  const t = A.makeTools({ gh });
+  await assert.rejects(t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "d/missing.txt", ref: "main" }), /^Error: d\/missing\.txt not found at main in /);
+  await assert.rejects(t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "d/missing.txt", ref: "mian" }), /branch, tag or commit "mian" not found/);
+  const L = await import("../list-files.mjs");
+  await assert.rejects(L.makeListFiles({ gh })({ owner: base.owner, repo: base.repo, ref: "mian" }), /branch, tag or commit "mian" not found/);
+});

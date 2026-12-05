@@ -4,7 +4,7 @@
 //  - folders are resolved level by level (one small tree per level), then only that sub-tree is listed. Fixes TODO #88:
 //    `recursive:false` said "not found" for any folder below the top level; and a big repo's full recursive tree is no
 //    longer fetched just to list one folder (GitHub truncates recursive trees over 100,000 entries / 7 MB).
-import { checkRepo, checkReadPath, mimeOf } from "./aggregator.mjs";
+import { checkRepo, checkReadPath, mimeOf, explain404 } from "./aggregator.mjs";
 
 export const LIST_FILES_TOOL = {
   name: "list_files",
@@ -48,6 +48,10 @@ export function makeListFiles({ gh }) {
 
   return async function list_files(a) {
     checkRepo(a.owner, a.repo);
+    try { return await listFiles(a); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, null, e); }
+  };
+
+  async function listFiles(a) {
     const prefix = String(a.path || "").replace(/^\/+|\/+$/g, "");
     if (prefix) checkReadPath(prefix);
     const limit = Math.min(2000, Math.max(1, toInt(a.limit, 500) || 500));

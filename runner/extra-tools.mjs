@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 
 const MAX_INLINE = 200000;
@@ -213,7 +213,9 @@ export const EXTRA_TOOLS = [
     description:
       "Edit a text file in place on the server side: each edit replaces an exact string (old) with new. By default old " +
       "must occur exactly once; set count to the exact number expected, or 0 for every occurrence (at least one). All " +
-      "edits land in one commit or none. Only the edits travel through you, not the file. " + DRY_RUN_DOC,
+      "edits land in one commit or none. Only the edits travel through you, not the file. In a file whose line breaks are " +
+      "all CRLF, line breaks in old and new are matched and written as CRLF (the edit report says line_endings: crlf), unless " +
+      "old contains a carriage return: then old and new are used exactly as given (e.g. to convert CRLF to LF). " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
@@ -628,15 +630,20 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; use write_binary`);
           before = old.length;
           let s = old.toString("utf8");
+          const eol = eolOf(old);
           report = [];
-          a.edits.forEach((e, i) => {
+          a.edits.forEach((e0, i) => {
+            // old with a \r in it = the caller handles line endings (e.g. CRLF -> LF): old and new used exactly as given.
+            const raw = /\r/.test(e0.old);
+            const e = raw ? e0 : { ...e0, old: toEol(e0.old, eol), new: toEol(e0.new, eol) };
+            const conv = e.old !== e0.old || e.new !== e0.new;
             const found = s.split(e.old).length - 1;
             const want = e.count === undefined || e.count === null ? 1 : Number(e.count);
             if (want === 0 ? found < 1 : found !== want) {
               throw new Error(`edit ${i + 1}: old text found ${found} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
             }
             s = s.split(e.old).join(e.new);
-            report.push({ edit: i + 1, replaced: found });
+            report.push({ edit: i + 1, replaced: found, ...(conv ? { line_endings: "crlf" } : {}) });
           });
           const bytes = Buffer.from(s, "utf8");
           if (bytes.equals(old)) throw new Error("the edits change nothing; nothing written");
