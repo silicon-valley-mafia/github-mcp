@@ -39,7 +39,7 @@ the public run logs.
 
 ## 4. Deploy
 
-Actions -> **"custom GitHub MCP - test and deploy Worker"** -> Run workflow. It runs the tests, creates the KV
+Actions -> **"ops: test + deploy Worker"** -> Run workflow. It runs the tests, creates the KV
 namespace `custom-github-mcp-state`, deploys the Worker and uploads its secrets. It also runs by itself on every push to
 `worker/`, `runner/` or `scripts/`.
 
@@ -50,7 +50,7 @@ namespace `custom-github-mcp-state`, deploys the Worker and uploads its secrets.
 
 ## 6. Check it end to end (optional)
 
-Actions -> **"custom GitHub MCP - end-to-end test"** -> Run workflow. It acts as a real client: wakes the runner,
+Actions -> **"dev: test - end-to-end"** -> Run workflow. It acts as a real client: wakes the runner,
 writes and reads binary files on branch `e2e-test` only, checks the guards and a hosted-only tool. The result is in the
 run summary (and in `e2e/result.json` on branch `e2e-test`). Expect `"result": "PASS"`.
 
