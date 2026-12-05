@@ -33,8 +33,8 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | The app gets `invalid_request` "PKCE ... S256 is required" | the app did not send PKCE (S256) | Use a current version of the app; PKCE is required by OAuth 2.1. |
 | The app gets `invalid_target` | it asked for another resource than `<worker>/mcp` | Give the app the exact address ending in `/mcp`. |
 | Signed in, reads work, writes answer `PERMISSION_DENIED (tier_too_low ...)` | every new sign-in is read-only | Admin page → the connection `OAuth: <app>` → raise its level, if you want that app to write. |
-| The app could write before, now it is read-only again | it **reconnected** (connector removed/re-added, "disconnect", 30 days unused, or `RUNNER_KEY` changed) - a new sign-in starts read-only ([AUTH.md](AUTH.md#sessions-reconnects-and-permissions)) | Admin page → the new `OAuth: <app>` row → yellow **Reconnected?** box → **Restore these permissions** (check the site it shows first). New chats, runner restarts and deploys never cause this. |
-| The app asks to sign in again | refresh token unused for 30 days; the connection was switched off or revoked; `OAUTH` was turned off; `RUNNER_KEY` changed | Sign in again (approve with the master password). |
+| The app could write before, now it is read-only again | it **reconnected** (connector removed/re-added, "disconnect", unused past its idle limit (30 days unless changed), or `RUNNER_KEY` changed) - a new sign-in starts read-only ([AUTH.md](AUTH.md#sessions-reconnects-and-permissions)) | Admin page → the new `OAuth: <app>` row → yellow **Reconnected?** box → **Restore these permissions** (check the site it shows first). New chats, runner restarts and deploys never cause this. |
+| The app asks to sign in again | refresh token unused for the connection's idle limit (30 days unless changed); the connection was switched off or revoked; `OAUTH` was turned off; `RUNNER_KEY` changed | Sign in again (approve with the master password). To stop it happening for an app you use rarely: admin page → its `OAuth: <app>` row → *sign-in idle limit* → more days, or **off**. |
 
 ## Waking up
 
