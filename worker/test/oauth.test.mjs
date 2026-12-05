@@ -328,6 +328,23 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
     assert.equal((await consent(env, ctx, DOC)).status, 400, "redirect_uri must be listed in the document");
     assert.equal((await consent(env, ctx, "https://app.example/")).status, 400, "URL client_id needs a path");
     assert.equal((await consent(env, ctx, "http://app.example/c.json")).status, 400, "https only");
+    // ChatGPT's real document (2026-12-05): prefers private_key_jwt but also lists none -> negotiate none, not refuse.
+    _resetOAuth();
+    doc = { client_id: DOC, client_name: "ChatGPT", redirect_uris: [CB], token_endpoint_auth_method: "private_key_jwt",
+      token_endpoint_auth_methods_supported: ["none", "private_key_jwt"], jwks_uri: "https://app.example/oauth/jwks.json" };
+    const neg = await consent(env, ctx, DOC);
+    assert.equal(neg.status, 200, "none is in the client's list: accepted");
+    const code2 = new URL((await approve(env, ctx, reqOf(await neg.text()))).headers.get("location")).searchParams.get("code");
+    const t2 = await call(env, ctx, "/oauth/token", form({ grant_type: "authorization_code", code: code2, redirect_uri: CB, client_id: DOC, code_verifier: VERIFIER }));
+    assert.equal(t2.status, 200, "token exchange as a public client (none + PKCE)");
+    _resetOAuth();
+    doc = { ...doc, token_endpoint_auth_methods_supported: ["private_key_jwt"] };
+    const only = await consent(env, ctx, DOC);
+    assert.equal(only.status, 400, "none not in the list: refused");
+    assert.match(await only.text(), /private_key_jwt is not supported/);
+    _resetOAuth();
+    doc = { client_id: DOC, client_name: "Old", redirect_uris: [CB], token_endpoint_auth_method: "client_secret_basic" };
+    assert.equal((await consent(env, ctx, DOC)).status, 400, "no plural field: the singular stays binding");
     redirectTo = "https://evil.example/doc.json"; _resetOAuth();
     const red = await consent(env, ctx, DOC);
     assert.equal(red.status, 400, "a redirecting metadata document is refused");
