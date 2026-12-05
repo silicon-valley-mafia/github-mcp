@@ -77,6 +77,40 @@ test("repo list: only the listed repositories (wildcards), every repository of t
   assert.equal(workflowsAllowedFor(p, "git_push", {}), false, "no repository named: never");
 });
 
+test("parse: inclusions and exclusions, 'on' inside a list, contradictions refused", () => {
+  assert.deepEqual(parseWorkflowWrites("on, !me/prod"), ["!me/prod"]);
+  assert.deepEqual(parseWorkflowWrites("*/*, -me/prod"), ["!me/prod"], "- works like !");
+  assert.deepEqual(parseWorkflowWrites("me/*, !me/prod, !me/infra-*"), ["me/*", "!me/prod", "!me/infra-*"]);
+  assert.deepEqual(parseWorkflowWrites(["!me/prod"]), ["!me/prod"], "exclusions only = every repository except");
+  assert.equal(parseWorkflowWrites("on, me/app"), undefined, "on + an inclusion is contradictory");
+  assert.equal(parseWorkflowWrites("!me/../x"), undefined);
+  assert.equal(parseWorkflowWrites("!"), undefined);
+  assert.deepEqual(normalizeProfile({ workflow_writes: "on, !me/prod" }).workflow_writes, ["!me/prod"]);
+});
+
+test("exclusive: 'on, !me/prod' = everything except the excluded repositories", () => {
+  const p = prof({ workflow_writes: "on, !me/prod, !other/*" });
+  assert.equal(checkCall(p, "create_or_update_file", wf).workflows, true);
+  assert.equal(checkCall(p, "create_or_update_file", { ...wf, owner: "x", repo: "y" }).workflows, true);
+  let v = checkCall(p, "create_or_update_file", { ...wf, repo: "prod" });
+  assert.equal(v.code, "workflow_not_allowed");
+  assert.match(v.reason, /workflow writes: every repository except me\/prod, other\/\*/);
+  assert.equal(checkCall(p, "create_or_update_file", { ...wf, owner: "Other", repo: "Z" }).code, "workflow_not_allowed", "case-insensitive");
+  assert.equal(workflowsAllowedFor(p, "git_push", { owner: "me", repo: "prod" }), false);
+  assert.equal(workflowsAllowedFor(p, "git_push", { owner: "me", repo: "app" }), true);
+  // a copy whose source is excluded is refused too (every repository of the call counts)
+  assert.equal(checkCall(p, "copy_path", { owner: "me", repo: "app", source_owner: "me", source_repo: "prod", branch: "main", message: "m", items: [{ from: "a", to: ".github/workflows/a.yml" }] }).code, "workflow_not_allowed");
+});
+
+test("inclusive + exclusive: 'me/*, !me/prod' - an exclusion always wins", () => {
+  const p = prof({ workflow_writes: "me/*, !me/prod" });
+  assert.equal(checkCall(p, "create_or_update_file", wf).workflows, true);
+  const v = checkCall(p, "create_or_update_file", { ...wf, repo: "prod" });
+  assert.equal(v.code, "workflow_not_allowed");
+  assert.match(v.reason, /only in me\/\* except me\/prod/);
+  assert.equal(checkCall(p, "create_or_update_file", { ...wf, owner: "you" }).code, "workflow_not_allowed", "not included");
+});
+
 test("workflowPathsOf: names only the workflow paths a call writes", () => {
   assert.deepEqual(workflowPathsOf("push_files", { files: [{ path: "a" }, { path: ".github/workflows/b.yml" }] }), [".github/workflows/b.yml"]);
   assert.deepEqual(workflowPathsOf("github_api", { method: "PUT", path: "/repos/me/app/contents/.github/workflows/b.yml" }), [".github/workflows/b.yml"]);
