@@ -79,7 +79,8 @@ fresh hostname with DNS over HTTPS; pass `--http-host-header 127.0.0.1:<port>` o
 ## Workflows
 
 The Actions list sorts by name, so the prefix groups them. **admin** and **ops** are what you use; **dev** is only
-needed while changing the server. The MCP server never writes `.github/workflows` (all write tools refuse it).
+needed while changing the server. Connections can't write `.github/workflows` unless the owner turns workflow writes
+on for them (admin page; [PERMISSIONS.md](PERMISSIONS.md)).
 
 | Name | File | When it runs |
 |---|---|---|
