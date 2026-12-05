@@ -102,6 +102,27 @@ const num = (description) => ({ type: "integer", description });
 const bool = (description) => ({ type: "boolean", description });
 const OWNER = str("Repository owner (user or organization), e.g. octocat");
 const REPO = str("Repository name");
+const MAX_PATCH_FILES = 20;
+const MAX_PATCH_EDITS = 200;
+const EDITS_SCHEMA = {
+  type: "array", minItems: 1, maxItems: 50,
+  items: S({
+    old: str("Exact text to replace"),
+    regex: str("JavaScript regular expression to replace (new may use $1, $<name>, $&)"),
+    flags: str("regex flags: any of i m s u (g is implied)"),
+    after: str("Exact anchor text: insert new right after it"),
+    before: str("Exact anchor text: insert new right before it"),
+    between: { type: "array", minItems: 2, maxItems: 2, items: { type: "string" }, description: "[start, end] anchors: replace the text between them (end = first one after start)" },
+    inclusive: bool("between only: also replace the two anchors"),
+    lines: str("Whole lines to replace, 1-based inclusive: \"7\" or \"120-140\" (file before this call; 7 or [120, 140] also work)"),
+    expect: str("lines only: the text those lines must hold now (no edit if they differ)"),
+    at_line: num("Insert new as whole line(s) before this line (last line + 1 = append)"),
+    new: str("Replacement / inserted text"),
+    count: num("old / regex / after / before: expected occurrences (default 1; 0 = all)"),
+    nth: num("old / regex / after / before / between: only this occurrence (1 = first, -1 = last); instead of count"),
+    ignore_whitespace: bool("old / after / before / between: whitespace runs match any whitespace (ends trimmed)"),
+  }, ["new"]),
+};
 
 export const EXTRA_TOOLS = [
   {
@@ -212,37 +233,34 @@ export const EXTRA_TOOLS = [
   {
     name: "patch_text",
     description:
-      "Edit a text file in place on the server side; only the edits travel through you, not the file. Each edit names " +
+      "Edit text files in place on the server side; only the edits travel through you, not the file. Each edit names " +
       "exactly ONE target: old (exact text to replace), regex (JavaScript regex, flags i/m/s/u, new may use $1 / " +
-      "$<name> / $&), after or before (exact anchor; new is inserted next to it, the anchor stays), lines (\"120-140\": " +
-      "replace whole lines, new \"\" deletes them; add expect = the text those lines must hold now, so a stale line number " +
-      "fails instead of editing the wrong place) or at_line (insert new as whole line(s) before line N; last line + 1 " +
-      "appends). old / regex / after / before must match exactly once unless count is set (0 = every occurrence). Line " +
-      "edits refer to the file BEFORE the call, may not overlap, and are applied first; the other edits then run in order. " +
-      "All edits land in one commit or none. The reply shows where each edit landed (line numbers + 2 lines of context); " +
-      "a target that is not found names the closest line (e.g. whitespace / indentation differences). In a file whose " +
-      "line breaks are all CRLF, line breaks in the edit texts are matched and written as CRLF (line_endings: crlf), " +
-      "unless the target text contains a carriage return: then it is used exactly as given (e.g. to convert CRLF to LF). " + DRY_RUN_DOC,
+      "$<name> / $&), after or before (exact anchor; new is inserted next to it, the anchor stays), between ([start, end]: " +
+      "replace everything between two anchors - the end anchor is the first one after the start - without quoting the " +
+      "block; inclusive: true replaces the anchors too), lines (\"120-140\", 7 or [120, 140]: replace whole lines, new \"\" " +
+      "deletes them; add expect = the text those lines must hold now, so a stale line number fails instead of editing " +
+      "the wrong place) or at_line (insert new as whole line(s) before line N; last line + 1 appends). old / regex / " +
+      "after / before / between must match exactly once unless count is set (0 = every occurrence) or nth picks one " +
+      "(1 = first, 2 = second, -1 = last). ignore_whitespace: true (old / after / before / between) lets every run of " +
+      "spaces, tabs and line breaks in the text match any such run in the file (ends trimmed). Line edits refer to the " +
+      "file BEFORE the call, may not overlap, and are applied first; the other edits then run in order. Several files: " +
+      "pass files: [{path, edits}] instead of path + edits. All edits of all files land in one commit or none. The reply " +
+      "shows where each edit landed (line numbers + 2 lines of context); a target that is not found names the closest " +
+      "line (e.g. whitespace / indentation differences); an unknown field in an edit is refused. In a file whose line " +
+      "breaks are all CRLF, line breaks in the edit texts are matched and written as CRLF (line_endings: crlf), unless " +
+      "the target text contains a carriage return: then it is used exactly as given (e.g. to convert CRLF to LF). " +
+      "Tip: read_file_any_size with lines + numbered shows line numbers for lines edits. " + DRY_RUN_DOC,
     inputSchema: S({
-      owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
+      owner: OWNER, repo: REPO, path: str("File path (or use files for several files)"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
       ...DRY_RUN_PROPS,
-      edits: {
-        type: "array", minItems: 1, maxItems: 50,
-        items: S({
-          old: str("Exact text to replace"),
-          regex: str("JavaScript regular expression to replace (new may use $1, $<name>, $&)"),
-          flags: str("regex flags: any of i m s u (g is implied)"),
-          after: str("Exact anchor text: insert new right after it"),
-          before: str("Exact anchor text: insert new right before it"),
-          lines: str("Whole lines to replace, 1-based inclusive: \"7\" or \"120-140\" (file before this call)"),
-          expect: str("lines only: the text those lines must hold now (no edit if they differ)"),
-          at_line: num("Insert new as whole line(s) before this line (last line + 1 = append)"),
-          new: str("Replacement / inserted text"),
-          count: num("old / regex / after / before: expected occurrences (default 1; 0 = all)"),
-        }, ["new"]),
+      edits: EDITS_SCHEMA,
+      files: {
+        type: "array", minItems: 1, maxItems: MAX_PATCH_FILES,
+        description: `Several files in one commit (instead of path + edits): up to ${MAX_PATCH_FILES} files, ${MAX_PATCH_EDITS} edits in all`,
+        items: S({ path: str("File path"), edits: EDITS_SCHEMA, expected_blob_sha: str("Optional: refuse if this file's blob sha differs") }, ["path", "edits"]),
       },
-    }, ["owner", "repo", "path", "branch", "message", "edits"]),
+    }, ["owner", "repo", "branch", "message"]),
   },
   {
     name: "actions_cleanup",
@@ -624,32 +642,59 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     },
 
     async patch_text(a) {
-      checkRepo(a.owner, a.repo); checkWritePath(a.path);
-      if (!Array.isArray(a.edits) || !a.edits.length || a.edits.length > 50) throw new Error("edits must have 1 to 50 items");
-      a.edits.forEach((e, i) => editKind(e, i));
-      let report = [];
-      let before = 0;
+      checkRepo(a.owner, a.repo);
+      // one file (path + edits [+ expected_blob_sha]) or several (files: [{path, edits, expected_blob_sha}]) - one commit
+      const multi = a.files !== undefined && a.files !== null;
+      if (multi && (a.path !== undefined || a.edits !== undefined || a.expected_blob_sha !== undefined)) {
+        throw new Error("give path + edits (one file) or files (several), not both; nothing written");
+      }
+      if (!multi && (typeof a.path !== "string" || !a.path)) throw new Error("path is required (or files for several files)");
+      const targets = multi ? a.files : [{ path: a.path, edits: a.edits, expected_blob_sha: a.expected_blob_sha }];
+      if (!Array.isArray(targets) || !targets.length || targets.length > MAX_PATCH_FILES) throw new Error(`files must have 1 to ${MAX_PATCH_FILES} items`);
+      const seen = new Set();
+      let total = 0;
+      targets.forEach((t, n) => {
+        const at = multi ? `files[${n}]: ` : "";
+        if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error(`${at}must be an object {path, edits}`);
+        const extra = Object.keys(t).filter((k) => !["path", "edits", "expected_blob_sha"].includes(k));
+        if (extra.length) throw new Error(`${at}unknown field(s) ${extra.join(", ")}; a file takes path, edits, expected_blob_sha`);
+        if (typeof t.path !== "string" || !t.path) throw new Error(`${at}path must be a non-empty string`);
+        checkWritePath(t.path);
+        if (seen.has(t.path)) throw new Error(`${at}${t.path} given twice; put all its edits in one entry`);
+        seen.add(t.path);
+        if (!Array.isArray(t.edits) || !t.edits.length || t.edits.length > 50) throw new Error(`${at}edits must have 1 to 50 items`);
+        total += t.edits.length;
+        try { t.edits.forEach((e, i) => editKind(e, i)); } catch (e) { throw new Error(at + e.message); }
+      });
+      if (total > MAX_PATCH_EDITS) throw new Error(`${total} edits in all; at most ${MAX_PATCH_EDITS} per call`);
+      let results = [];
       const pa = planArgs(a);
       const once = () => commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
-          await checkWriteTargets(gh, a.owner, a.repo, a.branch, [a.path], head);
-          let old;
-          try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) {
-            if (e.status === 404) throw new Error(`${a.path} not found on ${a.branch}; nothing written`);
-            throw e;
+          await checkWriteTargets(gh, a.owner, a.repo, a.branch, targets.map((t) => t.path), head);
+          results = [];
+          const out = [];
+          for (const t of targets) {
+            const at = multi ? `${t.path}: ` : "";
+            let old;
+            try { old = await readRaw(gh, a.owner, a.repo, t.path, head); } catch (e) {
+              if (e.status === 404) throw new Error(`${t.path} not found on ${a.branch}; nothing written`);
+              throw e;
+            }
+            if (t.expected_blob_sha && gitBlobSha(old) !== t.expected_blob_sha) {
+              throw new Error(`${at}file changed: blob sha is ${gitBlobSha(old)}, not ${t.expected_blob_sha}; nothing written`);
+            }
+            if (!isUtf8Text(old)) throw new Error(`${t.path} is not UTF-8 text; use write_binary`);
+            // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
+            let r;
+            try { r = applyEdits(old.toString("utf8"), t.edits, eolOf(old)); } catch (e) { throw new Error(at + e.message); }
+            const bytes = Buffer.from(r.text, "utf8");
+            if (bytes.equals(old)) throw new Error(`${at}the edits change nothing; nothing written`);
+            results.push({ path: t.path, edits: r.report, before: old.length });
+            out.push({ path: t.path, bytes });
           }
-          if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
-            throw new Error(`file changed: blob sha is ${gitBlobSha(old)}, not ${a.expected_blob_sha}; nothing written`);
-          }
-          if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; use write_binary`);
-          before = old.length;
-          // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
-          const r = applyEdits(old.toString("utf8"), a.edits, eolOf(old));
-          report = r.report;
-          const bytes = Buffer.from(r.text, "utf8");
-          if (bytes.equals(old)) throw new Error("the edits change nothing; nothing written");
-          return [{ path: a.path, bytes }];
+          return out;
         },
       });
       // Live 2026-12-04 (e2e-tools 47308728197): patch_text right after the write that CREATED the file said "not found":
@@ -661,9 +706,17 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         await sleep(1500);
         r = await once();
       }
-      if (pa.dryRun) return { ...r, edits: report };
-      const f = r.files[a.path];
-      return { written: true, commit: r.commit, path: a.path, edits: report, bytes_before: before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256, attempts: r.attempts };
+      if (!multi) {
+        const [one] = results;
+        if (pa.dryRun) return { ...r, edits: one.edits };
+        const f = r.files[one.path];
+        return { written: true, commit: r.commit, path: one.path, edits: one.edits, bytes_before: one.before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256, attempts: r.attempts };
+      }
+      if (pa.dryRun) return { ...r, edits: Object.fromEntries(results.map((x) => [x.path, x.edits])) };
+      return {
+        written: true, commit: r.commit, attempts: r.attempts,
+        files: results.map((x) => { const f = r.files[x.path]; return { path: x.path, edits: x.edits, bytes_before: x.before, bytes_after: f.bytes, git_blob_sha: f.blob_sha, sha256: f.sha256 }; }),
+      };
     },
   };
 }

@@ -437,6 +437,7 @@ export async function sourceBytes(args, fetchImpl) {
 // ---------- custom tools ----------
 const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 const str = (description) => ({ type: "string", description });
+const bool = (description) => ({ type: "boolean", description });
 const num = (description) => ({ type: "integer", description });
 const OWNER = str("Repository owner (user or organization), e.g. octocat");
 const REPO = str("Repository name");
@@ -448,7 +449,9 @@ export const CUSTOM_TOOLS = [
       "Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob " +
       "sha, type and whether the bytes match GitHub's blob sha. Content is included only when the requested slice is " +
       "small (max_inline_bytes, default 30000): text as text, binary as base64. Use offset/length to read big files in " +
-      "slices, or as=\"none\" to get only the facts (e.g. to verify a checksum). as=\"link\" (or a slice too big to " +
+      "slices, or lines (\"120-160\", \"120-\" = to the end; reply gives lines.total) to read whole lines - add " +
+      "numbered: true for \"N<tab>line\" output, handy before a patch_text lines edit - or as=\"none\" to get only the " +
+      "facts (e.g. to verify a checksum). as=\"link\" (or a slice too big to " +
       "inline) adds a resource_link github://owner/repo/path?ref=&offset=&length= that MCP clients read with resources/read " +
       "(up to 200000 bytes per link) - the content then stays out of the conversation until needed. Such replies also " +
       "list read_calls: the exact read_file_any_size calls (max 8, parts of max_inline_bytes) that return the content " +
@@ -458,6 +461,8 @@ export const CUSTOM_TOOLS = [
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
       offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
+      lines: str("Instead of offset/length: whole lines, 1-based: \"120\", \"120-160\" or \"120-\" (to the end)"),
+      numbered: bool("With lines: prefix every line with its number and a tab (for patch_text lines edits)"),
       max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
       as: { type: "string", enum: ["auto", "text", "base64", "none", "link", "image"], description: "auto (default): text if UTF-8, else base64; none: facts only; link: facts + a resource_link instead of the content; image: an MCP image item (PNG/JPEG/GIF/WebP, whole file, max 1 MiB)" },
     }, ["owner", "repo", "path"]),
@@ -590,6 +595,26 @@ export function imageMime(buf) {
   return null;
 }
 
+// Whole lines "N", "N-M", "N-" (to the end), N or [N, M] of a file -> byte offset/length (line breaks included).
+// An end past the last line is cut to it (a read, not an edit); a start past it is an error.
+export function lineRange(buf, v) {
+  if (Array.isArray(v) && (v.length === 1 || v.length === 2) && v.every((x) => /^\s*\d+\s*$/.test(String(x)))) v = v.map(String).join("-");
+  const m = /^\s*(\d+)\s*(?:-\s*(\d*)\s*)?$/.exec(typeof v === "number" || typeof v === "string" ? String(v) : "");
+  if (!m) throw new Error(`lines must be "N", "N-M", "N-" (to the end), N or [N, M] (1-based), got ${JSON.stringify(v)}`);
+  const starts = [0];
+  for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, i + 1)) starts.push(i + 1);
+  if (starts[starts.length - 1] === buf.length) starts.pop(); // no empty "line" after a final break
+  const total = starts.length;
+  const from = Number(m[1]);
+  const want = m[2] === undefined ? from : m[2] === "" ? total : Number(m[2]);
+  if (from < 1 || want < from) throw new Error(`lines ${from}-${want}: give 1-based lines with start <= end`);
+  if (from > total) throw new Error(`lines start at ${from} but the file has ${total} line(s)`);
+  const to = Math.min(want, total);
+  const offset = starts[from - 1];
+  const stop = to < total ? starts[to] : buf.length;
+  return { from, to, total, offset, length: stop - offset };
+}
+
 export function makeTools({ gh, fetchImpl = fetch }) {
   return {
     async read_file_any_size(a) {
@@ -597,8 +622,12 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const ghSha = await githubBlobSha(gh, a.owner, a.repo, a.path, a.ref);
       let buf;
       try { buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, a.path, e); }
-      const offset = Math.max(0, Number(a.offset) || 0);
-      const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
+      // lines (TODO #118 round 2): read whole lines by number - the partner of patch_text's lines edits
+      const lr = a.lines === undefined || a.lines === null ? null : lineRange(buf, a.lines);
+      if (lr && (a.offset !== undefined || a.length !== undefined)) throw new Error("give lines or offset/length, not both");
+      if (a.numbered !== undefined && !lr) throw new Error("numbered only with lines");
+      const offset = lr ? lr.offset : Math.max(0, Number(a.offset) || 0);
+      const end = lr ? lr.offset + lr.length : a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
       const slice = buf.subarray(Math.min(offset, buf.length), end);
       const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
       const out = {
@@ -606,6 +635,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         github_blob_sha: ghSha, matches_github: ghSha ? ghSha === gitBlobSha(buf) : null,
         mime: mimeOf(a.path), is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))), over_1mib: buf.length > 1048576,
         slice: { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) },
+        ...(lr ? { lines: { from: lr.from, to: lr.to, total: lr.total } } : {}),
       };
       const as = a.as || "auto";
       const link = () => fileLink({ owner: a.owner, repo: a.repo, path: a.path, ref: a.ref, offset: out.slice.offset, length: slice.length, mime: out.mime, size: buf.length });
@@ -642,6 +672,12 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         out.content_note = "slice is not valid UTF-8 text (it may cut a character, or the file is binary); use as=base64";
       } else {
         out.text = slice.toString("utf8");
+        if (lr && a.numbered === true) {
+          // "N<TAB>line" per line (like cat -n); the prefixes are not part of the file, so slice.sha256 is of the raw text
+          const body = out.text.endsWith("\n") ? out.text.slice(0, -1) : out.text;
+          out.text = body === "" && lr.length === 0 ? "" : body.split("\n").map((l, k) => `${lr.from + k}\t${l}`).join("\n");
+          out.numbered = true;
+        }
       }
       return out;
     },

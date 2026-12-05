@@ -685,6 +685,72 @@ test("patch_text #118: line range + regex + insert in ONE commit; a failing edit
   assert.equal(g.fileAt("s.md").toString(), before, "nothing written");
 });
 
+test("patch_text files[]: several files, one commit; any failure writes nothing; arguments checked up front", async () => {
+  const X = await import("../extra-tools.mjs");
+  const g = fakeGitHub({ files: { "a.md": "<!-- s -->\nold\n<!-- e -->\n", "b.txt": "x\nx\nx\n", "c.txt": "keep\n" } });
+  const x = X.makeExtraTools({ gh: g.gh, sleep: async () => {} });
+  const head0 = g.refs.main;
+  const r = await x.patch_text({ ...base, files: [
+    { path: "a.md", edits: [{ between: ["<!-- s -->\n", "<!-- e -->"], new: "new\n" }] },
+    { path: "b.txt", edits: [{ old: "x", new: "Y", nth: -1 }, { lines: [1], new: "first" }] },
+  ] });
+  assert.equal(g.fileAt("a.md").toString(), "<!-- s -->\nnew\n<!-- e -->\n");
+  assert.equal(g.fileAt("b.txt").toString(), "first\nx\nY\n");
+  assert.equal(r.written, true);
+  assert.deepEqual(r.files.map((f) => [f.path, f.edits.length]), [["a.md", 1], ["b.txt", 2]]);
+  assert.equal(r.files[1].git_blob_sha, A.gitBlobSha(g.fileAt("b.txt")));
+  assert.notEqual(g.refs.main, head0);
+  const one = g.refs.main;
+  // second file fails -> first file not written either; the error names the file
+  await assert.rejects(x.patch_text({ ...base, files: [
+    { path: "c.txt", edits: [{ old: "keep", new: "changed" }] },
+    { path: "b.txt", edits: [{ old: "nope", new: "z" }] },
+  ] }), /^Error: b\.txt: edit 1: old text found 0 time/);
+  assert.equal(g.refs.main, one, "nothing written");
+  assert.equal(g.fileAt("c.txt").toString(), "keep\n");
+  await assert.rejects(x.patch_text({ ...base, files: [{ path: "b.txt", edits: [{ old: "x", new: "1", nth: 1 }] }, { path: "b.txt", edits: [{ old: "x", new: "2", nth: 1 }] }] }), /b\.txt given twice/);
+  await assert.rejects(x.patch_text({ ...base, path: "b.txt", files: [{ path: "c.txt", edits: [{ old: "k", new: "K" }] }] }), /not both/);
+  await assert.rejects(x.patch_text({ ...base, files: [{ path: "c.txt", edits: [{ old: "k", new: "K" }], branch: "x" }] }), /files\[0\]: unknown field\(s\) branch/);
+  await assert.rejects(x.patch_text({ ...base, files: [{ path: "c.txt", edits: [{ old: "k", nw: "K" }] }] }), /files\[0\]: edit 1: unknown field\(s\) nw/);
+  await assert.rejects(x.patch_text({ ...base, files: [{ path: ".github/workflows/w.yml", edits: [{ old: "k", new: "K" }] }] }), /refused|workflow/);
+  await assert.rejects(x.patch_text({ ...base, edits: [{ old: "k", new: "K" }] }), /path is required/);
+  await assert.rejects(x.patch_text({ ...base, files: [] }), /files must have 1 to 20 items/);
+  const many = Array.from({ length: 5 }, (_, n) => ({ path: `f${n}.txt`, edits: Array.from({ length: 41 }, () => ({ old: "a", new: "b" })) }));
+  await assert.rejects(x.patch_text({ ...base, files: many }), /205 edits in all; at most 200/);
+  // dry run: per-file reports, nothing written
+  const d = await x.patch_text({ ...base, dry_run: true, files: [{ path: "c.txt", edits: [{ old: "keep", new: "kept" }] }] });
+  assert.deepEqual(Object.keys(d.edits), ["c.txt"]);
+  assert.equal(g.fileAt("c.txt").toString(), "keep\n");
+});
+
+test("lineRange + read_file_any_size lines / numbered", async () => {
+  const B = Buffer.from("one\ntwo\nthree\nfour\n");
+  assert.deepEqual(A.lineRange(B, "2-3"), { from: 2, to: 3, total: 4, offset: 4, length: 10 });
+  assert.deepEqual(A.lineRange(B, 4), { from: 4, to: 4, total: 4, offset: 14, length: 5 });
+  assert.deepEqual(A.lineRange(B, "3-"), { from: 3, to: 4, total: 4, offset: 8, length: 11 });
+  assert.deepEqual(A.lineRange(B, [2, 99]), { from: 2, to: 4, total: 4, offset: 4, length: 15 }, "end cut to the last line");
+  assert.deepEqual(A.lineRange(Buffer.from("a\nb"), "2"), { from: 2, to: 2, total: 2, offset: 2, length: 1 }, "last line without a break");
+  assert.throws(() => A.lineRange(B, "5"), /lines start at 5 but the file has 4 line\(s\)/);
+  assert.throws(() => A.lineRange(B, "3-2"), /start <= end/);
+  assert.throws(() => A.lineRange(B, "0"), /start <= end/);
+  assert.throws(() => A.lineRange(B, "x"), /lines must be/);
+  const g = fakeGitHub({ files: { "f.txt": "one\ntwo\nthree\nfour\n" } });
+  const t = A.makeTools({ gh: g.gh });
+  const q = { owner: base.owner, repo: base.repo, path: "f.txt", ref: "main" };
+  let r = await t.read_file_any_size({ ...q, lines: "2-3" });
+  assert.equal(r.text, "two\nthree\n");
+  assert.deepEqual(r.lines, { from: 2, to: 3, total: 4 });
+  assert.deepEqual(r.slice.offset, 4);
+  r = await t.read_file_any_size({ ...q, lines: "3-", numbered: true });
+  assert.equal(r.text, "3\tthree\n4\tfour");
+  assert.equal(r.numbered, true);
+  assert.equal(r.slice.sha256, A.sha256(Buffer.from("three\nfour\n")), "sha of the raw lines, not the numbered text");
+  r = await t.read_file_any_size({ ...q, lines: "2", numbered: false });
+  assert.equal(r.text, "two\n");
+  await assert.rejects(t.read_file_any_size({ ...q, lines: "2", offset: 0 }), /lines or offset\/length, not both/);
+  await assert.rejects(t.read_file_any_size({ ...q, numbered: true }), /numbered only with lines/);
+});
+
 // #114: a 404 names what is missing - the repository, the branch/tag/commit, or the path.
 test("explain404: repository, ref or path - whichever is missing", async () => {
   const stub = (repoOk, refOk) => async (method, url) => {
