@@ -33,7 +33,7 @@ Cloudflare Worker "github-mcp" (worker/src/index.js, free plan, KV namespace cus
    |  initialize / ping / tools/list: answered here (tool list cached from the last runner)
    |  tools/call: runner registered? yes -> forward with X-Runner-Key; no / dead -> start it, answer "starting"
    v  (Quick Tunnel, random https://<name>.trycloudflare.com, never shown in logs)
-GitHub Actions job "custom GitHub MCP - runner" (runner.yml + runner/run.sh)
+GitHub Actions job "ops: runner (started by the Worker)" (runner.yml + runner/run.sh)
    - runner/aggregator.mjs on 127.0.0.1:8090 (checks X-Runner-Key):
        our tools (GitHub REST API)
        + forwards to the official github-mcp-server (http mode, 127.0.0.1:8082, all toolsets)
@@ -74,9 +74,28 @@ fresh hostname with DNS over HTTPS; pass `--http-host-header 127.0.0.1:<port>` o
 | `runner/run.sh` | runner job: downloads, servers, tunnel, self-test, register, watchdog |
 | `runner/e2e.sh` | end-to-end test as a real client through the public address (writes only to branch `e2e-test`) |
 | `scripts/worker-url.sh` | works out the Worker address from Cloudflare |
-| `.github/workflows/deploy.yml` | tests + deploy Worker + upload Worker secrets |
-| `.github/workflows/runner.yml` | the on-demand runner |
-| `.github/workflows/e2e.yml` | end-to-end test (by hand or `repository_dispatch` type `e2e`) |
+| `.github/workflows/` | workflows, named by category (below) |
+
+## Workflows
+
+The Actions list sorts by name, so the prefix groups them. **admin** and **ops** are what you use; **dev** is only
+needed while changing the server. The MCP server never writes `.github/workflows` (all write tools refuse it).
+
+| Name | File | When it runs |
+|---|---|---|
+| admin: turn admin page ON | `admin-enable.yml` | by hand |
+| admin: turn admin page OFF | `admin-disable.yml` | by hand; by the Worker when the page's auto-off timer ends |
+| ops: runner (started by the Worker) | `runner.yml` | by the Worker on the first call; ends after 15 idle min |
+| ops: test + deploy Worker | `deploy.yml` | push to `main` (worker/), by hand |
+| ops: apply Worker settings | `worker-settings.yml` | by hand after changing a Worker variable; by the admin page |
+| ops: profiles snapshot | `profiles-snapshot.yml` | by the Worker after every admin-page save |
+| ops: Actions housekeeping | `housekeeping.yml` | weekly + by hand |
+| ops: token expiry reminder | `token-expiry.yml` | Mondays 03:30 UTC + by hand |
+| setup: private repo pointers (one-time) | `repo-pointers.yml` | once, by hand |
+| dev: test - end-to-end / tool matrix / protocol / write safety / OAuth sign-in / git sessions / gh CLI / upload load / runner layout | `e2e*.yml` | by hand (live, through the deployed Worker) |
+| dev: test - local mode (Linux / macOS / Windows) | `local-mode.yml` | PRs + push (runner/, worker/) |
+| dev: test - container image | `container.yml` | PRs + push (Dockerfile, runner/, worker/src/) |
+| dev: probe - named tunnel feasibility / Workers VPC end to end | `tunnel-probe.yml`, `vpc-probe.yml` | by hand (one-off checks, kept for diagnosis) |
 
 ## Known limits
 
