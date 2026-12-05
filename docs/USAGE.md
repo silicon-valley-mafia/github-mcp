@@ -207,6 +207,8 @@ Use it when a write might be repeated, above all after a timeout, where you cann
 
 All of these mean **nothing was read or changed**.
 
+**Branch moved under an official write (retried automatically).** Even one at a time, GitHub can still serve the old branch head for a moment right after a write. The official `push_files`, `create_or_update_file` and `delete_file` then fail with "not a fast forward" (seen live: 1 of 18 back-to-back writes). A refused ref update changes nothing, so the runner repeats such a call with a fresh read, up to 4 tries in total (waits 0.5 / 1.5 / 3 s; environment variable `REF_RETRY_TRIES`, 1-6, 1 = off); any other error is returned at once. Our own write tools already did this (`"attempts"` in their reply). Counters: `server_info` → `ref_retry`.
+
 **One writer per branch (on by default).** When several agents write to the same branch at the same time, the runner lets one write through and holds the others until it finishes (in arrival order, at most `QUEUE_MAX_WAIT_MS`, default 60 s). Reads, writes to other branches and writes that name no branch (issues, uploads, gists) never wait. Turn it off with the repository variable `BRANCH_LOCK=off` (then restart the runner). `QUEUE=on` always includes it. It covers one runner: in the split layout, or during the short hand-over overlap, two runners lock independently.
 
 ## When a call runs too long or ends unclearly (Worker 0.5.1 / runner 0.8.1)
