@@ -7,6 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
+import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
@@ -295,6 +296,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     wiki: { ...wikiT.stats(), sessions_open: wikiG.stats().open },
     undo_commit: undoT.stats(),
     strict_args: { ...argStats },
+    ref_retry: { tries: refRetryTries(), ...refRetryStats },
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
