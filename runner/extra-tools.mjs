@@ -574,10 +574,20 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (a.action === "list") return { parent: n, sub_issues: await list() };
       const so = a.sub_owner || a.owner; const sr = a.sub_repo || a.repo;
       const id = await issueId(gh, so, sr, a.sub_issue_number);
+      // GitHub sometimes answers 5xx on add/remove (seen right after a remove + re-add, e2e 47471004934), and
+      // may or may not have applied it. On 5xx: wait, look at the list, and send once more only if not applied.
+      const settle = async (send, wanted) => {
+        try { await send(); } catch (e) {
+          if (!(e.status >= 500)) throw e;
+          await sleep(1500);
+          if ((await list()).some((s) => s.id === id) === wanted) return;
+          await send();
+        }
+      };
       if (a.action === "add") {
-        await gh("POST", `${base}/sub_issues`, { sub_issue_id: id, ...(a.replace_parent ? { replace_parent: true } : {}) });
+        await settle(() => gh("POST", `${base}/sub_issues`, { sub_issue_id: id, ...(a.replace_parent ? { replace_parent: true } : {}) }), true);
       } else if (a.action === "remove") {
-        await gh("DELETE", `${base}/sub_issue`, { sub_issue_id: id });
+        await settle(() => gh("DELETE", `${base}/sub_issue`, { sub_issue_id: id }), false);
       } else if (a.action === "reprioritize") {
         const body = { sub_issue_id: id };
         if (a.after_number) body.after_id = await issueId(gh, so, sr, a.after_number);
