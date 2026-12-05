@@ -58,7 +58,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | `PERMISSION_DENIED (<code>, connection <id>)` | this key's profile forbids it; the message names the setting | Change it on the admin page or in `PROFILES_CONFIG` ([OWNER-SETUP.md](OWNER-SETUP.md) section 5). New keys start `read-only`. |
 | `RATE_LIMITED` | the connection's calls-per-minute limit | Wait ~60 s, or raise the limit. |
 | `owner "x" is not allowed (ALLOWED_OWNERS: ...)` | this repo's own tools only touch listed owners | Add the owner to the variable `ALLOWED_OWNERS`; the next runner start uses it. |
-| `... workflow files are off limits` | writes to `.github/workflows/` are refused by design | Change workflow files yourself, outside this server. |
+| `PERMISSION_DENIED (workflow_not_allowed ...)` or `... workflow files are off limits for this connection` | writes to `.github/workflows/` are off for this connection (the default) | Admin page → the connection → *workflows* → `on`, or list the repositories (`owner/repo`). The token also needs Workflows RW. Local mode always refuses. |
 | GitHub `403 Resource not accessible by personal access token` | `MCP_GH_PAT` lacks that permission (or the feature needs a classic token, e.g. notifications) | Add the permission ([PERMISSIONS.md](PERMISSIONS.md)), update the secret, restart the runner. |
 | GitHub `403 API rate limit exceeded` | 5,000 calls per hour per **GitHub account**; every token of one account shares it | Wait for the reset time in the message. A second token of the same account does not help; one of another account (or a GitHub App) does. |
 | `TIMEOUT (retryable)` | a read took over ~110 s | Repeat, or ask for less (smaller slice, fewer pages, `fields`, `verbosity: "lean"`). |
