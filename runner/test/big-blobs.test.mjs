@@ -26,6 +26,7 @@ function fakeGh({ restMax = Infinity, moveOnce = false, otherError = null } = {}
       return { status: 201, data: { sha: gitSha(b) } };
     }
     if (url.endsWith("/git/trees")) return { status: 201, data: { sha: "t1" } };
+    if (method === "GET" && url.includes("/contents")) return { status: 404, data: { message: "Not Found" } }; // folder check: new path
     if (url.endsWith("/git/commits")) return { status: 201, data: { sha: "c1" } };
     if (method === "PATCH") { if (!moved) { moved = true; return { status: 422, data: {} }; } return { status: 200, data: {} }; }
     throw new Error(`unexpected ${method} ${url}`);

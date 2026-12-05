@@ -6,7 +6,7 @@
 //                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
 // Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
 // the write-path rules (.github/workflows/ and .git are refused).
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, gitBlobSha, sha256 } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, explainBadTree, gitBlobSha, sha256 } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_PADDED_FILE = 1024 * 1024;
@@ -147,10 +147,10 @@ export function makeFileTools({ gh }) {
           const e = await lookupPath(gh, sOwner, sRepo, src.tree, it.from);
           if (!e || e.type !== "blob") throw new Error(`${it.from} is not a file in ${sOwner}/${sRepo}; nothing written`);
           if (e.mode === "120000") throw new Error(`${it.from} is a symbolic link; nothing written`);
-          if (!a.overwrite) {
-            const d = await lookupPath(gh, a.owner, a.repo, dst.tree, it.to);
-            if (d) throw new Error(`${it.to} already exists (pass overwrite: true); nothing written`);
-          }
+          const d = await lookupPath(gh, a.owner, a.repo, dst.tree, it.to);
+          // A folder at the destination would be replaced as a whole by this one file (live 2026-12-05): never.
+          if (d && d.type === "tree") throw new Error(`${it.to} is a folder on ${branch}; copying a file there would replace the whole folder; nothing written`);
+          if (d && !a.overwrite) throw new Error(`${it.to} already exists (pass overwrite: true); nothing written`);
           let sha = e.sha;
           if (cross) {
             if ((e.size || 0) > MAX_FILE) throw new Error(`${it.from} is over 100 MB; nothing written`);
@@ -165,7 +165,9 @@ export function makeFileTools({ gh }) {
           if (a.delete_source && !seen.has(it.from)) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
           report.push({ from: it.from, to: it.to, blob_sha: e.sha, bytes: e.size ?? null });
         }
-        const t = await gh("POST", `/repos/${a.owner}/${a.repo}/git/trees`, { base_tree: dst.tree, tree });
+        let t;
+        try { t = await gh("POST", `/repos/${a.owner}/${a.repo}/git/trees`, { base_tree: dst.tree, tree }); }
+        catch (e) { throw await explainBadTree(gh, a.owner, a.repo, branch, a.items.map((x) => x.to), dst.head, e); }
         const c = await gh("POST", `/repos/${a.owner}/${a.repo}/git/commits`, { message: a.message, tree: t.data.sha, parents: [dst.head] });
         const done = { written: true, commit: c.data.sha, parent: dst.head, branch, moved: !!a.delete_source, cross_repo: cross, files: report, attempts: attempt };
         let u;

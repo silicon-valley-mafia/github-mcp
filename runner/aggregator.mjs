@@ -121,6 +121,53 @@ function ghError(status, data) {
 // build(headSha) -> [{path, bytes: Buffer} | {path, delete: true}] (re-run on every attempt, so appends stay correct).
 // #83 item 30: dryRun -> previewChanges() reply, nothing written (not even blobs); plan -> write only at the planned
 // head and only exactly the planned changes (runner/plan.mjs).
+// Write targets must be files (live 2026-12-05: a file written at a folder's path REPLACED the whole folder - write_binary,
+// commit_files, append_text (which even appended to the folder's JSON listing), copy_path and concat_parts all did it).
+// One contents listing per distinct parent folder. A parent that is itself a file is refused too (GitHub would answer
+// 422 GitRPC::BadObjectState). Throws; returns nothing.
+export async function checkWriteTargets(gh, owner, repo, branch, paths, ref) {
+  const listings = new Map();
+  const q = `?ref=${encodeURIComponent(ref)}`;
+  for (const p of paths) {
+    const cut = p.lastIndexOf("/");
+    const dir = cut < 0 ? "" : p.slice(0, cut);
+    const name = p.slice(cut + 1);
+    if (!listings.has(dir)) {
+      const r = await gh("GET", `/repos/${owner}/${repo}/contents${dir ? "/" + encPath(dir) : ""}${q}`, undefined, { allow: [404] });
+      listings.set(dir, r.status === 404 ? null : r.data);
+    }
+    const l = listings.get(dir);
+    if (l && !Array.isArray(l)) throw new Error(`${dir} is a file on ${branch}, so ${p} cannot be created inside it; nothing written`);
+    if (!Array.isArray(l)) continue; // parent folder does not exist yet: a new path (a file further up is caught at the tree step)
+    let kind = (l.find((x) => x.name === name) || {}).type;
+    if (!kind && l.length >= 1000) { // listing capped at 1,000 entries: ask for the path itself
+      const r = await gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { allow: [404] });
+      if (r.status !== 404 && r.data) kind = Array.isArray(r.data) ? "dir" : "file";
+    }
+    if (kind === "dir") throw new Error(`${p} is a folder on ${branch}; writing a file there would replace the whole folder; nothing written`);
+  }
+}
+
+// GitHub's 422 "GitRPC::BadObjectState" when creating a tree usually means a path goes THROUGH an existing file
+// (a.txt/b.txt where a.txt is a file). Find it and say so; otherwise return the original error.
+export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
+  if (!(err && err.status === 422 && /BadObjectState/i.test(String(err.message)))) return err;
+  const q = `?ref=${encodeURIComponent(ref)}`;
+  const seen = new Set();
+  for (const p of paths) {
+    const parts = p.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const pre = parts.slice(0, i).join("/");
+      if (seen.has(pre)) continue;
+      seen.add(pre);
+      const r = await gh("GET", `/repos/${owner}/${repo}/contents/${encPath(pre)}${q}`, undefined, { allow: [404] }).catch(() => null);
+      if (!r || r.status === 404) break;
+      if (r.data && !Array.isArray(r.data)) return new Error(`${pre} is a file on ${branch}, so ${p} cannot be created inside it; nothing written`);
+    }
+  }
+  return err;
+}
+
 export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
@@ -158,6 +205,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     if (planned && planDigest(message, files) !== planned.digest) {
       throw new Error("these changes differ from the plan (other arguments, message or upload content); nothing written - run dry_run again");
     }
+    const writePaths = files.filter((f) => !f.delete).map((f) => f.path);
+    await checkWriteTargets(gh, owner, repo, branch, writePaths, head);
     const tree = [];
     const blobs = {};
     const deleted = [];
@@ -208,7 +257,9 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
       if (notFound.length) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true };
       throw new Error("no files to commit");
     }
-    const t = await gh("POST", `/repos/${owner}/${repo}/git/trees`, { base_tree: commit.data.tree.sha, tree });
+    let t;
+    try { t = await gh("POST", `/repos/${owner}/${repo}/git/trees`, { base_tree: commit.data.tree.sha, tree }); }
+    catch (e) { throw await explainBadTree(gh, owner, repo, branch, writePaths, head, e); }
     // Same tree as the head = every file already has these bytes: no empty commit (it would only add noise / CI runs).
     if (skipUnchanged && t.data.sha === commit.data.tree.sha) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true, unchanged: true };
     const c = await gh("POST", `/repos/${owner}/${repo}/git/commits`, { message, tree: t.data.sha, parents: [head] });
@@ -612,6 +663,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const r = await commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, ...pa,
         build: async (head) => {
+          await checkWriteTargets(gh, a.owner, a.repo, a.branch, [a.path], head);
           let old = Buffer.alloc(0);
           try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) { if (e.status !== 404) throw e; }
           if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
