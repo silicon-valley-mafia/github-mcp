@@ -7,6 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
+import { withCallContext } from "./call-context.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats } from "./aggregator.mjs";
@@ -44,7 +45,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.42.7";
+export const SERVER_VERSION = "0.43.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -375,7 +376,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
   // straight to h, which refuses them.
   const keyOk = runnerKeyMatches(runnerKey);
-  const queued = withQueue((req, res) => h.http(req, res), queue);
+  // Innermost: the tool runs inside its own request's context (x-mcp-workflows), however the queue schedules it.
+  const queued = withQueue(withCallContext((req, res) => h.http(req, res)), queue);
   const deduped = withIdempotency(queued, idem);
   const guarded = withMemoryGuard(deduped, memory);
   // #79 part 4: the Worker forwards github / github_call calls unchanged (x-mcp-unwrap) to save its CPU; unwrap FIRST so
