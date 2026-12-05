@@ -50,8 +50,9 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 - Clients use your own random keys, never the GitHub token. Each key is one **connection** with its own level
   (`read-only` / `read-write` / `full`), repositories, branches, protected paths and calls-per-minute limit; new keys
   start read-only. An optional admin page (off by default) edits them.
-- This repo's tools only touch owners listed in `ALLOWED_OWNERS` (default: you) and never write `.github/workflows/`,
-  `.git/` or paths with `..`.
+- This repo's tools only touch owners listed in `ALLOWED_OWNERS` (default: you) and never write `.git/` or paths with
+  `..`. Workflow files (`.github/workflows/`) are off for every connection unless you turn them on for it on the admin
+  page (all repositories it may write, or a list) - for our tools and for the official ones called through this server.
 - Every call can be written to an audit log in a private repository you name.
 - Nothing deployment-specific is in the code; no address, name or secret is printed in the public run logs.
 
