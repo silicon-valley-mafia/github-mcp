@@ -29,12 +29,14 @@ function fakeGitHub({ files = {}, raceOnce = false } = {}) {
     if (method === "POST" && url.endsWith("/git/blobs")) return { status: 201, data: { sha: put(Buffer.from(body.content, "base64")) } };
     if (method === "POST" && url.endsWith("/git/trees")) {
       const t = { ...trees.get(body.base_tree) };
+      for (const e of body.tree) if (e.sha === null) delete t[e.path]; // order-independent, like GitHub
       for (const e of body.tree) {
+        if (e.sha === null) continue;
         const parts = e.path.split("/");
         for (let i = 1; i < parts.length; i++) if (t[parts.slice(0, i).join("/")]) { const err = new Error("GitHub API 422: GitRPC::BadObjectState"); err.status = 422; throw err; }
       }
       for (const e of body.tree) {
-        if (e.sha === null) { delete t[e.path]; continue; }
+        if (e.sha === null) continue;
         for (const k of Object.keys(t)) if (k.startsWith(e.path + "/")) delete t[k]; // a blob over a folder replaces it, like GitHub
         t[e.path] = e.sha;
       }
@@ -70,8 +72,12 @@ function fakeGitHub({ files = {}, raceOnce = false } = {}) {
     }
     if (method === "GET" && /\/repos\/[^/]+\/[^/]+$/.test(url)) return { status: 200, data: { default_branch: "main" } };
     if (method === "GET" && (m = /git\/trees\/([^?]+)/.exec(url))) {
-      const c = refs[decodeURIComponent(m[1])]; const t = trees.get(commits.get(c).tree);
-      return { status: 200, data: { truncated: false, tree: Object.entries(t).map(([p, s]) => ({ path: p, type: "blob", mode: "100644", sha: s, size: blobs.get(s).length })) } };
+      const [rf, sub] = decodeURIComponent(m[1]).split(/:(.*)/s); const c = refs[rf] || rf; const all = trees.get(commits.get(c).tree);
+      const pre = sub ? sub + "/" : ""; const t = Object.fromEntries(Object.entries(all).filter(([q]) => q.startsWith(pre)).map(([q, v]) => [q.slice(pre.length), v]));
+      if (sub && !Object.keys(t).length) return { status: 404, data: { message: "Not Found" } };
+      // like GitHub's recursive listing: sub-folders come as "tree" entries too
+      const dirs = new Set(); for (const q of Object.keys(t)) { const ps = q.split("/"); for (let i = 1; i < ps.length; i++) dirs.add(ps.slice(0, i).join("/")); }
+      return { status: 200, data: { truncated: false, tree: [...[...dirs].map((d) => ({ path: d, type: "tree", mode: "040000", sha: "t-" + d })), ...Object.entries(t).map(([p, s]) => ({ path: p, type: "blob", mode: "100644", sha: s, size: blobs.get(s).length }))] } };
     }
     throw new Error(`fake GitHub: unhandled ${method} ${url}`);
   };
@@ -563,4 +569,48 @@ test("handler: a guarded official write is refused before the official server is
   r = await call("push_files", { owner: "o", repo: "r", branch: "b", message: "m", files: [{ path: "p2/ok.txt", content: "fine" }] });
   assert.equal(r.isError, undefined);
   assert.equal(sent.filter((n) => n === "push_files").length, 1, "ordinary write goes through");
+});
+
+// #113 follow-up: the folder guard must not refuse a restructure GitHub does as a whole (live 2026-12-05: 0.42.5 refused
+// "delete file g + create g/x.txt" while its own dry run approved it).
+test("folder guard: file -> folder and folder -> file in one commit are allowed; a partial one is refused; dry run agrees", async () => {
+  const g = fakeGitHub({ files: { "f.txt": "x", "dir/a.txt": "1", "dir/b/c.txt": "2", "other.txt": "o" } });
+  const t = A.makeTools({ gh: g.gh });
+  const ff = [{ path: "f.txt/new.txt", text: "n" }, { path: "f.txt", delete: true }]; // write listed first: order does not matter
+  const pv = await t.commit_files({ ...base, files: ff, dry_run: true });
+  assert.deepEqual([pv.summary.create, pv.summary.delete], [1, 1]);
+  let r = await t.commit_files({ ...base, files: ff });
+  assert.equal(r.written, true);
+  assert.equal(g.fileAt("f.txt/new.txt").toString(), "n");
+  assert.equal(g.fileAt("f.txt"), undefined);
+
+  const partial = [{ path: "dir/a.txt", delete: true }, { path: "dir", text: "F" }];
+  const head = g.refs.main;
+  await assert.rejects(t.commit_files({ ...base, files: partial, dry_run: true }), /dir is a folder on main/);
+  await assert.rejects(t.commit_files({ ...base, files: partial }), /dir is a folder on main; writing a file there would replace the whole folder/);
+  assert.equal(g.refs.main, head, "nothing written");
+  assert.equal(g.fileAt("dir/b/c.txt").toString(), "2", "the file nobody deleted is still there");
+
+  const full = [{ path: "dir", text: "F" }, { path: "dir/a.txt", delete: true }, { path: "dir/b/c.txt", delete: true }];
+  const pv2 = await t.commit_files({ ...base, files: full, dry_run: true });
+  assert.deepEqual([pv2.summary.create, pv2.summary.delete], [1, 2]);
+  r = await t.commit_files({ ...base, files: full });
+  assert.equal(r.written, true);
+  assert.equal(g.fileAt("dir").toString(), "F");
+  assert.equal(g.fileAt("dir/a.txt"), undefined);
+});
+
+test("folder guard: dry run refuses a path inside a file like the real write does", async () => {
+  const g = fakeGitHub({ files: { "other.txt": "o" } });
+  const t = A.makeTools({ gh: g.gh });
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "other.txt/x.txt", text: "1" }], dry_run: true }), /other\.txt is a file on main, so other\.txt\/x\.txt cannot be created inside it/);
+});
+
+test("previewChanges: a folder target is refused unless the caller says every file in it is deleted", async () => {
+  const P = await import("../plan.mjs");
+  const g = fakeGitHub({ files: { "dir/a.txt": "1" } });
+  const args = { owner: base.owner, repo: base.repo, branch: "main", head: "c0", message: "m", files: [{ path: "dir", bytes: Buffer.from("F") }] };
+  await assert.rejects(P.previewChanges(g.gh, args), /dir is a folder on main; nothing would be written/);
+  const r = await P.previewChanges(g.gh, { ...args, emptied: new Set(["dir"]) });
+  assert.equal(r.summary.create, 1);
 });

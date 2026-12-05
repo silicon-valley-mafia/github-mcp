@@ -125,8 +125,14 @@ function ghError(status, data) {
 // commit_files, append_text (which even appended to the folder's JSON listing), copy_path and concat_parts all did it).
 // One contents listing per distinct parent folder. A parent that is itself a file is refused too (GitHub would answer
 // 422 GitRPC::BadObjectState). Throws; returns nothing.
-export async function checkWriteTargets(gh, owner, repo, branch, paths, ref) {
+// `deleting`: paths deleted in the same commit. GitHub applies a change set as a whole (checked live 2026-12-05, TODO #113):
+// deleting file a + creating a/b.txt turns a into a folder, and deleting every file of folder a + creating a turns it
+// into a file, in either order. Those are allowed; anything that would drop a file nobody asked to delete is refused.
+// Returns { emptied }: folders written over as files because every file in them is deleted here.
+export async function checkWriteTargets(gh, owner, repo, branch, paths, ref, deleting = []) {
   const listings = new Map();
+  const del = new Set(deleting);
+  const emptied = new Set();
   const q = `?ref=${encodeURIComponent(ref)}`;
   for (const p of paths) {
     const cut = p.lastIndexOf("/");
@@ -137,15 +143,31 @@ export async function checkWriteTargets(gh, owner, repo, branch, paths, ref) {
       listings.set(dir, r.status === 404 ? null : r.data);
     }
     const l = listings.get(dir);
-    if (l && !Array.isArray(l)) throw new Error(`${dir} is a file on ${branch}, so ${p} cannot be created inside it; nothing written`);
+    if (l && !Array.isArray(l)) {
+      if (del.has(dir)) continue; // the file is deleted in this commit: dir becomes a folder
+      throw new Error(`${dir} is a file on ${branch}, so ${p} cannot be created inside it; nothing written`);
+    }
     if (!Array.isArray(l)) continue; // parent folder does not exist yet: a new path (a file further up is caught at the tree step)
     let kind = (l.find((x) => x.name === name) || {}).type;
     if (!kind && l.length >= 1000) { // listing capped at 1,000 entries: ask for the path itself
       const r = await gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { allow: [404] });
       if (r.status !== 404 && r.data) kind = Array.isArray(r.data) ? "dir" : "file";
     }
-    if (kind === "dir") throw new Error(`${p} is a folder on ${branch}; writing a file there would replace the whole folder; nothing written`);
+    if (kind === "dir") {
+      if (await emptiedBy(gh, owner, repo, p, ref, del)) { emptied.add(p); continue; }
+      throw new Error(`${p} is a folder on ${branch}; writing a file there would replace the whole folder; nothing written`);
+    }
   }
+  return { emptied };
+}
+
+// true = every file under folder `dir` (recursively) is in `del`.
+async function emptiedBy(gh, owner, repo, dir, ref, del) {
+  const pre = dir + "/";
+  if (![...del].some((d) => d.startsWith(pre))) return false;
+  const r = await gh("GET", `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}:${encPath(dir)}?recursive=1`, undefined, { allow: [404] });
+  if (r.status === 404 || !r.data || r.data.truncated || !Array.isArray(r.data.tree)) return false;
+  return r.data.tree.filter((e) => e.type !== "tree").every((e) => del.has(pre + e.path));
 }
 
 // GitHub's 422 "GitRPC::BadObjectState" when creating a tree usually means a path goes THROUGH an existing file
@@ -227,7 +249,9 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     if (dryRun) {
       const files = await build(head);
       for (const f of files) checkWritePath(f.path);
-      return previewChanges(gh, { owner, repo, branch, head, message, files });
+      // The same folder / file-inside-file check as the real write, so a dry run never promises what the write refuses.
+      const { emptied } = await checkWriteTargets(gh, owner, repo, branch, files.filter((f) => !f.delete).map((f) => f.path), head, files.filter((f) => f.delete).map((f) => f.path));
+      return previewChanges(gh, { owner, repo, branch, head, message, files, emptied });
     }
     const commit = await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`);
     const files = await build(head);
@@ -235,7 +259,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
       throw new Error("these changes differ from the plan (other arguments, message or upload content); nothing written - run dry_run again");
     }
     const writePaths = files.filter((f) => !f.delete).map((f) => f.path);
-    await checkWriteTargets(gh, owner, repo, branch, writePaths, head);
+    await checkWriteTargets(gh, owner, repo, branch, writePaths, head, files.filter((f) => f.delete).map((f) => f.path));
     const tree = [];
     const blobs = {};
     const deleted = [];

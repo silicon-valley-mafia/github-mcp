@@ -118,12 +118,14 @@ async function before(gh, owner, repo, p, head) {
 }
 
 // The dry-run reply for files built by a write tool at `head` (nothing is written).
-export async function previewChanges(gh, { owner, repo, branch, head, message, files }) {
+export async function previewChanges(gh, { owner, repo, branch, head, message, files, emptied = new Set() }) {
   let budget = DIFF_LIMITS.totalChars;
   const out = [];
   const summary = { create: 0, modify: 0, delete: 0, unchanged: 0, not_found: 0 };
   for (const f of files) {
-    const b = await before(gh, owner, repo, f.path, head);
+    let b = await before(gh, owner, repo, f.path, head);
+    // A folder whose every file is deleted in this change becomes this file (checkWriteTargets decided that).
+    if (b.kind === "folder" && !f.delete && emptied.has(f.path)) b = { kind: "none" };
     if (b.kind === "folder") throw new Error(`${f.path} is a folder on ${branch}; nothing would be written`);
     if (f.delete) {
       const change = b.kind === "none" ? "not_found" : "delete";
