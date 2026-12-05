@@ -113,7 +113,7 @@ setting is never missing.
   `DEFAULT_TIER` (read-only).**
 - Per connection: level (`read-only` / `read-write` / `full` — full adds delete, merge and other destructive actions),
   on/off, calls per minute, repositories (`owner/repo`, `*` wildcards), write branches, protected paths, allowed tools,
-  denied tools, expiry date, label, workflow writes (`off` default / `on` / `owner/repo` list - see
+  denied tools, expiry date, label, workflow writes (`off` default / `on` / include `owner/repo` and exclude `!owner/repo` - see
   [PERMISSIONS.md](PERMISSIONS.md#per-connection-permissions-worker-040--todo-76-part-b-now-built)).
 - Two ways to set them (same store):
   - **Admin page** (section 4) — changes apply on the next call.
