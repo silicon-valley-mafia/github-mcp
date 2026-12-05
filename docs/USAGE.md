@@ -167,7 +167,7 @@ Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-ca
 |---|---|---|---|
 | `read_blob` | exact bytes of a blob by SHA (e.g. old or deleted versions) | **owner, repo, blob_sha**, offset, length, max_inline_bytes, as, name_hint | verifies git blob SHA |
 | `grep_repo` | search a whole repo incl. private ones (official code search can't) | **owner, repo, pattern**, ref, regex, ignore_case, path_prefix, path_regex, context, max_matches, max_file_bytes | 1 tarball download; binary/large files skipped |
-| `patch_text` | edit a big file without re-emitting it | **owner, repo, path, branch, message, edits** (each `{old, new, count}`; count 1 by default, 0 = all), expected_blob_sha | wrong match count -> nothing written |
+| `patch_text` | edit a big file without re-emitting it | **owner, repo, path, branch, message, edits**, expected_blob_sha; each edit = **one** target + `new`: `old` (exact text), `regex` (+ `flags` i/m/s/u; `$1`, `$<name>`, `$&` in new), `after` / `before` (exact anchor, insert next to it), `lines` (`"7"` or `"120-140"`, new `""` deletes; + `expect`), `at_line` (insert before line N; last + 1 appends); `count` for old/regex/after/before: 1 by default, 0 = all | any failing edit -> nothing written; see [patch_text edit kinds](#patch_text-edit-kinds) |
 | `delete_branch` | delete a branch | **owner, repo, branch**, expected_sha | refuses the default branch; returns the SHA to restore it |
 | `update_ref` | move or rewind a branch or tag | **owner, repo, ref, sha**, force, expected_sha, create_if_missing | fast-forward only unless `force`; returns the old SHA to undo |
 | `update_repository` | settings: name, description, homepage, visibility, default_branch, has_*, is_template, archived, merge options, topics | **owner, repo** + only the fields to change | sends only the given fields; topics via their own endpoint |
@@ -176,6 +176,28 @@ Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-ca
 | `sub_issues` | list / add / remove / reprioritize sub-issues | **owner, repo, issue_number, action**, sub_issue_number, sub_owner, sub_repo, replace_parent, after_number, before_number | lean output |
 
 PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies and sub-issues; Contents RW for the rest. `update_ref` moving a branch to commits that change `.github/workflows/` also needs Workflows RW. See [PERMISSIONS.md](PERMISSIONS.md).
+
+## patch_text edit kinds
+
+Runner 0.44.0 (TODO #118). One call = one commit or nothing; `dry_run: true` shows the diff first.
+
+| edit | does | example |
+|---|---|---|
+| `{old, new, count}` | replace exact text | `{"old": "v: 1", "new": "v: 2"}` |
+| `{regex, new, flags, count}` | replace a JavaScript regex (2 s time limit, empty matches refused) | `{"regex": "^version = \\S+$", "flags": "m", "new": "version = 1.2"}` |
+| `{after, new}` / `{before, new}` | insert next to an exact anchor, anchor kept | `{"after": "## Changes\n", "new": "- fixed X\n"}` |
+| `{lines, new, expect}` | replace whole lines; `new: ""` deletes them; `expect` = what they hold now | `{"lines": "120-122", "expect": "a\nb\nc", "new": "abc"}` |
+| `{at_line, new}` | insert whole line(s) before line N (last + 1 appends) | `{"at_line": 1, "new": "#!/bin/sh"}` |
+
+- `old` / `regex` / `after` / `before` must match exactly once unless `count` is given (0 = every occurrence).
+- Line edits (`lines`, `at_line`) use the line numbers of the file **before** the call, may not overlap, and run
+  first; the other edits then run in the order given, each on the previous result.
+- Reply: per edit `kind`, how many replaced / inserted / deleted, and `at` = where it landed (line, end_line,
+  2 lines before / after, the new text), line numbers right after that edit.
+- Not found: the error names the closest line (same text with other whitespace / indentation, or the most similar
+  line). Found too often: it lists the lines.
+- CRLF files: line breaks in the edit texts are matched and written as CRLF, unless the target text contains a
+  carriage return (then used exactly as given). Regex patterns are never changed (use `\r?\n`).
 
 ## File tools (runner 0.5.0)
 
