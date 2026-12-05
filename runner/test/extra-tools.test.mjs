@@ -55,6 +55,7 @@ function commitRoutes(fileBytes, captured) {
     ["GET", /\/git\/ref\/heads\/main$/, () => ok({ object: { sha: "a".repeat(40) } })],
     ["GET", /\/git\/commits\//, () => ok({ tree: { sha: "t".repeat(40) } })],
     ["GET", /\/contents\/notes\.md\?ref=/, () => fileBytes],
+    ["GET", /\/contents\?ref=/, () => ok([{ name: "notes.md", type: "file" }])],
     ["POST", /\/git\/blobs$/, (u, b) => { const buf = Buffer.from(b.content, "base64"); captured.bytes = buf; return ok({ sha: gitBlobSha(buf) }); }],
     ["POST", /\/git\/trees$/, () => ok({ sha: "b".repeat(40) })],
     ["POST", /\/git\/commits$/, () => ok({ sha: "c".repeat(40) })],
@@ -156,6 +157,12 @@ test("patch_text: exact replacements in one commit; wrong count writes nothing",
   await makeExtraTools({ gh: fakeGh(commitRoutes(file, cap3)) }).patch_text({ owner: "me", repo: "r", path: "notes.md", branch: "main", message: "m", edits: [{ old: "\r\n", new: "\n", count: 0 }] });
   assert.equal(cap3.bytes.toString(), "# Notes\nstatus: old\nend\n");
   await assert.rejects(t.patch_text({ owner: "me", repo: "r", path: ".github/workflows/x.yml", branch: "main", message: "m", edits: [{ old: "a", new: "b" }] }), /refused/);
+});
+
+test("patch_text: a folder is never read as text or replaced by a file", async () => {
+  const gh = fakeGh([["GET", /\/contents\?ref=/, () => ok([{ name: "notes.md", type: "dir" }])], ...commitRoutes(Buffer.from("[{\"name\":\"x\"}]"), {})]);
+  await assert.rejects(makeExtraTools({ gh }).patch_text({ owner: "me", repo: "r", path: "notes.md", branch: "main", message: "m", edits: [{ old: "x", new: "y" }] }), /notes\.md is a folder/);
+  assert.equal(gh.calls.some((c) => c.method === "PATCH" || (c.method === "GET" && /\/contents\/notes\.md/.test(c.url))), false, "listing never read as content");
 });
 
 test("patch_text: a file missing on the first branch read (read-after-write lag) is retried once after 1.5 s", async () => {
