@@ -36,7 +36,7 @@ export const USER_SCOPED_TOOLS = new Set(["get_me", "get_teams", "list_notificat
   "list_gists", "get_gist", "create_gist", "update_gist",
   // #125: POST /user/repos and forks into the user account: an App token gets a misleading 403 "Rate Limit Exceeded"
   "create_repository", "fork_repository",
-  // #125 live e2e on the App: Copilot user info ("Failed to get user CopilotInfo") and user-owned Projects v2
+  // #125: Copilot per-user tools (they look up the signed-in user) and user-owned Projects v2 (Apps cannot reach them)
   "github_support_docs_search", "list_copilot_spaces", "get_copilot_space", "projects_list", "projects_get", "projects_write"]);
 export const USER_SCOPED_PATH = /^\/(user(?:[/?]|$)|notifications(?:[/?]|$)|gists(?:[/?]|$))/;
 export function isUserScoped({ tool, url } = {}) {

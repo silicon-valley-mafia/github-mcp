@@ -94,7 +94,7 @@ async function main() {
   await t("get_me", async () => (await call("get_me")).login);
   await t("get_teams", async () => { await call("get_teams"); }, { soft: true });
   await t("search_users", async () => { const r = await call("search_users", { query: O }); ok(JSON.stringify(r).includes(O), "own login not found"); });
-  await t("github_support_docs_search", async () => { const r = await call("github_support_docs_search", { query: "How do I delete a branch?" }); ok(String(r).length > 50, "empty"); });
+  await t("github_support_docs_search", async () => { const r = await call("github_support_docs_search", { query: "How do I delete a branch?" }); ok(String(r).length > 50, "empty"); }, { soft: true }); // needs Copilot on the account ("Failed to get user CopilotInfo" on PAT and App)
   await t("list_copilot_spaces", async () => { await call("list_copilot_spaces"); }, { soft: true });
 
   // ---------------- repos / files ----------------
