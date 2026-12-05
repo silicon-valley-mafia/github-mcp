@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - protocol check"
+name: "dev: test - protocol"
 # Live dual-era check (MCP 2026-07-28 + legacy handshake) against this deployment's Worker. Read-only: only
 # server/discover, tools/list, wake_runner and server_info. Result goes to the run summary; no secrets.
 on:
