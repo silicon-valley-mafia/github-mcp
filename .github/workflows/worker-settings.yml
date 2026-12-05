@@ -1,4 +1,4 @@
-name: "custom GitHub MCP - Worker settings"
+name: "ops: apply Worker settings"
 # Applies the repository variables DEFAULT_TIER, PROFILES, AUDIT, MCP_ALLOWED_ORIGINS, TOOL_LISTING, RUNNER_LAYOUT,
 # LISTED_TOOLS and MCP_MAX_BODY_MB to the running Worker within ~30 s, WITHOUT a redeploy (docs/OWNER-SETUP.md section 3).
 # Empty / unset = built-in default. Every deploy does the same, so the two never disagree. The log shows the values
