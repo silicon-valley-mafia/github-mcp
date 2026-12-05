@@ -70,6 +70,7 @@ export const ISSUE_TOOLS = [
       properties: {
         owner: { type: "string" }, repo: { type: "string" },
         number: { type: "integer", description: "Issue or pull request number" },
+        issue_number: { type: "integer", description: "Same as number (the name the official issue tools use)" },
         authors: { type: "array", items: { type: "string" }, description: "Only comments by these logins" },
         exclude_authors: { type: "array", items: { type: "string" }, description: "Leave out comments by these logins" },
         contains: { type: "string", description: "Only comments whose body contains this text (case-insensitive)" },
@@ -79,7 +80,7 @@ export const ISSUE_TOOLS = [
         limit: { type: "integer", description: "Most comments returned (1-200, default 50)" },
         body_chars: { type: "integer", description: "Body characters kept per comment (0-20000, default 500)" },
       },
-      required: ["owner", "repo", "number"],
+      required: ["owner", "repo"],
       additionalProperties: false,
     },
   },
@@ -181,7 +182,11 @@ export function makeIssueTools({ gh }) {
 
   async function read_issue_comments(a = {}) {
     checkRepo(a.owner, a.repo);
-    const n = num(a.number);
+    // #114: the official issue tools call it issue_number; accept both (they must agree when both are given).
+    if (a.number !== undefined && a.issue_number !== undefined && Number(a.number) !== Number(a.issue_number)) {
+      throw new Error("number and issue_number differ; give one");
+    }
+    const n = num(a.number !== undefined ? a.number : a.issue_number);
     const authors = list(a.authors, "authors"), exclude = list(a.exclude_authors, "exclude_authors");
     if (a.contains !== undefined && (typeof a.contains !== "string" || !a.contains)) throw new Error("contains must be non-empty text");
     const since = date(a.since, "since"), until = date(a.until, "until");
