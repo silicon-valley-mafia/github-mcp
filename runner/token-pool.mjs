@@ -33,7 +33,9 @@ export function appJwt(appId, privateKeyPem, nowSec = Math.floor(Date.now() / 10
 export const USER_SCOPED_TOOLS = new Set(["get_me", "get_teams", "list_notifications", "get_notification_details",
   "dismiss_notification", "mark_all_notifications_read", "manage_notification_subscription",
   "manage_repository_notification_subscription", "list_starred_repositories", "star_repository", "unstar_repository",
-  "list_gists", "get_gist", "create_gist", "update_gist"]);
+  "list_gists", "get_gist", "create_gist", "update_gist",
+  // #125: POST /user/repos and forks into the user account: an App token gets a misleading 403 "Rate Limit Exceeded"
+  "create_repository", "fork_repository"]);
 export const USER_SCOPED_PATH = /^\/(user(?:[/?]|$)|notifications(?:[/?]|$)|gists(?:[/?]|$))/;
 export function isUserScoped({ tool, url } = {}) {
   if (tool && USER_SCOPED_TOOLS.has(String(tool))) return true;
@@ -43,8 +45,16 @@ export function isUserScoped({ tool, url } = {}) {
   return USER_SCOPED_PATH.test(p);
 }
 
-export const isRateLimited = (status, headers, text) =>
-  (status === 403 || status === 429) && (String(headerOf(headers, "x-ratelimit-remaining")) === "0" || /rate limit/i.test(String(text || "")));
+// #125: a 403 that only SAYS "rate limit" while x-ratelimit-remaining is above 0 is a refusal (e.g. an App token on
+// POST /user/repos answers "Rate Limit Exceeded"), not exhaustion; secondary limits and retry-after still count.
+export const isRateLimited = (status, headers, text) => {
+  if (status !== 403 && status !== 429) return false;
+  const rem = headerOf(headers, "x-ratelimit-remaining"), t = String(text || "");
+  if (String(rem) === "0") return true;
+  if (/secondary rate limit/i.test(t) || headerOf(headers, "retry-after")) return true;
+  if (rem !== null && rem !== undefined && rem !== "" && Number(rem) > 0) return false;
+  return /rate limit/i.test(t);
+};
 function headerOf(h, k) { if (!h) return null; return typeof h.get === "function" ? h.get(k) : (h[k] ?? h[k.toLowerCase()] ?? null); }
 
 // Token expiry reminder. GitHub adds "github-authentication-token-expiration" (e.g. "2026-03-01 12:00:00 UTC" or
@@ -207,6 +217,16 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
     current(tool) { return pickFor(tool ? { tool } : null).token; },
     currentName() { return pick().name; },
+    // #125: which source a token belongs to (the official-server wrapper blames the token it really used).
+    nameOf(tok) { const s = sources.find((x) => x.token && x.token === tok); return s ? s.name : null; },
+    // #125: the official server only gives error TEXT (no headers). Before a source is marked exhausted, ask
+    // /rate_limit (free): calls left above 0 and not a secondary limit = a refusal, not a rate limit.
+    async confirmLimited(name, text) {
+      const s = byName(name);
+      if (!s || /secondary rate limit/i.test(String(text || ""))) return { limited: true, remaining: s ? s.remaining : null };
+      try { await rateLimit(s); } catch { return { limited: true, remaining: s.remaining }; }
+      return { limited: !(typeof s.remaining === "number" && s.remaining > 0), remaining: s.remaining };
+    },
     secrets() { return sources.map((s) => s.token).filter((x) => typeof x === "string" && x.length >= 4); },
     observe,
     hasReserve() { const t = now(); return switchAt() >= 0 && sources.slice(1).some((s) => usable(s, t)); },
