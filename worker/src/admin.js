@@ -10,7 +10,7 @@ import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tok
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset } from "./admin-status.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, TEST_SUITES, TEST_GAP_MS, runView } from "./admin-status.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -99,6 +99,22 @@ async function dispatchWorkflow(env, file, inputs = null) {
     return r.status;
   } catch { return 0; }
 }
+// Latest run of a workflow in this repo (read-only; #139 self-check). null = none yet; { error } on failure.
+async function latestRun(env, file) {
+  const repo = env.GH_REPO;
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return { error: "GH_REPO / MCP_GH_PAT not set" };
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${file}/runs?per_page=1`, {
+      headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `GitHub answered ${r.status}` }; }
+    const d = await r.json();
+    return runView(d && Array.isArray(d.workflow_runs) ? d.workflow_runs[0] : null);
+  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+}
+
 export async function requestSnapshot(env, reason) {
   // (PROFILE_SNAPSHOTS=off is handled by snapshotTick: the mark is dropped at once and "off" returned.)
   const old = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
@@ -535,6 +551,31 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ok: true, mode: loginMode(s, env) });
   }
 
+  // #139 self-check: latest result of each live test suite (GET, reads GitHub only) and "Run" (POST { suite }), which
+  // starts that workflow like `gh workflow run`. One start per suite per 10 minutes; logged. Tests use the sandbox repo.
+  if (path === "/admin/api/tests" && request.method === "GET") {
+    const ids = Object.keys(TEST_SUITES);
+    const runs = await Promise.all(ids.map((k) => latestRun(env, TEST_SUITES[k].file)));
+    return j({ suites: ids.map((k, i) => ({ id: k, name: TEST_SUITES[k].name, file: TEST_SUITES[k].file, last: runs[i],
+      started_here: (s.last_tests && s.last_tests[k]) || null })) });
+  }
+  if (path === "/admin/api/tests" && request.method === "POST") {
+    const b = await readBody(request);
+    const suite = TEST_SUITES[String(b.suite || "")];
+    if (!suite || !Object.prototype.hasOwnProperty.call(TEST_SUITES, b.suite)) return j({ error: `suite must be one of ${Object.keys(TEST_SUITES).join(", ")}` }, 400);
+    const last = s.last_tests && s.last_tests[b.suite] ? Date.parse(s.last_tests[b.suite]) : NaN;
+    if (Number.isFinite(last) && Date.now() - last < TEST_GAP_MS) {
+      return j({ error: `${suite.name} was started at ${s.last_tests[b.suite]}; wait until ${new Date(last + TEST_GAP_MS).toISOString()} (one per 10 minutes)` }, 429);
+    }
+    const st = await dispatchWorkflow(env, suite.file, suite.inputs);
+    if (st < 0) return j({ error: "the Worker cannot start workflows: GH_REPO / MCP_GH_PAT not set" }, 501);
+    if (st !== 204 && st !== 200) return j({ error: `GitHub answered ${st || "no response"} to the workflow start; run it by hand: gh workflow run ${suite.file}` }, 502);
+    s.last_tests = { ...(s.last_tests || {}), [b.suite]: new Date().toISOString() };
+    logEvent(s, `test started: ${suite.name} (${suite.file})`);
+    await saveState(env, s);
+    return j({ ok: true, suite: b.suite, note: `${suite.name} started; the result shows here in a few minutes (Refresh)` });
+  }
+
   // #138 permission tester: would this connection (or the unsaved panel values) be allowed this tool call? Runs the
   // SAME checkCall the Worker applies to every MCP call; nothing is called or written. Body: { id, profile?, tool,
   // args }. With profile, those values are tested (what you see in the panel); without, the stored ones.
@@ -677,6 +718,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
 <p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
+<h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
+<table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 <h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <p class="muted">Your presets: <span id="pslist">none</span> (save one from the side panel)</p>
@@ -701,7 +744,7 @@ const api=async(p,b)=>{const r=await fetch(p,b===undefined?{credentials:"same-or
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
-let tiers=[];let profs={};let paused=null;let pend=null;
+let tiers=[];let profs={};let paused=null;let pend=null;let tLoaded=false;
 ${wideningChanges.toString()}
 ${riskyChanges.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
@@ -711,6 +754,10 @@ $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
 $("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop"}
 $("sref").onclick=()=>sLoad();
+const tres=(x)=>!x?'<span class="muted">never run</span>':x.error?'<span class="err">'+esc(x.error)+'</span>':x.status!=="completed"?'<b>'+esc(x.status)+'</b>':x.conclusion==="success"?'<span class="ok"><b>passed</b></span>':'<span class="err"><b>'+esc(x.conclusion||"?")+'</b></span>';
+async function tLoad(){const {s,d}=await api("/admin/api/tests");if(s!==200)return;$("trows").innerHTML=d.suites.map((t)=>'<tr data-suite="'+esc(t.id)+'"><td>'+esc(t.name)+' <span class="muted">('+esc(t.file)+')</span></td><td>'+(t.last&&t.last.created_at?(t.last.url?'<a href="'+esc(t.last.url)+'" target="_blank" rel="noopener noreferrer">'+esc(t.last.created_at)+'</a>':esc(t.last.created_at))+(t.last.sha?' <span class="muted">on '+esc(t.last.sha)+'</span>':''):'')+'</td><td>'+tres(t.last)+'</td><td><button data-tsuite="'+esc(t.id)+'">Run</button></td></tr>').join("")}
+$("tref").onclick=()=>tLoad();
+$("trows").addEventListener("click",async(ev)=>{const b=ev.target.closest("button[data-tsuite]");if(!b)return;const {s,d}=await api("/admin/api/tests",{suite:b.dataset.tsuite});$("tmsg2").innerHTML=s===200?'<span class="ok">'+esc(d.note)+'</span>':'<span class="err">'+esc(d.error||("error "+s))+'</span>';setTimeout(tLoad,4000)});
 $("hand").onclick=async()=>{if(!confirm("Start a new runner now? The current runner finishes its calls and stops (about 60 s)."))return;const {s,d}=await api("/admin/api/handover",{confirm:"handover"});$("smsg").innerHTML=s===200?'<span class="ok">hand-over started (slot '+esc(d.slot)+") \u2014 "+esc(d.note)+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";sLoad();load()};
 $("stop").onclick=async()=>{const r=!!paused;if(!confirm(r?"Switch the "+paused.ids.length+" stopped connections back on?":"EMERGENCY STOP: switch EVERY enabled connection off now? (Resume undoes it.)"))return;const {s,d}=await api("/admin/api/stop",r?{action:"resume"}:{action:"stop",confirm:"stop"});$("smsg").innerHTML=s===200?'<span class="ok">'+(r?"resumed "+d.resumed.length:"stopped "+d.stopped.length+" \u2014 "+esc(d.note))+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";load()};
 const psum=(p)=>[p.tier,p.enabled===false?"disabled":"",p.repos&&p.repos.length?"repos "+p.repos.join(", "):"",p.write_branches&&p.write_branches.length?"branches "+p.write_branches.join(", "):"",p.deny_paths&&p.deny_paths.length?"deny "+p.deny_paths.join(", "):"",p.workflow_writes&&p.workflow_writes!=="off"?"workflows "+(Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):p.workflow_writes):"",p.api_rules&&p.api_rules.length?"api "+p.api_rules.join(", "):"",p.extra_tokens&&p.extra_tokens!=="default"?"extra tokens "+(Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):p.extra_tokens):"",p.allow_tools&&p.allow_tools.length?"only "+p.allow_tools.join(", "):"",p.deny_tools&&p.deny_tools.length?"no "+p.deny_tools.join(", "):"",p.calls_per_minute?p.calls_per_minute+"/min":"",p.listing?"listing "+p.listing:"",p.expires_at?"expires "+p.expires_at:"",p.oauth_idle_days===0?"no idle limit":p.oauth_idle_days?"idle limit "+p.oauth_idle_days+" d":""].filter(Boolean).join(" · ");
@@ -754,7 +801,7 @@ $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
-$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();
+$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();if(!tLoaded){tLoaded=true;tLoad()}
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{}};$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");

@@ -83,6 +83,13 @@ concurrency slot.
 - Each hand-over is logged in Recent admin events.
 - It needs `MCP_GH_PAT` with **Actions: Read and write** on this repo. The token already needs that to wake the runner.
 
+**Self-check (live tests).** A table of the four live test workflows (end-to-end, write safety, tool matrix,
+protocol) with the time, commit and result of the latest run (linked to GitHub) and a **Run** button for each.
+- Run them after a change, as a health check. They use the throwaway repo `mcp-tool-sandbox`, never your projects.
+- At most one start per test per 10 minutes; each start is logged in Recent admin events.
+- Results load once when the page opens; **Refresh results** loads them again (a run takes a few minutes).
+- Uses `MCP_GH_PAT` (Actions read and write on this repo), like the hand-over.
+
 **Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
 ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
 when an agent misbehaves and you are not sure which key it uses.
@@ -251,6 +258,7 @@ settings, timer, login mode, hand-overs, emergency stop / resume. The list start
 | Work in a friend's repository | 1. Extra GitHub tokens → Add their fine-grained PAT. 2. After the next runner start (or Hand over runner now), check that *runner check* says ok. |
 | An agent misbehaves | If you know which row: untick **on**, then Save. If you don't: 1. **Emergency stop**. 2. Investigate in the audit log. 3. **Resume**. 4. Switch off the culprit. |
 | Runner seems stuck or slow | Read the alert in Status, then **Hand over runner now**. |
+| Check everything still works after a change | Status → Self-check → **Run** end-to-end (and write safety / tool matrix if you changed permissions or tools); **Refresh results** after a few minutes. |
 | Apply a changed runner setting now | Save it in Runner settings, then **Hand over runner now**. |
 | Give a connection temporary access | Set **expires** on its row. The Status panel warns 7 days before. |
 | Done for today | **Log out**. For safety, also run "admin: turn admin page OFF" or set the auto-off timer. |
@@ -275,6 +283,7 @@ GitHub instead:
 | `POST /admin/api/presets` | `{action:"save", name, fields}` · `{action:"delete", name}` (state shows `presets` + `builtin_presets`) |
 | `POST /admin/api/connection` | `{id, profile}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
 | `POST /admin/api/stop` | `{action:"stop", confirm:"stop"}` · `{action:"resume"}` |
+| `GET/POST /admin/api/tests` | latest run per suite · `{suite:"e2e"/"safety"/"tools"/"protocol"}` starts one |
 | `POST /admin/api/handover` | `{confirm:"handover"}` |
 | `GET/POST /admin/api/tokens` | list · `{action:"add"/"remove"/"prefer"/"default", …}` |
 | `POST /admin/api/listed` | `{value: ""}` (default) · `{value: "none"}` · `{value: "a,b"}` |
