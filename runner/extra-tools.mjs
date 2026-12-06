@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind } from "./text-edits.mjs";
+import { checkRefWorkflows } from "./workflow-guard.mjs";
 
 const MAX_INLINE = 200000;
 const DEFAULT_INLINE = 30000;
@@ -398,6 +399,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         // expected_sha means "it must exist at this commit": never create in that case.
         if (expected) throw new Error(`refs/${ref} does not exist (expected it at ${expected}); nothing changed`);
         if (!a.create_if_missing) throw new Error(`refs/${ref} does not exist (pass create_if_missing: true to create it)`);
+        const wfNew = await checkRefWorkflows(gh, a.owner, a.repo, ref, sha, null); // #126
+        if (wfNew) throw new Error(wfNew);
         // Create-only (beforeOid = zeros): never overwrites a ref someone else created meanwhile.
         const r = await casRef(gh, { owner: a.owner, repo: a.repo, ref, before: ZERO_SHA, after: sha });
         if (!r.ok) {
@@ -410,6 +413,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       }
       if (expected && expected !== old) throw new Error(`refs/${ref} is at ${old}, not ${expected}; nothing changed`);
       if (old === sha) return { updated: false, ref: `refs/${ref}`, sha, note: "already at this commit" };
+      const wfMove = await checkRefWorkflows(gh, a.owner, a.repo, ref, sha, old); // #126
+      if (wfMove) throw new Error(wfMove);
       // Atomic: GitHub moves the ref only if it is still at `old` (a push in between makes this fail, never lost).
       const r = await casRef(gh, { owner: a.owner, repo: a.repo, ref, before: old, after: sha, force: !!a.force });
       if (!r.ok) {

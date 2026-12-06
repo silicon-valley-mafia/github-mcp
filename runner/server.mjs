@@ -39,13 +39,14 @@ import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
+import { workflowGuardStats } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
 import { makeLabeler } from "./ifc.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.46.2";
+export const SERVER_VERSION = "0.47.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -311,6 +312,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     strict_args: { ...argStats },
     ref_retry: { tries: refRetryTries(), ...refRetryStats },
     official_write_guard: { ...officialGuardStats },
+    workflow_merge_guard: { ...workflowGuardStats },
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },

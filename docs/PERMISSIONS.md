@@ -78,8 +78,13 @@ enforced in the Worker **before** anything reaches the runner:
   change one. When on (or the call's repository is included and not excluded) the Worker marks the call (`x-mcp-workflows: 1`, set only
   by the Worker, never taken from a client) and the runner's guards let it through. It never widens anything else:
   the level must still allow the write, and repositories, write branches and protected paths still apply. The
-  server's token also needs **Workflows RW**, or GitHub refuses the write. Not covered: merging a pull request that
-  changes workflows, and moving a branch onto such commits with `update_ref` (both need the level that allows them).
+  server's token also needs **Workflows RW**, or GitHub refuses the write. Since runner 0.47.0 the runner also refuses,
+  when off, a **merge** whose pull request / head changes `.github/workflows/` (official `merge_pull_request`,
+  `github_api` `PUT .../pulls/N/merge` and `POST .../merges`) and **moving or creating a branch / tag** onto a commit
+  whose workflow files are not already in the repository (`update_ref`, `github_api` `POST`/`PATCH .../git/refs`):
+  allowed when the commit's `.github/workflows` tree equals the ref's old commit, the default branch, or their merge
+  base. This check fails closed (if GitHub can't answer, the call is refused: try again); `server_info` →
+  `workflow_merge_guard` counts it. Not covered: GraphQL mutations (off unless `API_GRAPHQL_WRITES=on`).
   Local mode always refuses workflow writes.
 - `tools/list` only shows a connection the tools it may call, with `readOnlyHint` / `destructiveHint` annotations
   (ChatGPT treats tools without `readOnlyHint` as writes).
