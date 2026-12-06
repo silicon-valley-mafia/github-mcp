@@ -29,6 +29,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | check which AI tool can connect (Grok, Gemini, Le Chat, Perplexity, Claude, ChatGPT, Copilot ...) and how | [docs/CLIENTS.md](docs/CLIENTS.md) |
 | look up one tool (arguments, permission class) | [docs/TOOLS.md](docs/TOOLS.md) (generated from the code) |
 | give an AI agent the rules for using this server | [docs/AGENT-INSTRUCTIONS.md](docs/AGENT-INSTRUCTIONS.md) |
+| use the admin page (permissions, extra tokens, status, hand-over, emergency stop) | [docs/ADMIN.md](docs/ADMIN.md) |
 | fix something that does not work | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | understand keys and tokens | [docs/AUTH.md](docs/AUTH.md), [docs/PERMISSIONS.md](docs/PERMISSIONS.md) |
 | understand how it is built | [docs/DESIGN.md](docs/DESIGN.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) |
