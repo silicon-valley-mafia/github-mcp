@@ -335,6 +335,60 @@ test("the page: compact list + side panel with grouped, explained fields and pre
   assert.doesNotThrow(() => new Function(js));
 });
 
+test("edit-conflict guard: a save from a stale page is refused (409 stale); a matching base or no base saves", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  const id = await keyId(KEY);
+  const base = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
+  // someone else (another tab) changes it
+  assert.equal((await call(env, "/admin/api/connection", { body: { id, profile: { ...base, label: "other tab" } }, cookie })).r.status, 200, "no base = old clients still work");
+  let { r, d } = await call(env, "/admin/api/connection", { body: { id, profile: { ...base, tier: "read-only" }, base }, cookie });
+  assert.equal(r.status, 409);
+  assert.equal(d.code, "stale");
+  assert.equal(d.current.label, "other tab");
+  ({ r } = await call(env, "/admin/api/connection", { body: { id, reset: true, base }, cookie }));
+  assert.equal(r.status, 409, "reset is guarded too");
+  const fresh = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
+  ({ r, d } = await call(env, "/admin/api/connection", { body: { id, profile: { ...fresh, tier: "read-only" }, base: fresh }, cookie }));
+  assert.equal(r.status, 200, JSON.stringify(d));
+  // the page sends base on save and reset, and offers a reload on a stale answer
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /\{id,reset:true,base:profs\[id\]\}:\{id,profile:rf\(\),base:profs\[id\]\}/);
+  assert.match(html, /d\.code==="stale"\?' <button data-a="reload">/);
+});
+
+test("permission tester: same checkCall as real calls, on stored or unsaved values; writes nothing", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  const id = await keyId(KEY);
+  assert.equal((await call(env, "/admin/api/test", { body: { id, tool: "x" } })).r.status, 401);
+  assert.equal((await call(env, "/admin/api/test", { body: { id: "zz", tool: "x" }, cookie })).r.status, 400);
+  assert.equal((await call(env, "/admin/api/test", { body: { id, tool: "" }, cookie })).r.status, 400);
+  await call(env, "/admin/api/connection", { body: { id, profile: { tier: "read-write", repos: ["me/a"], write_branches: ["agent/*"], deny_paths: ["secrets/**"] } }, cookie });
+  const before = env.STATE.m.get("profiles");
+  const t = async (tool, args, profile) => (await call(env, "/admin/api/test", { body: { id, tool, args, ...(profile ? { profile } : {}) }, cookie })).d;
+  let d = await t("create_or_update_file", { owner: "me", repo: "a", branch: "agent/x", path: "src/a.js" });
+  assert.equal(d.allowed, true); assert.equal(d.effect, "write"); assert.equal(d.tested, "stored settings");
+  d = await t("create_or_update_file", { owner: "me", repo: "a", branch: "main", path: "src/a.js" });
+  assert.equal(d.allowed, false); assert.equal(d.code, "branch_not_allowed");
+  d = await t("create_or_update_file", { owner: "me", repo: "b", branch: "agent/x", path: "x" });
+  assert.equal(d.code, "repo_not_allowed");
+  d = await t("create_or_update_file", { owner: "me", repo: "a", branch: "agent/x", path: "secrets/k" });
+  assert.equal(d.code, "path_denied");
+  d = await t("create_or_update_file", { owner: "me", repo: "a", branch: "agent/x", path: ".github/workflows/ci.yml" });
+  assert.equal(d.code, "workflow_not_allowed");
+  d = await t("delete_repository", { owner: "me", repo: "a" });
+  assert.equal(d.code, "tier_too_low");
+  // unsaved panel values are tested, not the stored ones
+  d = await t("create_or_update_file", { owner: "me", repo: "a", branch: "main", path: "x" }, { tier: "read-write", repos: ["me/a"] });
+  assert.equal(d.allowed, true); assert.equal(d.tested, "panel values (unsaved)");
+  assert.equal(env.STATE.m.get("profiles"), before, "the tester never writes");
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /<legend>Test a call<\/legend>/);
+  assert.match(html, /<datalist id="ttools">/);
+  assert.match(html, /api\("\/admin\/api\/test",\{id,profile:rf\(\)/);
+});
+
 test("the page carries the risky-change overlay and the same riskyChanges code", async () => {
   const env = setup();
   await loggedIn(env);

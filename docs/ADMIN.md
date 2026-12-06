@@ -120,6 +120,15 @@ every setting with a short explanation, grouped:
 | Lifetime | expires | date-time (your local time) | **never** clears it. After expiry, calls are refused. |
 | Lifetime | sign-in idle limit | days, empty = 30, `off` | OAuth only: a sign-in unused this long ends. |
 
+**Test a call** (bottom of the panel): type a tool (e.g. `create_or_update_file`), a repository, a branch and a
+path, then **Test**. It answers **ALLOWED** (read / write / destructive action) or **REFUSED** with the rule that
+decided it, using the values shown in the panel (saved or not) and the same check as a real call. Nothing is called
+or changed. GitHub itself can still refuse (token access, branch protection).
+
+**Edit-conflict guard:** if the connection changed after you opened it (another tab, emergency stop, a
+`PROFILES_CONFIG` deploy, an OAuth restore), Save / Reset is refused with *"changed since you opened it"* and a
+**Reload this connection** button, instead of silently overwriting the newer settings.
+
 The **Save** bar stays at the bottom of the panel. **Close** (or clicking another line) asks first if you have
 unsaved changes. After a save the panel stays open with the stored values.
 
@@ -262,6 +271,7 @@ GitHub instead:
 |---|---|
 | `GET /admin/api/state` | connections, login mode, listed tools, events |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
+| `POST /admin/api/test` | `{id, tool, args:{owner, repo, branch, path}, profile?}` -> `{allowed, effect, code, reason}`; writes nothing |
 | `POST /admin/api/presets` | `{action:"save", name, fields}` · `{action:"delete", name}` (state shows `presets` + `builtin_presets`) |
 | `POST /admin/api/connection` | `{id, profile}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
 | `POST /admin/api/stop` | `{action:"stop", confirm:"stop"}` · `{action:"resume"}` |
@@ -293,4 +303,6 @@ GitHub instead:
 | Hand-over: "GitHub answered 403/404" | `MCP_GH_PAT` lacks Actions write, or `GH_REPO` is wrong. | Fix the token permission. Meanwhile, run the hand-over by hand; the error shows the command. |
 | Hand-over: "one per 10 minutes" | One was started recently. | Wait. Check the Actions tab for the new run. |
 | A save is not in effect yet | KV propagation. | Wait up to about 60 s. |
+| Save says "changed since you opened it" | Another tab, an emergency stop, a deploy or a restore changed the connection. | **Reload this connection**, then make your change again. |
+| An agent is refused and you don't know why | | Open its connection → **Test a call** with the same tool / repo / branch / path; the answer names the rule. |
 | runner check stays "not seen yet" | No runner has started since the token was added. | Click **Hand over runner now**, or wait for the next start. |
