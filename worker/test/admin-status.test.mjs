@@ -190,6 +190,23 @@ test("alerts: tokens, connections, branch lock, enforcement", () => {
   assert.ok(al.slice(firstInfo).every((x) => x.level !== "warn"), "warnings first");
 });
 
+test("alerts: tidy-up hints for removed keys, ended and unused OAuth sign-ins", () => {
+  const now = Date.parse("2026-12-06T00:00:00Z");
+  const t = adminAlerts({ now, rows: [
+    { id: "k1", present: false, stored: true, profile: { label: "old bot" } },
+    { id: "k2", present: true, stored: true, profile: {} },
+    { id: "k3", present: false, stored: false, profile: {} },
+    { id: "o1", present: false, stored: true, oauth: true, idle: { live: false }, profile: { label: "OAuth: Claude" } },
+    { id: "o2", present: false, stored: true, oauth: true, idle: { live: true, last_used: "2026-11-01T00:00:00Z" }, profile: {} },
+    { id: "o3", present: false, stored: true, oauth: true, idle: { live: true, last_used: "2026-11-30T00:00:00Z" }, profile: {} },
+  ] }).map((x) => x.level + " " + x.text).join("\n");
+  assert.match(t, /info connection "old bot" \(k1\): its key is no longer in MCP_KEY/);
+  assert.match(t, /info connection "OAuth: Claude" \(o1\): this OAuth sign-in has ended/);
+  assert.match(t, /info connection o2: OAuth sign-in not used for 35 days/);
+  assert.doesNotMatch(t, /k2|k3|o3/);
+  assert.doesNotMatch(t, /o1.*no longer in MCP_KEY/, "OAuth rows are not 'key removed'");
+});
+
 test("handoverSlot and statusView", () => {
   assert.equal(handoverSlot("vpc:h"), "");
   assert.equal(handoverSlot("vpc"), "h");

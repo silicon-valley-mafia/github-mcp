@@ -58,6 +58,9 @@ This is the first section. It only reads: it writes nothing to storage and never
 | EXTRA_GH_PATS: … | A line of the secret could not be used. | Fix that line in the secret. |
 | connection … expires … (within 7 days) / expired | A connection's expiry date is near or has passed. | Change **expires** on its row, or let it lapse. |
 | EMERGENCY STOP active | You switched connections off with the stop button. | Click **Resume** when ready. |
+| connection …: its key is no longer in MCP_KEY | Settings are stored for a key you removed. | Open it → **Reset to default** (deletes them). |
+| connection …: this OAuth sign-in has ended | The app's sign-in ended (idle limit, switched off, revoked). | Open it → **Reset to default**; the app can sign in again any time. |
+| connection …: OAuth sign-in not used for N days | Not used for 14+ days. | Switch it off if you no longer use that app. |
 | auto-off timer not set | The page stays on until you turn it off. | Optional: set a timer. |
 
 **Status line.** It shows:
