@@ -10,7 +10,7 @@ import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tok
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, TEST_SUITES, TEST_GAP_MS, runView } from "./admin-status.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -273,7 +273,7 @@ async function connectionsView(env, clientKeys) {
   for (const k of clientKeys(env)) {
     const id = await keyId(k);
     present.add(id);
-    rows.push({ id, present: true, stored: !!data.connections[id], profile: profileFor(data, id, env) });
+    rows.push({ id, present: true, stored: !!data.connections[id], profile: profileFor(data, id, env), history: historyFor(data, id) });
   }
   for (const id of Object.keys(data.connections)) {
     if (present.has(id)) continue;
@@ -284,7 +284,7 @@ async function connectionsView(env, clientKeys) {
     const via = oauth && data.oauth && data.oauth[id] ? data.oauth[id].via || "" : "";
     let idle = null;
     if (oauth) { try { idle = await idleInfo(env, data, id); } catch {} } // display only
-    rows.push({ id, present: false, stored: true, profile, ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
+    rows.push({ id, present: false, stored: true, profile, history: historyFor(data, id), ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
   }
   return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null,
     presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS };
@@ -329,7 +329,12 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
     const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadProfiles(env);
-    for (const id of ids) data.connections[id] = normalizeProfile(cfg.connections[id] || {}, profileFor(data, id, env).tier);
+    for (const id of ids) {
+      const before = profileFor(data, id, env);
+      const wasStored = !!data.connections[id];
+      data.connections[id] = normalizeProfile(cfg.connections[id] || {}, before.tier);
+      pushHistory(data, id, before, profileFor(data, id, env), { reason: "before PROFILES_CONFIG import", stored: wasStored });
+    }
     data.imported_at = new Date().toISOString();
     await saveProfiles(env, data);
     const s = await env.STATE.get("admin", "json");
@@ -470,10 +475,14 @@ export async function handleAdmin(request, env, path, deps) {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    // #141: the version this request replaces (effective profile) goes into data.history when it really changes.
+    const before = profileFor(data, b.id, env);
+    const wasStored = !!data.connections[b.id];
     if (b.restore || b.dismiss_restore) {
       // OAuth reconnect: copy (restore) or stop offering (dismiss) the permissions of an earlier sign-in of the same app.
       const r = b.restore ? applyRestore(data, b.id, env) : dismissRestore(data, b.id);
       if (r.error) return j({ error: r.error }, 409);
+      if (b.restore) pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before restore", stored: wasStored });
       logEvent(s, b.restore ? `connection ${b.id} restored from ${r.restored.from}: tier=${data.connections[b.id].tier}` : `connection ${b.id}: restore offer dismissed`);
       await saveProfiles(env, data);
       await saveState(env, s);
@@ -501,6 +510,7 @@ export async function handleAdmin(request, env, path, deps) {
       const wfw = data.connections[b.id].workflow_writes;
       logEvent(s, `connection ${b.id} set: tier=${data.connections[b.id].tier}${data.connections[b.id].enabled ? "" : " (disabled)"}${idl === null ? "" : idl === 0 ? ", sign-in idle limit off" : `, sign-in idle limit ${idl} d`}${wfw === "off" ? "" : `, workflow writes ${Array.isArray(wfw) ? wfw.join(" ") : wfw}`}`);
     }
+    pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
     await saveProfiles(env, data);
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
@@ -771,7 +781,7 @@ const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.
 const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","api_rules","extra_tokens","listing","allow_tools","deny_tools","calls_per_minute"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=J(p[k])}};
 const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
 function closeP(){cur=null;dirty=false;$("cp").style.display="none";selRow()}
-function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;
+function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
 box.innerHTML='<p><button data-a="close" style="float:right">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
 +F("label","Your name for this connection.",t("label",p.label))+rbox(r)
 +'<fieldset><legend>Preset</legend><select data-p>'+popts()+'</select> <button data-a="preset">Apply</button><div class="h">Fills the permission fields below. Nothing is saved until you press Save, so the warnings still apply. Label, on/off and expiry stay as they are.</div><input class="w" data-pn placeholder="name for a new preset, e.g. TDrive project"><div style="margin-top:.3rem"><button data-a="psave">Save these settings as a preset</button> <button data-a="pdel">Delete the chosen preset</button></div><div class="h">A preset keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, tools and calls/min: one per project works well.</div></fieldset>'
@@ -795,6 +805,8 @@ box.innerHTML='<p><button data-a="close" style="float:right">Close</button><b>Co
 +(r.oauth?F("sign-in idle limit (OAuth only; days, empty = 30, off = never)","The sign-in ends after this many days unused.",'<input class="w" style="width:5rem" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':'')):'')
 +'</fieldset><fieldset><legend>Test a call</legend><div class="h">Would this connection be allowed? Uses the values shown above (saved or not) and the same check as a real call. Nothing is called or changed.</div>'
 +'<input class="w" data-tt list="ttools" placeholder="tool, e.g. create_or_update_file"><input class="w" data-tr placeholder="repository: owner/repo"><input class="w" data-tb placeholder="branch (for writes), e.g. main"><input class="w" data-tp placeholder="file path, e.g. .github/workflows/ci.yml"><div style="margin-top:.3rem"><button data-a="test">Test</button> <span data-tres></span></div></fieldset>'
++'<fieldset><legend>Earlier versions</legend><div class="h">What this connection had before its last changes (newest first, up to 5). Load one to fill the form with it; nothing changes until you press Save, and the warnings still apply.</div>'
++((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>':'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
 $("cp").style.display="block";$("cp").scrollTop=0;selRow()}
 $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
@@ -829,6 +841,7 @@ if(a==="reload"){dirty=false;load();return}
 if(a==="test"){const v=(s)=>tr.querySelector(s).value.trim();const rp=v("[data-tr]").split("/");const args={};if(rp.length===2&&rp[0]&&rp[1]){args.owner=rp[0];args.repo=rp[1]}if(v("[data-tb]"))args.branch=v("[data-tb]");if(v("[data-tp]"))args.path=v("[data-tp]");
 const out=tr.querySelector("[data-tres]");const r=await api("/admin/api/test",{id,profile:rf(),tool:v("[data-tt]"),args});out.innerHTML=r.s!==200?'<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>':r.d.allowed?'<span class="ok"><b>ALLOWED</b> ('+esc(r.d.effect)+' action)</span>':'<span class="err"><b>REFUSED</b> ('+esc(r.d.code)+'): '+esc(r.d.reason)+'</span>';return}
 if(a==="preset"){const f=pget(tr.querySelector("[data-p]").value);if(!f){msg('<span class="err">choose a preset first</span>');return}fill(tr,applyPreset(rf(),f));dirty=true;msg('<span class="ok">preset filled in: check the fields, then Save</span>');return}
+if(a==="hload"){const e=((rowsById[id]||{}).history||[])[Number(btn.dataset.i)];if(!e){msg('<span class="err">that version is gone: reload the page</span>');return}const p=e.profile;fill(tr,p);g("label").value=p.label||"";g("enabled").checked=p.enabled!==false;g("expires_at").value=isoToLocal(p.expires_at);if(g("oauth_idle_days"))g("oauth_idle_days").value=p.oauth_idle_days===0?"off":(p.oauth_idle_days??"");tr.dataset.fh=e.at;dirty=true;msg('<span class="ok">version of '+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC filled in: check the fields, then Save</span>');return}
 if(a==="psave"||a==="pdel"){const sel=tr.querySelector("[data-p]").value;const name=a==="psave"?tr.querySelector("[data-pn]").value.trim():(sel.startsWith("c:")?sel.slice(2):"");if(!name){msg('<span class="err">'+(a==="psave"?"type a name for the preset":"choose one of your presets to delete")+'</span>');return}
 if(a==="psave"&&presets.custom[name]&&!confirm("Replace your preset "+name+"?"))return;if(a==="pdel"&&!confirm("Delete your preset "+name+"?"))return;
 const r=await api("/admin/api/presets",a==="psave"?{action:"save",name,fields:rf()}:{action:"delete",name});if(r.s!==200){msg('<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>');return}presets.custom=r.d.presets;tr.querySelector("[data-p]").innerHTML=popts();$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";msg('<span class="ok">preset '+esc(name)+(a==="psave"?" saved":" deleted")+'</span>');return}
@@ -837,7 +850,7 @@ if(a==="noidle"){g("oauth_idle_days").value="off";return}
 if(a==="wfon"){g("workflow_writes").value="on";return}
 if(a==="wfoff"){g("workflow_writes").value="off";return}
 if(a==="noexp"){g("expires_at").value="";return}
-const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id]};
+const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
 if(a==="save"&&tr.dataset.ok!=="1"){const rk=riskyChanges(profs[id]||{},body.profile,tiers);if(rk.length){const w=wideningChanges(profs[id]||{},body.profile,tiers);pend=tr;$("rwid").textContent=id;$("rwlist").innerHTML=rk.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=w.length?"All changes that widen access: "+w.join("; "):"";$("rwarn").style.display="block";$("rwno").focus();return}}
 if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){const w=wideningChanges(profs[id]||{},body.profile,tiers);if(w.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+w.join("\\n- ")+"\\n\\nSave anyway?"))return}
 const {s,d}=await api("/admin/api/connection",body);if(s===200){dirty=false;load()}else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':"")});
