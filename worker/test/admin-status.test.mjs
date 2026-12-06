@@ -389,6 +389,51 @@ test("permission tester: same checkCall as real calls, on stored or unsaved valu
   assert.match(html, /api\("\/admin\/api\/test",\{id,profile:rf\(\)/);
 });
 
+test("self-check: GET shows the latest run per suite; POST starts one (sandbox inputs), once per 10 min, logged", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  assert.equal((await call(env, "/admin/api/tests", { method: "GET" })).r.status, 401);
+  const keep = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url); seen.push({ u, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (/\/actions\/workflows\/e2e\.yml\/runs\?per_page=1$/.test(u)) return new Response(JSON.stringify({ workflow_runs: [{ status: "completed", conclusion: "success", html_url: "https://github.com/o/r/actions/runs/1", created_at: "2026-12-06T09:00:00Z", head_sha: "abcdef1234567890", event: "workflow_dispatch", logs_url: "SECRETISH" }] }), { status: 200 });
+    if (/e2e-safety\.yml\/runs/.test(u)) return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    if (/\/runs\?per_page=1$/.test(u)) return new Response(null, { status: 404 });
+    if (u.includes("/dispatches")) return new Response(null, { status: 204 });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    let { r, d } = await call(env, "/admin/api/tests", { method: "GET", cookie });
+    assert.equal(r.status, 200);
+    const by = Object.fromEntries(d.suites.map((x) => [x.id, x]));
+    assert.deepEqual(Object.keys(by), ["e2e", "safety", "tools", "protocol"]);
+    assert.deepEqual(by.e2e.last, { status: "completed", conclusion: "success", url: "https://github.com/o/r/actions/runs/1", created_at: "2026-12-06T09:00:00Z", sha: "abcdef12", event: "workflow_dispatch" });
+    assert.equal(by.safety.last, null, "never run");
+    assert.match(by.tools.last.error, /404/);
+    assert.ok(!JSON.stringify(d).includes("SECRETISH"));
+    assert.equal((await call(env, "/admin/api/tests", { body: { suite: "nope" }, cookie })).r.status, 400);
+    assert.equal((await call(env, "/admin/api/tests", { body: { suite: "toString" }, cookie })).r.status, 400);
+    ({ r, d } = await call(env, "/admin/api/tests", { body: { suite: "safety" }, cookie }));
+    assert.equal(r.status, 200, JSON.stringify(d));
+    const disp = seen.filter((x) => x.u.includes("/dispatches"));
+    assert.equal(disp.length, 1);
+    assert.match(disp[0].u, /\/repos\/o\/github-mcp\/actions\/workflows\/e2e-safety\.yml\/dispatches$/);
+    assert.deepEqual(disp[0].body.inputs, { repo: "mcp-tool-sandbox" });
+    assert.equal((await call(env, "/admin/api/tests", { body: { suite: "safety" }, cookie })).r.status, 429, "once per 10 min");
+    assert.equal((await call(env, "/admin/api/tests", { body: { suite: "e2e" }, cookie })).r.status, 200, "other suites independent");
+    assert.equal(seen.filter((x) => x.u.includes("/dispatches")).at(-1).body.inputs, undefined, "no inputs for e2e");
+    const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+    assert.ok(st.log.some((e) => /test started: write safety \(e2e-safety\.yml\)/.test(e.what)));
+    ({ d } = await call(env, "/admin/api/tests", { method: "GET", cookie }));
+    assert.ok(d.suites.find((x) => x.id === "safety").started_here);
+  } finally { globalThis.fetch = keep; }
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /<h3>Self-check \(live tests\)<\/h3>/);
+  assert.match(html, /<tbody id="trows">/);
+  assert.match(html, /if\(!tLoaded\)\{tLoaded=true;tLoad\(\)\}/, "results fetched once per page load, not on every save");
+});
+
 test("the page carries the risky-change overlay and the same riskyChanges code", async () => {
   const env = setup();
   await loggedIn(env);

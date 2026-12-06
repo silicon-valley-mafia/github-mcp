@@ -82,6 +82,21 @@ export function statusView({ version, health = null, live = null, now = Date.now
   };
 }
 
+// #139 self-check: the live test workflows the owner runs after a change. All use the throwaway sandbox repo.
+export const TEST_SUITES = {
+  e2e: { file: "e2e.yml", name: "end-to-end", inputs: null },
+  safety: { file: "e2e-safety.yml", name: "write safety", inputs: { repo: "mcp-tool-sandbox" } },
+  tools: { file: "e2e-tools.yml", name: "tool matrix", inputs: { repo: "mcp-tool-sandbox" } },
+  protocol: { file: "e2e-protocol.yml", name: "protocol", inputs: null },
+};
+export const TEST_GAP_MS = 10 * 60 * 1000;
+// One run from GET .../actions/workflows/{file}/runs -> what the page shows (no logs, no secrets).
+export function runView(run) {
+  if (!run) return null;
+  return { status: run.status || null, conclusion: run.conclusion || null, url: run.html_url || null,
+    created_at: run.created_at || null, sha: run.head_sha ? String(run.head_sha).slice(0, 8) : null, event: run.event || null };
+}
+
 // Presets (#137, Deepesh 2026-12-06: "having preset sounds nice, can make project presets"). A preset fills the
 // permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
 // Label, on/off, expiry and the OAuth idle limit are never part of a preset.
