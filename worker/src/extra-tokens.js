@@ -1,0 +1,123 @@
+// custom GitHub MCP Worker - extra GitHub tokens, source A (TODO #131).
+// PATs of OTHER accounts (e.g. a friend's PAT for a joint project) added on the admin page. Stored in KV
+// "extra_tokens" encrypted with AES-GCM; the key is derived (HKDF-SHA256) from RUNNER_KEY, so a KV dump alone does
+// not reveal a token. The runner fetches the decrypted list from GET /runner/tokens with its runner key every 60 s and
+// picks a token per call (runner/extra-tokens.mjs). The admin page only ever sees name, account, hint, expiry.
+// KV shape: { version, prefer_default: "mine"|"this", tokens: [{ name, enc, iv, hint, prefer, account, expires, added_at }] }
+export const EXTRA_KV = "extra_tokens";
+export const EXTRA_MAX = 20;
+export const EXTRA_PREFS = ["mine", "this"];
+const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RESERVED = new Set(["primary", "app", "reserve_pat", "main", "mine"]);
+export const validExtraName = (n) => NAME_RE.test(String(n || "")) && !RESERVED.has(String(n));
+
+const enc = new TextEncoder();
+const b64 = (u8) => btoa(String.fromCharCode(...new Uint8Array(u8)));
+const unb64 = (s) => Uint8Array.from(atob(String(s)), (c) => c.charCodeAt(0));
+
+async function keyOf(secret) {
+  if (!secret || String(secret).length < 16) throw new Error("RUNNER_KEY is not set (needed to encrypt extra tokens)");
+  const base = await crypto.subtle.importKey("raw", enc.encode(String(secret)), "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc.encode("custom-github-mcp/extra-tokens/v1"), info: enc.encode("aes-gcm") },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+export async function sealToken(secret, token) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await keyOf(secret), enc.encode(String(token)));
+  return { enc: b64(ct), iv: b64(iv) };
+}
+export async function openToken(secret, rec) {
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(rec.iv) }, await keyOf(secret), unb64(rec.enc));
+  return new TextDecoder().decode(pt);
+}
+
+export async function loadExtra(env) {
+  const d = env.STATE ? await env.STATE.get(EXTRA_KV, "json") : null;
+  return { version: Number((d && d.version) || 0), prefer_default: EXTRA_PREFS.includes(d && d.prefer_default) ? d.prefer_default : "mine",
+    tokens: Array.isArray(d && d.tokens) ? d.tokens : [] };
+}
+async function saveExtra(env, d) {
+  d.version = (Number(d.version) || 0) + 1;
+  await env.STATE.put(EXTRA_KV, JSON.stringify(d));
+  return d;
+}
+// What the admin page sees: never the token.
+export function publicView(d) {
+  return { prefer_default: d.prefer_default, max: EXTRA_MAX,
+    tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
+      expires: t.expires || null, added_at: t.added_at || null })) };
+}
+
+// GitHub check of a new token: the account it belongs to + its expiry ("never" for none).
+async function checkWithGitHub(token, fetchImpl) {
+  const r = await fetchImpl("https://api.github.com/user", { headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json",
+    "user-agent": "custom-github-mcp-worker", "x-github-api-version": "2022-11-28" } });
+  if (r.status === 401) return { error: "GitHub rejected this token (mistyped, revoked or expired)" };
+  if (r.status !== 200) return { error: `GitHub answered HTTP ${r.status} to GET /user; try again` };
+  const d = await r.json().catch(() => ({}));
+  const ex = r.headers.get("github-authentication-token-expiration");
+  return { account: d && d.login ? String(d.login) : null, expires: ex ? String(ex) : "never" };
+}
+
+// Admin API body { action: add | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
+export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, now = () => new Date() } = {}) {
+  const d = await loadExtra(env);
+  const action = String((b && b.action) || "");
+  const name = String((b && b.name) || "").trim().toLowerCase();
+  const pref = (v) => { const s = String(v || "default").trim().toLowerCase(); return s === "default" || EXTRA_PREFS.includes(s) ? s : null; };
+  if (action === "add") {
+    const token = String((b && b.token) || "").trim();
+    if (!validExtraName(name)) return { status: 400, error: "name: 1-32 of a-z 0-9 _ - (not primary/app/main/mine)" };
+    if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token named "${name}" exists; remove it first to replace it` };
+    if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens` };
+    if (!/^[A-Za-z0-9_]{20,255}$/.test(token)) return { status: 400, error: "that does not look like a GitHub token (ghp_..., github_pat_...)" };
+    if (env.MCP_GH_PAT && token === env.MCP_GH_PAT) return { status: 400, error: "this is the main token itself" };
+    const p = pref(b.prefer);
+    if (!p) return { status: 400, error: "prefer: default, mine or this" };
+    const c = await checkWithGitHub(token, fetchImpl);
+    if (c.error) return { status: 400, error: c.error };
+    if (!primaryLogin && env.MCP_GH_PAT) { try { primaryLogin = (await checkWithGitHub(env.MCP_GH_PAT, fetchImpl)).account || null; } catch {} }
+    if (primaryLogin && c.account && c.account.toLowerCase() === String(primaryLogin).toLowerCase())
+      return { status: 400, error: `this token belongs to ${c.account}, the main account: it reaches nothing new` };
+    const s = await sealToken(env.RUNNER_KEY, token);
+    d.tokens.push({ name, ...s, hint: `${token.slice(0, 4)}…${token.slice(-4)}`, prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString() });
+    await saveExtra(env, d);
+    return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
+  }
+  if (action === "remove") {
+    const n = d.tokens.length;
+    d.tokens = d.tokens.filter((t) => t.name !== name);
+    if (d.tokens.length === n) return { status: 404, error: `no token named "${name}"` };
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  if (action === "prefer") {
+    const t = d.tokens.find((x) => x.name === name);
+    const p = pref(b.prefer);
+    if (!t) return { status: 404, error: `no token named "${name}"` };
+    if (!p) return { status: 400, error: "prefer: default, mine or this" };
+    t.prefer = p;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  if (action === "default") {
+    const p = String((b && b.prefer) || "").trim().toLowerCase();
+    if (!EXTRA_PREFS.includes(p)) return { status: 400, error: "default preference: mine or this" };
+    d.prefer_default = p;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  return { status: 400, error: "action: add, remove, prefer or default" };
+}
+
+// GET /runner/tokens (runner key checked by the caller): the decrypted list for the runner.
+export async function runnerTokens(env) {
+  const d = await loadExtra(env);
+  const tokens = [];
+  const errors = [];
+  for (const t of d.tokens) {
+    try { tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" }); }
+    catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
+  }
+  return { version: d.version, prefer_default: d.prefer_default, tokens, ...(errors.length ? { errors } : {}) };
+}
