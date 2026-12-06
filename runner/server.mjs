@@ -39,6 +39,8 @@ import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
+import { makeExtraTokens } from "./extra-tokens.mjs";
+import { effectOf } from "../worker/src/profiles.js";
 import { workflowGuardStats } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
 import { makeLabeler } from "./ifc.mjs";
@@ -46,7 +48,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.47.1";
+export const SERVER_VERSION = "0.48.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -174,6 +176,16 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
   if (!pool) return once;
   return async (gmsUrl, token, body) => {
     const tool = body && body.params && String(body.params.name || "");
+    // #131: a call on a repository an extra token should serve runs with that token (no reserve logic: other account).
+    if (pool.extraFor && tool && body.method === "tools/call") {
+      const a = (body.params && body.params.arguments) || {};
+      if (a.owner && a.repo) {
+        let eff = "write";
+        try { eff = effectOf(tool, a); } catch {}
+        const ex = await pool.extraFor({ owner: String(a.owner), repo: String(a.repo), write: eff !== "read" });
+        if (ex) return once(gmsUrl, ex.token, body);
+      }
+    }
     // #125: resolve the token once and blame the source that was really used (user-scoped tools use the primary).
     const tok = typeof token === "function" ? token(tool || undefined) : token;
     const name = (pool.nameOf && pool.nameOf(tok)) || pool.currentName();
@@ -267,7 +279,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const api = makeGithubApi({ gh });
   tools.github_api = api.tools.github_api;
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
-  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null });
+  // #131: git sessions / gh CLI on a repository an extra token serves use that token.
+  const tokenFor = pool && pool.extraFor ? async (owner, repo, write) => { const ex = await pool.extraFor({ owner, repo, write }); return ex ? ex.token : null; } : null;
+  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, tokenFor });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
   const wikiRoot = path.join(scratchRoot(), "wiki-sessions");
@@ -276,7 +290,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null });
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor });
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
@@ -348,10 +362,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(1);
   }
   // #103 reserve token: primary MCP_GH_PAT, reserve = GitHub App (GH_APP_*) and/or RESERVE_PAT of another account.
+  // #131 extra tokens: secret EXTRA_GH_PATS (B) + the admin page list fetched from the Worker (A).
+  const extras = makeExtraTokens({ primary: token, envText: process.env.EXTRA_GH_PATS || "", workerUrl: process.env.WORKER_URL || "",
+    runnerKey, log: (m) => console.log(m) });
   const pool = makeTokenPool({ primary: token, reservePat: process.env.RESERVE_PAT || "", appId: process.env.GH_APP_ID || "",
-    appKey: process.env.GH_APP_PRIVATE_KEY || "", appInstallationId: process.env.GH_APP_INSTALLATION_ID || "", log: (m) => console.log(m) });
+    appKey: process.env.GH_APP_PRIVATE_KEY || "", appInstallationId: process.env.GH_APP_INSTALLATION_ID || "", log: (m) => console.log(m), extras });
   await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 20000))]);
-  setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
+  // Owners an extra token reaches are allowed too (ALLOWED_OWNERS + them), kept in sync with the token list.
+  const baseOwners = String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
+  const syncOwners = () => { const all = [...new Set([...baseOwners, ...pool.extraOwners()].map((x) => x.toLowerCase()))]; process.env.ALLOWED_OWNERS = all.join(","); };
+  syncOwners();
+  setInterval(() => { pool.refresh().then(syncOwners, () => {}); }, 60000).unref();
   const tokenNow = (tool) => pool.current(tool);
   const gh = makeGh(token, (url, init) => pool.fetch(url, init));
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).

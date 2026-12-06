@@ -60,7 +60,9 @@ export function spawnGh(args, { cwd, env, timeoutMs, input }) {
   });
 }
 
-export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000 } = {}) {
+export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000,
+  tokenFor = null } = {}) {
+  // #131 tokenFor(owner, repo, write) -> an extra account's token for this repository, or null (main token).
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; throw new Error(`gh_run: ${m}. Nothing was changed.`); };
@@ -96,7 +98,8 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
         fs.mkdirSync(path.dirname(p), { recursive: true });
         fs.writeFileSync(p, b, { flag: "wx", mode: 0o600 });
       }
-      const tok = typeof token === "function" ? token() : token;
+      const extraTok = tokenFor ? await tokenFor(call.owner, call.repo, call.effect !== "read").catch(() => null) : null;
+      const tok = extraTok || (typeof token === "function" ? token() : token);
       const cenv = {
         ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
         GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,

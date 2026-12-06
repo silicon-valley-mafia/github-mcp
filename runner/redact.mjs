@@ -43,6 +43,11 @@ export function redactMode(env = process.env) {
 export function ownSecrets(env = process.env, extra = () => []) {
   const vals = new Set();
   for (const k of SECRET_ENV) { const v = String(env[k] ?? "").trim(); if (v.length >= 12) vals.add(v); }
+  // #131 EXTRA_GH_PATS: "name=token[,prefer]" per line -> each token (also scrubbed while the token is disabled).
+  for (const line of String(env.EXTRA_GH_PATS ?? "").split(/\r?\n/)) {
+    const m = /^\s*[^=\s#]+\s*=\s*([^,\s]+)/.exec(line);
+    if (m && m[1].length >= 12) vals.add(m[1]);
+  }
   for (const v of (extra() || [])) if (typeof v === "string" && v.trim().length >= 12) vals.add(v.trim());
   const out = new Set();
   for (const v of vals) {

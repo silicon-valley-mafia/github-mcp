@@ -13,6 +13,7 @@
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
+import { repoOfUrl } from "./extra-tokens.mjs";
 
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -90,7 +91,8 @@ export function expiryFromReply(status, headers) {
 }
 
 export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
-  fetchImpl = fetch, now = () => Date.now(), log = () => {} } = {}) {
+  fetchImpl = fetch, now = () => Date.now(), log = () => {}, extras = null } = {}) {
+  // #131 extras (runner/extra-tokens.mjs): PATs of other accounts, chosen per repository before the reserve logic.
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
     login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
   const sources = [src("primary", "pat", primary)];
@@ -208,6 +210,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       const ap = byName("app");
       if (ap && ap.enabled) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
       for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
+      if (extras) { try { await extras.init({ primaryAccount: sources[0].login }); } catch {} }
       return pool.stats();
     },
     // Background upkeep (every 60 s): refresh the app token and the remaining counts (/rate_limit costs nothing).
@@ -215,12 +218,17 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       const ap = byName("app");
       if (ap && ap.enabled && (!ap.token || ap.expiresAt - now() < 600000)) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
       for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
+      if (extras) { try { await extras.refresh(); } catch {} }
     },
+    // #131: the extra token a call on owner/repo should use ({ name, token }) or null = the main pool.
+    async extraFor(what) { return extras ? extras.resolve(what) : null; },
+    noteExtraReply(name, status, headers) { if (extras) extras.noteReply(name, status, headers); },
+    extraOwners() { return extras ? extras.owners() : []; },
     // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
     current(tool) { return pickFor(tool ? { tool } : null).token; },
     currentName() { return pick().name; },
     // #125: which source a token belongs to (the official-server wrapper blames the token it really used).
-    nameOf(tok) { const s = sources.find((x) => x.token && x.token === tok); return s ? s.name : null; },
+    nameOf(tok) { const s = sources.find((x) => x.token && x.token === tok); return s ? s.name : (extras ? extras.nameOf(tok) : null); },
     // #125: the official server only gives error TEXT (no headers). Before a source is marked exhausted, ask
     // /rate_limit (free): calls left above 0 and not a secondary limit = a refusal, not a rate limit.
     async confirmLimited(name, text) {
@@ -229,12 +237,23 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       try { await rateLimit(s); } catch { return { limited: true, remaining: s.remaining }; }
       return { limited: !(typeof s.remaining === "number" && s.remaining > 0), remaining: s.remaining };
     },
-    secrets() { return sources.map((s) => s.token).filter((x) => typeof x === "string" && x.length >= 4); },
+    secrets() { return [...sources.map((s) => s.token), ...(extras ? extras.secrets() : [])].filter((x) => typeof x === "string" && x.length >= 4); },
     observe,
     hasReserve() { const t = now(); return switchAt() >= 0 && sources.slice(1).some((s) => usable(s, t)); },
     // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     async fetch(url, init = {}) {
+      // #131: a repository an extra token should serve (connection allowed, preference, access) goes out with it.
+      if (extras) {
+        const rr = repoOfUrl(url);
+        const m = String(init.method || "GET").toUpperCase();
+        const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD" }) : null;
+        if (ex) {
+          const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + ex.token } });
+          extras.noteReply(ex.name, res.status, res.headers);
+          return res;
+        }
+      }
       for (let attempt = 0; attempt < 2; attempt++) {
         const s = attempt === 0 ? pickFor({ url }) : pick();
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
@@ -251,7 +270,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       const ex = (s) => (s.kind === "pat" && s.enabled ? expiryInfo(s.patExpiry, t, wd) : null);
       return {
         active, switch_at: sa < 0 ? "off" : sa, has_reserve: pool.hasReserve(), ...stats,
-        expiry_warn_days: wd, expiry_warning: sources.some((s) => { const e = ex(s); return !!(e && e.expiry_warning); }),
+        expiry_warn_days: wd, expiry_warning: sources.some((s) => { const e = ex(s); return !!(e && e.expiry_warning); })
+          || (extras ? extras.stats().tokens.some((x) => x.enabled && typeof x.days_left === "number" && x.days_left <= wd) : false),
+        ...(extras ? { extra: extras.stats() } : {}),
         sources: sources.map((s) => ({ name: s.name, kind: s.kind, enabled: s.enabled, reason: s.reason, account: s.login,
           remaining: s.remaining, limit: s.limit, reset_at: s.resetAt ? new Date(s.resetAt).toISOString() : null,
           exhausted_until: s.exhaustedUntil > t ? new Date(s.exhaustedUntil).toISOString() : null,

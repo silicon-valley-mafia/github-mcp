@@ -11,10 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.16.1";
+export const VERSION = "0.17.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
-import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
+import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader } from "./profiles.js";
+import { runnerTokens } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
@@ -598,6 +599,8 @@ async function handleMcp(request, env, ctx) {
   // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
   // with the same unwrapPrefix / unwrapCall. Older runners still get the re-encoded inner call.
   if (workflowsOk) auditExtra = { ...auditExtra, "x-mcp-workflows": "1" };
+  // #131: which extra GitHub tokens (other accounts' PATs, admin page / EXTRA_GH_PATS) this call may use.
+  if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-tokens": extraTokensHeader(conn ? conn.profile : null) };
   if (unwrapped) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
     else bodyOut = JSON.stringify({ ...msg, params });
@@ -835,6 +838,10 @@ export default {
       if (path === "/mcp") return await handleMcp(request, env, ctx);
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
+      if (path === "/runner/tokens" && request.method === "GET") {
+        if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        return json(await runnerTokens(env));
+      }
       if (path === "/wake" && request.method === "POST") {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json({ result: await wake(env) });

@@ -54,8 +54,11 @@ if (!token) {
   process.exit(1);
 }
 
+// #131 extra tokens: EXTRA_GH_PATS only (no Worker here, so every one is allowed).
+const { makeExtraTokens } = await import("./extra-tokens.mjs");
+const extras = String(env.EXTRA_GH_PATS || "").trim() ? makeExtraTokens({ primary: token, envText: env.EXTRA_GH_PATS, env, log, local: true }) : null;
 const pool = makeTokenPool({ primary: token, reservePat: env.RESERVE_PAT || "", appId: env.GH_APP_ID || "",
-  appKey: env.GH_APP_PRIVATE_KEY || "", appInstallationId: env.GH_APP_INSTALLATION_ID || "", log });
+  appKey: env.GH_APP_PRIVATE_KEY || "", appInstallationId: env.GH_APP_INSTALLATION_ID || "", log, extras });
 await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 10000))]);
 setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
@@ -69,6 +72,13 @@ if (!String(env.ALLOWED_OWNERS || "").trim()) {
   } catch (e) {
     log(`could not read the token's account (${String(e.message || e).slice(0, 120)}); set ALLOWED_OWNERS, or the custom tools refuse every repository`);
   }
+}
+// #131: owners an extra token reaches are allowed too.
+if (extras) {
+  const baseOwners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
+  const syncOwners = () => { env.ALLOWED_OWNERS = [...new Set([...baseOwners, ...pool.extraOwners()].map((x) => x.toLowerCase()))].join(","); };
+  syncOwners();
+  setInterval(syncOwners, 60000).unref();
 }
 
 setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
