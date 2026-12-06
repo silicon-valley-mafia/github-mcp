@@ -1,0 +1,260 @@
+# Admin page guide
+
+The admin page is the owner's control panel for this server. It covers:
+- who may do what (connections);
+- other accounts' tokens;
+- which tools are listed;
+- runner settings;
+- a status panel with alerts and emergency controls.
+
+This guide covers every section and the common tasks. Setup details (secrets, variables) are in
+[OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
+
+Contents: [Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Status](#status) ·
+[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Tools listed directly](#tools-listed-directly) ·
+[Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
+[Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
+[Limits and safety](#limits-and-safety) · [Problems](#problems)
+
+## Turning it on and off
+
+The page is **off by default**. While it is off, `/admin` answers 404 like a missing route.
+
+| Do | How |
+|---|---|
+| Turn on | Actions → **"admin: turn admin page ON"** → Run workflow. The workflow writes the one-time passcode to `admin/PASSCODE.md` in your private config repo, never into the public run log. Then open `<worker address>/admin`. |
+| Turn off | Actions → **"admin: turn admin page OFF"**. Sessions end and the passcode file is deleted. Every setting you made stays. |
+| Turn off automatically | Use the [Auto-off timer](#auto-off-timer) on the page. |
+
+Each ON run makes a new passcode and ends every open admin session.
+
+## Logging in
+
+- **Login mode**
+  - **both** (the default): you need the passcode **and** the master password (secret `ADMIN_MASTER_PASSWORD`).
+  - **either**: one of the two is enough.
+  - See [Login mode](#login-mode) to change it.
+- 5 wrong logins lock the login for 15 minutes.
+- A session lasts 60 minutes. After that, log in again. The passcode stays the same while the page stays on.
+- **Log out** ends the session at once.
+- The page never shows a client key, a token, the runner address or a secret.
+
+## Status
+
+This is the first section. It only reads: it writes nothing to storage and never starts a runner.
+
+**Alerts** appear in red (act on it) or grey (for information), warnings first:
+
+| Alert | Meaning | What to do |
+|---|---|---|
+| runner is sleeping / starting | No runner is up right now. | Nothing. The next MCP call (or `wake_runner`) starts one in about 60 s. |
+| a runner is registered but did not answer its status check | The registered runner is stuck or gone. | Click **Hand over runner now**, or wait: the next call notices and starts a new one. |
+| N write(s) went ahead without the cross-runner branch lock | The lock store could not be reached, so a write ran unlocked. This is rare. | Check those writes in the audit log (`lock: "open"`). See TROUBLESHOOTING "branch lock". |
+| PROFILES=off | Connection permissions are **not** enforced. | Set the variable `PROFILES` back to on (or unset it), then run "Worker settings". |
+| AUDIT=off | Tool calls are not logged. | If you did not mean this, set `AUDIT` back to on. |
+| ADMIN_MASTER_PASSWORD is not set | Login depends on the passcode alone. | Add the secret, then redeploy. |
+| extra token "x" expires … / expired | A friend's token runs out within 14 days, or already has. | Ask for a new token, then Remove the old one and Add the new one. |
+| extra token "x" is OFF: reason | The runner stopped using this token, for example because GitHub refused it or it belongs to your own account. | Read the reason. Usually the fix is to replace the token. |
+| EXTRA_GH_PATS: … | A line of the secret could not be used. | Fix that line in the secret. |
+| connection … expires … (within 7 days) / expired | A connection's expiry date is near or has passed. | Change **expires** on its row, or let it lapse. |
+| EMERGENCY STOP active | You switched connections off with the stop button. | Click **Resume** when ready. |
+| auto-off timer not set | The page stays on until you turn it off. | Optional: set a timer. |
+
+**Status line.** It shows:
+- Worker version;
+- runner state and version;
+- transport: `quick` = Quick Tunnel, `vpc:h` = named tunnel, slot h;
+- run id and when the runner came up;
+- minutes until the runner's time limit (it hands over to a fresh runner before then);
+- calls served, calls in flight, idle seconds;
+- the last manual hand-over;
+- when this was checked.
+
+**Refresh** reloads it.
+
+**Hand over runner now.** This starts a new runner (workflow `runner.yml`, `reason=handover`) in the *other*
+concurrency slot.
+- The new runner registers in about 60 s. The old one finishes the calls it is running and then stops.
+- Use it when:
+  - a runner misbehaves;
+  - you changed a runner setting and want it applied now;
+  - a long job is coming and you want it to get a runner with a full lifetime.
+- Limits: at most once per 10 minutes, and refused when no runner is up (there is nothing to replace).
+- Each hand-over is logged in Recent admin events.
+- It needs `MCP_GH_PAT` with **Actions: Read and write** on this repo. The token already needs that to wake the runner.
+
+**Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
+ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
+when an agent misbehaves and you are not sure which key it uses.
+- It takes effect on each connection's next call. Cloudflare KV can take up to about 60 s to reach every location.
+- OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
+- A key added to `MCP_KEY` *after* the stop is not stopped. It starts at `DEFAULT_TIER`, normally read-only.
+- If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
+
+## Connections
+
+The table has one row per client key in `MCP_KEY` and one per OAuth sign-in (`OAuth: <app>`).
+- A key is shown by a 16-hex id: the first 16 hex characters of the key's SHA-256.
+- A row marked *(default)* has nothing stored yet.
+- A row marked *(key removed)* means the key is no longer in `MCP_KEY`. **Reset** deletes its stored settings.
+
+| Field | Values | Notes |
+|---|---|---|
+| label | text | Your name for the connection. |
+| tier | `read-only` < `read-write` < `full` | `full` adds delete / merge / dismiss and other destructive tools. |
+| on | tick | Off = every call is refused. |
+| calls/min | number or empty | Empty = no per-connection limit. |
+| repos | `owner/repo`, `owner/*`, … | Empty = every repository the server may reach. |
+| write branches | branch names / globs | Empty = any branch. When set, writes go only to these branches and tags are refused. |
+| deny paths | path globs | These paths are never written, e.g. `.github/**`, `secrets/**`. |
+| workflows | `off` (default) / `on` / `owner/repo` and `!owner/repo` | Controls writes under `.github/workflows/`. |
+| API rules | e.g. `GET /repos/**` | Empty = no extra limit on raw API calls. |
+| extra tokens | `default` / `all` / `none` / names | `default` = all when the connection can write, none when it is read-only. |
+| listing | default / prefix / compact / full | How tools are listed to this client. |
+| allow tools / deny tools | tool names | allow tools, when set = only these tools; deny tools = never these. |
+| expires | date-time (your local time) | **never** clears it. After expiry, calls are refused. |
+| sign-in idle limit | days, empty = 30, `off` | OAuth only: a sign-in unused this long ends. |
+
+**Save** stores the row; it applies on the next call. **Reset** returns the row to the default.
+
+When a save gives **more** access, the page first lists those changes and asks you to confirm. A save counts as giving
+more access when it:
+- raises the tier;
+- switches the connection on;
+- empties or extends a limit list (repos, write branches, API rules, allow tools);
+- removes deny entries;
+- switches workflow writes on;
+- widens extra tokens;
+- raises or removes calls/min;
+- removes or extends the expiry;
+- switches the sign-in idle limit off.
+
+Saves that only narrow access go through without a question. A replaced list entry (e.g. `feat/*` → `feat/x`) is
+asked about too, because wildcards are not compared and a needless question is the safe side.
+
+**Reconnected? box (OAuth).** When an app signs in again, the page offers the permissions of its earlier sign-in:
+**Restore these permissions** or **Dismiss**. If the app returns to a different site than before, the page shows that
+in red; check it before restoring.
+
+Every save, reset, restore, stop and resume also starts the workflow "profiles - snapshot". It commits the
+permissions to your private config repo, so you have a history you can diff and copy back.
+
+## Extra GitHub tokens
+
+These are PATs of **other** GitHub accounts, for repositories your own token cannot reach (for example a friend's
+joint project).
+
+- **Add:** enter a name, the token and a preference. The Worker checks it with GitHub at once (account, expiry) and
+  stores it encrypted. The page never shows it again, only a short hint.
+- **prefer:**
+  - `mine` = your own token whenever it can do the call; the extra token only where needed.
+  - `this` = the extra token for every repository it reaches.
+  - `default` = the page-wide default (the **Set** button next to *Default preference*).
+- **runner check:** what the runner found. Either `ok · account · N repos`, or `OFF: reason` (refused by GitHub,
+  same account as yours, …). The runner sends this when it starts and whenever a token's state changes.
+- Tokens from the secret `EXTRA_GH_PATS` are listed too, marked *secret*. Change those in the secret, not here.
+- **Remove** deletes the token. Calls fall back to your own token.
+- Commits made with an extra token show **that** account as the author.
+- Ask for a fine-grained, repository-limited token with an expiry date.
+- Which connections may use extra tokens is set by the **extra tokens** field on each row.
+
+More: [USAGE.md → Extra GitHub tokens](USAGE.md).
+
+## Tools listed directly
+
+With prefix listing (the default), the tools ticked here appear as their own tools, so a client can ask for
+confirmation per tool. The rest stay reachable through the `github` tool.
+- Tick tools, add other names if needed, then **Save**. **Default** and **None** are shortcuts.
+- The choice applies at once and is also saved to the repo variable `LISTED_TOOLS`.
+- It applies to every connection.
+
+## Runner settings
+
+These are repo variables the runner reads when it **starts** (upload limits, queue, …). Each row shows the value, the
+default, the allowed range and what it means.
+- Empty = default (the variable is deleted). `off` = no limit.
+- A running runner keeps its values until it stops or is replaced. Click **Hand over runner now** to apply them at once.
+- Rows marked *Worker, applies at once* are Worker settings (e.g. `MCP_MAX_BODY_MB`).
+- An AI agent can change the same variables with `gh variable set NAME --body VALUE`.
+
+## Auto-off timer
+
+Enter N minutes and click **Set** to turn the page off after that time. **No timer** keeps the page on until you run
+"admin: turn admin page OFF".
+
+When the timer runs out, the page is off at once. Within about 5 minutes the Worker also starts the OFF workflow
+itself, which deletes the passcode file.
+
+## Login mode
+
+Choose `both`, `either` or `default` (= the variable `ADMIN_LOGIN_MODE`).
+- Weakening to `either` asks for both the passcode and the master password once.
+- The next ON run applies `ADMIN_LOGIN_MODE` again.
+
+## Recent admin events
+
+The last 50 actions, newest first: logins (ok / refused), saves, resets, restores, token adds and removes, settings,
+timer, login mode, hand-overs, emergency stop / resume. The list is kept while the page state exists; an OFF run
+keeps it.
+
+## Common tasks
+
+| Task | Steps |
+|---|---|
+| Let a new agent write to one repo | 1. Give it a key: add it to `MCP_KEY` and redeploy. 2. Its row appears as read-only. 3. Set tier `read-write`, repos `me/that-repo`, write branches `agent/*`, deny paths `.github/**`. 4. Save, then confirm. |
+| Approve a chat app (OAuth) | 1. Set `OAUTH=on`. 2. Sign in from the app and approve with the master password. 3. Its row appears; set tier and repos. 4. Save. |
+| An app reconnected and lost its permissions | Its new row shows **Reconnected?** → **Restore these permissions**. |
+| Work in a friend's repository | 1. Extra GitHub tokens → Add their fine-grained PAT. 2. After the next runner start (or Hand over runner now), check that *runner check* says ok. |
+| An agent misbehaves | If you know which row: untick **on**, then Save. If you don't: 1. **Emergency stop**. 2. Investigate in the audit log. 3. **Resume**. 4. Switch off the culprit. |
+| Runner seems stuck or slow | Read the alert in Status, then **Hand over runner now**. |
+| Apply a changed runner setting now | Save it in Runner settings, then **Hand over runner now**. |
+| Give a connection temporary access | Set **expires** on its row. The Status panel warns 7 days before. |
+| Done for today | **Log out**. For safety, also run "admin: turn admin page OFF" or set the auto-off timer. |
+| Undo a bad permission change | 1. Open the private config repo → `profiles/` history (snapshot commits). 2. Copy the old values back on the page (or into `PROFILES_CONFIG`). |
+
+## For an AI agent (API)
+
+The page is a thin client over JSON endpoints under `/admin/api/`. Every request is same-origin and uses the session
+cookie. Every POST also needs the header `x-admin: 1` and `content-type: application/json`.
+
+An agent normally does **not** use these endpoints, because it has no session. Agents change the same things through
+GitHub instead:
+- repo variables plus the workflow "Worker settings";
+- the secret `PROFILES_CONFIG` plus a deploy;
+- for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`.
+
+| Endpoint | Does |
+|---|---|
+| `GET /admin/api/state` | connections, login mode, listed tools, events |
+| `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
+| `POST /admin/api/connection` | `{id, profile}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
+| `POST /admin/api/stop` | `{action:"stop", confirm:"stop"}` · `{action:"resume"}` |
+| `POST /admin/api/handover` | `{confirm:"handover"}` |
+| `GET/POST /admin/api/tokens` | list · `{action:"add"/"remove"/"prefer"/"default", …}` |
+| `POST /admin/api/listed` | `{value: ""}` (default) · `{value: "none"}` · `{value: "a,b"}` |
+| `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
+| `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
+| `POST /admin/api/mode` | `{mode, passcode?, password?}` |
+
+## Limits and safety
+
+- The Cloudflare free plan allows about 1,000 storage writes a day.
+  - Reading the page and the Status panel writes nothing.
+  - Each save, stop, resume or token change is one or two writes.
+  - Do not script hundreds of saves.
+- Every POST needs the custom header and a JSON body, which blocks cross-site form posts. This comes on top of a
+  SameSite=Strict, HttpOnly cookie.
+- The page runs under a strict Content-Security-Policy: no outside scripts, no framing.
+- The Worker keeps only a salted hash of the passcode.
+
+## Problems
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `/admin` answers 404 | The page is off, or the timer ran out. | Run "admin: turn admin page ON". |
+| "too many failed logins" | 5 wrong tries. | Wait 15 minutes. |
+| The page shows the login again | The session ended (60 min) or a new ON run happened. | Log in again. |
+| Hand-over: "GitHub answered 403/404" | `MCP_GH_PAT` lacks Actions write, or `GH_REPO` is wrong. | Fix the token permission. Meanwhile, run the hand-over by hand; the error shows the command. |
+| Hand-over: "one per 10 minutes" | One was started recently. | Wait. Check the Actions tab for the new run. |
+| A save is not in effect yet | KV propagation. | Wait up to about 60 s. |
+| runner check stays "not seen yet" | No runner has started since the token was added. | Click **Hand over runner now**, or wait for the next start. |
