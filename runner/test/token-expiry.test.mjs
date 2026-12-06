@@ -49,7 +49,7 @@ function fakeGitHub(expiry = {}) {
     const tok = String((init.headers || {}).authorization || "").replace(/^Bearer /, "");
     const u = String(url).replace("https://api.github.com", "");
     const h = expiry[tok] ? { "github-authentication-token-expiration": expiry[tok] } : {};
-    if (u === "/user") return new Response(JSON.stringify({ login: tok === "B" ? "other" : "deepesh" }), { status: 200, headers: h });
+    if (u === "/user") return new Response(JSON.stringify({ login: tok === "B" ? "other" : "alice" }), { status: 200, headers: h });
     if (u === "/rate_limit") return new Response(JSON.stringify({ resources: { core: { limit: 5000, remaining: 4000, reset: Math.floor(NOW / 1000) + 1800 } } }), { status: 200, headers: h });
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { ...h, "x-ratelimit-remaining": "3999" } });
   };

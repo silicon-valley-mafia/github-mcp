@@ -96,7 +96,7 @@ try {
 
   // images (runner 0.41.0, #105): as=image -> JSON facts without base64 + an MCP image item with the exact bytes.
   {
-    const [io, ir] = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+    const [io, ir] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
     r = await post("tools/call", { name: "read_file_any_size", arguments: { owner: io, repo: ir, path: "runner/test/fixtures/pixel.png", as: "image" } },
       { "mcp-protocol-version": "2025-06-18" });
     const items = (r.body && r.body.result && r.body.result.content) || [];
@@ -118,7 +118,7 @@ try {
   // resources (Worker 0.13.0, #83 P2): github://owner/repo/path = read_file_any_size through the normal tool path.
   {
     const L0 = { "mcp-protocol-version": "2025-06-18" };
-    const [ro, rr] = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+    const [ro, rr] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
     check("resources: initialize advertises resources", !!(i && i.capabilities && i.capabilities.resources), "");
     r = await post("resources/templates/list", {}, L0);
     const tl = r.body && r.body.result && r.body.result.resourceTemplates;
@@ -190,7 +190,7 @@ try {
     lc = s && s.tools && s.tools[0];
   }
   check("paging: list_commits advertises all_pages + max_items", !!(lc && lc.inputSchema.properties.all_pages && lc.inputSchema.properties.max_items), lc ? "found" : "list_commits missing");
-  const repo = (process.env.GITHUB_REPOSITORY || "silicon-valley-mafia/github-mcp").split("/");
+  const repo = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
   r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, all_pages: true, max_items: 25 } }, L);
   const m = textJson(r);
   const ap = m && m._auto_paging;

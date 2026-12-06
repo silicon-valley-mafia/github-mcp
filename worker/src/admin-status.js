@@ -109,7 +109,7 @@ export function runView(run) {
     created_at: run.created_at || null, sha: run.head_sha ? String(run.head_sha).slice(0, 8) : null, event: run.event || null };
 }
 
-// Presets (#137, Deepesh 2026-12-06: "having preset sounds nice, can make project presets"). A preset fills the
+// Presets (#137, owner request 2026-12-06: project presets). A preset fills the
 // permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
 // Label, on/off, expiry and the OAuth idle limit are never part of a preset.
 export const PRESET_FIELDS = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens",
@@ -158,7 +158,7 @@ export function historyFor(data, id) {
   return h.filter((e) => e && e.profile && typeof e.profile === "object");
 }
 
-// The HIGH-RISK subset (Deepesh 2026-12-06: no password re-ask, but a big warning). Plain-language consequences;
+// The HIGH-RISK subset (owner ruling 2026-12-06: no password re-ask, but a big warning). Plain-language consequences;
 // the page shows them in a large red overlay that needs an explicit "Yes, save anyway". Self-contained (injected).
 export function riskyChanges(a, b, tiers) {
   const out = [];

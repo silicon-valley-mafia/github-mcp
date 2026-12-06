@@ -12,7 +12,7 @@ const repo = () => {
 };
 const pr = () => ({
   url: "https://api.github.com/repos/o/r/pulls/45", id: 5, node_id: "PR_x", html_url: "https://github.com/o/r/pull/45", diff_url: "https://github.com/o/r/pull/45.diff",
-  number: 45, state: "open", title: "runner 0.9.3", user: user("silicon-valley-mafia"), body: "x".repeat(1000), labels: [], milestone: null,
+  number: 45, state: "open", title: "runner 0.9.3", user: user("octo-org"), body: "x".repeat(1000), labels: [], milestone: null,
   head: { label: "o:feat", ref: "feat", sha: "a0d4", user: user("o"), repo: repo() }, base: { label: "o:main", ref: "main", sha: "b0a8", user: user("o"), repo: repo() },
   _links: { self: { href: "x" } }, reactions: { total_count: 2, "+1": 2, url: "https://api.github.com/x" }, merged: false,
 });
@@ -25,7 +25,7 @@ test("full = unchanged (same object)", () => {
 test("lean: links/node ids dropped, users -> login, repos -> full_name, html_url kept, >70% smaller", () => {
   const v = pr();
   const s = slim(v, "lean");
-  assert.equal(s.user, "silicon-valley-mafia");
+  assert.equal(s.user, "octo-org");
   assert.equal(s.head.repo, "o/github-mcp");
   assert.equal(s.base.user, "o");
   assert.equal(s.html_url, "https://github.com/o/r/pull/45");
@@ -65,9 +65,9 @@ test("lists of objects slimmed item by item; non-API url kept", () => {
 test("slimReply: JSON text + structuredContent slimmed; plain text, resources and errors untouched", () => {
   const v = pr();
   const r = slimReply({ id: 1, result: { content: [{ type: "text", text: JSON.stringify(v) }, { type: "resource", resource: { text: JSON.stringify(v) } }], structuredContent: v } }, "lean");
-  assert.equal(JSON.parse(r.result.content[0].text).user, "silicon-valley-mafia");
+  assert.equal(JSON.parse(r.result.content[0].text).user, "octo-org");
   assert.equal(r.result.content[1].resource.text, JSON.stringify(v));
-  assert.equal(r.result.structuredContent.user, "silicon-valley-mafia");
+  assert.equal(r.result.structuredContent.user, "octo-org");
   const plain = { id: 1, result: { content: [{ type: "text", text: "successfully downloaded" }] } };
   assert.equal(slimReply(plain, "lean"), plain);
   const err = { id: 1, result: { isError: true, content: [{ type: "text", text: JSON.stringify(v) }] } };
@@ -101,14 +101,14 @@ test("makeVerbosity: strips the arg, bad value refused without a call, default a
   const off = v.official(inner);
   const r = await off("u", "t", { id: 1, method: "tools/call", params: { name: "pull_request_read", arguments: { n: 1, verbosity: "lean" } } });
   assert.deepEqual(seen, { n: 1 });
-  assert.equal(JSON.parse(r.result.content[0].text).user, "silicon-valley-mafia");
+  assert.equal(JSON.parse(r.result.content[0].text).user, "octo-org");
   const bad = await off("u", "t", { id: 2, method: "tools/call", params: { name: "x", arguments: { verbosity: "huge" } } });
   assert.equal(bad.result.isError, true); assert.equal(calls, 1);
   const plain = await off("u", "t", { id: 3, method: "tools/call", params: { name: "x", arguments: {} } });
   assert.equal(typeof JSON.parse(plain.result.content[0].text).user, "object", "default full = unchanged");
   const d = makeVerbosity({ defaultLevel: "lean" }).official(inner);
   const r2 = await d("u", "t", { id: 4, method: "tools/call", params: { name: "x", arguments: {} } });
-  assert.equal(JSON.parse(r2.result.content[0].text).user, "silicon-valley-mafia", "DEFAULT_VERBOSITY applies");
+  assert.equal(JSON.parse(r2.result.content[0].text).user, "octo-org", "DEFAULT_VERBOSITY applies");
   const l = await off("u", "t", { id: 5, method: "tools/list" });
   assert.ok(l.result.tools[0].inputSchema.properties.verbosity);
   assert.deepEqual(v.stats(), { defaultLevel: "full", slimmed: 1, refused: 1 });

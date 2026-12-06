@@ -320,9 +320,9 @@ one per line: `owner/repo [runs|logs_artifacts] [keep_latest] [dry]` — default
 (add `dry` to only report). Blank lines and `#` comments are ignored. Example:
 
 ```
-silicon-valley-mafia/github-mcp runs 20
-silicon-valley-mafia/TDrive runs 5
-silicon-valley-mafia/agent-webchat logs_artifacts 10   # keep run records, drop logs
+your-name/github-mcp runs 20
+your-name/other-repo runs 5
+your-name/busy-repo logs_artifacts 10   # keep run records, drop logs
 ```
 
 No variable = the weekly run does nothing. An invalid line is reported and skipped; the other lines still run,
@@ -676,7 +676,7 @@ The Worker unwraps `github` into a normal call of the inner tool **before** perm
 
 **Extra tools listed directly (`LISTED_TOOLS`, Worker 0.7.2):** by default the prefix listing also shows `delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded` as their own tools, so a client can ask for confirmation per tool. Value: `""` / unset = those six, `none` = none (only the 15 core tools + `github`), or a comma list of any tool names (official ones too, e.g. `get_job_logs`). Unlisted tools stay reachable through `github`. Applies to every connection; ignored in compact / full mode.
 - **Admin page:** section "Tools listed directly" (ticks + other names, Save / Default / None). It applies at once AND writes the repo variable `LISTED_TOOLS` (deletes it for the default), so later settings runs keep it.
-- **An LLM (or you) via the MCP:** `github {gh: {owner: "silicon-valley-mafia", repo: "github-mcp", args: ["variable", "set", "LISTED_TOOLS", "--body", "none"]}}` (or `["variable", "delete", "LISTED_TOOLS"]` for the default), then run the workflow `worker-settings.yml` (`github {tool: "actions_run_trigger", arguments: {method: "run_workflow", owner: "silicon-valley-mafia", repo: "github-mcp", workflow_id: "worker-settings.yml", ref: "main"}}`). Clients re-read the list on their next refresh.
+- **An LLM (or you) via the MCP:** `github {gh: {owner: "<you>", repo: "github-mcp", args: ["variable", "set", "LISTED_TOOLS", "--body", "none"]}}` (or `["variable", "delete", "LISTED_TOOLS"]` for the default), then run the workflow `worker-settings.yml` (`github {tool: "actions_run_trigger", arguments: {method: "run_workflow", owner: "<you>", repo: "github-mcp", workflow_id: "worker-settings.yml", ref: "main"}}`). Clients re-read the list on their next refresh.
 
 Modes (`TOOL_LISTING` variable / setting, or the per-connection `listing` column on the admin page, which wins): `prefix` (default, also when empty) · `compact` (the #93 layout below) · `full` (every tool listed).
 

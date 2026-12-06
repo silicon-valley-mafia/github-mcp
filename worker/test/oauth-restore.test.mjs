@@ -56,7 +56,7 @@ async function signIn(env, ctx, name = "Claude", cb = CLAUDE_CB) {
 }
 const P = (env) => JSON.parse(env.STATE.m.get("profiles"));
 const putP = (env, p) => env.STATE.m.set("profiles", JSON.stringify(p));
-const raise = (env, conn, extra = {}) => { const p = P(env); Object.assign(p.connections[conn], { tier: "read-write", repos: ["silicon-valley-mafia/*"], deny_paths: [".github/*"], ...extra }); putP(env, p); };
+const raise = (env, conn, extra = {}) => { const p = P(env); Object.assign(p.connections[conn], { tier: "read-write", repos: ["octo-org/*"], deny_paths: [".github/*"], ...extra }); putP(env, p); };
 const revoke = (env, ctx, s) => call(env, ctx, "/oauth/revoke", form({ token: s.tok.refresh_token, client_id: s.client.client_id }));
 
 // admin page helpers (login = passcode + master password)
@@ -97,10 +97,10 @@ test("revoke of a raised sign-in, then reconnect: offer shown, nothing applied u
   assert.equal(r.live, false);
   assert.equal(r.from, a.conn);
   assert.equal(r.via, "claude.ai");
-  assert.deepEqual(r.profile.repos, ["silicon-valley-mafia/*"]);
+  assert.deepEqual(r.profile.repos, ["octo-org/*"]);
   // the write is still refused before Restore
   const w = await call(env, ctx, "/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: ["Bearer", b.tok.access_token].join(" ") },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_or_update_file", arguments: { owner: "silicon-valley-mafia", repo: "x", path: "a", content: "b", message: "m", branch: "main" } } }) });
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_or_update_file", arguments: { owner: "octo-org", repo: "x", path: "a", content: "b", message: "m", branch: "main" } } }) });
   assert.match(JSON.stringify(await w.json()), /PERMISSION_DENIED \(tier_too_low/, "write refused before Restore");
 
   const api = await admin(env, ctx);
