@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.15.0";
+export const VERSION = "0.16.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -23,6 +23,8 @@ import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
+import { acquireBranch, releaseBranch, branchLockOn, BranchBusy } from "./branch-lock.js";
+export { BranchLock } from "./branch-lock.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -567,6 +569,18 @@ async function handleMcp(request, env, ctx) {
     runner = await waitForRunner(env, role);
     if (!runner) return method === "tools/call" ? tt(STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
   }
+  // #77: a write that names a branch waits for that branch's turn across ALL runners (branch-lock.js), so two runners
+  // serving calls at once (hand-over overlap, split layout) can't race. Taken after the runner is known (a start can
+  // take a minute) and before the audit event leaves the queue (a refusal here is not an allowed call).
+  let held = null;
+  if (method === "tools/call" && params && !completion && !resourceUri) {
+    try {
+      held = await acquireBranch(env, { method, params });
+    } catch (e) {
+      if (!(e instanceof BranchBusy)) throw e;
+      return tt(`QUEUE_TIMEOUT (retryable): ${e.message}. Nothing was read or changed. Wait a few seconds and repeat the same call.`, true);
+    }
+  }
   let auditExtra = {};
   let sent = [];
   if (method === "tools/call" && params && auditOn(env)) {
@@ -586,9 +600,19 @@ async function handleMcp(request, env, ctx) {
   let res, timedOut = false;
   try {
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
+    // Holding a branch: read the (small) write reply fully before the turn ends, so the next write starts only after
+    // this one is complete. A reply that breaks off mid-way counts as "outcome unknown" (the write may have happened).
+    if (held && res) {
+      try {
+        const body = await res.text();
+        res = new Response(body, { status: res.status, headers: res.headers });
+      } catch { res = null; timedOut = true; }
+    }
   } catch (e) {
     res = null;
     timedOut = !!(e && (e.name === "TimeoutError" || e.name === "AbortError"));
+  } finally {
+    if (held) await releaseBranch(held);
   }
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
@@ -767,7 +791,7 @@ async function handleHealth(request, env) {
     settings: st && st.values ? { updated_at: st.updated_at || null, source: st.source || null, keys: Object.keys(st.values),
       default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env),
       max_body_mb: maxBodyBytes(env) === Infinity ? "off" : maxBodyBytes(env) / 1048576 } : null,
-    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
+    configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, branch_lock: branchLockOn(env), profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
   });
 }
 
