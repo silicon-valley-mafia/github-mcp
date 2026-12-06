@@ -189,6 +189,14 @@ asked about too, because wildcards are not compared and a needless question is t
 **Restore these permissions** or **Dismiss**. If the app returns to a different site than before, the page shows that
 in red; check it before restoring.
 
+**Earlier versions.** The side panel lists what the connection had before its last changes (newest first, up to 5
+per connection, for up to 60 connections). An entry is kept on every save, reset, restore or `PROFILES_CONFIG` import
+that really changes the connection; saving the same values adds nothing. **Load** fills the form with that version
+(label, on/off and expiry too). Nothing changes until you press **Save**, and the warnings and the edit-conflict guard
+still apply. "was the default" means nothing was stored then: saving it stores those values explicitly (use **Reset**
+to go back to "nothing stored"). The versions live inside the same stored permissions, so they cost no extra write and
+survive turning the admin page off and on. Emergency stop and resume do not add entries.
+
 Every save, reset, restore, stop and resume also starts the workflow "profiles - snapshot". It commits the
 permissions to your private config repo, so you have a history you can diff and copy back.
 
@@ -265,7 +273,7 @@ settings, timer, login mode, hand-overs, emergency stop / resume. The list start
 | Apply a changed runner setting now | Save it in Runner settings, then **Hand over runner now**. |
 | Give a connection temporary access | Set **expires** on its row. The Status panel warns 7 days before. |
 | Done for today | **Log out**. For safety, also run "admin: turn admin page OFF" or set the auto-off timer. |
-| Undo a bad permission change | 1. Open the private config repo → `profiles/` history (snapshot commits). 2. Copy the old values back on the page (or into `PROFILES_CONFIG`). |
+| Undo a bad permission change | 1. Open the row → **Earlier versions** → **Load** the one before the change. 2. Check the fields, then **Save**. Older than the last 5 changes: open the private config repo → `profiles/` history (snapshot commits) and copy the old values back on the page (or into `PROFILES_CONFIG`). |
 
 ## For an AI agent (API)
 
@@ -280,11 +288,11 @@ GitHub instead:
 
 | Endpoint | Does |
 |---|---|
-| `GET /admin/api/state` | connections, login mode, listed tools, events |
+| `GET /admin/api/state` | connections (each row with `history`: earlier versions, newest first), login mode, listed tools, events |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
 | `POST /admin/api/test` | `{id, tool, args:{owner, repo, branch, path}, profile?}` -> `{allowed, effect, code, reason}`; writes nothing |
 | `POST /admin/api/presets` | `{action:"save", name, fields}` · `{action:"delete", name}` (state shows `presets` + `builtin_presets`) |
-| `POST /admin/api/connection` | `{id, profile}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
+| `POST /admin/api/connection` | `{id, profile, base?, from_history?}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
 | `POST /admin/api/stop` | `{action:"stop", confirm:"stop"}` · `{action:"resume"}` |
 | `GET/POST /admin/api/tests` | latest run per suite · `{suite:"e2e"/"safety"/"tools"/"protocol"}` starts one |
 | `POST /admin/api/handover` | `{confirm:"handover"}` |

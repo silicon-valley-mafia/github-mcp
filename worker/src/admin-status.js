@@ -133,6 +133,31 @@ export function applyPreset(current, fields) {
   return out;
 }
 
+// Earlier versions per connection (#141, backlog B4 lite: undo without the private config repo). Kept INSIDE the
+// profiles KV object (data.history), so it costs no extra KV write: each save / reset / restore / import that really
+// changes a connection pushes the version it replaced (the effective profile, stored or default). The page can load
+// one back into the side panel; it is then saved like any edit (warnings + edit-conflict guard still apply).
+export const HISTORY_MAX = 5;
+export const HISTORY_IDS_MAX = 60;
+export function pushHistory(data, id, prev, next, { reason = "", stored = true, at = new Date().toISOString() } = {}) {
+  if (!data || !prev || JSON.stringify(prev) === JSON.stringify(next)) return false;
+  const h = data.history && typeof data.history === "object" && !Array.isArray(data.history) ? data.history : {};
+  const old = Array.isArray(h[id]) ? h[id] : [];
+  h[id] = [{ at, reason: String(reason).slice(0, 80), stored: !!stored, profile: prev }, ...old].slice(0, HISTORY_MAX);
+  const ids = Object.keys(h);
+  if (ids.length > HISTORY_IDS_MAX) {
+    const latest = (k) => (h[k] && h[k][0] ? String(h[k][0].at) : "");
+    ids.filter((k) => k !== id).sort((x, y) => latest(x).localeCompare(latest(y)))
+      .slice(0, ids.length - HISTORY_IDS_MAX).forEach((k) => delete h[k]);
+  }
+  data.history = h;
+  return true;
+}
+export function historyFor(data, id) {
+  const h = data && data.history && Array.isArray(data.history[id]) ? data.history[id] : [];
+  return h.filter((e) => e && e.profile && typeof e.profile === "object");
+}
+
 // The HIGH-RISK subset (Deepesh 2026-12-06: no password re-ask, but a big warning). Plain-language consequences;
 // the page shows them in a large red overlay that needs an explicit "Yes, save anyway". Self-contained (injected).
 export function riskyChanges(a, b, tiers) {

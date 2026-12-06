@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
-import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX } from "../src/admin-status.js";
+import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX, pushHistory, historyFor, HISTORY_MAX, HISTORY_IDS_MAX } from "../src/admin-status.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
@@ -370,8 +370,63 @@ test("edit-conflict guard: a save from a stale page is refused (409 stale); a ma
   assert.equal(r.status, 200, JSON.stringify(d));
   // the page sends base on save and reset, and offers a reload on a stale answer
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
-  assert.match(html, /\{id,reset:true,base:profs\[id\]\}:\{id,profile:rf\(\),base:profs\[id\]\}/);
+  assert.match(html, /\{id,reset:true,base:profs\[id\]\}:\{id,profile:rf\(\),base:profs\[id\],/);
   assert.match(html, /d\.code==="stale"\?' <button data-a="reload">/);
+});
+
+test("pushHistory: newest first, at most HISTORY_MAX, no entry without a change, oldest ids dropped past HISTORY_IDS_MAX", () => {
+  const d = {};
+  assert.equal(pushHistory(d, "a", { tier: "full" }, { tier: "full" }), false, "no change = no entry");
+  assert.equal(d.history, undefined);
+  assert.equal(pushHistory(d, "a", null, { tier: "full" }), false);
+  for (let i = 0; i < HISTORY_MAX + 2; i++) pushHistory(d, "a", { tier: "t" + i }, { tier: "x" }, { reason: "r" + i, at: "2026-12-06T10:0" + i + ":00Z", stored: i > 0 });
+  assert.equal(d.history.a.length, HISTORY_MAX);
+  assert.equal(d.history.a[0].profile.tier, "t" + (HISTORY_MAX + 1), "newest first");
+  assert.equal(d.history.a[0].reason, "r" + (HISTORY_MAX + 1));
+  assert.equal(historyFor(d, "a").length, HISTORY_MAX);
+  assert.deepEqual(historyFor(d, "nope"), []);
+  pushHistory(d, "b", { tier: "a" }, { tier: "b" }, { stored: false });
+  assert.equal(d.history.b[0].stored, false);
+  const e = {};
+  for (let i = 0; i < HISTORY_IDS_MAX + 3; i++) pushHistory(e, "id" + i, { tier: "a" }, { tier: "b" }, { at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString() });
+  assert.equal(Object.keys(e.history).length, HISTORY_IDS_MAX);
+  assert.ok(!e.history.id0 && !e.history.id2 && e.history.id3 && e.history["id" + (HISTORY_IDS_MAX + 2)], "the oldest ids go first");
+  assert.equal(pushHistory({ history: [] }, "z", { tier: "a" }, { tier: "b" }), true, "a broken history value is replaced");
+});
+
+test("earlier versions: save / reset / restore keep the replaced version in the same KV write; shown per row; page can load one", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  const id = await keyId(KEY);
+  const row = async () => (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id);
+  const first = (await row()).profile;
+  assert.deepEqual((await row()).history, []);
+  let { r } = await call(env, "/admin/api/connection", { body: { id, profile: { ...first, tier: "read-only", label: "v2" } }, cookie });
+  assert.equal(r.status, 200);
+  ({ r } = await call(env, "/admin/api/connection", { body: { id, profile: { ...first, tier: "read-only", label: "v2" } }, cookie }));
+  let h = (await row()).history;
+  assert.equal(h.length, 1, "saving the same values adds nothing");
+  assert.equal(h[0].profile.tier, first.tier);
+  assert.equal(h[0].reason, "before save");
+  ({ r } = await call(env, "/admin/api/connection", { body: { id, profile: { ...h[0].profile }, from_history: h[0].at }, cookie }));
+  h = (await row()).history;
+  assert.equal(h[0].profile.label, "v2");
+  assert.match(h[0].reason, /^before loading the version of /);
+  assert.equal((await row()).profile.tier, first.tier, "loaded version saved");
+  await call(env, "/admin/api/connection", { body: { id, reset: true }, cookie });
+  h = (await row()).history;
+  assert.equal(h[0].reason, "before reset");
+  assert.equal(h.length, 3);
+  const stored = JSON.parse(env.STATE.m.get("profiles"));
+  assert.equal(stored.history[id].length, 3, "kept inside the profiles KV object");
+  // a refused save (bad tier) and a stale save add nothing
+  await call(env, "/admin/api/connection", { body: { id, profile: { tier: "root" } }, cookie });
+  await call(env, "/admin/api/connection", { body: { id, profile: { tier: "read-only" }, base: { tier: "full", label: "old" } }, cookie });
+  assert.equal((await row()).history.length, 3);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /<legend>Earlier versions<\/legend>/);
+  assert.match(html, /data-a="hload"/);
+  assert.match(html, /from_history:tr\.dataset\.fh/);
 });
 
 test("permission tester: same checkCall as real calls, on stored or unsaved values; writes nothing", async () => {
