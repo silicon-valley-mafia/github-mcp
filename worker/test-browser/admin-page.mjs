@@ -189,8 +189,10 @@ try {
     && !(await page.content()).includes(FRIEND) && (await page.locator("#xtok").inputValue()) === "");
   await page.locator('#xrows tr[data-x="friend1"] [data-xp]').selectOption("this");
   step("token preference changed", await until(async () => /friend1 prefers this/.test(await page.locator("#xmsg").innerText())));
+  expect409 = true;
   await page.fill("#xname", "friend1"); await page.fill("#xtok", FRIEND); await page.click("#xadd");
   step("duplicate name refused", await until(async () => /exists/.test(await page.locator("#xmsg").innerText())), await page.locator("#xmsg").innerText());
+  expect409 = false;
   await shot("06-tokens");
   await page.locator('#xrows tr[data-x="friend1"] [data-xa="remove"]').click();
   step("extra token removed", await until(async () => (await page.locator('#xrows tr[data-x="friend1"]').count()) === 0));
