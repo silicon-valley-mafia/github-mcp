@@ -400,7 +400,7 @@ test("sub_issues: a 4xx is not retried", async () => {
 });
 
 // Fake Actions API: runs (newest first), artifacts per run, logs per run; DELETE removes them.
-function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail502 = 0 } = {}) {
+function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail502 = 0, listFailStatus = 502 } = {}) {
   const runs = [];
   for (let i = n; i >= 1; i--) runs.push({ id: 1000 + i, name: "CI", status: inProgress.includes(1000 + i) ? "in_progress" : "completed", conclusion: "success", created_at: new Date(Date.UTC(2026, 9, 1) + i * 3600e3).toISOString() });
   const arts = new Map(runs.map((r) => [r.id, Array.from({ length: artifactsPer }, (_, k) => r.id * 10 + k)]));
@@ -409,7 +409,7 @@ function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail
     ["GET", /\/actions\/runs\?per_page=\d+&page=\d+&exclude_pull_requests=true$/, (u) => {
       const q = new URLSearchParams(u.split("?")[1]);
       const per = Number(q.get("per_page")), page = Number(q.get("page"));
-      if (fail502 > 0) { fail502--; const e = new Error("GitHub API 502: Server Error"); e.status = 502; throw e; }
+      if (fail502 > 0) { fail502--; const e = new Error(`GitHub API ${listFailStatus}: failed`); e.status = listFailStatus; throw e; }
       return ok({ total_count: runs.length, workflow_runs: runs.slice((page - 1) * per, page * per) });
     }],
     ["GET", /\/actions\/runs\/\d+\/artifacts/, (u) => ok({ artifacts: (arts.get(Number(u.split("/runs/")[1].split("/")[0])) || []).map((id) => ({ id })) })],
@@ -427,6 +427,16 @@ function actionsRepo(n, { inProgress = [], artifactsPer = 1, failOn = null, fail
 }
 const noSleep = async () => {};
 const del = (gh) => gh.calls.filter((c) => c.method === "DELETE");
+
+test("actions_cleanup: a 4xx on the run list is never retried (only 5xx are)", async () => {
+  for (const status of [403, 404, 422]) {
+    const gh = actionsRepo(12, { fail502: 1, listFailStatus: status });
+    const waits = [];
+    await assert.rejects(makeExtraTools({ gh, sleep: async (ms) => { waits.push(ms); } }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" }), new RegExp(String(status)));
+    assert.deepEqual(waits, [], `${status}: no wait, no second request`);
+    assert.equal(gh.calls.filter((c) => c.method === "GET").length, 1);
+  }
+});
 
 test("actions_cleanup: confirm required, dry run by default deletes nothing", async () => {
   const gh = actionsRepo(12);

@@ -190,6 +190,27 @@ test("token pool: REST calls on a repository the extra token serves go out with 
   assert.deepEqual(pool.extraOwners().sort(), ["friend", "org"]);
 });
 
+test("audit line names the extra token a call ran with (withAudit outside withCallContext, as in server.mjs)", async () => {
+  const { withAudit, cleanEvent } = await import("../audit.mjs");
+  const { withCallContext } = await import("../call-context.mjs");
+  const { x } = await setup();
+  const added = [];
+  const audit = { enabled: true, add: (evs) => { added.push(...evs.map(cleanEvent)); return added.length; } };
+  const inner = withCallContext(async (req, res) => {
+    await x.resolve({ owner: req.headers.o, repo: req.headers.r, write: true });
+    await new Promise((r) => setTimeout(r, 5)); // the reply ends after an await, like a real call
+    res.end('{"jsonrpc":"2.0","id":1,"result":{"isError":false}}');
+  });
+  const h = withAudit(inner, audit, () => true);
+  const enc = (a) => Buffer.from(JSON.stringify(a)).toString("base64url");
+  const req = (o, r) => ({ url: "/mcp", method: "POST", headers: { o, r, "x-mcp-tokens": "*", "x-audit": enc([{ tool: "t", decision: "allow" }]) } });
+  const res = () => ({ writeHead() {}, write() { return true; }, end() {} });
+  await Promise.all([h(req("friend", "priv"), res()), h(req("me", "a"), res())]);
+  const byRepo = added.map((e) => e.token || "-").sort();
+  assert.deepEqual(byRepo, ["-", "friend"], "only the call on the friend's repo is marked; concurrent calls don't mix");
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", token: "friend" }).token, "friend");
+});
+
 test("gh_run uses tokenFor's token for the repository", async () => {
   let seen = null;
   const cli = makeGhCli({ token: "P", env: { ALLOWED_OWNERS: "friend" }, tokenFor: async (o, r, w) => (o === "friend" ? `F:${w}` : null),

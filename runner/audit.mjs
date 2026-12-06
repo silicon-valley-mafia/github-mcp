@@ -5,8 +5,11 @@
 // Events hold who/what/where, never argument values: time, connection id, tool, effect, decision, code, repo,
 // branch, first path, outcome, duration.
 
+import { extraTokensUsed } from "./call-context.mjs";
+
 const MAX_BUFFER = 5000;
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8 };
+// token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -176,7 +179,8 @@ export function withAudit(httpHandler, audit, keyOk) {
     res.end = (c, ...rest) => {
       if (c && typeof c !== "function") parts.push(Buffer.from(c));
       const outcome = outcomeOf(Buffer.concat(parts).toString("utf8"));
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; }
+      const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); }
       audit.add(events);
       return end(c, ...rest);
     };

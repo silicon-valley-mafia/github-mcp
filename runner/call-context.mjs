@@ -28,6 +28,18 @@ export function runWithContext(ctx, fn) {
   return als.run({ workflows: false, tokens: null, ...ctx }, fn);
 }
 
+// #131: extra tokens this call actually ran with (names), for its audit line.
+export function noteExtraTokenUsed(name) {
+  const s = als.getStore();
+  if (!s || !name) return;
+  if (!s.usedTokens) s.usedTokens = [];
+  if (!s.usedTokens.includes(name)) s.usedTokens.push(name);
+}
+export function extraTokensUsed() {
+  const s = als.getStore();
+  return s && Array.isArray(s.usedTokens) ? [...s.usedTokens] : [];
+}
+
 // Extra tokens this call may use: "*" (all), [names], or null (no context / no Worker header).
 export function allowedExtraTokens() {
   const s = als.getStore();
