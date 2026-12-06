@@ -2,7 +2,8 @@
 //   PW_DIR=<folder with node_modules/playwright> SHOT_DIR=<folder> node worker/test-browser/admin-page.mjs
 // Serves the Worker in this Node process (in-memory KV, GitHub stubbed) on http://localhost and drives Chromium
 // through the owner's clicks: log in, open a row, preset, save, earlier versions + Load, the big red warning,
-// Test a call (saved and unsaved values), the edit-conflict guard, emergency stop/resume, self-check table.
+// Test a call (saved and unsaved values), the edit-conflict guard, emergency stop/resume, self-check table, extra
+// tokens (add / prefer / duplicate / remove), tools listed directly, runner settings, auto-off timer, log out (#143).
 // Any page error or console error fails the run. SERVE_ONLY=1 checks the server + login API without a browser.
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -29,10 +30,24 @@ const ctx = { waitUntil() {} };
 
 // GitHub and the runner are stubbed; only our own server is reached for real.
 const realFetch = globalThis.fetch;
+const vars = new Map();
 globalThis.fetch = async (url, init) => {
   const u = String(url instanceof Request ? url.url : url);
   if (u.startsWith("http://localhost")) return realFetch(url, init);
   if (u.includes("/actions/workflows/") && u.includes("/runs")) return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+  const auth = String((init && init.headers && (init.headers.authorization || init.headers.Authorization)) || "");
+  if (u === "https://api.github.com/user") return new Response(JSON.stringify({ login: auth.endsWith(" pat") ? "owner" : "friend" }),
+    { status: 200, headers: { "github-authentication-token-expiration": "2027-01-31 00:00:00 UTC" } });
+  // Repo variables (runner settings, listed tools): a tiny in-memory store with GitHub's status codes.
+  const vm = u.match(/\/actions\/variables(?:\/([A-Z_]+))?/);
+  if (vm) {
+    const method = (init && init.method) || "GET";
+    const body = init && init.body ? JSON.parse(init.body) : {};
+    if (!vm[1] && method === "GET") return new Response(JSON.stringify({ variables: [...vars].map(([name, value]) => ({ name, value })) }), { status: 200 });
+    if (!vm[1] && method === "POST") { vars.set(body.name, body.value); return new Response(null, { status: 201 }); }
+    if (method === "PATCH") { if (!vars.has(vm[1])) return new Response(null, { status: 404 }); vars.set(vm[1], body.value); return new Response(null, { status: 204 }); }
+    if (method === "DELETE") return new Response(null, { status: vars.delete(vm[1]) ? 204 : 404 });
+  }
   return new Response(null, { status: 204 });
 };
 
@@ -165,6 +180,48 @@ try {
 
   step("self-check table lists 4 suites", await until(async () => (await page.locator("#trows tr").count()) === 4));
   await shot("05-status");
+
+  // Extra GitHub tokens: add (GitHub /user stubbed), change preference, remove. The token never comes back.
+  const FRIEND = "ghp_" + "f".repeat(36);
+  await page.fill("#xname", "friend1"); await page.fill("#xtok", FRIEND); await page.click("#xadd");
+  step("extra token added", await until(async () => /added friend1 \(friend\)/.test(await page.locator("#xmsg").innerText())), await page.locator("#xmsg").innerText());
+  step("token row shows account, never the token", await until(async () => (await page.locator('#xrows tr[data-x="friend1"]').count()) === 1)
+    && !(await page.content()).includes(FRIEND) && (await page.locator("#xtok").inputValue()) === "");
+  await page.locator('#xrows tr[data-x="friend1"] [data-xp]').selectOption("this");
+  step("token preference changed", await until(async () => /friend1 prefers this/.test(await page.locator("#xmsg").innerText())));
+  await page.fill("#xname", "friend1"); await page.fill("#xtok", FRIEND); await page.click("#xadd");
+  step("duplicate name refused", await until(async () => /exists/.test(await page.locator("#xmsg").innerText())), await page.locator("#xmsg").innerText());
+  await shot("06-tokens");
+  await page.locator('#xrows tr[data-x="friend1"] [data-xa="remove"]').click();
+  step("extra token removed", await until(async () => (await page.locator('#xrows tr[data-x="friend1"]').count()) === 0));
+
+  // Tools listed directly: none, then back to default (repo variable written / deleted).
+  await page.click("#lnone");
+  step("listed tools: none saved + repo variable", await until(async () => /saved \(none\)/.test(await page.locator("#lsmsg").innerText()) && vars.get("LISTED_TOOLS") === "none"), await page.locator("#lsmsg").innerText());
+  await page.click("#ldef");
+  step("listed tools: back to default", await until(async () => /saved \(default\)/.test(await page.locator("#lsmsg").innerText()) && !vars.has("LISTED_TOOLS")), await page.locator("#lsmsg").innerText());
+
+  // Runner settings: set the first row to "off" and save; then clear it again.
+  await until(async () => (await page.locator("#rsrows input").count()) > 0);
+  const rsIn = page.locator("#rsrows input").first();
+  const rsName = await rsIn.getAttribute("data-rs");
+  await rsIn.fill("off"); await page.click("#rssave");
+  step(`runner setting ${rsName}=off saved`, await until(async () => /saved:/.test(await page.locator("#rsmsg").innerText()) && vars.get(rsName) === "off"), await page.locator("#rsmsg").innerText());
+  await until(async () => (await page.locator("#rsrows input").first().inputValue()) === "off");
+  await page.locator("#rsrows input").first().fill(""); await page.click("#rssave");
+  step(`runner setting ${rsName} back to default`, await until(() => !vars.has(rsName)), await page.locator("#rsmsg").innerText());
+
+  // Auto-off timer: set, then clear.
+  await page.fill("#mins", "90"); await page.click("#tset");
+  step("auto-off timer set", await until(async () => /auto-off: 20\d\d-/.test(await page.locator("#info").innerText())), await page.locator("#info").innerText());
+  await page.click("#tclr");
+  step("auto-off timer cleared", await until(async () => /auto-off: none/.test(await page.locator("#info").innerText())), await page.locator("#info").innerText());
+  await shot("07-settings");
+
+  // Log out: back to the login box.
+  loggedIn = false; // the reload after logout answers 401 by design
+  await page.click("#out");
+  step("log out shows the login box", await until(async () => await page.locator("#login").isVisible() && !(await page.locator("#app").isVisible())));
 } catch (e) {
   step("no exception in the browser run", false, String((e && e.message) || e));
   await shot("99-failure").catch(() => {});
