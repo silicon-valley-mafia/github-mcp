@@ -11,11 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.17.0";
+export const VERSION = "0.17.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader } from "./profiles.js";
-import { runnerTokens } from "./extra-tokens.js";
+import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
@@ -841,6 +841,15 @@ export default {
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json(await runnerTokens(env));
+      }
+      if (path === "/runner/tokens/status" && request.method === "POST") {
+        if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        const txt = await request.text();
+        if (txt.length > 65536) return json({ error: "too large" }, 413);
+        let b;
+        try { b = JSON.parse(txt); } catch { return json({ error: "bad json" }, 400); }
+        const r = await saveRunnerStatus(env, b);
+        return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       if (path === "/wake" && request.method === "POST") {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);

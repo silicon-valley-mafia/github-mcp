@@ -203,6 +203,27 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     } catch (e) { stats.worker_errors++; stats.last_worker_error = String(e && e.message || e).slice(0, 160); }
   }
 
+  // Health of every extra token (admin AND secret ones) for the admin page: POST WORKER_URL/runner/tokens/status, only
+  // when it changed (a KV write each time; the free plan has ~1,000 writes a day). Names, accounts, numbers - no tokens.
+  let lastStatus = null;
+  function statusBody() {
+    return [...list.values()].map((r) => ({ name: r.name, source: r.source, enabled: r.enabled, reason: r.reason, account: r.login,
+      repos: r.repos.size, token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null) }));
+  }
+  async function pushStatus() {
+    if (!workerUrl || !runnerKey) return;
+    const tokens = statusBody();
+    const key = JSON.stringify(tokens);
+    if (key === lastStatus) return;
+    try {
+      const r = await fetchImpl(String(workerUrl).replace(/\/+$/, "") + "/runner/tokens/status", {
+        method: "POST", headers: { "x-runner-key": runnerKey, "content-type": "application/json" },
+        body: JSON.stringify({ tokens, env_errors: envErrors.slice(0, 20) }),
+      });
+      if (r.status === 200 || r.status === 404) { lastStatus = key; stats.status_posts = (stats.status_posts || 0) + (r.status === 200 ? 1 : 0); }
+    } catch {}
+  }
+
   const api = {
     async init({ primaryAccount = null } = {}) {
       primaryLogin = primaryAccount;
@@ -211,6 +232,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       for (const t of p.tokens) add(t);
       for (const r of list.values()) await discover(r);
       await pullWorker();
+      await pushStatus();
       return api.stats();
     },
     setPrimaryAccount(login) { primaryLogin = login || primaryLogin; },
@@ -221,6 +243,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
         if (r.enabled === false) continue; // rejected / same account: fixed by replacing the token
         if (!r.login || now() - r.reposAt > REPOS_TTL_MS) await discover(r);
       }
+      await pushStatus();
     },
     resolve,
     noteReply,

@@ -45,6 +45,25 @@ test("x-mcp-tokens: read-write -> *, read-only -> -, a list -> names; the client
   }
 });
 
+test("POST /runner/tokens/status: runner key only; keeps known short fields; admin API shows it", async () => {
+  const env = await setup({ tier: "full" });
+  const post = (h, body) => worker.fetch(new Request("https://w.example.workers.dev/runner/tokens/status", { method: "POST", headers: { "content-type": "application/json", ...h }, body }), env, { waitUntil() {} });
+  const good = JSON.stringify({ tokens: [{ name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never", token: TOK, extra: "x" }, { name: "BAD NAME" }], env_errors: ["line 2: bad"] });
+  assert.equal((await post({}, good)).status, 401);
+  assert.equal((await post({ authorization: `Bearer ${MCP_KEY}` }, good)).status, 401, "a client key is not enough");
+  assert.equal((await post({ "x-runner-key": RUNNER_KEY }, "{")).status, 400);
+  assert.equal((await post({ "x-runner-key": RUNNER_KEY }, "x".repeat(70000))).status, 413);
+  const r = await post({ "x-runner-key": RUNNER_KEY }, good);
+  assert.equal(r.status, 200);
+  const kvText = env.STATE.m.get("extra_tokens_status");
+  assert.ok(!kvText.includes(TOK), "a token sent by mistake is never stored");
+  const st = JSON.parse(kvText);
+  assert.deepEqual(st.tokens, [{ name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never" }]);
+  assert.deepEqual(st.env_errors, ["line 2: bad"]);
+  const { loadRunnerStatus } = await import("../src/extra-tokens.js");
+  assert.equal((await loadRunnerStatus(env)).tokens[0].enabled, false);
+});
+
 test("GET /runner/tokens: runner key only; returns the decrypted list", async () => {
   const env = await setup({ tier: "full" });
   await extraAdmin(env, { action: "add", name: "friend", token: TOK }, { fetchImpl: async () => new Response(JSON.stringify({ login: "friend" }), { status: 200 }), primaryLogin: "me" });

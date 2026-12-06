@@ -110,6 +110,28 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
   return { status: 400, error: "action: add, remove, prefer or default" };
 }
 
+// POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
+// secret ones) - enabled / reason / account / repo count / expiry. Never a token: only known short fields are kept.
+export const STATUS_KV = "extra_tokens_status";
+const str = (v, n) => (v === null || v === undefined ? null : String(v).slice(0, n));
+export async function saveRunnerStatus(env, b, now = () => new Date()) {
+  const arr = Array.isArray(b && b.tokens) ? b.tokens.slice(0, 50) : null;
+  if (!arr) return { status: 400, error: "tokens must be a list" };
+  const tokens = arr.filter((t) => t && validExtraName(t.name)).map((t) => ({
+    name: t.name, source: t.source === "secret" ? "secret" : "admin", enabled: t.enabled !== false, reason: str(t.reason, 200),
+    account: str(t.account, 40), repos: Number.isFinite(Number(t.repos)) ? Math.max(0, Math.round(Number(t.repos))) : 0,
+    token_expires_at: str(t.token_expires_at, 40),
+  }));
+  const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => String(x).slice(0, 160));
+  const d = { at: now().toISOString(), tokens, env_errors };
+  await env.STATE.put(STATUS_KV, JSON.stringify(d));
+  return { ok: true, saved: tokens.length };
+}
+export async function loadRunnerStatus(env) {
+  const d = env.STATE ? await env.STATE.get(STATUS_KV, "json") : null;
+  return d && Array.isArray(d.tokens) ? d : null;
+}
+
 // GET /runner/tokens (runner key checked by the caller): the decrypted list for the runner.
 export async function runnerTokens(env) {
   const d = await loadExtra(env);
