@@ -211,6 +211,30 @@ test("audit line names the extra token a call ran with (withAudit outside withCa
   assert.equal(cleanEvent({ tool: "t", decision: "allow", token: "friend" }).token, "friend");
 });
 
+test("status report: posted to the Worker at start and only again when a token's state changes; never a token", async () => {
+  const gh = fakeGitHub({ reach: REACH });
+  const posts = [];
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url) === "https://w.example/runner/tokens") return J(200, { version: 1, prefer_default: "mine", tokens: [] });
+    if (String(url) === "https://w.example/runner/tokens/status") { posts.push({ key: init.headers["x-runner-key"], body: JSON.parse(init.body) }); return J(200, { ok: true }); }
+    return gh.fetchImpl(url, init);
+  };
+  const x = makeExtraTokens({ primary: "P", envText: "friend=F\nbad line", env: {}, fetchImpl, workerUrl: "https://w.example", runnerKey: "K".repeat(20) });
+  await x.init({ primaryAccount: "me" });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].key, "K".repeat(20));
+  assert.deepEqual(posts[0].body.tokens, [{ name: "friend", source: "secret", enabled: true, reason: null, account: "friend", repos: 3, token_expires_at: "never" }]);
+  assert.equal(posts[0].body.env_errors.length, 1);
+  assert.ok(!JSON.stringify(posts).includes('"F"'), "no token in the report");
+  await x.refresh();
+  assert.equal(posts.length, 1, "unchanged -> no post (KV write budget)");
+  x.noteReply("friend", 401, new Headers());
+  await x.refresh();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].body.tokens[0].enabled, false);
+  assert.match(posts[1].body.tokens[0].reason, /rejected/);
+});
+
 test("gh_run uses tokenFor's token for the repository", async () => {
   let seen = null;
   const cli = makeGhCli({ token: "P", env: { ALLOWED_OWNERS: "friend" }, tokenFor: async (o, r, w) => (o === "friend" ? `F:${w}` : null),

@@ -127,6 +127,19 @@ test("the admin page script is valid JavaScript and has the Runner settings sect
   assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");
 });
 
+// #131 follow-up: the admin page token list carries the runner's last status report (enabled / reason / account).
+test("GET /admin/api/tokens includes the runner status report; needs a session", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  let d = (await call(env, "/admin/api/tokens", { method: "GET", cookie })).d;
+  assert.equal(d.runner, null, "no report yet");
+  env.STATE.m.set("extra_tokens_status", JSON.stringify({ at: "2026-12-06T08:00:00.000Z", tokens: [{ name: "friend", source: "secret", enabled: false, reason: "rejected", account: "friend", repos: 0, token_expires_at: null }], env_errors: [] }));
+  d = (await call(env, "/admin/api/tokens", { method: "GET", cookie })).d;
+  assert.equal(d.runner.tokens[0].name, "friend");
+  assert.equal(d.runner.tokens[0].enabled, false);
+  assert.equal((await call(env, "/admin/api/tokens", { method: "GET" })).r.status, 401, "needs a session");
+});
+
 test("MCP_MAX_BODY_MB (Worker row): saved to the repo variable AND applied at once; bad value writes nothing", async () => {
   const env = setup(); repoVars = {}; calls = []; failWrites = false;
   const cookie = await loggedIn(env);
