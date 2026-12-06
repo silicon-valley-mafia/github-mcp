@@ -226,7 +226,33 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     oauth_idle_days: parseIdleDays(p.oauth_idle_days) ?? null,
     // .github/workflows/ writes: "off" (default) | "on" | ["owner/repo", ...]; anything invalid stays off.
     workflow_writes: parseWorkflowWrites(p.workflow_writes) ?? "off",
+    // #131 extra GitHub tokens this connection may use: "default" (all when it can write, none when read-only) |
+    // "all" | "none" | [names]; anything invalid = "default".
+    extra_tokens: parseExtraTokens(p.extra_tokens) ?? "default",
   };
+}
+
+// extra_tokens input -> "default" | "all" | "none" | [names]; undefined = invalid.
+export function parseExtraTokens(v) {
+  if (v === null || v === undefined || v === "") return "default";
+  if (v === true) return "all";
+  if (v === false) return "none";
+  const items = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!items.length) return "default";
+  if (items.length === 1 && ["default", "all", "none"].includes(items[0])) return items[0];
+  if (items.length === 1 && ["*", "on", "yes"].includes(items[0])) return "all";
+  if (items.length === 1 && ["-", "off", "no"].includes(items[0])) return "none";
+  if (items.length > 20 || items.some((x) => !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(x))) return undefined;
+  return [...new Set(items)];
+}
+// Header x-mcp-tokens for the runner: "*" all, "-" none, else the names. No profile (profiles off) = all.
+export function extraTokensHeader(profile) {
+  if (!profile) return "*";
+  const e = profile.extra_tokens ?? "default";
+  if (Array.isArray(e)) return e.length ? e.join(",") : "-";
+  if (e === "all") return "*";
+  if (e === "none") return "-";
+  return profile.tier === "read-only" ? "-" : "*";
 }
 
 export function glob(pattern, value) {
