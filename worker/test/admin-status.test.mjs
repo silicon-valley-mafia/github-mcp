@@ -429,6 +429,14 @@ test("earlier versions: save / reset / restore keep the replaced version in the 
   assert.match(html, /from_history:tr\.dataset\.fh/);
 });
 
+test("the page uses no inline style attributes (its CSP style-src is nonce-only; found by the real-browser run #142)", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.doesNotMatch(html, /\sstyle=\\?["']/, "a style=\"...\" attribute is blocked by the browser; use a class in the <style nonce> block");
+  assert.match(html, /<style nonce="[^"]+">/);
+});
+
 test("permission tester: same checkCall as real calls, on stored or unsaved values; writes nothing", async () => {
   const env = setup();
   const cookie = await loggedIn(env);

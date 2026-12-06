@@ -1,0 +1,176 @@
+// Real-browser check of the admin page (TODO #142). Not part of `node --test` (needs Chromium):
+//   PW_DIR=<folder with node_modules/playwright> SHOT_DIR=<folder> node worker/test-browser/admin-page.mjs
+// Serves the Worker in this Node process (in-memory KV, GitHub stubbed) on http://localhost and drives Chromium
+// through the owner's clicks: log in, open a row, preset, save, earlier versions + Load, the big red warning,
+// Test a call (saved and unsaved values), the edit-conflict guard, emergency stop/resume, self-check table.
+// Any page error or console error fails the run. SERVE_ONLY=1 checks the server + login API without a browser.
+import http from "node:http";
+import { createRequire } from "node:module";
+import { mkdirSync } from "node:fs";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+import { sha256hex } from "../src/admin.js";
+import { keyId } from "../src/profiles.js";
+
+const KEYS = ["client-key-aaaaaaaaaaaaaaaa", "client-key-bbbbbbbbbbbbbbbb", "client-key-cccccccccccccccc"];
+const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
+const PASSCODE = "one-time-passcode-123456";
+const SALT = "00112233445566778899aabbccddeeff";
+const MASTER = "master-password-long-enough";
+const SHOTS = process.env.SHOT_DIR || ".";
+mkdirSync(SHOTS, { recursive: true });
+
+const m = new Map();
+const kv = { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; },
+  async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+_resetMemory(); _resetSettings();
+const env = { MCP_KEY: KEYS.join(","), RUNNER_KEY, GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: MASTER,
+  AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv };
+const ctx = { waitUntil() {} };
+
+// GitHub and the runner are stubbed; only our own server is reached for real.
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const u = String(url instanceof Request ? url.url : url);
+  if (u.startsWith("http://localhost")) return realFetch(url, init);
+  if (u.includes("/actions/workflows/") && u.includes("/runs")) return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+  return new Response(null, { status: 204 });
+};
+
+let base = "";
+const DROP = new Set(["connection", "keep-alive", "transfer-encoding", "content-length", "upgrade"]);
+const server = http.createServer(async (req, res) => {
+  try {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !DROP.has(k)));
+    const r = await worker.fetch(new Request(base + req.url, { method: req.method, headers,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks) }), env, ctx);
+    res.writeHead(r.status, Object.fromEntries(r.headers));
+    res.end(Buffer.from(await r.arrayBuffer()));
+  } catch (e) { res.writeHead(500); res.end(String((e && e.stack) || e)); }
+});
+await new Promise((ok) => server.listen(0, "localhost", ok));
+base = `http://localhost:${server.address().port}`;
+
+const results = [];
+let failed = 0;
+const step = (name, ok, detail = "") => { results.push(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " - " + detail : ""}`); if (!ok) failed++; console.log(results.at(-1)); };
+const stored = () => JSON.parse(m.get("profiles") || "{}");
+const until = async (fn, ms = 5000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; await new Promise((r) => setTimeout(r, 100)); } return false; };
+
+// Admin ON (what the workflow "admin: turn admin page ON" does), then the owner logs in.
+const on = await worker.fetch(new Request(base + "/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY },
+  body: JSON.stringify({ action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }) }), env, ctx);
+step("admin page switched on", on.status === 200, `HTTP ${on.status}`);
+const id = await keyId(KEYS[0]);
+
+if (process.env.SERVE_ONLY) {
+  const page = await realFetch(base + "/admin");
+  step("GET /admin through the local server", page.status === 200 && (await page.text()).includes('id="cpb"'));
+  const lg = await realFetch(base + "/admin/login", { method: "POST", headers: { "content-type": "application/json", "x-admin": "1", origin: base },
+    body: JSON.stringify({ passcode: PASSCODE, password: MASTER }) });
+  step("login API through the local server", lg.status === 200 && /gm_admin=/.test(lg.headers.get("set-cookie") || ""), `HTTP ${lg.status}`);
+  server.close();
+  process.exit(failed ? 1 : 0);
+}
+
+const { chromium } = createRequire((process.env.PW_DIR || process.cwd()) + "/")("playwright");
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+const errors = [];
+page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
+let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
+let expect409 = false; // the edit-conflict step provokes one 409 on purpose
+page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t))) errors.push("console: " + t); });
+const dialogs = [];
+page.on("dialog", (d) => { dialogs.push(d.message()); d.accept(); });
+const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false });
+const P = (sel) => page.locator("#cpb " + sel);
+
+try {
+  await page.goto(base + "/admin");
+  await page.fill("#pc", PASSCODE);
+  await page.fill("#pw", MASTER);
+  loggedIn = true;
+  await page.click("#go");
+  await page.waitForSelector("#rows tr[data-id]", { timeout: 10000 });
+  step("login shows the connections list", (await page.locator("#rows tr[data-id]").count()) === 3);
+  await shot("01-list");
+
+  await page.click(`#rows tr[data-id="${id}"]`);
+  await page.waitForSelector("#cp", { state: "visible" });
+  const legends = await page.locator("#cpb legend").allTextContents();
+  step("side panel opens with its groups", ["Preset", "Access", "Limits", "Tools", "Lifetime", "Test a call", "Earlier versions"].every((l) => legends.includes(l)), legends.join(" | "));
+  step("seeded key starts at full", (await P('[data-k="tier"]').inputValue()) === "full");
+  step("no earlier versions yet", (await P("ol.hv li").count()) === 0);
+
+  // Test a call on the saved values: full may delete.
+  await P("[data-tt]").fill("delete_file"); await P("[data-tr]").fill("me/repo"); await P("[data-tb]").fill("main"); await P("[data-tp]").fill("a.txt");
+  await P('[data-a="test"]').click();
+  step("Test a call: full may delete_file", await until(async () => /ALLOWED/.test(await P("[data-tres]").innerText())), await P("[data-tres]").innerText());
+
+  // Preset -> read-only, unsaved values in the tester, then Save (narrowing: no question).
+  await P("[data-p]").selectOption("b:Reviewer (read-only)");
+  await P('[data-a="preset"]').click();
+  step("preset fills tier read-only", (await P('[data-k="tier"]').inputValue()) === "read-only");
+  await P('[data-a="test"]').click();
+  step("Test a call uses the unsaved values (REFUSED)", await until(async () => /REFUSED/.test(await P("[data-tres]").innerText())), await P("[data-tres]").innerText());
+  step("nothing saved by preset or tester", stored().connections?.[id]?.tier === "full");
+  await shot("02-panel-preset");
+  const d0 = dialogs.length;
+  await P('[data-a="save"]').click();
+  step("narrowing save goes through", await until(() => stored().connections?.[id]?.tier === "read-only"));
+  step("narrowing save asked nothing", dialogs.length === d0, dialogs.slice(d0).join(" / "));
+  step("panel shows 1 earlier version", await until(async () => (await P("ol.hv li").count()) === 1));
+  await shot("03-earlier-versions");
+
+  // Load the earlier version (full) and save: the big red warning must appear first.
+  await P('[data-a="hload"][data-i="0"]').click();
+  step("Load fills tier full", (await P('[data-k="tier"]').inputValue()) === "full");
+  await P('[data-a="save"]').click();
+  await page.waitForSelector("#rwarn", { state: "visible", timeout: 5000 }).catch(() => {});
+  step("risky save shows the big red warning", await page.locator("#rwarn").isVisible(), await page.locator("#rwlist").innerText().catch(() => ""));
+  step("nothing saved before Yes", stored().connections?.[id]?.tier === "read-only");
+  await shot("04-risky-warning");
+  await page.click("#rwyes");
+  step("Yes, save anyway saves", await until(() => stored().connections?.[id]?.tier === "full"));
+  const h = stored().history?.[id] || [];
+  step("history: 2 versions, newest 'before loading...'", h.length === 2 && /^before loading the version of /.test(h[0].reason), h.map((e) => e.reason).join(" | "));
+
+  // Edit-conflict guard: change the stored profile behind the page, then save.
+  await until(async () => (await P("ol.hv li").count()) === 2);
+  const p = stored(); p.connections[id].label = "changed in another tab"; m.set("profiles", JSON.stringify(p));
+  await P('[data-k="calls_per_minute"]').fill("30");
+  expect409 = true;
+  await P('[data-a="save"]').click();
+  step("stale save refused with a Reload button", await until(async () => (await P('[data-a="reload"]').count()) === 1), await P(".m").innerText());
+  expect409 = false;
+  await P('[data-a="reload"]').click();
+  step("Reload shows the other tab's label", await until(async () => (await P('[data-k="label"]').inputValue()) === "changed in another tab"));
+
+  // Unsaved-changes guard on close.
+  await P('[data-k="calls_per_minute"]').fill("10");
+  const d1 = dialogs.length;
+  await P('[data-a="close"]').click();
+  step("closing with unsaved changes asks first", dialogs.length === d1 + 1 && /unsaved/i.test(dialogs.at(-1) || ""));
+  step("panel closed", !(await page.locator("#cp").isVisible()));
+
+  // Emergency stop and resume (confirm dialogs accepted).
+  await page.click("#stop");
+  step("emergency stop switches all off", await until(() => Object.values(stored().connections || {}).every((c) => c.enabled === false) && !!stored().paused));
+  await until(async () => /stopped/.test(await page.locator("#smsg").innerText()));
+  await page.click("#stop");
+  step("resume switches them back on", await until(() => !stored().paused && Object.values(stored().connections || {}).every((c) => c.enabled !== false)));
+  step("stop/resume added no earlier versions", (stored().history?.[id] || []).length === 2);
+
+  step("self-check table lists 4 suites", await until(async () => (await page.locator("#trows tr").count()) === 4));
+  await shot("05-status");
+} catch (e) {
+  step("no exception in the browser run", false, String((e && e.message) || e));
+  await shot("99-failure").catch(() => {});
+}
+step("no page or console errors", errors.length === 0, errors.slice(0, 5).join(" / "));
+await browser.close();
+server.close();
+console.log(`\n${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);
