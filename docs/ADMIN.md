@@ -313,6 +313,21 @@ GitHub instead:
 - The page runs under a strict Content-Security-Policy: no outside scripts, no framing.
 - The Worker keeps only a salted hash of the passcode.
 
+## Checking the page in a real browser (maintainers)
+
+`worker/test-browser/admin-page.mjs` serves the Worker locally (in-memory storage, GitHub stubbed) and drives
+Chromium through the owner's clicks: log in, side panel, preset, Test a call, saves, Earlier versions + Load, the big
+red warning, the edit-conflict guard, emergency stop/resume and the self-check table. Any page or console error fails
+it. It is not part of `node --test` because it needs a browser:
+
+```sh
+mkdir /tmp/pw && cd /tmp/pw && npm init -y && npm i playwright@1 && npx playwright install --with-deps chromium
+cd <repo>/worker && PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots node test-browser/admin-page.mjs
+```
+
+Run it after changing the page script or its HTML. The page's Content-Security-Policy allows only the nonce'd
+`<style>` block, so `style="..."` attributes are blocked by browsers: use a class instead (a unit test checks this).
+
 ## Problems
 
 | Symptom | Cause | Fix |
