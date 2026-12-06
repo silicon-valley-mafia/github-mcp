@@ -79,7 +79,8 @@ const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
-page.on("console", (msg) => { if (msg.type() === "error") errors.push("console: " + msg.text()); });
+let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
+page.on("console", (msg) => { if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(msg.text()))) errors.push("console: " + msg.text()); });
 const dialogs = [];
 page.on("dialog", (d) => { dialogs.push(d.message()); d.accept(); });
 const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false });
@@ -89,6 +90,7 @@ try {
   await page.goto(base + "/admin");
   await page.fill("#pc", PASSCODE);
   await page.fill("#pw", MASTER);
+  loggedIn = true;
   await page.click("#go");
   await page.waitForSelector("#rows tr[data-id]", { timeout: 10000 });
   step("login shows the connections list", (await page.locator("#rows tr[data-id]").count()) === 3);
