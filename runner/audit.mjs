@@ -6,7 +6,7 @@
 // branch, first path, outcome, duration.
 
 const MAX_BUFFER = 5000;
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8 };
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {

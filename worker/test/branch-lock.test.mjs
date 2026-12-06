@@ -101,7 +101,12 @@ test("acquireBranch: off without the binding or with WORKER_BRANCH_LOCK=off; tim
   assert.ok(h2, "free again after release (the timed-out waiter left the line)");
   await releaseBranch(h2);
   const broken = { BRANCH_LOCKS: { idFromName: (n) => n, get: () => ({ fetch: async () => { throw new Error("DO down"); } }) } };
-  assert.equal(await acquireBranch(broken, msg), null, "lock unreachable: the call goes ahead (runner lock still applies)");
+  const o = await acquireBranch(broken, msg);
+  assert.deepEqual([o.open, o.key, o.token], [true, "me/app#main", undefined], "lock unreachable: the call goes ahead (runner lock still applies)");
+  assert.match(o.reason, /^acquire: DO down/);
+  const bad = { BRANCH_LOCKS: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response(JSON.stringify({ error: "bad ticket" })) }) } };
+  assert.equal((await acquireBranch(bad, msg)).reason, "acquire: bad ticket");
+  await releaseBranch(o); // no-op, never throws
 });
 
 // ---------- Worker: two runners serving at once (hand-over) never run two writes to one branch together ----------
@@ -188,4 +193,46 @@ test("Worker: waiting too long -> QUEUE_TIMEOUT, retryable, nothing forwarded", 
   assert.equal(b.result.isError, true);
   assert.match(b.result.content[0].text, /^QUEUE_TIMEOUT \(retryable\): waited 100 ms for another write to me\/app#main.*Nothing was read or changed/);
   assert.equal(log.filter((x) => x.startsWith("start")).length, 1);
+});
+
+test("Worker: lock unreachable -> write still forwarded, but recorded (KV note for /status, audit lock: open)", async () => {
+  const seen = [];
+  const env = await setup({ AUDIT: "on", BRANCH_LOCKS: { idFromName: (n) => n, get: () => ({ fetch: async () => { throw new Error("DO down"); } }) } });
+  const orig = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => { if (String(url) === `${OLD}/mcp`) seen.push(init.headers); return orig(url, init); };
+  const warn = console.warn; const warned = []; console.warn = (m) => warned.push(String(m));
+  const waits = [];
+  try {
+    log = []; delay = 10;
+    const r = await worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "commit_files", arguments: write("main") } }),
+    }), env, { waitUntil(p) { waits.push(p); } }).then((x) => x.json());
+    await Promise.all(waits);
+    assert.equal(r.result.content[0].text, "ran on old", "fails open: the write went ahead");
+    const note = JSON.parse(env.STATE.m.get("branch_lock_open"));
+    assert.equal(note.count, 1);
+    assert.match(note.reason, /^acquire: DO down/);
+    assert.equal(JSON.stringify(note).includes("me/app"), false, "no repo name in KV");
+    assert.ok(warned.some((m) => /branch lock unavailable/.test(m)));
+    const h = seen[0] instanceof Headers ? seen[0].get("x-audit") : (seen[0] || {})["x-audit"];
+    const events = JSON.parse(decodeURIComponent(escape(atob(h.replace(/-/g, "+").replace(/_/g, "/")))));
+    assert.equal(events[events.length - 1].lock, "open");
+    // second pass counts up; a normal (locked) call has no lock field
+    await worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "commit_files", arguments: write("main") } }),
+    }), env, { waitUntil(p) { waits.push(p); } });
+    await Promise.all(waits);
+    assert.equal(JSON.parse(env.STATE.m.get("branch_lock_open")).count, 2);
+    assert.equal(JSON.parse(env.STATE.m.get("branch_lock_open")).first_at, note.first_at);
+    const env2 = await setup({ AUDIT: "on" }); seen.length = 0;
+    await call(env2, "commit_files", write("main"));
+    const h2 = seen[0] instanceof Headers ? seen[0].get("x-audit") : (seen[0] || {})["x-audit"];
+    const ev2 = JSON.parse(decodeURIComponent(escape(atob(h2.replace(/-/g, "+").replace(/_/g, "/")))));
+    assert.equal(ev2[ev2.length - 1].lock, undefined);
+    assert.equal(env2.STATE.m.get("branch_lock_open"), undefined);
+  } finally { globalThis.fetch = orig; console.warn = warn; }
 });

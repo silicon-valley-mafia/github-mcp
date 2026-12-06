@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.16.0";
+export const VERSION = "0.16.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf } from "./profiles.js";
@@ -23,7 +23,7 @@ import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
-import { acquireBranch, releaseBranch, branchLockOn, BranchBusy } from "./branch-lock.js";
+import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
 export { BranchLock } from "./branch-lock.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
@@ -580,12 +580,17 @@ async function handleMcp(request, env, ctx) {
       if (!(e instanceof BranchBusy)) throw e;
       return tt(`QUEUE_TIMEOUT (retryable): ${e.message}. Nothing was read or changed. Wait a few seconds and repeat the same call.`, true);
     }
+    // Lock unreachable: the write goes ahead (runner lock still applies) but never silently - KV note for /status,
+    // a console warning, and lock: "open" on this call's audit line.
+    if (held && held.open) ctx.waitUntil(noteOpen(env, held).catch(() => {}));
   }
   let auditExtra = {};
   let sent = [];
   if (method === "tools/call" && params && auditOn(env)) {
     const cid = conn ? conn.id : await keyId(clientKey);
-    sent = [...auditQueue, auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off")];
+    const ev = auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off");
+    if (held && held.open) ev.lock = "open";
+    sent = [...auditQueue, ev];
     auditQueue = [];
     auditExtra = { "x-audit": auditHeader(sent) };
   }
@@ -602,7 +607,7 @@ async function handleMcp(request, env, ctx) {
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
     // Holding a branch: read the (small) write reply fully before the turn ends, so the next write starts only after
     // this one is complete. A reply that breaks off mid-way counts as "outcome unknown" (the write may have happened).
-    if (held && res) {
+    if (held && held.token && res) {
       try {
         const body = await res.text();
         res = new Response(body, { status: res.status, headers: res.headers });
@@ -759,13 +764,14 @@ export const _getRunner = (env) => getRunner(env);
 
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
-  const [r, w, t, st, rb, wb] = await Promise.all([
+  const [r, w, t, st, rb, wb, blo] = await Promise.all([
     env.STATE.get("runner", "json"),
     env.STATE.get("waking", "json"),
     env.STATE.get("tools", "json"),
     env.STATE.get("settings", "json"),
     env.STATE.get("runner_b", "json"),
     env.STATE.get("waking_b", "json"),
+    detailed ? env.STATE.get("branch_lock_open", "json").catch(() => null) : null,
   ]);
   const state = r ? "up" : (w ? "starting" : "sleeping");
   const stateB = rb ? "up" : (wb ? "starting" : "sleeping");
@@ -792,6 +798,8 @@ async function handleHealth(request, env) {
       default_tier: env.DEFAULT_TIER || "read-only", origins_set: !!env.MCP_ALLOWED_ORIGINS, tool_listing: listingMode(env),
       max_body_mb: maxBodyBytes(env) === Infinity ? "off" : maxBodyBytes(env) / 1048576 } : null,
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, branch_lock: branchLockOn(env), profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
+    // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
+    branch_lock_open: blo || null,
   });
 }
 

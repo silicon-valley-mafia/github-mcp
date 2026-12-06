@@ -31,6 +31,8 @@ test("cleanEvent keeps only known short fields; needs tool + decision", () => {
   assert.equal(e.ms, 13);
   assert.ok(Date.parse(e.at));
   assert.equal(cleanEvent({ tool: "x" }), null);
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", lock: "open" }).lock, "open", "Worker branch lock passed open (#128)");
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", lock: "x".repeat(50) }).lock.length, 8);
   assert.equal(cleanEvent("nope"), null);
 });
 

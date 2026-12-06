@@ -127,9 +127,11 @@ export class BranchLock {
   }
 }
 
-// Worker side. Returns { key, token, stub } when this call holds its branch's turn, null when no lock applies or the
-// lock could not be reached (fails OPEN: it coordinates writes, it is not a permission; the runner's own lock still
-// serialises writes inside one runner). Throws BranchBusy after waiting `waitMs`.
+// Worker side. Returns { key, token, stub } when this call holds its branch's turn, null when no lock applies, and
+// { key, open: true, reason } when the lock could not be reached (fails OPEN: it coordinates writes, it is not a
+// permission; the runner's own lock still serialises writes inside one runner). The caller records an open pass
+// (audit field lock: "open", KV "branch_lock_open", console warning) so it is never silent. Throws BranchBusy after
+// waiting `waitMs`.
 export class BranchBusy extends Error {}
 export function branchLockOn(env) {
   return !!(env && env.BRANCH_LOCKS) && String(env.WORKER_BRANCH_LOCK ?? "").trim().toLowerCase() !== "off";
@@ -142,7 +144,8 @@ export async function acquireBranch(env, msg, { now = () => Date.now() } = {}) {
   const lease = int(env.FORWARD_TIMEOUT_MS, 110000, 1000, MAX_LEASE_MS - 10000) + 10000;
   const ticket = crypto.randomUUID();
   let stub;
-  try { stub = env.BRANCH_LOCKS.get(env.BRANCH_LOCKS.idFromName(key)); } catch { return null; }
+  const open = (reason) => ({ key, open: true, reason: String(reason || "unknown").slice(0, 120) });
+  try { stub = env.BRANCH_LOCKS.get(env.BRANCH_LOCKS.idFromName(key)); } catch (e) { return open(`get: ${e && e.message}`); }
   const deadline = now() + waitMs;
   let position = null;
   for (;;) {
@@ -151,9 +154,9 @@ export async function acquireBranch(env, msg, { now = () => Date.now() } = {}) {
     let r;
     try {
       r = await (await stub.fetch(`https://branch-lock/acquire?ticket=${ticket}&lease=${lease}&poll=${poll}`, { method: "POST" })).json();
-    } catch { return null; }
+    } catch (e) { return open(`acquire: ${e && e.message}`); }
     if (r && r.granted) return { key, token: r.token, stub };
-    if (r && r.error) return null;
+    if (r && r.error) return open(`acquire: ${r.error}`);
     position = r ? r.position : null;
     if (deadline - now() <= 0) {
       try { await stub.fetch(`https://branch-lock/leave?ticket=${ticket}`, { method: "POST" }); } catch {}
@@ -161,7 +164,18 @@ export async function acquireBranch(env, msg, { now = () => Date.now() } = {}) {
     }
   }
 }
+// Records a pass without the lock: console warning (Cloudflare logs) + KV "branch_lock_open" {first_at, at, reason,
+// count} for /status. The branch key is NOT stored (it names a possibly private repo); the audit line has it.
+// A lost count under concurrent failures is fine: it is a signal, not a ledger.
+export async function noteOpen(env, held) {
+  try { console.warn(`branch lock unavailable (${held.reason}); write forwarded without the cross-runner lock`); } catch {}
+  if (!env || !env.STATE) return;
+  const now = new Date().toISOString();
+  const prev = await env.STATE.get("branch_lock_open", "json").catch(() => null);
+  const count = prev && Number.isFinite(Number(prev.count)) ? Number(prev.count) : 0;
+  await env.STATE.put("branch_lock_open", JSON.stringify({ first_at: (prev && prev.first_at) || now, at: now, reason: held.reason, count: count + 1 }));
+}
 export async function releaseBranch(held) {
-  if (!held) return;
+  if (!held || held.open) return;
   try { await held.stub.fetch(`https://branch-lock/release?token=${held.token}`, { method: "POST" }); } catch {}
 }
