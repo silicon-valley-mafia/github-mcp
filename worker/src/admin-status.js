@@ -82,6 +82,25 @@ export function statusView({ version, health = null, live = null, now = Date.now
   };
 }
 
+// The HIGH-RISK subset (Deepesh 2026-12-06: no password re-ask, but a big warning). Plain-language consequences;
+// the page shows them in a large red overlay that needs an explicit "Yes, save anyway". Self-contained (injected).
+export function riskyChanges(a, b, tiers) {
+  const out = [];
+  const L = (v) => (Array.isArray(v) ? v.map(String) : v === null || v === undefined || v === "" ? [] : [String(v)]);
+  const ti = (t) => (tiers || []).indexOf(t);
+  const writes = ti(b.tier) >= 1;
+  if (b.tier === "full" && a.tier !== "full") out.push("FULL tier: it can delete branches, files and repositories, merge pull requests and dismiss security alerts");
+  const wa = L(a.workflow_writes).join(", ") || "off", wb = L(b.workflow_writes).join(", ") || "off";
+  if (wb !== "off" && wb !== wa) out.push("workflow-file writes ON: it can change GitHub Actions workflows, which run with the repository's secrets");
+  if (writes) {
+    const wider = (k) => (L(a[k]).length && !L(b[k]).length) || (ti(a.tier) < 1 && !L(b[k]).length);
+    if (wider("repos")) out.push("can WRITE to EVERY repository the server reaches (repos list empty)");
+    if (wider("write_branches")) out.push("can write to ANY branch, including main (write branches empty)");
+    if (L(a.api_rules).length && !L(b.api_rules).length) out.push("raw REST / GraphQL calls no longer limited (API rules emptied)");
+  }
+  return out;
+}
+
 // Changes in a connection save that GIVE more access (old profile a -> new profile b). The page asks for a
 // confirmation listing them; narrowing changes save without a question. Lists: an empty list means "no limit"
 // (repos, write_branches, api_rules, allow_tools), so emptying one widens; for deny lists removing entries widens.

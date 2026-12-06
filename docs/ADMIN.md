@@ -129,6 +129,16 @@ more access when it:
 - removes or extends the expiry;
 - switches the sign-in idle limit off.
 
+**Risky changes get a big red warning** instead of the small question: a full-screen box lists what the connection
+can now do, and the save happens only after **Yes, save anyway** (**Cancel** keeps the row unsaved). Risky means:
+- tier raised to `full` (can delete branches / files / repositories, merge, dismiss alerts);
+- workflow-file writes switched on (workflows run with the repository's secrets);
+- a writing connection with an empty repos list (writes to every repository) or empty write branches (any branch,
+  including main);
+- API rules emptied (raw REST / GraphQL no longer limited).
+
+No password is asked again (owner decision 2026-12-06).
+
 Saves that only narrow access go through without a question. A replaced list entry (e.g. `feat/*` → `feat/x`) is
 asked about too, because wildcards are not compared and a needless question is the safe side.
 
