@@ -82,6 +82,30 @@ export function statusView({ version, health = null, live = null, now = Date.now
   };
 }
 
+// Presets (#137, Deepesh 2026-12-06: "having preset sounds nice, can make project presets"). A preset fills the
+// permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
+// Label, on/off, expiry and the OAuth idle limit are never part of a preset.
+export const PRESET_FIELDS = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens",
+  "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+export const PRESETS_MAX = 30;
+export const BUILTIN_PRESETS = {
+  "Reviewer (read-only)": { tier: "read-only", workflow_writes: "off", extra_tokens: "none" },
+  "Branch writer (agent/* only)": { tier: "read-write", write_branches: ["agent/*"], deny_paths: [".github/**"], workflow_writes: "off", extra_tokens: "default" },
+  "Full access": { tier: "full", write_branches: [], deny_paths: [], api_rules: [], workflow_writes: "off" },
+};
+export function presetFields(p) {
+  const out = {};
+  for (const k of PRESET_FIELDS) if (p && Object.prototype.hasOwnProperty.call(p, k)) out[k] = p[k];
+  return out;
+}
+// Runs in the page too (injected): the current panel values with the preset's fields laid over them.
+export function applyPreset(current, fields) {
+  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  const out = { ...current };
+  for (const k of keys) if (fields && Object.prototype.hasOwnProperty.call(fields, k)) out[k] = fields[k];
+  return out;
+}
+
 // The HIGH-RISK subset (Deepesh 2026-12-06: no password re-ask, but a big warning). Plain-language consequences;
 // the page shows them in a large red overlay that needs an explicit "Yes, save anyway". Self-contained (injected).
 export function riskyChanges(a, b, tiers) {
