@@ -123,6 +123,31 @@ How it works: the main token `MCP_GH_PAT` is used until it has `TOKEN_RESERVE_SW
 
 Differences while the **App** token is in use: commits and comments show the app (`<app-name>[bot]`) as author; the app only reaches repos it is installed on and only with the permissions you gave it; a few endpoints are not open to apps (e.g. `/user/...`, gists, starring, creating or forking a repo into your account) — those calls keep using the main token while it has calls left (`server_info` → `tokens.user_scoped_on_primary`). A 403 that only *says* "rate limit" while the token still has calls left (the runner checks `/rate_limit`, which is free) is reported as a refusal and does not switch tokens. `server_info` → `tokens` shows which token is active, each token's account, calls left and reset time (never the tokens).
 
+## Extra GitHub tokens — other accounts' repositories (runner 0.48.0 / Worker 0.17.0, #131)
+
+A PAT of **another** GitHub account (e.g. a friend's, for a joint project in their account) can be added; nothing
+changes in how you call tools. For each call that names `owner` + `repo`, the server picks the token:
+
+- the extra tokens that can reach that repository (push access for writes) and that this connection may use;
+- preference **mine** (default): the main token whenever IT can do the call; the extra token only where it is needed
+  (a repository the main account can't see, or can't push to);
+- preference **this**: the extra token for every repository it reaches.
+
+Covered: custom tools (REST), official tools, `github_api` on `/repos/...`, git sessions (clone + push) and `gh_run`.
+Owners an extra token reaches are added to `ALLOWED_OWNERS` automatically (re-checked every 10 minutes).
+
+Where tokens come from:
+
+| source | how | applies |
+|---|---|---|
+| admin page → **Extra GitHub tokens** | name + token + preference; checked with GitHub (`/user`) before saving; stored AES-GCM encrypted in KV | within about a minute |
+| repo secret `EXTRA_GH_PATS` | one `name=token[,mine\|this]` per line | next runner start (runner.yml must pass it) |
+
+Per connection (admin page → Connections → *extra tokens*): `default` (all when the tier can write, none when
+read-only), `all`, `none`, or a list of names. `server_info.tokens.extra` shows each token's account, repository count,
+expiry and use counts (never the token). Commits made with an extra token appear as that account. Ask for a
+fine-grained, repository-limited, expiring token; remove it on the admin page when the project ends.
+
 ## Long sessions — hand-over to a fresh runner (runner 0.19.0 / Worker 0.7.7)
 
 A runner is one GitHub Actions job and must stop before GitHub's 6-hour cap: at most `MAX_MINUTES` (345). A runner still busy at `MAX_MINUTES - HANDOVER_MINUTES` (330 min) starts its successor itself. The new runner registers with the Worker, which sends every new call to it. The old one notices (another run id in the Worker's `/health`), keeps answering for 30 s more, waits for calls still running (up to 120 s) and stops. Clients see no gap, at most one call that takes a little longer.

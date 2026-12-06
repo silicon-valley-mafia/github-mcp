@@ -130,6 +130,13 @@ setting is never missing.
   note "(OAuth sign-in)". It starts at `DEFAULT_TIER` and is edited like any other connection. Switching it off ends
   that sign-in at once. With `PROFILES=off` a sign-in still never gets more than read-only.
 
+## Extra GitHub tokens (optional, #131)
+
+To work in repositories of another account (a friend's joint project), add their PAT on the admin page → *Extra
+GitHub tokens*, or put lines `name=token[,mine|this]` in the repo secret `EXTRA_GH_PATS` and add
+`EXTRA_GH_PATS: ${{ secrets.EXTRA_GH_PATS }}` to the runner step's `env:` in `.github/workflows/runner.yml`. Details:
+USAGE.md → *Extra GitHub tokens*.
+
 ## Token expiry reminder (optional, nothing to set up)
 
 Tokens without an expiry date are fine: they show as "never expires". If you give a token an expiry date, you get a reminder before it runs out:
