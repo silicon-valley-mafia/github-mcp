@@ -112,7 +112,7 @@ export function makeRunCommand({ env = process.env, cwd = process.cwd(), platfor
 
     const childEnv = { ...childEnvBase(env, platform), HOME: envGet(env, "HOME") || os.homedir() };
     if (platform === "win32") { const up = envGet(env, "USERPROFILE"); if (up) childEnv.USERPROFILE = up; }
-    for (const n of cfg.envNames) { const v = envGet(env, n); if (v !== undefined && !/^(MCP_|GH_|GITHUB_|RUNNER_KEY|AUDIT_LOG_TOKEN|RESERVE_PAT)/i.test(n)) childEnv[n] = v; }
+    for (const n of cfg.envNames) { const v = envGet(env, n); if (v !== undefined && !/^(MCP_|GH_|GITHUB_|RUNNER_KEY|AUDIT_LOG_TOKEN|RESERVE_PAT|EXTRA_GH_PATS)/i.test(n)) childEnv[n] = v; }
 
     stats.calls++;
     const t0 = Date.now();

@@ -167,14 +167,15 @@ export function spawnGit(args, { cwd, env, timeoutMs }) {
 }
 
 export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(scratchRoot(env), "git-sessions"),
-  remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env) } = {}) {
+  remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null } = {}) {
+  // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
   const sessions = new Map();
   const stats = { opened: 0, closed: 0, expired: 0, runs: 0, refused: 0, pushes: 0 };
   // #103: token may be a function (reserve token pool): read it per command, scrub every token the pool knows.
   const tokNow = () => (typeof token === "function" ? token() : token);
   const basicOf = (t) => (t ? Buffer.from(`x-access-token:${t}`).toString("base64") : "");
   const scrub = (s) => {
-    const all = [tokNow(), ...(secrets ? secrets() : [])].filter(Boolean);
+    const all = [tokNow(), ...(secrets ? secrets() : []), ...[...sessions.values()].map((x) => x.tok)].filter(Boolean);
     return scrubber([...all, ...all.map(basicOf)])(s);
   };
   let identity = null;
@@ -182,8 +183,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
 
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was changed.`); e.refused = true; throw e; };
-  function baseEnv(home) {
-    const basic = basicOf(tokNow());
+  function baseEnv(home, tok = null) {
+    const basic = basicOf(tok || tokNow());
     const e = {
       ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
       GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",
@@ -207,8 +208,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     }
     return lfsPre;
   }
-  async function git(s, args, timeoutMs = cfg.commandMs) {
-    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root), timeoutMs });
+  async function git(s, args, timeoutMs = cfg.commandMs, tok = null) {
+    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs });
     return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
   }
   async function ensureIdentity() {
@@ -272,10 +273,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const id = crypto.randomBytes(12).toString("hex");
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
+    // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
+    s.tok = tokenFor ? await tokenFor(owner, repo, true).catch(() => null) : null;
     fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
-    const r = await locked(s, () => git(null, args, 110000));
+    const r = await locked(s, () => git(null, args, 110000, s.tok));
     if (r.code !== 0) { drop(id); throw new Error(`git_session_open: clone failed: ${cap(r.stderr.trim()).slice(0, 2000)}`); }
     for (const x of sources) {
       const ra = await locked(s, () => git(s, ["remote", "add", x.remote, remoteUrl(x.owner, x.repo)]));
@@ -420,6 +423,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const id = `x${crypto.randomBytes(11).toString("hex")}`;
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
+    s.tok = tokenFor ? await tokenFor(to, tr, true).catch(() => null) : null; // #131: the target's token (pushes there)
     fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
     sessions.set(id, s);
     stats.transfers = (stats.transfers || 0) + 1;
