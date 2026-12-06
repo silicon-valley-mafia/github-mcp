@@ -10,7 +10,7 @@ import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tok
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS } from "./admin-status.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset } from "./admin-status.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -270,7 +270,8 @@ async function connectionsView(env, clientKeys) {
     if (oauth) { try { idle = await idleInfo(env, data, id); } catch {} } // display only
     rows.push({ id, present: false, stored: true, profile, ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
   }
-  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null };
+  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null,
+    presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS };
 }
 
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
@@ -526,6 +527,37 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ok: true, mode: loginMode(s, env) });
   }
 
+  // #137 presets: built-in ones live in the code; the owner's own (project) presets are kept WITH the profiles (KV
+  // "profiles" .presets), so they survive admin OFF/ON and are in every snapshot. { action: "save", name, fields } |
+  // { action: "delete", name }. Only the permission fields are kept (presetFields).
+  if (path === "/admin/api/presets" && request.method === "POST") {
+    const b = await readBody(request);
+    const name = String(b.name || "").trim();
+    if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return j({ error: "preset name: 1-40 letters, digits, spaces or _ . ( ) + -" }, 400);
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESETS, name)) return j({ error: `"${name}" is a built-in preset; choose another name` }, 400);
+    const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    const all = data.presets && typeof data.presets === "object" ? data.presets : {};
+    if (b.action === "save") {
+      const f = b.fields && typeof b.fields === "object" ? b.fields : {};
+      if (f.tier !== undefined && !TIERS.includes(f.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
+      if (parseWorkflowWrites(f.workflow_writes) === undefined) return j({ error: "workflow_writes must be off, on, or a list of owner/repo / !owner/repo" }, 400);
+      if (parseExtraTokens(f.extra_tokens) === undefined) return j({ error: "extra_tokens must be default, all, none, or a list of extra token names" }, 400);
+      if (!all[name] && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
+      const n = normalizeProfile(f, "read-only");
+      all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
+      logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`);
+    } else if (b.action === "delete") {
+      if (!all[name]) return j({ error: `no preset "${name}"` }, 404);
+      delete all[name];
+      logEvent(s, `preset "${name}" deleted`);
+    } else return j({ error: "action must be save or delete" }, 400);
+    data.presets = all;
+    await saveProfiles(env, data);
+    await saveState(env, s);
+    const snapshot = await requestSnapshot(env, `admin page: preset ${b.action}`);
+    return j({ ok: true, presets: all, snapshot });
+  }
+
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
   // registered; never wakes one), extra-token state and the connection list.
   if (path === "/admin/api/status" && request.method === "GET") {
@@ -612,15 +644,17 @@ function page(mode) {
 body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
 <p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
-<h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
-<table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>workflows (.github/workflows writes: off, on, owner/repo to include, !owner/repo to exclude)</th><th>API rules</th><th>extra tokens (default = all when it can write, none when read-only; all, none, or names)</th><th>listing</th><th>allow tools</th><th>deny tools</th><th>expires (your local time; empty = never)</th><th>sign-in idle limit (OAuth only; days, empty = 30, off = never)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
+<table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
+<p class="muted">Your presets: <span id="pslist">none</span> (save one from the side panel)</p>
+<aside id="cp" aria-label="connection settings"><div id="cpb"></div></aside>
 <h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
 <table><thead><tr><th>name</th><th>account</th><th>token</th><th>expires</th><th>prefer</th><th>added</th><th>runner check</th><th></th></tr></thead><tbody id="xrows"></tbody></table><p class="muted" id="xrun"></p>
 <p>Add: <input id="xname" style="width:8rem" placeholder="name, e.g. friend"> <input id="xtok" type="password" autocomplete="off" style="width:22rem" placeholder="ghp_... or github_pat_..."> <select id="xpref"><option value="default">default</option><option>mine</option><option>this</option></select> <button id="xadd">Add</button> · Default preference: <select id="xdef"><option>mine</option><option>this</option></select> <button id="xdset">Set</button> <span id="xmsg"></span></p>
@@ -655,11 +689,47 @@ $("stop").onclick=async()=>{const r=!!paused;if(!confirm(r?"Switch the "+paused.
 const psum=(p)=>[p.tier,p.enabled===false?"disabled":"",p.repos&&p.repos.length?"repos "+p.repos.join(", "):"",p.write_branches&&p.write_branches.length?"branches "+p.write_branches.join(", "):"",p.deny_paths&&p.deny_paths.length?"deny "+p.deny_paths.join(", "):"",p.workflow_writes&&p.workflow_writes!=="off"?"workflows "+(Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):p.workflow_writes):"",p.api_rules&&p.api_rules.length?"api "+p.api_rules.join(", "):"",p.extra_tokens&&p.extra_tokens!=="default"?"extra tokens "+(Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):p.extra_tokens):"",p.allow_tools&&p.allow_tools.length?"only "+p.allow_tools.join(", "):"",p.deny_tools&&p.deny_tools.length?"no "+p.deny_tools.join(", "):"",p.calls_per_minute?p.calls_per_minute+"/min":"",p.listing?"listing "+p.listing:"",p.expires_at?"expires "+p.expires_at:"",p.oauth_idle_days===0?"no idle limit":p.oauth_idle_days?"idle limit "+p.oauth_idle_days+" d":""].filter(Boolean).join(" · ");
 const rbox=(r)=>{if(!r.restore)return"";const x=r.restore;const warn=x.via&&r.via&&x.via!==r.via;
 return '<div class="rst"><b>Reconnected?</b> '+(x.live?"Another sign-in":"An earlier sign-in")+' of this app (<code>'+esc(x.from)+'</code>'+(x.ended?", ended "+esc(x.ended):"")+(x.via?", sent back to <code>"+esc(x.via)+"</code>":"")+') had: <b>'+esc(psum(x.profile))+'</b>'+(warn?' <span class="err">— different site than this sign-in ('+esc(r.via)+'): check before restoring</span>':'')+'<br><button data-a="restore">Restore these permissions</button> <button data-a="dismiss">Dismiss</button></div>'};
+let cur=null;let dirty=false;let rowsById={};let presets={builtin:{},custom:{}};
+${applyPreset.toString()}
+const F=(lab,help,inner)=>'<label>'+lab+'</label>'+inner+(help?'<div class="h">'+help+'</div>':'');
+const popts=()=>'<option value="">(choose a preset)</option><optgroup label="built-in">'+Object.keys(presets.builtin).map((n)=>'<option value="b:'+esc(n)+'">'+esc(n)+'</option>').join("")+'</optgroup><optgroup label="your presets">'+Object.keys(presets.custom).map((n)=>'<option value="c:'+esc(n)+'">'+esc(n)+'</option>').join("")+'</optgroup>';
+const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.custom[v.slice(2)]||{}).fields;
+const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","api_rules","extra_tokens","listing","allow_tools","deny_tools","calls_per_minute"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=J(p[k])}};
+const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
+function closeP(){cur=null;dirty=false;$("cp").style.display="none";selRow()}
+function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;
+box.innerHTML='<p><button data-a="close" style="float:right">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
++F("label","Your name for this connection.",t("label",p.label))+rbox(r)
++'<fieldset><legend>Preset</legend><select data-p>'+popts()+'</select> <button data-a="preset">Apply</button><div class="h">Fills the permission fields below. Nothing is saved until you press Save, so the warnings still apply. Label, on/off and expiry stay as they are.</div><input class="w" data-pn placeholder="name for a new preset, e.g. TDrive project"><div style="margin-top:.3rem"><button data-a="psave">Save these settings as a preset</button> <button data-a="pdel">Delete the chosen preset</button></div><div class="h">A preset keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, tools and calls/min: one per project works well.</div></fieldset>'
++'<fieldset><legend>Access</legend>'
++F("tier","read-only: reads only. read-write: create and update files, branches, pull requests, issues. full: also delete, merge and dismiss.",'<select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select>')
++F("on","Off = every call of this connection is refused (an OAuth sign-in ends).",'<input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'>')
++F("repos","owner/repo or owner/*, comma-separated. Empty = every repository the server can reach.",t("repos",p.repos.join(", "),"empty = all repositories"))
++F("write branches","Branches it may write to, e.g. agent/*. Empty = any branch, including main; when set, tags are refused.",t("write_branches",p.write_branches.join(", "),"empty = any branch"))
++F("deny paths","Paths it may never write, e.g. .github/**, secrets/**.",t("deny_paths",p.deny_paths.join(", ")))
++F("workflows","Writes under .github/workflows/: off (default), on, owner/repo to include, !owner/repo to exclude. Workflows run with the repository secrets.",t("workflow_writes",Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):(p.workflow_writes||"off"))+' <button data-a="wfon" title="any repository this connection may write (add !owner/repo to exclude some)">on</button> <button data-a="wfoff" title="no workflow writes (default)">off</button>')
++F("extra tokens","Other accounts' tokens it may use: default (= all when it can write, none when read-only), all, none, or token names.",t("extra_tokens",Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):(p.extra_tokens||"default")))
++'</fieldset><fieldset><legend>Limits</legend>'
++F("calls/min","Most calls per minute. Empty = no limit for this connection.",t("calls_per_minute",p.calls_per_minute??""))
++F("API rules","Raw REST / GraphQL calls it may make, e.g. GET /repos/**. Empty = no extra limit.",t("api_rules",(p.api_rules||[]).join(", ")))
++'</fieldset><fieldset><legend>Tools</legend>'
++F("listing","How tools are listed to this client: default, prefix, compact or full.",'<select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select>')
++F("allow tools","When set, ONLY these tools (names, comma-separated).",t("allow_tools",p.allow_tools.join(", ")))
++F("deny tools","Never these tools.",t("deny_tools",p.deny_tools.join(", ")))
++'</fieldset><fieldset><legend>Lifetime</legend>'
++F("expires (your local time; empty = never)","After this time its calls are refused. The Status panel warns 7 days before.",'<input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':''))
++(r.oauth?F("sign-in idle limit (OAuth only; days, empty = 30, off = never)","The sign-in ends after this many days unused.",'<input class="w" style="width:5rem" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':'')):'')
++'</fieldset><div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
+$("cp").style.display="block";$("cp").scrollTop=0;selRow()}
+$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
+$("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
+$("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
-$("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
-return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+rbox(r)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("workflow_writes",Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):(p.workflow_writes||"off"))+' <button data-a="wfon" title="any repository this connection may write (add !owner/repo to exclude some)">on</button> <button data-a="wfoff" title="no workflow writes (default)">off</button></td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td>'+t("extra_tokens",Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):(p.extra_tokens||"default"))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td>'+(r.oauth?'<input class="w" style="width:5rem" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':''):'<span class="muted">—</span>')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
+rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{}};$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
+$("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");
+if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label style="margin-right:1rem"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(!rsLoaded){rsLoaded=true;rsLoad()}}
@@ -675,16 +745,23 @@ const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("
 $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")].filter((c)=>c.checked).map((c)=>c.dataset.t);const all=[...new Set([...on,...csv($("lextra").value)])];
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};
 $("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
-$("rows").addEventListener("click",async(ev)=>{const a=ev.target.dataset.a;if(!a)return;const tr=ev.target.closest("tr");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
+$("cp").addEventListener("click",async(ev)=>{const btn=ev.target.closest("[data-a]");if(!btn)return;const a=btn.dataset.a;const tr=$("cpb");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
+const rf=()=>({label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
+const msg=(h)=>{tr.querySelector(".m").innerHTML=h};
+if(a==="close"){if(dirty&&!confirm("Discard the unsaved changes?"))return;closeP();return}
+if(a==="preset"){const f=pget(tr.querySelector("[data-p]").value);if(!f){msg('<span class="err">choose a preset first</span>');return}fill(tr,applyPreset(rf(),f));dirty=true;msg('<span class="ok">preset filled in: check the fields, then Save</span>');return}
+if(a==="psave"||a==="pdel"){const sel=tr.querySelector("[data-p]").value;const name=a==="psave"?tr.querySelector("[data-pn]").value.trim():(sel.startsWith("c:")?sel.slice(2):"");if(!name){msg('<span class="err">'+(a==="psave"?"type a name for the preset":"choose one of your presets to delete")+'</span>');return}
+if(a==="psave"&&presets.custom[name]&&!confirm("Replace your preset "+name+"?"))return;if(a==="pdel"&&!confirm("Delete your preset "+name+"?"))return;
+const r=await api("/admin/api/presets",a==="psave"?{action:"save",name,fields:rf()}:{action:"delete",name});if(r.s!==200){msg('<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>');return}presets.custom=r.d.presets;tr.querySelector("[data-p]").innerHTML=popts();$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";msg('<span class="ok">preset '+esc(name)+(a==="psave"?" saved":" deleted")+'</span>');return}
 if((a==="restore"||a==="dismiss")&&!confirm(a==="restore"?"Give this sign-in the permissions shown?":"Stop offering these permissions for this sign-in?"))return;
 if(a==="noidle"){g("oauth_idle_days").value="off";return}
 if(a==="wfon"){g("workflow_writes").value="on";return}
 if(a==="wfoff"){g("workflow_writes").value="off";return}
 if(a==="noexp"){g("expires_at").value="";return}
-const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null}};
+const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true}:{id,profile:rf()};
 if(a==="save"&&tr.dataset.ok!=="1"){const rk=riskyChanges(profs[id]||{},body.profile,tiers);if(rk.length){const w=wideningChanges(profs[id]||{},body.profile,tiers);pend=tr;$("rwid").textContent=id;$("rwlist").innerHTML=rk.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=w.length?"All changes that widen access: "+w.join("; "):"";$("rwarn").style.display="block";$("rwno").focus();return}}
 if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){const w=wideningChanges(profs[id]||{},body.profile,tiers);if(w.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+w.join("\\n- ")+"\\n\\nSave anyway?"))return}
-const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
+const {s,d}=await api("/admin/api/connection",body);if(s===200){dirty=false;load()}else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
