@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
-import { adminAlerts, wideningChanges, handoverSlot, statusView } from "../src/admin-status.js";
+import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView } from "../src/admin-status.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
@@ -238,6 +238,36 @@ test("wideningChanges: flags every way a save can give more access, and nothing 
   }
   // an empty list that stays empty is not a change; repos added to an unlimited list is not a widening
   assert.deepEqual(wideningChanges({ ...base, repos: [] }, { ...base, repos: ["me/z"] }, T), []);
+});
+
+test("riskyChanges: only the high-risk widenings, in plain language (Deepesh: big warning, no password re-ask)", () => {
+  const T = ["read-only", "read-write", "full"];
+  const base = { tier: "read-write", repos: ["me/a"], write_branches: ["feat/*"], api_rules: ["GET /repos/**"], workflow_writes: "off" };
+  assert.deepEqual(riskyChanges(base, { ...base }, T), []);
+  assert.deepEqual(riskyChanges(base, { ...base, repos: ["me/a", "me/b"], tier: "read-write" }, T), [], "a normal widening is not risky");
+  const one = (chg, re, from = {}) => { const r = riskyChanges({ ...base, ...from }, { ...base, ...from, ...chg }, T); assert.equal(r.length, 1, JSON.stringify(chg) + " " + JSON.stringify(r)); assert.match(r[0], re); };
+  one({ tier: "full" }, /FULL tier: it can delete/);
+  one({ workflow_writes: "on" }, /workflow-file writes ON/);
+  one({ workflow_writes: ["me/a"] }, /workflow-file writes ON/);
+  one({ repos: [] }, /EVERY repository/);
+  one({ write_branches: [] }, /ANY branch, including main/);
+  one({ api_rules: [] }, /API rules emptied/);
+  // read-only -> read-write with no repo / branch limit: both risky
+  assert.equal(riskyChanges({ tier: "read-only" }, { tier: "read-write" }, T).length, 2);
+  // emptying lists on a read-only connection is not risky (it cannot write)
+  assert.deepEqual(riskyChanges({ ...base, tier: "read-only" }, { ...base, tier: "read-only", repos: [], write_branches: [] }, T), []);
+  // already full / already on: no repeat warning
+  assert.deepEqual(riskyChanges({ ...base, tier: "full", workflow_writes: "on" }, { ...base, tier: "full", workflow_writes: "on" }, T), []);
+});
+
+test("the page carries the risky-change overlay and the same riskyChanges code", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.ok(js.includes(riskyChanges.toString()));
+  for (const id of ["rwarn", "rwid", "rwlist", "rwother", "rwyes", "rwno"]) assert.match(html, new RegExp(` id="${id}"`), id);
+  assert.ok(html.indexOf('id="rwarn"') < html.indexOf("<script"), "overlay exists before the script binds it");
 });
 
 test("the page carries the status section, the same wideningChanges code, parses, and has unique ids", async () => {
