@@ -12,8 +12,9 @@
 // touch a given owner/repo/branch (others wait their turn, up to QUEUE_MAX_WAIT_MS), so parallel agents writing to
 // the same branch do not race each other into "branch moved" retries. No limit on anything else: reads, writes to
 // other branches and writes that name no branch (issues, uploads, gists...) never wait. BRANCH_LOCK=off turns it
-// off; QUEUE=on includes it anyway. Scope: one runner (split layout / a hand-over overlap = two independent locks).
-import { effectOf } from "../worker/src/profiles.js";
+// off; QUEUE=on includes it anyway. Scope: one runner. Across runners (hand-over overlap, split layout) the Worker
+// takes the same turn first (worker/src/branch-lock.js, Durable Object per branch), so the two never race.
+import { lockKeyFor } from "../worker/src/branch-lock.js";
 
 export function queueConfig(env = process.env) {
   // Unset workflow variables arrive as "" (and Number("") is 0): empty / blank means "use the default".
@@ -34,21 +35,9 @@ export function queueConfig(env = process.env) {
   };
 }
 
-// Lock key for a tools/call: writes lock their branch (or the whole repo when no branch is given); reads lock nothing.
-// branchOnly (BRANCH_LOCK mode): only writes that NAME a branch lock it; everything else passes (null).
-export function lockKeyFor(msg, branchOnly = false) {
-  if (!msg || msg.method !== "tools/call" || !msg.params) return null;
-  const name = String(msg.params.name || "");
-  const a = msg.params.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {};
-  let effect;
-  try { effect = effectOf(name, a); } catch { effect = "write"; }
-  if (effect === "read") return null;
-  const named = a.branch || a.ref || a.head;
-  if (branchOnly && (!a.owner || !a.repo || !named)) return null;
-  if (!a.owner || !a.repo) return `tool:${name}`; // writes without a repo (gists, notifications...) serialise per tool
-  const branch = String(named || "*").replace(/^(refs\/)?heads\//, "");
-  return `${String(a.owner).toLowerCase()}/${String(a.repo).toLowerCase()}#${branch}`;
-}
+// Lock key for a tools/call (writes lock their branch, reads nothing). Defined in worker/src/branch-lock.js so the
+// Worker's cross-runner lock (#77) and this one always agree on the key.
+export { lockKeyFor };
 
 export class QueueError extends Error {
   constructor(code, message) { super(message); this.code = code; }

@@ -21,6 +21,17 @@ class_name = "WakeLock"
 tag = "v1"
 new_sqlite_classes = ["WakeLock"]
 
+# Branch lock (#77 follow-up): one object per owner/repo#branch; writes that name a branch take their turn here, so
+# they run one at a time even while two runners serve calls (hand-over overlap, split layout). State is in memory
+# only. Off switch: WORKER_BRANCH_LOCK = "off" under [vars] (redeploy); the runner's own lock (BRANCH_LOCK) stays.
+[[durable_objects.bindings]]
+name = "BRANCH_LOCKS"
+class_name = "BranchLock"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["BranchLock"]
+
 # Every 5 minutes: if the admin page's auto-off timer ran out, turn the page off and start "admin page - DISABLE"
 # (deletes the passcode file). Does nothing (no GitHub call) otherwise. Cron triggers are on the Workers free plan.
 [triggers]
