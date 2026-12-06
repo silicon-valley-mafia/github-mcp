@@ -1,0 +1,116 @@
+// Admin page: status panel, alerts and the "this save widens access" check (TODO #135, 2026-12-06).
+// Pure functions (no I/O) so they can be unit-tested; wideningChanges is also injected into the page script
+// (Function.prototype.toString), so the browser runs exactly the tested code. Keep it self-contained (no imports,
+// no outer variables).
+
+const DAY_MS = 86400000;
+export const TOKEN_SOON_DAYS = 14;
+export const CONNECTION_SOON_DAYS = 7;
+export const HANDOVER_GAP_MS = 10 * 60 * 1000;
+
+// Alerts for the top of the page: [{ level: "warn" | "info", text }]. warn first, then info.
+export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, now = Date.now() } = {}) {
+  const out = [];
+  const add = (level, text) => out.push({ level, text });
+  const left = (ms) => Math.max(1, Math.ceil(ms / DAY_MS));
+  if (health) {
+    if (health.runner !== "up") add("info", `runner is ${health.runner || "sleeping"}: the next MCP call (or wake_runner) starts one in about 60 s`);
+    const b = health.branch_lock_open;
+    if (b) add("warn", `${b.count || 1} write(s) went ahead without the cross-runner branch lock since ${b.first_at || b.at} (last ${b.at}${b.reason ? `: ${b.reason}` : ""}); see TROUBLESHOOTING "branch lock"`);
+    const c = health.configured || {};
+    if (c.profiles === false) add("warn", "PROFILES=off: the connection permissions below are NOT enforced");
+    if (c.audit === false) add("info", "AUDIT=off: tool calls are not written to the audit log");
+    if (c.admin_password === false) add("warn", "secret ADMIN_MASTER_PASSWORD is not set: login rests on the one-time passcode alone");
+  }
+  if (live && live.error) add("warn", `a runner is registered but did not answer its status check (${live.error}); a hand-over or the next wake replaces it`);
+  for (const t of (extra && extra.tokens) || []) {
+    const e = Date.parse(t.expires);
+    if (!Number.isFinite(e)) continue;
+    if (e <= now) add("warn", `extra token "${t.name}" expired ${t.expires}: ask its owner for a new one, then Remove + Add`);
+    else if (e - now < TOKEN_SOON_DAYS * DAY_MS) add("warn", `extra token "${t.name}" expires ${t.expires} (in ${left(e - now)} d)`);
+  }
+  for (const r of (tokenStatus && tokenStatus.tokens) || []) {
+    if (!r.enabled || r.reason) add("warn", `extra token "${r.name}" (${r.source === "secret" ? "secret EXTRA_GH_PATS" : "admin page"}) is ${r.enabled ? "limited" : "OFF"}: ${r.reason || "no reason given"}`);
+    if (r.source === "secret") {
+      const e = Date.parse(r.token_expires_at);
+      if (Number.isFinite(e) && e > now && e - now < TOKEN_SOON_DAYS * DAY_MS) add("warn", `extra token "${r.name}" (secret EXTRA_GH_PATS) expires ${r.token_expires_at} (in ${left(e - now)} d)`);
+    }
+  }
+  for (const e of (tokenStatus && tokenStatus.env_errors) || []) add("warn", `EXTRA_GH_PATS: ${e}`);
+  for (const r of rows || []) {
+    const p = r.profile || {};
+    if (p.enabled === false) continue;
+    const e = Date.parse(p.expires_at);
+    if (!Number.isFinite(e)) continue;
+    const who = p.label ? `"${p.label}" (${r.id})` : r.id;
+    if (e <= now) add("info", `connection ${who} expired ${p.expires_at} (its calls are refused)`);
+    else if (e - now < CONNECTION_SOON_DAYS * DAY_MS) add("warn", `connection ${who} expires ${p.expires_at} (in ${left(e - now)} d)`);
+  }
+  if (admin && admin.paused) add("warn", `EMERGENCY STOP active since ${admin.paused.at}: ${(admin.paused.ids || []).length} connection(s) switched off; "Resume" switches exactly those back on`);
+  if (admin && !admin.expires_at) add("info", "auto-off timer not set: this page stays on until the workflow admin-disable runs");
+  return [...out.filter((a) => a.level === "warn"), ...out.filter((a) => a.level !== "warn")];
+}
+
+// The slot a hand-over run must use: the other one (runner.yml concurrency groups; slots are "" and "h").
+export function handoverSlot(transport) {
+  const m = /^vpc:(.+)$/.exec(String(transport || ""));
+  return m && m[1] === "h" ? "" : "h";
+}
+
+// Status panel data (no secrets: ids, versions, times, counts).
+export function statusView({ version, health = null, live = null, now = Date.now() } = {}) {
+  const h = health || {};
+  const since = h.runner_since ? Date.parse(h.runner_since) : NaN;
+  const started = live && live.started_at ? Date.parse(live.started_at) : since;
+  const maxMin = live && Number(live.max_minutes) >= 20 ? Number(live.max_minutes) : 345;
+  return {
+    worker_version: version,
+    runner: h.runner || "unknown",
+    runner_version: live && live.version ? live.version : null,
+    runner_run_id: h.runner_run_id || (live && live.run_id) || null,
+    runner_transport: h.runner_transport || null,
+    runner_since: h.runner_since || null,
+    runner_ends_about: Number.isFinite(started) ? new Date(started + maxMin * 60000).toISOString() : null,
+    runner_minutes_left: Number.isFinite(started) ? Math.round((started + maxMin * 60000 - now) / 60000) : null,
+    idle_seconds: live && Number.isFinite(live.idle_seconds) ? live.idle_seconds : null,
+    requests: live && Number.isFinite(live.requests) ? live.requests : null,
+    in_flight: live && live.in_flight !== undefined ? live.in_flight : null,
+    runner_b: h.runner_b || null,
+    layout: h.layout || null,
+    tools_cached: h.tools_cached ?? null,
+    branch_lock_open: h.branch_lock_open || null,
+  };
+}
+
+// Changes in a connection save that GIVE more access (old profile a -> new profile b). The page asks for a
+// confirmation listing them; narrowing changes save without a question. Lists: an empty list means "no limit"
+// (repos, write_branches, api_rules, allow_tools), so emptying one widens; for deny lists removing entries widens.
+export function wideningChanges(a, b, tiers) {
+  const out = [];
+  const L = (v) => (Array.isArray(v) ? v.map(String) : v === null || v === undefined || v === "" ? [] : [String(v)]);
+  const limits = [["repos", "repos"], ["write_branches", "write branches"], ["api_rules", "API rules"], ["allow_tools", "allow tools"]];
+  const ti = (t) => (tiers || []).indexOf(t);
+  if (ti(b.tier) > ti(a.tier)) out.push(`tier ${a.tier} -> ${b.tier}`);
+  if (a.enabled === false && b.enabled !== false) out.push("connection switched on");
+  for (const [k, name] of limits) {
+    const x = L(a[k]), y = L(b[k]);
+    if (x.length && !y.length) out.push(`${name} emptied (= no limit)`);
+    else if (x.length) { const plus = y.filter((v) => !x.includes(v)); if (plus.length) out.push(`${name} added: ${plus.join(", ")}`); }
+  }
+  for (const [k, name] of [["deny_paths", "deny paths"], ["deny_tools", "deny tools"]]) {
+    const gone = L(a[k]).filter((v) => !L(b[k]).includes(v));
+    if (gone.length) out.push(`${name} removed: ${gone.join(", ")}`);
+  }
+  const wa = L(a.workflow_writes).join(", ") || "off", wb = L(b.workflow_writes).join(", ") || "off";
+  if (wb !== wa && wb !== "off") out.push(`workflow-file writes: ${wa} -> ${wb}`);
+  const ea = L(a.extra_tokens).join(", ") || "default", eb = L(b.extra_tokens).join(", ") || "default";
+  if (eb !== ea && eb !== "none" && !(eb === "default" && ea === "all")) out.push(`extra tokens: ${ea} -> ${eb}`);
+  const ca = Number(a.calls_per_minute) || 0, cb = Number(b.calls_per_minute) || 0;
+  if (ca && (!cb || cb > ca)) out.push(`calls/min ${ca} -> ${cb || "no limit"}`);
+  const xa = a.expires_at ? Date.parse(a.expires_at) : null, xb = b.expires_at ? Date.parse(b.expires_at) : null;
+  if (xa !== null && xb === null) out.push("expiry removed (never expires)");
+  else if (xa !== null && xb !== null && xb > xa) out.push(`expiry extended to ${b.expires_at}`);
+  const ia = a.oauth_idle_days, ib = b.oauth_idle_days;
+  if (ia !== 0 && (ib === 0 || ib === "off")) out.push("sign-in idle limit switched off");
+  return out;
+}
