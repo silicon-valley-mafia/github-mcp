@@ -1,0 +1,254 @@
+// #135 (2026-12-06): admin page status panel + alerts, "Hand over runner now", emergency stop / resume, and the
+// "this save widens access" check (same function runs in the page).
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+import { sha256hex } from "../src/admin.js";
+import { keyId } from "../src/profiles.js";
+import { adminAlerts, wideningChanges, handoverSlot, statusView } from "../src/admin-status.js";
+
+const KEY = "client-key-aaaaaaaaaaaaaaaa";
+const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
+const KEY3 = "client-key-cccccccccccccccc";
+const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
+const PASSCODE = "one-time-passcode-123456";
+const SALT = "00112233445566778899aabbccddeeff";
+const MASTER = "master-password-long-enough";
+const TUNNEL = "https://tun.trycloudflare.com";
+function kv(init = {}) {
+  const m = new Map(Object.entries(init).map(([k, v]) => [k, JSON.stringify(v)]));
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+}
+const setup = () => { _resetMemory(); _resetSettings(); return { MCP_KEY: [KEY, KEY2, KEY3].join(","), RUNNER_KEY, GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv() }; };
+let calls = [];
+let dispatchStatus = 204;
+let live = { idle_seconds: 5, requests: 42, in_flight: 0, run_id: "7", version: "9.9.9", started_at: new Date(Date.now() - 60 * 60000).toISOString(), max_minutes: 345 };
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url), method = init.method || "GET";
+  calls.push({ url: u, method, body: init.body ? JSON.parse(init.body) : null });
+  if (u === TUNNEL + "/status") return live ? new Response(JSON.stringify(live), { status: 200 }) : new Response(null, { status: 502 });
+  if (u.includes("/dispatches")) return new Response(null, { status: dispatchStatus });
+  return new Response(null, { status: 204 });
+};
+const ctx = { waitUntil() {} };
+async function call(env, path, { method = "POST", body, headers = {}, cookie } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
+  if (cookie) h.cookie = cookie;
+  const r = await worker.fetch(new Request("https://x.workers.dev" + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }), env, ctx);
+  let d = null; try { d = await r.clone().json(); } catch {}
+  return { r, d };
+}
+async function loggedIn(env) {
+  await call(env, "/admin/control", { body: { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }, headers: { "x-runner-key": RUNNER_KEY } });
+  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  return (lg.r.headers.get("set-cookie") || "").split(";")[0];
+}
+const reg = (env, extra = {}) => env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now() - 3600000, ...extra }));
+const dispatches = () => calls.filter((c) => c.url.includes("/dispatches"));
+
+test("status: needs a session; shows Worker + live runner data and alerts; never wakes a runner", async () => {
+  const env = setup();
+  assert.equal((await call(env, "/admin/api/status", { method: "GET" })).r.status, 404, "page off");
+  const cookie = await loggedIn(env);
+  assert.equal((await call(env, "/admin/api/status", { method: "GET" })).r.status, 401, "no session");
+  calls = [];
+  let { r, d } = await call(env, "/admin/api/status", { method: "GET", cookie });
+  assert.equal(r.status, 200);
+  assert.equal(d.status.runner, "sleeping");
+  assert.match(d.status.worker_version, /^\d+\.\d+\.\d+$/);
+  assert.ok(d.alerts.some((a) => /runner is sleeping/.test(a.text)));
+  assert.ok(d.alerts.some((a) => /auto-off timer not set/.test(a.text)));
+  assert.equal(dispatches().length, 0, "status never starts a runner");
+  reg(env);
+  _resetMemory();
+  ({ d } = await call(env, "/admin/api/status", { method: "GET", cookie }));
+  assert.equal(d.status.runner, "up");
+  assert.equal(d.status.runner_version, "9.9.9");
+  assert.equal(d.status.requests, 42);
+  assert.equal(d.status.runner_run_id, "7");
+  assert.ok(d.status.runner_minutes_left > 270 && d.status.runner_minutes_left <= 285, String(d.status.runner_minutes_left));
+  assert.ok(!d.alerts.some((a) => /runner is/.test(a.text)));
+  assert.ok(!JSON.stringify(d).includes(TUNNEL), "the runner address never reaches the page");
+});
+
+test("status: a registered runner that does not answer is an alert", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  reg(env);
+  _resetMemory();
+  const keep = live; live = null;
+  try {
+    const { d } = await call(env, "/admin/api/status", { method: "GET", cookie });
+    assert.ok(d.alerts.some((a) => a.level === "warn" && /did not answer its status check \(HTTP 502\)/.test(a.text)), JSON.stringify(d.alerts));
+  } finally { live = keep; }
+});
+
+test("hand-over: confirm needed, other slot, one per 10 minutes, logged; refused without a runner", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  calls = [];
+  assert.equal((await call(env, "/admin/api/handover", { body: {}, cookie })).r.status, 400, "no confirm");
+  assert.equal((await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie })).r.status, 409, "no runner up");
+  assert.equal(dispatches().length, 0);
+  reg(env, { transport: "vpc", slot: "h" });
+  let { r, d } = await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie });
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.equal(d.slot, "default", "runner in slot h -> new one in the default slot");
+  assert.equal(dispatches().length, 1);
+  assert.match(dispatches()[0].url, /\/repos\/o\/github-mcp\/actions\/workflows\/runner\.yml\/dispatches$/);
+  assert.deepEqual(dispatches()[0].body.inputs, { reason: "handover", slot: "" });
+  ({ r, d } = await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie }));
+  assert.equal(r.status, 429, "second within 10 minutes");
+  assert.equal(dispatches().length, 1);
+  const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+  assert.ok(st.log.some((e) => /hand-over started \(new runner in slot default, replacing run 7\)/.test(e.what)));
+});
+
+test("hand-over: GitHub refusing the start is reported (no rate-limit mark)", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  reg(env);
+  dispatchStatus = 403;
+  try {
+    const { r, d } = await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie });
+    assert.equal(r.status, 502);
+    assert.match(d.error, /slot=h/);
+  } finally { dispatchStatus = 204; }
+  assert.equal((await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie })).r.status, 200, "a failed start does not block the next try");
+});
+
+test("emergency stop switches every enabled connection off in one write; resume restores exactly those", async () => {
+  const env = setup();
+  let cookie = await loggedIn(env);
+  const [a, b, c] = [await keyId(KEY), await keyId(KEY2), await keyId(KEY3)];
+  // c was off before the stop and must stay off after resume.
+  assert.equal((await call(env, "/admin/api/connection", { body: { id: c, profile: { tier: "read-only", enabled: false } }, cookie })).r.status, 200);
+  assert.equal((await call(env, "/admin/api/stop", { body: { action: "stop" }, cookie })).r.status, 400, "confirm needed");
+  let puts = 0; const put = env.STATE.put.bind(env.STATE); env.STATE.put = async (k, v) => { if (k === "profiles") puts++; return put(k, v); };
+  let { r, d } = await call(env, "/admin/api/stop", { body: { action: "stop", confirm: "stop" }, cookie });
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.deepEqual(d.stopped.sort(), [a, b].sort());
+  assert.equal(puts, 1, "one profile write");
+  const en = async () => Object.fromEntries((await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.map((x) => [x.id, x.profile.enabled]));
+  assert.deepEqual(await en(), { [a]: false, [b]: false, [c]: false });
+  // a call with a stopped key is refused
+  const mcp = await worker.fetch(new Request("https://x.workers.dev/mcp", { method: "POST", headers: { authorization: "Bearer " + KEY, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "server_info", arguments: {} } }) }), env, ctx);
+  const mj = await mcp.json();
+  assert.match(JSON.stringify(mj), /disabled|switched off|not enabled/i, JSON.stringify(mj).slice(0, 300));
+  assert.equal((await call(env, "/admin/api/stop", { body: { action: "stop", confirm: "stop" }, cookie })).r.status, 409, "already stopped");
+  // the stop record survives turning the page OFF and ON (it lives with the profiles, not the session state)
+  assert.equal((await call(env, "/admin/control", { body: { action: "disable" }, headers: { "x-runner-key": RUNNER_KEY } })).r.status, 200);
+  cookie = await loggedIn(env);
+  const s1 = (await call(env, "/admin/api/status", { method: "GET", cookie })).d;
+  assert.ok(s1.alerts.some((x) => /EMERGENCY STOP active/.test(x.text)));
+  assert.deepEqual(s1.paused.ids.sort(), [a, b].sort());
+  ({ r, d } = await call(env, "/admin/api/stop", { body: { action: "resume" }, cookie }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(await en(), { [a]: true, [b]: true, [c]: false });
+  assert.equal((await call(env, "/admin/api/stop", { body: { action: "resume" }, cookie })).r.status, 409, "nothing to resume");
+});
+
+test("emergency stop also covers keys with nothing stored yet (default rows)", async () => {
+  const env = setup();
+  env.STATE.m.set("profiles", JSON.stringify({ version: 1, connections: {}, seeded: "2026-01-01T00:00:00Z" }));
+  const cookie = await loggedIn(env);
+  const ids = [await keyId(KEY), await keyId(KEY2), await keyId(KEY3)].sort();
+  const { r, d } = await call(env, "/admin/api/stop", { body: { action: "stop", confirm: "stop" }, cookie });
+  assert.equal(r.status, 200);
+  assert.deepEqual(d.stopped.sort(), ids);
+  const rows = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows;
+  assert.ok(rows.every((x) => x.profile.enabled === false), JSON.stringify(rows.map((x) => [x.id, x.profile.enabled])));
+  assert.deepEqual((await call(env, "/admin/api/stop", { body: { action: "resume" }, cookie })).d.resumed.sort(), ids);
+});
+
+test("alerts: tokens, connections, branch lock, enforcement", () => {
+  const now = Date.parse("2026-12-06T00:00:00Z");
+  const al = adminAlerts({
+    now,
+    health: { runner: "up", branch_lock_open: { count: 2, first_at: "2026-12-05T01:00:00Z", at: "2026-12-05T02:00:00Z", reason: "timeout" }, configured: { profiles: false, audit: false, admin_password: true } },
+    extra: { tokens: [{ name: "soon", expires: "2026-12-10T00:00:00Z" }, { name: "far", expires: "2027-06-01T00:00:00Z" }, { name: "gone", expires: "2026-12-01T00:00:00Z" }, { name: "never", expires: "never" }] },
+    tokenStatus: { tokens: [{ name: "bad", source: "admin", enabled: false, reason: "401" }, { name: "sec", source: "secret", enabled: true, token_expires_at: "2026-12-08T00:00:00Z" }], env_errors: ["line 3: no name"] },
+    rows: [{ id: "a1", profile: { enabled: true, label: "bot", expires_at: "2026-12-09T00:00:00Z" } }, { id: "a2", profile: { enabled: true, expires_at: "2026-11-01T00:00:00Z" } }, { id: "a3", profile: { enabled: false, expires_at: "2026-12-07T00:00:00Z" } }, { id: "a4", profile: { enabled: true, expires_at: "2027-12-07T00:00:00Z" } }],
+    admin: { expires_at: "2026-12-06T01:00:00Z" },
+  });
+  const t = al.map((x) => x.level + " " + x.text).join("\n");
+  assert.match(t, /warn 2 write\(s\) went ahead without the cross-runner branch lock since 2026-12-05T01:00:00Z \(last 2026-12-05T02:00:00Z: timeout\)/);
+  assert.match(t, /warn PROFILES=off/);
+  assert.match(t, /info AUDIT=off/);
+  assert.match(t, /warn extra token "soon" expires 2026-12-10T00:00:00Z \(in 4 d\)/);
+  assert.match(t, /warn extra token "gone" expired/);
+  assert.doesNotMatch(t, /"far"|"never"/);
+  assert.match(t, /warn extra token "bad" \(admin page\) is OFF: 401/);
+  assert.match(t, /warn extra token "sec" \(secret EXTRA_GH_PATS\) expires 2026-12-08T00:00:00Z \(in 2 d\)/);
+  assert.match(t, /warn EXTRA_GH_PATS: line 3: no name/);
+  assert.match(t, /warn connection "bot" \(a1\) expires 2026-12-09T00:00:00Z \(in 3 d\)/);
+  assert.match(t, /info connection a2 expired/);
+  assert.doesNotMatch(t, /a3|a4/);
+  assert.doesNotMatch(t, /runner is|auto-off/);
+  const firstInfo = al.findIndex((x) => x.level !== "warn");
+  assert.ok(al.slice(firstInfo).every((x) => x.level !== "warn"), "warnings first");
+});
+
+test("handoverSlot and statusView", () => {
+  assert.equal(handoverSlot("vpc:h"), "");
+  assert.equal(handoverSlot("vpc"), "h");
+  assert.equal(handoverSlot("quick"), "h");
+  assert.equal(handoverSlot(null), "h");
+  const now = Date.parse("2026-12-06T10:00:00Z");
+  const v = statusView({ version: "1", now, health: { runner: "up", runner_since: "2026-12-06T09:00:00Z" }, live: { max_minutes: 120, started_at: "2026-12-06T09:30:00Z" } });
+  assert.equal(v.runner_minutes_left, 90, "live start + live max win");
+  assert.equal(v.runner_ends_about, "2026-12-06T11:30:00.000Z");
+  assert.equal(statusView({ now, health: { runner: "up", runner_since: "2026-12-06T09:00:00Z" } }).runner_minutes_left, 285, "default 345 min");
+  assert.equal(statusView({ now, health: { runner: "sleeping" } }).runner_minutes_left, null);
+});
+
+test("wideningChanges: flags every way a save can give more access, and nothing else", () => {
+  const T = ["read-only", "read-write", "full"];
+  const base = { tier: "read-write", enabled: true, repos: ["me/a"], write_branches: ["feat/*"], api_rules: ["GET /repos/**"], allow_tools: ["x"], deny_paths: [".github/**"], deny_tools: ["y"], workflow_writes: "off", extra_tokens: "default", calls_per_minute: 10, expires_at: "2026-12-10T00:00:00Z", oauth_idle_days: null };
+  assert.deepEqual(wideningChanges(base, { ...base }, T), [], "no change");
+  // (a NEW list entry is always flagged, even feat/* -> feat/x: wildcards are not compared; a needless question is
+  // the safe side.)
+  assert.deepEqual(wideningChanges(base, { ...base, write_branches: ["feat/x"] }, T), ["write branches added: feat/x"]);
+  const narrow = { ...base, tier: "read-only", repos: ["me/a"], deny_paths: [".github/**", "secrets/**"], calls_per_minute: 5, expires_at: "2026-12-08T00:00:00Z", extra_tokens: "none" };
+  assert.deepEqual(wideningChanges(base, narrow, T), [], "narrowing is silent");
+  const cases = [
+    [{ tier: "full" }, /tier read-write -> full/],
+    [{ enabled: true }, /switched on/, { enabled: false }],
+    [{ repos: [] }, /repos emptied/],
+    [{ repos: ["me/a", "me/b"] }, /repos added: me\/b/],
+    [{ write_branches: [] }, /write branches emptied/],
+    [{ api_rules: [] }, /API rules emptied/],
+    [{ allow_tools: ["x", "z"] }, /allow tools added: z/],
+    [{ deny_paths: [] }, /deny paths removed: \.github\/\*\*/],
+    [{ deny_tools: [] }, /deny tools removed: y/],
+    [{ workflow_writes: "on" }, /workflow-file writes: off -> on/],
+    [{ extra_tokens: "all" }, /extra tokens: default -> all/],
+    [{ calls_per_minute: null }, /calls\/min 10 -> no limit/],
+    [{ calls_per_minute: 20 }, /calls\/min 10 -> 20/],
+    [{ expires_at: null }, /expiry removed/],
+    [{ expires_at: "2027-01-01T00:00:00Z" }, /expiry extended/],
+    [{ oauth_idle_days: "off" }, /idle limit switched off/],
+    [{ oauth_idle_days: 0 }, /idle limit switched off/],
+  ];
+  for (const [chg, re, from] of cases) {
+    const w = wideningChanges({ ...base, ...(from || {}) }, { ...base, ...chg }, T);
+    assert.equal(w.length, 1, JSON.stringify(chg) + " -> " + JSON.stringify(w));
+    assert.match(w[0], re);
+  }
+  // an empty list that stays empty is not a change; repos added to an unlimited list is not a widening
+  assert.deepEqual(wideningChanges({ ...base, repos: [] }, { ...base, repos: ["me/z"] }, T), []);
+});
+
+test("the page carries the status section, the same wideningChanges code, parses, and has unique ids", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /<h2>Status<\/h2>/);
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.ok(js.includes(wideningChanges.toString()), "page runs the tested function");
+  assert.doesNotThrow(() => new Function(js));
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");
+  for (const id of ["alerts", "st", "sref", "hand", "stop", "smsg"]) assert.ok(ids.includes(id), id);
+});

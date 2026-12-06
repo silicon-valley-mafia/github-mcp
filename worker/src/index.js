@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.17.1";
+export const VERSION = "0.18.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader } from "./profiles.js";
@@ -767,6 +767,21 @@ export const _getRunner = (env) => getRunner(env);
 
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
+  return json(await healthBody(env, detailed));
+}
+// The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
+export const healthDetail = (env) => healthBody(env, true);
+// Live /status of the registered runner A (version, calls served, idle time); null when none is registered. Never wakes.
+export async function runnerLive(env) {
+  const runner = await getRunner(env);
+  if (!runner) return null;
+  try {
+    const r = await runnerFetch(env, runner, "/status", { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(5000) });
+    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `HTTP ${r.status}` }; }
+    return await r.json();
+  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+}
+async function healthBody(env, detailed) {
   const [r, w, t, st, rb, wb, blo] = await Promise.all([
     env.STATE.get("runner", "json"),
     env.STATE.get("waking", "json"),
@@ -779,8 +794,8 @@ async function handleHealth(request, env) {
   const state = r ? "up" : (w ? "starting" : "sleeping");
   const stateB = rb ? "up" : (wb ? "starting" : "sleeping");
   // Anonymous callers (run.sh before it has a tunnel, uptime checks) get only the runner state.
-  if (!detailed) return json({ ok: true, name: "custom-github-mcp", version: VERSION, runner: state, runner_b: stateB });
-  return json({
+  if (!detailed) return { ok: true, name: "custom-github-mcp", version: VERSION, runner: state, runner_b: stateB };
+  return {
     ok: true,
     name: "custom-github-mcp",
     version: VERSION,
@@ -803,7 +818,7 @@ async function handleHealth(request, env) {
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, branch_lock: branchLockOn(env), profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
-  });
+  };
 }
 
 // Runtime settings (TODO-6 "Worker vars via workflow call"): the workflow "Worker settings" (worker-settings.yml) sends
@@ -855,7 +870,7 @@ export default {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings });
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, version: VERSION });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before

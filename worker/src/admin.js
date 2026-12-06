@@ -10,6 +10,7 @@ import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tok
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, HANDOVER_GAP_MS } from "./admin-status.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -83,7 +84,7 @@ export async function adminCleanupTick(env) {
 // the request until the dispatch succeeded; the cron trigger retries it. Many saves in a row = one pending run
 // (concurrency group in the workflow).
 export const SNAPSHOT_KEY = "profiles_snapshot";
-async function dispatchWorkflow(env, file) {
+async function dispatchWorkflow(env, file, inputs = null) {
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return -1;
   try {
@@ -91,7 +92,7 @@ async function dispatchWorkflow(env, file) {
       method: "POST",
       headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp", "content-type": "application/json" },
-      body: JSON.stringify({ ref: env.RUNNER_REF || "main" }),
+      body: JSON.stringify(inputs ? { ref: env.RUNNER_REF || "main", inputs } : { ref: env.RUNNER_REF || "main" }),
       signal: AbortSignal.timeout(15000),
     });
     try { await r.body?.cancel(); } catch {}
@@ -269,7 +270,7 @@ async function connectionsView(env, clientKeys) {
     if (oauth) { try { idle = await idleInfo(env, data, id); } catch {} } // display only
     rows.push({ id, present: false, stored: true, profile, ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
   }
-  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null };
+  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null };
 }
 
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
@@ -525,6 +526,82 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ok: true, mode: loginMode(s, env) });
   }
 
+  // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
+  // registered; never wakes one), extra-token state and the connection list.
+  if (path === "/admin/api/status" && request.method === "GET") {
+    const now = Date.now();
+    const [health, live, extra, tokenStatus, conns] = await Promise.all([
+      deps.health ? deps.health(env).catch(() => null) : null,
+      deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: String(e && e.message || e).slice(0, 120) })) : null,
+      loadExtra(env).then(publicView).catch(() => null),
+      loadRunnerStatus(env).catch(() => null),
+      connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
+    ]);
+    return j({
+      status: statusView({ version: deps.version || null, health, live, now }),
+      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, now }),
+      last_handover: s.last_handover || null,
+      paused: conns.paused || null,
+      at: new Date(now).toISOString(),
+    });
+  }
+
+  // #135 "Hand over now": starts runner.yml (reason=handover) in the OTHER concurrency slot, exactly like a runner near
+  // its time limit does; the new runner registers and the old one drains and stops. At most one per 10 minutes.
+  if (path === "/admin/api/handover" && request.method === "POST") {
+    const b = await readBody(request);
+    if (b.confirm !== "handover") return j({ error: "send {confirm: \"handover\"}" }, 400);
+    const last = s.last_handover && Date.parse(s.last_handover.at);
+    if (Number.isFinite(last) && Date.now() - last < HANDOVER_GAP_MS) {
+      return j({ error: `a hand-over was started at ${s.last_handover.at}; wait until ${new Date(last + HANDOVER_GAP_MS).toISOString()} (one per 10 minutes)` }, 429);
+    }
+    const health = deps.health ? await deps.health(env).catch(() => null) : null;
+    if (!health || health.runner !== "up") return j({ error: "no runner is up, so there is nothing to hand over; the next MCP call (or wake_runner) starts a fresh one" }, 409);
+    const slot = handoverSlot(health.runner_transport);
+    const st = await dispatchWorkflow(env, env.RUNNER_WORKFLOW || "runner.yml", { reason: "handover", slot });
+    if (st < 0) return j({ error: "the Worker cannot start workflows: GH_REPO / MCP_GH_PAT not set" }, 501);
+    if (st !== 204 && st !== 200) return j({ error: `GitHub answered ${st || "no response"} to the workflow start; try again or run it by hand: gh workflow run runner.yml -f reason=handover -f slot=${slot}` }, 502);
+    s.last_handover = { at: new Date().toISOString(), slot: slot || "default", from_run: health.runner_run_id || null };
+    logEvent(s, `hand-over started (new runner in slot ${slot || "default"}, replacing run ${health.runner_run_id || "?"})`);
+    await saveState(env, s);
+    return j({ ok: true, slot: slot || "default", note: "a new runner starts in about 60 s, registers, and the old one finishes its calls and stops" });
+  }
+
+  // #135 emergency stop: switch every enabled connection off in ONE profile write, remember which ones, and "resume"
+  // switches exactly those back on (connections switched off before the stop stay off).
+  if (path === "/admin/api/stop" && request.method === "POST") {
+    const b = await readBody(request);
+    // The stop record lives in the profiles store (not the admin session state), so it survives the page being
+    // turned off and on again, and the snapshot workflow records it with the permissions.
+    const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    if (b.action === "stop") {
+      if (b.confirm !== "stop") return j({ error: "send {action: \"stop\", confirm: \"stop\"}" }, 400);
+      if (data.paused) return j({ error: `already stopped since ${data.paused.at}` }, 409);
+      const all = new Set(Object.keys(data.connections));
+      for (const k of clientKeys(env)) all.add(await keyId(k));
+      const ids = [...all].filter((id) => profileFor(data, id, env).enabled);
+      for (const id of ids) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: false }, profileFor(data, id, env).tier);
+      data.paused = { at: new Date().toISOString(), ids };
+      logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
+      await saveProfiles(env, data);
+      await saveState(env, s);
+      const snapshot = await requestSnapshot(env, "admin page: emergency stop");
+      return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
+    }
+    if (b.action === "resume") {
+      if (!data.paused) return j({ error: "no emergency stop is active" }, 409);
+      const back = (data.paused.ids || []).filter((id) => data.connections[id]);
+      for (const id of back) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: true }, profileFor(data, id, env).tier);
+      logEvent(s, `emergency stop lifted: ${back.length} connection(s) switched back on`);
+      delete data.paused;
+      await saveProfiles(env, data);
+      await saveState(env, s);
+      const snapshot = await requestSnapshot(env, "admin page: emergency stop lifted");
+      return j({ ok: true, resumed: back, snapshot });
+    }
+    return j({ error: "action must be stop or resume" }, 400);
+  }
+
   return notFound();
 }
 
@@ -535,11 +612,13 @@ function page(mode) {
 body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
+<h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
+<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
 <h2>Connections</h2><p class="muted">One row per client key in MCP_KEY (shown by a short hash id, never the key). Lists are comma-separated and accept * wildcards. Changes apply on the next call. Tier: read-only &lt; read-write &lt; full (full adds delete/remove/dismiss tools).</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>calls/min</th><th>repos</th><th>write branches</th><th>deny paths</th><th>workflows (.github/workflows writes: off, on, owner/repo to include, !owner/repo to exclude)</th><th>API rules</th><th>extra tokens (default = all when it can write, none when read-only; all, none, or names)</th><th>listing</th><th>allow tools</th><th>deny tools</th><th>expires (your local time; empty = never)</th><th>sign-in idle limit (OAuth only; days, empty = 30, off = never)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
 <h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
@@ -560,12 +639,20 @@ const api=async(p,b)=>{const r=await fetch(p,b===undefined?{credentials:"same-or
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
-let tiers=[];
+let tiers=[];let profs={};let paused=null;
+${wideningChanges.toString()}
+async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;
+$("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
+$("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
+$("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop"}
+$("sref").onclick=()=>sLoad();
+$("hand").onclick=async()=>{if(!confirm("Start a new runner now? The current runner finishes its calls and stops (about 60 s)."))return;const {s,d}=await api("/admin/api/handover",{confirm:"handover"});$("smsg").innerHTML=s===200?'<span class="ok">hand-over started (slot '+esc(d.slot)+") \u2014 "+esc(d.note)+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";sLoad();load()};
+$("stop").onclick=async()=>{const r=!!paused;if(!confirm(r?"Switch the "+paused.ids.length+" stopped connections back on?":"EMERGENCY STOP: switch EVERY enabled connection off now? (Resume undoes it.)"))return;const {s,d}=await api("/admin/api/stop",r?{action:"resume"}:{action:"stop",confirm:"stop"});$("smsg").innerHTML=s===200?'<span class="ok">'+(r?"resumed "+d.resumed.length:"stopped "+d.stopped.length+" \u2014 "+esc(d.note))+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";load()};
 const psum=(p)=>[p.tier,p.enabled===false?"disabled":"",p.repos&&p.repos.length?"repos "+p.repos.join(", "):"",p.write_branches&&p.write_branches.length?"branches "+p.write_branches.join(", "):"",p.deny_paths&&p.deny_paths.length?"deny "+p.deny_paths.join(", "):"",p.workflow_writes&&p.workflow_writes!=="off"?"workflows "+(Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):p.workflow_writes):"",p.api_rules&&p.api_rules.length?"api "+p.api_rules.join(", "):"",p.extra_tokens&&p.extra_tokens!=="default"?"extra tokens "+(Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):p.extra_tokens):"",p.allow_tools&&p.allow_tools.length?"only "+p.allow_tools.join(", "):"",p.deny_tools&&p.deny_tools.length?"no "+p.deny_tools.join(", "):"",p.calls_per_minute?p.calls_per_minute+"/min":"",p.listing?"listing "+p.listing:"",p.expires_at?"expires "+p.expires_at:"",p.oauth_idle_days===0?"no idle limit":p.oauth_idle_days?"idle limit "+p.oauth_idle_days+" d":""].filter(Boolean).join(" · ");
 const rbox=(r)=>{if(!r.restore)return"";const x=r.restore;const warn=x.via&&r.via&&x.via!==r.via;
 return '<div class="rst"><b>Reconnected?</b> '+(x.live?"Another sign-in":"An earlier sign-in")+' of this app (<code>'+esc(x.from)+'</code>'+(x.ended?", ended "+esc(x.ended):"")+(x.via?", sent back to <code>"+esc(x.via)+"</code>":"")+') had: <b>'+esc(psum(x.profile))+'</b>'+(warn?' <span class="err">— different site than this sign-in ('+esc(r.via)+'): check before restoring</span>':'')+'<br><button data-a="restore">Restore these permissions</button> <button data-a="dismiss">Dismiss</button></div>'};
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
-$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;
+$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;const t=(k,v)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'">';
 return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+'<br>'+t("label",p.label)+rbox(r)+'</td><td><select data-k="tier">'+tiers.map((x)=>'<option'+(x===p.tier?" selected":"")+'>'+x+'</option>').join("")+'</select></td><td><input type="checkbox" data-k="enabled"'+(p.enabled?" checked":"")+'></td><td>'+t("calls_per_minute",p.calls_per_minute??"")+'</td><td>'+t("repos",p.repos.join(", "))+'</td><td>'+t("write_branches",p.write_branches.join(", "))+'</td><td>'+t("deny_paths",p.deny_paths.join(", "))+'</td><td>'+t("workflow_writes",Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):(p.workflow_writes||"off"))+' <button data-a="wfon" title="any repository this connection may write (add !owner/repo to exclude some)">on</button> <button data-a="wfoff" title="no workflow writes (default)">off</button></td><td>'+t("api_rules",(p.api_rules||[]).join(", "))+'</td><td>'+t("extra_tokens",Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):(p.extra_tokens||"default"))+'</td><td><select data-k="listing">'+["","prefix","compact","full"].map((x)=>'<option value="'+x+'"'+(x===(p.listing||"")?" selected":"")+'>'+(x||"default")+'</option>').join("")+'</select></td><td>'+t("allow_tools",p.allow_tools.join(", "))+'</td><td>'+t("deny_tools",p.deny_tools.join(", "))+'</td><td><input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':'')+'</td><td>'+(r.oauth?'<input class="w" style="width:5rem" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':''):'<span class="muted">—</span>')+'</td><td><button data-a="save">Save</button> <button data-a="reset">Reset</button><div class="m"></div></td></tr>'}).join("");
@@ -591,6 +678,7 @@ if(a==="wfon"){g("workflow_writes").value="on";return}
 if(a==="wfoff"){g("workflow_writes").value="off";return}
 if(a==="noexp"){g("expires_at").value="";return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true}:{id,profile:{label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null}};
+if(a==="save"){const w=wideningChanges(profs[id]||{},body.profile,tiers);if(w.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+w.join("\\n- ")+"\\n\\nSave anyway?"))return}
 const {s,d}=await api("/admin/api/connection",body);if(s===200)load();else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};

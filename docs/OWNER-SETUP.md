@@ -95,6 +95,7 @@ settings) → the run summary lists the value that was applied. The order (creat
 setting is never missing.
 
 ## 4. Turning the admin page on and off
+Everything on the page (each section, status panel, hand-over, emergency stop, common tasks): [ADMIN.md](ADMIN.md).
 - **On:** Actions → **"admin: turn admin page ON"** → Run workflow. Read the passcode from `admin/PASSCODE.md` in your
   private repo, then open `<your worker address>/admin` (address: Cloudflare dashboard → Workers & Pages).
   Each ENABLE run makes a new passcode and ends all open admin sessions.
