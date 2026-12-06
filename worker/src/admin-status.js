@@ -7,6 +7,7 @@ const DAY_MS = 86400000;
 export const TOKEN_SOON_DAYS = 14;
 export const CONNECTION_SOON_DAYS = 7;
 export const HANDOVER_GAP_MS = 10 * 60 * 1000;
+export const STALE_SIGNIN_DAYS = 14;
 
 // Alerts for the top of the page: [{ level: "warn" | "info", text }]. warn first, then info.
 export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, now = Date.now() } = {}) {
@@ -45,6 +46,17 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
     const who = p.label ? `"${p.label}" (${r.id})` : r.id;
     if (e <= now) add("info", `connection ${who} expired ${p.expires_at} (its calls are refused)`);
     else if (e - now < CONNECTION_SOON_DAYS * DAY_MS) add("warn", `connection ${who} expires ${p.expires_at} (in ${left(e - now)} d)`);
+  }
+  // #140 tidy-up hints (B8/B11): leftovers that still hold stored settings.
+  for (const r of rows || []) {
+    const p = r.profile || {};
+    const who = p.label ? `"${p.label}" (${r.id})` : r.id;
+    if (!r.present && !r.oauth && r.stored) add("info", `connection ${who}: its key is no longer in MCP_KEY; open it and Reset to delete its stored settings`);
+    if (r.oauth && r.idle && r.idle.live === false) add("info", `connection ${who}: this OAuth sign-in has ended; open it and Reset to delete it (the app can sign in again any time)`);
+    if (r.oauth && r.idle && r.idle.live && r.idle.last_used) {
+      const d = Math.floor((now - Date.parse(r.idle.last_used)) / DAY_MS);
+      if (d >= STALE_SIGNIN_DAYS) add("info", `connection ${who}: OAuth sign-in not used for ${d} days (last ${r.idle.last_used}); switch it off if the app is gone`);
+    }
   }
   if (admin && admin.paused) add("warn", `EMERGENCY STOP active since ${admin.paused.at}: ${(admin.paused.ids || []).length} connection(s) switched off; "Resume" switches exactly those back on`);
   if (admin && !admin.expires_at) add("info", "auto-off timer not set: this page stays on until the workflow admin-disable runs");
