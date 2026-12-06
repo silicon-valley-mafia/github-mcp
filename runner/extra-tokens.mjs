@@ -15,7 +15,7 @@
 //      the call (read / push access, checked once per repository and cached 10 min), else the extra token with the
 //      most calls left.
 // Tokens never leave this module except as the Authorization of a GitHub request; stats() shows names and numbers.
-import { allowedExtraTokens } from "./call-context.mjs";
+import { allowedExtraTokens, noteExtraTokenUsed } from "./call-context.mjs";
 
 const API = "https://api.github.com";
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -168,6 +168,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       pick = cands[0];
     }
     stats.used[pick.name] = (stats.used[pick.name] || 0) + 1;
+    noteExtraTokenUsed(pick.name);
     return { name: pick.name, token: pick.token };
   }
 
