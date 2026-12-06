@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
-import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView } from "../src/admin-status.js";
+import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX } from "../src/admin-status.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
@@ -258,6 +258,81 @@ test("riskyChanges: only the high-risk widenings, in plain language (Deepesh: bi
   assert.deepEqual(riskyChanges({ ...base, tier: "read-only" }, { ...base, tier: "read-only", repos: [], write_branches: [] }, T), []);
   // already full / already on: no repeat warning
   assert.deepEqual(riskyChanges({ ...base, tier: "full", workflow_writes: "on" }, { ...base, tier: "full", workflow_writes: "on" }, T), []);
+});
+
+test("presets: applyPreset overlays only permission fields; built-ins are valid", () => {
+  const cur = { label: "bot", enabled: false, expires_at: "2027-01-01T00:00:00Z", oauth_idle_days: 5, tier: "read-only", repos: ["me/a"], write_branches: [] };
+  const out = applyPreset(cur, { tier: "read-write", write_branches: ["agent/*"], label: "HACK", enabled: true, expires_at: null });
+  assert.equal(out.tier, "read-write");
+  assert.deepEqual(out.write_branches, ["agent/*"]);
+  assert.deepEqual(out.repos, ["me/a"], "fields the preset does not name stay");
+  assert.equal(out.label, "bot"); assert.equal(out.enabled, false); assert.equal(out.expires_at, "2027-01-01T00:00:00Z"); assert.equal(out.oauth_idle_days, 5);
+  // the page copy of the key list matches PRESET_FIELDS
+  const all = Object.fromEntries(PRESET_FIELDS.map((k) => [k, "x"]).concat([["label", "x"], ["enabled", "x"]]));
+  assert.deepEqual(Object.keys(applyPreset({}, all)).sort(), [...PRESET_FIELDS].sort());
+  assert.deepEqual(Object.keys(presetFields(all)).sort(), [...PRESET_FIELDS].sort());
+  for (const [n, f] of Object.entries(BUILTIN_PRESETS)) for (const k of Object.keys(f)) assert.ok(PRESET_FIELDS.includes(k), n + " " + k);
+  assert.equal(riskyChanges({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, applyPreset({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, BUILTIN_PRESETS["Full access"]), ["read-only", "read-write", "full"]).length >= 1, true, "Full preset triggers the big warning");
+});
+
+test("presets API: save / replace / delete, kept with the profiles across admin OFF/ON, validated, logged", async () => {
+  const env = setup();
+  let cookie = await loggedIn(env);
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "x", fields: {} } })).r.status, 401, "needs a session");
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "", fields: {} }, cookie })).r.status, 400);
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "a<b", fields: {} }, cookie })).r.status, 400);
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "Full access", fields: {} }, cookie })).r.status, 400, "built-in name");
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "p", fields: { tier: "god" } }, cookie })).r.status, 400);
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "p", fields: { workflow_writes: 7 } }, cookie })).r.status, 400);
+  let { r, d } = await call(env, "/admin/api/presets", { body: { action: "save", name: "TDrive project", fields: { tier: "read-write", repos: "me/TDrive, me/TDrive-docs", write_branches: ["agent/*"], label: "dropped", enabled: false, expires_at: "2030-01-01T00:00:00Z" } }, cookie });
+  assert.equal(r.status, 200, JSON.stringify(d));
+  const f = d.presets["TDrive project"].fields;
+  assert.deepEqual(f.repos, ["me/TDrive", "me/TDrive-docs"]);
+  assert.equal(f.tier, "read-write");
+  assert.ok(!("label" in f) && !("enabled" in f) && !("expires_at" in f), JSON.stringify(f));
+  assert.deepEqual(Object.keys(f).sort(), [...PRESET_FIELDS].sort());
+  assert.ok((await call(env, "/admin/api/state", { method: "GET", cookie })).d.log.some((e) => /preset "TDrive project" saved: read-write, repos me\/TDrive me\/TDrive-docs/.test(e.what)));
+  // survives admin OFF/ON (lives in the profiles store) and shows in state with the built-ins
+  await call(env, "/admin/control", { body: { action: "disable" }, headers: { "x-runner-key": RUNNER_KEY } });
+  cookie = await loggedIn(env);
+  const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+  assert.ok(st.presets["TDrive project"]);
+  assert.deepEqual(Object.keys(st.builtin_presets), Object.keys(BUILTIN_PRESETS));
+  // replace keeps one entry; connections untouched
+  ({ d } = await call(env, "/admin/api/presets", { body: { action: "save", name: "TDrive project", fields: { tier: "read-only" } }, cookie }));
+  assert.equal(Object.keys(d.presets).length, 1);
+  assert.equal(d.presets["TDrive project"].fields.tier, "read-only");
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "delete", name: "nope" }, cookie })).r.status, 404);
+  ({ r, d } = await call(env, "/admin/api/presets", { body: { action: "delete", name: "TDrive project" }, cookie }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(d.presets, {});
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "rename", name: "q" }, cookie })).r.status, 400);
+});
+
+test("presets API: at most PRESETS_MAX", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  const data = { version: 1, connections: {}, seeded: "2026-01-01T00:00:00Z", presets: {} };
+  for (let i = 0; i < PRESETS_MAX; i++) data.presets["p" + i] = { fields: { tier: "read-only" } };
+  env.STATE.m.set("profiles", JSON.stringify(data));
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "one more", fields: {} }, cookie })).r.status, 400);
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "p0", fields: {} }, cookie })).r.status, 200, "replacing is fine");
+});
+
+test("the page: compact list + side panel with grouped, explained fields and presets", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.match(html, /<th>id \/ label<\/th><th>tier<\/th><th>on<\/th><th>what it may do<\/th>/, "the 15-column table is gone");
+  assert.match(html, /<aside id="cp"/);
+  assert.match(html, /#cp\{[^}]*position:fixed[^}]*overflow-y:auto/, "scrollable fixed panel");
+  for (const g of ["Preset", "Access", "Limits", "Tools", "Lifetime"]) assert.ok(js.includes("<legend>" + g + "</legend>"), g);
+  assert.ok(js.includes(applyPreset.toString()), "page runs the tested applyPreset");
+  for (const a of ["close", "preset", "psave", "pdel", "save", "reset", "noexp", "wfon", "wfoff"]) assert.ok(js.includes('data-a="' + a + '"'), a);
+  assert.match(js, /profile:rf\(\)/);
+  assert.match(js, /if\(s===200\)\{dirty=false;load\(\)\}/);
+  assert.doesNotThrow(() => new Function(js));
 });
 
 test("the page carries the risky-change overlay and the same riskyChanges code", async () => {

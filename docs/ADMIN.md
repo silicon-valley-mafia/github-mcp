@@ -93,29 +93,53 @@ when an agent misbehaves and you are not sure which key it uses.
 
 ## Connections
 
-The table has one row per client key in `MCP_KEY` and one per OAuth sign-in (`OAuth: <app>`).
+The list shows one short line per client key in `MCP_KEY` and per OAuth sign-in (`OAuth: <app>`): id, label,
+tier, on/off and a one-line summary of what it may do.
 - A key is shown by a 16-hex id: the first 16 hex characters of the key's SHA-256.
-- A row marked *(default)* has nothing stored yet.
-- A row marked *(key removed)* means the key is no longer in `MCP_KEY`. **Reset** deletes its stored settings.
+- *(default)* = nothing stored yet; *(key removed)* = the key is no longer in `MCP_KEY` (**Reset** deletes its settings).
+- *Reconnected?* = an OAuth app signed in again; open it to restore its old permissions.
 
-| Field | Values | Notes |
-|---|---|---|
-| label | text | Your name for the connection. |
-| tier | `read-only` < `read-write` < `full` | `full` adds delete / merge / dismiss and other destructive tools. |
-| on | tick | Off = every call is refused. |
-| calls/min | number or empty | Empty = no per-connection limit. |
-| repos | `owner/repo`, `owner/*`, … | Empty = every repository the server may reach. |
-| write branches | branch names / globs | Empty = any branch. When set, writes go only to these branches and tags are refused. |
-| deny paths | path globs | These paths are never written, e.g. `.github/**`, `secrets/**`. |
-| workflows | `off` (default) / `on` / `owner/repo` and `!owner/repo` | Controls writes under `.github/workflows/`. |
-| API rules | e.g. `GET /repos/**` | Empty = no extra limit on raw API calls. |
-| extra tokens | `default` / `all` / `none` / names | `default` = all when the connection can write, none when it is read-only. |
-| listing | default / prefix / compact / full | How tools are listed to this client. |
-| allow tools / deny tools | tool names | allow tools, when set = only these tools; deny tools = never these. |
-| expires | date-time (your local time) | **never** clears it. After expiry, calls are refused. |
-| sign-in idle limit | days, empty = 30, `off` | OAuth only: a sign-in unused this long ends. |
+**Click a line** to open the **side panel** on the right. It scrolls on its own, keeps the list visible, and shows
+every setting with a short explanation, grouped:
 
-**Save** stores the row; it applies on the next call. **Reset** returns the row to the default.
+| Group | Field | Values | Notes |
+|---|---|---|---|
+| (top) | label | text | Your name for the connection. |
+| Preset | preset | built-in or yours | See [Presets](#presets). |
+| Access | tier | `read-only` < `read-write` < `full` | `full` adds delete / merge / dismiss and other destructive tools. |
+| Access | on | tick | Off = every call is refused. |
+| Access | repos | `owner/repo`, `owner/*`, … | Empty = every repository the server may reach. |
+| Access | write branches | branch names / globs | Empty = any branch. When set, writes go only there and tags are refused. |
+| Access | deny paths | path globs | Never written, e.g. `.github/**`, `secrets/**`. |
+| Access | workflows | `off` (default) / `on` / `owner/repo` and `!owner/repo` | Writes under `.github/workflows/`. |
+| Access | extra tokens | `default` / `all` / `none` / names | `default` = all when it can write, none when read-only. |
+| Limits | calls/min | number or empty | Empty = no per-connection limit. |
+| Limits | API rules | e.g. `GET /repos/**` | Empty = no extra limit on raw API calls. |
+| Tools | listing | default / prefix / compact / full | How tools are listed to this client. |
+| Tools | allow tools / deny tools | tool names | allow set = only these; deny = never these. |
+| Lifetime | expires | date-time (your local time) | **never** clears it. After expiry, calls are refused. |
+| Lifetime | sign-in idle limit | days, empty = 30, `off` | OAuth only: a sign-in unused this long ends. |
+
+The **Save** bar stays at the bottom of the panel. **Close** (or clicking another line) asks first if you have
+unsaved changes. After a save the panel stays open with the stored values.
+
+### Presets
+
+A preset fills the permission fields of the panel in one click: choose it, **Apply**, check, **Save**. Nothing is
+stored until Save, so the warnings below still apply. A preset never changes the label, on/off, expiry or idle limit.
+
+- **Built-in:** *Reviewer (read-only)*; *Branch writer (agent/\* only)* = read-write, writes only to `agent/*`,
+  `.github/**` blocked, workflows off; *Full access* = full tier (gets the big red warning).
+  Built-ins leave the repos list as it is, so you add the project repos yourself.
+- **Your own (project presets):** set up a connection the way you like (e.g. tier read-write, repos `me/TDrive`,
+  write branches `agent/*`), type a name such as `TDrive project` and click **Save these settings as a preset**. It
+  keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, listing, allow / deny tools and
+  calls/min. Saving under an existing name replaces it (asks first); **Delete the chosen preset** removes one of yours.
+- Up to 30 presets; names 1–40 letters, digits, spaces or `_ . ( ) + -`. They are stored with the permissions, so
+  they survive turning the page off and are in every permission snapshot. Your presets are also listed under the
+  connection list.
+
+**Save** stores the connection; it applies on the next call. **Reset to default** returns it to the default.
 
 When a save gives **more** access, the page first lists those changes and asks you to confirm. A save counts as giving
 more access when it:
@@ -203,15 +227,16 @@ Choose `both`, `either` or `default` (= the variable `ADMIN_LOGIN_MODE`).
 
 ## Recent admin events
 
-The last 50 actions, newest first: logins (ok / refused), saves, resets, restores, token adds and removes, settings,
-timer, login mode, hand-overs, emergency stop / resume. The list is kept while the page state exists; an OFF run
-keeps it.
+The last 50 actions, newest first: logins (ok / refused), saves, resets, restores, presets, token adds and removes,
+settings, timer, login mode, hand-overs, emergency stop / resume. The list starts empty after each
+"admin: turn admin page OFF" run (the permission snapshots in your config repo keep the history of permissions).
 
 ## Common tasks
 
 | Task | Steps |
 |---|---|
-| Let a new agent write to one repo | 1. Give it a key: add it to `MCP_KEY` and redeploy. 2. Its row appears as read-only. 3. Set tier `read-write`, repos `me/that-repo`, write branches `agent/*`, deny paths `.github/**`. 4. Save, then confirm. |
+| Let a new agent write to one repo | 1. Give it a key: add it to `MCP_KEY` and redeploy. 2. Its line appears as read-only; click it. 3. Preset *Branch writer* → Apply, then repos `me/that-repo` (or apply your project preset). 4. Save, then confirm. |
+| Make a project preset | Open any connection, set tier / repos / branches for the project, type a name (e.g. `TDrive project`) → **Save these settings as a preset**. Next time: open a connection → choose it → Apply → Save. |
 | Approve a chat app (OAuth) | 1. Set `OAUTH=on`. 2. Sign in from the app and approve with the master password. 3. Its row appears; set tier and repos. 4. Save. |
 | An app reconnected and lost its permissions | Its new row shows **Reconnected?** → **Restore these permissions**. |
 | Work in a friend's repository | 1. Extra GitHub tokens → Add their fine-grained PAT. 2. After the next runner start (or Hand over runner now), check that *runner check* says ok. |
@@ -237,6 +262,7 @@ GitHub instead:
 |---|---|
 | `GET /admin/api/state` | connections, login mode, listed tools, events |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
+| `POST /admin/api/presets` | `{action:"save", name, fields}` · `{action:"delete", name}` (state shows `presets` + `builtin_presets`) |
 | `POST /admin/api/connection` | `{id, profile}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
 | `POST /admin/api/stop` | `{action:"stop", confirm:"stop"}` · `{action:"resume"}` |
 | `POST /admin/api/handover` | `{confirm:"handover"}` |
