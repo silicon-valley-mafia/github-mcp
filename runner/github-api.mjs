@@ -15,6 +15,7 @@
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed } from "./call-context.mjs";
+import { checkApiWorkflows } from "./workflow-guard.mjs";
 
 export const GLOBAL_WRITES = ["/user/repos", "/gists", "/notifications", "/markdown"];
 const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
@@ -178,6 +179,9 @@ export function makeGithubApi({ gh, env = process.env }) {
     const call = parseApiCall(args);
     const why = guard(call, args, env);
     if (why) { stats.refused++; throw new Error(`github_api: ${why}. Nothing was read or changed.`); }
+    // #126: merges and ref moves that would bring in workflow changes (connection without workflow writes)
+    const wf = call.write ? await checkApiWorkflows(gh, call, args.body) : null;
+    if (wf) { stats.refused++; throw new Error(`github_api: ${wf}`); }
     stats.calls++;
     const level = args.verbosity === undefined ? "full" : String(args.verbosity).toLowerCase();
     const paths = args.fields === undefined ? null : parseApiFields(args.fields);

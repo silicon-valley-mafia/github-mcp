@@ -7,6 +7,7 @@
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
+import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -206,12 +207,19 @@ export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
 // same way before they run (found live 2026-12-05, TODO #113): the official push_files replaced a whole folder with a
 // file of the same name, silently. Only a definite "is a folder" / "is a file" answer refuses the call; any failure of
 // the check itself (404 repo, 403, network) lets the call through so GitHub gives its own answer.
-export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file"]);
+// #126: merge_pull_request is checked too - a merge must not bring in workflow changes for a connection without
+// workflow writes (workflow-guard.mjs; this one fails CLOSED, it is a permission check).
+export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file", "merge_pull_request"]);
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {
     if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;
+    if (name === "merge_pull_request") {
+      const { owner, repo, pullNumber } = args;
+      if (typeof owner !== "string" || typeof repo !== "string" || !owner || !repo || !Number.isInteger(Number(pullNumber))) return null;
+      return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber));
+    }
     const { owner, repo, branch } = args;
     if (typeof owner !== "string" || typeof repo !== "string" || typeof branch !== "string" || !owner || !repo || !branch) return null;
     const raw = name === "push_files" ? (Array.isArray(args.files) ? args.files.map((f) => f && f.path) : []) : [args.path];

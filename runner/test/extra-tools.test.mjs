@@ -207,6 +207,7 @@ function refStore(initial, { ancestors = {}, race = null, dropAfterApply = false
   const isFF = (from, to) => (ancestors[to] || []).includes(from);
   const gh = fakeGh([
     ["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main", node_id: "R_1" })],
+    ["GET", /\/git\/trees\//, () => ok({ tree: [] })], // #126 workflow check: no .github anywhere
     ["GET", /\/git\/ref\//, (u) => {
       const name = decodeURIComponent(u.split("/git/ref/")[1]);
       return name in refs ? ok({ object: { sha: refs[name] } }) : ok({ message: "Not Found" }, 404);
