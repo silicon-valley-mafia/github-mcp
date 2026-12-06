@@ -1,0 +1,59 @@
+// TODO #131: the Worker tells the runner which extra tokens a call may use (x-mcp-tokens), never from the client,
+// and serves the decrypted list on GET /runner/tokens to the runner key only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { keyId } from "../src/profiles.js";
+import { extraAdmin } from "../src/extra-tokens.js";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+
+const MCP_KEY = "client-key-xxxxxxxxxxxxxxxx";
+const RUNNER_KEY = "runner-key-zzzzzzzzzzzzzzzz";
+const TUNNEL = "https://xt-test-tunnel.trycloudflare.com";
+const TOK = "ghp_" + "F".repeat(36);
+function kv() {
+  const m = new Map();
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+}
+let forwarded = [];
+globalThis.fetch = async (url, init = {}) => {
+  if (String(url) === `${TUNNEL}/mcp`) {
+    forwarded.push({ headers: init.headers });
+    const m = JSON.parse(init.body);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "ran" }], isError: false } }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  return new Response(null, { status: 204 });
+};
+async function setup(profile) {
+  _resetMemory(); _resetSettings();
+  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", AUDIT: "off" };
+  env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now(), caps: ["unwrap"] }));
+  env.STATE.m.set("profiles", JSON.stringify({ version: 1, seeded: "x", connections: { [await keyId(MCP_KEY)]: profile } }));
+  return env;
+}
+const call = (env, extraHeaders = {}) => worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+  method: "POST",
+  headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18", ...extraHeaders },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "get_file_contents", arguments: { owner: "friend", repo: "x", path: "a" } } }),
+}), env, { waitUntil() {} });
+
+test("x-mcp-tokens: read-write -> *, read-only -> -, a list -> names; the client's own header is replaced", async () => {
+  for (const [p, want] of [[{ tier: "read-write" }, "*"], [{ tier: "read-only" }, "-"], [{ tier: "full", extra_tokens: ["friend"] }, "friend"], [{ tier: "full", extra_tokens: "none" }, "-"]]) {
+    const env = await setup(p); forwarded = [];
+    await call(env, { "x-mcp-tokens": "evil" });
+    assert.equal(forwarded.length, 1);
+    assert.equal(forwarded[0].headers["x-mcp-tokens"], want, JSON.stringify(p));
+  }
+});
+
+test("GET /runner/tokens: runner key only; returns the decrypted list", async () => {
+  const env = await setup({ tier: "full" });
+  await extraAdmin(env, { action: "add", name: "friend", token: TOK }, { fetchImpl: async () => new Response(JSON.stringify({ login: "friend" }), { status: 200 }), primaryLogin: "me" });
+  const get = (h) => worker.fetch(new Request("https://w.example.workers.dev/runner/tokens", { headers: h }), env, { waitUntil() {} });
+  assert.equal((await get({})).status, 401);
+  assert.equal((await get({ "x-runner-key": "wrong" })).status, 401);
+  assert.equal((await get({ authorization: `Bearer ${MCP_KEY}` })).status, 401, "a client key is not enough");
+  const r = await get({ "x-runner-key": RUNNER_KEY });
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.deepEqual(d.tokens, [{ name: "friend", token: TOK, prefer: "default" }]);
+});
