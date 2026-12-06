@@ -80,7 +80,8 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
 let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
-page.on("console", (msg) => { if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(msg.text()))) errors.push("console: " + msg.text()); });
+let expect409 = false; // the edit-conflict step provokes one 409 on purpose
+page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t))) errors.push("console: " + t); });
 const dialogs = [];
 page.on("dialog", (d) => { dialogs.push(d.message()); d.accept(); });
 const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false });
@@ -140,8 +141,10 @@ try {
   await until(async () => (await P("ol.hv li").count()) === 2);
   const p = stored(); p.connections[id].label = "changed in another tab"; m.set("profiles", JSON.stringify(p));
   await P('[data-k="calls_per_minute"]').fill("30");
+  expect409 = true;
   await P('[data-a="save"]').click();
   step("stale save refused with a Reload button", await until(async () => (await P('[data-a="reload"]').count()) === 1), await P(".m").innerText());
+  expect409 = false;
   await P('[data-a="reload"]').click();
   step("Reload shows the other tab's label", await until(async () => (await P('[data-k="label"]').inputValue()) === "changed in another tab"));
 
