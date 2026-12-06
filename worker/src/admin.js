@@ -5,7 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens } from "./profiles.js";
+import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
@@ -464,6 +464,14 @@ export async function handleAdmin(request, env, path, deps) {
       const snapshot = b.restore ? await requestSnapshot(env, "admin page: permissions restored") : "unchanged";
       return j({ ok: true, profile: data.connections[b.id], snapshot });
     }
+    // #138 edit-conflict guard: the page sends the profile it showed (base). If the stored one differs (another tab,
+    // an emergency stop, a PROFILES_CONFIG deploy, an OAuth restore), refuse instead of silently overwriting it.
+    if (b.base && typeof b.base === "object") {
+      const now = JSON.stringify(profileFor(data, b.id, env));
+      if (JSON.stringify(normalizeProfile(b.base, profileFor(data, b.id, env).tier)) !== now) {
+        return j({ error: "this connection was changed since you opened it (another tab, emergency stop, deploy or restore); reload it and make your change again", code: "stale", current: profileFor(data, b.id, env) }, 409);
+      }
+    }
     if (b.reset) { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
     else {
       const p = b.profile || {};
@@ -525,6 +533,24 @@ export async function handleAdmin(request, env, path, deps) {
     logEvent(s, `login mode: ${loginMode(s, env)}${s.mode ? "" : " (default)"}`);
     await saveState(env, s);
     return j({ ok: true, mode: loginMode(s, env) });
+  }
+
+  // #138 permission tester: would this connection (or the unsaved panel values) be allowed this tool call? Runs the
+  // SAME checkCall the Worker applies to every MCP call; nothing is called or written. Body: { id, profile?, tool,
+  // args }. With profile, those values are tested (what you see in the panel); without, the stored ones.
+  if (path === "/admin/api/test" && request.method === "POST") {
+    const b = await readBody(request);
+    if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    const tool = String(b.tool || "").trim();
+    if (!/^[A-Za-z0-9_.-]{1,80}$/.test(tool)) return j({ error: "tool: a tool name, e.g. create_or_update_file" }, 400);
+    const args = b.args && typeof b.args === "object" && !Array.isArray(b.args) ? b.args : {};
+    const data = await loadProfiles(env);
+    const stored = profileFor(data, b.id, env);
+    const prof = b.profile && typeof b.profile === "object" ? normalizeProfile(b.profile, stored.tier) : stored;
+    const v = checkCall(prof, tool, args);
+    return j({ ok: true, allowed: !!v.ok, effect: v.effect || null, code: v.code || null, reason: v.reason || null,
+      tested: b.profile ? "panel values (unsaved)" : "stored settings",
+      note: "Worker permission check only; GitHub itself may still refuse (token access, branch protection)." });
   }
 
   // #137 presets: built-in ones live in the code; the owner's own (project) presets are kept WITH the profiles (KV
@@ -655,6 +681,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <p class="muted">Your presets: <span id="pslist">none</span> (save one from the side panel)</p>
 <aside id="cp" aria-label="connection settings"><div id="cpb"></div></aside>
+<datalist id="ttools">${["get_file_contents", "create_or_update_file", "commit_files", "patch_text", "delete_file", "create_branch", "delete_branch", "create_pull_request", "merge_pull_request", "issue_write", "push_files", "git_push", "github_api", "gh_run", "delete_repository"].map((t) => `<option value="${t}">`).join("")}</datalist>
 <h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
 <table><thead><tr><th>name</th><th>account</th><th>token</th><th>expires</th><th>prefer</th><th>added</th><th>runner check</th><th></th></tr></thead><tbody id="xrows"></tbody></table><p class="muted" id="xrun"></p>
 <p>Add: <input id="xname" style="width:8rem" placeholder="name, e.g. friend"> <input id="xtok" type="password" autocomplete="off" style="width:22rem" placeholder="ghp_... or github_pat_..."> <select id="xpref"><option value="default">default</option><option>mine</option><option>this</option></select> <button id="xadd">Add</button> · Default preference: <select id="xdef"><option>mine</option><option>this</option></select> <button id="xdset">Set</button> <span id="xmsg"></span></p>
@@ -719,7 +746,9 @@ box.innerHTML='<p><button data-a="close" style="float:right">Close</button><b>Co
 +'</fieldset><fieldset><legend>Lifetime</legend>'
 +F("expires (your local time; empty = never)","After this time its calls are refused. The Status panel warns 7 days before.",'<input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':''))
 +(r.oauth?F("sign-in idle limit (OAuth only; days, empty = 30, off = never)","The sign-in ends after this many days unused.",'<input class="w" style="width:5rem" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':'')):'')
-+'</fieldset><div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
++'</fieldset><fieldset><legend>Test a call</legend><div class="h">Would this connection be allowed? Uses the values shown above (saved or not) and the same check as a real call. Nothing is called or changed.</div>'
++'<input class="w" data-tt list="ttools" placeholder="tool, e.g. create_or_update_file"><input class="w" data-tr placeholder="repository: owner/repo"><input class="w" data-tb placeholder="branch (for writes), e.g. main"><input class="w" data-tp placeholder="file path, e.g. .github/workflows/ci.yml"><div style="margin-top:.3rem"><button data-a="test">Test</button> <span data-tres></span></div></fieldset>'
++'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
 $("cp").style.display="block";$("cp").scrollTop=0;selRow()}
 $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
@@ -749,6 +778,9 @@ $("cp").addEventListener("click",async(ev)=>{const btn=ev.target.closest("[data-
 const rf=()=>({label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
 const msg=(h)=>{tr.querySelector(".m").innerHTML=h};
 if(a==="close"){if(dirty&&!confirm("Discard the unsaved changes?"))return;closeP();return}
+if(a==="reload"){dirty=false;load();return}
+if(a==="test"){const v=(s)=>tr.querySelector(s).value.trim();const rp=v("[data-tr]").split("/");const args={};if(rp.length===2&&rp[0]&&rp[1]){args.owner=rp[0];args.repo=rp[1]}if(v("[data-tb]"))args.branch=v("[data-tb]");if(v("[data-tp]"))args.path=v("[data-tp]");
+const out=tr.querySelector("[data-tres]");const r=await api("/admin/api/test",{id,profile:rf(),tool:v("[data-tt]"),args});out.innerHTML=r.s!==200?'<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>':r.d.allowed?'<span class="ok"><b>ALLOWED</b> ('+esc(r.d.effect)+' action)</span>':'<span class="err"><b>REFUSED</b> ('+esc(r.d.code)+'): '+esc(r.d.reason)+'</span>';return}
 if(a==="preset"){const f=pget(tr.querySelector("[data-p]").value);if(!f){msg('<span class="err">choose a preset first</span>');return}fill(tr,applyPreset(rf(),f));dirty=true;msg('<span class="ok">preset filled in: check the fields, then Save</span>');return}
 if(a==="psave"||a==="pdel"){const sel=tr.querySelector("[data-p]").value;const name=a==="psave"?tr.querySelector("[data-pn]").value.trim():(sel.startsWith("c:")?sel.slice(2):"");if(!name){msg('<span class="err">'+(a==="psave"?"type a name for the preset":"choose one of your presets to delete")+'</span>');return}
 if(a==="psave"&&presets.custom[name]&&!confirm("Replace your preset "+name+"?"))return;if(a==="pdel"&&!confirm("Delete your preset "+name+"?"))return;
@@ -758,10 +790,10 @@ if(a==="noidle"){g("oauth_idle_days").value="off";return}
 if(a==="wfon"){g("workflow_writes").value="on";return}
 if(a==="wfoff"){g("workflow_writes").value="off";return}
 if(a==="noexp"){g("expires_at").value="";return}
-const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true}:{id,profile:rf()};
+const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id]};
 if(a==="save"&&tr.dataset.ok!=="1"){const rk=riskyChanges(profs[id]||{},body.profile,tiers);if(rk.length){const w=wideningChanges(profs[id]||{},body.profile,tiers);pend=tr;$("rwid").textContent=id;$("rwlist").innerHTML=rk.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=w.length?"All changes that widen access: "+w.join("; "):"";$("rwarn").style.display="block";$("rwno").focus();return}}
 if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){const w=wideningChanges(profs[id]||{},body.profile,tiers);if(w.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+w.join("\\n- ")+"\\n\\nSave anyway?"))return}
-const {s,d}=await api("/admin/api/connection",body);if(s===200){dirty=false;load()}else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"});
+const {s,d}=await api("/admin/api/connection",body);if(s===200){dirty=false;load()}else tr.querySelector(".m").innerHTML='<span class="err">'+esc(d.error)+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':"")});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
