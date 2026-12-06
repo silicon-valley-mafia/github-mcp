@@ -257,7 +257,7 @@ test("wideningChanges: flags every way a save can give more access, and nothing 
   assert.deepEqual(wideningChanges({ ...base, repos: [] }, { ...base, repos: ["me/z"] }, T), []);
 });
 
-test("riskyChanges: only the high-risk widenings, in plain language (Deepesh: big warning, no password re-ask)", () => {
+test("riskyChanges: only the high-risk widenings, in plain language (owner ruling: big warning, no password re-ask)", () => {
   const T = ["read-only", "read-write", "full"];
   const base = { tier: "read-write", repos: ["me/a"], write_branches: ["feat/*"], api_rules: ["GET /repos/**"], workflow_writes: "off" };
   assert.deepEqual(riskyChanges(base, { ...base }, T), []);

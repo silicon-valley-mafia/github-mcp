@@ -11,7 +11,7 @@ const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
 const J = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
 
 // Fake GitHub: tokens -> account; per-token remaining; app endpoints.
-function fakeGitHub({ accounts = { P: "deepesh", B: "deepesh" }, remaining = {}, installs = [{ id: 77, account: { login: "deepesh" } }] } = {}) {
+function fakeGitHub({ accounts = { P: "alice", B: "alice" }, remaining = {}, installs = [{ id: 77, account: { login: "alice" } }] } = {}) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     const h = init.headers || {};
@@ -57,14 +57,14 @@ test("a second PAT of the SAME account is refused as reserve, with the reason", 
   const st = await pool.init();
   const b = st.sources.find((s) => s.name === "reserve_pat");
   assert.equal(b.enabled, false);
-  assert.match(b.reason, /same GitHub account as MCP_GH_PAT \(deepesh\).*5,000 calls\/hour per account/);
+  assert.match(b.reason, /same GitHub account as MCP_GH_PAT \(alice\).*5,000 calls\/hour per account/);
   assert.equal(st.has_reserve, false);
   assert.equal(JSON.stringify(st).includes("\"P\"") || JSON.stringify(st).includes("\"B\""), false, "no token in stats");
 });
 
 test("PAT of another account: used once the primary is down to TOKEN_RESERVE_SWITCH_AT, back after the reset", async () => {
   let t = Date.now();
-  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 103 } });
+  const g = fakeGitHub({ accounts: { P: "alice", B: "other" }, remaining: { P: 103 } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {}, now: () => t });
   await pool.init();
   const gh = makeGh("P", (u, i) => pool.fetch(u, i));
@@ -78,7 +78,7 @@ test("PAT of another account: used once the primary is down to TOKEN_RESERVE_SWI
 });
 
 test("rate-limited request is repeated ONCE with the reserve (GitHub did not carry it out); writes too", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 5000 } });
+  const g = fakeGitHub({ accounts: { P: "alice", B: "other" }, remaining: { P: 5000 } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
   await pool.init();
   g.remaining.P = 0; // limit hit between /rate_limit refreshes
@@ -92,7 +92,7 @@ test("rate-limited request is repeated ONCE with the reserve (GitHub did not car
 });
 
 test("TOKEN_RESERVE_SWITCH_AT=off: never switch; the rate-limit error reaches the caller", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" }, remaining: { P: 0 } });
+  const g = fakeGitHub({ accounts: { P: "alice", B: "other" }, remaining: { P: 0 } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: { TOKEN_RESERVE_SWITCH_AT: "off" } });
   await pool.init();
   const gh = makeGh("P", (u, i) => pool.fetch(u, i));
@@ -101,8 +101,8 @@ test("TOKEN_RESERVE_SWITCH_AT=off: never switch; the rate-limit error reaches th
 });
 
 test("GitHub App: installation found on the allowed owner, token minted, used as reserve; stats never show tokens", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 }, installs: [{ id: 5, account: { login: "someone" } }, { id: 77, account: { login: "Deepesh" } }] });
-  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  const g = fakeGitHub({ accounts: { P: "alice" }, remaining: { P: 50 }, installs: [{ id: 5, account: { login: "someone" } }, { id: 77, account: { login: "Alice" } }] });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "alice" } });
   await pool.init();
   const mint = g.calls.find((c) => c.method === "POST");
   assert.equal(mint.u, "/app/installations/77/access_tokens");
@@ -111,7 +111,7 @@ test("GitHub App: installation found on the allowed owner, token minted, used as
   const st = pool.stats();
   const app = st.sources.find((s) => s.name === "app");
   assert.equal(app.enabled, true);
-  assert.match(app.account, /Deepesh \(installation 77\)/);
+  assert.match(app.account, /Alice \(installation 77\)/);
   assert.ok(app.token_expires_at);
   assert.equal(JSON.stringify(st).includes("APPTOKEN"), false);
   assert.ok(pool.secrets().includes("APPTOKEN"), "secrets() feeds the scrubbers");
@@ -130,7 +130,7 @@ test("GitHub App misconfigured: reason shown, no reserve, primary keeps working"
 });
 
 test("official tool error 'rate limit': a read is repeated with the reserve, a write is not (note added)", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
+  const g = fakeGitHub({ accounts: { P: "alice", B: "other" } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
   await pool.init();
   g.remaining.P = 0; // #125: /rate_limit must confirm the limit
@@ -168,7 +168,7 @@ test("gh_run reads the token per call (follows a switch) and scrubs every pool t
 });
 
 test("official write refused for rate limit is NOT repeated; caller is told", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh", B: "other" } });
+  const g = fakeGitHub({ accounts: { P: "alice", B: "other" } });
   const pool = makeTokenPool({ primary: "P", reservePat: "B", fetchImpl: g.fetchImpl, env: {} });
   await pool.init();
   g.remaining.P = 0; // #125: /rate_limit must confirm the limit
@@ -197,12 +197,12 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
   assert.equal(isUserScoped({ tool: "get_file_contents" }), false);
   assert.equal(isUserScoped({}), false);
 
-  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 } });
-  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  const g = fakeGitHub({ accounts: { P: "alice" }, remaining: { P: 50 } });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "alice" } });
   await pool.init();
   const gh = makeGh("P", (u, i) => pool.fetch(u, i));
   assert.equal((await gh("GET", "/repos/o/r")).data.by, "APPTOKEN", "normal call: reserve");
-  assert.equal((await gh("GET", "/user")).data.login, "deepesh", "get_me path: primary");
+  assert.equal((await gh("GET", "/user")).data.login, "alice", "get_me path: primary");
   assert.equal(pool.current("get_me"), "P");
   assert.equal(pool.current("list_notifications"), "P");
   assert.equal(pool.current("get_file_contents"), "APPTOKEN");
@@ -213,8 +213,8 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
   assert.equal(st.switches, 1);
 
   // primary completely exhausted: nothing better to do, the reserve is used (GitHub then answers 403 for /user)
-  const g2 = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 0 } });
-  const p2 = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g2.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  const g2 = fakeGitHub({ accounts: { P: "alice" }, remaining: { P: 0 } });
+  const p2 = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g2.fetchImpl, env: { ALLOWED_OWNERS: "alice" } });
   await p2.init();
   assert.equal(p2.current("get_me"), "APPTOKEN");
 
@@ -230,8 +230,8 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
 // #125: e2e on the forced App reserve: create_repository (POST /user/repos) with the App token answered
 // "403 Rate Limit Exceeded" while the App had 7,136 calls left -> the App was marked exhausted for 20 minutes.
 test("a 'rate limit' text with calls left is a refusal: no switch; the limit is blamed on the token really used", async () => {
-  const g = fakeGitHub({ accounts: { P: "deepesh" }, remaining: { P: 50 } });
-  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "deepesh" } });
+  const g = fakeGitHub({ accounts: { P: "alice" }, remaining: { P: 50 } });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "alice" } });
   await pool.init();
   assert.equal(pool.current(), "APPTOKEN");
   assert.equal(pool.current("create_repository"), "P", "repos in the user account need the user token");
