@@ -6,13 +6,13 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.2 |
+| Source | this server - runner 0.56.3 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write |
 
 ## What it does
 
-Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused unless the connection may write workflows (admin page). Git LFS objects are uploaded first.
+Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository; branch defaults to the branch checked out in the session. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused unless the connection may write workflows (admin page). Git LFS objects are uploaded first.
 
 ## Arguments
 
@@ -21,7 +21,7 @@ Push a session's current HEAD to a branch on GitHub (and optional tags). owner /
 | `session_id` | string | **yes** |  |
 | `owner` | string | **yes** |  |
 | `repo` | string | **yes** |  |
-| `branch` | string | **yes** | Target branch (created if missing) |
+| `branch` | string |  | Target branch (created if missing); default: the session's checked-out branch |
 | `tags` | array of string |  | Tags to push as well |
 | `force_with_lease` | boolean |  | Rewrite the branch, only if it is still where this session last saw it |
 
