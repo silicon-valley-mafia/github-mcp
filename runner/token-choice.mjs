@@ -43,8 +43,16 @@ export function resolveChoice(given, pin) {
 
 // Problems known before anything is sent. pool may be null (no pool = only one token: "user" is fine).
 export function choiceProblem(choice, tool, args, pool) {
-  if (choice === "auto") return null;
   const path = tool === "github_api" && args && typeof args.path === "string" ? args.path : null;
+  if (choice === "auto") {
+    // #165 (live 2026-12-08): with the owner's token blocked (secondary limit) a user-scoped call fell through to the
+    // App and GitHub answered a misleading 403 "Resource not accessible by integration". Say what really happened.
+    if (!pool || !pool.choiceStatus || !(isUserScoped({ tool }) || (path && isUserScoped({ url: path })))) return null;
+    const s = pool.choiceStatus("user");
+    if (s.ok) return null;
+    const until = (String(s.reason || "").match(/until (\S+?)(?:[ .]|$)/) || [])[1] || "its reset";
+    return `RATE_LIMITED: ${tool}${path ? ` ${path}` : ""} only works as the signed-in owner (the owner's own token), and that token has no calls left until ${until}. The reserve GitHub App cannot make this call (GitHub would answer a misleading 403 "Resource not accessible by integration"). Try again after that time.`;
+  }
   if (choice === "reserve") {
     if (isUserScoped({ tool }) || (path && isUserScoped({ url: path })))
       return `TOKEN_CHOICE_REFUSED: ${tool}${path ? ` ${path}` : ""} only works as the signed-in user; the reserve cannot do it. Use token "user" or "auto".`;
@@ -118,10 +126,10 @@ export function withTokenChoice(httpHandler, pool = null, stats = { user: 0, res
       if (r.choice === "reserve" && !acc.reserve) return toolErr(`TOKEN_NOT_ALLOWED: this connection may not use the reserve GitHub App ${where}. Use token "auto". Nothing was read or changed.`);
       if (!acc.main && isUserScoped({ tool })) return toolErr(`TOKEN_NOT_ALLOWED: ${tool} only works as the owner, and this connection may not use the owner's own token ${where}. Nothing was read or changed.`);
     }
-    if (r.choice !== "auto" && !NO_TOKEN_TOOLS.has(tool)) {
+    if (!NO_TOKEN_TOOLS.has(tool)) {
       const prob = choiceProblem(r.choice, tool, args || {}, pool);
       if (prob) return toolErr(`${prob} Nothing was read or changed.`);
-      stats[r.choice]++;
+      if (r.choice !== "auto") stats[r.choice]++;
     }
     let body = raw;
     if (given !== undefined) {
