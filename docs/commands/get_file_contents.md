@@ -28,6 +28,7 @@ Get the contents of a file or directory from a GitHub repository
 
 ## Extra arguments added by this server
 
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 - `verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)
 
 ## When to use
