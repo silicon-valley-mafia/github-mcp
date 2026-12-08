@@ -49,7 +49,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.51.3";
+export const SERVER_VERSION = "0.52.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -266,7 +266,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const folderT = makeFolderTools({ gh });
   Object.assign(tools, folderT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
-  const ciT = makeCiTools({ gh });
+  // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
+  const ciT = makeCiTools({ gh: internalGh("polling", gh) });
   Object.assign(tools, ciT.tools);
   // read_pull_requests (research #83 item 22): many PRs of one repo in one call, per-item errors.
   const prT = makePrTools({ gh });

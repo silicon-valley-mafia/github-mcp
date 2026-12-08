@@ -14,11 +14,17 @@
 //   audit  - writing the audit log (AUDIT_LOG_REPO)
 //   labels - repository look-ups for the IFC labels on results
 //   guards - read-only safety checks before writes (workflow-file guard)
-// Value: "auto" (default: the normal choice, main token until it runs low) | "user" | "reserve", or per area:
-// "audit=reserve, labels=auto, guards=user" ("*=reserve" sets the rest). A choice that cannot run falls back to auto.
+//   polling - wait_for_checks polls (#164: many small reads; default "reserve" to spare the owner's 5,000/h). A "soft"
+//             area: a repository rule or an extra token for the repository still comes first.
+// Value: "auto" (the normal choice, main token until it runs low) | "user" | "reserve", or per area:
+// "audit=reserve, labels=auto, guards=user" ("*=reserve" sets the rest). Unset areas take INTERNAL_DEFAULTS
+// (audit/labels/guards auto, polling reserve). A choice that cannot run falls back to auto.
 
 export const RULE_MAX = 100;
-export const INTERNAL_AREAS = ["audit", "labels", "guards"];
+export const INTERNAL_AREAS = ["audit", "labels", "guards", "polling"];
+export const INTERNAL_DEFAULTS = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve" };
+// #164: areas whose choice only replaces the main/reserve pick; repository rules and extra tokens still apply first.
+export const SOFT_INTERNAL_AREAS = new Set(["polling"]);
 const ALIASES = { main: "main", mine: "main", me: "main", pat: "main", user: "main", primary: "main",
   reserve: "reserve", app: "reserve", bot: "reserve" };
 const EXTRA_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -73,26 +79,32 @@ export function ruleFor(rules, owner, repo) {
 }
 
 const CHOICES = { auto: "auto", user: "user", main: "user", mine: "user", pat: "user", reserve: "reserve", app: "reserve", bot: "reserve" };
-// INTERNAL_TOKEN text -> { value: { audit, labels, guards }, canonical, error? }. Invalid -> all "auto" + error.
+// INTERNAL_TOKEN text -> { value: { audit, labels, guards, polling }, canonical, error? }. Empty = INTERNAL_DEFAULTS
+// (canonical ""); one word = every area; invalid -> INTERNAL_DEFAULTS + error. canonical is "" for the defaults, one
+// word when all areas agree, else every area listed.
 export function parseInternalToken(raw) {
   const all = (c) => Object.fromEntries(INTERNAL_AREAS.map((a) => [a, c]));
+  const defaults = () => ({ ...INTERNAL_DEFAULTS });
+  const canon = (v) => {
+    if (INTERNAL_AREAS.every((a) => v[a] === INTERNAL_DEFAULTS[a])) return "";
+    if (INTERNAL_AREAS.every((a) => v[a] === v[INTERNAL_AREAS[0]])) return v[INTERNAL_AREAS[0]];
+    return INTERNAL_AREAS.map((a) => `${a}=${v[a]}`).join(",");
+  };
   const s = String(raw ?? "").trim().toLowerCase();
-  if (s === "" || s === "default") return { value: all("auto"), canonical: "" };
-  if (CHOICES[s]) return { value: all(CHOICES[s]), canonical: CHOICES[s] === "auto" ? "" : CHOICES[s] };
-  const v = all("auto");
+  if (s === "" || s === "default") return { value: defaults(), canonical: "" };
+  if (CHOICES[s]) { const v = all(CHOICES[s]); return { value: v, canonical: canon(v) }; }
   let star = null;
   const set = {};
   for (const part of s.split(/[\s,;]+/).filter(Boolean)) {
     const m = /^([a-z*]+)=([a-z]+)$/.exec(part);
-    if (!m) return { value: all("auto"), canonical: "", error: `INTERNAL_TOKEN: "${part.slice(0, 30)}" is not area=choice (areas ${INTERNAL_AREAS.join(", ")}, *; choices auto, user, reserve)` };
+    if (!m) return { value: defaults(), canonical: "", error: `INTERNAL_TOKEN: "${part.slice(0, 30)}" is not area=choice (areas ${INTERNAL_AREAS.join(", ")}, *; choices auto, user, reserve)` };
     const c = CHOICES[m[2]];
-    if (!c) return { value: all("auto"), canonical: "", error: `INTERNAL_TOKEN: "${m[2]}" is not auto, user or reserve` };
+    if (!c) return { value: defaults(), canonical: "", error: `INTERNAL_TOKEN: "${m[2]}" is not auto, user or reserve` };
     if (m[1] === "*") star = c;
     else if (INTERNAL_AREAS.includes(m[1])) set[m[1]] = c;
-    else return { value: all("auto"), canonical: "", error: `INTERNAL_TOKEN: "${m[1]}" is not an area (${INTERNAL_AREAS.join(", ")}, *)` };
+    else return { value: defaults(), canonical: "", error: `INTERNAL_TOKEN: "${m[1]}" is not an area (${INTERNAL_AREAS.join(", ")}, *)` };
   }
-  for (const a of INTERNAL_AREAS) v[a] = set[a] || star || "auto";
-  const same = INTERNAL_AREAS.every((a) => v[a] === v[INTERNAL_AREAS[0]]);
-  const canonical = same ? (v.audit === "auto" ? "" : v.audit) : INTERNAL_AREAS.map((a) => `${a}=${v[a]}`).join(",");
-  return { value: v, canonical };
+  const v = {};
+  for (const a of INTERNAL_AREAS) v[a] = set[a] || star || INTERNAL_DEFAULTS[a];
+  return { value: v, canonical: canon(v) };
 }

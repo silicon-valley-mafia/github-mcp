@@ -52,18 +52,23 @@ test("rules: parsing (text and objects), aliases, errors, first match wins, glob
   assert.equal(ruleFor(parseRepoRules("me.x/a = main").rules, "meyx", "a"), null, "a dot is literal");
 });
 
-test("INTERNAL_TOKEN: one word or per area (* = the rest), aliases, canonical text, invalid = all auto + error", () => {
-  const all = (c) => ({ audit: c, labels: c, guards: c });
-  assert.deepEqual(parseInternalToken("").value, all("auto"));
+test("INTERNAL_TOKEN: one word or per area (* = the rest), aliases, canonical text, invalid = defaults + error", () => {
+  const all = (c) => ({ audit: c, labels: c, guards: c, polling: c });
+  const D = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve" };
+  assert.deepEqual(parseInternalToken("").value, D);
   assert.deepEqual(parseInternalToken("reserve"), { value: all("reserve"), canonical: "reserve" });
   assert.deepEqual(parseInternalToken("app").value, all("reserve"));
-  assert.deepEqual(parseInternalToken("auto"), { value: all("auto"), canonical: "" });
-  assert.deepEqual(parseInternalToken("audit=reserve, *=user").value, { audit: "reserve", labels: "user", guards: "user" });
-  assert.equal(parseInternalToken("audit=reserve,labels=auto,guards=auto").canonical, "audit=reserve,labels=auto,guards=auto");
-  assert.equal(parseInternalToken("audit=user,labels=user,guards=user").canonical, "user");
+  assert.deepEqual(parseInternalToken("auto"), { value: all("auto"), canonical: "auto" }, "#164: explicit auto also covers polling");
+  assert.deepEqual(parseInternalToken("audit=reserve, *=user").value, { audit: "reserve", labels: "user", guards: "user", polling: "user" });
+  assert.equal(parseInternalToken("audit=reserve,labels=auto,guards=auto").canonical, "audit=reserve,labels=auto,guards=auto,polling=reserve");
+  assert.equal(parseInternalToken("audit=user,labels=user,guards=user,polling=user").canonical, "user");
+  assert.equal(parseInternalToken("audit=auto,labels=auto,guards=auto").canonical, "", "the defaults");
+  for (const x of ["reserve", "auto", "user", "audit=reserve,polling=auto", "*=user,polling=reserve"]) {
+    assert.deepEqual(parseInternalToken(parseInternalToken(x).canonical).value, parseInternalToken(x).value, "round trip " + x);
+  }
   for (const bad of ["sometimes", "audit=maybe", "logs=reserve", "audit:reserve"]) {
     const r = parseInternalToken(bad);
-    assert.ok(r.error, bad); assert.deepEqual(r.value, all("auto"));
+    assert.ok(r.error, bad); assert.deepEqual(r.value, D);
   }
 });
 
@@ -138,7 +143,7 @@ test("#156 Worker list replaces env rules; official-tool path applies rules (onl
   const pool = makeTokenPool({ primary: "P", reservePat: "B", env: {}, fetchImpl: gh.fetchImpl, extras });
   await pool.init();
   assert.deepEqual(pool.stats().repo_rules, ["me/a = reserve only"]);
-  assert.deepEqual(pool.stats().internal_token, { audit: "reserve", labels: "auto", guards: "auto" });
+  assert.deepEqual(pool.stats().internal_token, { audit: "reserve", labels: "auto", guards: "auto", polling: "reserve" });
   const seen = [];
   const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
   const call = makeCallOfficial(gms, pool);
@@ -212,4 +217,22 @@ test("#157 internal choice skips extra tokens and repo rules; internalGh tags ca
     assert.deepEqual(extraTokensUsed(), ["x"], "tokens used inside still reach the call's audit line");
   });
   assert.equal(internalArea(), null);
+});
+
+test("#164 polling: wait_for_checks polls default to the reserve; repo rules and extra tokens still come first; caller limits kept", async () => {
+  const { pool } = await setup({ REPO_TOKEN_RULES: "friend/shared = friend" });
+  assert.equal(pool.stats().internal_token.polling, "reserve");
+  await runWithContext(ctx(), async () => {
+    assert.equal(await by(await pool.fetch(U("me/a"))), "P", "tool call: main (plenty left)");
+    assert.equal(await by(await runInternal("polling", () => pool.fetch(U("me/a")))), "B", "polling: reserve");
+    assert.equal(await by(await runInternal("polling", () => pool.fetch(U("friend/shared")))), "F", "polling: the repo rule still wins");
+  });
+  await runWithContext(ctx("main"), async () => {
+    assert.equal(await by(await runInternal("polling", () => pool.fetch(U("me/a")))), "P", "caller may not use the reserve: main");
+  });
+  assert.equal(pool.stats().internal["polling:reserve"], 1);
+  const u = await setup({ INTERNAL_TOKEN: "polling=user" }, { P: 50 });
+  await runWithContext(ctx(), async () => {
+    assert.equal(await by(await runInternal("polling", () => u.pool.fetch(U("me/a")))), "P", "polling=user: main although low");
+  });
 });

@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea } from "./call-context.mjs";
-import { parseInternalToken, ruleText } from "../worker/src/token-rules.js";
+import { parseInternalToken, ruleText, SOFT_INTERNAL_AREAS } from "../worker/src/token-rules.js";
 
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -227,12 +227,18 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     const v = parseInternalToken(raw).value;
     return { area, choice: v[area] || "auto" };
   }
+  // #164: an internal choice that replaces rules and extra tokens too (audit / labels / guards). A soft area (polling)
+  // only replaces the main/reserve pick: a repository rule or an extra token for the repository still comes first.
+  function hardInternal() {
+    const ip = internalPref();
+    return ip.choice !== "auto" && !SOFT_INTERNAL_AREAS.has(ip.area);
+  }
   // #156: what the repository rule for owner/repo says for this call:
   //   null                        -> no rule (or it is a soft rule that cannot run now): normal choice
   //   { name, token, src? }       -> use this token (src = the pool source for main / reserve, absent for extras)
   //   { error }                   -> an "only" rule that cannot run now: refuse, nothing sent
   function ruleToken({ owner, repo, write = false } = {}) {
-    if (tokenChoice() !== "auto" || internalPref().choice !== "auto" || !extras || !extras.ruleFor) return null;
+    if (tokenChoice() !== "auto" || hardInternal() || !extras || !extras.ruleFor) return null;
     const rule = extras.ruleFor(owner, repo);
     if (!rule) return null;
     let s = null, problem = null;
@@ -395,7 +401,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         }
       }
       // #157: an internal call with its own INTERNAL_TOKEN choice skips the extra tokens (pickFor applies the choice).
-      if (extras && internalPref().choice === "auto") {
+      if (extras && !hardInternal()) {
         const rr = repoOfUrl(url);
         const m = String(init.method || "GET").toUpperCase();
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;

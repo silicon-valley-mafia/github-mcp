@@ -38,9 +38,10 @@ test("rules: bad lines and unknown extra names are refused, nothing written; sec
 test("internal: saved canonical, invalid refused, shown and sent; unknown action names both new ones", async () => {
   const env = envOf();
   const r = await extraAdmin(env, { action: "internal", value: "audit=reserve,labels=auto,guards=auto" });
-  assert.equal(r.internal_token, "audit=reserve,labels=auto,guards=auto");
-  assert.equal((await extraAdmin(env, { action: "internal", value: "audit=user,labels=user,guards=user" })).internal_token, "user");
-  assert.equal((await extraAdmin(env, { action: "internal", value: "audit=auto,labels=auto,guards=auto" })).internal_token, "");
+  assert.equal(r.internal_token, "audit=reserve,labels=auto,guards=auto,polling=reserve");
+  assert.equal((await extraAdmin(env, { action: "internal", value: "audit=user,labels=user,guards=user,polling=user" })).internal_token, "user");
+  assert.equal((await extraAdmin(env, { action: "internal", value: "audit=auto,labels=auto,guards=auto,polling=reserve" })).internal_token, "");
+  assert.equal((await extraAdmin(env, { action: "internal", value: "audit=auto,labels=auto,guards=auto,polling=auto" })).internal_token, "auto", "#164: all auto is stored as such");
   const bad = await extraAdmin(env, { action: "internal", value: "logs=reserve" });
   assert.equal(bad.status, 400);
   await extraAdmin(env, { action: "internal", value: "reserve" });
