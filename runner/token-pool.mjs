@@ -108,8 +108,17 @@ export function expiryFromReply(status, headers) {
   return status >= 200 && status < 300 ? "never" : null;
 }
 
+// #184: an installation token minted at run time is not a workflow secret, so GitHub Actions would show it in plain
+// text if anything ever printed it (this repo's run logs are public). Register the WHOLE value as a mask: the new
+// stateless tokens are ~520 characters with dots, dashes and underscores; ::add-mask:: has no length/charset limit.
+export function maskInActions(token, env = process.env, write = (s) => process.stdout.write(s)) {
+  if (env.GITHUB_ACTIONS !== "true" || typeof token !== "string" || token.length < 12 || /[\r\n]/.test(token)) return false;
+  write(`::add-mask::${token}\n`);
+  return true;
+}
+
 export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
-  fetchImpl = fetch, now = () => Date.now(), log = () => {}, extras = null } = {}) {
+  fetchImpl = fetch, now = () => Date.now(), log = () => {}, extras = null, mask = maskInActions } = {}) {
   // #131 extras (runner/extra-tokens.mjs): PATs of other accounts, chosen per repository before the reserve logic.
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
     login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
@@ -303,6 +312,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (r.status !== 201) throw new Error(`minting an installation token: HTTP ${r.status}`);
     const d = await r.json();
     s.token = d.token; s.expiresAt = Date.parse(d.expires_at) || now() + 3600000;
+    try { mask(s.token, env); } catch { /* masking must never stop minting */ }
     if (!s.login) s.login = `installation ${inst}`;
     s.reason = null;
   }
