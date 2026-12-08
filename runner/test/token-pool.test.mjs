@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { makeTokenPool, appJwt, isRateLimited } from "../token-pool.mjs";
+import { makeTokenPool, appJwt, isRateLimited, secondaryRetrySeconds } from "../token-pool.mjs";
 import { makeGh } from "../aggregator.mjs";
 import { makeCallOfficial } from "../server.mjs";
 
@@ -49,6 +49,35 @@ test("isRateLimited: 403/429 with remaining 0 or 'rate limit' text; other 403s a
   assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000" }, "You have exceeded a secondary rate limit"), true);
   assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "4000", "retry-after": "60" }, "slow down"), true);
   assert.equal(isRateLimited(403, {}, "API rate limit exceeded"), true, "no header: the text decides");
+});
+
+test("#167: a secondary limit parks the token for its Retry-after (text or header, 60 s default), never until the hourly reset", async () => {
+  assert.equal(secondaryRetrySeconds("GitHub secondary rate limit exceeded. Retry after 26m52s."), 1612);
+  assert.equal(secondaryRetrySeconds("secondary rate limit. Retry after 1h2m3s"), 3723);
+  assert.equal(secondaryRetrySeconds("Retry after 45s"), 45);
+  assert.equal(secondaryRetrySeconds("You have exceeded a secondary rate limit"), 60);
+  let off = 0;
+  const g = fakeGitHub({ accounts: { P: "alice" } });
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl, env: { ALLOWED_OWNERS: "alice" }, now: () => Date.now() + off });
+  await pool.init();
+  const prim = () => pool.stats().sources.find((s) => s.name === "primary");
+  const reset = String(Math.floor(Date.now() / 1000) + 1800);
+  pool.observe("primary", { "x-ratelimit-remaining": "4000", "x-ratelimit-reset": reset }, 403, "You have exceeded a secondary rate limit");
+  let wait = Date.parse(prim().exhausted_until) - Date.now();
+  assert.ok(wait >= 58000 && wait <= 61000, `parked about 60 s, not 30 min (got ${wait} ms)`);
+  assert.equal(pool.current(), "APPTOKEN", "reserve while parked");
+  off = 61000;
+  assert.equal(pool.current(), "P", "back on the primary after a minute");
+  off = 0;
+  // the official server's path: text only, no headers
+  pool.observe("primary", {}, 403, "failed to create repository: GitHub secondary rate limit exceeded. Retry after 2m5s.");
+  wait = Date.parse(prim().exhausted_until) - Date.now();
+  assert.ok(Math.abs(wait - 125000) < 3000, `parked for the text's 2m5s (got ${wait} ms)`);
+  assert.equal(prim().remaining, 4000, "calls left are kept: a secondary limit is not exhaustion");
+  // real exhaustion still waits for the hourly reset
+  pool.observe("primary", { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset }, 403, "API rate limit exceeded");
+  wait = Date.parse(prim().exhausted_until) - Date.now();
+  assert.ok(wait > 1700000, "remaining 0 -> until the reset");
 });
 
 test("a second PAT of the SAME account is refused as reserve, with the reason", async () => {

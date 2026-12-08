@@ -68,6 +68,14 @@ export const isRateLimited = (status, headers, text) => {
   if (rem !== null && rem !== undefined && rem !== "" && Number(rem) > 0) return false;
   return /rate limit/i.test(t);
 };
+// #167 (live 2026-12-08 10:39 UTC): a secondary limit parked the PAT until its HOURLY reset (58 min) with 4,496 calls
+// left. Secondary limits are short: wait for GitHub's "Retry after 26m52s" (the official server puts it in the text)
+// or the retry-after header; without either, GitHub's guidance is to wait at least one minute.
+export function secondaryRetrySeconds(text) {
+  const m = String(text || "").match(/retry after\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:(\d+)\s*s)?/i);
+  const sec = m ? Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) : 0;
+  return sec > 0 ? sec : 60;
+}
 function headerOf(h, k) { if (!h) return null; return typeof h.get === "function" ? h.get(k) : (h[k] ?? h[k.toLowerCase()] ?? null); }
 
 // Token expiry reminder. GitHub adds "github-authentication-token-expiration" (e.g. "2026-03-01 12:00:00 UTC" or
@@ -131,7 +139,10 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (!isRateLimited(status, headers, text)) return false;
     stats.rate_limited++;
     const ra = Number(headerOf(headers, "retry-after"));
-    s.exhaustedUntil = Number.isFinite(ra) && ra > 0 ? now() + ra * 1000 : (s.resetAt > now() ? s.resetAt : now() + 60000);
+    const secondary = /secondary rate limit/i.test(String(text || "")) && String(rem) !== "0";
+    s.exhaustedUntil = Number.isFinite(ra) && ra > 0 ? now() + ra * 1000
+      : secondary ? now() + secondaryRetrySeconds(text) * 1000
+      : (s.resetAt > now() ? s.resetAt : now() + 60000);
     return true;
   }
 
