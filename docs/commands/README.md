@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **163** = 4 answered by the Worker, 41 of this server's runner (0.48.3) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **163** = 4 answered by the Worker, 41 of this server's runner (0.49.0) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -20,6 +20,7 @@ Find commands with `github` {"find": "words"}, get exact argument schemas with `
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
 - `idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 - `dry_run` + `plan` (on `commit_files`, `patch_text`, `append_text`, `undo_commit`) - preview a write, then apply exactly that preview
 
 Unknown argument names are refused on every command, so a typo never runs silently.
