@@ -13,7 +13,7 @@
 // The argument is removed here, before idempotency hashing of the inner call, strict-argument checks and the tools;
 // the choice travels in the call context (x-mcp-token-choice), read by runner/token-pool.mjs.
 import { isUserScoped } from "./token-pool.mjs";
-import { TOKEN_CHOICE_HEADER, TOKEN_PIN_HEADER } from "./call-context.mjs";
+import { TOKEN_CHOICE_HEADER, TOKEN_PIN_HEADER, TOKEN_ACCESS_HEADER, parseTokenAccess } from "./call-context.mjs";
 
 export const TOKEN_ARG = "token";
 export const CHOICES = ["auto", "user", "reserve"];
@@ -110,6 +110,14 @@ export function withTokenChoice(httpHandler, pool = null, stats = { user: 0, res
     };
     const r = resolveChoice(given, pin);
     if (r.error) return toolErr(`${tool}: ${r.error}. Nothing was read or changed.`);
+    // #155: the owner may limit which of the server's tokens this connection uses (admin page -> GitHub tokens).
+    const acc = parseTokenAccess(headers[TOKEN_ACCESS_HEADER]);
+    if (!NO_TOKEN_TOOLS.has(tool)) {
+      const where = "(admin page -> Connections -> GitHub tokens it may use)";
+      if (r.choice === "user" && !acc.main) return toolErr(`TOKEN_NOT_ALLOWED: this connection may not use the owner's own token ${where}. Use token "auto". Nothing was read or changed.`);
+      if (r.choice === "reserve" && !acc.reserve) return toolErr(`TOKEN_NOT_ALLOWED: this connection may not use the reserve GitHub App ${where}. Use token "auto". Nothing was read or changed.`);
+      if (!acc.main && isUserScoped({ tool })) return toolErr(`TOKEN_NOT_ALLOWED: ${tool} only works as the owner, and this connection may not use the owner's own token ${where}. Nothing was read or changed.`);
+    }
     if (r.choice !== "auto" && !NO_TOKEN_TOOLS.has(tool)) {
       const prob = choiceProblem(r.choice, tool, args || {}, pool);
       if (prob) return toolErr(`${prob} Nothing was read or changed.`);

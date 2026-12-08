@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
-import { tokenChoice, noteExtraTokenUsed } from "./call-context.mjs";
+import { tokenChoice, noteExtraTokenUsed, tokenAccess } from "./call-context.mjs";
 
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -161,13 +161,28 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (want === "user") return sources[0];
     if (want === "reserve") return bestReserve(now()) || sources[0];
     const choice = pick();
-    if (choice.name === "primary" || !what || !isUserScoped(what)) return choice;
+    if (choice.name === "primary" || !what || !isUserScoped(what)) return restrict(choice);
     const p = sources[0], t = now();
-    if (p.enabled && p.token && p.exhaustedUntil <= t && (p.remaining === null || p.remaining > 0)) {
+    if (p.enabled && p.token && p.exhaustedUntil <= t && (p.remaining === null || p.remaining > 0) && tokenAccess().main) {
       stats.user_scoped_on_primary++;
       return p;
     }
-    return choice;
+    return restrict(choice);
+  }
+  // #155: the connection may be limited to some of the server's tokens (Worker header x-mcp-token-access). An
+  // allowed source is used as is; otherwise the other allowed one; none allowed -> TOKEN_NOT_ALLOWED (nothing sent).
+  function restrict(s) {
+    const acc = tokenAccess();
+    const isMain = s === sources[0];
+    if (isMain ? acc.main : acc.reserve) return s;
+    if (isMain && acc.reserve) { const r = bestReserve(now()); if (r) return r; }
+    if (!isMain && acc.main) return sources[0];
+    stats.access_refused = (stats.access_refused || 0) + 1;
+    const e = new Error("TOKEN_NOT_ALLOWED: none of the GitHub tokens this connection may use can do this call"
+      + (acc.main || acc.reserve ? "" : " (it may use only extra tokens, and none of them reaches this repository)")
+      + " (admin page -> Connections -> GitHub tokens it may use). Nothing was sent to GitHub.");
+    e.code = "TOKEN_NOT_ALLOWED";
+    throw e;
   }
 
   // #152: the reserve an explicit "reserve" call uses: usable, most calls left (an exhausted one only if nothing else).
@@ -263,7 +278,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       if (extras) { try { await extras.refresh(); } catch {} }
     },
     // #131: the extra token a call on owner/repo should use ({ name, token }) or null = the main pool.
-    async extraFor(what) { return extras && tokenChoice() === "auto" ? extras.resolve(what) : null; }, // #152: explicit choice = no extras
+    async extraFor(what) { return extras && tokenChoice() === "auto" ? extras.resolve({ ...what, noPrimary: !tokenAccess().main }) : null; }, // #152: explicit choice = no extras; #155
     noteExtraReply(name, status, headers) { if (extras) extras.noteReply(name, status, headers); },
     extraOwners() { return extras ? extras.owners() : []; },
     // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
@@ -302,21 +317,25 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       if (extras) {
         const rr = repoOfUrl(url);
         const m = String(init.method || "GET").toUpperCase();
-        const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD" }) : null;
+        const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
         if (ex) {
           const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + ex.token } });
           extras.noteReply(ex.name, res.status, res.headers);
           return res;
         }
       }
+      let prev = null;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const s = attempt === 0 ? pickFor({ url }) : pick();
+        let s;
+        if (attempt === 0) s = pickFor({ url });
+        else { try { s = restrict(pick()); } catch { return prev; } if (s.name === prev.__src) return prev; }
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
         const res = await fetchImpl(url, { ...init, headers });
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");
         const limited = observe(s.name, res.headers, res.status, text);
         if (!limited || attempt === 1 || pick().name === s.name || isUserScoped({ url })) return res;
+        prev = res; prev.__src = s.name;
         stats.retried++;
       }
     },

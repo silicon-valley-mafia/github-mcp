@@ -123,7 +123,7 @@ try {
 
   // #154 pick-or-type list fields: choose from clickable choices or type; the text box stays what is saved.
   const PK = (k, sel = "") => P(`.pk[data-for="${k}"] ${sel}`);
-  step("a picker under every list field", (await P(".pk").count()) === 8, String(await P(".pk").count()));
+  step("a picker under every list field", (await P(".pk").count()) === 9, String(await P(".pk").count()));
   await PK("repos", "[data-pko]").click();
   step("repo choices load from GitHub", await until(async () => (await PK("repos", '[data-pkv="me/site"]').count()) === 1));
   step("account wildcard offered first", (await PK("repos", "[data-pkv]").first().getAttribute("data-pkv")) === "me/*");
@@ -156,6 +156,7 @@ try {
 
   // Preset -> read-only, unsaved values in the tester, then Save (narrowing: no question).
   await P("[data-p]").selectOption("b:Reviewer (read-only)");
+  step("preset note shows the risk level", /Risk 1 of 5/.test(await P("[data-pnote]").innerText()), await P("[data-pnote]").innerText());
   await P('[data-a="preset"]').click();
   step("preset fills tier read-only", (await P('[data-k="tier"]').inputValue()) === "read-only");
   await P('[data-a="test"]').click();

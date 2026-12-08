@@ -113,12 +113,249 @@ export function runView(run) {
 // permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
 // Label, on/off, expiry and the OAuth idle limit are never part of a preset.
 export const PRESET_FIELDS = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens",
-  "token_choice", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
 export const PRESETS_MAX = 30;
+// #155 (owner request 2026-12-08): built-ins on a risk ladder (1 safest .. 5) plus ones that mirror well-known GitHub
+// connectors (researched 2026-12-08: OpenAI GitHub app, Claude.ai GitHub integration, github-mcp-server default
+// toolsets / read-only mode, Copilot cloud agent, Claude Code GitHub Action). Each sets every permission field except
+// repos, listing and calls/min, so applying one gives a known state. PRESET_NOTES says what each allows.
 export const BUILTIN_PRESETS = {
-  "Reviewer (read-only)": { tier: "read-only", workflow_writes: "off", extra_tokens: "none" },
-  "Branch writer (agent/* only)": { tier: "read-write", write_branches: ["agent/*"], deny_paths: [".github/**"], workflow_writes: "off", extra_tokens: "default" },
-  "Full access": { tier: "full", write_branches: [], deny_paths: [], api_rules: [], workflow_writes: "off" },
+  "Reviewer (read-only)": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "none",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "read-only"
+  },
+  "Commenter (issues and PR comments, no code)": {
+    "write_branches": [
+      "~no-branch-writes"
+    ],
+    "deny_paths": [
+      "**"
+    ],
+    "workflow_writes": "off",
+    "api_rules": [
+      "GET *"
+    ],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "create_repository*",
+      "fork_repository",
+      "update_repository",
+      "gh_run",
+      "git_*",
+      "actions_run_trigger"
+    ],
+    "tier": "read-write"
+  },
+  "Branch writer (agent/* only)": {
+    "write_branches": [
+      "agent/*"
+    ],
+    "deny_paths": [
+      ".github/**"
+    ],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "read-write"
+  },
+  "Maintainer (any branch, no deleting)": {
+    "write_branches": [],
+    "deny_paths": [
+      ".github/workflows/**"
+    ],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "read-write"
+  },
+  "Full access": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "full"
+  },
+  "Like ChatGPT's GitHub app (read code)": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [
+      "GET /repos/**",
+      "GET /search/**"
+    ],
+    "extra_tokens": "none",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "*notification*",
+      "*gist*",
+      "get_me",
+      "get_teams",
+      "get_team_members",
+      "search_users",
+      "search_orgs"
+    ],
+    "tier": "read-only"
+  },
+  "Like Claude's GitHub integration (file contents only)": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "none",
+    "token_access": "default",
+    "allow_tools": [
+      "get_file_contents",
+      "read_file_any_size",
+      "read_file_padded",
+      "read_blob",
+      "list_files",
+      "get_repository_tree",
+      "grep_repo",
+      "download_folder",
+      "search_code",
+      "search_repositories",
+      "search",
+      "fetch",
+      "server_info",
+      "wake_runner"
+    ],
+    "deny_tools": [],
+    "tier": "read-only"
+  },
+  "Like GitHub MCP server, read-only mode": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "github_api",
+      "gh_run",
+      "git_*",
+      "actions_*",
+      "*dependabot*",
+      "*code_scanning*",
+      "*secret_scanning*",
+      "*security_advis*",
+      "*code_quality*",
+      "*notification*",
+      "*gist*",
+      "*discussion*",
+      "projects_*",
+      "*automation*",
+      "label_write",
+      "milestones",
+      "wiki",
+      "delete_repository",
+      "update_repository",
+      "update_ref",
+      "undo_commit",
+      "issue_dependencies"
+    ],
+    "tier": "read-only"
+  },
+  "Like GitHub MCP server defaults (can merge and delete files)": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "github_api",
+      "gh_run",
+      "git_*",
+      "actions_*",
+      "*dependabot*",
+      "*code_scanning*",
+      "*secret_scanning*",
+      "*security_advis*",
+      "*code_quality*",
+      "*notification*",
+      "*gist*",
+      "*discussion*",
+      "projects_*",
+      "*automation*",
+      "label_write",
+      "milestones",
+      "wiki",
+      "delete_repository",
+      "update_repository",
+      "update_ref",
+      "undo_commit",
+      "issue_dependencies"
+    ],
+    "tier": "full"
+  },
+  "Like Copilot cloud agent (copilot/* branch, no merge)": {
+    "write_branches": [
+      "copilot/*"
+    ],
+    "deny_paths": [],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "merge_pull_request",
+      "pull_request_review_write"
+    ],
+    "tier": "read-write"
+  },
+  "Like Claude Code GitHub Action (claude/* branch, no workflows)": {
+    "write_branches": [
+      "claude/*"
+    ],
+    "deny_paths": [
+      ".github/workflows/**"
+    ],
+    "workflow_writes": "off",
+    "api_rules": [],
+    "extra_tokens": "default",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "merge_pull_request"
+    ],
+    "tier": "read-write"
+  }
+};
+export const PRESET_NOTES = {
+  "Reviewer (read-only)": "Risk 1 of 5. Reads only; no extra tokens. Same reach as GitHub's own MCP server in read-only mode.",
+  "Commenter (issues and PR comments, no code)": "Risk 2 of 5. Can open and comment on issues and pull requests, but cannot change any file or branch, merge, or make raw API writes.",
+  "Branch writer (agent/* only)": "Risk 3 of 5. Writes only to agent/* branches, never to .github/; cannot merge (merging writes the base branch).",
+  "Maintainer (any branch, no deleting)": "Risk 4 of 5. Writes to any branch including main, opens PRs; no deletes, merges or other destructive actions; workflow files protected.",
+  "Full access": "Risk 5 of 5. Everything, including deleting files, branches and repositories and merging. Workflow files stay off (separate switch).",
+  "Like ChatGPT's GitHub app (read code)": "Like OpenAI's GitHub app in ChatGPT: reads code, READMEs and docs; never writes (writing is Codex's job there).",
+  "Like Claude's GitHub integration (file contents only)": "Like Claude.ai's GitHub integration: file names and contents only - no commits, issues or pull requests.",
+  "Like GitHub MCP server, read-only mode": "Like github-mcp-server with its default toolsets (context, repos, issues, pull_requests, users) and --read-only.",
+  "Like GitHub MCP server defaults (can merge and delete files)": "Like github-mcp-server with its default toolsets and writes on: it can merge pull requests and delete files, so this needs the full tier. Actions, security, gists, raw API and git are off as in its defaults; repository deletion is left off.",
+  "Like Copilot cloud agent (copilot/* branch, no merge)": "Like GitHub Copilot's cloud agent: pushes only to copilot/* branches, opens pull requests, cannot merge or approve; workflow files off.",
+  "Like Claude Code GitHub Action (claude/* branch, no workflows)": "Like the Claude Code GitHub Action: contents, issues and pull requests; pushes to claude/* branches; cannot edit .github/workflows/ or merge."
 };
 export function presetFields(p) {
   const out = {};
@@ -127,7 +364,7 @@ export function presetFields(p) {
 }
 // Runs in the page too (injected): the current panel values with the preset's fields laid over them.
 export function applyPreset(current, fields) {
-  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "token_choice", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
   const out = { ...current };
   for (const k of keys) if (fields && Object.prototype.hasOwnProperty.call(fields, k)) out[k] = fields[k];
   return out;
@@ -143,6 +380,7 @@ export const PICK_FIELDS = {
   deny_paths: { src: "paths", fixed: [] },
   workflow_writes: { src: "workflows", fixed: ["off", "on"], exclusive: ["off", "on"] },
   extra_tokens: { src: "tokens", fixed: ["default", "all", "none"], exclusive: ["default", "all", "none"] },
+  token_access: { src: "tokens", fixed: ["default", "main", "reserve"], exclusive: ["default"] },
   api_rules: { src: "api", fixed: [] },
   allow_tools: { src: "tools", fixed: [] },
   deny_tools: { src: "tools", fixed: [] },
@@ -244,6 +482,10 @@ export function wideningChanges(a, b, tiers) {
   // #152: removing a pin lets callers choose again; reserve -> user reaches every repository the owner's PAT can.
   const tca = String(a.token_choice || "auto"), tcb = String(b.token_choice || "auto");
   if ((tcb === "auto" && tca !== "auto") || (tca === "reserve" && tcb === "user")) out.push(`GitHub identity: ${tca} -> ${tcb}`);
+  // #155: a token allow-list removed (back to all) or a token added to it.
+  const taa = Array.isArray(a.token_access) ? a.token_access.map(String) : null, tab = Array.isArray(b.token_access) ? b.token_access.map(String) : null;
+  if (taa && !tab) out.push(`GitHub tokens: ${taa.join(", ")} -> all (default)`);
+  else if (taa && tab) { const plus = tab.filter((x) => !taa.includes(x)); if (plus.length) out.push(`GitHub tokens added: ${plus.join(", ")}`); }
   const ca = Number(a.calls_per_minute) || 0, cb = Number(b.calls_per_minute) || 0;
   if (ca && (!cb || cb > ca)) out.push(`calls/min ${ca} -> ${cb || "no limit"}`);
   const xa = a.expires_at ? Date.parse(a.expires_at) : null, xb = b.expires_at ? Date.parse(b.expires_at) : null;

@@ -149,7 +149,9 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const allowedName = (a, n) => a === "*" || (Array.isArray(a) && a.includes(n));
 
   // Which extra token (if any) a call on owner/repo should use. Returns { name, token } or null (= main token).
-  async function resolve({ owner, repo, write = false } = {}) {
+  // noPrimary (#155): the connection may not use the main token, so an extra token that reaches the repo is used even
+  // when the main token could do the call too.
+  async function resolve({ owner, repo, write = false, noPrimary = false } = {}) {
     if (!owner || !repo || !list.size) return null;
     const k = `${owner}/${repo}`.toLowerCase();
     const a = allowedNow();
@@ -163,8 +165,10 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     const forced = cands.find((r) => (r.prefer === "default" ? preferDefault : r.prefer) === "this");
     let pick = forced || null;
     if (!pick) {
-      const pa = await primaryAccess(owner, repo);
-      if (write ? pa.push : pa.read) { stats.primary_preferred++; return null; }
+      if (!noPrimary) {
+        const pa = await primaryAccess(owner, repo);
+        if (write ? pa.push : pa.read) { stats.primary_preferred++; return null; }
+      }
       pick = cands[0];
     }
     stats.used[pick.name] = (stats.used[pick.name] || 0) + 1;
