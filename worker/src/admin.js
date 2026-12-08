@@ -846,12 +846,12 @@ udata=d;$("ucsv").disabled=false;const t=d.totals;
 $("umsg").textContent=d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
 const pts=d.series.points,mx=Math.max(0,...pts.map((p)=>p.calls));
 const gs=Object.entries(d.gh_by_source).sort((a,b)=>b[1]-a[1]),gmx=Math.max(0,...gs.map((x)=>x[1]));
-const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10);
+const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10).map((r)=>({...r,kinds:Object.entries(r.error_kinds||{}).map(([k,n])=>k.replace(/_/g," ")+" "+n).join(", ")}));
 const slow=d.by_tool.filter((r)=>r.avg_ms!==null).sort((a,b)=>b.avg_ms-a.avg_ms).slice(0,10);
 $("uout").innerHTML='<p><b>'+t.calls+'</b> calls \\u00b7 <b>'+t.errors+'</b> errors \\u00b7 '+t.refused+' refused \\u00b7 '+t.writes+' writes \\u00b7 <b>'+t.gh+'</b> GitHub requests \\u00b7 avg '+(t.avg_ms??"-")+' ms \\u00b7 p50 '+esc(t.p50||"-")+' \\u00b7 p95 '+esc(t.p95||"-")+'</p>'
 +'<h3>Calls per '+d.series.unit+'</h3><table><tbody>'+pts.map((p)=>'<tr><td>'+esc(p.t)+'</td><td>'+p.calls+(p.errors?' <span class="err">('+p.errors+' err)</span>':'')+'</td><td><code>'+ubar(p.calls,mx)+'</code></td><td class="muted">'+(p.internal_gh?p.internal_gh+' internal GitHub requests':'')+'</td></tr>').join("")+'</tbody></table>'
 +'<h3>GitHub requests by token source</h3><table><tbody>'+(gs.length?gs.map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+v+'</td><td><code>'+ubar(v,gmx)+'</code></td></tr>').join(""):'<tr><td class="muted">none recorded (lines before runner 0.53.0 have no source)</td></tr>')+'</tbody></table>'
-+'<h3>Most errors</h3>'+utab(errs,["tool","errors","calls","error_pct"],["tool","errors","calls","error %"])
++'<h3>Most errors</h3><p class="muted">kinds: not found, bad args (arguments of the call), refused (a rule or guard), stale head (the branch moved), rate limited, other; unknown = before kinds were recorded (#178). Tick \u201cinclude test calls\u201d to see the deliberate errors of the e2e suites too.</p>'+utab(errs,["tool","errors","calls","error_pct","kinds"],["tool","errors","calls","error %","kinds"])
 +'<h3>Slowest on average</h3>'+utab(slow,["tool","avg_ms","p95","calls"],["tool","avg ms","p95","calls"])
 +'<h3>Per tool</h3>'+utab(d.by_tool,["tool",...UCOLS],["tool",...UHEAD])
 +'<h3>Per connection</h3>'+utab(d.by_conn,["conn",...UCOLS],["connection",...UHEAD])
