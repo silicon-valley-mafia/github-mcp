@@ -348,7 +348,8 @@ test("the page: compact list + side panel with grouped, explained fields and pre
   assert.ok(js.includes(applyPreset.toString()), "page runs the tested applyPreset");
   for (const a of ["close", "preset", "psave", "pdel", "save", "reset", "noexp", "wfon", "wfoff"]) assert.ok(js.includes('data-a="' + a + '"'), a);
   assert.match(js, /profile:rf\(\)/);
-  assert.match(js, /if\(s===200\)\{dirty=false;load\(\)\}/);
+  assert.match(js, /if\(s===200\)\{dirty=false;await load\(\);/, "a successful save reloads, then shows its result");
+  assert.ok(js.includes("<b>saved</b> at ") && js.includes("<b>Not saved:</b> ") && js.includes("could not reach the server"), "#158: Save always shows a result");
   assert.doesNotThrow(() => new Function(js));
 });
 

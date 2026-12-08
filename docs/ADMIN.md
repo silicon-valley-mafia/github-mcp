@@ -234,6 +234,10 @@ can now do, and the save happens only after **Yes, save anyway** (**Cancel** kee
   including main);
 - API rules emptied (raw REST / GraphQL no longer limited).
 
+**Every Save shows its result** next to the Save button (Worker 0.26.1, #158): `saved at HH:MM:SS UTC` (with the stored
+workflow-file setting), or `Not saved: <reason>`. `your admin login ended` means the page session ran out (or the page
+was switched off): log in again and redo the change. If the line stays empty, the save did not happen.
+
 No password is asked again (owner decision 2026-12-06).
 
 Saves that only narrow access go through without a question. A replaced list entry (e.g. `feat/*` → `feat/x`) is
