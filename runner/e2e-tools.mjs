@@ -10,6 +10,7 @@
 // contents. Needs: WORKER_URL, MCP_KEY, GITHUB_REPOSITORY_OWNER (or E2E_OWNER).
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { makeSpacer } from "./e2e-spacing.mjs";
 
 const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
@@ -42,7 +43,12 @@ async function rpc(method, params) {
 
 class ToolError extends Error {}
 // call(name, args) -> parsed JSON (or raw text); throws ToolError with the tool's message on isError.
+// TODO 164(3): repository-creating calls share GitHub's per-account content-creation limit (run 48036512485 hit a
+// secondary limit); keep at least E2E_REPO_CREATE_GAP_S seconds (default 15, 0 = off) between them.
+const REPO_CREATE_TOOLS = new Set(["create_repository", "create_repository_from_template", "fork_repository"]);
+const repoCreateGap = makeSpacer({ gapMs: 1000 * Number(process.env.E2E_REPO_CREATE_GAP_S ?? 15), sleep });
 async function call(name, args = {}) {
+  if (REPO_CREATE_TOOLS.has(name)) await repoCreateGap();
   const r = await rpc("tools/call", { name, arguments: args });
   if (r.error) throw new ToolError(r.error.message);
   // Text items plus embedded resources (get_file_contents returns the file as a "resource" item).
