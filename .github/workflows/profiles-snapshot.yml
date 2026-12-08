@@ -50,7 +50,12 @@ jobs:
           tok="${CONFIG_TOKEN_IN:-$MCP_GH_PAT}"
           gh_h=(--oauth2-bearer "$tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
           priv=$(curl -sS "${gh_h[@]}" "https://api.github.com/repos/$repo" | jq -r '.private // empty')
-          if [ "$priv" != "true" ]; then echo "CONFIG_REPO is not a private repository this token can read: nothing written."; exit 1; fi
+          if [ "$priv" != "true" ]; then
+            # TODO 183: an empty hourly pool also lands here; /rate_limit is free and answers even then.
+            rl=$(curl -sS "${gh_h[@]}" https://api.github.com/rate_limit 2>/dev/null | jq -r '"\(.resources.core.remaining) \(.resources.core.reset)"' 2>/dev/null || true)
+            if [ "${rl%% *}" = 0 ]; then echo "::error::The token (CONFIG_TOKEN, else MCP_GH_PAT) has no GitHub API calls left until $(date -u -d "@${rl##* }" +%H:%M 2>/dev/null) UTC: nothing written; the next run retries."; exit 1; fi
+            echo "CONFIG_REPO is not a private repository this token can read: nothing written."; exit 1
+          fi
           code=$(curl -sS -o export.json -w '%{http_code}' -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" \
             -H 'content-type: application/json' --data '{"action":"export_profiles"}')
           if [ "$code" != 200 ] || [ "$(jq -r '.ok' export.json)" != "true" ]; then echo "export failed (HTTP $code)"; rm -f export.json; exit 1; fi
