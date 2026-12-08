@@ -5,11 +5,13 @@
 // Events hold who/what/where, never argument values: time, connection id, tool, effect, decision, code, repo,
 // branch, first path, outcome, duration.
 
-import { extraTokensUsed } from "./call-context.mjs";
+import { extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
 
 const MAX_BUFFER = 5000;
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100 };
+// src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
+// internal area of a "(internal)" line (audit, labels, guards, polling, other).
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -20,6 +22,7 @@ export function cleanEvent(e) {
     out[k] = String(e[k]).slice(0, max);
   }
   if (Number.isFinite(Number(e.ms)) && e.ms !== null && e.ms !== undefined) out.ms = Math.max(0, Math.round(Number(e.ms)));
+  if (Number.isFinite(Number(e.gh)) && e.gh !== null && e.gh !== undefined && Number(e.gh) > 0) out.gh = Math.round(Number(e.gh));
   if (!out.tool || !out.decision) return null;
   if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
   return out;
@@ -80,6 +83,13 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
 
   async function doFlush() {
     if (!enabled || !buf.length) return { written: 0 };
+    // #160: GitHub requests made outside tool calls since the last flush (incl. the previous flush itself), one line
+    // per area. Only when there are call events to write: an idle server must not write a line about its own flush.
+    const at = now().toISOString();
+    for (const { area, requests } of takeInternalRequests()) {
+      const { src, gh } = requestSummary(requests);
+      if (gh) add([{ at, tool: "(internal)", decision: "note", area, src, gh }]);
+    }
     if (!resolvedBranch) {
       try { resolvedBranch = (getDefaultBranch && (await getDefaultBranch(m[1], m[2]))) || "main"; } catch { resolvedBranch = "main"; }
     }
@@ -180,7 +190,8 @@ export function withAudit(httpHandler, audit, keyOk) {
       if (c && typeof c !== "function") parts.push(Buffer.from(c));
       const outcome = outcomeOf(Buffer.concat(parts).toString("utf8"));
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); }
+      const { src, gh } = requestSummary(callRequests()); // #160
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
       audit.add(events);
       return end(c, ...rest);
     };

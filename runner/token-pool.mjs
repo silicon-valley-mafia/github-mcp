@@ -14,7 +14,7 @@
 import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
-import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea } from "./call-context.mjs";
+import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
 import { parseInternalToken, ruleText, SOFT_INTERNAL_AREAS } from "../worker/src/token-rules.js";
 
 const API = "https://api.github.com";
@@ -381,6 +381,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       if (want !== "auto") {
         const s = pickFor({ url });
         noteExtraTokenUsed(s.name);
+        noteRequest(s.name);
         const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } });
         const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : "";
         observe(s.name, res.headers, res.status, text);
@@ -394,6 +395,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         if (rt && rt.error) { const e = new Error(rt.error); e.code = "REPO_TOKEN_RULE"; throw e; }
         if (rt) {
           if (rt.src) noteExtraTokenUsed(rt.src.name);
+          noteRequest(rt.src ? rt.src.name : rt.name);
           const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } });
           if (rt.src) { const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : ""; observe(rt.src.name, res.headers, res.status, text); }
           else extras.noteReply(rt.name, res.status, res.headers);
@@ -406,6 +408,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         const m = String(init.method || "GET").toUpperCase();
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
         if (ex) {
+          noteRequest(ex.name);
           const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + ex.token } });
           extras.noteReply(ex.name, res.status, res.headers);
           return res;
@@ -417,6 +420,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         if (attempt === 0) s = pickFor({ url });
         else { try { s = restrict(pick()); } catch { return prev; } if (s.name === prev.__src) return prev; }
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
+        noteRequest(s.name);
         const res = await fetchImpl(url, { ...init, headers });
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");

@@ -7,7 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
-import { withCallContext, noteExtraTokenUsed, internalGh } from "./call-context.mjs";
+import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
 import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
@@ -173,8 +173,13 @@ export function makeSafeFetch(fetchImpl = fetch, maxBytes = 100 * 1024 * 1024) {
 // #103: rate-limit text from the official server's tool errors.
 const RATE_LIMIT_TEXT = /API rate limit exceeded|secondary rate limit|rate limit exceeded/i;
 export function makeCallOfficial(fetchImpl = fetch, pool = null) {
-  const once = makeCallOfficialOnce(fetchImpl);
-  if (!pool) return once;
+  const once0 = makeCallOfficialOnce(fetchImpl);
+  if (!pool) return once0;
+  // #160: one hosted-server call counted per token source as "<source>/mcp" (its own API calls are not visible).
+  const once = (gmsUrl, tok, body) => {
+    if (body && body.method === "tools/call") noteRequest(`${(pool.nameOf && pool.nameOf(tok)) || "unknown"}/mcp`);
+    return once0(gmsUrl, tok, body);
+  };
   return async (gmsUrl, token, body) => {
     const tool = body && body.params && String(body.params.name || "");
     // #131: a call on a repository an extra token should serve runs with that token (no reserve logic: other account).
