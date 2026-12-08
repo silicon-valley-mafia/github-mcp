@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -26,6 +26,10 @@ Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a
 | `max_inline_bytes` | integer |  | Largest slice returned inline (default 30000, max 200000) |
 | `as` | "auto" \| "text" \| "base64" \| "none" |  | auto (default): text if UTF-8, else base64 |
 | `name_hint` | string |  | Optional file name, only used to report a MIME type |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 
