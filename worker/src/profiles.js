@@ -234,7 +234,47 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // else the PAT with the reserve app as fallback) | "user" (always the owner's PAT) | "reserve" (always the reserve
     // GitHub App); anything invalid = "auto".
     token_choice: parseTokenChoice(p.token_choice) ?? "auto",
+    // #155 which of the server's GitHub tokens this connection may use: "default" (all, as before: the main token,
+    // the reserve app, extra tokens per extra_tokens) | ["main" | "reserve" | extra token names]; invalid = default.
+    token_access: parseTokenAccess(p.token_access) ?? "default",
   };
+}
+
+// #155 token_access input -> "default" | [names]; undefined = invalid. "main" = the owner's own token (MCP_GH_PAT),
+// "reserve" = the reserve GitHub App / RESERVE_PAT, anything else = an extra token's name (admin page -> Extra
+// GitHub tokens). A list is the complete allow-list: tokens not in it are never used for this connection.
+const TA_MAIN = new Set(["main", "mine", "me", "pat", "user", "primary"]);
+const TA_RESERVE = new Set(["reserve", "app", "bot"]);
+export function parseTokenAccess(v) {
+  if (v === null || v === undefined || v === "" || v === true) return "default";
+  const items = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!items.length) return "default";
+  if (items.length === 1 && ["default", "all", "*", "on"].includes(items[0])) return "default";
+  if (items.length > 22) return undefined;
+  const out = [];
+  for (const x of items) {
+    const n = TA_MAIN.has(x) ? "main" : TA_RESERVE.has(x) ? "reserve" : x;
+    if (["default", "all", "*", "on", "none", "-", "off"].includes(n)) return undefined; // mixed with a list, or "none"
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(n)) return undefined;
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+// Header x-mcp-token-access for the runner: "*" = all of the server's own tokens, "-" = neither, else main/reserve.
+export function tokenAccessHeader(profile) {
+  const a = profile ? profile.token_access : "default";
+  if (!Array.isArray(a)) return "*";
+  const l = a.filter((x) => x === "main" || x === "reserve");
+  return l.length ? l.join(",") : "-";
+}
+// A pin (token_choice) that the allow-list forbids can never run: say so when saving.
+export function tokenAccessProblem(p) {
+  const a = parseTokenAccess(p && p.token_access);
+  const pin = parseTokenChoice(p && p.token_choice);
+  if (!Array.isArray(a)) return null;
+  if (pin === "user" && !a.includes("main")) return 'GitHub identity is pinned to "user" (your own token), but "main" is not in GitHub tokens it may use';
+  if (pin === "reserve" && !a.includes("reserve")) return 'GitHub identity is pinned to "reserve", but "reserve" is not in GitHub tokens it may use';
+  return null;
 }
 
 // #152 token_choice input -> "auto" | "user" | "reserve"; undefined = invalid. Friendly aliases accepted.
@@ -269,6 +309,11 @@ export function parseExtraTokens(v) {
 // Header x-mcp-tokens for the runner: "*" all, "-" none, else the names. No profile (profiles off) = all.
 export function extraTokensHeader(profile) {
   if (!profile) return "*";
+  // #155: a token allow-list names the extra tokens itself (main / reserve are not extra tokens).
+  if (Array.isArray(profile.token_access)) {
+    const l = profile.token_access.filter((x) => x !== "main" && x !== "reserve");
+    return l.length ? l.join(",") : "-";
+  }
   const e = profile.extra_tokens ?? "default";
   if (Array.isArray(e)) return e.length ? e.join(",") : "-";
   if (e === "all") return "*";
