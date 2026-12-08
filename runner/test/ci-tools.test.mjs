@@ -47,10 +47,12 @@ test("verdict: success / failure / failing / pending / no_checks; skipped+neutra
   assert.equal(verdict(normalise([run("a", "completed", "failure"), run("b", "completed", "success")])).state, "failure");
   assert.equal(verdict(normalise([run("a", "completed", "timed_out"), run("b", "in_progress", null)])).state, "failing");
   assert.equal(verdict(normalise([run("a", "queued", null)])).state, "pending");
-  assert.equal(verdict(normalise([run("a", "completed", "cancelled")])).state, "failure");
+  assert.equal(verdict(normalise([run("a", "completed", "cancelled")])).state, "cancelled", "cancelled is not a failure");
+  assert.equal(verdict(normalise([run("a", "completed", "cancelled"), run("b", "completed", "failure")])).state, "failure", "a real failure still wins");
+  assert.equal(verdict(normalise([run("a", "completed", "cancelled"), run("b", "queued", null)])).state, "pending", "cancelled does not end the wait early");
   const v = verdict(normalise([run("a", "completed", "success"), run("b", "completed", "skipped"), run("c", "in_progress", null), run("d", "completed", "failure")]));
-  assert.deepEqual(v.counts, { total: 4, success: 1, failure: 1, pending: 1, skipped: 1 });
-  assert.deepEqual(verdict(normalise([run("n", "completed", "neutral")])).counts, { total: 1, success: 0, failure: 0, pending: 0, skipped: 1 });
+  assert.deepEqual(v.counts, { total: 4, success: 1, failure: 1, cancelled: 0, pending: 1, skipped: 1 });
+  assert.deepEqual(verdict(normalise([run("n", "completed", "neutral")])).counts, { total: 1, success: 0, failure: 0, cancelled: 0, pending: 0, skipped: 1 });
 });
 
 test("triageLog strips ANSI colour codes from every kept line", () => {
@@ -388,4 +390,26 @@ test("search_job_log tool: reads the raw job log once, checks owner and job_id, 
   assert.equal(CI_TOOLS[1].name, "search_job_log");
   assert.equal(baseEffect("search_job_log"), "read");
   assert.ok(FAILURE_RE.test("--- FAIL: TestX (0.00s)"));
+});
+
+test("cancelled job (e.g. no macOS runner): state cancelled, listed apart, its log is never read", async () => {
+  const frames = [[run("mac", "completed", "cancelled", { id: 9 }), run("linux", "completed", "success", { id: 10 })]];
+  const r = rig({ frames, logFail: true });
+  const res = await r.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(res.state, "cancelled");
+  assert.equal(res.finished, true);
+  assert.equal(res.next, undefined);
+  assert.equal(res.counts.cancelled, 1);
+  assert.equal(res.counts.failure, 0);
+  assert.equal(res.failed, undefined);
+  assert.deepEqual(res.cancelled.map((c) => c.name), ["mac"]);
+  assert.match(res.cancelled_note, /not a test failure/);
+  assert.ok(!r.calls.some((u) => /\/actions\/jobs\//.test(u)), "no job or log fetch for a cancelled check");
+  // with a real failure as well: the failure gets its log, the cancelled one does not
+  const r2 = rig({ frames: [[run("mac", "completed", "cancelled", { id: 9 }), run("t", "completed", "failure", { id: 7 })]], logs: { 7: "Error: boom" } });
+  const res2 = await r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA });
+  assert.equal(res2.state, "failure");
+  assert.deepEqual(res2.failed.map((f) => f.name), ["t"]);
+  assert.deepEqual(res2.cancelled.map((c) => c.name), ["mac"]);
+  assert.ok(!r2.calls.some((u) => u.endsWith("/jobs/9/logs")));
 });

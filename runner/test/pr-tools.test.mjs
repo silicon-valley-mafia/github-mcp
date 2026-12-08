@@ -118,8 +118,10 @@ test("include checks: one summary with failed names", async () => {
   const r = rig({ prs: { 1: pr(1) }, runs, statuses: [{ context: "ci/x", state: "pending" }] });
   const p = (await r.call({ owner: O, repo: R, numbers: [1], include: ["checks"] })).pull_requests[0];
   assert.equal(p.checks.state, "failing");
-  assert.deepEqual(p.checks.failed, ["test", "e2e"]);
+  assert.deepEqual(p.checks.failed, ["test"], "a cancelled check is not a failure");
+  assert.deepEqual(p.checks.cancelled, ["e2e"]);
   assert.equal(p.checks.counts.total, 4);
+  assert.equal(p.checks.counts.cancelled, 1);
   assert.ok(r.calls.some((u) => u.includes(`/commits/${"1".repeat(40)}/check-runs`)));
 });
 

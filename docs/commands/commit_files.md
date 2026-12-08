@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.55.0 |
+| Source | this server - runner 0.55.1 |
 | How to call | listed directly (core) |
 | Permission class | write (with `dry_run: true`: read) (with `dry_run: true`: read) |
 

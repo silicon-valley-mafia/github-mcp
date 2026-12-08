@@ -27,7 +27,7 @@ export const CI_TOOLS = [
     description:
       "Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request " +
       "finish, then return one state: success / failure / failing (a check failed, others still running) / pending / " +
-      "no_checks, a count per state and each check " +
+      "cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check " +
       "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
       "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90; 0 = report now); if " +
       "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
@@ -100,15 +100,18 @@ export function normalise(runs = [], statuses = []) {
   return out;
 }
 
+// A cancelled check ran nothing to the end (GitHub found no runner, a newer push replaced the run, someone cancelled
+// it): counted apart; it never makes the state "failure" - the state is "cancelled" only when nothing else failed.
 export function verdict(checks) {
-  const n = { total: checks.length, success: 0, failure: 0, pending: 0, skipped: 0 };
+  const n = { total: checks.length, success: 0, failure: 0, cancelled: 0, pending: 0, skipped: 0 };
   for (const c of checks) {
     if (c.status !== "completed") n.pending++;
+    else if (c.conclusion === "cancelled") n.cancelled++;
     else if (FAILED.has(c.conclusion)) n.failure++;
     else if (c.conclusion === "skipped" || c.conclusion === "neutral") n.skipped++;
     else n.success++;
   }
-  const state = !n.total ? "no_checks" : n.failure ? (n.pending ? "failing" : "failure") : n.pending ? "pending" : "success";
+  const state = !n.total ? "no_checks" : n.failure ? (n.pending ? "failing" : "failure") : n.pending ? "pending" : n.cancelled ? "cancelled" : "success";
   return { state, counts: n };
 }
 
@@ -300,7 +303,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ({ checks, warnings } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
-          const done = v.state === "success" || v.state === "failure" || (failFast && v.state === "failing");
+          const done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
           const left = deadline - now();
           if (done || left <= 0) break;
           const nap = Math.min(poll * 1000, left);
@@ -308,8 +311,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         }
         const waited = now() - t0;
         waitedMs += waited;
-        const failed = checks.filter((c) => c.status === "completed" && FAILED.has(c.conclusion));
-        const finished = v.state === "success" || v.state === "failure";
+        const failed = checks.filter((c) => c.status === "completed" && c.conclusion !== "cancelled" && FAILED.has(c.conclusion));
+        const cancelled = checks.filter((c) => c.status === "completed" && c.conclusion === "cancelled");
+        const finished = v.state === "success" || v.state === "failure" || v.state === "cancelled";
         const res = {
           state: v.state, finished, sha: target.sha,
           ...(target.pull_number ? { pull_number: target.pull_number, pr_state: target.pr_state, head_ref: target.head_ref } : {}),
@@ -320,6 +324,10 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ...(warnings.length ? { warnings } : {}),
         };
         if (failed.length) res.failed = await failureLogs(a, failed, logLines, maxJobs);
+        if (cancelled.length) {
+          res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
+          res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result.";
+        }
         if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
