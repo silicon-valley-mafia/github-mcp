@@ -19,6 +19,14 @@ import { tokenChoice, noteExtraTokenUsed } from "./call-context.mjs";
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 
+// #153: which installation-token format GitHub handed out (never the token itself): "stateless" = ghs_<APPID>_<JWT>
+// (two dots, ~520 characters, the default since 2026-10-02), "classic" = the old 40-character opaque form.
+export function tokenFormat(t) {
+  if (typeof t !== "string" || !t) return null;
+  const dots = (t.match(/\./g) || []).length;
+  return { kind: dots === 2 ? "stateless" : dots === 0 ? "classic" : "unknown", length: t.length };
+}
+
 export function appJwt(appId, privateKeyPem, nowSec = Math.floor(Date.now() / 1000)) {
   const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   // iat 60 s in the past (clock drift), exp 9 min ahead (GitHub allows at most 10).
@@ -323,7 +331,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         sources: sources.map((s) => ({ name: s.name, kind: s.kind, enabled: s.enabled, reason: s.reason, account: s.login,
           remaining: s.remaining, limit: s.limit, reset_at: s.resetAt ? new Date(s.resetAt).toISOString() : null,
           exhausted_until: s.exhaustedUntil > t ? new Date(s.exhaustedUntil).toISOString() : null,
-          ...(s.kind === "app" ? { token_expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null } : (ex(s) || {})) })),
+          ...(s.kind === "app" ? { token_expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null, token_format: tokenFormat(s.token) } : (ex(s) || {})) })),
       };
     },
   };
