@@ -36,6 +36,8 @@ globalThis.fetch = async (url, init) => {
   if (u.startsWith("http://localhost")) return realFetch(url, init);
   if (u.includes("/actions/workflows/") && u.includes("/runs")) return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
   const auth = String((init && init.headers && (init.headers.authorization || init.headers.Authorization)) || "");
+  // #154: the repository list behind the pick-or-type choices.
+  if (u.startsWith("https://api.github.com/user/repos")) return new Response(JSON.stringify([{ full_name: "me/site" }, { full_name: "me/other" }]), { status: 200 });
   if (u === "https://api.github.com/user") return new Response(JSON.stringify({ login: auth.endsWith(" pat") ? "owner" : "friend" }),
     { status: 200, headers: { "github-authentication-token-expiration": "2027-01-31 00:00:00 UTC" } });
   // Repo variables (runner settings, listed tools): a tiny in-memory store with GitHub's status codes.
@@ -118,6 +120,34 @@ try {
   step("side panel opens with its groups", ["Preset", "Access", "Limits", "Tools", "Lifetime", "Test a call", "Earlier versions"].every((l) => legends.includes(l)), legends.join(" | "));
   step("seeded key starts at full", (await P('[data-k="tier"]').inputValue()) === "full");
   step("no earlier versions yet", (await P("ol.hv li").count()) === 0);
+
+  // #154 pick-or-type list fields: choose from clickable choices or type; the text box stays what is saved.
+  const PK = (k, sel = "") => P(`.pk[data-for="${k}"] ${sel}`);
+  step("a picker under every list field", (await P(".pk").count()) === 8, String(await P(".pk").count()));
+  await PK("repos", "[data-pko]").click();
+  step("repo choices load from GitHub", await until(async () => (await PK("repos", '[data-pkv="me/site"]').count()) === 1));
+  step("account wildcard offered first", (await PK("repos", "[data-pkv]").first().getAttribute("data-pkv")) === "me/*");
+  await PK("repos", '[data-pkv="me/site"]').click();
+  step("picking fills the text box", (await P('[data-k="repos"]').inputValue()) === "me/site", await P('[data-k="repos"]').inputValue());
+  step("picked value shows as a chip, choice highlighted", (await PK("repos", ".chip").count()) === 1 && (await PK("repos", '[data-pkv="me/site"].on').count()) === 1);
+  await PK("repos", "[data-pq]").fill("oth");
+  step("filter narrows the choices", await until(async () => (await PK("repos", "[data-pkv]").count()) === 1));
+  await P('[data-k="repos"]').fill("me/site, typed/repo");
+  step("typing updates the chips", await until(async () => (await PK("repos", ".chip").count()) === 2));
+  await PK("repos", '[data-pkx="typed/repo"]').click();
+  step("x removes it from the text", (await P('[data-k="repos"]').inputValue()) === "me/site", await P('[data-k="repos"]').inputValue());
+  await PK("workflow_writes", "[data-pko]").click();
+  await PK("workflow_writes", '[data-pkv="!me/site"]').waitFor({ timeout: 5000 });
+  await PK("workflow_writes", '[data-pkv="on"]').click();
+  await PK("workflow_writes", '[data-pkv="!me/site"]').click();
+  step("workflows: an exclusion replaces on", (await P('[data-k="workflow_writes"]').inputValue()) === "!me/site", await P('[data-k="workflow_writes"]').inputValue());
+  await PK("workflow_writes", '[data-pkv="on"]').click();
+  step("workflows: on stands alone", (await P('[data-k="workflow_writes"]').inputValue()) === "on");
+  await shot("01b-picker");
+  // back to the saved values, so the steps below start from the same form
+  await P('[data-k="repos"]').fill("");
+  await P('[data-k="workflow_writes"]').fill("off");
+  step("chips follow the restored text", (await PK("repos", ".chip").count()) === 0 && (await PK("workflow_writes", ".chip").count()) === 1);
 
   // Test a call on the saved values: full may delete.
   await P("[data-tt]").fill("delete_file"); await P("[data-tr]").fill("me/repo"); await P("[data-tb]").fill("main"); await P("[data-tp]").fill("a.txt");
