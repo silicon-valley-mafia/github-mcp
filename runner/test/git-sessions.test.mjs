@@ -10,11 +10,11 @@ const ENV = { ALLOWED_OWNERS: "me", PATH: process.env.PATH };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "gs-"));
 
 // ---------- pure checks (run everywhere) ----------
-test("tool schemas: six tools, push needs owner/repo/branch", () => {
+test("tool schemas: six tools, push needs owner/repo (branch defaults to the session's)", () => {
   assert.deepEqual(GIT_TOOLS.map((t) => t.name), ["git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer"]);
   assert.deepEqual(GIT_TOOLS[5].inputSchema.required, ["source_repo", "source_branch", "owner", "repo"]);
   assert.ok(GIT_TOOLS[0].inputSchema.properties.extra_sources);
-  assert.deepEqual(GIT_TOOLS[3].inputSchema.required, ["session_id", "owner", "repo", "branch"]);
+  assert.deepEqual(GIT_TOOLS[3].inputSchema.required, ["session_id", "owner", "repo"]);
   assert.ok(!RUN_ALLOWED.has("push") && !RUN_ALLOWED.has("config") && !RUN_ALLOWED.has("remote") && !RUN_ALLOWED.has("submodule"));
 });
 
@@ -95,6 +95,26 @@ test("token is scrubbed from git output", async () => {
   const e = await g.tools.git_session_open({ owner: "me", repo: "r" }).catch((x) => x);
   assert.match(e.message, /clone failed/);
   assert.ok(!e.message.includes("SECRETTOKEN") && !e.message.includes(Buffer.from("x-access-token:ghp_SECRETTOKEN123").toString("base64")));
+  g.closeAll();
+});
+
+test("push: missing owner/repo named clearly; omitted branch = the session's branch; detached HEAD refused", async () => {
+  const log = [];
+  let detached = false;
+  const base = fakeExec(log);
+  const exec = async (args, opts) => {
+    if (args.includes("symbolic-ref")) { log.push({ args }); return detached ? { code: 1, stdout: "", stderr: "" } : { code: 0, stdout: "feature/x\n", stderr: "" }; }
+    return base(args, opts);
+  };
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root: tmp(), exec });
+  const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  await assert.rejects(g.tools.git_push({ session_id }), /give owner and repo too \(this session is owner "me", repo "r"\)/);
+  await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "" }), /bad branch/);
+  await g.tools.git_push({ session_id, owner: "me", repo: "r" }).catch(() => {});
+  assert.ok(log.some((c) => c.args.includes("symbolic-ref")), "asked git for the current branch");
+  assert.ok(log.some((c) => c.args.includes("+refs/heads/feature/x:refs/remotes/origin/feature/x")), "fetched the session's branch");
+  detached = true;
+  await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r" }), /detached HEAD/);
   g.closeAll();
 });
 

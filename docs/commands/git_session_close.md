@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.2 |
+| Source | this server - runner 0.56.3 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 

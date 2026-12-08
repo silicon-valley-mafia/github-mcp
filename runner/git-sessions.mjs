@@ -78,13 +78,13 @@ export const GIT_TOOLS = [
       session_id: { type: "string" },
       args: { type: "array", minItems: 1, maxItems: 200, items: { type: "string" } },
     }, required: ["session_id", "args"], additionalProperties: false } },
-  { name: "git_push", description: "Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused unless the connection may write workflows (admin page). Git LFS objects are uploaded first.",
+  { name: "git_push", description: "Push a session's current HEAD to a branch on GitHub (and optional tags). owner / repo must be the session's repository; branch defaults to the branch checked out in the session. Normal pushes only; force_with_lease rewrites history and needs full access plus the server variable GIT_FORCE_PUSH=on. Commits touching .github/workflows are refused unless the connection may write workflows (admin page). Git LFS objects are uploaded first.",
     inputSchema: { type: "object", properties: {
       session_id: { type: "string" }, owner: { type: "string" }, repo: { type: "string" },
-      branch: { type: "string", description: "Target branch (created if missing)" },
+      branch: { type: "string", description: "Target branch (created if missing); default: the session's checked-out branch" },
       tags: { type: "array", maxItems: 50, items: { type: "string" }, description: "Tags to push as well" },
       force_with_lease: { type: "boolean", description: "Rewrite the branch, only if it is still where this session last saw it" },
-    }, required: ["session_id", "owner", "repo", "branch"], additionalProperties: false } },
+    }, required: ["session_id", "owner", "repo"], additionalProperties: false } },
   { name: "git_session_close", description: "Delete a git session's workspace (unpushed work is lost).",
     inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"], additionalProperties: false } },
   { name: "git_branch_transfer", description: "Copy or move a whole branch from one repository to another (or to another branch name) in ONE call. mode \"history\" (default) pushes the source commits unchanged (same SHAs, authors, dates, executable bits, merges); mode \"snapshot\" adds ONE commit whose files are exactly the source tip (on top of the target branch if it exists). Git LFS files are carried over. delete_source:true turns the copy into a move: the source branch is deleted only after the target is verified, never the source's default branch. Never rewrites the target: a target branch with commits the source lacks is refused in history mode. Commits that change .github/workflows are refused.",
@@ -382,11 +382,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
 
   async function git_push(a = {}) {
     const s = get(a.session_id);
-    if (String(a.owner || "").toLowerCase() !== s.owner.toLowerCase() || String(a.repo || "").toLowerCase() !== s.repo.toLowerCase()) {
+    // owner / repo stay required: the Worker checks repository-scoped access from them before the call arrives.
+    if (!a.owner || !a.repo) refuse(`git_push: give owner and repo too (this session is owner "${s.owner}", repo "${s.repo}")`);
+    if (String(a.owner).toLowerCase() !== s.owner.toLowerCase() || String(a.repo).toLowerCase() !== s.repo.toLowerCase()) {
       refuse(`git_push: this session is ${s.owner}/${s.repo}, not ${a.owner}/${a.repo}`);
     }
-    const branch = String(a.branch || "");
-    if (badBranch(branch)) refuse("git_push: bad branch name");
+    // branch defaults to the branch checked out in the session (refused on a detached HEAD).
+    let branch = String(a.branch ?? "");
+    if (a.branch === undefined || a.branch === null) {
+      const cur = await git(s, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+      branch = cur.code === 0 ? cur.stdout.trim() : "";
+      if (!branch) refuse("git_push: no branch given and the session is not on a branch (detached HEAD); pass branch");
+    }
+    if (badBranch(branch)) refuse(`git_push: bad branch name "${branch.slice(0, 100)}"`);
     const tags = a.tags === undefined ? [] : a.tags;
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
