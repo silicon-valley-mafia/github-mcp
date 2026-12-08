@@ -44,7 +44,9 @@ export function addEvent(r, e) {
   if (!/^\d\d$/.test(hour)) return r;
   r.events++;
   const tool = e.tool === "(internal)" ? `(internal:${e.area || "other"})` : e.tool;
-  const key = `${tool}|${e.conn || "-"}|${sourceKey(e)}`;
+  // #171: e2e calls (test:1) are kept apart as connection "test:<id>" so the page can leave them out.
+  const isTest = e.test === "1" || e.test === 1 || e.test === true;
+  const key = `${tool}|${isTest ? "test:" : ""}${e.conn || "-"}|${sourceKey(e)}`;
   const h = (r.hours[hour] ||= {});
   const c = (h[key] ||= newCell());
   const refused = !OK_DECISIONS.has(e.decision);
@@ -63,12 +65,12 @@ export function addEvent(r, e) {
       if (name && Number.isFinite(v)) r.sources[name.trim()] = (r.sources[name.trim()] || 0) + v;
     }
   } else if (Number.isFinite(e.gh)) r.sources[sourceKey(e)] = (r.sources[sourceKey(e)] || 0) + e.gh;
-  if (e.repo) {
+  if (e.repo && !isTest) {
     const rp = (r.repos[e.repo] ||= { calls: 0, writes: 0 });
     rp.calls++;
     if (isWrite && !refused && e.outcome !== "error") rp.writes++;
   }
-  if (Number.isFinite(e.ms) && e.tool !== "(internal)") {
+  if (Number.isFinite(e.ms) && e.tool !== "(internal)" && !isTest) {
     r.slowest.push({ tool: e.tool, repo: e.repo || null, ms: e.ms, at: e.at });
     r.slowest.sort((a, b) => b.ms - a.ms || (a.at < b.at ? -1 : 1));
     if (r.slowest.length > SLOWEST_MAX) r.slowest.length = SLOWEST_MAX;
@@ -157,8 +159,11 @@ function rowsOf(map, keyName) {
 // rollups = [{day, rollup|null}] (newest first or any order). One view for the page: totals, per tool / connection /
 // source (with p50 / p95 from the buckets), GitHub requests per source, top repos, a time series (hourly for one day,
 // daily otherwise) and the slowest calls. Internal lines ("(internal:area)") count in by_source and series only.
-export function summarise(rollups) {
+// tests (#171): false (default) leaves out the e2e calls (connection "test:<id>"); their count is in test_calls.
+// gh_by_source always includes them: their GitHub requests did use the quota.
+export function summarise(rollups, { tests = false } = {}) {
   const tools = {}, conns = {}, srcs = {};
+  const testCalls = { calls: 0, errors: 0, included: !!tests };
   const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
   const ghBySource = {}, repos = {}, series = [], days = [], missing = [];
   let slowest = [];
@@ -173,8 +178,9 @@ export function summarise(rollups) {
         const [tool, conn, src] = key.split("|");
         const internal = tool.startsWith("(internal");
         const blank = () => ({ calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) });
-        addCell((srcs[internal ? `${src} ${tool}` : src] ||= blank()), c);
-        if (internal) { point.internal_gh += c.gh || 0; continue; }
+        if (internal) { addCell((srcs[`${src} ${tool}`] ||= blank()), c); point.internal_gh += c.gh || 0; continue; }
+        if (conn.startsWith("test:")) { testCalls.calls += c.calls; testCalls.errors += c.errors; if (!tests) continue; }
+        addCell((srcs[src] ||= blank()), c);
         addCell((tools[tool] ||= blank()), c);
         addCell((conns[conn] ||= blank()), c);
         addCell(totals, c);
@@ -189,7 +195,7 @@ export function summarise(rollups) {
     slowest = [...slowest, ...(rollup.slowest || [])].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MAX);
   }
   return {
-    days, missing,
+    days, missing, test_calls: testCalls,
     totals: { calls: totals.calls, errors: totals.errors, refused: totals.refused, writes: totals.writes, gh: totals.gh,
       avg_ms: totals.timed ? Math.round(totals.ms / totals.timed) : null, p50: percentileLabel(totals.msb, 0.5), p95: percentileLabel(totals.msb, 0.95) },
     by_tool: rowsOf(tools, "tool"), by_conn: rowsOf(conns, "conn"), by_source: rowsOf(srcs, "source"),
@@ -234,9 +240,10 @@ export function withUsage(httpHandler, reader, keyOk) {
     if ((p.replace(/\/+$/, "") || "/") !== "/usage" || req.method !== "GET") return httpHandler(req, res);
     if (!keyOk(req)) { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"unauthorized"}'); return; }
     if (!reader) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ enabled: false, reason: "audit log or USAGE_ROLLUP is off" })); return; }
-    const days = new URLSearchParams(q).get("days") || "1";
+    const sp = new URLSearchParams(q);
+    const days = sp.get("days") || "1";
     try {
-      const view = summarise(await reader.days(days));
+      const view = summarise(await reader.days(days), { tests: sp.get("tests") === "1" });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ enabled: true, ...view }));
     } catch (e) {

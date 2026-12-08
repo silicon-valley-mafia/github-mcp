@@ -96,3 +96,19 @@ test("auditEvent takes the first path of commit_files-style calls and clips long
   assert.equal(e.path, "p/1.txt");
   assert.equal(e.branch.length, 120);
 });
+
+test("#171: x-mcp-test: 1 labels the audit event test:1; without it no label", async () => {
+  calls = []; auditStatus = 200;
+  const env = setup();
+  const r = await worker.fetch(new Request("https://x.workers.dev/mcp", {
+    method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + KEY, "x-mcp-test": "1" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_me", arguments: {} } }),
+  }), env, ctx);
+  await Promise.all(waits.splice(0)); await r.text();
+  let evs = decode(calls.find((c) => c.url === `${TUNNEL}/mcp`).headers["x-audit"]);
+  assert.equal(evs.at(-1).test, "1");
+  calls = [];
+  await rpc(env, KEY, "get_me", {});
+  evs = decode(calls.find((c) => c.url === `${TUNNEL}/mcp`).headers["x-audit"]);
+  assert.equal(evs.at(-1).test, undefined);
+});

@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.28.0";
+export const VERSION = "0.28.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -431,6 +431,9 @@ async function handleMcp(request, env, ctx) {
   let bodyOut = bodyText;
   let unwrapped = false; // github / github_call: re-encoded only for a runner that can't unwrap itself (see forward below)
   const protocol = request.headers.get("mcp-protocol-version");
+  // #171: the e2e scripts send "x-mcp-test: 1"; their audit lines get test:1 so the usage page can leave their deliberate
+  // failures out. Only a label: the call itself is checked and run exactly like any other.
+  const isTest = request.headers.get("x-mcp-test") === "1";
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
   if (id === null) return rpcError(null, -32600, "Invalid Request: id must not be null", 400);
@@ -533,7 +536,9 @@ async function handleMcp(request, env, ctx) {
     workflowsOk = !!(verdict.ok && verdict.workflows);
     const refuse = (code) => {
       if (!auditOn(env)) return;
-      queueAudit(auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code));
+      const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
+      if (isTest) rev.test = "1";
+      queueAudit(rev);
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
     if (!verdict.ok) refuse(verdict.code);
@@ -591,6 +596,7 @@ async function handleMcp(request, env, ctx) {
     const cid = conn ? conn.id : await keyId(clientKey);
     const ev = auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off");
     if (held && held.open) ev.lock = "open";
+    if (isTest) ev.test = "1";
     sent = [...auditQueue, ev];
     auditQueue = [];
     auditExtra = { "x-audit": auditHeader(sent) };
@@ -786,12 +792,12 @@ export async function runnerLive(env) {
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
 }
 // #160 part 3: the usage rollups, served by the registered runner (it knows the log repo). Never wakes one.
-export async function runnerUsage(env, days) {
+export async function runnerUsage(env, days, tests = false) {
   const runner = await getRunner(env);
   if (!runner) return { error: "runner asleep: the usage page reads through the runner (call wake_runner or wait for the next call)" };
   try {
     const n = Math.min(31, Math.max(1, Math.round(Number(days)) || 1));
-    const r = await runnerFetch(env, runner, `/usage?days=${n}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
+    const r = await runnerFetch(env, runner, `/usage?days=${n}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
     if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }
     return await r.json();

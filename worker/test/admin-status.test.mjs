@@ -92,6 +92,9 @@ test("usage (#160 part 3): needs a session; asleep / old runner explained; days 
   ({ d } = await call(env, "/admin/api/usage?days=500", { method: "GET", cookie }));
   assert.equal(d.totals.calls, 3);
   assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=31"), "clamped to 31");
+  calls = [];
+  await call(env, "/admin/api/usage?days=2&tests=1", { method: "GET", cookie });
+  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=2&tests=1"), "#171 tests flag passed on");
   assert.equal(dispatches().length, 0);
   assert.ok(!JSON.stringify(d).includes(TUNNEL));
   usageReply = { http: 500, error: "x" };

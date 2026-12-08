@@ -85,7 +85,7 @@ test("open: owner checks, token only in env (never argv), session limit, unknown
   await assert.rejects(g.tools.git_session_open({ owner: "me", repo: "r2" }), /limit GIT_MAX_SESSIONS/);
   await assert.rejects(g.tools.git_run({ session_id: "nope", args: ["status"] }), /not found/);
   await g.tools.git_session_close({ session_id: s.session_id });
-  await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /not found/);
+  await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
   g.closeAll();
 });
 
@@ -351,4 +351,26 @@ test("real git: session with extra_sources fetches another repository and pushes
   r = await g.tools.git_run({ session_id, args: ["checkout", "-b", "wfx", "src1/wf"] }); assert.equal(r.exit_code, 0, r.stderr);
   await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "t", branch: "wfx" }), /workflow files are off limits/);
   g.closeAll();
+});
+
+test("#172: session ids carry the runner tag; gone sessions say why; closing a gone session is not an error", async () => {
+  const log = [];
+  const env = { ...ENV, GITHUB_RUN_ID: "48003269207" };
+  const g = makeGitSessions({ token: "t", env, root: tmp(), exec: fakeExec(log) });
+  const s = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  const tag = ((48003269207 * 31) % 65536).toString(16).padStart(4, "0");
+  assert.equal(s.session_id.slice(0, 4), tag);
+  assert.match(s.session_id, /^[0-9a-f]{24}$/);
+  assert.deepEqual(await g.tools.git_session_close({ session_id: s.session_id }), { closed: true, session_id: s.session_id });
+  const again = await g.tools.git_session_close({ session_id: s.session_id });
+  assert.equal(again.already_gone, true); assert.match(again.note, /already closed/);
+  await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
+  const other = (tag === "0000" ? "0001" : "0000") + "a".repeat(20);
+  await assert.rejects(g.tools.git_run({ session_id: other, args: ["status"] }), /was opened on an earlier runner/);
+  assert.match((await g.tools.git_session_close({ session_id: other })).note, /was opened on an earlier runner/);
+  await assert.rejects(g.tools.git_session_close({}), /session_id is required/);
+  const r2 = makeGitSessions({ token: "t", env: { ...env, RUNNER_RESTARTS: "1" }, root: tmp(), exec: fakeExec([]) });
+  const s2 = await r2.tools.git_session_open({ owner: "me", repo: "r" });
+  assert.notEqual(s2.session_id.slice(0, 4), tag, "a planned restart is a different runner");
+  g.closeAll?.(); r2.closeAll?.();
 });

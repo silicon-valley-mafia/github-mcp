@@ -14,7 +14,7 @@ const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok, detail
 const b64u = (b) => Buffer.from(b).toString("base64url");
 const form = (o) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(o).toString(), redirect: "manual" });
 const rpc = (token, method, params, id = 1) => fetch(`${W}/mcp`, { method: "POST",
-  headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}` },
+  headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}`, "x-mcp-test": "1" },
   body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
 async function rpcJson(r) {
   const t = await r.text();
