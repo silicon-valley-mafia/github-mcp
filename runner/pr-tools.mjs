@@ -111,7 +111,9 @@ export function makePrTools({ gh }) {
       else {
         const checks = normalise(runs, statuses);
         const v = verdict(checks);
-        item.checks = { state: v.state, counts: v.counts, failed: checks.filter((c) => c.status === "completed" && ["failure", "timed_out", "cancelled", "action_required", "startup_failure"].includes(c.conclusion)).map((c) => c.name).slice(0, 20) };
+        item.checks = { state: v.state, counts: v.counts, failed: checks.filter((c) => c.status === "completed" && ["failure", "timed_out", "action_required", "startup_failure"].includes(c.conclusion)).map((c) => c.name).slice(0, 20) };
+        const cancelled = checks.filter((c) => c.status === "completed" && c.conclusion === "cancelled").map((c) => c.name).slice(0, 20);
+        if (cancelled.length) item.checks.cancelled = cancelled; // no result (e.g. no runner), not a failure
         if (warn.length) item.checks.warnings = warn;
       }
     }
