@@ -23,6 +23,13 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
     if (c.audit === false) add("info", "AUDIT=off: tool calls are not written to the audit log");
     if (c.admin_password === false) add("warn", "secret ADMIN_MASTER_PASSWORD is not set: login rests on the one-time passcode alone");
   }
+  // #162 step 1: the runner's repository size watch (GitHub advises ~1 GB per repository).
+  for (const r of (live && live.storage && live.storage.repos) || []) {
+    const what = `${r.repo} (${(r.roles || []).join(", ") || "log"})`;
+    if (r.level === "full") add("warn", `${what} is ${r.size_mb} MB - at or past the ${live.storage.full_mb} MB rollover point: plan the next repository now (TODO #162)`);
+    else if (r.level === "warn") add("warn", `${what} is ${r.size_mb} MB of ${live.storage.full_mb} MB (warning from ${live.storage.warn_mb} MB): rollover coming (TODO #162)`);
+    else if (r.error) add("info", `size check of ${what} failed: ${r.error}`);
+  }
   if (live && live.error) add("warn", `a runner is registered but did not answer its status check (${live.error}); a hand-over or the next wake replaces it`);
   for (const t of (extra && extra.tokens) || []) {
     const e = Date.parse(t.expires);
