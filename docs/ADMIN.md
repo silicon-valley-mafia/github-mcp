@@ -112,6 +112,12 @@ USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
    the runner one GitHub request on the audit-log token.
 3. **Download CSV (per tool)** saves the per-tool table of what is shown.
 
+**Test calls** (runner 0.54.1 / Worker 0.28.1): the e2e test workflows send the header `x-mcp-test: 1` and make
+deliberate failing calls (a missing workflow, a wrong delete confirmation, ...). Their audit lines get `test:1` and the
+page leaves them out unless **include test calls** is ticked; the status line says how many were left out. Their
+GitHub requests still count in "GitHub requests by token source" (they did use the quota). The header is only a label:
+the call is checked and run like any other.
+
 What you see:
 
 | part | meaning |
