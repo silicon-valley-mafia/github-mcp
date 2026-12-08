@@ -22,7 +22,7 @@ The page is **off by default**. While it is off, `/admin` answers 404 like a mis
 
 | Do | How |
 |---|---|
-| Turn on | Actions → **"admin: turn admin page ON"** → Run workflow. The workflow writes the one-time passcode to `admin/PASSCODE.md` in your private config repo, never into the public run log. Then open `<worker address>/admin`. |
+| Turn on | Actions → **"admin: turn admin page ON"** → Run workflow. The workflow writes the admin page link and the one-time passcode to `admin/PASSCODE.md` in your private config repo, never into the public run log. Open the link from that file. |
 | Turn off | Actions → **"admin: turn admin page OFF"**. Sessions end and the passcode file is deleted. Every setting you made stays. |
 | Turn off automatically | Use the [Auto-off timer](#auto-off-timer) on the page. |
 
