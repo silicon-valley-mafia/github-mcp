@@ -38,7 +38,7 @@ export function contextFromHeaders(headers = {}) {
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
 export function withCallContext(handler) {
-  return (req, res) => als.run(contextFromHeaders(req.headers || {}), () => handler(req, res));
+  return (req, res) => als.run({ ...contextFromHeaders(req.headers || {}), requests: {} }, () => handler(req, res));
 }
 
 // For tests and direct calls.
@@ -52,6 +52,7 @@ export function runWithContext(ctx, fn) {
 export function runInternal(area, fn, { inherit = true } = {}) {
   const base = inherit ? als.getStore() : null;
   if (base && !base.usedTokens) base.usedTokens = []; // shared array: tokens used inside still reach the call's audit line
+  if (base && !base.requests) base.requests = {}; // #160: shared too, so their GitHub requests count for the call
   return als.run({ workflows: false, tokens: null, tokenChoice: "auto", access: ALL_ACCESS, ...(base || {}), internal: area }, fn);
 }
 // A gh(method, path, ...) client whose every call runs as internal `area` (idempotent: wrapping twice is harmless).
@@ -76,6 +77,41 @@ export function noteExtraTokenUsed(name) {
 export function extraTokensUsed() {
   const s = als.getStore();
   return s && Array.isArray(s.usedTokens) ? [...s.usedTokens] : [];
+}
+
+// #160 (usage page): GitHub requests by token source name ("primary", "app", an extra token's name; "<name>/mcp" =
+// one call to the hosted official server, whose own API calls are not visible here). Inside a tool call they count
+// for that call (its audit line gets src + gh). Work outside any call (audit flush, background) counts per internal
+// area until the audit log takes it (takeInternalRequests). Names only, never tokens.
+const internalTally = new Map(); // "<area>\u0000<source>" -> count
+const INTERNAL_TALLY_MAX = 500;
+export function noteRequest(name) {
+  if (!name) return;
+  const s = als.getStore();
+  if (s && s.requests) { s.requests[name] = (s.requests[name] || 0) + 1; return; }
+  const k = `${(s && s.internal) || "other"}\u0000${name}`;
+  if (!internalTally.has(k) && internalTally.size >= INTERNAL_TALLY_MAX) return;
+  internalTally.set(k, (internalTally.get(k) || 0) + 1);
+}
+export function callRequests() {
+  const s = als.getStore();
+  return s && s.requests ? { ...s.requests } : {};
+}
+// "primary=3,app=1" (sorted by name) and the total.
+export function requestSummary(r) {
+  const e = Object.entries(r || {}).filter(([, n]) => n > 0).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return { src: e.map(([k, n]) => `${k}=${n}`).join(","), gh: e.reduce((t, [, n]) => t + n, 0) };
+}
+// Returns and clears the outside-a-call tally: [{ area, requests: { source: n } }].
+export function takeInternalRequests() {
+  const by = new Map();
+  for (const [k, n] of internalTally) {
+    const [area, src] = k.split("\u0000");
+    if (!by.has(area)) by.set(area, {});
+    by.get(area)[src] = n;
+  }
+  internalTally.clear();
+  return [...by].map(([area, requests]) => ({ area, requests }));
 }
 
 // Extra tokens this call may use: "*" (all), [names], or null (no context / no Worker header).
