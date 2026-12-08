@@ -4,11 +4,16 @@
 // through the owner's clicks: log in, open a row, preset, save, earlier versions + Load, the big red warning,
 // Test a call (saved and unsaved values), the edit-conflict guard, emergency stop/resume, self-check table, extra
 // tokens (add / prefer / duplicate / remove), tools listed directly, runner settings, auto-off timer, log out (#143).
-// Any page error or console error fails the run. SERVE_ONLY=1 checks the server + login API without a browser.
+// Any page error or console error fails the run. WORKER_MODULE=<file> runs it against a bundled Worker. SERVE_ONLY=1 checks the server + login API without a browser.
 import http from "node:http";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
-import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+import { pathToFileURL } from "node:url";
+// WORKER_MODULE=<bundle.mjs>: test the Worker as deployed (esbuild bundle with keepNames, see admin-browser.yml);
+// default: the source. 2026-12-08 the source passed while the bundled page failed ("__name is not defined").
+const W = await import(process.env.WORKER_MODULE ? pathToFileURL(process.env.WORKER_MODULE).href : "../src/index.js");
+const worker = W.default, { _resetMemory, _resetSettings } = W;
+console.log("worker module: " + (process.env.WORKER_MODULE || "source"));
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
 
