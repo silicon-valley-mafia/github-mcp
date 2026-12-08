@@ -15,6 +15,7 @@ const EXPLICIT = {
   download_folder: "read", // save_to is upgraded to write by effectOf()
   server_info: "read", wake_runner: "read",
   wait_for_checks: "read", // waits for CI + reads failed-job logs (runner/ci-tools.mjs)
+  search_job_log: "read", // greps one whole job log (runner/ci-tools.mjs)
   read_pull_requests: "read", // many PRs in one call (runner/pr-tools.mjs)
   repo_overview: "read", // repository overview in one call (runner/overview-tools.mjs)
   upload_release_asset: "write", // overwrite:true is upgraded to destructive by effectOf()

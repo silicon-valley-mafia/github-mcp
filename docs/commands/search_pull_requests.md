@@ -62,4 +62,4 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Related
 
-[`search_code`](search_code.md), [`search_commits`](search_commits.md), [`search_issues`](search_issues.md), [`search_orgs`](search_orgs.md), [`search_repositories`](search_repositories.md), [`search_users`](search_users.md), [`semantic_issue_similarity_search`](semantic_issue_similarity_search.md)
+[`search_code`](search_code.md), [`search_commits`](search_commits.md), [`search_issues`](search_issues.md), [`search_job_log`](search_job_log.md), [`search_orgs`](search_orgs.md), [`search_repositories`](search_repositories.md), [`search_users`](search_users.md), [`semantic_issue_similarity_search`](semantic_issue_similarity_search.md)

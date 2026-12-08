@@ -15,7 +15,7 @@
 // backslash, so replacing them keeps the JSON valid.
 
 export const REDACT_MODES = ["logs", "on", "off"];
-export const LOG_TOOLS = new Set(["get_job_logs", "wait_for_checks", "gh_run"]);
+export const LOG_TOOLS = new Set(["get_job_logs", "wait_for_checks", "search_job_log", "gh_run"]);
 export const EXACT_TOOLS = new Set(["read_file_any_size", "read_blob", "read_file_padded", "download_folder", "get_file_contents",
   "upload_chunk", "write_binary", "commit_files", "concat_parts", "copy_path", "patch_text", "append_text", "git_session_write"]);
 const SECRET_ENV = ["MCP_GH_PAT", "RESERVE_PAT", "MCP_GH_PAT_B", "RUNNER_KEY", "AUDIT_LOG_TOKEN", "CONFIG_TOKEN",

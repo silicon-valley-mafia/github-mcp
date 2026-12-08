@@ -295,3 +295,97 @@ test("triageLog on a real-shaped log: only failure lines, deduplicated; tail end
   assert.equal(t3.error_lines.length, 5);
   assert.deepEqual(t3.tail, []);
 });
+
+// ---- 2026-12-08: Go failures + search_job_log ----
+import { searchLog, FAILURE_RE } from "../ci-tools.mjs";
+
+// Shaped like TDrive PR #2 run 48062138466 job 147462679743: passing tests log expected "... failed: Error: x" lines,
+// the one real failure is a Go "--- FAIL" with its _test.go assertion line, followed by the package FAIL lines.
+const goLog = [
+  "2026-12-08T12:44:40.0000000Z ##[group]Run go test ./...",
+  ...Array.from({ length: 25 }, (_, i) => `2026-12-08T12:44:41.0000000Z OpenMedia failed: Error: expected case ${i}`),
+  "2026-12-08T12:44:45.0000000Z --- FAIL: TestMemoryLimitAppliedAtStartup (0.01s)",
+  "2026-12-08T12:44:45.0000000Z     startup_test.go:88: limit = 0, want 805306368",
+  ...Array.from({ length: 5 }, (_, i) => `2026-12-08T12:44:46.0000000Z time=x level=DEBUG msg="noise ${i}"`),
+  "2026-12-08T12:44:47.0000000Z FAIL",
+  "2026-12-08T12:44:47.0000000Z FAIL\tTDrive/internal/app\t7.194s",
+  "2026-12-08T12:44:47.0000000Z ok  \tTDrive/cmd/tdrive\t0.008s",
+  "2026-12-08T12:44:59.0000000Z ##[error]Process completed with exit code 1.",
+].join("\n");
+
+test("triageLog: a Go --- FAIL and its _test.go line survive 25 noisy Error: lines AFTER them (strong lines kept first)", () => {
+  // later tests of the same package keep logging expected errors after the failure (as in the real job)
+  const lines = goLog.split("\n");
+  const at = lines.findIndex((l) => l.includes("startup_test.go:88"));
+  const noisyAfter = [...lines.slice(0, at + 1), ...Array.from({ length: 25 }, (_, i) => `2026-12-08T12:44:46.0000000Z SyncChannel: Error: later case ${i}`), ...lines.slice(at + 1)].join("\n");
+  const t = triageLog(noisyAfter, 0);
+  assert.ok(t.error_lines.includes("--- FAIL: TestMemoryLimitAppliedAtStartup (0.01s)"), JSON.stringify(t.error_lines));
+  assert.ok(t.error_lines.includes("    startup_test.go:88: limit = 0, want 805306368"));
+  assert.ok(t.error_lines.includes("FAIL\tTDrive/internal/app\t7.194s"));
+  assert.equal(t.error_lines.length, CI_LIMITS.errorLinesMax);
+  // log order kept: the FAIL line comes after every kept OpenMedia line
+  const iFail = t.error_lines.indexOf("--- FAIL: TestMemoryLimitAppliedAtStartup (0.01s)");
+  assert.ok(t.error_lines.slice(0, iFail).every((l) => l.startsWith("OpenMedia")) && iFail === 0, String(iFail));
+  assert.equal(t.error_lines[t.error_lines.length - 1], "Process completed with exit code 1.");
+});
+
+test("triageLog: Go compile errors (file.go:L:C:) count as error lines", () => {
+  const t = triageLog("# TDrive/internal/app\ninternal/app/run.go:72:5: undefined: memorylimit.Apply\n##[error]Process completed with exit code 1.", 0);
+  assert.deepEqual(t.error_lines, ["internal/app/run.go:72:5: undefined: memorylimit.Apply", "Process completed with exit code 1."]);
+});
+
+test("searchLog: default failure markers, line numbers, '>' on matches, merged context blocks", () => {
+  const r = searchLog(goLog, { context: 1, max_matches: 3, offset: 27 });
+  assert.equal(r.searched_from, 27);
+  assert.equal(r.pattern, "(failure markers)");
+  assert.equal(r.matches, 3);
+  assert.deepEqual(r.blocks[0], {
+    from: 26, to: 29,
+    lines: ["26: OpenMedia failed: Error: expected case 24", "27> --- FAIL: TestMemoryLimitAppliedAtStartup (0.01s)",
+      "28>     startup_test.go:88: limit = 0, want 805306368", "29: time=x level=DEBUG msg=\"noise 0\""],
+  });
+  assert.deepEqual(r.blocks[1].lines, ["33: time=x level=DEBUG msg=\"noise 4\"", "34> FAIL", "35: FAIL\tTDrive/internal/app\t7.194s"]);
+  assert.equal(r.next_offset, 35); // the 4th match, not shown
+  const r2 = searchLog(goLog, { context: 0, offset: r.next_offset });
+  assert.ok(r2.blocks.some((b) => b.lines.some((l) => /> FAIL\tTDrive\/internal\/app/.test(l))));
+  assert.equal(r2.next_offset, null);
+});
+
+test("searchLog: own pattern (+ ignore_case), paging, bad / oversized pattern refused", () => {
+  const r = searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 10 });
+  assert.equal(r.matches, 10);
+  assert.equal(r.next_offset, 12); // line 12 is the 11th OpenMedia line (line 1 is the group marker)
+  const r2 = searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 200, offset: r.next_offset });
+  assert.equal(r2.matches, 15);
+  assert.equal(r2.next_offset, null);
+  assert.equal(searchLog(goLog, { pattern: "nothing-like-this" }).matches, 0);
+  assert.throws(() => searchLog(goLog, { pattern: "(" }), /bad pattern/);
+  assert.throws(() => searchLog(goLog, { pattern: "x".repeat(301) }), /1-300 characters/);
+  assert.throws(() => searchLog(goLog, { pattern: "" }), /1-300/);
+});
+
+test("searchLog: the reply stops at 600 shown lines and next_offset resumes at the first match not shown", () => {
+  const big = Array.from({ length: 5000 }, (_, i) => (i % 10 === 0 ? `Error: e${i}` : `line ${i}`)).join("\n");
+  const r = searchLog(big, { context: 10, max_matches: 200 });
+  const shown = r.blocks.reduce((n, b) => n + b.lines.length, 0);
+  assert.ok(shown <= CI_LIMITS.replyLinesMax, String(shown));
+  assert.ok(r.next_offset && r.next_offset > 1);
+  const again = searchLog(big, { context: 10, max_matches: 200, offset: r.next_offset });
+  assert.ok(again.blocks[0].lines.some((l) => l.startsWith(`${r.next_offset}>`)), "the first match not shown comes first next time");
+});
+
+test("search_job_log tool: reads the raw job log once, checks owner and job_id, counts searches", async () => {
+  const calls = [];
+  const gh = async (m, url, body, opts) => { calls.push({ m, url, opts }); return Buffer.from(goLog); };
+  const t = makeCiTools({ gh, now: () => 0, sleep: async () => {} });
+  const res = await t.tools.search_job_log({ owner: O, repo: R, job_id: 147462679743, pattern: "--- FAIL", context: 0 });
+  assert.equal(res.job_id, 147462679743);
+  assert.equal(res.matches, 1);
+  assert.deepEqual(calls, [{ m: "GET", url: `/repos/${O}/${R}/actions/jobs/147462679743/logs`, opts: { raw: true } }]);
+  assert.equal(t.stats().searches, 1);
+  await assert.rejects(t.tools.search_job_log({ owner: O, repo: R, job_id: 0 }), /job_id/);
+  await assert.rejects(t.tools.search_job_log({ owner: "someone-else", repo: R, job_id: 1 }), /not allowed/);
+  assert.equal(CI_TOOLS[1].name, "search_job_log");
+  assert.equal(baseEffect("search_job_log"), "read");
+  assert.ok(FAILURE_RE.test("--- FAIL: TestX (0.00s)"));
+});
