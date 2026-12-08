@@ -13,6 +13,10 @@
 # CF_API_BASE overrides the API address (tests only).
 set -euo pipefail
 shopt -s inherit_errexit  # a failed API call inside $(...) must stop the script, not print "-"
+# #149: minimal images (UBI, Rocky, Alma, Fedora, CentOS Stream) have no jq; without this the first call failed with a
+# misleading "GET /cfd_tunnel failed: ?".
+command -v jq >/dev/null 2>&1 || { echo "cf-vpc: jq is required (Debian/Ubuntu: apt-get install jq; RHEL/Rocky/Alma/Fedora/CentOS: dnf install jq; macOS: brew install jq)" >&2; exit 127; }
+command -v curl >/dev/null 2>&1 || { echo "cf-vpc: curl is required" >&2; exit 127; }
 PREFIX=${VPC_PREFIX:-github-mcp-runner}
 PORT=${VPC_PORT:-8090}
 ACC=${CLOUDFLARE_ACCOUNT_ID:?CLOUDFLARE_ACCOUNT_ID missing}

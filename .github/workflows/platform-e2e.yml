@@ -1,0 +1,98 @@
+# TODO #149: real end-to-end + bug hunt of local mode on every platform GitHub can host, plus RHEL-family containers.
+# Owner rulings 2026-12-06 22:30-22:33 IST: macOS only what GitHub runners offer (Apple Silicon + Intel), Windows ARM yes,
+# RHEL family = containers only (UBI 8/9, Rocky 9, Alma 9, Fedora, CentOS Stream 9/10).
+name: "dev: test - platform e2e (#149)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * 1"   # weekly, Monday 02:17 UTC
+  pull_request:
+    paths: [".github/workflows/platform-e2e.yml", "scripts/e2e-local.mjs", "scripts/cf-vpc.sh"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-2022, windows-11-arm, macos-15, macos-26, macos-15-intel, macos-26-intel]
+        node: [20, 22]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Platform facts
+        shell: bash
+        run: |
+          node -p "[process.platform, process.arch, process.version].join(' ')"
+          git --version; gh --version | head -1 || true
+      - name: Full test suite
+        shell: bash
+        run: node --test --test-reporter=spec worker/test/*.test.mjs runner/test/*.test.mjs
+      - name: Path with spaces + Unicode (Windows/macOS file-system edge cases)
+        shell: bash
+        run: |
+          d="$RUNNER_TEMP/dir with spaces ü"
+          mkdir -p "$d" && cp -R runner scripts worker package*.json "$d"/ 2>/dev/null || cp -R runner scripts worker "$d"/
+          cd "$d" && node --test runner/test/local.test.mjs runner/test/paths.test.mjs
+      - name: Local mode e2e - stdio + localhost HTTP, live read-only calls
+        shell: bash
+        env:
+          # The job's own token: read-only on this public repository. No write happens in this job.
+          MCP_GH_PAT: ${{ github.token }}
+          E2E_READ_REPO: ${{ github.repository }}
+        run: node scripts/e2e-local.mjs --modes stdio,http --report "$RUNNER_TEMP/e2e-local.json"
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-local-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/e2e-local.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  rhel-family:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "RHEL 9 (UBI 9)",      image: "registry.access.redhat.com/ubi9/ubi:latest",  node_stream: "22" }
+          - { name: "RHEL 8 (UBI 8)",      image: "registry.access.redhat.com/ubi8/ubi:latest",  node_stream: "20" }
+          - { name: "Rocky Linux 9",       image: "rockylinux:9",                                node_stream: "22" }
+          - { name: "AlmaLinux 9",         image: "almalinux:9",                                 node_stream: "22" }
+          - { name: "Fedora (latest)",     image: "fedora:latest",                               node_stream: "" }
+          - { name: "CentOS Stream 9",     image: "quay.io/centos/centos:stream9",               node_stream: "22" }
+          - { name: "CentOS Stream 10",    image: "quay.io/centos/centos:stream10",              node_stream: "" }
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Install Node + git (+ jq if the distribution has it) with dnf
+        run: |
+          if [ -n "${{ matrix.node_stream }}" ]; then dnf -y module reset nodejs || true; dnf -y module enable "nodejs:${{ matrix.node_stream }}" || true; fi
+          dnf -y install nodejs git tar gzip findutils
+          dnf -y install jq || echo "::notice::${{ matrix.name }}: jq not in the enabled repositories - cf-vpc.sh tests are skipped, its missing-jq message is tested"
+          node --version; git --version; jq --version || true; cat /etc/os-release | head -3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Full test suite
+        run: node --test --test-reporter=spec worker/test/*.test.mjs runner/test/*.test.mjs
+      - name: Local mode e2e - stdio + localhost HTTP, live read-only calls
+        env:
+          MCP_GH_PAT: ${{ github.token }}
+          E2E_READ_REPO: ${{ github.repository }}
+        run: node scripts/e2e-local.mjs --modes stdio,http --report /tmp/e2e-local.json
+      - name: Note untested parts
+        run: echo "::notice::${{ matrix.name }} container - SELinux, firewalld and the systemd unit are NOT tested here (no real RHEL host; owner ruling 2026-12-06)."
