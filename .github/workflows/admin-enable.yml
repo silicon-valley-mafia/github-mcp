@@ -82,7 +82,10 @@ jobs:
             if [ "$priv" != "true" ]; then echo "AUDIT_LOG_REPO is not a private repository this token can read: the passcode is NOT written there. Nothing changed."; exit 1; fi
             sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
             when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            body=$(printf '# github-mcp admin passcode\n\nPasscode: `%s`\n\nIssued %s by run %s/%s/actions/runs/%s (one-time: the next ENABLE run replaces it; DISABLE deletes this file).\n' "$pc" "$when" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" | base64 -w0)
+            # The admin link comes from WORKER_URL (secret or Cloudflare lookup, masked above): it is written only into
+            # this PRIVATE file, never into the repo or the public run log.
+            link="${WORKER_URL%/}/admin"
+            body=$(printf '# github-mcp admin passcode\n\nAdmin page: %s\n\nPasscode: `%s`\n\nIssued %s by run %s/%s/actions/runs/%s (one-time: the next ENABLE run replaces it; DISABLE deletes this file).\n' "$link" "$pc" "$when" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" | base64 -w0)
             jq -n --arg m "admin passcode issued $when" --arg c "$body" --arg s "$sha" '{message:$m, content:$c} + (if $s == "" then {} else {sha:$s} end)' > put.json
             code=$(curl -sS -o put.out -w '%{http_code}' -X PUT "${gh_h[@]}" "$api" --data @put.json)
             rm -f put.json
@@ -101,6 +104,6 @@ jobs:
           {
             echo "### Admin page is ON"
             echo "- Open **/admin** on the Worker address (Cloudflare dashboard > Workers & Pages, or docs/OWNER-SETUP.md)."
-            echo "- Passcode: file \`admin/PASSCODE.md\` in the private repo named by the secret CONFIG_REPO, else AUDIT_LOG_REPO (not shown here)."
+            echo "- Admin link + passcode: file \`admin/PASSCODE.md\` in the private repo named by the secret CONFIG_REPO, else AUDIT_LOG_REPO (not shown here)."
             echo "- Stays on until **admin: turn admin page OFF** runs or the auto-off timer set on the page runs out."
           } >> "$GITHUB_STEP_SUMMARY"
