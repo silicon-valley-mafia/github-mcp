@@ -50,7 +50,7 @@ export function choiceProblem(choice, tool, args, pool) {
     if (!pool || !pool.choiceStatus || !(isUserScoped({ tool }) || (path && isUserScoped({ url: path })))) return null;
     const s = pool.choiceStatus("user");
     if (s.ok) return null;
-    const until = (String(s.reason || "").match(/until (\S+?)(?:[ .]|$)/) || [])[1] || "its reset";
+    const until = (String(s.reason || "").match(/until (.+?)(?: \(|\.\s|\.?$)/) || [])[1] || "its reset";
     return `RATE_LIMITED: ${tool}${path ? ` ${path}` : ""} only works as the signed-in owner (the owner's own token), and that token has no calls left until ${until}. The reserve GitHub App cannot make this call (GitHub would answer a misleading 403 "Resource not accessible by integration"). Try again after that time.`;
   }
   if (choice === "reserve") {
