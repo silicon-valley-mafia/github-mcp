@@ -174,9 +174,36 @@ export function makeAuditAppend(gh, commitChanges) {
   };
 }
 
+// #172 (a): per-tool counts for this runner's lifetime (calls / errors / refused), test calls (#171) apart. Shown in
+// GET /status and printed by run.sh when the runner stops, so each saved job log says which tools failed. Max 300 tools.
+export function makeCallTally() {
+  const tools = new Map();
+  const test = { calls: 0, errors: 0 };
+  return {
+    add(e) {
+      if (!e || !e.tool || e.tool === "(internal)") return;
+      const refused = !["allow", "approve", "note"].includes(e.decision);
+      const isErr = !refused && e.outcome === "error";
+      if (e.test === "1") { test.calls++; if (isErr) test.errors++; return; }
+      let t = tools.get(e.tool);
+      if (!t) { if (tools.size >= 300) return; t = { calls: 0, errors: 0, refused: 0 }; tools.set(e.tool, t); }
+      t.calls++; if (refused) t.refused++; else if (isErr) t.errors++;
+    },
+    // { calls, errors, refused, tools: n, top_errors: [[tool, errors, refused, calls]...] (max 15), test_calls }
+    summary() {
+      let calls = 0, errors = 0, refused = 0;
+      for (const t of tools.values()) { calls += t.calls; errors += t.errors; refused += t.refused; }
+      const top = [...tools].filter(([, t]) => t.errors || t.refused).sort((a, b) => (b[1].errors + b[1].refused) - (a[1].errors + a[1].refused) || (a[0] < b[0] ? -1 : 1))
+        .slice(0, 15).map(([name, t]) => [name, t.errors, t.refused, t.calls]);
+      return { calls, errors, refused, tools: tools.size, top_errors: top, test_calls: { ...test } };
+    },
+  };
+}
+
 // Wraps the runner's http handler: reads X-Audit on authorised /mcp calls (adds the call's outcome and duration), and
 // serves POST /audit (events for calls the Worker refused). keyOk(req) must check X-Runner-Key.
-export function withAudit(httpHandler, audit, keyOk) {
+// tally (#172): counted even when the audit log itself is off.
+export function withAudit(httpHandler, audit, keyOk, tally = null) {
   return async (req, res) => {
     const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
     if (url === "/audit" && req.method === "POST") {
@@ -188,13 +215,14 @@ export function withAudit(httpHandler, audit, keyOk) {
       if (size > 1048576) { res.writeHead(413, { "content-type": "application/json" }); res.end('{"error":"too large"}'); return; }
       let events = [];
       try { const b = JSON.parse(Buffer.concat(chunks).toString("utf8")); events = Array.isArray(b.events) ? b.events : []; } catch {}
+      if (tally) for (const e of events.slice(0, 200)) tally.add(cleanEvent(e));
       const n = audit.add(events.slice(0, 200));
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, enabled: audit.enabled, buffered: n }));
       return;
     }
     const header = req.headers["x-audit"];
-    if (!header || !audit.enabled || url !== "/mcp" || !keyOk(req)) return httpHandler(req, res);
+    if (!header || !(audit.enabled || tally) || url !== "/mcp" || !keyOk(req)) return httpHandler(req, res);
     const events = decodeAuditHeader(header);
     const t0 = Date.now();
     const parts = [];
@@ -207,7 +235,8 @@ export function withAudit(httpHandler, audit, keyOk) {
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
       for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
-      audit.add(events);
+      if (tally) for (const e of events) tally.add(e);
+      if (audit.enabled) audit.add(events);
       return end(c, ...rest);
     };
     return httpHandler(req, res);

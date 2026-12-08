@@ -364,6 +364,10 @@ while true; do
   if { [ "$HANDED" = 1 ] || [ $(( LOOP % 3 )) = 0 ]; } && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
-reqs=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.requests // "?"')
+st=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)
+reqs=$(printf '%s' "$st" | jq -r '.requests // "?"' 2>/dev/null || echo "?")
 log "served $reqs requests"
+# #172 (a): per-run summary, so the saved job log says what failed (tool names and counts only, no arguments).
+printf '%s' "$st" | jq -r '.calls // empty | "tool calls: \(.calls) (\(.errors) errors, \(.refused) refused, \(.tools) tools); test calls: \(.test_calls.calls) (\(.test_calls.errors) deliberate errors)",
+  (.top_errors[]? | "  \(.[0]): \(.[1]) errors, \(.[2]) refused of \(.[3]) calls")' 2>/dev/null | while IFS= read -r line; do log "$line"; done || true
 exit "$STOP_RC"
