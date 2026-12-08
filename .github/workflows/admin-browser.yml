@@ -1,0 +1,58 @@
+# Real-browser check of the admin page (worker/test-browser/admin-page.mjs, TODO #142 / #158b) against the Worker as
+# it is DEPLOYED: bundled by esbuild with keepNames like wrangler. 2026-12-08: the unbundled source passed every test
+# while the live page failed on Save with "__name is not defined" (functions copied into the page get __name() calls).
+# Negative control: the same bundle with the page's __name shim renamed away must FAIL (proves the check can see it).
+name: admin-browser
+on:
+  pull_request:
+    paths: ["worker/**", ".github/workflows/admin-browser.yml"]
+  push:
+    branches: [main]
+    paths: ["worker/**", ".github/workflows/admin-browser.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: admin-browser-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install esbuild + Playwright (Chromium)
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null
+          npm i --no-audit --no-fund esbuild@0.25 playwright@1
+          npx playwright install --with-deps chromium
+      - name: Bundle the Worker like wrangler (keepNames)
+        run: |
+          /tmp/pw/node_modules/.bin/esbuild worker/src/index.js --bundle --format=esm --platform=neutral \
+            --keep-names --target=es2022 --outfile=/tmp/worker-bundle.mjs --log-level=warning
+          echo "__name calls in the bundle: $(grep -o '__name(' /tmp/worker-bundle.mjs | wc -l)"
+      - name: Browser check on the source
+        working-directory: worker
+        run: PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots/source node test-browser/admin-page.mjs
+      - name: Browser check on the bundle (as deployed)
+        working-directory: worker
+        run: PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots/bundle WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/admin-page.mjs
+      - name: Negative control (bundle without the __name shim must fail)
+        working-directory: worker
+        run: |
+          sed 's/var __name=(f)=>f;/var __unused=(f)=>f;/' /tmp/worker-bundle.mjs > /tmp/worker-noshim.mjs
+          if PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots/noshim WORKER_MODULE=/tmp/worker-noshim.mjs node test-browser/admin-page.mjs > /tmp/neg.log 2>&1; then
+            echo "::error::negative control passed - the browser check cannot see bundling bugs"; tail -20 /tmp/neg.log; exit 1
+          fi
+          grep -q "__name is not defined" /tmp/neg.log && echo "negative control failed as expected (__name is not defined)"
+      - name: Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-browser-shots
+          path: /tmp/shots
+          retention-days: 3
+          if-no-files-found: ignore
