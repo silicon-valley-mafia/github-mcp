@@ -157,6 +157,8 @@ jobs:
           # Optional variables (docs/OWNER-SETUP.md); unset or invalid = defaults (30 s, github-mcp-audit, default branch).
           AUDIT_LOG_DIR: ${{ vars.AUDIT_LOG_DIR }}
           AUDIT_FLUSH_MS: ${{ vars.AUDIT_FLUSH_MS }}
+          USAGE_ROLLUP: ${{ vars.USAGE_ROLLUP }}
+          USAGE_DIR: ${{ vars.USAGE_DIR }}
           AUDIT_LOG_BRANCH: ${{ vars.AUDIT_LOG_BRANCH }}
         # exec: on cancel GitHub signals ONLY the step's own shell process. Without exec that is a `bash -e` parent that
         # just waits, run.sh never sees SIGINT, its cleanup trap never runs (no unregister, no audit flush) and GitHub

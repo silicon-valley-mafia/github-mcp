@@ -211,8 +211,12 @@ test("local.mjs end to end over stdio: protocol, owner check, server_info, audit
   const files = [];
   const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); e.isDirectory() ? walk(p) : files.push(p); } };
   walk(auditDir);
-  const evs = files.flatMap((f) => fs.readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  const evs = files.filter((f) => f.endsWith(".jsonl")).flatMap((f) => fs.readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l)));
   assert.deepEqual(evs.map((e) => e.tool).sort(), ["get_me", "read_file_any_size", "server_info"]);
+  // #160 part 2: the day's usage rollup is written next to the lines (github-mcp-usage/<yyyy-mm>/<day>.json)
+  const rollups = files.filter((f) => /github-mcp-usage[\\/]\d{4}-\d\d[\\/]\d{4}-\d\d-\d\d\.json$/.test(f));
+  assert.equal(rollups.length, 1, files.join(", "));
+  assert.equal(JSON.parse(fs.readFileSync(rollups[0], "utf8")).events, 3);
   assert.ok(evs.every((e) => e.conn === "local" && e.decision === "allow" && Number.isFinite(e.ms)));
   assert.equal(evs.find((e) => e.tool === "server_info").outcome, "ok");
   assert.equal(evs.find((e) => e.tool === "read_file_any_size").outcome, "error");
