@@ -55,7 +55,7 @@ const callLog = [];
 
 const results = {};
 const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing/i;
-const RATE_RE = /secondary rate limit|submitted too quickly|API rate limit exceeded|abuse detection/i;
+const RATE_RE = /secondary rate limit|submitted too quickly|API rate limit exceeded|abuse detection|RATE_LIMITED:/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {

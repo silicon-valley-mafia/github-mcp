@@ -49,7 +49,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.51.2";
+export const SERVER_VERSION = "0.51.3";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -205,7 +205,8 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
         return m;
       }
     }
-    pool.observe(name, { "x-ratelimit-remaining": "0" }, 403, text);
+    // #167: a secondary limit is not exhaustion: no fake "0 left"; observe() parks the token for the Retry-after in the text.
+    pool.observe(name, /secondary rate limit/i.test(text) ? {} : { "x-ratelimit-remaining": "0" }, 403, text);
     // Reads are repeated once with the reserve. Writes are not (a tool may make several GitHub calls); the caller is
     // told the next call uses the reserve.
     // #125: a user-scoped read is not repeated with the App (it could not do it; the real error is the limit)
