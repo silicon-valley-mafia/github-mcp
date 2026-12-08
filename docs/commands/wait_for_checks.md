@@ -6,13 +6,13 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.0 |
+| Source | this server - runner 0.56.1 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
 ## What it does
 
-Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request finish, then return one state: success / failure / failing (a check failed, others still running) / pending / cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check (name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90; 0 = report now); if checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as soon as one check fails. Read-only.
+Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request finish, then return one state: success / failure / failing (a check failed, others still running) / pending / cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check (name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as soon as one check fails. Read-only.
 
 ## Arguments
 
