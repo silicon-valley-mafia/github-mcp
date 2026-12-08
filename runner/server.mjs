@@ -75,7 +75,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.56.1";
+export const SERVER_VERSION = "0.56.2";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -324,16 +324,16 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   // #131: git sessions / gh CLI on a repository an extra token serves use that token.
   const tokenFor = pool && pool.extraFor ? async (owner, repo, write) => { const ex = await pool.extraFor({ owner, repo, write }); return ex ? ex.token : null; } : null;
-  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, tokenFor });
+  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
   const wikiRoot = path.join(scratchRoot(), "wiki-sessions");
   const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
-    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git` });
+    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor });
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);

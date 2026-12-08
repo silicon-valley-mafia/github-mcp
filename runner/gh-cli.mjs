@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { parseGhCall, GH_COMMANDS } from "../worker/src/profiles.js";
+import { noteRequest } from "./call-context.mjs";
 
 const MAX_OUT = 60000;
 const MAX_FILES_BYTES = 100 * 1048576;
@@ -61,7 +62,7 @@ export function spawnGh(args, { cwd, env, timeoutMs, input }) {
 }
 
 export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000,
-  tokenFor = null } = {}) {
+  tokenFor = null, sourceOf = null } = {}) {
   // #131 tokenFor(owner, repo, write) -> an extra account's token for this repository, or null (main token).
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
@@ -100,6 +101,8 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       }
       const extraTok = tokenFor ? await tokenFor(call.owner, call.repo, call.effect !== "read").catch(() => null) : null;
       const tok = extraTok || (typeof token === "function" ? token() : token);
+      // #160: gh calls GitHub itself; count one request per gh run as "<source>/gh" for the usage page.
+      noteRequest(`${(sourceOf && tok && sourceOf(tok)) || "unknown"}/gh`);
       const cenv = {
         ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
         GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,

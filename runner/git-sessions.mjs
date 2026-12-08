@@ -23,7 +23,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
-import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest } from "./call-context.mjs";
+// #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
+const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
+const NET_LFS = new Set(["push", "fetch", "pull"]);
+export function isNetworkGit(args) {
+  const a = (args || []).filter((x) => typeof x === "string");
+  let i = 0;
+  while (i < a.length && a[i].startsWith("-")) i += a[i] === "-c" || a[i] === "-C" ? 2 : 1;
+  const cmd = a[i];
+  if (cmd === "lfs") return NET_LFS.has(a[i + 1]);
+  return NET_GIT.has(cmd);
+}
 
 export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm", "mv", "commit", "merge", "rebase",
   "cherry-pick", "revert", "tag", "reset", "restore", "checkout", "switch", "branch", "fetch", "stash", "ls-files",
@@ -167,7 +178,8 @@ export function spawnGit(args, { cwd, env, timeoutMs }) {
 }
 
 export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(scratchRoot(env), "git-sessions"),
-  remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null } = {}) {
+  remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null,
+  sourceOf = null } = {}) {
   // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
   const sessions = new Map();
   const gone = new Map(); // #172: id -> why it was dropped
@@ -213,6 +225,9 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     return lfsPre;
   }
   async function git(s, args, timeoutMs = cfg.commandMs, tok = null) {
+    // #160: git talks to GitHub itself, so pool.fetch never sees it; count one request per network command as
+    // "<source>/git" (the real number of HTTP round trips inside git is not visible here).
+    if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf((s && s.tok) || tok || tokNow())) || "unknown"}/git`);
     const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs });
     return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
   }

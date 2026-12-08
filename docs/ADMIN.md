@@ -124,7 +124,7 @@ What you see:
 |------|---------|
 | top line | calls, errors, refused (by a profile / rule), successful writes, GitHub requests, average / p50 / p95 time |
 | Calls per hour / day | one text bar per hour (one day) or per day; errors in red; the server's own GitHub requests outside calls on the right |
-| GitHub requests by token source | `primary` (your PAT), `app` (the reserve App), `extra:<name>` (friend tokens) - where the rate limit goes |
+| GitHub requests by token source | `primary` (your PAT), `app` (the reserve App), `extra:<name>` (friend tokens) - where the rate limit goes. A suffix means "at least one, inner count not visible": `<source>/mcp` = one call to the hosted official server, `<source>/git` = one network git command in a git session (clone / fetch / push / LFS; from runner 0.56.2), `<source>/gh` = one `gh_run` (from runner 0.56.2) |
 | Most errors / Slowest on average | the 10 worst tools |
 | Per tool / Per connection / Per token source | full tables; "per call" = GitHub requests per call; p50 / p95 are bucket bounds (`<=500 ms`) |
 | Repositories | calls and writes per repository (top 50) |
