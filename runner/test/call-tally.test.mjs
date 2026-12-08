@@ -7,7 +7,7 @@ test("tally: errors, refusals, test calls apart, internal ignored, top list sort
   const t = makeCallTally();
   const a = (tool, extra = {}) => t.add({ tool, decision: "allow", outcome: "ok", ...extra });
   a("get_me"); a("get_me");
-  a("git_session_close", { outcome: "error" }); a("git_session_close", { outcome: "error" }); a("git_session_close");
+  a("git_session_close", { outcome: "error", err: "gone_session" }); a("git_session_close", { outcome: "error" }); a("git_session_close");
   a("delete_file", { decision: "deny" });
   a("actions_get", { outcome: "error", test: "1" });
   a("(internal)", { outcome: "error" });
@@ -15,7 +15,44 @@ test("tally: errors, refusals, test calls apart, internal ignored, top list sort
   const s = t.summary();
   assert.equal(s.calls, 6); assert.equal(s.errors, 2); assert.equal(s.refused, 1); assert.equal(s.tools, 3);
   assert.deepEqual(s.test_calls, { calls: 1, errors: 1 });
-  assert.deepEqual(s.top_errors, [["git_session_close", 2, 0, 3], ["delete_file", 0, 1, 1]]);
+  assert.deepEqual(s.top_errors, [["git_session_close", 2, 0, 3, "gone_session 1, unknown 1"], ["delete_file", 0, 1, 1, ""]]);
+});
+
+test("#171 errKindOf: one word from a fixed list, never message text; ok replies have none", async () => {
+  const { errKindOf, cleanEvent } = await import("../audit.mjs");
+  const tool = (text) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text }] } });
+  const cases = [
+    ["patch_text failed: edit 2: old text not found; closest line 14: secret stuff here", "no_match"],
+    ["edit 1: old found 3 times; give count or nth", "ambiguous"],
+    ["branch main is at abc, not the expected def; nothing written", "stale_head"],
+    ["refused path \".github/workflows/x.yml\" (workflow files are off limits for this connection)", "refused"],
+    ["git session 1a2b... was opened on an earlier runner (hand-over)", "gone_session"],
+    ["folder docs/nope not found at main", "not_found"],
+    ["limit / offset must be numbers", "bad_args"],
+    ["GitHub API 502: Bad Gateway", "upstream"],
+    ["API rate limit exceeded for user", "rate_limit"],
+    ["something odd", "other"],
+  ];
+  for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);
+  assert.equal(errKindOf(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "owner is required" } })), "bad_args");
+  assert.equal(errKindOf(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })), undefined, "ok reply");
+  assert.equal(errKindOf("not json"), undefined);
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", err: "no_match" }).err, "no_match", "the audit line keeps err");
+});
+
+test("#171 withAudit: a failed call's audit event carries err (the kind, not the text)", async () => {
+  const { withAudit: wa } = await import("../audit.mjs");
+  const seen = [];
+  const audit = { enabled: true, add: (evs) => seen.push(...evs) };
+  const hdr = Buffer.from(JSON.stringify([{ at: new Date().toISOString(), tool: "patch_text", decision: "allow" }])).toString("base64url");
+  const inner = (req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "old found 2 times" }] } })); };
+  const h = wa(inner, audit, () => true);
+  await h({ url: "/mcp", method: "POST", headers: { "x-audit": hdr } }, fakeRes());
+  const e = seen.find((x) => x.tool === "patch_text");
+  assert.ok(e, "event recorded");
+  assert.equal(e.outcome, "error");
+  assert.equal(e.err, "ambiguous");
+  assert.ok(!JSON.stringify(e).includes("2 times"), "no message text in the audit line");
 });
 
 test("tally: at most 300 tools, top list at most 15", () => {

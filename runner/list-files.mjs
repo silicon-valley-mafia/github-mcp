@@ -17,7 +17,7 @@ export const LIST_FILES_TOOL = {
     properties: {
       owner: { type: "string", description: "Repository owner (user or organization), e.g. octocat" },
       repo: { type: "string", description: "Repository name" },
-      path: { type: "string", description: "Folder (default: repo root)" },
+      path: { type: "string", description: "Folder (default: repo root). A file path returns just that file's entry (path_is_file: true)" },
       ref: { type: "string", description: "Branch, tag or commit (default: default branch)" },
       recursive: { type: "boolean", description: "Include sub-folders (default true)" },
       limit: { type: "integer", description: "Max entries returned (default 500, max 2000)" },
@@ -52,7 +52,8 @@ export function makeListFiles({ gh }) {
   };
 
   async function listFiles(a) {
-    const prefix = String(a.path || "").replace(/^\/+|\/+$/g, "");
+    // #171: "." / "./x" / "a//b" are the same as "" / "x" / "a/b" (audit: path "." failed as "folder . not found").
+    const prefix = String(a.path || "").split("/").filter((s) => s && s !== ".").join("/");
     if (prefix) checkReadPath(prefix);
     const limit = Math.min(2000, Math.max(1, toInt(a.limit, 500) || 500));
     const offset = Math.max(0, toInt(a.offset, 0));
@@ -64,12 +65,22 @@ export function makeListFiles({ gh }) {
     let sha = ref;
     if (prefix) {
       let walked = "";
-      for (const seg of prefix.split("/")) {
+      const segs = prefix.split("/");
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
         const t = await tree(a.owner, a.repo, sha, false);
         const e = (t.tree || []).find((x) => x.path === seg);
         walked = walked ? `${walked}/${seg}` : seg;
         if (!e) throw new Error(`folder ${walked} not found at ${ref}`);
-        if (e.type !== "tree") throw new Error(`${walked} is a file, not a folder; use read_file_any_size`);
+        if (e.type !== "tree") {
+          // #171: the path names a FILE (audit: agents ask list_files for one file's size / blob sha). Answer with that
+          // one file instead of an error; a file in the MIDDLE of the path is still an error.
+          if (i < segs.length - 1) throw new Error(`${walked} is a file, not a folder; use read_file_any_size`);
+          const f = { path: walked, type: e.mode === "120000" ? "symlink" : e.type === "commit" ? "submodule" : "file", size: e.size, git_blob_sha: e.sha, mime: mimeOf(walked), over_1mib: e.size > 1048576 };
+          return { ref, path: walked, path_is_file: true, count: 1, offset: 0, returned: 1, next_offset: null,
+            truncated_by_limit: false, github_tree_truncated: false, files: [f],
+            note: "path is a file: this is its entry; read its content with read_file_any_size" };
+        }
         sha = e.sha;
       }
     }

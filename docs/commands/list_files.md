@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.55.1 |
+| Source | this server - runner 0.55.2 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -20,7 +20,7 @@ List files under a folder with size, git blob sha, type and an over-1-MiB flag (
 |---|---|---|---|
 | `owner` | string | **yes** | Repository owner (user or organization), e.g. octocat |
 | `repo` | string | **yes** | Repository name |
-| `path` | string |  | Folder (default: repo root) |
+| `path` | string |  | Folder (default: repo root). A file path returns just that file's entry (path_is_file: true) |
 | `ref` | string |  | Branch, tag or commit (default: default branch) |
 | `recursive` | boolean |  | Include sub-folders (default true) |
 | `limit` | integer |  | Max entries returned (default 500, max 2000) |
