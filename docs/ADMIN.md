@@ -124,6 +124,7 @@ every setting with a short explanation, grouped:
 | Access | workflows | `off` (default) / `on` / `owner/repo` and `!owner/repo` | Writes under `.github/workflows/`. |
 | Access | extra tokens | `default` / `all` / `none` / names | `default` = all when it can write, none when read-only. |
 | Access | GitHub identity | `auto` (default) / `user` / `reserve` | Pins who its calls run as: `user` = your token (commits show you), `reserve` = the reserve GitHub App (commits show the app's bot). `auto` = the caller's `token` argument decides. See USAGE → *Choosing the GitHub identity per call*. |
+| Access | GitHub tokens it may use | `default` / list of `main`, `reserve`, extra token names | Which GitHub tokens its calls may run with. `default` = all (as before). A list is the complete allow-list: `main` = your own token, `reserve` = the reserve GitHub App, plus extra tokens by name (it replaces *extra tokens* above). A call none of the listed tokens can do is refused with `TOKEN_NOT_ALLOWED` before GitHub is asked. Example: `de-zone` alone = this connection only ever uses your friend's token. |
 | Limits | calls/min | number or empty | Empty = no per-connection limit. |
 | Limits | API rules | e.g. `GET /repos/**` | Empty = no extra limit on raw API calls. |
 | Tools | listing | default / prefix / compact / full | How tools are listed to this client. |
@@ -149,6 +150,7 @@ and allow / deny tools each have a text box **and** a picker under it:
 | deny paths | `.github/**`, `.github/workflows/**`, `secrets/**`, `**/*.env`, `**/.env*`, `**/*.pem`, `**/*.key`, `*.lock`, `docs/**`, `README.md` |
 | API rules | `GET /repos/**`, `GET /search/**`, `GET /user`, `GET /orgs/**`, `POST /repos/*/*/issues`, `POST /repos/*/*/issues/*/comments`, `POST /repos/*/*/pulls`, `PATCH /repos/*/*/pulls/*`, `POST /graphql`, `* /repos/**` |
 | extra tokens | `default`, `all`, `none`, then the names under [Extra GitHub tokens](#extra-github-tokens) |
+| GitHub tokens it may use | `default`, `main`, `reserve`, then the extra token names |
 | allow / deny tools | every tool name from the runner's last tool list (empty until a runner has started once) |
 
 If GitHub cannot be reached, the repos choices say why (e.g. *GitHub answered HTTP 401*); typing still works.
@@ -170,9 +172,30 @@ unsaved changes. After a save the panel stays open with the stored values.
 A preset fills the permission fields of the panel in one click: choose it, **Apply**, check, **Save**. Nothing is
 stored until Save, so the warnings below still apply. A preset never changes the label, on/off, expiry or idle limit.
 
-- **Built-in:** *Reviewer (read-only)*; *Branch writer (agent/\* only)* = read-write, writes only to `agent/*`,
-  `.github/**` blocked, workflows off; *Full access* = full tier (gets the big red warning).
-  Built-ins leave the repos list as it is, so you add the project repos yourself.
+- **Built-in (Worker 0.25.0):** a risk ladder (1 = safest) plus presets that mirror well-known GitHub connectors.
+  Each sets every permission field except repos, listing and calls/min, so applying one gives a known state; none
+  turns workflow-file writes on (that stays a separate switch). Choosing one shows its note under the list.
+
+  | Preset | Risk | Reads | Issues / PR comments | Writes files | Merges, deletes |
+  |---|---|---|---|---|---|
+  | Reviewer (read-only) | 1 | yes | no | no | no |
+  | Commenter (issues and PR comments, no code) | 2 | yes | yes, also opens PRs | no (no branch writes **and** every path protected, two guards) | no |
+  | Branch writer (agent/* only) | 3 | yes | yes | only `agent/*`, never `.github/` | no |
+  | Maintainer (any branch, no deleting) | 4 | yes | yes | any branch incl. main; workflow files protected | no |
+  | Full access | 5 | yes | yes | yes | yes (big red warning) |
+  | Like ChatGPT's GitHub app (read code) | - | repo + search reads; raw API `GET` only | no | no | no |
+  | Like Claude's GitHub integration (file contents only) | - | file names and contents only | no | no | no |
+  | Like GitHub MCP server, read-only mode | - | its default toolsets (context, repos, issues, pull_requests, users) | no | no | no |
+  | Like GitHub MCP server defaults (can merge and delete files) | - | same toolsets | yes | yes | merge + delete file yes (full tier); repo deletion, Actions, security, gists, raw API, git off |
+  | Like Copilot cloud agent (copilot/* branch, no merge) | - | yes | yes | only `copilot/*` | no merge, no approve |
+  | Like Claude Code GitHub Action (claude/* branch, no workflows) | - | yes | yes | only `claude/*`, not `.github/workflows/` | no |
+
+  What the connector-like ones are based on (checked 2026-12-08): ChatGPT's GitHub app reads code and docs and does
+  not write (Codex writes); Claude.ai's GitHub integration reads file names and contents only (no commits, issues or
+  PRs); github-mcp-server's default toolsets are context, repos, issues, pull_requests and users, and `--read-only`
+  removes the write tools; Copilot's cloud agent pushes only to its own `copilot/` branch and cannot merge or approve;
+  the Claude Code Action works on contents, issues and pull requests and cannot edit `.github/workflows/`.
+  Every combination is checked by the test `worker/test/token-access-worker.test.mjs` (14 calls per preset).
 - **Your own (project presets):** set up a connection the way you like (e.g. tier read-write, repos `me/TDrive`,
   write branches `agent/*`), type a name such as `TDrive project` and click **Save these settings as a preset**. It
   keeps tier, repos, write branches, deny paths, workflows, extra tokens, GitHub identity, API rules, listing, allow / deny tools and
@@ -192,6 +215,7 @@ more access when it:
 - switches workflow writes on;
 - widens extra tokens;
 - removes a GitHub identity pin (back to `auto`) or changes it from `reserve` to `user`;
+- removes the GitHub tokens list (back to `default`) or adds a token to it;
 - raises or removes calls/min;
 - removes or extends the expiry;
 - switches the sign-in idle limit off.
