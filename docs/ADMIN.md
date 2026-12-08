@@ -131,6 +131,28 @@ every setting with a short explanation, grouped:
 | Lifetime | expires | date-time (your local time) | **never** clears it. After expiry, calls are refused. |
 | Lifetime | sign-in idle limit | days, empty = 30, `off` | OAuth only: a sign-in unused this long ends. |
 
+**List fields: type or pick (Worker 0.24.0).** Repos, write branches, deny paths, workflows, extra tokens, API rules
+and allow / deny tools each have a text box **and** a picker under it:
+- **Type** as before: values separated by commas (or new lines). The text box is what gets saved.
+- The values you have are shown as **chips**; the **×** on a chip removes that value from the text box.
+- **choose…** opens clickable choices; click one to add it, click a highlighted one to remove it. Type in
+  *filter the choices* to narrow a long list (the first 150 are shown).
+- `off` / `on` (workflows) and `default` / `all` / `none` (extra tokens) stand alone: picking one replaces the
+  rest, picking a repository or token name drops them.
+- Values you type that are not in the list are fine; the choices are only suggestions.
+
+| Field | Choices offered |
+|---|---|
+| repos | `owner/*` for each account, then every repository your main token can see (newest pushed first, up to 300; refreshed every 5 minutes) |
+| workflows | `off`, `on`, every repository, and `!owner/repo` (exclude) for each |
+| write branches | `main`, `master`, `dev`, `develop`, `agent/*`, `feat/*`, `fix/*`, `release/*`, `claude/*`, `copilot/*`, `codex/*` |
+| deny paths | `.github/**`, `.github/workflows/**`, `secrets/**`, `**/*.env`, `**/.env*`, `**/*.pem`, `**/*.key`, `*.lock`, `docs/**`, `README.md` |
+| API rules | `GET /repos/**`, `GET /search/**`, `GET /user`, `GET /orgs/**`, `POST /repos/*/*/issues`, `POST /repos/*/*/issues/*/comments`, `POST /repos/*/*/pulls`, `PATCH /repos/*/*/pulls/*`, `POST /graphql`, `* /repos/**` |
+| extra tokens | `default`, `all`, `none`, then the names under [Extra GitHub tokens](#extra-github-tokens) |
+| allow / deny tools | every tool name from the runner's last tool list (empty until a runner has started once) |
+
+If GitHub cannot be reached, the repos choices say why (e.g. *GitHub answered HTTP 401*); typing still works.
+
 **Test a call** (bottom of the panel): type a tool (e.g. `create_or_update_file`), a repository, a branch and a
 path, then **Test**. It answers **ALLOWED** (read / write / destructive action) or **REFUSED** with the rule that
 decided it, using the values shown in the panel (saved or not) and the same check as a real call. Nothing is called
@@ -292,6 +314,7 @@ GitHub instead:
 |---|---|
 | `GET /admin/api/state` | connections (each row with `history`: earlier versions, newest first), login mode, listed tools, events |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
+| `GET /admin/api/suggest` | choices for the list fields: `repos` (+ `repos_error`), `workflows`, `tokens`, `tools`, `branches`, `paths`, `api`; reads only (one GitHub call per 5 min) |
 | `POST /admin/api/test` | `{id, tool, args:{owner, repo, branch, path}, profile?}` -> `{allowed, effect, code, reason}`; writes nothing |
 | `POST /admin/api/presets` | `{action:"save", name, fields}` · `{action:"delete", name}` (state shows `presets` + `builtin_presets`) |
 | `POST /admin/api/connection` | `{id, profile, base?, from_history?}` save · `{id, reset:true}` · `{id, restore:true}` · `{id, dismiss_restore:true}` |
