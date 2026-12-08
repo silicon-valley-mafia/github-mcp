@@ -21,6 +21,7 @@ Key facts for an agent:
 - [Permissions](docs/PERMISSIONS.md): GitHub token scopes and per-connection permission rules
 - [Design](docs/DESIGN.md): architecture, wake-up, known limits
 - [Protocol](docs/PROTOCOL.md): MCP protocol versions supported (legacy + 2026-07-28)
+- [Platform guides](docs/platforms/README.md): per-OS setup (Windows, macOS, Ubuntu/Debian, RHEL family): install Node, client config paths, keep it running, known quirks, scripts/e2e-local.mjs self-check
 
 ## Optional
 

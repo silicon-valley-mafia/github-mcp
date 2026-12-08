@@ -10,6 +10,9 @@ instead: they can only reach a public HTTPS address ([SETUP.md](SETUP.md), [AUTH
 machines from your own server without Cloudflare / GitHub Actions, use **HTTP mode** (`MCP_HTTP_PORT`):
 [HOSTING.md](HOSTING.md).
 
+Step by step for your system (install Node, where the client's config file is, keeping it running): 
+[platforms/](platforms/README.md).
+
 ## What you need
 
 - **Node.js 20 or newer** (`node --version`). No `npm install`: local mode uses Node's built-in modules only.
@@ -128,5 +131,6 @@ Check with `server_info`: the `run_command` section shows whether it is on, why 
 Every change to `runner/` runs [`.github/workflows/local-mode.yml`](../.github/workflows/local-mode.yml) on Linux,
 macOS and Windows with Node 20 and 22: the whole test suite (including the real-git tests), a start-up smoke test, and
 a check that git accepts the runner's isolation settings (`GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath=/dev/null`) on
-that system. On Windows, `git_session_write` with `executable: true` records the mode in git's index (the Windows file
+that system, plus [`scripts/e2e-local.mjs`](../scripts/e2e-local.mjs) (stdio + HTTP, start-up to shutdown; run it
+yourself to check your machine). On Windows, `git_session_write` with `executable: true` records the mode in git's index (the Windows file
 system has no executable bit), so scripts keep mode 100755 on GitHub.

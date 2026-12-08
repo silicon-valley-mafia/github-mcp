@@ -26,6 +26,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |
 | run it on your own computer (Claude Desktop, VS Code, Cursor ... over stdio; no Worker, no runner) | [docs/LOCAL.md](docs/LOCAL.md) |
 | host it yourself over HTTP (VPS, home server, container; no GitHub Actions, no Cloudflare) | [docs/HOSTING.md](docs/HOSTING.md) |
+| step-by-step setup for your operating system (Windows, macOS, Ubuntu / Debian, RHEL / Rocky / Alma / Fedora) | [docs/platforms/](docs/platforms/README.md) |
 | check which AI tool can connect (Grok, Gemini, Le Chat, Perplexity, Claude, ChatGPT, Copilot ...) and how | [docs/CLIENTS.md](docs/CLIENTS.md) |
 | look up one tool (arguments, permission class) | [docs/TOOLS.md](docs/TOOLS.md) (generated from the code) |
 | every command explained one by one (this server's and the official GitHub tools): when to use, example call and reply, limits | [docs/commands/](docs/commands/README.md) |
