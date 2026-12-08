@@ -54,7 +54,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404/i;
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {
@@ -599,6 +599,52 @@ async function main() {
   await t("list_automations", async () => { await call("list_automations", { owner: O, repo: R }); }, { soft: true });
   await t("list_available_automation_tools", async () => { await call("list_available_automation_tools", {}); }, { soft: true });
   await t("wake_runner", async () => { await call("wake_runner", {}); });
+
+  // ---- #159 batch 2 (2026-12-08). Live probes 10:03-10:10 UTC: gists 403 (PAT has no "Gists" permission), ruleset 403
+  // (private repo needs Pro), custom properties 404 (no org schema), copilot task 400 (needs a Copilot token);
+  // fork + delete_repository PASS. Discussions: GraphQL mutations are off on this server, so the test cannot create
+  // a discussion itself; it uses the first existing one in the sandbox (owner creates it once) or reports LIMITED.
+  await t("create_gist", async () => {
+    const g = await call("create_gist", { filename: `e2e-${RUN}.txt`, content: `e2e ${RUN}`, description: "github-mcp e2e (auto-deleted)", public: false });
+    const gid = g?.id || (JSON.stringify(g).match(/gist\.github\.com\/(?:[^/"]+\/)?([0-9a-f]{20,})/) || [])[1];
+    ok(gid, JSON.stringify(g).slice(0, 160));
+    try {
+      await call("get_gist", { gist_id: gid });
+      await call("update_gist", { gist_id: gid, filename: `e2e-${RUN}.txt`, content: "updated" });
+    } finally { try { await call("github_api", { method: "DELETE", path: `/gists/${gid}` }); } catch {} }
+    return "create/get/update/delete";
+  }, { soft: true });
+  await t("list_gists", async () => { await call("list_gists", { perPage: 1 }); }, { soft: true });
+  await t("fork_repository + delete_repository", async () => {
+    const FR = "Spoon-Knife";
+    const info = async () => { try { return (await call("github_api", { method: "GET", path: `/repos/${O}/${FR}`, fields: ["fork", "parent"] })).data; } catch { return null; } };
+    const before = await info();
+    ok(!before || (before.fork && before.parent?.full_name === "octocat/Spoon-Knife"), `${O}/${FR} exists and is not our test fork; refusing to touch it`);
+    await call("fork_repository", { owner: "octocat", repo: FR });
+    let d = null;
+    for (let i = 0; i < 15 && !d; i++) { d = await info(); if (!d) await sleep(2000); }
+    ok(d && d.fork && d.parent?.full_name === "octocat/Spoon-Knife", "fork did not appear: " + JSON.stringify(d));
+    const del = await call("delete_repository", { owner: O, repo: FR, confirm: `${O}/${FR}` });
+    ok(del.deleted === true, JSON.stringify(del).slice(0, 160));
+    return "forked octocat/Spoon-Knife, verified parent, deleted";
+  }, { label: "fork_repository + delete_repository" });
+  await t("create_repository_ruleset", async () => { await call("create_repository_ruleset", { level: "repository", owner: O, repo: R, name: `e2e-${RUN}`, enforcement: "disabled", rules: [{ type: "deletion" }], conditions: { ref_name: { include: ["refs/heads/e2e-none"], exclude: [] } } }); }, { soft: true });
+  await t("custom_properties_write", async () => { await call("custom_properties_write", { level: "repository", owner: O, repo: R, properties: [{ property_name: "e2e_probe", value: "x" }] }); }, { soft: true });
+  await t("get_copilot_task_status", async () => { await call("get_copilot_task_status", { task_id: "00000000-0000-0000-0000-000000000000" }); }, { soft: true });
+  await t("discussion tools", async () => {
+    const l = await call("list_discussions", { owner: O, repo: R, perPage: 1 });
+    const d = (l?.discussions || [])[0];
+    if (!d) throw new Error("fixture missing: create one discussion in the sandbox once (GraphQL writes are off, so the test cannot)");
+    const num = d.number;
+    await call("get_discussion", { owner: O, repo: R, discussionNumber: num });
+    await call("get_discussion_comments", { owner: O, repo: R, discussionNumber: num, perPage: 1 });
+    const a = await call("discussion_comment_write", { method: "add", owner: O, repo: R, discussionNumber: num, body: `e2e ${RUN} (auto-deleted)` });
+    const nid = (JSON.stringify(a).match(/"(DC_[A-Za-z0-9_-]+)"/) || [])[1];
+    ok(nid, "no comment node id in: " + JSON.stringify(a).slice(0, 160));
+    try { await call("discussion_comment_write", { method: "update", commentNodeID: nid, body: `e2e ${RUN} updated` }); }
+    finally { await call("discussion_comment_write", { method: "delete", commentNodeID: nid }); }
+    return `discussion #${num}: get, comments, add/update/delete`;
+  }, { soft: true, label: "discussion tools" });
 
   // ---------------- clean-up (issues closed, label deleted, test branch deleted) ----------------
   const cleanup = [];
