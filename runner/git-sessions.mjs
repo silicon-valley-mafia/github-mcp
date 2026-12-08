@@ -170,6 +170,10 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null } = {}) {
   // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
   const sessions = new Map();
+  const gone = new Map(); // #172: id -> why it was dropped
+  // #172: first 4 hex of every session id name this runner (from GITHUB_RUN_ID, else random per process), so an id from
+  // an earlier runner (hand-over / restart) gets a precise error instead of "not found".
+  const runTag = /^\d+$/.test(String(env.GITHUB_RUN_ID || "")) ? ((Number(env.GITHUB_RUN_ID) * 31 + (Number(env.RUNNER_RESTARTS) || 0)) % 65536).toString(16).padStart(4, "0") : crypto.randomBytes(2).toString("hex");
   const stats = { opened: 0, closed: 0, expired: 0, runs: 0, refused: 0, pushes: 0 };
   // #103: token may be a function (reserve token pool): read it per command, scrub every token the pool knows.
   const tokNow = () => (typeof token === "function" ? token() : token);
@@ -220,11 +224,13 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
   function sweep() {
     const t = now();
-    for (const [id, s] of sessions) if (!s.busy && t - s.last > cfg.idleMs) { drop(id); stats.expired++; }
+    for (const [id, s] of sessions) if (!s.busy && t - s.last > cfg.idleMs) { drop(id, "expired"); stats.expired++; }
   }
-  function drop(id) {
+  // #172: why a session id is no longer here (closed / expired / ...), so the error can say so; capped.
+  function drop(id, reason = "deleted") {
     const s = sessions.get(id);
     if (!s) return;
+    if (!s.internal) { gone.set(id, reason); if (gone.size > 500) gone.delete(gone.keys().next().value); }
     sessions.delete(id);
     try { fs.rmSync(s.base, { recursive: true, force: true }); } catch {}
   }
@@ -232,9 +238,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sweep();
     const found = typeof id === "string" ? sessions.get(id) : null;
     const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
-    if (!s) refuse(`git session "${id}" not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or the runner restarted); open a new one`);
+    if (!s) refuse(`git session "${id}" ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
     s.last = now();
     return s;
+  }
+  function goneWhy(id) {
+    const r = typeof id === "string" ? gone.get(id) : undefined;
+    if (r === "closed") return "was already closed";
+    if (r === "expired") return `expired after ${cfg.idleMs / 60000} idle minutes`;
+    if (r) return `was deleted (${r})`;
+    if (typeof id === "string" && /^[0-9a-f]{24}$/.test(id) && id.slice(0, 4) !== runTag) {
+      return "was opened on an earlier runner: sessions live on one runner and do not move with a hand-over or restart";
+    }
+    return `not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or opened on an earlier runner)`;
   }
   // One command at a time per session.
   function locked(s, fn) {
@@ -270,7 +286,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sweep();
     if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
     await ensureIdentity();
-    const id = crypto.randomBytes(12).toString("hex");
+    const id = runTag + crypto.randomBytes(10).toString("hex"); // 24 hex: 4 = this runner (#172), 20 random
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
     // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
@@ -525,9 +541,15 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_close(a = {}) {
+    // Closing a session that is already gone is done, not an error (#172: 41% of live closes failed this way).
+    const found = typeof a.session_id === "string" ? sessions.get(a.session_id) : null;
+    if (!found || found.internal) {
+      if (typeof a.session_id !== "string" || !a.session_id) refuse("session_id is required");
+      return { closed: true, session_id: a.session_id, already_gone: true, note: `nothing to close: the session ${goneWhy(a.session_id)}` };
+    }
     const s = get(a.session_id);
     await s.chain;
-    drop(s.id);
+    drop(s.id, "closed");
     stats.closed++;
     return { closed: true, session_id: s.id };
   }

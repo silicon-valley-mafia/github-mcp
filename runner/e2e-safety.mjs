@@ -22,7 +22,7 @@ let id = 0;
 async function rpc(method, params) {
   const res = await fetch(`${W}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", authorization: ["Bearer", KEY].join(" ") },
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", authorization: ["Bearer", KEY].join(" "), "x-mcp-test": "1" },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
     signal: AbortSignal.timeout(170000),
   });

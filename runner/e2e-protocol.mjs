@@ -17,7 +17,7 @@ async function post(method, params, headers) {
   const id = nextId++;
   const r = await fetch(`${base}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, ...headers },
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, "x-mcp-test": "1", ...headers },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }),
   });
   const text = await r.text();
@@ -318,7 +318,7 @@ try {
   const big = (id, mb, inner) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "github",
     arguments: inner(Math.floor(mb * 1048576)) } });
   const rawPost = async (bodyText, stream) => {
-    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, "mcp-protocol-version": "2025-06-18" };
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}`, "mcp-protocol-version": "2025-06-18", "x-mcp-test": "1" };
     let body = bodyText, extra = {};
     if (stream) {
       const bytes = new TextEncoder().encode(bodyText);

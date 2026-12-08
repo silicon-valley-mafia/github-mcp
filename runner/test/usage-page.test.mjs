@@ -96,6 +96,26 @@ test("GET /usage: key checked, passes other paths through, off -> enabled:false"
   assert.equal(JSON.parse(res.body).enabled, false);
 });
 
+test("#171: test:1 calls are kept apart and left out by default; GitHub requests still counted per source", () => {
+  const r = rollupOf("2026-12-08", [
+    ev("2026-12-08T10:00:00Z", "get_me", { ms: 50, gh: 1, src: "primary=1", repo: "o/real" }),
+    ev("2026-12-08T10:01:00Z", "actions_get", { ms: 50, gh: 1, src: "primary=1", outcome: "error", test: "1", repo: "o/sandbox" }),
+    ev("2026-12-08T10:02:00Z", "actions_get", { ms: 90000, gh: 1, src: "app=1", test: "1" }),
+  ]);
+  assert.ok(Object.keys(r.hours["10"]).some((k) => k.includes("|test:c1|")));
+  assert.deepEqual(Object.keys(r.repos), ["o/real"], "test repos not in the repo list");
+  assert.ok(r.slowest.every((s) => s.ms < 90000), "test calls not in slowest");
+  let v = summarise([{ day: "2026-12-08", rollup: r }]);
+  assert.equal(v.totals.calls, 1); assert.equal(v.totals.errors, 0);
+  assert.deepEqual(v.test_calls, { calls: 2, errors: 1, included: false });
+  assert.ok(!v.by_conn.some((c) => c.conn.startsWith("test:")));
+  assert.equal(v.gh_by_source.primary, 2); assert.equal(v.gh_by_source.app, 1);
+  assert.equal(v.by_source.find((s) => s.source === "primary").calls, 1);
+  v = summarise([{ day: "2026-12-08", rollup: r }], { tests: true });
+  assert.equal(v.totals.calls, 3); assert.equal(v.totals.errors, 1);
+  assert.ok(v.by_conn.some((c) => c.conn === "test:c1"));
+});
+
 test("makeServerUsageReader: off when the audit log or USAGE_ROLLUP is off; repo mode reads the rollup path on the log branch", async () => {
   assert.equal(makeServerUsageReader({ enabled: false }, { mode: "repo" }, null, {}), null);
   assert.equal(makeServerUsageReader({ enabled: true }, { mode: "repo" }, null, { AUDIT_LOG_REPO: "o/logs", USAGE_ROLLUP: "off" }), null);

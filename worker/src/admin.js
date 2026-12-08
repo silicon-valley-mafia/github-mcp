@@ -689,8 +689,8 @@ export async function handleAdmin(request, env, path, deps) {
   // #160 part 3: usage page data - the daily rollups summed by the runner (calls, errors, speed, GitHub requests per
   // token source). Read-only, never wakes a runner.
   if (path === "/admin/api/usage" && request.method === "GET") {
-    const days = new URL(request.url).searchParams.get("days") || "1";
-    return j(deps.runnerUsage ? await deps.runnerUsage(env, days) : { error: "not available" });
+    const sp = new URL(request.url).searchParams;
+    return j(deps.runnerUsage ? await deps.runnerUsage(env, sp.get("days") || "1", sp.get("tests") === "1") : { error: "not available" });
   }
 
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
@@ -789,7 +789,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 <h2>Usage</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Loads only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
-<p><select id="udays"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option></select> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
+<p><select id="udays"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option></select> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
 <div id="uout"></div>
 <h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
@@ -838,11 +838,11 @@ const ubar=(n,max)=>max?"\\u2588".repeat(Math.max(n?1:0,Math.round(30*n/max))):"
 const utab=(rows,cols,head)=>'<table><thead><tr>'+head.map((h)=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.map((r)=>'<tr>'+cols.map((c)=>'<td>'+esc(r[c]??"")+'</td>').join("")+'</tr>').join(""):'<tr><td colspan="'+cols.length+'" class="muted">nothing yet</td></tr>')+'</tbody></table>';
 const UCOLS=["calls","errors","error_pct","refused","writes","gh","gh_per_call","avg_ms","p50","p95"];
 const UHEAD=["calls","errors","error %","refused","writes","GitHub requests","per call","avg ms","p50","p95"];
-async function uLoad(){$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?days="+$("udays").value,undefined,30000);
+async function uLoad(){$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?days="+$("udays").value+($("utests").checked?"&tests=1":""),undefined,30000);
 if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';return}
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
 udata=d;$("ucsv").disabled=false;const t=d.totals;
-$("umsg").textContent=d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"");
+$("umsg").textContent=d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
 const pts=d.series.points,mx=Math.max(0,...pts.map((p)=>p.calls));
 const gs=Object.entries(d.gh_by_source).sort((a,b)=>b[1]-a[1]),gmx=Math.max(0,...gs.map((x)=>x[1]));
 const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10);
