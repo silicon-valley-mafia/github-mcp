@@ -6,13 +6,13 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.5 |
+| Source | this server - runner 0.56.6 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
 ## What it does
 
-Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal.
+Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal. append:true adds text / content_base64 to the END of the file instead of replacing it (creates it if missing; with text, a line break is added first if the file does not end with one) - so a big file never has to be sent whole.
 
 ## Arguments
 

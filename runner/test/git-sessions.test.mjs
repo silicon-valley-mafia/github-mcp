@@ -134,6 +134,21 @@ test("push refusals before any network call: wrong repo, bad branch, force off",
   g.closeAll();
 });
 
+test("git_session_write append: adds at the end, line break only when missing, creates a missing file", async () => {
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root: tmp(), exec: fakeExec([]) });
+  const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  const w = async (f) => (await g.tools.git_session_write({ session_id, files: [f] })).written[0];
+  assert.equal((await w({ path: "n.md", text: "a\nb" })).bytes, 3);
+  let r = await w({ path: "n.md", text: "c\n", append: true });
+  assert.equal(r.bytes, 6, "a\\nb + \\n + c\\n"); assert.equal(r.appended, true);
+  assert.equal((await w({ path: "n.md", text: "d\n", append: true })).bytes, 8, "no extra break after a trailing newline");
+  assert.equal((await w({ path: "n.md", content_base64: Buffer.from("xy").toString("base64"), append: true })).bytes, 10, "binary: no break added");
+  assert.equal((await w({ path: "new/z.txt", text: "z", append: true })).bytes, 1, "missing file is created");
+  assert.equal((await w({ path: "n.md", text: "only" })).bytes, 4, "without append the file is replaced");
+  await assert.rejects(g.tools.git_session_write({ session_id, files: [{ path: "n.md", append: true, executable: true }] }), /append needs text/);
+  g.closeAll();
+});
+
 // ---------- real git (skipped where git is not installed; CI and the runner have it) ----------
 let hasGit = true;
 try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { hasGit = false; }

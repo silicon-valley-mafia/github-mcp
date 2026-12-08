@@ -1,7 +1,7 @@
 // custom GitHub MCP - real git on the runner ("GitHub Desktop" layer, TODO-6 #94b).
 // A session = a clone of one repository in a private temp folder. Tools:
 //   git_session_open  {owner, repo, ref?, depth?}         clone (blob-less, history on demand) -> session_id
-//   git_session_write {session_id, files:[{path, text | content_base64 | delete, executable}]}   edit the work tree
+//   git_session_write {session_id, files:[{path, text | content_base64 | delete, executable, append}]}   edit the work tree
 //   git_run           {session_id, args:[...]}            one allow-listed git command (argv, never a shell)
 //   git_push          {session_id, owner, repo, branch, tags?, force_with_lease?}   the only call that changes GitHub
 //   git_session_close {session_id}                         delete the folder
@@ -66,11 +66,12 @@ export const GIT_TOOLS = [
       extra_sources: { type: "array", maxItems: 5, description: "Optional: other repositories to read from in this session. Each becomes a read-only remote named src1, src2, ... (git_run [\"fetch\",\"src1\",\"dev\"], then merge / cherry-pick / checkout src1/dev); git_push still goes only to owner/repo. Moves whole branches with history between repositories.",
         items: { type: "object", properties: { owner: { type: "string" }, repo: { type: "string" } }, required: ["owner", "repo"], additionalProperties: false } },
     }, required: ["owner", "repo"], additionalProperties: false } },
-  { name: "git_session_write", description: "Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal.",
+  { name: "git_session_write", description: "Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal. append:true adds text / content_base64 to the END of the file instead of replacing it (creates it if missing; with text, a line break is added first if the file does not end with one) - so a big file never has to be sent whole.",
     inputSchema: { type: "object", properties: {
       session_id: { type: "string" },
       files: { type: "array", minItems: 1, maxItems: 500, items: { type: "object", properties: {
         path: { type: "string" }, text: { type: "string" }, content_base64: { type: "string" },
+        append: { type: "boolean", description: "Add text / content_base64 at the end instead of replacing the file" },
         delete: { type: "boolean" }, executable: { type: "boolean" } }, required: ["path"], additionalProperties: false } },
     }, required: ["session_id", "files"], additionalProperties: false } },
   { name: "git_run", description: "Run ONE git command in a session, as an argument list without 'git', e.g. [\"commit\",\"-am\",\"msg\"], [\"tag\",\"-a\",\"v1.2\",\"-m\",\"notes\"], [\"merge\",\"--no-ff\",\"origin/dev\"], [\"rebase\",\"origin/main\"], [\"update-index\",\"--chmod=+x\",\"run.sh\"], [\"lfs\",\"track\",\"*.bin\"], [\"log\",\"--oneline\",\"-20\"]. Allowed: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file merge-base lfs clean notes show-ref for-each-ref count-objects. Changes stay local until git_push.",
@@ -333,6 +334,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       const kinds = ["text", "content_base64", "delete"].filter((k) => f[k] !== undefined && f[k] !== false);
       if (kinds.length > 1) refuse(`git_session_write: ${f.path}: give only one of text / content_base64 / delete`);
       if (!kinds.length && f.executable === undefined) refuse(`git_session_write: ${f.path}: nothing to do (give text, content_base64, delete or executable)`);
+      if (f.append && !(f.text !== undefined || f.content_base64 !== undefined)) refuse(`git_session_write: ${f.path}: append needs text or content_base64`);
     }
     return locked(s, async () => {
       const done = [];
@@ -347,8 +349,20 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         if (f.delete) { fs.rmSync(full, { force: true }); done.push({ path: f.path, deleted: true }); continue; }
         if (f.text !== undefined || f.content_base64 !== undefined) {
           const buf = f.text !== undefined ? Buffer.from(String(f.text), "utf8") : Buffer.from(String(f.content_base64), "base64");
-          if (buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
-          fs.writeFileSync(full, buf);
+          if (f.append && fs.existsSync(full)) {
+            const size = fs.statSync(full).size;
+            if (size + buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} would be over 100 MB`);
+            let sep = Buffer.alloc(0);
+            if (f.text !== undefined && size > 0 && buf.length) {
+              const fd = fs.openSync(full, "r"); const last = Buffer.alloc(1);
+              try { fs.readSync(fd, last, 0, 1, size - 1); } finally { fs.closeSync(fd); }
+              if (last[0] !== 0x0a) sep = Buffer.from("\n");
+            }
+            fs.appendFileSync(full, Buffer.concat([sep, buf]));
+          } else {
+            if (buf.length > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
+            fs.writeFileSync(full, buf);
+          }
         } else if (!fs.existsSync(full)) refuse(`git_session_write: ${f.path} does not exist (executable alone needs an existing file)`);
         let indexed = false;
         if (f.executable !== undefined) {
@@ -362,7 +376,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           }
         }
         const st = fs.statSync(full);
-        done.push({ path: f.path, bytes: st.size, executable: indexed ? !!f.executable : !!(st.mode & 0o100), ...(indexed ? { mode_set_in_index: true } : {}) });
+        done.push({ path: f.path, bytes: st.size, executable: indexed ? !!f.executable : !!(st.mode & 0o100), ...(f.append ? { appended: true } : {}), ...(indexed ? { mode_set_in_index: true } : {}) });
       }
       return { session_id: s.id, written: done, size_mb: checkSize(s), next: "git_run [\"add\",\"-A\"] then [\"commit\",\"-m\",\"...\"]" };
     });
