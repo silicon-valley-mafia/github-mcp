@@ -1,7 +1,7 @@
 # Using the custom GitHub MCP
 
 For any MCP client (Copilot Studio agents, VS Code, Claude, scripts). Set up your own copy first: [SETUP.md](SETUP.md).
-Every tool's arguments: [TOOLS.md](TOOLS.md) (generated from the code). Rules to paste into an agent:
+Every tool's arguments: [TOOLS.md](TOOLS.md) (generated from the code); every command explained with examples: [commands/](commands/README.md). Rules to paste into an agent:
 [AGENT-INSTRUCTIONS.md](AGENT-INSTRUCTIONS.md). Something not working: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 ## Connection

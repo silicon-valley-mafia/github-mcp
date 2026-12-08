@@ -1,0 +1,33 @@
+## When to use
+
+Things the GitHub CLI does in one line that are awkward through the API: create a release with assets, set an Actions secret or variable, re-run / cancel a workflow run, enable a workflow, edit labels, check a ruleset, merge or review a pull request.
+
+## Example call
+
+```json
+// github
+{ "gh": { "owner": "your-name", "repo": "your-repo", "args": ["secret", "set", "API_KEY"] } }
+```
+
+with the value passed as `stdin_text` when calling `gh_run` directly:
+
+```json
+{ "tool": "gh_run", "arguments": { "owner": "your-name", "repo": "your-repo", "args": ["secret", "set", "API_KEY"], "stdin_text": "<value>" } }
+```
+
+## Example reply
+
+```json
+{ "exit_code": 0, "command": "gh secret set", "effect": "write", "repo": "your-name/your-repo", "stdout": "", "stderr": "Set Actions secret API_KEY for your-name/your-repo" }
+```
+
+## Limits and refusals
+
+- Allowed groups / sub-commands only: release, secret, variable, workflow, run, cache, label, ruleset, repo (view/sync), pr, issue (see the tool description for the exact list); e.g. `gh pr create` is refused - use `create_pull_request`.
+- No shell, no `-R/--repo` (the repository is always owner/repo), no org/user secrets, no URLs.
+- The permission class comes from the sub-command (`list`/`view` = read, `delete` = destructive, others = write).
+- Output is scrubbed of secrets.
+
+## Related
+
+[`github_api`](github_api.md), [`upload_release_asset`](upload_release_asset.md), [`actions_run_trigger`](actions_run_trigger.md), [`github`](github.md)

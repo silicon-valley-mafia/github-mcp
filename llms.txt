@@ -11,6 +11,7 @@ Key facts for an agent:
 
 - [README](README.md): what it is, start here, safety, limits, repo map
 - [Tool reference](docs/TOOLS.md): every own tool with arguments and permission class (generated from the code)
+- [Command reference](docs/commands/README.md): one page per command - this server's and the official GitHub MCP tools - with when to use, example call, example reply, limits and related commands
 - [Agent instructions](docs/AGENT-INSTRUCTIONS.md): a block to paste into an agent's instructions
 - [Usage](docs/USAGE.md): connecting clients, first call, limits, error codes, paging, verbosity, github_api, git sessions, gh CLI, listing modes, runner layout
 - [Troubleshooting](docs/TROUBLESHOOTING.md): symptom -> cause -> fix
@@ -26,3 +27,4 @@ Key facts for an agent:
 - [Worker source](worker/src/index.js): front door
 - [Runner entry](runner/server.mjs): tool registration
 - [Doc generator](scripts/gen-tools-doc.mjs): regenerates docs/TOOLS.md
+- [Command docs generator](scripts/gen-commands-doc.mjs): regenerates docs/commands/ from the schemas, docs/commands/official-tools.json and docs/commands/notes/

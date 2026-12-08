@@ -1,7 +1,7 @@
 # Instructions for AI agents using this server
 
 Paste the block below into an agent's instructions (Copilot Studio "Instructions", a system prompt, a Claude project,
-a ChatGPT GPT). It is written for the default settings. Tool details: [TOOLS.md](TOOLS.md).
+a ChatGPT GPT). It is written for the default settings. Tool details: [TOOLS.md](TOOLS.md); one page per command with examples: [commands/](commands/README.md).
 
 ---
 
