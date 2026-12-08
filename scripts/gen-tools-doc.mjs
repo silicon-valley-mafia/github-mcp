@@ -16,22 +16,22 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DOC_PATH = path.join(ROOT, "docs", "TOOLS.md");
 
 // wake_runner lives in worker/src/index.js (not exported); its text is repeated here on purpose and kept short.
-const WAKE = { name: "wake_runner", description: "Start the runner ahead of time (it sleeps after 15 idle minutes and needs about 1 minute to start). Answers \"up\" only when the runner really answers (Worker 0.7.5); otherwise starts it and waits up to ~40 s.", inputSchema: { type: "object", properties: {} } };
+export const WAKE = { name: "wake_runner", description: "Start the runner ahead of time (it sleeps after 15 idle minutes and needs about 1 minute to start). Answers \"up\" only when the runner really answers (Worker 0.7.5); otherwise starts it and waits up to ~40 s.", inputSchema: { type: "object", properties: {} } };
 
-const cell = (s) => String(s ?? "").replace(/\r?\n+/g, " ").replace(/\|/g, "\\|").trim();
-function typeOf(p = {}) {
+export const cell = (s) => String(s ?? "").replace(/\r?\n+/g, " ").replace(/\|/g, "\\|").trim();
+export function typeOf(p = {}) {
   if (p.enum) return p.enum.map((v) => JSON.stringify(v)).join(" | ");
   if (Array.isArray(p.type)) return p.type.join(" | ");
   if (p.type === "array") return `array of ${p.items && p.items.type ? p.items.type : "any"}`;
   if (p.anyOf || p.oneOf) return (p.anyOf || p.oneOf).map((x) => x.type || "any").join(" | ");
   return p.type || "any";
 }
-function listing(name) {
+export function listing(name) {
   if (PREFIX_CORE.includes(name)) return "listed directly (core)";
   if (DEFAULT_LISTED.includes(name)) return "listed directly by default (setting `LISTED_TOOLS`)";
   return "through `github` {tool, arguments}";
 }
-function effect(name) {
+export function effect(name) {
   // The Worker unwraps these BEFORE the permission check (worker/src/index.js), so they carry no class of their own.
   if (name === GITHUB_TOOL.name || name === GITHUB_CALL_TOOL.name) return "that of the tool it runs (`find` / `schema`: read, metadata only)";
   if (name === GITHUB_TOOLS_TOOL.name) return "read (metadata from the cached tool list; nothing is read from GitHub)";
