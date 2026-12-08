@@ -55,6 +55,7 @@ const callLog = [];
 
 const results = {};
 const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing/i;
+const RATE_RE = /secondary rate limit|submitted too quickly|API rate limit exceeded|abuse detection/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {
@@ -63,7 +64,10 @@ async function t(tool, fn, { soft = false, label = tool } = {}) {
   } catch (e) {
     const full = String(e && e.message || e).replace(/\s+/g, " ");
     // Classify on the FULL message: request ids vary in length, so a fixed cut can drop the deciding words.
-    results[label] = { tool, status: soft && LIMIT_RE.test(full) ? "LIMITED" : "FAIL", ms: Date.now() - t0, note: full.slice(0, 240) };
+    // GitHub throttling is not a tool defect: report it as RATE (counted and shown, but the job stays green).
+    // Run 48036512485: the PAT hit a secondary limit mid-run and later calls failed over to the App.
+    const rate = RATE_RE.test(full);
+    results[label] = { tool, status: rate ? "RATE" : soft && LIMIT_RE.test(full) ? "LIMITED" : "FAIL", ms: Date.now() - t0, note: full.slice(0, 240) };
   }
 }
 const ok = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -682,6 +686,7 @@ async function main() {
     `Not called (${untested.length}): ${untested.join(", ") || "none"}`, "", `Clean-up: ${cleanup.join(", ")}`];
   fs.writeFileSync("e2e/tools-result.md", md.join("\n") + "\n");
   console.log(md.join("\n"));
+  if (counts.RATE) console.log(`::warning::${counts.RATE} test(s) hit GitHub throttling (RATE); re-run later to cover them.`);
   if (counts.FAIL) process.exitCode = 1;
 }
 
