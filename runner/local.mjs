@@ -107,7 +107,11 @@ const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_UR
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
   callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd, httpInfo] });
 const keyOk = runnerKeyMatches(runnerKey);
-const chain = withIdempotency(withQueue((req, res) => h.http(req, res), queue), idem);
+// #152: per-call `token` choice; the call context carries it (and #122 / #131 defaults) to the token pool.
+const { withCallContext } = await import("./call-context.mjs");
+const { withTokenChoice } = await import("./token-choice.mjs");
+const { tokenChoiceStats } = await import("./server.mjs");
+const chain = withIdempotency(withTokenChoice(withQueue(withCallContext((req, res) => h.http(req, res)), queue), pool, tokenChoiceStats), idem);
 const serve = withAudit(chain, audit, keyOk);
 
 let closed = false;
