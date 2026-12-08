@@ -249,6 +249,36 @@ try {
   await page.click("#ldef");
   step("listed tools: back to default", await until(async () => /saved \(default\)/.test(await page.locator("#lsmsg").innerText()) && !vars.has("LISTED_TOOLS")), await page.locator("#lsmsg").innerText());
 
+  // #158: the owner's exact steps on a row stored in the OLD shape (like a live row saved before #154/#155: no
+  // api_rules / listing / workflow_writes keys): workflow writes "on", then "on" + one repo, Save, red warning, Yes.
+  // Each save must store the value AND show "saved" next to the Save button (before 0.26.1 the line stayed empty).
+  {
+    const oldShape = { allow_tools: [], calls_per_minute: null, deny_paths: [], deny_tools: [], enabled: true, expires_at: null, label: "old-shape row", repos: [], tier: "full", write_branches: [] };
+    const p0 = stored(); p0.connections = { ...(p0.connections || {}), [id]: oldShape }; m.set("profiles", JSON.stringify(p0));
+    for (const variant of ["on", "repo"]) {
+      await page.goto(base + "/admin");
+      await page.waitForSelector(`#rows tr[data-id="${id}"]`, { timeout: 10000 });
+      await page.click(`#rows tr[data-id="${id}"]`);
+      await page.waitForSelector("#cp", { state: "visible" });
+      const WK = (sel) => P(`.pk[data-for="workflow_writes"] ${sel}`);
+      await WK("[data-pko]").click();
+      await WK('[data-pkv="on"]').click();
+      if (variant === "repo") await WK('[data-pkv="me/site"]').click();
+      const want = await P('[data-k="workflow_writes"]').inputValue();
+      await P('[data-a="save"]').click();
+      const warned = await until(() => page.locator("#rwarn").isVisible());
+      step(`#158 ${variant}: red warning before saving "${want}"`, warned);
+      if (warned) await page.click("#rwyes");
+      const ok = await until(async () => /saved/.test(await P(".m").innerText()));
+      const got = ((stored().connections || {})[id] || {}).workflow_writes;
+      step(`#158 ${variant}: stored and "saved" shown`, ok && JSON.stringify(got) === JSON.stringify(variant === "on" ? "on" : ["me/site"]), `stored=${JSON.stringify(got)} msg=${await P(".m").innerText()}`);
+      await shot(`06b-save-${variant}`);
+      const p1 = stored(); p1.connections[id] = { ...p1.connections[id], workflow_writes: "off" }; m.set("profiles", JSON.stringify(p1));
+    }
+    await page.goto(base + "/admin");
+    await page.waitForSelector("#rows tr", { timeout: 10000 });
+  }
+
   // Runner settings: set the first row to "off" and save; then clear it again.
   await until(async () => (await page.locator("#rsrows input").count()) > 0);
   const rsIn = page.locator("#rsrows input").first();
