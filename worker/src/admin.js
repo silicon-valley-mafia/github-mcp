@@ -10,7 +10,7 @@ import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tok
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -236,6 +236,46 @@ export async function getRepoVariables(env, names) {
   return { values };
 }
 
+let repoCache = null; // { at, repos, error }
+export function _resetSuggestCache() { repoCache = null; }
+async function listRepos(env) {
+  if (repoCache && Date.now() - repoCache.at < 300000) return repoCache;
+  if (!env.MCP_GH_PAT) return (repoCache = { at: Date.now(), repos: [], error: "MCP_GH_PAT not set" });
+  const repos = [];
+  let error = null;
+  try {
+    for (let page = 1; page <= 3; page++) {
+      const r = await fetch(`https://api.github.com/user/repos?per_page=100&sort=pushed&page=${page}`, {
+        headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (r.status !== 200) { error = `GitHub answered HTTP ${r.status}`; try { await r.body?.cancel(); } catch {} break; }
+      const list = await r.json();
+      if (!Array.isArray(list)) break;
+      for (const x of list) if (x && typeof x.full_name === "string") repos.push(x.full_name);
+      if (list.length < 100) break;
+    }
+  } catch (e) { error = "could not reach GitHub"; }
+  return (repoCache = { at: Date.now(), repos, error });
+}
+async function suggestions(env) {
+  const [rc, tools, extra] = await Promise.all([
+    listRepos(env),
+    env.STATE.get("tools", "json").catch(() => null),
+    loadExtra(env).then(publicView).catch(() => null),
+  ]);
+  const owners = [...new Set(rc.repos.map((r) => r.split("/")[0]))].map((o) => `${o}/*`);
+  const toolNames = tools && Array.isArray(tools.tools) ? [...new Set(tools.tools.map((t) => t && t.name).filter((n) => typeof n === "string"))].sort() : [];
+  return {
+    repos: [...owners, ...rc.repos], repos_error: rc.error,
+    workflows: [...rc.repos, ...rc.repos.map((r) => "!" + r)],
+    tokens: extra ? extra.tokens.map((t) => t.name) : [],
+    tools: toolNames,
+    branches: PICK_STATIC.branches, paths: PICK_STATIC.paths, api: PICK_STATIC.api,
+  };
+}
+
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
 function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
 
@@ -412,6 +452,10 @@ export async function handleAdmin(request, env, path, deps) {
       ...(await connectionsView(env, clientKeys)), log: s.log || [],
     });
   }
+
+  // #154: choices for the pick-or-type list fields. Repositories come from GitHub (the main token, newest pushed
+  // first, at most 300), kept in memory for 5 minutes; tool names from the runner's last tools/list (KV "tools").
+  if (path === "/admin/api/suggest" && request.method === "GET") return j(await suggestions(env));
 
   if (path === "/admin/api/listed" && request.method === "POST") {
     // "Tools listed directly" (prefix listing). Applied at once (KV) AND written to the repo variable LISTED_TOOLS so a
@@ -722,7 +766,7 @@ function page(mode) {
 <meta name="robots" content="noindex"><title>github-mcp admin</title><style nonce="${nonce}">
 body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
-th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
+th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.pk{margin:.2rem 0 .4rem}.chip{display:inline-block;margin:.1rem .2rem .1rem 0;padding:0 .1rem 0 .4rem;border:1px solid #8c959f;border-radius:10px;background:#f6f8fa}.chip button{border:0;background:none;padding:0 .3rem;cursor:pointer;color:#cf222e}.pkb{margin-top:.2rem;padding:.3rem;border:1px solid #d0d7de;border-radius:4px;max-height:220px;overflow:auto}.pkb input{width:100%;box-sizing:border-box;margin-bottom:.3rem}.pko button{margin:.1rem .2rem .1rem 0;border:1px solid #d0d7de;border-radius:10px;background:#fff;cursor:pointer}.pko button.on{background:#ddf4ff;border-color:#0969da}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
 #app{display:none}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
@@ -777,10 +821,26 @@ const rbox=(r)=>{if(!r.restore)return"";const x=r.restore;const warn=x.via&&r.vi
 return '<div class="rst"><b>Reconnected?</b> '+(x.live?"Another sign-in":"An earlier sign-in")+' of this app (<code>'+esc(x.from)+'</code>'+(x.ended?", ended "+esc(x.ended):"")+(x.via?", sent back to <code>"+esc(x.via)+"</code>":"")+') had: <b>'+esc(psum(x.profile))+'</b>'+(warn?' <span class="err">— different site than this sign-in ('+esc(r.via)+'): check before restoring</span>':'')+'<br><button data-a="restore">Restore these permissions</button> <button data-a="dismiss">Dismiss</button></div>'};
 let cur=null;let dirty=false;let rowsById={};let presets={builtin:{},custom:{}};
 ${applyPreset.toString()}
+${pickList.toString()}
+${pickToggle.toString()}
+const PK=${JSON.stringify(PICK_FIELDS)};let sug=null,sugP=null;
+const sugLoad=()=>sug?Promise.resolve(sug):(sugP=sugP||api("/admin/api/suggest").then(({s,d})=>{sug=s===200?d:{};return sug}));
+function pkOpts(k){const f=PK[k];const d=sug||{};const all=[...(f.fixed||[]),...(d[f.src]||[])];return all.filter((x,i)=>all.indexOf(x)===i)}
+function pkChips(w,inp){w.querySelector(".chips").innerHTML=pickList(inp.value).map((v)=>'<span class="chip">'+esc(v)+'<button type="button" data-pkx="'+esc(v)+'" title="remove">×</button></span>').join("")||'<span class="muted">nothing chosen</span>'}
+function pkList(w,inp){const b=w.querySelector(".pko");if(!b)return;const k=w.dataset.for;const q=(w.querySelector("[data-pq]").value||"").toLowerCase();const cur=pickList(inp.value);const o=pkOpts(k).filter((x)=>!q||x.toLowerCase().includes(q));
+b.innerHTML=(sug?"":'<span class="muted">loading…</span>')+o.slice(0,150).map((x)=>'<button type="button" data-pkv="'+esc(x)+'"'+(cur.includes(x)?' class="on"':'')+'>'+esc(x)+'</button>').join("")+(o.length>150?'<div class="muted">'+(o.length-150)+' more: type to filter</div>':'')+(k==="repos"&&sug&&sug.repos_error?'<div class="err">'+esc(sug.repos_error)+'</div>':'')+(sug&&!o.length?'<div class="muted">no choices: type your own above</div>':'')}
+function pkSync(box){for(const k of Object.keys(PK)){const inp=box.querySelector('input[data-k="'+k+'"]');if(!inp)continue;let w=inp.nextElementSibling;
+if(!w||!w.classList.contains("pk")){w=document.createElement("div");w.className="pk";w.dataset.for=k;w.innerHTML='<span class="chips"></span> <button type="button" data-pko>choose…</button><div class="pkb" hidden><input data-pq placeholder="filter the choices"><div class="pko"></div></div>';inp.after(w)}
+pkChips(w,inp);pkList(w,inp)}}
+const pkInp=(w)=>w.previousElementSibling;
+$("cp").addEventListener("click",async(ev)=>{const x=ev.target.closest("[data-pkx],[data-pkv],[data-pko]");if(!x)return;const w=x.closest(".pk");if(!w)return;ev.preventDefault();ev.stopPropagation();const inp=pkInp(w);const k=w.dataset.for;
+if(x.hasAttribute("data-pko")){const b=w.querySelector(".pkb");b.hidden=!b.hidden;x.textContent=b.hidden?"choose…":"hide choices";if(!b.hidden){pkList(w,inp);await sugLoad();pkList(w,inp);w.querySelector("[data-pq]").focus()}return}
+const v=x.dataset.pkx??x.dataset.pkv;inp.value=pickToggle(inp.value,v,PK[k].exclusive||[]);inp.dispatchEvent(new Event("input",{bubbles:true}))},true);
+$("cp").addEventListener("input",(ev)=>{const t=ev.target;if(t.hasAttribute("data-pq")){const w=t.closest(".pk");pkList(w,pkInp(w));return}if(t.dataset.k&&PK[t.dataset.k]){const w=t.nextElementSibling;if(w&&w.classList.contains("pk")){pkChips(w,t);pkList(w,t)}}});
 const F=(lab,help,inner)=>'<label>'+lab+'</label>'+inner+(help?'<div class="h">'+help+'</div>':'');
 const popts=()=>'<option value="">(choose a preset)</option><optgroup label="built-in">'+Object.keys(presets.builtin).map((n)=>'<option value="b:'+esc(n)+'">'+esc(n)+'</option>').join("")+'</optgroup><optgroup label="your presets">'+Object.keys(presets.custom).map((n)=>'<option value="c:'+esc(n)+'">'+esc(n)+'</option>').join("")+'</optgroup>';
 const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.custom[v.slice(2)]||{}).fields;
-const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","api_rules","extra_tokens","token_choice","listing","allow_tools","deny_tools","calls_per_minute"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=J(p[k])}};
+const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","api_rules","extra_tokens","token_choice","listing","allow_tools","deny_tools","calls_per_minute"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=J(p[k])}if(typeof pkSync==="function")pkSync(box)};
 const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
 function closeP(){cur=null;dirty=false;$("cp").style.display="none";selRow()}
 function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
@@ -811,7 +871,7 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +'<fieldset><legend>Earlier versions</legend><div class="h">What this connection had before its last changes (newest first, up to 5). Load one to fill the form with it; nothing changes until you press Save, and the warnings still apply.</div>'
 +((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>':'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
-$("cp").style.display="block";$("cp").scrollTop=0;selRow()}
+$("cp").style.display="block";$("cp").scrollTop=0;pkSync(box);selRow()}
 $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
@@ -850,8 +910,8 @@ if(a==="psave"&&presets.custom[name]&&!confirm("Replace your preset "+name+"?"))
 const r=await api("/admin/api/presets",a==="psave"?{action:"save",name,fields:rf()}:{action:"delete",name});if(r.s!==200){msg('<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>');return}presets.custom=r.d.presets;tr.querySelector("[data-p]").innerHTML=popts();$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";msg('<span class="ok">preset '+esc(name)+(a==="psave"?" saved":" deleted")+'</span>');return}
 if((a==="restore"||a==="dismiss")&&!confirm(a==="restore"?"Give this sign-in the permissions shown?":"Stop offering these permissions for this sign-in?"))return;
 if(a==="noidle"){g("oauth_idle_days").value="off";return}
-if(a==="wfon"){g("workflow_writes").value="on";return}
-if(a==="wfoff"){g("workflow_writes").value="off";return}
+if(a==="wfon"){g("workflow_writes").value="on";pkSync(tr);dirty=true;return}
+if(a==="wfoff"){g("workflow_writes").value="off";pkSync(tr);dirty=true;return}
 if(a==="noexp"){g("expires_at").value="";return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
 if(a==="save"&&tr.dataset.ok!=="1"){const rk=riskyChanges(profs[id]||{},body.profile,tiers);if(rk.length){const w=wideningChanges(profs[id]||{},body.profile,tiers);pend=tr;$("rwid").textContent=id;$("rwlist").innerHTML=rk.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=w.length?"All changes that widen access: "+w.join("; "):"";$("rwarn").style.display="block";$("rwno").focus();return}}

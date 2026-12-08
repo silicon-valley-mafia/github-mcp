@@ -133,6 +133,47 @@ export function applyPreset(current, fields) {
   return out;
 }
 
+// #154 pick-or-type list fields (owner request 2026-12-08). The text box stays the source of truth (what you type is
+// what is saved); the picker only edits that text. Each field: src = which suggestion list fills its choices,
+// fixed = always offered, exclusive = values that stand alone (picking one replaces the rest; picking anything else
+// drops them).
+export const PICK_FIELDS = {
+  repos: { src: "repos", fixed: [] },
+  write_branches: { src: "branches", fixed: [] },
+  deny_paths: { src: "paths", fixed: [] },
+  workflow_writes: { src: "workflows", fixed: ["off", "on"], exclusive: ["off", "on"] },
+  extra_tokens: { src: "tokens", fixed: ["default", "all", "none"], exclusive: ["default", "all", "none"] },
+  api_rules: { src: "api", fixed: [] },
+  allow_tools: { src: "tools", fixed: [] },
+  deny_tools: { src: "tools", fixed: [] },
+};
+// Runs in the page too (injected): "a, b,,c" / new lines -> ["a","b","c"] (trimmed, no duplicates, order kept).
+export function pickList(text) {
+  const out = [];
+  for (const x of String(text ?? "").split(/[,\n]/)) { const v = x.trim(); if (v && !out.includes(v)) out.push(v); }
+  return out;
+}
+// Runs in the page too (injected): add item if absent, remove it if present; exclusive values stand alone.
+export function pickToggle(text, item, exclusive) {
+  const ex = Array.isArray(exclusive) ? exclusive : [];
+  const v = String(item ?? "").trim();
+  let cur = [];
+  for (const x of String(text ?? "").split(/[,\n]/)) { const y = x.trim(); if (y && !cur.includes(y)) cur.push(y); }
+  if (!v) return cur.join(", ");
+  if (cur.includes(v)) return cur.filter((x) => x !== v).join(", ");
+  if (ex.includes(v)) return v;
+  cur = cur.filter((x) => !ex.includes(x));
+  cur.push(v);
+  return cur.join(", ");
+}
+// Choices that need no GitHub call (the page adds the repositories, tool names and extra-token names it is sent).
+export const PICK_STATIC = {
+  branches: ["main", "master", "dev", "develop", "agent/*", "feat/*", "fix/*", "release/*", "claude/*", "copilot/*", "codex/*"],
+  paths: [".github/**", ".github/workflows/**", "secrets/**", "**/*.env", "**/.env*", "**/*.pem", "**/*.key", "*.lock", "docs/**", "README.md"],
+  api: ["GET /repos/**", "GET /search/**", "GET /user", "GET /orgs/**", "POST /repos/*/*/issues", "POST /repos/*/*/issues/*/comments",
+    "POST /repos/*/*/pulls", "PATCH /repos/*/*/pulls/*", "POST /graphql", "* /repos/**"],
+};
+
 // Earlier versions per connection (#141, backlog B4 lite: undo without the private config repo). Kept INSIDE the
 // profiles KV object (data.history), so it costs no extra KV write: each save / reset / restore / import that really
 // changes a connection pushes the version it replaced (the effective profile, stored or default). The page can load
