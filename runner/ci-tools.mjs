@@ -29,7 +29,7 @@ export const CI_TOOLS = [
       "finish, then return one state: success / failure / failing (a check failed, others still running) / pending / " +
       "cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check " +
       "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
-      "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90; 0 = report now); if " +
+      "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if " +
       "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
       "soon as one check fails. Read-only.",
     inputSchema: {
@@ -291,6 +291,14 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const failFast = a.fail_fast !== false;
         const logLines = clamp(a.log_lines, 0, CI_LIMITS.logLinesMax, CI_LIMITS.logLinesDefault);
         const maxJobs = clamp(a.max_failed_jobs, 0, CI_LIMITS.jobsMax, CI_LIMITS.jobsDefault);
+        // #173: numbers outside the limits are capped, not refused - say so, and pass the used value on in `next`.
+        const used = { timeout_s: timeout, poll_s: poll, log_lines: logLines, max_failed_jobs: maxJobs };
+        const adjusted = {};
+        for (const k of Object.keys(used)) {
+          if (a[k] === undefined || a[k] === null || a[k] === "") continue;
+          const n = Number(a[k]);
+          if (!Number.isFinite(n) || n !== used[k]) adjusted[k] = { asked: a[k], used: used[k] };
+        }
         if (a.names !== undefined && (!Array.isArray(a.names) || a.names.some((n) => typeof n !== "string" || !n))) throw new Error("names must be a list of non-empty texts");
         const names = (a.names || []).map((n) => n.toLowerCase());
         if (a.ignore !== undefined && (!Array.isArray(a.ignore) || a.ignore.some((n) => typeof n !== "string" || !n))) throw new Error("ignore must be a list of non-empty check names");
@@ -323,6 +331,10 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ...(checks.length > CI_LIMITS.checksMax ? { checks_truncated: checks.length - CI_LIMITS.checksMax } : {}),
           ...(warnings.length ? { warnings } : {}),
         };
+        if (Object.keys(adjusted).length) {
+          res.adjusted = adjusted;
+          res.adjusted_note = `Out-of-range numbers were capped (timeout_s 0-${CI_LIMITS.timeoutMax} per call: one call must stay under the Worker's request limit). For a longer wait, call again with \`next\`.`;
+        }
         if (failed.length) res.failed = await failureLogs(a, failed, logLines, maxJobs);
         if (cancelled.length) {
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
@@ -331,7 +343,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
-          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = a[k];
+          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
           if (v.state === "failing") next.fail_fast = false;
           res.next = next;
           res.note = v.state === "no_checks"

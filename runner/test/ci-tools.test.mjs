@@ -103,6 +103,13 @@ test("timeout_s 0 = one look, no wait; limits clamp (90 s max, 5 s min poll)", a
   assert.ok(r2.naps.every((n) => n <= 5000) && r2.naps[0] === 5000);
   // a full SHA is not resolved again
   assert.ok(!r.calls.some((u) => /\/commits\/[^/]+$/.test(u)));
+  // #173: the cap is reported and `next` carries the used values, never the asked ones
+  assert.deepEqual(res2.adjusted, { timeout_s: { asked: 9999, used: CI_LIMITS.timeoutMax }, poll_s: { asked: 1, used: CI_LIMITS.pollMin } });
+  assert.match(res2.adjusted_note, /capped/);
+  assert.equal(res2.next.timeout_s, CI_LIMITS.timeoutMax);
+  assert.equal(res2.next.poll_s, CI_LIMITS.pollMin);
+  assert.equal(res.adjusted, undefined, "in-range values: no adjusted field");
+  assert.equal(res.next.timeout_s, 0);
 });
 
 test("fail_fast (default) returns at the first failure; fail_fast false keeps waiting", async () => {
