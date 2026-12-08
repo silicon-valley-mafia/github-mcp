@@ -154,6 +154,9 @@ jobs:
           AUDIT_LOG_REPO: ${{ env.PTR_AUDIT_LOG_REPO }}
           CONFIG_REPO: ${{ env.PTR_CONFIG_REPO }}
           AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
+          # Optional extra GitHub tokens from other accounts (#156): one "name=token[,mine|this]" per line. Read at
+          # runner start; the admin page lists them as "secret". Unset = only the admin-page tokens. docs/ADMIN.md.
+          EXTRA_GH_PATS: ${{ secrets.EXTRA_GH_PATS }}
           # Optional variables (docs/OWNER-SETUP.md); unset or invalid = defaults (30 s, github-mcp-audit, default branch).
           AUDIT_LOG_DIR: ${{ vars.AUDIT_LOG_DIR }}
           AUDIT_FLUSH_MS: ${{ vars.AUDIT_FLUSH_MS }}
