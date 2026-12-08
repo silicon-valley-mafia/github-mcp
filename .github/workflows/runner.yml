@@ -159,6 +159,15 @@ jobs:
           AUDIT_FLUSH_MS: ${{ vars.AUDIT_FLUSH_MS }}
           USAGE_ROLLUP: ${{ vars.USAGE_ROLLUP }}
           USAGE_DIR: ${{ vars.USAGE_DIR }}
+          # #172 (b): copy this runner's finished job logs to this repo (unset = off).
+          LOG_KEEP_REPO: ${{ vars.LOG_KEEP_REPO }}
+          LOG_KEEP_EVERY_MIN: ${{ vars.LOG_KEEP_EVERY_MIN }}
+          LOG_KEEP_RECENT: ${{ vars.LOG_KEEP_RECENT }}
+          # #162: size watch on the log repos (empty = defaults 800 / 1000 MB, every 360 min; STORAGE_WATCH=off disables).
+          STORAGE_WATCH: ${{ vars.STORAGE_WATCH }}
+          STORAGE_WARN_MB: ${{ vars.STORAGE_WARN_MB }}
+          STORAGE_FULL_MB: ${{ vars.STORAGE_FULL_MB }}
+          STORAGE_EVERY_MIN: ${{ vars.STORAGE_EVERY_MIN }}
           AUDIT_LOG_BRANCH: ${{ vars.AUDIT_LOG_BRANCH }}
         # exec: on cancel GitHub signals ONLY the step's own shell process. Without exec that is a `bash -e` parent that
         # just waits, run.sh never sees SIGINT, its cleanup trap never runs (no unregister, no audit flush) and GitHub
