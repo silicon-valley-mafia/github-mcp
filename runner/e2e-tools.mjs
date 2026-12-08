@@ -352,6 +352,44 @@ async function main() {
     return "created + deleted temp repo";
   }, { soft: true });
 
+  // ---------------- #152 token choice: who the commit is authored as ----------------
+  // token "user" = the owner's PAT (author = get_me's login); token "reserve" = the GitHub App (author = "<app>[bot]").
+  // Own tool (commit_files) and official tool (create_or_update_file). SKIP when this server has no reserve.
+  {
+    let hasReserve = false;
+    try { hasReserve = !!(await call("server_info")).tokens?.has_reserve; } catch {}
+    const authorOf = async (sha) => JSON.stringify(await call("github_api", { path: `/repos/${O}/${R}/commits/${sha}`, fields: ["author.login", "commit.author.name"] }));
+    const shaOf = (r) => r?.commit?.sha || r?.commit || r?.sha;
+    const mine = String(meta.login || O);
+    await t("commit_files", async () => {
+      const r = await call("commit_files", { owner: O, repo: R, branch: B, message: "e2e: token user", files: [{ path: `x/${RUN}/as-user.txt`, text: "user\n" }], token: "user" });
+      const a = await authorOf(shaOf(r));
+      ok(a.includes(`"${mine}"`) && !/\[bot\]/.test(a), `token user authored as ${a}`);
+      return `user -> ${mine}`;
+    }, { label: "token user: commit author (own tool)" });
+    if (!hasReserve) {
+      for (const l of ["token reserve: commit author (own tool)", "token reserve: commit author (official tool)"]) results[l] = { tool: "token", status: "SKIP", ms: 0, note: "no reserve on this server (server_info.tokens.has_reserve false)" };
+    } else {
+      await t("commit_files", async () => {
+        const r = await call("commit_files", { owner: O, repo: R, branch: B, message: "e2e: token reserve", files: [{ path: `x/${RUN}/as-reserve.txt`, text: "reserve\n" }], token: "reserve" });
+        const a = await authorOf(shaOf(r));
+        ok(/\[bot\]/.test(a), `token reserve authored as ${a}`);
+        return a.match(/[\w.-]+\[bot\]/)?.[0];
+      }, { label: "token reserve: commit author (own tool)" });
+      await t("create_or_update_file", async () => {
+        const r = await call("create_or_update_file", { owner: O, repo: R, branch: B, path: `x/${RUN}/as-reserve-official.txt`, content: "reserve official\n", message: "e2e: token reserve (official)", token: "reserve" });
+        const a = await authorOf(r?.commit?.sha);
+        ok(/\[bot\]/.test(a), `token reserve (official) authored as ${a}`);
+        return a.match(/[\w.-]+\[bot\]/)?.[0];
+      }, { label: "token reserve: commit author (official tool)" });
+    }
+    await t("token", async () => {
+      try { await call("commit_files", { owner: O, repo: R, branch: B, message: "x", files: [{ path: `x/${RUN}/never.txt`, text: "x" }], token: "nobody" }); }
+      catch (e) { ok(/token/i.test(e.message), e.message); return "refused"; }
+      throw new Error("token \"nobody\" was NOT refused");
+    }, { label: "token: bad value refused" });
+  }
+
   // ---------------- issues / labels ----------------
   let i1, i2, i1id, i2id;
   await t("label_write", async () => { await call("label_write", { method: "create", owner: O, repo: R, name: `e2e-${RUN}`, color: "0e8a16", description: "e2e" }); await call("label_write", { method: "update", owner: O, repo: R, name: `e2e-${RUN}`, description: "e2e updated" }); });
