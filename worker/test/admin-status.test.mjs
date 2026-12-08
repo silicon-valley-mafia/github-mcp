@@ -350,6 +350,7 @@ test("the page: compact list + side panel with grouped, explained fields and pre
   assert.match(js, /profile:rf\(\)/);
   assert.match(js, /if\(s===200\)\{dirty=false;await load\(\);/, "a successful save reloads, then shows its result");
   assert.ok(js.includes("<b>saved</b> at ") && js.includes("<b>Not saved:</b> ") && js.includes("could not reach the server"), "#158: Save always shows a result");
+  assert.ok(js.includes("saving…") && js.includes("ac.abort()") && js.includes("<b>Page error:</b> ") && js.includes("unhandledrejection"), "#158: saving indicator, request timeout, page errors shown");
   assert.doesNotThrow(() => new Function(js));
 });
 

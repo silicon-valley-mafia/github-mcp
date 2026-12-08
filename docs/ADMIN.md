@@ -237,6 +237,9 @@ can now do, and the save happens only after **Yes, save anyway** (**Cancel** kee
 **Every Save shows its result** next to the Save button (Worker 0.26.1, #158): `saved at HH:MM:SS UTC` (with the stored
 workflow-file setting), or `Not saved: <reason>`. `your admin login ended` means the page session ran out (or the page
 was switched off): log in again and redo the change. If the line stays empty, the save did not happen.
+Since Worker 0.26.2 the line shows `saving…` at once; a request with no answer is stopped after 25 s
+(`no answer from the server within 25 s`), and any script error shows as `Page error: …`. Check the Worker version in the
+Status line first: if it is older than the one on main, reload the page (Ctrl+F5).
 
 No password is asked again (owner decision 2026-12-06).
 
