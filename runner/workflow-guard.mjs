@@ -10,7 +10,8 @@
 //     otherwise refused.
 // The check fails CLOSED (it is a permission check): if GitHub can't answer, the call is refused with the reason,
 // except a 404 for the PR / commit itself, which is left to GitHub (it answers 404 too and nothing changes).
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh } from "./call-context.mjs";
+const G = (gh) => internalGh("guards", gh); // #157: these reads are the server's own safety checks
 
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
 export const workflowGuardStats = { checked: 0, refused: 0, last: null };
@@ -58,6 +59,7 @@ async function run(stats, what, fn) {
 
 // Merging `head` into `base` (branch names or shas).
 export function checkMergeWorkflows(gh, owner, repo, base, head, what = "this merge", stats = workflowGuardStats) {
+  gh = G(gh);
   return run(stats, what, async () => {
     const mb = await mergeBase(gh, owner, repo, base, head);
     const [a, b] = await Promise.all([workflowsSig(gh, owner, repo, mb), workflowsSig(gh, owner, repo, head)]);
@@ -67,6 +69,7 @@ export function checkMergeWorkflows(gh, owner, repo, base, head, what = "this me
 
 // Merging pull request `number`.
 export function checkPullMergeWorkflows(gh, owner, repo, number, stats = workflowGuardStats) {
+  gh = G(gh);
   return run(stats, `merging pull request #${number}`, async () => {
     const pr = await gh("GET", `/repos/${owner}/${repo}/pulls/${encodeURIComponent(number)}`, undefined, { allow: [404] });
     if (pr.status === 404) throw new Gone("no such pull request");
@@ -80,6 +83,7 @@ export function checkPullMergeWorkflows(gh, owner, repo, number, stats = workflo
 
 // Moving / creating refs/<ref> ("heads/x" or "tags/v1") at commit `sha`; `old` = its current commit or null.
 export function checkRefWorkflows(gh, owner, repo, ref, sha, old, stats = workflowGuardStats) {
+  gh = G(gh);
   const what = `moving refs/${ref} to ${String(sha).slice(0, 12)}`;
   return run(stats, what, async () => {
     const target = await workflowsSig(gh, owner, repo, sha);
@@ -106,6 +110,7 @@ async function currentRef(gh, owner, repo, ref) {
 // github_api calls that merge or move refs. Returns a refusal text or null. `call` = parseApiCall result.
 export async function checkApiWorkflows(gh, call, body, readRef = currentRef, stats = workflowGuardStats) {
   if (!call || call.graphql || !call.write || call.scope !== "repo") return null;
+  gh = G(gh);
   const { owner, repo } = call;
   const rest = call.path.replace(/^\/repos\/[^/]+\/[^/]+/, "");
   let m;

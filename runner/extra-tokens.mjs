@@ -16,6 +16,7 @@
 //      most calls left.
 // Tokens never leave this module except as the Authorization of a GitHub request; stats() shows names and numbers.
 import { allowedExtraTokens, noteExtraTokenUsed } from "./call-context.mjs";
+import { parseRepoRules, ruleFor as matchRule } from "../worker/src/token-rules.js";
 
 const API = "https://api.github.com";
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -58,6 +59,9 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const list = new Map(); // name -> record
   const stats = { resolved: 0, used: {}, primary_preferred: 0, access_checks: 0, worker_pulls: 0, worker_errors: 0, last_worker_error: null };
   let preferDefault = normPref(env.EXTRA_TOKENS_PREFER, "mine");
+  // #156 / #157: env (REPO_TOKEN_RULES / INTERNAL_TOKEN, e.g. local mode) until the Worker sends its own.
+  const envRules = parseRepoRules(env.REPO_TOKEN_RULES || "");
+  let workerRules = null, workerInternal = null;
   let workerVersion = null;
   const envErrors = [];
   let primaryLogin = null; // the main token's account (init), to refuse an "extra" token of the same account
@@ -198,6 +202,9 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
       const d = await r.json();
       if (d && PREFS.includes(d.prefer_default)) preferDefault = d.prefer_default;
+      // #156 / #157: rules and the internal choice come with the list (an older Worker sends neither: keep env ones).
+      if (d && Array.isArray(d.repo_rules)) workerRules = parseRepoRules(d.repo_rules).rules;
+      if (d && typeof d.internal_token === "string") workerInternal = d.internal_token;
       if (d && d.version === workerVersion) return;
       const got = Array.isArray(d && d.tokens) ? d.tokens.filter((x) => x && validName(x.name) && typeof x.token === "string" && x.token) : [];
       for (const [n, rr] of list) if (rr.source === "admin" && !got.some((x) => x.name === n && x.token === rr.token)) list.delete(n);
@@ -250,6 +257,25 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       await pushStatus();
     },
     resolve,
+    // #156: the named extra token for owner/repo if it may and can do the call now ({ name, token }), else
+    // { problem } (why not). Same checks as resolve(), minus the preference logic.
+    useNamed({ name, owner, repo, write = false } = {}) {
+      const r = list.get(name);
+      const k = `${owner}/${repo}`.toLowerCase();
+      if (!r) return { problem: `extra token "${name}" is not on this server` };
+      if (!allowedName(allowedNow(), name)) return { problem: `this connection may not use the extra token "${name}"` };
+      if (!r.enabled || !r.login) return { problem: `extra token "${name}" is not working (${r.reason || "not checked yet"})` };
+      if (r.exhaustedUntil > now()) return { problem: `extra token "${name}" has no calls left this hour` };
+      if (!r.repos.has(k)) return { problem: `extra token "${name}" does not reach ${owner}/${repo}` };
+      if (write && !r.repos.get(k).push) return { problem: `extra token "${name}" cannot write to ${owner}/${repo}` };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      noteExtraTokenUsed(name);
+      return { name, token: r.token };
+    },
+    rules() { return workerRules || envRules.rules; },
+    ruleFor(owner, repo) { return matchRule(workerRules || envRules.rules, owner, repo); },
+    internalToken() { return workerInternal !== null ? workerInternal : String(env.INTERNAL_TOKEN || ""); },
+    ruleErrors() { return workerRules ? [] : envRules.errors; },
     noteReply,
     names() { return [...list.keys()]; },
     nameOf(tok) { for (const r of list.values()) if (r.token === tok) return r.name; return null; },

@@ -14,7 +14,8 @@
 import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
-import { tokenChoice, noteExtraTokenUsed, tokenAccess } from "./call-context.mjs";
+import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea } from "./call-context.mjs";
+import { parseInternalToken, ruleText } from "../worker/src/token-rules.js";
 
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -160,6 +161,13 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     const want = tokenChoice();
     if (want === "user") return sources[0];
     if (want === "reserve") return bestReserve(now()) || sources[0];
+    // #157: the server's own calls (audit / labels / guards) follow INTERNAL_TOKEN when that can run now.
+    const ip = internalPref();
+    if (ip.choice !== "auto") {
+      const s = ip.choice === "user" ? mainIfUsable() : reserveIfUsable();
+      if (s) { bump("internal", `${ip.area}:${s === sources[0] ? "main" : "reserve"}`); return s; }
+      bump("internal", `${ip.area}:fallback`);
+    }
     const choice = pick();
     if (choice.name === "primary" || !what || !isUserScoped(what)) return restrict(choice);
     const p = sources[0], t = now();
@@ -183,6 +191,51 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       + " (admin page -> Connections -> GitHub tokens it may use). Nothing was sent to GitHub.");
     e.code = "TOKEN_NOT_ALLOWED";
     throw e;
+  }
+
+  // #156 / #157 helpers. A source a rule or INTERNAL_TOKEN asks for, only when this call may use it AND it can run now
+  // (else null = fall back to the normal choice).
+  function mainIfUsable() {
+    const p = sources[0], t = now();
+    if (!tokenAccess().main || !p.enabled || !p.token) return null;
+    if (p.resetAt && p.resetAt <= t) return p;
+    return p.exhaustedUntil <= t && p.remaining !== 0 ? p : null;
+  }
+  function reserveIfUsable() {
+    if (!tokenAccess().reserve || switchAt() < 0) return null;
+    const r = bestReserve(now());
+    return r && r.remaining !== 0 ? r : null;
+  }
+  function bump(group, key) { const g = (stats[group] = stats[group] || {}); g[key] = (g[key] || 0) + 1; }
+  // { area, choice } for the running internal call (choice "auto" outside one, or when the call made its own choice).
+  function internalPref() {
+    const area = internalArea();
+    // (tokenChoice: every caller already handles an explicit choice first; kept as a deliberate redundant guard.)
+    if (!area || tokenChoice() !== "auto") return { area, choice: "auto" };
+    const raw = extras && extras.internalToken ? extras.internalToken() : String(env.INTERNAL_TOKEN || "");
+    const v = parseInternalToken(raw).value;
+    return { area, choice: v[area] || "auto" };
+  }
+  // #156: what the repository rule for owner/repo says for this call:
+  //   null                        -> no rule (or it is a soft rule that cannot run now): normal choice
+  //   { name, token, src? }       -> use this token (src = the pool source for main / reserve, absent for extras)
+  //   { error }                   -> an "only" rule that cannot run now: refuse, nothing sent
+  function ruleToken({ owner, repo, write = false } = {}) {
+    if (tokenChoice() !== "auto" || internalPref().choice !== "auto" || !extras || !extras.ruleFor) return null;
+    const rule = extras.ruleFor(owner, repo);
+    if (!rule) return null;
+    let s = null, problem = null;
+    if (rule.token === "main") { s = mainIfUsable(); if (!s) problem = tokenAccess().main ? "the main token has no calls left this hour" : "this connection may not use the main token"; }
+    else if (rule.token === "reserve") { s = reserveIfUsable(); if (!s) problem = !tokenAccess().reserve ? "this connection may not use the reserve" : "the reserve GitHub App is not set up, switched off or out of calls"; }
+    else {
+      const ex = extras.useNamed({ name: rule.token, owner, repo, write });
+      if (ex && ex.token) { bump("rules", `${rule.token}`); return { name: ex.name, token: ex.token }; }
+      problem = ex && ex.problem;
+    }
+    if (s) { bump("rules", rule.token); return { name: s.name, token: s.token, src: s }; }
+    bump("rules", `${rule.token}:${rule.only ? "refused" : "fallback"}`);
+    if (!rule.only) return null;
+    return { error: `REPO_TOKEN_RULE: the rule "${ruleText(rule)}" allows only that token for ${owner}/${repo}, and ${problem || "it cannot do this call now"} (admin page -> Extra GitHub tokens -> Token rules per repository). Nothing was sent to GitHub.` };
   }
 
   // #152: the reserve an explicit "reserve" call uses: usable, most calls left (an exhausted one only if nothing else).
@@ -281,6 +334,8 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     async extraFor(what) { return extras && tokenChoice() === "auto" ? extras.resolve({ ...what, noPrimary: !tokenAccess().main }) : null; }, // #152: explicit choice = no extras; #155
     noteExtraReply(name, status, headers) { if (extras) extras.noteReply(name, status, headers); },
     extraOwners() { return extras ? extras.owners() : []; },
+    // #156: for the official-tool path (it knows owner/repo from the arguments). See ruleToken above.
+    ruleToken,
     // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
     current(tool) { const s = pickFor(tool ? { tool } : null); if (tokenChoice() !== "auto") noteExtraTokenUsed(s.name); return s.token; },
     // #152: the per-call choice (auto | user | reserve) and whether it can run now.
@@ -314,7 +369,22 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         observe(s.name, res.headers, res.status, text);
         return res;
       }
-      if (extras) {
+      // #156: a repository rule (prefer / only a token for this repository).
+      const rr0 = repoOfUrl(url);
+      if (rr0) {
+        const m0 = String(init.method || "GET").toUpperCase();
+        const rt = ruleToken({ owner: rr0.owner, repo: rr0.repo, write: m0 !== "GET" && m0 !== "HEAD" });
+        if (rt && rt.error) { const e = new Error(rt.error); e.code = "REPO_TOKEN_RULE"; throw e; }
+        if (rt) {
+          if (rt.src) noteExtraTokenUsed(rt.src.name);
+          const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } });
+          if (rt.src) { const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : ""; observe(rt.src.name, res.headers, res.status, text); }
+          else extras.noteReply(rt.name, res.status, res.headers);
+          return res;
+        }
+      }
+      // #157: an internal call with its own INTERNAL_TOKEN choice skips the extra tokens (pickFor applies the choice).
+      if (extras && internalPref().choice === "auto") {
         const rr = repoOfUrl(url);
         const m = String(init.method || "GET").toUpperCase();
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
@@ -347,6 +417,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         expiry_warn_days: wd, expiry_warning: sources.some((s) => { const e = ex(s); return !!(e && e.expiry_warning); })
           || (extras ? extras.stats().tokens.some((x) => x.enabled && typeof x.days_left === "number" && x.days_left <= wd) : false),
         ...(extras ? { extra: extras.stats() } : {}),
+        // #156 / #157: what is configured (counters of what was used are in stats.rules / stats.internal above).
+        ...(extras && extras.rules ? { repo_rules: extras.rules().map(ruleText), ...(extras.ruleErrors().length ? { repo_rule_errors: extras.ruleErrors() } : {}),
+          internal_token: (() => { const p = parseInternalToken(extras.internalToken()); return p.error ? { error: p.error, using: p.value } : p.value; })() } : {}),
         sources: sources.map((s) => ({ name: s.name, kind: s.kind, enabled: s.enabled, reason: s.reason, account: s.login,
           remaining: s.remaining, limit: s.limit, reset_at: s.resetAt ? new Date(s.resetAt).toISOString() : null,
           exhausted_until: s.exhaustedUntil > t ? new Date(s.exhaustedUntil).toISOString() : null,

@@ -15,6 +15,7 @@
 // rather than guess. Error results are never labelled. Setting IFC_LABELS: on (default) | off.
 import { parseResearchId } from "../worker/src/research-ids.js";
 import { DRY_RUN_TOOLS } from "../worker/src/profiles.js";
+import { internalGh } from "./call-context.mjs";
 
 export const PT = Object.freeze({ integrity: "trusted", confidentiality: "private" });
 export const PU = Object.freeze({ integrity: "untrusted", confidentiality: "private" });
@@ -63,7 +64,7 @@ export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttl
     if (hit && now() - hit.at < ttlMs) return hit.priv;
     st.lookups++;
     try {
-      const d = (await gh("GET", `/repos/${owner}/${repo}`)).data;
+      const d = (await internalGh("labels", gh)("GET", `/repos/${owner}/${repo}`)).data; // #157
       if (!d || typeof d.private !== "boolean") throw new Error("no visibility");
       cache.set(k, { priv: d.private, at: now() });
       if (cache.size > 2000) cache.delete(cache.keys().next().value);

@@ -46,6 +46,26 @@ export function runWithContext(ctx, fn) {
   return als.run({ workflows: false, tokens: null, tokenChoice: "auto", access: ALL_ACCESS, ...ctx }, fn);
 }
 
+// #157: GitHub calls the server makes for itself (audit log, labels, guards) run tagged with their area, so the token
+// pool can apply INTERNAL_TOKEN. inherit=true keeps the caller's limits (labels / guards act for that call);
+// inherit=false starts clean (the audit log is the server's own business, not the connection's).
+export function runInternal(area, fn, { inherit = true } = {}) {
+  const base = inherit ? als.getStore() : null;
+  if (base && !base.usedTokens) base.usedTokens = []; // shared array: tokens used inside still reach the call's audit line
+  return als.run({ workflows: false, tokens: null, tokenChoice: "auto", access: ALL_ACCESS, ...(base || {}), internal: area }, fn);
+}
+// A gh(method, path, ...) client whose every call runs as internal `area` (idempotent: wrapping twice is harmless).
+export function internalGh(area, gh, opts) {
+  if (!gh || gh.__internal === area) return gh;
+  const w = (...a) => runInternal(area, () => gh(...a), opts);
+  w.__internal = area;
+  return w;
+}
+export function internalArea() {
+  const s = als.getStore();
+  return s && s.internal ? s.internal : null;
+}
+
 // #131: extra tokens this call actually ran with (names), for its audit line.
 export function noteExtraTokenUsed(name) {
   const s = als.getStore();
