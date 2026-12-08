@@ -75,6 +75,8 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
 8. Next runner start: `server_info` → `tokens` → source `app` shows `enabled: true`, your account and its calls left. Delete the downloaded `.pem` from your computer once stored.
 | `AUDIT_FLUSH_MS` | `5000` .. `3600000` (default `30000`) | How often the runner writes audit events (one commit per write while busy). E.g. `300000` = every 5 min = less history noise, but up to 5 min of events lost if the runner is killed. Invalid = default. |
 | `AUDIT_LOG_DIR` | folder (default `github-mcp-audit`) | Folder inside the log repo. Plain relative path only; invalid = default. |
+| `USAGE_ROLLUP` | `on` (default) / `off` | #160: with every audit write, also update the day's usage summary `<USAGE_DIR>/<yyyy-mm>/<yyyy-mm-dd>.json` in the same commit (counts per hour, tool, connection and token source; per repo; 20 slowest calls - no paths or arguments; a few KB per day). Rebuild a day from its raw log with `node scripts/usage-rollup.mjs <day>.jsonl <out>.json`. |
+| `USAGE_DIR` | folder (default `github-mcp-usage`) | Folder for the usage summaries, same rules as `AUDIT_LOG_DIR`. |
 | `AUDIT_LOG_BRANCH` | branch (default: the log repo's default branch) | Branch the audit log is written to. Invalid = default. |
 
 ## 3a. Repository variable or environment variable?
