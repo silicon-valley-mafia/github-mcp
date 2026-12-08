@@ -92,6 +92,10 @@ Task Scheduler -> Create Task -> Triggers: "At log on" (or "At startup" with "Ru
 
 ## Tested on
 
-`windows-latest` (Windows Server, x64), Node 20 and 22, on every change: the full test suite and the local-mode
-end-to-end check (stdio + HTTP). Windows 11 ARM and Windows Server 2022 / 2025 results will be added after the wider
-platform run.
+Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22. Last result PASS on 2026-12-08:
+
+- Windows Server 2025 and 2022 (x64), also on every change via `windows-latest`;
+- Windows 11 ARM64 (`windows-11-arm`), weekly.
+
+Also run from a folder path with spaces and Unicode characters. Not tested by CI: the Task Scheduler entry and the
+MS Store client config path. See [the platform report](../research/PLATFORM-E2E-2026-12-08.md).

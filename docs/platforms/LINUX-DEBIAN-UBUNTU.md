@@ -69,5 +69,10 @@ HTTPS in front: Caddy or nginx, [HOSTING.md](../HOSTING.md#put-https-in-front). 
 
 ## Tested on
 
-`ubuntu-latest` (x64), Node 20 and 22, on every change: the full test suite and the local-mode end-to-end check
-(stdio + HTTP). Ubuntu 24.04 ARM64 will be added after the wider platform run.
+Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22. Last result PASS on 2026-12-08:
+
+- Ubuntu 24.04 x64 (also on every change via `ubuntu-latest`);
+- Ubuntu 24.04 ARM64, weekly.
+
+The hosted mode (Worker + Actions runner) also runs on Ubuntu. Not tested by CI: the systemd user unit. See
+[the platform report](../research/PLATFORM-E2E-2026-12-08.md).

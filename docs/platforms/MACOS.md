@@ -97,5 +97,10 @@ stop: `launchctl bootout gui/$(id -u)/local.github-mcp`.
 
 ## Tested on
 
-`macos-latest` (Apple Silicon), Node 20 and 22, on every change: the full test suite and the local-mode end-to-end
-check (stdio + HTTP). macOS 15 / 26 on Intel and Apple Silicon will be added after the wider platform run.
+Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22. Last result PASS on 2026-12-08:
+
+- macOS 15 and 26 on Apple Silicon (also on every change via `macos-latest`);
+- macOS 15 and 26 on Intel x64, weekly.
+
+Also run from a folder path with spaces and Unicode characters. Not tested by CI: the launchd agent. See
+[the platform report](../research/PLATFORM-E2E-2026-12-08.md).

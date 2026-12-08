@@ -38,6 +38,23 @@ It prints `PASS` / `FAIL` / `SKIP` per check and exits 1 if anything failed. It 
 
 ## Tested on
 
-The test suite and `scripts/e2e-local.mjs` run on every change on Linux, macOS and Windows with Node 20 and 22
-([`local-mode.yml`](../../.github/workflows/local-mode.yml)). A wider matrix (Windows ARM, Windows Server 2022 / 2025,
-macOS Intel + Apple Silicon, Linux ARM, RHEL-family containers) is being added; its results will be listed here.
+Two workflows run the test suite (978 tests) and `scripts/e2e-local.mjs` (28 live checks, stdio + localhost HTTP):
+
+- [`local-mode.yml`](../../.github/workflows/local-mode.yml) on every change: Ubuntu, macOS (Apple Silicon) and Windows, x64, Node 20 and 22.
+- [`platform-e2e.yml`](../../.github/workflows/platform-e2e.yml) weekly (Monday 02:17 UTC) and on changes to the local-mode scripts:
+
+| Platform | Arch | Node | Last result |
+|---|---|---|---|
+| Ubuntu 24.04 | x64, arm64 | 20, 22 | PASS 2026-12-08 |
+| Windows Server 2025, 2022 | x64 | 20, 22 | PASS 2026-12-08 |
+| Windows 11 | arm64 | 20, 22 | PASS 2026-12-08 |
+| macOS 15, 26 | Apple Silicon | 20, 22 | PASS 2026-12-08 |
+| macOS 15, 26 | Intel x64 | 20, 22 | PASS 2026-12-08 |
+| RHEL 9 / 8 (UBI), Rocky 9, Alma 9, Fedora, CentOS Stream 9 / 10 | x64 container | from `dnf` | PASS 2026-12-08 |
+
+Host jobs also re-run the local/path tests from a folder whose path has spaces and Unicode in it. Full report:
+[`docs/research/PLATFORM-E2E-2026-12-08.md`](../research/PLATFORM-E2E-2026-12-08.md).
+
+**Not tested by CI:** Task Scheduler / launchd / systemd units, SELinux and firewalld, and the MS Store build of a client.
+The steps for those in each guide are guidance, not tested steps. The hosted mode (Worker + Actions runner) is tested on
+Ubuntu runners only.

@@ -44,6 +44,12 @@ Start it and keep it running as in [LINUX-DEBIAN-UBUNTU.md](LINUX-DEBIAN-UBUNTU.
 
 ## Tested on
 
-Not yet. The wider platform run will test these in containers (no real RHEL machine): UBI 8 and 9, Rocky Linux 9,
-AlmaLinux 9, Fedora (latest), CentOS Stream 9 and 10. Containers cover Node from `dnf`, the test suite and local mode;
-they **don't** cover SELinux, firewalld or systemd, so treat those notes as guidance, not tested steps.
+In containers on an Ubuntu host (no real RHEL machine), weekly, with Node, git and jq installed from `dnf`. Last result
+PASS on 2026-12-08 for: RHEL 9 (UBI 9), RHEL 8 (UBI 8, Node 20 stream), Rocky Linux 9, AlmaLinux 9, Fedora (latest),
+CentOS Stream 9 and 10. Covered: the full test suite and local mode (stdio + HTTP).
+
+Containers **don't** cover SELinux, firewalld or systemd, so treat those notes as guidance, not tested steps.
+
+**`jq` for the Cloudflare tunnel script.** Minimal RHEL-family images don't ship `jq`. `scripts/cf-vpc.sh` needs it
+(and `curl`) and now stops with an install hint if either is missing: `sudo dnf install -y jq curl`. Local mode itself
+doesn't need it. See [the platform report](../research/PLATFORM-E2E-2026-12-08.md).
