@@ -19,6 +19,10 @@ List available triggers for Copilot Automations.
 
 _No arguments._
 
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+
 ## When to use
 
 List available Copilot Automation triggers. See "What it does". For calls this server can do better (exact bytes, files over 1 MiB, many files in one commit, appends, server-side edits) prefer the tools in [Files and content](README.md#files-and-content).

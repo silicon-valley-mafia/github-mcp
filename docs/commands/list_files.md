@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -26,6 +26,10 @@ List files under a folder with size, git blob sha, type and an over-1-MiB flag (
 | `limit` | integer |  | Max entries returned (default 500, max 2000) |
 | `offset` | integer |  | Skip this many entries first (default 0); use next_offset from the last reply |
 | `fields` | array of string |  | Only these keys per item (path is always kept): path, type, size, git_blob_sha, mime, over_1mib. Default: all |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

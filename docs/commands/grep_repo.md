@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -30,6 +30,10 @@ Search the text of every file in a repository at a ref, private repositories inc
 | `max_matches` | integer |  | Stop after this many matches (default 200, max 2000) |
 | `max_file_bytes` | integer |  | Skip files bigger than this (default 2000000) |
 | `fields` | array of string |  | Only these keys per item (path is always kept): path, line, text, before, after. Default: all |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 
