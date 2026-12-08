@@ -123,7 +123,7 @@ test("#149: without jq on PATH the script stops with a clear message, before any
   const m = setup({ tunnels: [], services: [] });
   try {
     const bash = spawnSync("bash", ["-c", "command -v bash"]).stdout.toString().trim();
-    const dir = path.dirname(m.read.toString().length ? fs.mkdtempSync(path.join(os.tmpdir(), "nojq-")) + "/x" : "");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nojq-")); // PATH = an empty folder: no jq, no curl
     const r = await new Promise((resolve) => execFile(bash, [SCRIPT, "ensure"], {
       env: { PATH: dir, CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ACCOUNT_ID: "acc", CF_API_BASE: "https://cf.test/client/v4" },
     }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr })));
