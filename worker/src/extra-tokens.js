@@ -4,6 +4,7 @@
 // not reveal a token. The runner fetches the decrypted list from GET /runner/tokens with its runner key every 60 s and
 // picks a token per call (runner/extra-tokens.mjs). The admin page only ever sees name, account, hint, expiry.
 // KV shape: { version, prefer_default: "mine"|"this", tokens: [{ name, enc, iv, hint, prefer, account, expires, added_at }] }
+import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
 export const EXTRA_PREFS = ["mine", "this"];
@@ -34,7 +35,10 @@ export async function openToken(secret, rec) {
 export async function loadExtra(env) {
   const d = env.STATE ? await env.STATE.get(EXTRA_KV, "json") : null;
   return { version: Number((d && d.version) || 0), prefer_default: EXTRA_PREFS.includes(d && d.prefer_default) ? d.prefer_default : "mine",
-    tokens: Array.isArray(d && d.tokens) ? d.tokens : [] };
+    tokens: Array.isArray(d && d.tokens) ? d.tokens : [],
+    // #156 / #157 (token-rules.js): per-repository token rules and the internal-actions choice.
+    repo_rules: Array.isArray(d && d.repo_rules) ? parseRepoRules(d.repo_rules).rules : [],
+    internal_token: typeof (d && d.internal_token) === "string" ? parseInternalToken(d.internal_token).canonical : "" };
 }
 async function saveExtra(env, d) {
   d.version = (Number(d.version) || 0) + 1;
@@ -45,7 +49,8 @@ async function saveExtra(env, d) {
 export function publicView(d) {
   return { prefer_default: d.prefer_default, max: EXTRA_MAX,
     tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
-      expires: t.expires || null, added_at: t.added_at || null })) };
+      expires: t.expires || null, added_at: t.added_at || null })),
+    repo_rules: d.repo_rules || [], repo_rules_text: (d.repo_rules || []).map(ruleText).join("\n"), internal_token: d.internal_token || "" };
 }
 
 // GitHub check of a new token: the account it belongs to + its expiry ("never" for none).
@@ -107,7 +112,27 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
-  return { status: 400, error: "action: add, remove, prefer or default" };
+  // #156: replace the whole rule list (text lines or [{ repo, token, only }]). A rule naming an unknown extra token is
+  // refused here (secret EXTRA_GH_PATS names are allowed via b.known: the runner reports them in its status).
+  if (action === "rules") {
+    const p = parseRepoRules(b.rules);
+    if (p.errors.length) return { status: 400, error: p.errors.join("; ") };
+    const known = new Set(["main", "reserve", ...d.tokens.map((t) => t.name), ...(Array.isArray(b.known) ? b.known.map((x) => String(x).toLowerCase()) : [])]);
+    const unknown = [...new Set(p.rules.map((r) => r.token).filter((t) => !known.has(t)))];
+    if (unknown.length) return { status: 400, error: `no extra token named ${unknown.map((u) => `"${u}"`).join(", ")} (add it first, or use main / reserve)` };
+    d.repo_rules = p.rules;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  // #157: which token the server's own GitHub calls use.
+  if (action === "internal") {
+    const p = parseInternalToken(b.value);
+    if (p.error) return { status: 400, error: p.error };
+    d.internal_token = p.canonical;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  return { status: 400, error: "action: add, remove, prefer, default, rules or internal" };
 }
 
 // POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
@@ -141,5 +166,6 @@ export async function runnerTokens(env) {
     try { tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" }); }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
-  return { version: d.version, prefer_default: d.prefer_default, tokens, ...(errors.length ? { errors } : {}) };
+  return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token,
+    ...(errors.length ? { errors } : {}) };
 }

@@ -7,7 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
-import { withCallContext } from "./call-context.mjs";
+import { withCallContext, noteExtraTokenUsed, internalGh } from "./call-context.mjs";
 import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
@@ -49,7 +49,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.50.0";
+export const SERVER_VERSION = "0.51.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -183,6 +183,10 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
       if (a.owner && a.repo) {
         let eff = "write";
         try { eff = effectOf(tool, a); } catch {}
+        // #156: a repository rule comes first (an "only" rule that cannot run refuses here: nothing sent).
+        const rt = pool.ruleToken ? pool.ruleToken({ owner: String(a.owner), repo: String(a.repo), write: eff !== "read" }) : null;
+        if (rt && rt.error) return { jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: rt.error }] } };
+        if (rt) { if (rt.src) noteExtraTokenUsed(rt.src.name); return once(gmsUrl, rt.token, body); }
         const ex = await pool.extraFor({ owner: String(a.owner), repo: String(a.repo), write: eff !== "read" });
         if (ex) return once(gmsUrl, ex.token, body);
       }
@@ -389,7 +393,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
-  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : gh;
+  // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).
+  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : internalGh("audit", gh, { inherit: false });
   // #82 step 1: AUDIT_SINK = repo (AUDIT_LOG_REPO) | file (AUDIT_FILE_DIR, default <MCP_DATA_DIR>/audit) | off;
   // unset = repo when AUDIT_LOG_REPO is set, else off (existing deployments unchanged).
   const sink = auditSink();

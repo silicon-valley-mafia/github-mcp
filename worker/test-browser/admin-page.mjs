@@ -98,7 +98,8 @@ const errors = [];
 page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
 let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
 let expect409 = false; // the edit-conflict step provokes one 409 on purpose
-page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t))) errors.push("console: " + t); });
+let expect400 = false; // the bad-rule step provokes one 400 on purpose
+page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t)) && !(expect400 && /status of 400/.test(t))) errors.push("console: " + t); });
 const dialogs = [];
 page.on("dialog", (d) => { dialogs.push(d.message()); d.accept(); });
 const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false });
@@ -227,6 +228,20 @@ try {
   await shot("06-tokens");
   await page.locator('#xrows tr[data-x="friend1"] [data-xa="remove"]').click();
   step("extra token removed", await until(async () => (await page.locator('#xrows tr[data-x="friend1"]').count()) === 0));
+
+  // #156 token rules per repository: add a line with the helper, save, bad name refused. #157 internal actions.
+  step("rule token choices: main, reserve", (await page.locator("#rtok option").allInnerTexts()).join(",").startsWith("main,reserve"));
+  await page.fill("#rrepo", "me/site"); await page.selectOption("#rtok", "reserve"); await page.check("#ronly"); await page.click("#radd");
+  step("Add line writes the rule text", (await page.inputValue("#rrules")).trim() === "me/site = reserve only", await page.inputValue("#rrules"));
+  await page.click("#rsave");
+  step("rules saved", await until(async () => /1 rule\(s\) saved/.test(await page.locator("#rmsg").innerText())), await page.locator("#rmsg").innerText());
+  expect400 = true;
+  await page.fill("#rrules", "me/site = nobody"); await page.click("#rsave");
+  step("unknown token in a rule refused", await until(async () => /no extra token named "nobody"/.test(await page.locator("#rmsg").innerText())), await page.locator("#rmsg").innerText());
+  expect400 = false;
+  await page.selectOption("#it_audit", "reserve"); await page.click("#iset");
+  step("internal actions saved", await until(async () => /internal actions: audit=reserve,labels=auto,guards=auto/.test(await page.locator("#imsg").innerText())), await page.locator("#imsg").innerText());
+  await shot("06b-token-rules");
 
   // Tools listed directly: none, then back to default (repo variable written / deleted).
   await page.click("#lnone");
