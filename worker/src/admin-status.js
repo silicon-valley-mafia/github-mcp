@@ -39,6 +39,7 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
   }
   for (const r of (tokenStatus && tokenStatus.tokens) || []) {
     if (!r.enabled || r.reason) add("warn", `extra token "${r.name}" (${r.source === "secret" ? "secret EXTRA_GH_PATS" : "admin page"}) is ${r.enabled ? "limited" : "OFF"}: ${r.reason || "no reason given"}`);
+    else if (r.warning) add("warn", `extra token "${r.name}" works, but ${r.warning} (TODO #176)`);
     if (r.source === "secret") {
       const e = Date.parse(r.token_expires_at);
       if (Number.isFinite(e) && e > now && e - now < TOKEN_SOON_DAYS * DAY_MS) add("warn", `extra token "${r.name}" (secret EXTRA_GH_PATS) expires ${r.token_expires_at} (in ${left(e - now)} d)`);

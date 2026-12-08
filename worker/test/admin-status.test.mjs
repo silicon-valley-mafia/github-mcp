@@ -199,7 +199,7 @@ test("alerts: tokens, connections, branch lock, enforcement", () => {
     now,
     health: { runner: "up", branch_lock_open: { count: 2, first_at: "2026-12-05T01:00:00Z", at: "2026-12-05T02:00:00Z", reason: "timeout" }, configured: { profiles: false, audit: false, admin_password: true } },
     extra: { tokens: [{ name: "soon", expires: "2026-12-10T00:00:00Z" }, { name: "far", expires: "2027-06-01T00:00:00Z" }, { name: "gone", expires: "2026-12-01T00:00:00Z" }, { name: "never", expires: "never" }] },
-    tokenStatus: { tokens: [{ name: "bad", source: "admin", enabled: false, reason: "401" }, { name: "sec", source: "secret", enabled: true, token_expires_at: "2026-12-08T00:00:00Z" }], env_errors: ["line 3: no name"] },
+    tokenStatus: { tokens: [{ name: "bad", source: "admin", enabled: false, reason: "401" }, { name: "sec", source: "secret", enabled: true, token_expires_at: "2026-12-08T00:00:00Z" }, { name: "slow", source: "admin", enabled: true, reason: null, limit: 60, warning: "GitHub allows this account (z) only 60 calls/hour instead of 5000" }], env_errors: ["line 3: no name"] },
     rows: [{ id: "a1", profile: { enabled: true, label: "bot", expires_at: "2026-12-09T00:00:00Z" } }, { id: "a2", profile: { enabled: true, expires_at: "2026-11-01T00:00:00Z" } }, { id: "a3", profile: { enabled: false, expires_at: "2026-12-07T00:00:00Z" } }, { id: "a4", profile: { enabled: true, expires_at: "2027-12-07T00:00:00Z" } }],
     admin: { expires_at: "2026-12-06T01:00:00Z" },
   });
@@ -213,6 +213,7 @@ test("alerts: tokens, connections, branch lock, enforcement", () => {
   assert.match(t, /warn extra token "bad" \(admin page\) is OFF: 401/);
   assert.match(t, /warn extra token "sec" \(secret EXTRA_GH_PATS\) expires 2026-12-08T00:00:00Z \(in 2 d\)/);
   assert.match(t, /warn EXTRA_GH_PATS: line 3: no name/);
+  assert.match(t, /warn extra token "slow" works, but GitHub allows this account \(z\) only 60 calls\/hour/);
   assert.match(t, /warn connection "bot" \(a1\) expires 2026-12-09T00:00:00Z \(in 3 d\)/);
   assert.match(t, /info connection a2 expired/);
   assert.doesNotMatch(t, /a3|a4/);

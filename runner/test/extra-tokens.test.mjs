@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeExtraTokens, parseEnvTokens, repoOfUrl, validName } from "../extra-tokens.mjs";
+import { makeExtraTokens, parseEnvTokens, repoOfUrl, validName, lowLimitWarning } from "../extra-tokens.mjs";
 import { runWithContext, contextFromHeaders } from "../call-context.mjs";
 import { makeTokenPool } from "../token-pool.mjs";
 import { makeGhCli } from "../gh-cli.mjs";
@@ -223,7 +223,7 @@ test("status report: posted to the Worker at start and only again when a token's
   await x.init({ primaryAccount: "me" });
   assert.equal(posts.length, 1);
   assert.equal(posts[0].key, "K".repeat(20));
-  assert.deepEqual(posts[0].body.tokens, [{ name: "friend", source: "secret", enabled: true, reason: null, account: "friend", repos: 3, token_expires_at: "never" }]);
+  assert.deepEqual(posts[0].body.tokens, [{ name: "friend", source: "secret", enabled: true, reason: null, account: "friend", repos: 3, token_expires_at: "never", limit: null, warning: null }]);
   assert.equal(posts[0].body.env_errors.length, 1);
   assert.ok(!JSON.stringify(posts).includes('"F"'), "no token in the report");
   await x.refresh();
@@ -233,6 +233,32 @@ test("status report: posted to the Worker at start and only again when a token's
   assert.equal(posts.length, 2);
   assert.equal(posts[1].body.tokens[0].enabled, false);
   assert.match(posts[1].body.tokens[0].reason, /rejected/);
+});
+
+test("#176: an accepted token with a GitHub limit below 5,000 gets a warning (stats + status report); 5,000 or unknown does not", async () => {
+  assert.equal(lowLimitWarning({ login: "a", limit: 5000 }), null);
+  assert.equal(lowLimitWarning({ login: "a", limit: null }), null);
+  assert.equal(lowLimitWarning({ login: null, limit: 60 }), null, "not accepted yet: the reason says why, no limit warning");
+  assert.match(lowLimitWarning({ login: "a", limit: 60 }), /only 60 calls\/hour instead of 5000.*new token will not change/);
+  const gh = fakeGitHub({ reach: REACH });
+  const posts = [];
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url) === "https://w.example/runner/tokens") return J(200, { version: 1, prefer_default: "mine", tokens: [] });
+    if (String(url) === "https://w.example/runner/tokens/status") { posts.push(JSON.parse(init.body)); return J(200, { ok: true }); }
+    const r = await gh.fetchImpl(url, init);
+    const tok = String((init.headers || {}).authorization || "").replace(/^Bearer /, "");
+    if (tok !== "F") return r;
+    const h = new Headers(r.headers); h.set("x-ratelimit-limit", "60"); h.set("x-ratelimit-remaining", "53");
+    return new Response(await r.text(), { status: r.status, headers: h });
+  };
+  const x = makeExtraTokens({ primary: "P", envText: "friend=F", env: {}, fetchImpl, workerUrl: "https://w.example", runnerKey: "K".repeat(20) });
+  await x.init({ primaryAccount: "me" });
+  const s = x.stats().tokens[0];
+  assert.equal(s.limit, 60);
+  assert.match(s.warning, /friend\) only 60 calls\/hour/);
+  assert.equal(posts[0].tokens[0].limit, 60);
+  assert.match(posts[0].tokens[0].warning, /only 60/);
+  assert.equal(s.enabled, true, "still usable - only a warning");
 });
 
 test("gh_run uses tokenFor's token for the repository", async () => {

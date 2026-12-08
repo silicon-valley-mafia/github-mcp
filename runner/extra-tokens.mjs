@@ -47,6 +47,16 @@ export function parseEnvTokens(text) {
 }
 
 // owner/repo of a REST URL (api.github.com / uploads.github.com /repos/OWNER/REPO/...), else null.
+// #176: a token GitHub accepted (account known) whose hourly limit is below the normal 5,000 for a signed-in token.
+// GitHub sets this per ACCOUNT (60 = the unauthenticated number), so replacing the token does not help.
+export const NORMAL_USER_LIMIT = 5000;
+export function lowLimitWarning(r) {
+  const lim = Number(r && r.limit);
+  if (!r || !r.login || !Number.isFinite(lim) || lim <= 0 || lim >= NORMAL_USER_LIMIT) return null;
+  return `GitHub allows this account (${r.login}) only ${lim} calls/hour instead of ${NORMAL_USER_LIMIT}: a new token will not change that - ` +
+    `check the account (verified e-mail, restriction notices) or ask GitHub Support`;
+}
+
 export function repoOfUrl(url) {
   let p;
   try { p = new URL(String(url), API).pathname; } catch { return null; }
@@ -219,7 +229,8 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   let lastStatus = null;
   function statusBody() {
     return [...list.values()].map((r) => ({ name: r.name, source: r.source, enabled: r.enabled, reason: r.reason, account: r.login,
-      repos: r.repos.size, token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null) }));
+      repos: r.repos.size, token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),
+      limit: r.limit, warning: lowLimitWarning(r) }));
   }
   async function pushStatus() {
     if (!workerUrl || !runnerKey) return;
@@ -298,6 +309,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
           remaining: r.remaining, limit: r.limit, exhausted_until: r.exhaustedUntil > t ? new Date(r.exhaustedUntil).toISOString() : null,
           token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),
           days_left: typeof r.expiry === "number" ? Math.floor((r.expiry - t) / 86400000) : null,
+          warning: lowLimitWarning(r),
         })),
       };
     },

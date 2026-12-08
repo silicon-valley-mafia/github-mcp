@@ -48,7 +48,7 @@ test("x-mcp-tokens: read-write -> *, read-only -> -, a list -> names; the client
 test("POST /runner/tokens/status: runner key only; keeps known short fields; admin API shows it", async () => {
   const env = await setup({ tier: "full" });
   const post = (h, body) => worker.fetch(new Request("https://w.example.workers.dev/runner/tokens/status", { method: "POST", headers: { "content-type": "application/json", ...h }, body }), env, { waitUntil() {} });
-  const good = JSON.stringify({ tokens: [{ name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never", token: TOK, extra: "x" }, { name: "BAD NAME" }], env_errors: ["line 2: bad"] });
+  const good = JSON.stringify({ tokens: [{ name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never", token: TOK, extra: "x" }, { name: "BAD NAME" }, { name: "slow", source: "admin", enabled: true, reason: null, account: "z", repos: 1, token_expires_at: "never", limit: "60", warning: "w".repeat(400) }], env_errors: ["line 2: bad"] });
   assert.equal((await post({}, good)).status, 401);
   assert.equal((await post({ authorization: `Bearer ${MCP_KEY}` }, good)).status, 401, "a client key is not enough");
   assert.equal((await post({ "x-runner-key": RUNNER_KEY }, "{")).status, 400);
@@ -58,7 +58,10 @@ test("POST /runner/tokens/status: runner key only; keeps known short fields; adm
   const kvText = env.STATE.m.get("extra_tokens_status");
   assert.ok(!kvText.includes(TOK), "a token sent by mistake is never stored");
   const st = JSON.parse(kvText);
-  assert.deepEqual(st.tokens, [{ name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never" }]);
+  assert.deepEqual(st.tokens, [
+    { name: "friend", source: "secret", enabled: false, reason: "GitHub rejected this token", account: "friend", repos: 3, token_expires_at: "never", limit: null, warning: null },
+    { name: "slow", source: "admin", enabled: true, reason: null, account: "z", repos: 1, token_expires_at: "never", limit: 60, warning: "w".repeat(300) },
+  ]);
   assert.deepEqual(st.env_errors, ["line 2: bad"]);
   const { loadRunnerStatus } = await import("../src/extra-tokens.js");
   assert.equal((await loadRunnerStatus(env)).tokens[0].enabled, false);
