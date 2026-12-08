@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.49.1 |
+| Source | this server - runner 0.50.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write (with `dry_run: true`: read) (with `dry_run: true`: read) |
 
