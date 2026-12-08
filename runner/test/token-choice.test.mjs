@@ -138,6 +138,34 @@ test("choiceProblem: reserve refused for user-scoped tools and github_api paths,
   assert.equal(choiceProblem("user", "list_commits", {}, null), null, "no pool = one token: user is fine");
 });
 
+// #165: owner's token blocked -> a user-scoped auto call is refused with the reset time; other calls are not touched.
+const blockedPool = { choiceStatus: (w) => (w === "user"
+  ? { ok: false, reason: "RATE_LIMITED: the owner's own token has no calls left until 2026-12-08T10:37:21.000Z (this hourly pool is shared). Use token \"reserve\" or \"auto\", or wait." }
+  : { ok: true }) };
+test("choiceProblem auto: user-scoped call refused with the reset time while the owner's token is blocked (#165)", () => {
+  assert.match(choiceProblem("auto", "get_me", {}, blockedPool), /^RATE_LIMITED: get_me only works as the signed-in owner .* until 2026-12-08T10:37:21\.000Z\. The reserve GitHub App cannot/);
+  assert.match(choiceProblem("auto", "github_api", { path: "/notifications" }, blockedPool), /github_api \/notifications only works/);
+  assert.equal(choiceProblem("auto", "list_commits", {}, blockedPool), null, "normal calls go to the reserve as before");
+  assert.equal(choiceProblem("auto", "github_api", { path: "/repos/alice/r" }, blockedPool), null);
+  assert.equal(choiceProblem("auto", "get_me", {}, { choiceStatus: () => ({ ok: true }) }), null, "owner's token fine -> no refusal");
+});
+test("withTokenChoice auto: blocked owner token -> user-scoped call refused before anything is sent (#165)", async () => {
+  const seen = [];
+  const inner = async (req, res) => { seen.push(await readAll(req)); res.writeHead(200); res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })); };
+  const stats = { user: 0, reserve: 0, refused: 0 };
+  const w = withTokenChoice(inner, blockedPool, stats);
+  const call = (name, args) => { const res = fakeRes(); return w(fakeReq({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }), res).then(() => res); };
+  const r1 = await call("get_me", {});
+  assert.equal(seen.length, 0, "nothing sent");
+  const m = JSON.parse(r1.body);
+  assert.equal(m.result.isError, true);
+  assert.match(m.result.content[0].text, /RATE_LIMITED: get_me .* Nothing was read or changed\.$/);
+  assert.equal(stats.refused, 1);
+  await call("list_commits", { owner: "alice", repo: "r" });
+  assert.equal(seen.length, 1, "a normal call still goes through");
+  assert.equal(stats.user + stats.reserve, 0, "auto calls are not counted as explicit choices");
+});
+
 // The http wrapper: takes the argument off, refuses early, passes the choice in the header, augments tools/list.
 function fakeReq(msg, headers = {}) {
   const buf = Buffer.from(JSON.stringify(msg));
