@@ -2,7 +2,8 @@
 // owner ruling 2026-12-01 09:20 IST: implement the listed features). One call waits ON THE SERVER for the checks of a
 // commit / branch / pull request to finish (instead of the agent polling list tools again and again), and for failed
 // GitHub Actions jobs it returns the failed step plus the error lines and the end of the job log (ANSI colours and
-// timestamps removed), so the agent can see WHY without downloading whole logs.
+// timestamps removed), so the agent can see WHY without downloading whole logs. search_job_log (2026-12-08) greps a
+// whole job log on the server, for failures buried in the middle of a log that the reply budget would cut.
 // A call never waits longer than timeout_s (max 90 s: under the Worker's 110 s forward limit and the 120 s tool limit
 // of Copilot Studio; the 45 s default also fits ChatGPT's ~60 s). When checks are still running the reply has
 // `next` = the exact arguments for the next call. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
@@ -11,6 +12,8 @@ import { checkRepo } from "./aggregator.mjs";
 export const CI_LIMITS = {
   timeoutDefault: 45, timeoutMax: 90, pollDefault: 10, pollMin: 5, pollMax: 30,
   logLinesDefault: 40, logLinesMax: 200, jobsDefault: 3, jobsMax: 10, errorLinesMax: 20, lineMax: 300, checksMax: 300,
+  // search_job_log
+  contextDefault: 3, contextMax: 10, matchesDefault: 30, matchesMax: 200, patternMax: 300, replyLinesMax: 600,
 };
 // Conclusions that count as failed. neutral / skipped / success / stale count as passed.
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
@@ -45,6 +48,31 @@ export const CI_TOOLS = [
         max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
       },
       required: ["owner", "repo"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "search_job_log",
+    description:
+      "Search the WHOLE log of one GitHub Actions job on the server and return only the matching lines with line " +
+      "numbers and context (timestamps + ANSI colours removed). Use it when wait_for_checks / get_job_logs do not show " +
+      "why a job failed: long logs are cut in the middle by the reply budget, and the failing test is often there " +
+      "(e.g. Go's '--- FAIL: TestX' + 'x_test.go:12: want 1, got 2'). Without pattern it looks for failure markers of " +
+      "common tools (Go, node:test, Jest/Vitest, pytest, cargo, GitHub ##[error], panics, tracebacks); pattern is a " +
+      "JavaScript regular expression. Paged with offset (a line number) / next_offset. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", description: "Repository owner" },
+        repo: { type: "string", description: "Repository name" },
+        job_id: { type: "integer", description: "The Actions job id (wait_for_checks returns it as job_id)" },
+        pattern: { type: "string", description: "JavaScript regular expression (default: failure markers of common test tools)" },
+        ignore_case: { type: "boolean", description: "Case-insensitive pattern (default false)" },
+        context: { type: "integer", description: "Lines shown before and after each match (0-10, default 3)" },
+        max_matches: { type: "integer", description: "Matches in this reply (1-200, default 30)" },
+        offset: { type: "integer", description: "Start searching at this log line (1-based; use next_offset of the last reply)" },
+      },
+      required: ["owner", "repo", "job_id"],
       additionalProperties: false,
     },
   },
@@ -92,10 +120,18 @@ export function verdict(checks) {
 // "# fail 0" summaries; duplicates once.
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z ?/;
-const ERR_RE = /^##\[error\]|^\s*\|.*\|\s*(FAIL|FAILED|ERROR)\s*\||^\s*[✖✗×]\s|^\s*not ok\b|^\s*(FAIL|FAILED|ERROR)\b|\b\w*(Error|Exception)\b( \[[A-Z_]+\])?:|npm ERR!|\berror(\s+[A-Z]+\d+)?:|^Traceback \(|^\s*panic:|^\s*E\s{2,}/;
+const ERR_RE = /^##\[error\]|^\s*--- FAIL:|^\s+[\w./-]+_test\.go:\d+:|^[\w./-]+\.go:\d+:\d+: |^\s*\|.*\|\s*(FAIL|FAILED|ERROR)\s*\||^\s*[✖✗×]\s|^\s*not ok\b|^\s*(FAIL|FAILED|ERROR)\b|\b\w*(Error|Exception)\b( \[[A-Z_]+\])?:|npm ERR!|\berror(\s+[A-Z]+\d+)?:|^Traceback \(|^\s*panic:|^\s*E\s{2,}/;
 const OK_RE = /^\s*(✔|ok \d|# (pass|fail|tests|suites|skipped|todo|cancelled|duration_ms|Subtest)\b)/;
+// Lines that name THE failure (a failed test, an assertion, a crash). When a log has more error-looking lines than
+// fit, these are kept first: found live 2026-12-08 on a Go job whose passing tests log expected "... failed: Error: x"
+// lines - they pushed the one "--- FAIL: TestX" out of the last 20. Go: "--- FAIL:", "x_test.go:12:" assertion
+// lines, "file.go:3:4:" compile errors.
+const STRONG_RE = /^##\[error\]|^\s*--- FAIL:|^\s+[\w./-]+_test\.go:\d+:|^[\w./-]+\.go:\d+:\d+: |^\s*panic:|^Traceback \(|^\s*not ok\b|^\s*[✖✗×]\s|^\s*(FAIL|FAILED)\b|^\s*\|.*\|\s*(FAIL|FAILED|ERROR)\s*\||^\s*E\s{2,}|^error\[E\d+\]|^\s*thread '.*' panicked/;
+// Default search_job_log pattern: the strong markers plus the usual summary / error words.
+export const FAILURE_RE = new RegExp(STRONG_RE.source + "|\\b\\w*(Error|Exception)\\b( \\[[A-Z_]+\\])?:|npm ERR!|\\berror(\\s+[A-Z]+\\d+)?:|^\\s*--- (FAIL|PANIC)|\\bFAIL\\b");
+const cleanLine = (l) => l.replace(TS_RE, "").replace(ANSI_RE, "").replace(/\s+$/, "");
 export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
-  const lines = String(text || "").split(/\r?\n/).map((l) => l.replace(TS_RE, "").replace(ANSI_RE, "").replace(/\s+$/, ""))
+  const lines = String(text || "").split(/\r?\n/).map(cleanLine)
     .filter((l) => l && !/^##\[(group|endgroup)\]/.test(l));
   let end = lines.findIndex((l) => l.startsWith("##[error]"));
   if (end >= 0) end += 1;
@@ -105,14 +141,65 @@ export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
   for (const l of lines.slice(0, end)) {
     if (OK_RE.test(l) || !ERR_RE.test(l)) continue;
     const x = cut(l.replace(/^##\[error\]/, ""));
-    if (!errs.includes(x)) errs.push(x);
+    if (!errs.some((e) => e.text === x)) errs.push({ text: x, strong: STRONG_RE.test(l) });
   }
-  // The LAST ones: the lines nearest to where the job stopped.
-  return { error_lines: errs.slice(-CI_LIMITS.errorLinesMax), tail: tailLines > 0 ? lines.slice(Math.max(0, end - tailLines), end).map(cut) : [], log_lines_total: lines.length };
+  // The LAST ones (nearest to where the job stopped), strong ones first; the reply keeps log order.
+  const max = CI_LIMITS.errorLinesMax;
+  let keep = errs;
+  if (errs.length > max) {
+    const strong = errs.filter((e) => e.strong).slice(-max);
+    const weak = errs.filter((e) => !e.strong).slice(-(max - strong.length) || errs.length);
+    const pick = new Set([...strong, ...(strong.length < max ? weak : [])]);
+    keep = errs.filter((e) => pick.has(e));
+  }
+  return { error_lines: keep.map((e) => e.text), tail: tailLines > 0 ? lines.slice(Math.max(0, end - tailLines), end).map(cut) : [], log_lines_total: lines.length };
+}
+
+// search_job_log core: whole log -> matching lines with context, paged by line number. Pure (tested directly).
+export function searchLog(text, { pattern, ignore_case, context, max_matches, offset } = {}) {
+  let re = FAILURE_RE;
+  if (pattern !== undefined) {
+    if (typeof pattern !== "string" || !pattern || pattern.length > CI_LIMITS.patternMax) throw new Error(`pattern must be a regular expression of 1-${CI_LIMITS.patternMax} characters`);
+    try { re = new RegExp(pattern, ignore_case ? "i" : ""); } catch (e) { throw new Error(`bad pattern: ${e.message}`); }
+  } else if (ignore_case) re = new RegExp(FAILURE_RE.source, "i");
+  const ctx = clamp(context, 0, CI_LIMITS.contextMax, CI_LIMITS.contextDefault);
+  const max = clamp(max_matches, 1, CI_LIMITS.matchesMax, CI_LIMITS.matchesDefault);
+  const lines = String(text || "").split(/\r?\n/).map(cleanLine);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  const start = clamp(offset, 1, Math.max(1, lines.length), 1) - 1;
+  const cut = (l) => (l.length > CI_LIMITS.lineMax ? l.slice(0, CI_LIMITS.lineMax) + " ..." : l);
+  const hits = [];
+  let i = start, total = 0;
+  for (; i < lines.length; i++) {
+    if (!re.test(lines[i])) continue;
+    total++;
+    if (hits.length >= max) break;
+    hits.push(i);
+  }
+  // Context blocks: overlapping / touching ranges merge; ">" marks a matching line.
+  const blocks = [];
+  let shown = 0, stoppedAt = null;
+  for (const h of hits) {
+    const from = Math.max(0, h - ctx), to = Math.min(lines.length - 1, h + ctx);
+    const last = blocks[blocks.length - 1];
+    const b = last && from <= last.to + 1 ? last : null;
+    const lo = b ? last.to + 1 : from;
+    if (shown + (to - lo + 1) > CI_LIMITS.replyLinesMax) { stoppedAt = h; break; }
+    if (b) { for (let k = lo; k <= to; k++) b.lines.push(k); b.to = to; } else { blocks.push({ from, to, lines: Array.from({ length: to - from + 1 }, (_, k) => from + k) }); }
+    shown += to - lo + 1;
+  }
+  const hitSet = new Set(hits);
+  const out = blocks.map((b) => ({ from: b.from + 1, to: b.to + 1, lines: b.lines.map((k) => `${k + 1}${hitSet.has(k) ? ">" : ":"} ${cut(lines[k])}`) }));
+  const next = stoppedAt !== null ? stoppedAt + 1 : i < lines.length ? i + 1 : null;
+  return {
+    log_lines_total: lines.length, searched_from: start + 1, pattern: pattern === undefined ? "(failure markers)" : pattern,
+    matches: hits.filter((h) => stoppedAt === null || h < stoppedAt).length, blocks: out, next_offset: next,
+    ...(next ? { note: "More matches after this: call again with offset = next_offset." } : {}),
+  };
 }
 
 export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() }) {
-  let calls = 0, waitedMs = 0;
+  let calls = 0, waitedMs = 0, searches = 0;
 
   async function resolve(a) {
     if (a.pull_number !== undefined && a.ref !== undefined) throw new Error("give ref OR pull_number, not both");
@@ -183,8 +270,16 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
   }
 
   return {
-    stats: () => ({ calls, waited_s: Math.round(waitedMs / 1000) }),
+    stats: () => ({ calls, waited_s: Math.round(waitedMs / 1000), searches }),
     tools: {
+      async search_job_log(a = {}) {
+        checkRepo(a.owner, a.repo);
+        const id = Number(a.job_id);
+        if (!Number.isInteger(id) || id < 1) throw new Error("job_id must be a positive integer (wait_for_checks returns it)");
+        searches++;
+        const buf = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${id}/logs`, undefined, { raw: true });
+        return { job_id: id, ...searchLog(Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf && buf.data !== undefined ? buf.data : buf), a) };
+      },
       async wait_for_checks(a = {}) {
         checkRepo(a.owner, a.repo);
         calls++;
