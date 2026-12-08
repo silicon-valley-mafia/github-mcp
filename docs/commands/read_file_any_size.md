@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.55.1 |
+| Source | this server - runner 0.55.2 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
