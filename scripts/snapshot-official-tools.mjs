@@ -71,14 +71,29 @@ export function buildSnapshot(tools, { skip = new Set(), date, source }) {
   return { snapshot_date: date, source, count: list.length, tools: list };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const files = process.argv.slice(2);
-  if (!files.length) { console.error("usage: node scripts/snapshot-official-tools.mjs <saved reply files...>"); process.exit(2); }
+// Names of this server's OWN tools (runner custom + extras, Worker entry tools): never part of the official snapshot.
+export async function ownToolNames() {
   const { addExtraTools } = await import("../runner/server.mjs");
   const { CUSTOM_TOOLS } = await import("../runner/aggregator.mjs");
   const { GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } = await import("../worker/src/listing.js");
   addExtraTools();
-  const skip = new Set([...CUSTOM_TOOLS.map((t) => t.name), "wake_runner", GITHUB_TOOL.name, GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
+  return new Set([...CUSTOM_TOOLS.map((t) => t.name), "wake_runner", GITHUB_TOOL.name, GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
+}
+
+// Drift between the snapshot and the tools a live server lists: official tools GitHub added (not in the snapshot, not
+// ours) and snapshot tools the live server no longer has. Sorted name lists.
+export function officialDrift(snapshotNames, liveNames, own = new Set()) {
+  const snap = new Set(snapshotNames), live = new Set(liveNames);
+  return {
+    added: [...live].filter((n) => !snap.has(n) && !own.has(n)).sort(),
+    removed: [...snap].filter((n) => !live.has(n)).sort(),
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const files = process.argv.slice(2);
+  if (!files.length) { console.error("usage: node scripts/snapshot-official-tools.mjs <saved reply files...>"); process.exit(2); }
+  const skip = await ownToolNames();
   const all = [];
   for (const f of files) all.push(...toolsIn(JSON.parse(fs.readFileSync(f, "utf8"))));
   const runSh = fs.readFileSync(path.join(ROOT, "runner", "run.sh"), "utf8");

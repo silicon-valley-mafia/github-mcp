@@ -39,6 +39,14 @@ function check(name, ok, detail = "") {
   console.log(line);
   rows.push(`| ${ok ? "PASS" : "**FAIL**"} | ${name} | ${String(detail).replace(/\|/g, "/").slice(0, 160)} |`);
 }
+// A warning row: reported (and annotated in GitHub Actions) but never fails the run.
+let warned = 0;
+function warn(name, detail = "") {
+  warned++;
+  console.log(`WARN ${name}${detail ? ` - ${detail}` : ""}`);
+  if (process.env.GITHUB_ACTIONS) console.log(`::warning title=${name.replace(/[:,\r\n]/g, " ")}::${String(detail).replace(/\r?\n/g, " ")}`);
+  rows.push(`| WARN | ${name} | ${String(detail).replace(/\|/g, "/").slice(0, 300)} |`);
+}
 const SI = "io.modelcontextprotocol/serverInfo";
 
 try {
@@ -286,6 +294,24 @@ try {
   r = await post("tools/call", { name: "github", arguments: { tool: "server_info", api: {} } }, L);
   check("prefix: github refuses two modes", !!(r.body && r.body.result && r.body.result.isError && /^github: give exactly one/.test(apiText(r))), apiText(r).slice(0, 80));
 
+  // #151 follow-up: has GitHub changed its official tool list since docs/commands/official-tools.json was taken?
+  // A warning only (GitHub ships tools on its own schedule); refresh with scripts/snapshot-official-tools.mjs.
+  try {
+    const { readFileSync } = await import("node:fs");
+    const { ownToolNames, officialDrift } = await import("../scripts/snapshot-official-tools.mjs");
+    const snap = JSON.parse(readFileSync(new URL("../docs/commands/official-tools.json", import.meta.url), "utf8"));
+    r = await post("tools/call", { name: "github", arguments: { find: "a", limit: 200 } }, L);
+    const all = textJson(r);
+    const live = all && Array.isArray(all.tools) ? all.tools.map((t) => t.name) : [];
+    if (live.length < 50) warn("official tools: drift check skipped", `github {find} listed ${live.length} tools`);
+    else {
+      const d = officialDrift(snap.tools.map((t) => t.name), live, await ownToolNames());
+      if (d.added.length || d.removed.length) warn(`official tools changed since the docs snapshot ${snap.snapshot_date}`,
+        `added: ${d.added.join(", ") || "-"}; gone: ${d.removed.join(", ") || "-"} (refresh: scripts/snapshot-official-tools.mjs + gen-commands-doc.mjs)`);
+      else check("official tools match the docs snapshot", true, `${snap.count} tools, snapshot ${snap.snapshot_date}`);
+    }
+  } catch (e) { warn("official tools: drift check skipped", e && e.message); }
+
   // #79 part 4 (Worker 0.8.0): request size cap MCP_MAX_BODY_MB (default 2 MB) and github calls forwarded unchanged.
   // Read-only: the big calls are refused before anything runs; the 1.5 MB one only runs server_info.
   const capMb = 2;
@@ -325,5 +351,5 @@ try {
 }
 
 mkdirSync("e2e", { recursive: true });
-writeFileSync("e2e/protocol-result.md", `### custom GitHub MCP - dual-era protocol check\n\n| result | check | detail |\n|---|---|---|\n${rows.join("\n")}\n\n${failed ? `**${failed} failed**` : "All passed."}\n`);
+writeFileSync("e2e/protocol-result.md", `### custom GitHub MCP - dual-era protocol check\n\n| result | check | detail |\n|---|---|---|\n${rows.join("\n")}\n\n${failed ? `**${failed} failed**` : "All passed."}${warned ? ` ${warned} warning(s).` : ""}\n`);
 process.exit(failed ? 1 : 0);

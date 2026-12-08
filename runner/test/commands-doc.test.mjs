@@ -90,3 +90,13 @@ test("snapshot: own tools skipped, wrapper arguments folded, server notes cut", 
   const snap = buildSnapshot([t, { ...t, name: "commit_files" }], { skip: new Set(["commit_files"]), date: "2026-01-01", source: "test" });
   assert.deepEqual(snap.tools.map((x) => x.name), ["list_x"]);
 });
+
+test("officialDrift: added = live official names not in the snapshot (own tools ignored), removed = snapshot names gone", async () => {
+  const { officialDrift, ownToolNames } = await import("../../scripts/snapshot-official-tools.mjs");
+  assert.deepEqual(officialDrift(["a_tool", "b_tool"], ["b_tool", "c_tool", "commit_files"], new Set(["commit_files"])), { added: ["c_tool"], removed: ["a_tool"] });
+  assert.deepEqual(officialDrift(["a_tool"], ["a_tool"]), { added: [], removed: [] });
+  const own = await ownToolNames();
+  for (const n of ["commit_files", "wake_runner", "github", "server_info"]) assert.ok(own.has(n), n);
+  const snap = JSON.parse(fs.readFileSync(new URL("../../docs/commands/official-tools.json", import.meta.url), "utf8"));
+  assert.equal(snap.tools.filter((t) => own.has(t.name)).length, 0, "snapshot holds no own tool");
+});
