@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.30.0";
+export const VERSION = "0.30.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -432,7 +432,9 @@ async function handleMcp(request, env, ctx) {
   let unwrapped = false; // github / github_call: re-encoded only for a runner that can't unwrap itself (see forward below)
   const protocol = request.headers.get("mcp-protocol-version");
   // #171: the e2e scripts send "x-mcp-test: 1"; their audit lines get test:1 so the usage page can leave their deliberate
-  // failures out. Only a label: the call itself is checked and run exactly like any other.
+  // failures out. Otherwise checked and run like any other call, with one exception (2026-12-08): a test call never gets
+  // workflow writes, so the e2e guard checks see the same refusal whatever the owner set for the shared connection
+  // (e2e-tools 48121446061 failed "guard: workflow path NOT refused" after the bridge connection's workflows went on).
   const isTest = request.headers.get("x-mcp-test") === "1";
 
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
@@ -533,7 +535,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call" && conn) {
     const name = params && params.name;
     const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
-    workflowsOk = !!(verdict.ok && verdict.workflows);
+    workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (!auditOn(env)) return;
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);

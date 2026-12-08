@@ -177,3 +177,12 @@ test("Worker: repo list -> header only for listed repositories", async () => {
   assert.equal(forwarded[0].headers["x-mcp-workflows"], "1");
   assert.equal(forwarded[1].headers["x-mcp-workflows"], undefined);
 });
+
+test("Worker: a test call (x-mcp-test: 1) never gets workflow writes, even on a connection with workflows on", async () => {
+  const env = await setup({ tier: "read-write", workflow_writes: "on" }); forwarded = [];
+  await call(env, "commit_files", { owner: "me", repo: "app", branch: "main", message: "m", files: [{ path: ".github/workflows/a.yml", text: "x" }] }, { "x-mcp-test": "1" });
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].headers["x-mcp-workflows"], undefined, "test call: runner guards refuse as if off");
+  await call(env, "commit_files", { owner: "me", repo: "app", branch: "main", message: "m", files: [{ path: ".github/workflows/a.yml", text: "x" }] });
+  assert.equal(forwarded[1].headers["x-mcp-workflows"], "1", "the same call without the test header still may");
+});
