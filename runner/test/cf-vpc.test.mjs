@@ -2,7 +2,7 @@
 // API. The mock is a fake `curl` first on PATH (no sockets), keeping its state in a JSON file.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,7 +10,10 @@ import path from "node:path";
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "cf-vpc.sh");
 // Linux only: the script runs on ubuntu runners; macOS ships bash 3.2 (no inherit_errexit), Windows has no bash by default.
-const skip = process.platform !== "linux" ? "bash script for the ubuntu runner; covered on Linux" : false;
+const linuxOnly = process.platform !== "linux" ? "bash script for the ubuntu runner; covered on Linux" : false;
+// #149: RHEL-family container images ship without jq; the script needs it (and says so - test below).
+const hasJq = !linuxOnly && spawnSync("bash", ["-c", "command -v jq"]).status === 0;
+const skip = linuxOnly || (hasJq ? false : "jq not installed here (the missing-jq message is tested separately)");
 
 // Fake curl: understands the flags cf-vpc.sh uses (-X, URL, --oauth2-bearer, --data); prints the JSON reply.
 const FAKE = `#!/usr/bin/env node
@@ -113,5 +116,21 @@ test("token prints the run token; API errors fail without printing bodies", { sk
     assert.notEqual(bad.code, 0);
     assert.match(bad.stderr, /failed: \["Authentication error"\]/);
     assert.equal(bad.stdout, "");
+  } finally { m.done(); }
+});
+
+test("#149: without jq on PATH the script stops with a clear message, before any API call", { skip: linuxOnly }, async () => {
+  const m = setup({ tunnels: [], services: [] });
+  try {
+    const bash = spawnSync("bash", ["-c", "command -v bash"]).stdout.toString().trim();
+    const dir = path.dirname(m.read.toString().length ? fs.mkdtempSync(path.join(os.tmpdir(), "nojq-")) + "/x" : "");
+    const r = await new Promise((resolve) => execFile(bash, [SCRIPT, "ensure"], {
+      env: { PATH: dir, CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ACCOUNT_ID: "acc", CF_API_BASE: "https://cf.test/client/v4" },
+    }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr })));
+    assert.equal(r.code, 127, r.stderr);
+    assert.match(r.stderr, /cf-vpc: jq is required .*dnf install jq/);
+    assert.equal(r.stdout, "");
+    assert.deepEqual(m.read().calls, [], "no API call");
+    fs.rmSync(dir, { recursive: true, force: true });
   } finally { m.done(); }
 });
