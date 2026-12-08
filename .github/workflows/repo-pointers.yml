@@ -43,7 +43,12 @@ jobs:
             [ -n "$v" ] || { echo "- $n: unchanged" >> "$GITHUB_STEP_SUMMARY"; return 0; }
             if ! [[ "$v" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then echo "$n: not owner/repo"; fail=1; return; fi
             priv=$(gh api "repos/$v" --jq .private 2>/dev/null || echo "")
-            if [ "$priv" != "true" ]; then echo "$n: not a private repository this token can read; NOT set"; fail=1; return; fi
+            if [ "$priv" != "true" ]; then
+              # TODO 183: an empty hourly pool also lands here; rate_limit is free and answers even then.
+              rl=$(gh api rate_limit --jq '"\(.resources.core.remaining) \(.resources.core.reset)"' 2>/dev/null || true)
+              if [ "${rl%% *}" = 0 ]; then echo "$n: MCP_GH_PAT has no GitHub API calls left until $(date -u -d "@${rl##* }" +%H:%M 2>/dev/null) UTC; NOT set - run again after that"; fail=1; return; fi
+              echo "$n: not a private repository this token can read; NOT set"; fail=1; return
+            fi
             if printf '%s' "$v" | gh secret set "$n" --env custom-github-mcp -R "$GITHUB_REPOSITORY"; then
               echo "- $n: set (private repo checked)" >> "$GITHUB_STEP_SUMMARY"
             else
