@@ -12,7 +12,7 @@ const MAX_BUFFER = 5000;
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
 // src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
 // internal area of a "(internal)" line (audit, labels, guards, polling, other).
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1 };
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -46,6 +46,35 @@ export function outcomeOf(body) {
     if (m && m.result) return m.result.isError ? "error" : "ok";
   } catch {}
   return undefined;
+}
+
+// #171: WHY a call failed, as one word from a fixed list - never the message itself (messages can quote file content,
+// e.g. patch_text's "closest line"). Order matters: the first match wins.
+export const ERR_KINDS = [
+  ["refused", /refused|off limits|not allowed|outside ALLOWED_OWNERS|read-only connection|needs approval|emergency stop/i],
+  ["stale_head", /stale plan|not the expected|branch moved|expected_head_sha|expected_blob_sha|differs from the plan/i],
+  ["ambiguous", /found \d+ times|matches \d+ times|must match exactly once|more than once/i],
+  ["no_match", /closest line|did not match|no match|anchor .*not found|target .*not found|not found in the file/i],
+  ["rate_limit", /rate limit|\b429\b|secondary limit/i],
+  ["too_large", /too large|\b413\b|exceeds|over the limit/i],
+  ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward/i],
+  ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
+  ["not_found", /not found|\b404\b|does not exist|no such/i],
+  ["bad_args", /must be|is required|invalid|unknown (field|argument)|bad (path|branch)|give (exactly )?one|not a number|expected .* got/i],
+  ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
+  ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
+];
+export function errKindOf(body) {
+  let text = "";
+  try {
+    const m = JSON.parse(body);
+    if (m && m.error) text = String(m.error.message || "");
+    else if (m && m.result && m.result.isError) text = (m.result.content || []).map((c) => (c && c.type === "text" ? c.text : "")).join(" ");
+    else return undefined;
+  } catch { return undefined; }
+  text = text.slice(0, 4000);
+  for (const [k, re] of ERR_KINDS) if (re.test(text)) return k;
+  return "other";
 }
 
 // repoSpec = "owner/name" (from the secret). appendText = the append_text tool (server-side append with retries).
@@ -186,15 +215,17 @@ export function makeCallTally() {
       const isErr = !refused && e.outcome === "error";
       if (e.test === "1") { test.calls++; if (isErr) test.errors++; return; }
       let t = tools.get(e.tool);
-      if (!t) { if (tools.size >= 300) return; t = { calls: 0, errors: 0, refused: 0 }; tools.set(e.tool, t); }
-      t.calls++; if (refused) t.refused++; else if (isErr) t.errors++;
+      if (!t) { if (tools.size >= 300) return; t = { calls: 0, errors: 0, refused: 0, kinds: {} }; tools.set(e.tool, t); }
+      t.calls++; if (refused) t.refused++; else if (isErr) { t.errors++; const k = e.err || "unknown"; t.kinds[k] = (t.kinds[k] || 0) + 1; }
     },
-    // { calls, errors, refused, tools: n, top_errors: [[tool, errors, refused, calls]...] (max 15), test_calls }
+    // { calls, errors, refused, tools: n, top_errors: [[tool, errors, refused, calls, "kind n, kind n"]...] (max 15),
+    // test_calls }. The 5th element (#171) = why the errors happened (audit err kinds), most frequent first.
     summary() {
       let calls = 0, errors = 0, refused = 0;
       for (const t of tools.values()) { calls += t.calls; errors += t.errors; refused += t.refused; }
       const top = [...tools].filter(([, t]) => t.errors || t.refused).sort((a, b) => (b[1].errors + b[1].refused) - (a[1].errors + a[1].refused) || (a[0] < b[0] ? -1 : 1))
-        .slice(0, 15).map(([name, t]) => [name, t.errors, t.refused, t.calls]);
+        .slice(0, 15).map(([name, t]) => [name, t.errors, t.refused, t.calls,
+          Object.entries(t.kinds).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([k, n]) => `${k} ${n}`).join(", ")]);
       return { calls, errors, refused, tools: tools.size, top_errors: top, test_calls: { ...test } };
     },
   };
@@ -231,10 +262,12 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
     res.write = (c, ...rest) => { if (c && typeof c !== "function") parts.push(Buffer.from(c)); return write(c, ...rest); };
     res.end = (c, ...rest) => {
       if (c && typeof c !== "function") parts.push(Buffer.from(c));
-      const outcome = outcomeOf(Buffer.concat(parts).toString("utf8"));
+      const replyText = Buffer.concat(parts).toString("utf8");
+      const outcome = outcomeOf(replyText);
+      const err = outcome === "error" ? errKindOf(replyText) : undefined;
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);

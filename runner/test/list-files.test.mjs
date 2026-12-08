@@ -62,7 +62,23 @@ test("missing folder and file-as-folder give clear errors", async () => {
   const { gh } = fakeRepo(paths);
   const lf = makeListFiles({ gh });
   await assert.rejects(lf({ ...repo, path: "docs/nope" }), /folder docs\/nope not found at main/);
-  await assert.rejects(lf({ ...repo, path: "README.md" }), /is a file, not a folder/);
+  await assert.rejects(lf({ ...repo, path: "README.md/x" }), /README\.md is a file, not a folder/, "a file mid-path stays an error");
+});
+
+test("#171: a path naming a file returns that one file; '.', './x' and 'a//b' are normalised", async () => {
+  const { gh } = fakeRepo(paths);
+  const lf = makeListFiles({ gh });
+  const f = await lf({ ...repo, path: "docs/deep/z.txt" });
+  assert.equal(f.path_is_file, true);
+  assert.deepEqual(f.files, [{ path: "docs/deep/z.txt", type: "file", size: 10, git_blob_sha: "b-docs/deep/z.txt", mime: "text/plain", over_1mib: false }]);
+  assert.equal(f.count, 1); assert.equal(f.next_offset, null);
+  assert.match(f.note, /read_file_any_size/);
+  const top = await lf({ ...repo, path: "README.md" });
+  assert.equal(top.files[0].path, "README.md");
+  const root = await lf({ ...repo, path: ".", recursive: false });
+  assert.equal(root.path, "/");
+  assert.ok(root.files.some((x) => x.path === "README.md"));
+  assert.deepEqual((await lf({ ...repo, path: "./docs//deep/", recursive: false })).files.map((x) => x.path), ["docs/deep/x", "docs/deep/z.txt"]);
 });
 
 test("offset paging walks every entry exactly once", async () => {
