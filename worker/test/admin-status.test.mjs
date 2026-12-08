@@ -526,6 +526,21 @@ test("the page carries the risky-change overlay and the same riskyChanges code",
   assert.ok(html.indexOf('id="rwarn"') < html.indexOf("<script"), "overlay exists before the script binds it");
 });
 
+test("page script defines __name before the copied functions (bundled build adds __name calls; live Save broke 2026-12-08)", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  const shim = js.indexOf("var __name=");
+  assert.ok(shim >= 0, "shim present");
+  assert.ok(shim < js.indexOf(riskyChanges.toString()), "shim before riskyChanges");
+  assert.ok(shim < js.indexOf(wideningChanges.toString()), "shim before wideningChanges");
+  // what esbuild keepNames emits: const f = __name(() => 1, "f")
+  const line = js.slice(shim, js.indexOf("\n", shim));
+  const run = new Function(line + "\nconst f=__name(()=>41,\"f\");return f()+1;");
+  assert.equal(run(), 42);
+});
+
 test("the page carries the status section, the same wideningChanges code, parses, and has unique ids", async () => {
   const env = setup();
   await loggedIn(env);
