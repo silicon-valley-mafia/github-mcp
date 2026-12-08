@@ -16,13 +16,14 @@
 //   guards - read-only safety checks before writes (workflow-file guard)
 //   polling - wait_for_checks polls (#164: many small reads; default "reserve" to spare the owner's 5,000/h). A "soft"
 //             area: a repository rule or an extra token for the repository still comes first.
+//   logs   - #172 (b): copying finished runner job logs to LOG_KEEP_REPO (default "reserve")
 // Value: "auto" (the normal choice, main token until it runs low) | "user" | "reserve", or per area:
 // "audit=reserve, labels=auto, guards=user" ("*=reserve" sets the rest). Unset areas take INTERNAL_DEFAULTS
-// (audit/labels/guards auto, polling reserve). A choice that cannot run falls back to auto.
+// (audit/labels/guards auto, polling/logs reserve). A choice that cannot run falls back to auto.
 
 export const RULE_MAX = 100;
-export const INTERNAL_AREAS = ["audit", "labels", "guards", "polling"];
-export const INTERNAL_DEFAULTS = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve" };
+export const INTERNAL_AREAS = ["audit", "labels", "guards", "polling", "logs"];
+export const INTERNAL_DEFAULTS = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve", logs: "reserve" };
 // #164: areas whose choice only replaces the main/reserve pick; repository rules and extra tokens still apply first.
 export const SOFT_INTERNAL_AREAS = new Set(["polling"]);
 const ALIASES = { main: "main", mine: "main", me: "main", pat: "main", user: "main", primary: "main",
@@ -79,7 +80,7 @@ export function ruleFor(rules, owner, repo) {
 }
 
 const CHOICES = { auto: "auto", user: "user", main: "user", mine: "user", pat: "user", reserve: "reserve", app: "reserve", bot: "reserve" };
-// INTERNAL_TOKEN text -> { value: { audit, labels, guards, polling }, canonical, error? }. Empty = INTERNAL_DEFAULTS
+// INTERNAL_TOKEN text -> { value: { audit, labels, guards, polling, logs }, canonical, error? }. Empty = INTERNAL_DEFAULTS
 // (canonical ""); one word = every area; invalid -> INTERNAL_DEFAULTS + error. canonical is "" for the defaults, one
 // word when all areas agree, else every area listed.
 export function parseInternalToken(raw) {

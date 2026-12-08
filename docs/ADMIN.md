@@ -356,6 +356,7 @@ GitHub calls the server makes for itself, not for a tool result:
 | `labels` | repository look-ups for the confidentiality labels on results |
 | `guards` | read-only safety checks before writes (the workflow-file guard for merges and ref moves) |
 | `polling` | `wait_for_checks` polls (#164; many small reads). **Default reserve.** A soft area: a repository rule or an extra token for the repository still comes first |
+| `logs` | #172 (b): copying finished runner job logs to `LOG_KEEP_REPO` (see OWNER-SETUP). **Default reserve** |
 
 Each area: **auto** (default for audit / labels / guards: your token until it runs low, then the reserve), **reserve** (the svm-mcp-reserve
 GitHub App: saves your own 5,000 calls/hour, which every app you authorized shares) or **user** (always your token).
@@ -363,7 +364,7 @@ A choice that cannot run now (reserve switched off, out of calls, or not allowed
 to auto. `labels` and `guards` keep the calling connection's token limits; `audit` does not (the log is the server's
 own business). Stored with the extra tokens (no repository variable, so no workflow-file change was needed); the
 runner reads it within a minute. A repository variable / local-mode setting `INTERNAL_TOKEN` (e.g.
-`audit=reserve,labels=auto,guards=auto,polling=reserve`) is used only while the Worker sends none. `server_info.tokens.internal_token`
+`audit=reserve,labels=auto,guards=auto,polling=reserve,logs=reserve`) is used only while the Worker sends none. `server_info.tokens.internal_token`
 shows the choice in force and `server_info.tokens.internal` counts uses (`audit:reserve`, `labels:fallback`, …).
 
 The reserve app has read and write access to actions, actions variables, administration, artifact metadata, checks,
