@@ -96,7 +96,7 @@ jobs:
             if [ "$code" = 403 ] || [ "$code" = 429 ]; then
               if [ "$(hdr x-ratelimit-remaining)" = 0 ]; then echo "::error::The GitHub token used here is still out of API calls. Run this again later. Nothing changed."; rm -f repo.hdr repo.json; exit 1; fi
             fi
-            priv=$(jq -r '.private // empty' repo.json 2>/dev/null); rm -f repo.hdr repo.json
+            priv=$(jq -r '.private // empty' repo.json 2>/dev/null || true); rm -f repo.hdr repo.json
             if [ "$code" != 200 ]; then echo "::error::Reading the private repo for the passcode (CONFIG_REPO if set, else AUDIT_LOG_REPO) failed with HTTP $code: check that secret's owner/repo and that the token can read it. Nothing changed."; exit 1; fi
             if [ "$priv" != "true" ]; then echo "::error::The repo for the passcode (CONFIG_REPO if set, else AUDIT_LOG_REPO) is not private: the passcode is NOT written there. Nothing changed."; exit 1; fi
             sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
