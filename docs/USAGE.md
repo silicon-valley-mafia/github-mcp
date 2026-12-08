@@ -174,6 +174,11 @@ Rules:
 - The audit line records the source used (`token: primary` / `app` / `reserve_pat`, names only).
 - `server_info.tokens.choice` counts calls per choice and refusals.
 - `idempotency_key` repeats only match the same choice (a different `token` is a different call).
+- **Owner pin (Worker 0.23.0):** admin page → Connections → *GitHub identity* = `auto` (default) / `user` / `reserve`.
+  A pinned connection always runs as that identity; it may still pass the pinned value or `auto`, any other `token`
+  is refused (`this connection is pinned to token "reserve" by the owner`). The Worker sends the pin on every call
+  (header `x-mcp-token-pin`, never taken from the client). Removing a pin, or `reserve` -> `user`, asks for
+  confirmation like other changes that give more access.
 
 ## Long sessions — hand-over to a fresh runner (runner 0.19.0 / Worker 0.7.7)
 
