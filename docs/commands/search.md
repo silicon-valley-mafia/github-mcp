@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -21,6 +21,10 @@ Search GitHub (read-only) for repositories, issues, pull requests and code of th
 | `query` | string | **yes** | Search words, GitHub qualifiers allowed (e.g. "token expiry repo:o/r") |
 | `kinds` | array of string |  | Which kinds to search (default all) |
 | `limit` | integer |  | Most results (1-50, default 20) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 
