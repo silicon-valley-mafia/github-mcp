@@ -54,7 +54,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro/i;
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
   try {
@@ -550,6 +550,30 @@ async function main() {
   await t("custom_properties_read", async () => { await call("custom_properties_read", { level: "repository", owner: O, repo: R }); }, { soft: true });
   await t("list_gists", async () => { await call("list_gists", { perPage: 1 }); });
   await t("search_orgs", async () => { await call("search_orgs", { query: "github", perPage: 1 }); });
+  // ---- #159 batch 1 (2026-12-08): read-only / dry-run tools that were never called. Live probes on the sandbox:
+  // automations refuse BOTH a PAT ("Personal Access Tokens are not supported") and the reserve App token
+  // ("Copilot-Integration-Id header does not match"), so they are LIMITED by design; alerts are off on the sandbox.
+  await t("ui_get", async () => { const r = await call("ui_get", { method: "labels", owner: O, repo: R, verbosity: "minimal" }); ok(Array.isArray(r.labels), JSON.stringify(r).slice(0, 120)); return `${r.labels.length} labels`; });
+  await t("list_issue_fields", async () => { const r = await call("list_issue_fields", { owner: O, repo: R }); ok(Array.isArray(r), JSON.stringify(r).slice(0, 120)); return `${r.length} fields`; }, { soft: true });
+  await t("list_discussions", async () => { const r = await call("list_discussions", { owner: O, repo: R, perPage: 1 }); ok(r && "totalCount" in r, JSON.stringify(r).slice(0, 120)); return `${r.totalCount} discussions`; }, { soft: true });
+  await t("list_automation_groups", async () => { await call("list_automation_groups", { owner: O, repo: R }); }, { soft: true });
+  await t("list_available_automation_triggers", async () => { await call("list_available_automation_triggers", {}); }, { soft: true });
+  await t("get_code_scanning_alert", async () => { await call("get_code_scanning_alert", { owner: O, repo: R, alertNumber: 1 }); }, { soft: true });
+  await t("get_dependabot_alert", async () => { await call("get_dependabot_alert", { owner: O, repo: R, alertNumber: 1 }); }, { soft: true });
+  await t("get_secret_scanning_alert", async () => { await call("get_secret_scanning_alert", { owner: O, repo: R, alertNumber: 1, hide_secret: true }); }, { soft: true });
+  await t("get_code_quality_finding", async () => { await call("get_code_quality_finding", { owner: O, repo: R, findingNumber: 1 }); }, { soft: true });
+  await t("get_team_members", async () => { await call("get_team_members", { org: O, team_slug: "e2e" }); }, { soft: true });
+  await t("list_org_repository_security_advisories", async () => { await call("list_org_repository_security_advisories", { org: O }); }, { soft: true });
+  await t("get_copilot_space", async () => { await call("get_copilot_space", { owner: O, name: "e2e-none" }); }, { soft: true });
+  await t("get_notification_details", async () => {
+    const l = await call("list_notifications", { perPage: 1 });
+    const id = (JSON.stringify(l).match(/"id":"(\d+)"/) || [])[1];
+    if (!id) return "no notification to read (inbox empty)";
+    await call("get_notification_details", { notificationID: id }); return "1 read";
+  }, { soft: true });
+  await t("search", async () => { const r = await call("search", { query: `repo:${O}/${R} e2e`, kinds: ["repos", "code"], limit: 2 }); ok(Array.isArray(r.results), JSON.stringify(r).slice(0, 120)); return `${r.results.length} results`; });
+  await t("fetch", async () => { const r = await call("fetch", { id: `${O}/${R}` }); ok(r.id && typeof r.text === "string", JSON.stringify(r).slice(0, 120)); return `${r.text.length} chars`; });
+  await t("actions_cleanup", async () => { const r = await call("actions_cleanup", { owner: O, repo: R, confirm: `${O}/${R}`, dry_run: true, keep_latest: 5 }); ok(r.dry_run === true && r.deleted_runs === 0, JSON.stringify(r).slice(0, 160)); return `dry run: ${r.candidates} candidates`; });
   await t("semantic_issue_similarity_search", async () => { await call("semantic_issue_similarity_search", { owner: O, repo: R, issue_number: i1 }); }, { soft: true });
   await t("check_dependency_vulnerabilities", async () => { await call("check_dependency_vulnerabilities", { owner: O, repo: R, dependencies: [{ name: "lodash", version: "4.17.20", ecosystem: "npm" }] }); }, { soft: true });
   await t("get_global_security_advisory", async () => {
