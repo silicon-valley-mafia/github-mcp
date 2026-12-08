@@ -25,6 +25,30 @@ import { WIKI_TOOLS, makeWikiTools } from "./wiki-tools.mjs";
 import { UNDO_TOOLS, makeUndoTools } from "./undo-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
+import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
+
+// #160 part 3: where the day rollups are read from - the same place the audit log writes them (repo or file sink).
+// null when the audit log or USAGE_ROLLUP is off (the page then says so).
+export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
+  const usage = usageSettings(env);
+  if (!audit || !audit.enabled || !usage.on) return null;
+  const rel = (day) => `${usage.dir}/${day.slice(0, 7)}/${day}.json`;
+  if (sink.mode === "file") {
+    return makeUsageReader({ readDay: async (day) => {
+      try { return await fs.promises.readFile(path.join(sink.dir, ...rel(day).split("/")), "utf8"); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
+    } });
+  }
+  const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(env.AUDIT_LOG_REPO || "").trim());
+  if (!m) return null;
+  let branch = auditSettings(env).branch || null;
+  return makeUsageReader({ readDay: async (day) => {
+    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
+    try {
+      const b = await auditGh("GET", `/repos/${m[1]}/${m[2]}/contents/${rel(day)}?ref=${encodeURIComponent(branch)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+      return Buffer.from(b).toString("utf8");
+    } catch (e) { if (e.status === 404) return null; throw e; }
+  } });
+}
 import { uploadDir, scratchRoot } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
@@ -49,7 +73,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.53.0";
+export const SERVER_VERSION = "0.54.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -441,7 +465,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // the memory guard, idempotency keys and queue locks all see the inner tool and its arguments.
   const unwrapped = withUnwrap(guarded);
   const gated = (req, res) => (keyOk(req) ? unwrapped(req, res) : h.http(req, res));
-  const serve = withAudit(gated, audit, keyOk);
+  // #160 part 3: GET /usage serves the daily rollups to the admin page (the Worker does not know the log repo).
+  const usageReader = makeServerUsageReader(audit, sink, auditGh);
+  const serve = withUsage(withAudit(gated, audit, keyOk), usageReader, keyOk);
   const port = Number(process.env.PORT || 8090);
   // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).
   setInterval(() => { try { sweepUploads(UPLOADS_ROOT); } catch {} }, 300000).unref();

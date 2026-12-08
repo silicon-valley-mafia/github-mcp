@@ -686,6 +686,13 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ok: true, presets: all, snapshot });
   }
 
+  // #160 part 3: usage page data - the daily rollups summed by the runner (calls, errors, speed, GitHub requests per
+  // token source). Read-only, never wakes a runner.
+  if (path === "/admin/api/usage" && request.method === "GET") {
+    const days = new URL(request.url).searchParams.get("days") || "1";
+    return j(deps.runnerUsage ? await deps.runnerUsage(env, days) : { error: "not available" });
+  }
+
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
   // registered; never wakes one), extra-token state and the connection list.
   if (path === "/admin/api/status" && request.method === "GET") {
@@ -781,6 +788,9 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}.ok{color:#1a7f37}
 <p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
+<h2>Usage</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Loads only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
+<p><select id="udays"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option></select> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
+<div id="uout"></div>
 <h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <p class="muted">Your presets: <span id="pslist">none</span> (save one from the side panel)</p>
@@ -823,6 +833,34 @@ $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
 $("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop"}
 $("sref").onclick=()=>sLoad();
+let udata=null;
+const ubar=(n,max)=>max?"\\u2588".repeat(Math.max(n?1:0,Math.round(30*n/max))):"";
+const utab=(rows,cols,head)=>'<table><thead><tr>'+head.map((h)=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.map((r)=>'<tr>'+cols.map((c)=>'<td>'+esc(r[c]??"")+'</td>').join("")+'</tr>').join(""):'<tr><td colspan="'+cols.length+'" class="muted">nothing yet</td></tr>')+'</tbody></table>';
+const UCOLS=["calls","errors","error_pct","refused","writes","gh","gh_per_call","avg_ms","p50","p95"];
+const UHEAD=["calls","errors","error %","refused","writes","GitHub requests","per call","avg ms","p50","p95"];
+async function uLoad(){$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?days="+$("udays").value,undefined,30000);
+if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';return}
+if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
+udata=d;$("ucsv").disabled=false;const t=d.totals;
+$("umsg").textContent=d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"");
+const pts=d.series.points,mx=Math.max(0,...pts.map((p)=>p.calls));
+const gs=Object.entries(d.gh_by_source).sort((a,b)=>b[1]-a[1]),gmx=Math.max(0,...gs.map((x)=>x[1]));
+const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10);
+const slow=d.by_tool.filter((r)=>r.avg_ms!==null).sort((a,b)=>b.avg_ms-a.avg_ms).slice(0,10);
+$("uout").innerHTML='<p><b>'+t.calls+'</b> calls \\u00b7 <b>'+t.errors+'</b> errors \\u00b7 '+t.refused+' refused \\u00b7 '+t.writes+' writes \\u00b7 <b>'+t.gh+'</b> GitHub requests \\u00b7 avg '+(t.avg_ms??"-")+' ms \\u00b7 p50 '+esc(t.p50||"-")+' \\u00b7 p95 '+esc(t.p95||"-")+'</p>'
++'<h3>Calls per '+d.series.unit+'</h3><table><tbody>'+pts.map((p)=>'<tr><td>'+esc(p.t)+'</td><td>'+p.calls+(p.errors?' <span class="err">('+p.errors+' err)</span>':'')+'</td><td><code>'+ubar(p.calls,mx)+'</code></td><td class="muted">'+(p.internal_gh?p.internal_gh+' internal GitHub requests':'')+'</td></tr>').join("")+'</tbody></table>'
++'<h3>GitHub requests by token source</h3><table><tbody>'+(gs.length?gs.map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+v+'</td><td><code>'+ubar(v,gmx)+'</code></td></tr>').join(""):'<tr><td class="muted">none recorded (lines before runner 0.53.0 have no source)</td></tr>')+'</tbody></table>'
++'<h3>Most errors</h3>'+utab(errs,["tool","errors","calls","error_pct"],["tool","errors","calls","error %"])
++'<h3>Slowest on average</h3>'+utab(slow,["tool","avg_ms","p95","calls"],["tool","avg ms","p95","calls"])
++'<h3>Per tool</h3>'+utab(d.by_tool,["tool",...UCOLS],["tool",...UHEAD])
++'<h3>Per connection</h3>'+utab(d.by_conn,["conn",...UCOLS],["connection",...UHEAD])
++'<h3>Per token source</h3><p class="muted">"(internal:area)" rows are the server\\u2019s own GitHub requests outside tool calls (audit log, settings, ...).</p>'+utab(d.by_source,["source",...UCOLS],["source",...UHEAD])
++'<h3>Repositories</h3>'+utab(d.repos,["repo","calls","writes"],["repository","calls","writes"])
++'<h3>Slowest single calls</h3>'+utab(d.slowest,["at","tool","repo","ms"],["time","tool","repository","ms"])}
+$("uload").onclick=()=>uLoad().catch((e)=>pageErr(e&&e.message));
+$("ucsv").onclick=()=>{if(!udata)return;const q=(v)=>{const s=String(v??"");return /[",\\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};
+const lines=[["tool",...UCOLS].join(",")].concat(udata.by_tool.map((r)=>["tool",...UCOLS].map((c)=>q(r[c])).join(",")));
+const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines.join("\\n")+"\\n"],{type:"text/csv"}));a.download="github-mcp-usage-"+udata.days.concat(udata.missing).sort()[0]+"-"+$("udays").value+"d.csv";document.body.appendChild(a);a.click();a.remove()};
 const tres=(x)=>!x?'<span class="muted">never run</span>':x.error?'<span class="err">'+esc(x.error)+'</span>':x.status!=="completed"?'<b>'+esc(x.status)+'</b>':x.conclusion==="success"?'<span class="ok"><b>passed</b></span>':'<span class="err"><b>'+esc(x.conclusion||"?")+'</b></span>';
 async function tLoad(){const {s,d}=await api("/admin/api/tests");if(s!==200)return;$("trows").innerHTML=d.suites.map((t)=>'<tr data-suite="'+esc(t.id)+'"><td>'+esc(t.name)+' <span class="muted">('+esc(t.file)+')</span></td><td>'+(t.last&&t.last.created_at?(t.last.url?'<a href="'+esc(t.last.url)+'" target="_blank" rel="noopener noreferrer">'+esc(t.last.created_at)+'</a>':esc(t.last.created_at))+(t.last.sha?' <span class="muted">on '+esc(t.last.sha)+'</span>':''):'')+'</td><td>'+tres(t.last)+'</td><td><button data-tsuite="'+esc(t.id)+'">Run</button></td></tr>').join("")}
 $("tref").onclick=()=>tLoad();

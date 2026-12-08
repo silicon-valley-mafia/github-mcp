@@ -1,0 +1,116 @@
+// #160 part 3 (2026-12-08): the runner side of the admin usage page - summarise(), the cached day reader and GET /usage.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { rollupOf, stringifyRollup, summarise, percentileLabel, makeUsageReader, withUsage, MS_BUCKETS } from "../usage-rollup.mjs";
+import { makeServerUsageReader } from "../server.mjs";
+
+const ev = (at, tool, extra = {}) => ({ at, tool, conn: "c1", decision: "allow", outcome: "ok", effect: "read", ...extra });
+const day1 = rollupOf("2026-12-07", [
+  ev("2026-12-07T10:00:00Z", "get_me", { ms: 80, gh: 1, src: "primary=1" }),
+  ev("2026-12-07T10:05:00Z", "push_files", { ms: 900, gh: 4, src: "app=4", effect: "write", repo: "o/r" }),
+  ev("2026-12-07T11:00:00Z", "push_files", { ms: 40000, outcome: "error", gh: 2, src: "app=2", effect: "write", repo: "o/r" }),
+  { at: "2026-12-07T11:00:00Z", tool: "(internal)", decision: "note", area: "audit", src: "app=3", gh: 3 },
+]);
+const day2 = rollupOf("2026-12-08", [
+  ev("2026-12-08T09:00:00Z", "get_me", { ms: 120, gh: 1, src: "primary=1", conn: "c2" }),
+  ev("2026-12-08T09:01:00Z", "delete_file", { decision: "refuse", effect: "destructive" }),
+]);
+
+test("percentileLabel: bucket upper bounds, overflow bucket, empty", () => {
+  const msb = new Array(MS_BUCKETS.length + 1).fill(0);
+  assert.equal(percentileLabel(msb, 0.5), null);
+  msb[0] = 9; msb[MS_BUCKETS.length] = 1;
+  assert.equal(percentileLabel(msb, 0.5), "<=100 ms");
+  assert.equal(percentileLabel(msb, 0.95), ">30000 ms");
+});
+
+test("summarise: totals exclude internal lines; per tool / conn / source; series by day; missing days listed", () => {
+  const v = summarise([{ day: "2026-12-08", rollup: day2 }, { day: "2026-12-06", rollup: null }, { day: "2026-12-07", rollup: day1 }]);
+  assert.deepEqual(v.days, ["2026-12-07", "2026-12-08"]);
+  assert.deepEqual(v.missing, ["2026-12-06"]);
+  assert.equal(v.totals.calls, 5);
+  assert.equal(v.totals.errors, 1);
+  assert.equal(v.totals.refused, 1);
+  assert.equal(v.totals.writes, 1, "the failed write does not count");
+  assert.equal(v.totals.gh, 8, "internal requests are not tool calls");
+  const pf = v.by_tool.find((r) => r.tool === "push_files");
+  assert.equal(pf.calls, 2); assert.equal(pf.errors, 1); assert.equal(pf.error_pct, 50); assert.equal(pf.gh_per_call, 3);
+  assert.equal(pf.p95, ">30000 ms");
+  assert.equal(v.by_tool[0].tool, "get_me", "ties sorted by name, most calls first");
+  assert.deepEqual(v.by_conn.map((r) => r.conn).sort(), ["c1", "c2"]);
+  assert.ok(v.by_source.some((r) => r.source === "app (internal:audit)" && r.gh === 3), "internal rows kept per source");
+  assert.equal(v.gh_by_source.app, 9); assert.equal(v.gh_by_source.primary, 2);
+  assert.deepEqual(v.repos, [{ repo: "o/r", calls: 2, writes: 1 }]);
+  assert.equal(v.series.unit, "day");
+  assert.deepEqual(v.series.points.map((p) => [p.t, p.calls, p.internal_gh]), [["2026-12-06", 0, 0], ["2026-12-07", 3, 3], ["2026-12-08", 2, 0]]);
+  assert.equal(v.slowest[0].ms, 40000);
+});
+
+test("summarise: one day gives an hourly series", () => {
+  const v = summarise([{ day: "2026-12-07", rollup: day1 }]);
+  assert.equal(v.series.unit, "hour");
+  assert.deepEqual(v.series.points.map((p) => [p.t, p.calls, p.errors]), [["2026-12-07T10", 2, 0], ["2026-12-07T11", 1, 1]]);
+});
+
+test("reader: newest-first days, caches past days 10 min and today 60 s, bad / missing files are null, max 31 days", async () => {
+  let t = Date.parse("2026-12-08T12:00:00Z");
+  const asked = [];
+  const r = makeUsageReader({ now: () => t, readDay: async (d) => { asked.push(d); return d === "2026-12-07" ? stringifyRollup(day1) : d === "2026-12-08" ? "not json" : null; } });
+  let out = await r.days(2);
+  assert.deepEqual(out.map((x) => x.day), ["2026-12-08", "2026-12-07"]);
+  assert.equal(out[0].rollup, null, "unreadable file -> no data, not a crash");
+  assert.equal(out[1].rollup.events, 4);
+  await r.days(2);
+  assert.equal(asked.length, 2, "second load comes from the cache");
+  t += 61000; await r.days(2);
+  assert.deepEqual(asked.slice(2), ["2026-12-08"], "only today is re-read after 60 s");
+  t += 600000; await r.days(2);
+  assert.equal(asked.length, 5);
+  assert.equal((await r.days(500)).length, 31);
+  assert.equal((await r.days("x")).length, 1);
+  const boom = makeUsageReader({ readDay: async () => { throw new Error("403"); } });
+  assert.equal((await boom.days(1))[0].rollup, null);
+});
+
+function fakeRes() {
+  const res = { status: 0, body: "", writeHead(s) { res.status = s; }, end(b) { res.body = b || ""; } };
+  return res;
+}
+test("GET /usage: key checked, passes other paths through, off -> enabled:false", async () => {
+  let passed = 0;
+  const inner = async () => { passed++; };
+  const reader = makeUsageReader({ now: () => Date.parse("2026-12-07T12:00:00Z"), readDay: async () => stringifyRollup(day1) });
+  const h = withUsage(inner, reader, (req) => req.headers["x-runner-key"] === "k");
+  let res = fakeRes();
+  await h({ url: "/usage?days=1", method: "GET", headers: {} }, res);
+  assert.equal(res.status, 401);
+  res = fakeRes();
+  await h({ url: "/usage?days=1", method: "GET", headers: { "x-runner-key": "k" } }, res);
+  const d = JSON.parse(res.body);
+  assert.equal(d.enabled, true); assert.equal(d.totals.calls, 3);
+  await h({ url: "/mcp", method: "POST", headers: {} }, fakeRes());
+  await h({ url: "/usage", method: "POST", headers: {} }, fakeRes());
+  assert.equal(passed, 2);
+  res = fakeRes();
+  await withUsage(inner, null, () => true)({ url: "/usage", method: "GET", headers: {} }, res);
+  assert.equal(JSON.parse(res.body).enabled, false);
+});
+
+test("makeServerUsageReader: off when the audit log or USAGE_ROLLUP is off; repo mode reads the rollup path on the log branch", async () => {
+  assert.equal(makeServerUsageReader({ enabled: false }, { mode: "repo" }, null, {}), null);
+  assert.equal(makeServerUsageReader({ enabled: true }, { mode: "repo" }, null, { AUDIT_LOG_REPO: "o/logs", USAGE_ROLLUP: "off" }), null);
+  const calls = [];
+  const gh = async (m, p) => {
+    calls.push(p);
+    if (p === "/repos/o/logs") return { data: { default_branch: "main" } };
+    if (p.includes("2026-12-07.json")) return Buffer.from(stringifyRollup(day1));
+    const e = new Error("nf"); e.status = 404; throw e;
+  };
+  const r = makeServerUsageReader({ enabled: true }, { mode: "repo" }, gh, { AUDIT_LOG_REPO: "o/logs" });
+  await r.days(1);
+  const today = new Date().toISOString().slice(0, 10);
+  assert.ok(calls.includes(`/repos/o/logs/contents/github-mcp-usage/${today.slice(0, 7)}/${today}.json?ref=main`), "default branch looked up, path built");
+  const f = makeServerUsageReader({ enabled: true }, { mode: "file", dir: "/nonexistent-dir-xyz" }, null, {});
+  assert.equal((await f.days(1))[0].rollup, null, "file mode: missing file -> no data");
+  assert.ok(calls.every((p) => p === "/repos/o/logs" || p.startsWith("/repos/o/logs/contents/github-mcp-usage/")));
+});
