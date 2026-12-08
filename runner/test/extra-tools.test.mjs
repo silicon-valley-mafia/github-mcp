@@ -530,3 +530,36 @@ test("actions_cleanup: a batch stops at its time budget and says done: false", a
   assert.ok(out2.deleted_runs > 0 && out2.deleted_runs < 150, String(out2.deleted_runs));
   assert.ok(Date.now() - t0 < 8000);
 });
+
+test("delete_repository waits while GitHub is still creating a new fork, then deletes it", async () => {
+  let n = 0;
+  const waits = [];
+  const gh = fakeGh([
+    ["GET", /\/repos\/me\/fresh$/, () => ok({ full_name: "me/fresh", private: false, size: 1, default_branch: "main" })],
+    ["DELETE", /\/repos\/me\/fresh$/, () => { if (n++ < 2) { const e = new Error("GitHub API 403: Repository cannot be deleted until it is done being created on disk."); e.status = 403; throw e; } return ok(null, 204); }],
+  ]);
+  const out = await makeExtraTools({ gh, sleep: async (ms) => { waits.push(ms); } }).delete_repository({ owner: "me", repo: "fresh", confirm: "me/fresh" });
+  assert.equal(out.deleted, true);
+  assert.equal(n, 3);
+  assert.deepEqual(waits, [3000, 5000]);
+});
+
+test("delete_repository: a permission 403 is not retried and keeps its hint", async () => {
+  let n = 0;
+  const gh = fakeGh([
+    ["GET", /\/repos\/me\/locked$/, () => ok({ full_name: "me/locked", private: true, size: 1, default_branch: "main" })],
+    ["DELETE", /\/repos\/me\/locked$/, () => { n++; const e = new Error("GitHub API 403: Must have admin rights to Repository."); e.status = 403; throw e; }],
+  ]);
+  await assert.rejects(makeExtraTools({ gh, sleep: async () => {} }).delete_repository({ owner: "me", repo: "locked", confirm: "me/locked" }), /Administration write/);
+  assert.equal(n, 1);
+});
+
+test("delete_repository gives up after about a minute of 'being created'", async () => {
+  let n = 0;
+  const gh = fakeGh([
+    ["GET", /\/repos\/me\/slow$/, () => ok({ full_name: "me/slow", private: false, size: 1, default_branch: "main" })],
+    ["DELETE", /\/repos\/me\/slow$/, () => { n++; const e = new Error("GitHub API 403: Repository cannot be deleted until it is done being created on disk."); e.status = 403; throw e; }],
+  ]);
+  await assert.rejects(makeExtraTools({ gh, sleep: async () => {} }).delete_repository({ owner: "me", repo: "slow", confirm: "me/slow" }), /still creating/);
+  assert.equal(n, 7);
+});

@@ -374,11 +374,18 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const full = `${a.owner}/${a.repo}`;
       if (String(a.confirm || "").trim().toLowerCase() !== full.toLowerCase()) throw new Error(`confirm must be exactly "${full}"; nothing deleted`);
       const info = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
-      try {
-        await gh("DELETE", `/repos/${a.owner}/${a.repo}`);
-      } catch (e) {
-        if (e.status === 403) throw new Error(`${e.message} (the token needs Administration write, or the classic delete_repo scope)`);
-        throw e;
+      // A fresh fork / template copy is created in the background: GitHub answers 403 "Repository cannot be deleted
+      // until it is done being created on disk" for a few seconds (live e2e 2026-12-08). Wait and retry only that case.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await gh("DELETE", `/repos/${a.owner}/${a.repo}`);
+          break;
+        } catch (e) {
+          if (e.status === 403 && /being created/i.test(String(e.message)) && attempt < 6) { await sleep(3000 + 2000 * attempt); continue; }
+          if (e.status === 403 && /being created/i.test(String(e.message))) throw new Error(`${e.message} (GitHub was still creating the repository after about a minute; try again shortly)`);
+          if (e.status === 403) throw new Error(`${e.message} (the token needs Administration write, or the classic delete_repo scope)`);
+          throw e;
+        }
       }
       return { deleted: true, full_name: info.full_name, was_private: info.private, size_kb: info.size, default_branch: info.default_branch };
     },
