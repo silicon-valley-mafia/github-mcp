@@ -125,7 +125,7 @@ What you see:
 | top line | calls, errors, refused (by a profile / rule), successful writes, GitHub requests, average / p50 / p95 time |
 | Calls per hour / day | one text bar per hour (one day) or per day; errors in red; the server's own GitHub requests outside calls on the right |
 | GitHub requests by token source | `primary` (your PAT), `app` (the reserve App), `extra:<name>` (friend tokens) - where the rate limit goes. A suffix means "at least one, inner count not visible": `<source>/mcp` = one call to the hosted official server, `<source>/git` = one network git command in a git session (clone / fetch / push / LFS; from runner 0.56.2), `<source>/gh` = one `gh_run` (from runner 0.56.2) |
-| Most errors / Slowest on average | the 10 worst tools |
+| Most errors / Slowest on average | the 10 worst tools. **kinds** (runner 0.56.5 / Worker 0.30.3, #178) splits each tool's errors: `not found` (GitHub 404), `bad args` (the call's own arguments), `refused` (a rule or guard), `stale head` (the branch moved), `rate limited`, `other`; `unknown` = errors from before the runner recorded kinds |
 | Per tool / Per connection / Per token source | full tables; "per call" = GitHub requests per call; p50 / p95 are bucket bounds (`<=500 ms`) |
 | Repositories | calls and writes per repository (top 50) |
 | Slowest single calls | the 20 slowest calls in the range |
@@ -138,6 +138,9 @@ Messages:
 - **no file for N day(s)** - nothing was logged those days, or they were before rollups existed (runner 0.53.0). Older
   days can be rebuilt from the raw audit lines with `node scripts/usage-rollup.mjs`.
 - Calls before runner 0.53.0 show the token source `unknown`.
+- **A tool shows 100 % errors** - first tick **include test calls** off: the e2e suites make deliberate failing calls
+  (missing tag, missing workflow, no wiki on the private sandbox, notifications that a fine-grained token / App may
+  not read). Days before runner 0.54.1 have these mixed in as real calls. The **kinds** column tells the rest.
 
 API: `GET /admin/api/usage?days=N` (1-31, session cookie) returns the same data as JSON.
 

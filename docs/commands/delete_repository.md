@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.4 |
+| Source | this server - runner 0.56.5 |
 | How to call | listed directly by default (setting `LISTED_TOOLS`) |
 | Permission class | destructive |
 

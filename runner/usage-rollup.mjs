@@ -33,6 +33,13 @@ function bucketOf(ms) {
   return i < 0 ? MS_BUCKETS.length : i;
 }
 
+// #178: error kinds per cell (audit `err`: not_found, bad_args, refused, stale_head, rate_limited, ...). Optional map
+// `ek`, only on cells that had errors, so older day files (no ek) stay valid and unchanged cells stay byte-identical.
+const KIND_RE = /^[a-z][a-z0-9_]{0,31}$/;
+export function errKind(err) { const k = String(err || "").toLowerCase(); return KIND_RE.test(k) ? k : "other"; }
+function addKind(c, kind, n) { if (!n) return; const m = (c.ek ||= {}); m[kind] = (m[kind] || 0) + n; }
+function addKinds(t, c) { for (const [k, n] of Object.entries((c && c.ek) || {})) addKind(t, errKind(k), Number(n) || 0); }
+
 function newCell() {
   return { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
 }
@@ -53,7 +60,7 @@ export function addEvent(r, e) {
   const isWrite = e.effect === "write" || e.effect === "destructive";
   c.calls++;
   if (refused) c.refused++;
-  else if (e.outcome === "error") c.errors++;
+  else if (e.outcome === "error") { c.errors++; addKind(c, errKind(e.err), 1); }
   if (isWrite && !refused && e.outcome !== "error") c.writes++;
   if (Number.isFinite(e.gh)) c.gh += e.gh;
   if (Number.isFinite(e.ms)) { c.ms += e.ms; c.timed++; c.msb[bucketOf(e.ms)]++; }
@@ -88,6 +95,7 @@ export function mergeRollups(a, b) {
       const t = (h[k] ||= newCell());
       for (const f of ["calls", "errors", "refused", "writes", "gh", "ms", "timed"]) t[f] += c[f] || 0;
       c.msb.forEach((n, i) => { t.msb[i] = (t.msb[i] || 0) + n; });
+      addKinds(t, c);
     }
   }
   for (const [repo, v] of Object.entries(b.repos)) {
@@ -146,6 +154,14 @@ export function percentileLabel(msb, q) {
 function addCell(t, c) {
   for (const f of ["calls", "errors", "refused", "writes", "gh", "ms", "timed"]) t[f] += c[f] || 0;
   (c.msb || []).forEach((n, i) => { t.msb[i] = (t.msb[i] || 0) + n; });
+  addKinds(t, c);
+}
+// Errors before #178 have no kind: whatever the kinds don't cover is reported as "unknown".
+function kindsOf(c) {
+  const m = { ...((c && c.ek) || {}) };
+  const known = Object.values(m).reduce((a, b) => a + b, 0);
+  if (c && c.errors > known) m.unknown = c.errors - known;
+  return Object.fromEntries(Object.entries(m).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)));
 }
 function rowsOf(map, keyName) {
   return Object.entries(map).map(([k, c]) => ({
@@ -153,6 +169,7 @@ function rowsOf(map, keyName) {
     error_pct: c.calls ? Math.round((1000 * c.errors) / c.calls) / 10 : 0,
     avg_ms: c.timed ? Math.round(c.ms / c.timed) : null, p50: percentileLabel(c.msb, 0.5), p95: percentileLabel(c.msb, 0.95),
     gh_per_call: c.calls ? Math.round((10 * c.gh) / c.calls) / 10 : 0,
+    ...(c.errors ? { error_kinds: kindsOf(c) } : {}),
   })).sort((a, b) => b.calls - a.calls || (a[keyName] < b[keyName] ? -1 : 1));
 }
 
