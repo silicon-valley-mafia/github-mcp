@@ -8,7 +8,7 @@ on:
   schedule:
     - cron: "17 2 * * 1"   # weekly, Monday 02:17 UTC
   pull_request:
-    paths: [".github/workflows/platform-e2e.yml", "scripts/e2e-local.mjs"]
+    paths: [".github/workflows/platform-e2e.yml", "scripts/e2e-local.mjs", "scripts/cf-vpc.sh"]
 
 permissions:
   contents: read
@@ -80,11 +80,12 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - name: Install Node + git from the distribution (dnf)
+      - name: Install Node + git (+ jq if the distribution has it) with dnf
         run: |
           if [ -n "${{ matrix.node_stream }}" ]; then dnf -y module reset nodejs || true; dnf -y module enable "nodejs:${{ matrix.node_stream }}" || true; fi
           dnf -y install nodejs git tar gzip findutils
-          node --version; git --version; cat /etc/os-release | head -3
+          dnf -y install jq || echo "::notice::${{ matrix.name }}: jq not in the enabled repositories - cf-vpc.sh tests are skipped, its missing-jq message is tested"
+          node --version; git --version; jq --version || true; cat /etc/os-release | head -3
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Full test suite
         run: node --test --test-reporter=spec worker/test/*.test.mjs runner/test/*.test.mjs
