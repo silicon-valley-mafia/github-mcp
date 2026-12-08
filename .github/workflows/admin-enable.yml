@@ -78,8 +78,27 @@ jobs:
             api="https://api.github.com/repos/$AUDIT_LOG_REPO/contents/admin/PASSCODE.md"
             tok="${AUDIT_LOG_TOKEN:-$MCP_GH_PAT}"
             gh_h=(--oauth2-bearer "$tok" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
-            priv=$(curl -sS "${gh_h[@]}" "https://api.github.com/repos/$AUDIT_LOG_REPO" 2>/dev/null | jq -r '.private // empty')
-            if [ "$priv" != "true" ]; then echo "AUDIT_LOG_REPO is not a private repository this token can read: the passcode is NOT written there. Nothing changed."; exit 1; fi
+            # Read the repo; tell "token out of calls" apart from "not readable / not private" (2026-12-09: an empty
+            # hourly pool was reported as "not a private repository"). A reset within 20 min is waited for once.
+            probe() { code=$(curl -sS -D repo.hdr -o repo.json -w '%{http_code}' "${gh_h[@]}" "https://api.github.com/repos/$AUDIT_LOG_REPO" 2>/dev/null || echo 000); }
+            hdr() { grep -i "^$1:" repo.hdr 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r'; }
+            probe
+            if { [ "$code" = 403 ] || [ "$code" = 429 ]; } && [ "$(hdr x-ratelimit-remaining)" = 0 ]; then
+              reset=$(hdr x-ratelimit-reset); wait_s=$(( ${reset:-0} - $(date +%s) + 5 ))
+              at=$(date -u -d "@${reset:-0}" +%H:%M:%S 2>/dev/null || echo "?")
+              if [ "$wait_s" -gt 0 ] && [ "$wait_s" -le 1200 ]; then
+                echo "The GitHub token used here has no API calls left until $at UTC: waiting ${wait_s}s, then trying once more."
+                sleep "$wait_s"; probe
+              else
+                echo "::error::The GitHub token used here (MCP_GH_PAT, or CONFIG_TOKEN / AUDIT_LOG_TOKEN if set) has no API calls left until $at UTC. Run this again after that time. Nothing changed."; rm -f repo.hdr repo.json; exit 1
+              fi
+            fi
+            if [ "$code" = 403 ] || [ "$code" = 429 ]; then
+              if [ "$(hdr x-ratelimit-remaining)" = 0 ]; then echo "::error::The GitHub token used here is still out of API calls. Run this again later. Nothing changed."; rm -f repo.hdr repo.json; exit 1; fi
+            fi
+            priv=$(jq -r '.private // empty' repo.json 2>/dev/null || true); rm -f repo.hdr repo.json
+            if [ "$code" != 200 ]; then echo "::error::Reading the private repo for the passcode (CONFIG_REPO if set, else AUDIT_LOG_REPO) failed with HTTP $code: check that secret's owner/repo and that the token can read it. Nothing changed."; exit 1; fi
+            if [ "$priv" != "true" ]; then echo "::error::The repo for the passcode (CONFIG_REPO if set, else AUDIT_LOG_REPO) is not private: the passcode is NOT written there. Nothing changed."; exit 1; fi
             sha=$(curl -sS "${gh_h[@]}" "$api" | jq -r '.sha // empty')
             when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             # The admin link comes from WORKER_URL (secret or Cloudflare lookup, masked above): it is written only into
