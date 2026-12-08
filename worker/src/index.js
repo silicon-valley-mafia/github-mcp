@@ -11,10 +11,10 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.22.1";
+export const VERSION = "0.23.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
-import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader } from "./profiles.js";
+import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
@@ -601,6 +601,8 @@ async function handleMcp(request, env, ctx) {
   if (workflowsOk) auditExtra = { ...auditExtra, "x-mcp-workflows": "1" };
   // #131: which extra GitHub tokens (other accounts' PATs, admin page / EXTRA_GH_PATS) this call may use.
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-tokens": extraTokensHeader(conn ? conn.profile : null) };
+  // #152: the owner's pin for this connection's GitHub identity (auto | user | reserve); the runner enforces it.
+  if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-token-pin": tokenPinHeader(conn ? conn.profile : null) };
   if (unwrapped) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
     else bodyOut = JSON.stringify({ ...msg, params });

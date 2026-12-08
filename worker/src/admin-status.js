@@ -113,7 +113,7 @@ export function runView(run) {
 // permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
 // Label, on/off, expiry and the OAuth idle limit are never part of a preset.
 export const PRESET_FIELDS = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens",
-  "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  "token_choice", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
 export const PRESETS_MAX = 30;
 export const BUILTIN_PRESETS = {
   "Reviewer (read-only)": { tier: "read-only", workflow_writes: "off", extra_tokens: "none" },
@@ -127,7 +127,7 @@ export function presetFields(p) {
 }
 // Runs in the page too (injected): the current panel values with the preset's fields laid over them.
 export function applyPreset(current, fields) {
-  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "token_choice", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
   const out = { ...current };
   for (const k of keys) if (fields && Object.prototype.hasOwnProperty.call(fields, k)) out[k] = fields[k];
   return out;
@@ -200,6 +200,9 @@ export function wideningChanges(a, b, tiers) {
   if (wb !== wa && wb !== "off") out.push(`workflow-file writes: ${wa} -> ${wb}`);
   const ea = L(a.extra_tokens).join(", ") || "default", eb = L(b.extra_tokens).join(", ") || "default";
   if (eb !== ea && eb !== "none" && !(eb === "default" && ea === "all")) out.push(`extra tokens: ${ea} -> ${eb}`);
+  // #152: removing a pin lets callers choose again; reserve -> user reaches every repository the owner's PAT can.
+  const tca = String(a.token_choice || "auto"), tcb = String(b.token_choice || "auto");
+  if ((tcb === "auto" && tca !== "auto") || (tca === "reserve" && tcb === "user")) out.push(`GitHub identity: ${tca} -> ${tcb}`);
   const ca = Number(a.calls_per_minute) || 0, cb = Number(b.calls_per_minute) || 0;
   if (ca && (!cb || cb > ca)) out.push(`calls/min ${ca} -> ${cb || "no limit"}`);
   const xa = a.expires_at ? Date.parse(a.expires_at) : null, xb = b.expires_at ? Date.parse(b.expires_at) : null;

@@ -150,7 +150,8 @@ const TIER_ALLOWS = {
 // ---------- profile shape ----------
 // { tier, enabled, label, expires_at (ISO|null), allow_tools[], deny_tools[], repos[], write_branches[],
 //   deny_paths[], calls_per_minute (number|null), oauth_idle_days (null|0|1..3650),
-//   workflow_writes ("off" | "on" | ["owner/repo" | "!owner/repo", ...]) }  — every list accepts * wildcards.
+//   workflow_writes ("off" | "on" | ["owner/repo" | "!owner/repo", ...]), extra_tokens, token_choice ("auto" | "user" |
+//   "reserve") }  — every list accepts * wildcards.
 
 // Writing .github/workflows/ (TODO #122). A workflow runs code with the repository's secrets, so it is OFF by default
 // for every connection, for our tools AND the official ones called through this server. "on" = any repository the
@@ -229,7 +230,27 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // #131 extra GitHub tokens this connection may use: "default" (all when it can write, none when read-only) |
     // "all" | "none" | [names]; anything invalid = "default".
     extra_tokens: parseExtraTokens(p.extra_tokens) ?? "default",
+    // #152 which GitHub identity this connection's calls use: "auto" (default: the caller's `token` argument decides,
+    // else the PAT with the reserve app as fallback) | "user" (always the owner's PAT) | "reserve" (always the reserve
+    // GitHub App); anything invalid = "auto".
+    token_choice: parseTokenChoice(p.token_choice) ?? "auto",
   };
+}
+
+// #152 token_choice input -> "auto" | "user" | "reserve"; undefined = invalid. Friendly aliases accepted.
+export const TOKEN_CHOICES = ["auto", "user", "reserve"];
+export function parseTokenChoice(v) {
+  if (v === null || v === undefined) return "auto";
+  const s = String(v).trim().toLowerCase();
+  if (s === "" || s === "auto" || s === "default") return "auto";
+  if (s === "user" || s === "pat" || s === "me") return "user";
+  if (s === "reserve" || s === "app" || s === "bot") return "reserve";
+  return undefined;
+}
+// Header x-mcp-token-pin for the runner (runner/token-choice.mjs): the owner's pin for this connection. The Worker
+// always sets it on tools/call (never forwarded from the client), so a client cannot unpin itself. No profile = auto.
+export function tokenPinHeader(profile) {
+  return profile ? parseTokenChoice(profile.token_choice) ?? "auto" : "auto";
 }
 
 // extra_tokens input -> "default" | "all" | "none" | [names]; undefined = invalid.

@@ -123,6 +123,7 @@ every setting with a short explanation, grouped:
 | Access | deny paths | path globs | Never written, e.g. `.github/**`, `secrets/**`. |
 | Access | workflows | `off` (default) / `on` / `owner/repo` and `!owner/repo` | Writes under `.github/workflows/`. |
 | Access | extra tokens | `default` / `all` / `none` / names | `default` = all when it can write, none when read-only. |
+| Access | GitHub identity | `auto` (default) / `user` / `reserve` | Pins who its calls run as: `user` = your token (commits show you), `reserve` = the reserve GitHub App (commits show the app's bot). `auto` = the caller's `token` argument decides. See USAGE → *Choosing the GitHub identity per call*. |
 | Limits | calls/min | number or empty | Empty = no per-connection limit. |
 | Limits | API rules | e.g. `GET /repos/**` | Empty = no extra limit on raw API calls. |
 | Tools | listing | default / prefix / compact / full | How tools are listed to this client. |
@@ -152,7 +153,7 @@ stored until Save, so the warnings below still apply. A preset never changes the
   Built-ins leave the repos list as it is, so you add the project repos yourself.
 - **Your own (project presets):** set up a connection the way you like (e.g. tier read-write, repos `me/TDrive`,
   write branches `agent/*`), type a name such as `TDrive project` and click **Save these settings as a preset**. It
-  keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, listing, allow / deny tools and
+  keeps tier, repos, write branches, deny paths, workflows, extra tokens, GitHub identity, API rules, listing, allow / deny tools and
   calls/min. Saving under an existing name replaces it (asks first); **Delete the chosen preset** removes one of yours.
 - Up to 30 presets; names 1–40 letters, digits, spaces or `_ . ( ) + -`. They are stored with the permissions, so
   they survive turning the page off and are in every permission snapshot. Your presets are also listed under the
@@ -168,6 +169,7 @@ more access when it:
 - removes deny entries;
 - switches workflow writes on;
 - widens extra tokens;
+- removes a GitHub identity pin (back to `auto`) or changes it from `reserve` to `user`;
 - raises or removes calls/min;
 - removes or extends the expiry;
 - switches the sign-in idle limit off.
