@@ -43,7 +43,7 @@ export const CI_TOOLS = [
         poll_s: { type: "integer", description: "Seconds between looks (5-30, default 10)" },
         fail_fast: { type: "boolean", description: "Return as soon as one check fails (default true)" },
         names: { type: "array", items: { type: "string" }, description: "Only checks whose name contains one of these texts (case-insensitive)" },
-        ignore: { type: "array", items: { type: "string" }, description: "Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job" },
+        ignore: { type: "array", items: { type: "string" }, description: "Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job. * is a wildcard: \"*macos*\" skips every check with macos in its name (a plain word matches only that exact name)" },
         log_lines: { type: "integer", description: "Last log lines per failed Actions job (0-200, default 40; 0 = no logs)" },
         max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
       },
@@ -159,6 +159,13 @@ export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
 }
 
 // search_job_log core: whole log -> matching lines with context, paged by line number. Pure (tested directly).
+// ignore entries are lower-cased; "*" = any run of characters, everything else is literal.
+export function ignoreMatch(ignore, name) {
+  return ignore.some((p) => p.includes("*")
+    ? new RegExp("^" + p.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$").test(name)
+    : p === name);
+}
+
 export function searchLog(text, { pattern, ignore_case, context, max_matches, offset } = {}) {
   let re = FAILURE_RE;
   if (pattern !== undefined) {
@@ -247,8 +254,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     if (refused === 2) throw new Error(`this token can read neither the check runs nor the commit statuses of ${a.owner}/${a.repo}: give it "Checks: read" and "Commit statuses: read"`);
     let checks = normalise(runs, st.statuses || []);
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
-    // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test").
-    if (ignore.length) checks = checks.filter((c) => !ignore.includes(String(c.name || "").toLowerCase()));
+    // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test");
+    // an entry with * is an explicit wildcard ("*macos*").
+    if (ignore.length) checks = checks.filter((c) => !ignoreMatch(ignore, String(c.name || "").toLowerCase()));
     return { checks, warnings };
   }
 

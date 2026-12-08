@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.56.6 |
+| Source | this server - runner 0.56.7 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -26,7 +26,7 @@ Wait on the server until the CI checks (check runs + commit statuses) of a commi
 | `poll_s` | integer |  | Seconds between looks (5-30, default 10) |
 | `fail_fast` | boolean |  | Return as soon as one check fails (default true) |
 | `names` | array of string |  | Only checks whose name contains one of these texts (case-insensitive) |
-| `ignore` | array of string |  | Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job |
+| `ignore` | array of string |  | Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job. * is a wildcard: "*macos*" skips every check with macos in its name (a plain word matches only that exact name) |
 | `log_lines` | integer |  | Last log lines per failed Actions job (0-200, default 40; 0 = no logs) |
 | `max_failed_jobs` | integer |  | Failed Actions jobs to read logs for (0-10, default 3) |
 

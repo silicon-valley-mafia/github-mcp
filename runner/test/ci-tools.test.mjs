@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CI_TOOLS, CI_LIMITS, makeCiTools, normalise, verdict, triageLog } from "../ci-tools.mjs";
+import { CI_TOOLS, CI_LIMITS, makeCiTools, normalise, verdict, triageLog, ignoreMatch } from "../ci-tools.mjs";
 import { baseEffect } from "../../worker/src/profiles.js";
 
 process.env.ALLOWED_OWNERS = "zq-owner-7731";
@@ -239,6 +239,18 @@ test("ignore: exact names skipped (case-insensitive), kept in next; not a contai
   assert.deepEqual(res2.next.ignore, ["test"]);
   await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: "runner" }), /ignore must be/);
   await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: [""] }), /ignore must be/);
+});
+
+test("ignore wildcard: *macos* skips every macOS leg; plain word stays exact; regex characters are literal", async () => {
+  const frames = [[run("local (macos-latest, 20)", "queued", null), run("local (macos-latest, 22)", "in_progress", null),
+    run("local (ubuntu-latest, 22)", "completed", "success"), run("test", "completed", "success")]];
+  const res = await rig({ frames }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["*macos*"] });
+  assert.equal(res.state, "success"); assert.equal(res.counts.total, 2);
+  const plain = await rig({ frames }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["macos"], timeout_s: 0 });
+  assert.equal(plain.counts.total, 4, "no * = exact name only");
+  assert.equal(ignoreMatch(["local (macos-latest, *)"], "local (macos-latest, 20)"), true);
+  assert.equal(ignoreMatch(["local (macos-latest, *)"], "local xmacos-latest, 20)"), false, "( is literal");
+  assert.equal(ignoreMatch(["*"], "anything"), true);
 });
 
 test("pages check runs (up to 300) and reports stats", async () => {
