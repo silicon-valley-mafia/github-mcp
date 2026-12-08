@@ -53,20 +53,20 @@ test("rules: parsing (text and objects), aliases, errors, first match wins, glob
 });
 
 test("INTERNAL_TOKEN: one word or per area (* = the rest), aliases, canonical text, invalid = defaults + error", () => {
-  const all = (c) => ({ audit: c, labels: c, guards: c, polling: c });
-  const D = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve" };
+  const all = (c) => ({ audit: c, labels: c, guards: c, polling: c, logs: c });
+  const D = { audit: "auto", labels: "auto", guards: "auto", polling: "reserve", logs: "reserve" };
   assert.deepEqual(parseInternalToken("").value, D);
   assert.deepEqual(parseInternalToken("reserve"), { value: all("reserve"), canonical: "reserve" });
   assert.deepEqual(parseInternalToken("app").value, all("reserve"));
   assert.deepEqual(parseInternalToken("auto"), { value: all("auto"), canonical: "auto" }, "#164: explicit auto also covers polling");
-  assert.deepEqual(parseInternalToken("audit=reserve, *=user").value, { audit: "reserve", labels: "user", guards: "user", polling: "user" });
-  assert.equal(parseInternalToken("audit=reserve,labels=auto,guards=auto").canonical, "audit=reserve,labels=auto,guards=auto,polling=reserve");
-  assert.equal(parseInternalToken("audit=user,labels=user,guards=user,polling=user").canonical, "user");
+  assert.deepEqual(parseInternalToken("audit=reserve, *=user").value, { audit: "reserve", labels: "user", guards: "user", polling: "user", logs: "user" });
+  assert.equal(parseInternalToken("audit=reserve,labels=auto,guards=auto").canonical, "audit=reserve,labels=auto,guards=auto,polling=reserve,logs=reserve");
+  assert.equal(parseInternalToken("audit=user,labels=user,guards=user,polling=user,logs=user").canonical, "user");
   assert.equal(parseInternalToken("audit=auto,labels=auto,guards=auto").canonical, "", "the defaults");
   for (const x of ["reserve", "auto", "user", "audit=reserve,polling=auto", "*=user,polling=reserve"]) {
     assert.deepEqual(parseInternalToken(parseInternalToken(x).canonical).value, parseInternalToken(x).value, "round trip " + x);
   }
-  for (const bad of ["sometimes", "audit=maybe", "logs=reserve", "audit:reserve"]) {
+  for (const bad of ["sometimes", "audit=maybe", "backups=reserve", "audit:reserve"]) {
     const r = parseInternalToken(bad);
     assert.ok(r.error, bad); assert.deepEqual(r.value, D);
   }
@@ -143,7 +143,7 @@ test("#156 Worker list replaces env rules; official-tool path applies rules (onl
   const pool = makeTokenPool({ primary: "P", reservePat: "B", env: {}, fetchImpl: gh.fetchImpl, extras });
   await pool.init();
   assert.deepEqual(pool.stats().repo_rules, ["me/a = reserve only"]);
-  assert.deepEqual(pool.stats().internal_token, { audit: "reserve", labels: "auto", guards: "auto", polling: "reserve" });
+  assert.deepEqual(pool.stats().internal_token, { audit: "reserve", labels: "auto", guards: "auto", polling: "reserve", logs: "reserve" });
   const seen = [];
   const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
   const call = makeCallOfficial(gms, pool);
