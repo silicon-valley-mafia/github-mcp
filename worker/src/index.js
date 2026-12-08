@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.27.1";
+export const VERSION = "0.28.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -785,6 +785,18 @@ export async function runnerLive(env) {
     return await r.json();
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
 }
+// #160 part 3: the usage rollups, served by the registered runner (it knows the log repo). Never wakes one.
+export async function runnerUsage(env, days) {
+  const runner = await getRunner(env);
+  if (!runner) return { error: "runner asleep: the usage page reads through the runner (call wake_runner or wait for the next call)" };
+  try {
+    const n = Math.min(31, Math.max(1, Math.round(Number(days)) || 1));
+    const r = await runnerFetch(env, runner, `/usage?days=${n}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
+    if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
+    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }
+    return await r.json();
+  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+}
 async function healthBody(env, detailed) {
   const [r, w, t, st, rb, wb, blo] = await Promise.all([
     env.STATE.get("runner", "json"),
@@ -874,7 +886,7 @@ export default {
         if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, version: VERSION });
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, version: VERSION });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before

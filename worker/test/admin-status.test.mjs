@@ -22,10 +22,12 @@ function kv(init = {}) {
 const setup = () => { _resetMemory(); _resetSettings(); return { MCP_KEY: [KEY, KEY2, KEY3].join(","), RUNNER_KEY, GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv() }; };
 let calls = [];
 let dispatchStatus = 204;
+let usageReply = null;
 let live = { idle_seconds: 5, requests: 42, in_flight: 0, run_id: "7", version: "9.9.9", started_at: new Date(Date.now() - 60 * 60000).toISOString(), max_minutes: 345 };
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url), method = init.method || "GET";
   calls.push({ url: u, method, body: init.body ? JSON.parse(init.body) : null });
+  if (u.startsWith(TUNNEL + "/usage")) return usageReply ? new Response(JSON.stringify(usageReply), { status: usageReply.http || 200 }) : new Response(null, { status: 404 });
   if (u === TUNNEL + "/status") return live ? new Response(JSON.stringify(live), { status: 200 }) : new Response(null, { status: 502 });
   if (u.includes("/dispatches")) return new Response(null, { status: dispatchStatus });
   return new Response(null, { status: 204 });
@@ -70,6 +72,32 @@ test("status: needs a session; shows Worker + live runner data and alerts; never
   assert.ok(d.status.runner_minutes_left > 270 && d.status.runner_minutes_left <= 285, String(d.status.runner_minutes_left));
   assert.ok(!d.alerts.some((a) => /runner is/.test(a.text)));
   assert.ok(!JSON.stringify(d).includes(TUNNEL), "the runner address never reaches the page");
+});
+
+test("usage (#160 part 3): needs a session; asleep / old runner explained; days clamped and passed on; never wakes", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  assert.equal((await call(env, "/admin/api/usage?days=7", { method: "GET" })).r.status, 401, "no session");
+  calls = [];
+  let { r, d } = await call(env, "/admin/api/usage?days=7", { method: "GET", cookie });
+  assert.equal(r.status, 200);
+  assert.match(d.error, /runner asleep/);
+  assert.equal(calls.length, 0, "asleep: no fetch, no wake");
+  reg(env); _resetMemory();
+  usageReply = null;
+  ({ d } = await call(env, "/admin/api/usage?days=7", { method: "GET", cookie }));
+  assert.match(d.error, /older than 0\.54\.0/);
+  usageReply = { enabled: true, days: ["2026-12-08"], missing: [], totals: { calls: 3 } };
+  calls = [];
+  ({ d } = await call(env, "/admin/api/usage?days=500", { method: "GET", cookie }));
+  assert.equal(d.totals.calls, 3);
+  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=31"), "clamped to 31");
+  assert.equal(dispatches().length, 0);
+  assert.ok(!JSON.stringify(d).includes(TUNNEL));
+  usageReply = { http: 500, error: "x" };
+  ({ d } = await call(env, "/admin/api/usage", { method: "GET", cookie }));
+  assert.match(d.error, /runner HTTP 500/);
+  usageReply = null;
 });
 
 test("status: a registered runner that does not answer is an alert", async () => {

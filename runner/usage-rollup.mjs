@@ -127,6 +127,125 @@ export function rollupUpdater(day, events) {
   return (oldText) => stringifyRollup(mergeRollups(parseRollup(oldText, day), add));
 }
 
+// ---- #160 part 3: reading the rollups for the admin usage page --------------------------------------------------------
+
+// Duration percentile from the bucket counts, as the bucket's upper bound label ("<=500 ms", "> 30000 ms").
+export function percentileLabel(msb, q) {
+  const total = (msb || []).reduce((a, b) => a + b, 0);
+  if (!total) return null;
+  let acc = 0;
+  for (let i = 0; i < msb.length; i++) {
+    acc += msb[i];
+    if (acc >= q * total) return i < MS_BUCKETS.length ? `<=${MS_BUCKETS[i]} ms` : `>${MS_BUCKETS[MS_BUCKETS.length - 1]} ms`;
+  }
+  return null;
+}
+
+function addCell(t, c) {
+  for (const f of ["calls", "errors", "refused", "writes", "gh", "ms", "timed"]) t[f] += c[f] || 0;
+  (c.msb || []).forEach((n, i) => { t.msb[i] = (t.msb[i] || 0) + n; });
+}
+function rowsOf(map, keyName) {
+  return Object.entries(map).map(([k, c]) => ({
+    [keyName]: k, calls: c.calls, errors: c.errors, refused: c.refused, writes: c.writes, gh: c.gh,
+    error_pct: c.calls ? Math.round((1000 * c.errors) / c.calls) / 10 : 0,
+    avg_ms: c.timed ? Math.round(c.ms / c.timed) : null, p50: percentileLabel(c.msb, 0.5), p95: percentileLabel(c.msb, 0.95),
+    gh_per_call: c.calls ? Math.round((10 * c.gh) / c.calls) / 10 : 0,
+  })).sort((a, b) => b.calls - a.calls || (a[keyName] < b[keyName] ? -1 : 1));
+}
+
+// rollups = [{day, rollup|null}] (newest first or any order). One view for the page: totals, per tool / connection /
+// source (with p50 / p95 from the buckets), GitHub requests per source, top repos, a time series (hourly for one day,
+// daily otherwise) and the slowest calls. Internal lines ("(internal:area)") count in by_source and series only.
+export function summarise(rollups) {
+  const tools = {}, conns = {}, srcs = {};
+  const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
+  const ghBySource = {}, repos = {}, series = [], days = [], missing = [];
+  let slowest = [];
+  const hourly = rollups.length === 1;
+  for (const { day, rollup } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
+    if (!rollup) { missing.push(day); if (!hourly) series.push({ t: day, calls: 0, errors: 0, internal_gh: 0 }); continue; }
+    days.push(day);
+    const dayPoint = { t: day, calls: 0, errors: 0, internal_gh: 0 };
+    for (const hour of Object.keys(rollup.hours).sort()) {
+      const point = { t: `${day}T${hour}`, calls: 0, errors: 0, internal_gh: 0 };
+      for (const [key, c] of Object.entries(rollup.hours[hour])) {
+        const [tool, conn, src] = key.split("|");
+        const internal = tool.startsWith("(internal");
+        const blank = () => ({ calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) });
+        addCell((srcs[internal ? `${src} ${tool}` : src] ||= blank()), c);
+        if (internal) { point.internal_gh += c.gh || 0; continue; }
+        addCell((tools[tool] ||= blank()), c);
+        addCell((conns[conn] ||= blank()), c);
+        addCell(totals, c);
+        point.calls += c.calls; point.errors += c.errors;
+      }
+      if (hourly) series.push(point);
+      dayPoint.calls += point.calls; dayPoint.errors += point.errors; dayPoint.internal_gh += point.internal_gh;
+    }
+    if (!hourly) series.push(dayPoint);
+    for (const [s, n] of Object.entries(rollup.sources || {})) ghBySource[s] = (ghBySource[s] || 0) + n;
+    for (const [r, v] of Object.entries(rollup.repos || {})) { const t = (repos[r] ||= { calls: 0, writes: 0 }); t.calls += v.calls; t.writes += v.writes; }
+    slowest = [...slowest, ...(rollup.slowest || [])].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MAX);
+  }
+  return {
+    days, missing,
+    totals: { calls: totals.calls, errors: totals.errors, refused: totals.refused, writes: totals.writes, gh: totals.gh,
+      avg_ms: totals.timed ? Math.round(totals.ms / totals.timed) : null, p50: percentileLabel(totals.msb, 0.5), p95: percentileLabel(totals.msb, 0.95) },
+    by_tool: rowsOf(tools, "tool"), by_conn: rowsOf(conns, "conn"), by_source: rowsOf(srcs, "source"),
+    gh_by_source: ghBySource,
+    repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
+    series: { unit: hourly ? "hour" : "day", points: series }, slowest,
+  };
+}
+
+export const USAGE_DAYS_MAX = 31;
+// readDay(day) -> text | null (missing). Past days are cached 10 min, today 60 s (it changes with every flush).
+export function makeUsageReader({ readDay, now = () => Date.now(), maxDays = USAGE_DAYS_MAX }) {
+  const cache = new Map(); // day -> { at, rollup }
+  let reads = 0;
+  return {
+    stats: () => ({ reads, cached: cache.size }),
+    async days(n) {
+      const count = Math.min(maxDays, Math.max(1, Math.round(Number(n)) || 1));
+      const today = new Date(now()).toISOString().slice(0, 10);
+      const list = Array.from({ length: count }, (_, i) => new Date(Date.parse(today) - i * 86400000).toISOString().slice(0, 10));
+      return Promise.all(list.map(async (day) => {
+        const c = cache.get(day);
+        const ttl = day === today ? 60000 : 600000;
+        if (c && now() - c.at < ttl) return { day, rollup: c.rollup };
+        reads++;
+        let text = null;
+        try { text = await readDay(day); } catch { text = null; }
+        const rollup = text ? parseRollup(text, day) : null;
+        const r = rollup && rollup.events ? rollup : null;
+        cache.set(day, { at: now(), rollup: r });
+        if (cache.size > 64) cache.delete(cache.keys().next().value);
+        return { day, rollup: r };
+      }));
+    },
+  };
+}
+
+// GET /usage?days=N (X-Runner-Key) -> summarise(...). Read-only; the Worker's admin page is the only caller.
+export function withUsage(httpHandler, reader, keyOk) {
+  return async (req, res) => {
+    const [p, q = ""] = (req.url || "/").split("?");
+    if ((p.replace(/\/+$/, "") || "/") !== "/usage" || req.method !== "GET") return httpHandler(req, res);
+    if (!keyOk(req)) { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"unauthorized"}'); return; }
+    if (!reader) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ enabled: false, reason: "audit log or USAGE_ROLLUP is off" })); return; }
+    const days = new URLSearchParams(q).get("days") || "1";
+    try {
+      const view = summarise(await reader.days(days));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ enabled: true, ...view }));
+    } catch (e) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }));
+    }
+  };
+}
+
 // Settings: USAGE_ROLLUP = on (default) | off; USAGE_DIR = folder (default github-mcp-usage, same rules as AUDIT_LOG_DIR).
 export const USAGE_DEFAULTS = { on: true, dir: "github-mcp-usage" };
 export function usageSettings(env = process.env) {

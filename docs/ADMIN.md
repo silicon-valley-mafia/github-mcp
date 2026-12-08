@@ -101,6 +101,40 @@ when an agent misbehaves and you are not sure which key it uses.
 - A key added to `MCP_KEY` *after* the stop is not stopped. It starts at `DEFAULT_TIER`, normally read-only.
 - If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
 
+## Usage
+
+How much the server is used, and by what (Worker 0.28.0 / runner 0.54.0, #160). The numbers come from the daily
+rollup files the runner writes next to the audit log (`github-mcp-usage/<yyyy-mm>/<day>.json`, see USAGE_ROLLUP /
+USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
+
+1. Pick a range: **today (by hour)**, last 7, 14 or 31 days.
+2. Press **Load usage**. Nothing loads by itself: each day not read in the last 10 minutes (today: 1 minute) costs
+   the runner one GitHub request on the audit-log token.
+3. **Download CSV (per tool)** saves the per-tool table of what is shown.
+
+What you see:
+
+| part | meaning |
+|------|---------|
+| top line | calls, errors, refused (by a profile / rule), successful writes, GitHub requests, average / p50 / p95 time |
+| Calls per hour / day | one text bar per hour (one day) or per day; errors in red; the server's own GitHub requests outside calls on the right |
+| GitHub requests by token source | `primary` (your PAT), `app` (the reserve App), `extra:<name>` (friend tokens) - where the rate limit goes |
+| Most errors / Slowest on average | the 10 worst tools |
+| Per tool / Per connection / Per token source | full tables; "per call" = GitHub requests per call; p50 / p95 are bucket bounds (`<=500 ms`) |
+| Repositories | calls and writes per repository (top 50) |
+| Slowest single calls | the 20 slowest calls in the range |
+
+Messages:
+
+- **runner asleep** - the page reads through the runner; it never starts one. Use wake_runner or wait for the next call.
+- **this runner is older than 0.54.0** - the runner from before the update is still serving; the next hand-over brings 0.54.0.
+- **usage rollups are off** - the audit log or USAGE_ROLLUP is off.
+- **no file for N day(s)** - nothing was logged those days, or they were before rollups existed (runner 0.53.0). Older
+  days can be rebuilt from the raw audit lines with `node scripts/usage-rollup.mjs`.
+- Calls before runner 0.53.0 show the token source `unknown`.
+
+API: `GET /admin/api/usage?days=N` (1-31, session cookie) returns the same data as JSON.
+
 ## Connections
 
 The list shows one short line per client key in `MCP_KEY` and per OAuth sign-in (`OAuth: <app>`): id, label,
