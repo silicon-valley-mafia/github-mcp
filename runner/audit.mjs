@@ -6,6 +6,7 @@
 // branch, first path, outcome, duration.
 
 import { extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
+import { rollupUpdater, usageSettings } from "./usage-rollup.mjs";
 
 const MAX_BUFFER = 5000;
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
@@ -62,7 +63,8 @@ export function auditSettings(env = process.env) {
 }
 
 // local = true: the file sink (audit-sink.mjs makeFileAppend); repoSpec / branch are not used.
-export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, getDefaultBranch, now = () => new Date() }) {
+// usage (#160 part 2): { on, dir } - the day's usage rollup is updated in the same write as the audit lines.
+export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, usage = usageSettings(), getDefaultBranch, now = () => new Date() }) {
   const m = local ? ["local", "local", "local"] : /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
   const enabled = !!m && typeof appendText === "function";
   const buf = [];
@@ -109,6 +111,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
         await appendText({
           owner: m[1], repo: m[2], branch: resolvedBranch, path: `${dir}/${day.slice(0, 7)}/${day}.jsonl`,
           message: `audit: ${evs.length} event(s)`, text: note + lines,
+          ...(usage && usage.on ? { also: [{ path: `${usage.dir}/${day.slice(0, 7)}/${day}.json`, update: rollupUpdater(day, evs) }] } : {}),
         });
         if (dropped) stats.dropped -= dropped;
         written += evs.length;
@@ -142,8 +145,10 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
 // Server-side append for the audit log with its OWN GitHub client (optional secret AUDIT_LOG_TOKEN), so the log repo
 // may belong to another account. Not limited by ALLOWED_OWNERS: the repo name comes only from the owner's secret.
 // commitChanges = aggregator's atomic commit with retry (re-runs build on every attempt, so appends never clash).
+// also = [{ path, update(oldText) -> newText }]: more files rewritten in the SAME commit (#160 usage rollup); a retry
+// re-reads them, so an update is applied exactly once. A failing update never blocks the audit lines.
 export function makeAuditAppend(gh, commitChanges) {
-  return async ({ owner, repo, branch, path, message, text }) => {
+  return async ({ owner, repo, branch, path, message, text, also = [] }) => {
     const enc = path.split("/").map(encodeURIComponent).join("/");
     return commitChanges(gh, {
       owner, repo, branch, message,
@@ -153,7 +158,17 @@ export function makeAuditAppend(gh, commitChanges) {
           old = await gh("GET", `/repos/${owner}/${repo}/contents/${enc}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true });
         } catch (e) { if (e.status !== 404) throw e; }
         const sep = old.length && old[old.length - 1] !== 0x0a ? "\n" : "";
-        return [{ path, bytes: Buffer.concat([old, Buffer.from(sep + String(text), "utf8")]) }];
+        const files = [{ path, bytes: Buffer.concat([old, Buffer.from(sep + String(text), "utf8")]) }];
+        for (const x of also) {
+          try {
+            let prev = "";
+            try {
+              prev = (await gh("GET", `/repos/${owner}/${repo}/contents/${x.path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true })).toString("utf8");
+            } catch (e) { if (e.status !== 404) throw e; }
+            files.push({ path: x.path, bytes: Buffer.from(String(x.update(prev)), "utf8") });
+          } catch { /* the audit lines matter more than the rollup: write them without it */ }
+        }
+        return files;
       },
     });
   };

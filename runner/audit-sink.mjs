@@ -32,12 +32,26 @@ export function auditSink(env = process.env, opts = {}) {
 // appendText for the file sink: same call shape as the repo append ({ path, text, ... }); owner / repo / branch are
 // ignored. The relative path may never leave the folder.
 export function makeFileAppend(rootDir, fsp = fs.promises) {
-  return async ({ path: rel, text }) => {
+  const fileOf = (rel) => {
     const parts = String(rel ?? "").split(/[\\/]+/).filter(Boolean);
     if (!parts.length || parts.some((p) => p === "." || p === ".." || p.includes(":"))) throw new Error("audit file path refused");
-    const file = path.join(rootDir, ...parts);
+    return path.join(rootDir, ...parts);
+  };
+  return async ({ path: rel, text, also = [] }) => {
+    const file = fileOf(rel);
     await fsp.mkdir(path.dirname(file), { recursive: true });
     await fsp.appendFile(file, String(text), "utf8");
+    // also (#160 usage rollup): rewrite small side files; a failure never loses the audit lines above.
+    for (const x of also) {
+      try {
+        const f = fileOf(x.path);
+        let prev = "";
+        try { prev = await fsp.readFile(f, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+        await fsp.mkdir(path.dirname(f), { recursive: true });
+        await fsp.writeFile(f + ".tmp", String(x.update(prev)), "utf8");
+        await fsp.rename(f + ".tmp", f);
+      } catch {}
+    }
     return { file };
   };
 }
