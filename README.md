@@ -28,6 +28,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | host it yourself over HTTP (VPS, home server, container; no GitHub Actions, no Cloudflare) | [docs/HOSTING.md](docs/HOSTING.md) |
 | check which AI tool can connect (Grok, Gemini, Le Chat, Perplexity, Claude, ChatGPT, Copilot ...) and how | [docs/CLIENTS.md](docs/CLIENTS.md) |
 | look up one tool (arguments, permission class) | [docs/TOOLS.md](docs/TOOLS.md) (generated from the code) |
+| every command explained one by one (this server's and the official GitHub tools): when to use, example call and reply, limits | [docs/commands/](docs/commands/README.md) |
 | give an AI agent the rules for using this server | [docs/AGENT-INSTRUCTIONS.md](docs/AGENT-INSTRUCTIONS.md) |
 | use the admin page (permissions, extra tokens, status, hand-over, emergency stop) | [docs/ADMIN.md](docs/ADMIN.md) |
 | fix something that does not work | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
@@ -70,6 +71,6 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 |---|---|
 | `worker/` | the Cloudflare Worker (front door: keys, permissions, wake-up, listing) and its tests |
 | `runner/` | the runner: `server.mjs` (entry), `aggregator.mjs` (official server + hosted bridge), one module per tool group, tests, live end-to-end suites (`e2e-*.mjs`) |
-| `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md` |
+| `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md`; `gen-commands-doc.mjs` writes `docs/commands/` (per-command reference) and `snapshot-official-tools.mjs` refreshes its official-tool snapshot |
 | `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, housekeeping |
 | `docs/` | everything above |

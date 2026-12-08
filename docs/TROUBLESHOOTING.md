@@ -85,6 +85,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | Deploy fails at "Check secrets" | a required secret is missing or in the wrong place | The five secrets go into the **environment** `custom-github-mcp`, not repository secrets ([SETUP.md](SETUP.md) step 2). |
 | Deploy fails at "Cloudflare token check" | token not made from the "Edit Cloudflare Workers" template, or wrong account id | Make a new token from that template; copy the account id again. |
 | Tests fail after you changed a tool: "docs/TOOLS.md is out of date" | the tool reference is generated from the code | `node scripts/gen-tools-doc.mjs`, commit `docs/TOOLS.md`. |
+| Tests fail: "stale pages" / "no docs/commands/notes/<name>.md" | the per-command reference is generated, and every tool of this server needs a hand-written note | write `docs/commands/notes/<name>.md` (sections When to use, Example call, Example reply, Limits and refusals, Related), run `node scripts/gen-commands-doc.mjs`, commit `docs/commands/`. |
 | A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
 ## Still stuck
