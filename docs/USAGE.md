@@ -179,6 +179,14 @@ Rules:
   is refused (`this connection is pinned to token "reserve" by the owner`). The Worker sends the pin on every call
   (header `x-mcp-token-pin`, never taken from the client). Removing a pin, or `reserve` -> `user`, asks for
   confirmation like other changes that give more access.
+- **Owner allow-list (runner 0.50.0 / Worker 0.25.0, #155):** admin page → Connections → *GitHub tokens it may use* =
+  `default` or a list of `main` (owner's token), `reserve` (GitHub App / `RESERVE_PAT`) and extra token names. The
+  Worker sends it on every call (`x-mcp-token-access` for main / reserve, `x-mcp-tokens` for extra names; never taken
+  from the client). The runner never uses a token outside the list: without `main`, an extra token that reaches the
+  repository is used even where the owner's token could; without `reserve`, there is no switch to the reserve when
+  the owner's token runs low; `token: "user"` / `"reserve"` outside the list and user-scoped tools without `main` are
+  refused before anything runs (`TOKEN_NOT_ALLOWED`); a call none of the listed tokens can do is refused with
+  nothing sent to GitHub.
 - **Per-repository rules (runner 0.51.0, #156):** with `token` `auto` (or absent), a repository rule set on the admin
   page (*Token rules per repository*, e.g. `me/site = reserve`, `friend/game = friend only`) picks the token for that
   repository. It never widens the connection. An `only` rule that cannot run answers
