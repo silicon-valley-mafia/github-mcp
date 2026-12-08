@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **163** = 4 answered by the Worker, 41 of this server's runner (0.52.0) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **164** = 4 answered by the Worker, 42 of this server's runner (0.53.0) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -29,7 +29,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 
 - [Server and connection](#server-and-connection) (9)
 - [Git sessions (clone, run git, push)](#git-sessions-clone-run-git-push) (6)
-- [Search](#search) (8)
+- [Search](#search) (9)
 - [Releases](#releases) (4)
 - [Security (code scanning, Dependabot, secrets, advisories)](#security-code-scanning-dependabot-secrets-advisories) (16)
 - [Notifications](#notifications) (6)
@@ -79,6 +79,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`search_code`](search_code.md) | Fast and precise code search across ALL GitHub repositories using GitHub's native search engine. | read | official |
 | [`search_commits`](search_commits.md) | Search for commits across GitHub repositories using GitHub's commit search syntax. | read | official |
 | [`search_issues`](search_issues.md) | Search issues using natural-language semantic matching. | read | official |
+| [`search_job_log`](search_job_log.md) | Search the WHOLE log of one GitHub Actions job on the server and return only the matching lines with line numbers and context (timestamps + ANSI colours removed | read | this server |
 | [`search_orgs`](search_orgs.md) | Find GitHub organizations by name, location, or other organization metadata. | read | official |
 | [`search_pull_requests`](search_pull_requests.md) | Search for pull requests in GitHub repositories using issues search syntax already scoped to is:pr | read | official |
 | [`search_repositories`](search_repositories.md) | Find GitHub repositories by name, description, readme, topics, or other metadata. | read | official |

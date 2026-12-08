@@ -29,4 +29,4 @@ On failure each failed Actions job adds the failed step, the error lines and the
 
 ## Related
 
-[`get_job_logs`](get_job_logs.md), [`actions_list`](actions_list.md), [`read_pull_requests`](read_pull_requests.md) (`include: ["checks"]`)
+[`search_job_log`](search_job_log.md) (the whole log, for a failure the error lines miss), [`get_job_logs`](get_job_logs.md), [`actions_list`](actions_list.md), [`read_pull_requests`](read_pull_requests.md) (`include: ["checks"]`)
