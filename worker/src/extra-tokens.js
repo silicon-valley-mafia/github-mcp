@@ -146,6 +146,9 @@ export async function saveRunnerStatus(env, b, now = () => new Date()) {
     name: t.name, source: t.source === "secret" ? "secret" : "admin", enabled: t.enabled !== false, reason: str(t.reason, 200),
     account: str(t.account, 40), repos: Number.isFinite(Number(t.repos)) ? Math.max(0, Math.round(Number(t.repos))) : 0,
     token_expires_at: str(t.token_expires_at, 40),
+    // #176: GitHub's hourly limit for the token's account, and the runner's warning when it is below 5,000.
+    limit: Number.isFinite(Number(t.limit)) && t.limit !== null ? Math.max(0, Math.round(Number(t.limit))) : null,
+    warning: str(t.warning, 300),
   }));
   const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => String(x).slice(0, 160));
   const d = { at: now().toISOString(), tokens, env_errors };
