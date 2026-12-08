@@ -182,7 +182,8 @@ test("concat_parts joins in order, checks SHA-256, can delete the parts", async 
   const want = crypto.createHash("sha256").update(whole).digest("hex");
   const repos = { "me/r": fakeRepo({ "x.001": p1, "x.002": p2 }) };
   const gh = fakeGh(repos);
-  const t = makeFileTools({ gh });
+  const waits = [];
+  const t = makeFileTools({ gh, sleep: async (ms) => { waits.push(ms); } });
   const base = { owner: "me", repo: "r", branch: "main", message: "m", parts: ["x.001", "x.002"], target: "x.zip" };
   await assert.rejects(t.concat_parts({ ...base, expected_sha256: "0".repeat(64) }), /not 0000/);
   const r = await t.concat_parts({ ...base, expected_sha256: want, delete_parts: true });
@@ -190,7 +191,9 @@ test("concat_parts joins in order, checks SHA-256, can delete the parts", async 
   assert.deepEqual(gh.posted.blobs.at(-1), whole);
   const tree = gh.posted.trees.at(-1).tree;
   assert.equal(tree.find((e) => e.path === "x.001").sha, null);
+  assert.deepEqual(waits, [], "no retry when every part is there or the SHA is wrong");
   await assert.rejects(t.concat_parts({ ...base, parts: ["x.001", "missing"] }), /not found/);
+  assert.deepEqual(waits, [1500, 3000], "a missing part is re-read twice (read-after-write lag), then fails");
 });
 
 test("read_file_padded: base64 + checks, padded past min_output_bytes, by path or blob sha", async () => {

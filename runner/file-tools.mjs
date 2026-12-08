@@ -114,7 +114,7 @@ export const FILE_TOOLS = [
   },
 ];
 
-export function makeFileTools({ gh }) {
+export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   return {
     async copy_path(a) {
       checkRepo(a.owner, a.repo);
@@ -199,7 +199,7 @@ export function makeFileTools({ gh }) {
       const want = a.expected_sha256 ? String(a.expected_sha256).toLowerCase() : null;
       if (want && !/^[0-9a-f]{64}$/.test(want)) throw new Error("expected_sha256 must be 64 hex characters");
       let info = null;
-      const r = await commitChanges(gh, {
+      const once = () => commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
         build: async (head) => {
           const tree = (await gh("GET", `/repos/${a.owner}/${a.repo}/git/commits/${head}`)).data.tree.sha;
@@ -228,6 +228,17 @@ export function makeFileTools({ gh }) {
           return files;
         },
       });
+      // Live 2026-12-08 (e2e-tools 48036512485): write_binary of part 2 succeeded, then concat_parts read the branch
+      // and saw only part 1 - GitHub can answer a branch read with the previous commit for a moment after a write
+      // (same lag patch_text retries since 2026-12-04). Two retries re-read the branch; a part that is really missing
+      // still fails, 4.5 s later. Nothing is written by a failed attempt.
+      let r;
+      for (let i = 0; ; i++) {
+        try { r = await once(); break; } catch (e) {
+          if (i >= 2 || !/^part .+ not found on /.test(String(e && e.message))) throw e;
+          await sleep(1500 * (i + 1));
+        }
+      }
       const f = r.files[a.target];
       return { written: true, commit: r.commit, target: a.target, bytes: info.bytes, sha256: info.sha256, git_blob_sha: f && f.blob_sha, parts: info.parts, parts_deleted: !!a.delete_parts, attempts: r.attempts };
     },
