@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withCallContext } from "./call-context.mjs";
+import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
 import { CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats } from "./aggregator.mjs";
@@ -48,7 +49,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.48.3";
+export const SERVER_VERSION = "0.49.0";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);
@@ -204,6 +205,8 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
     // Reads are repeated once with the reserve. Writes are not (a tool may make several GitHub calls); the caller is
     // told the next call uses the reserve.
     // #125: a user-scoped read is not repeated with the App (it could not do it; the real error is the limit)
+    // #152: an explicit token choice is never switched: report the limit as it is.
+    if (pool.choice && pool.choice() !== "auto") return m;
     if (pool.currentName() !== name && /^(get|list|search)_/.test(tool) && !isUserScoped({ tool })) return once(gmsUrl, token, body);
     const next = pool.currentName();
     if (next !== name) r.content.push({ type: "text", text: `The ${name === "primary" ? "main GitHub" : `reserve (${name})`} token is rate limited; the next call uses ${next === "primary" ? "the main token" : `the reserve token (${next})`}. Check whether this write happened before repeating it.` });
@@ -235,6 +238,9 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
     return m;
   };
 }
+
+// #152: calls that asked for an identity (server_info.tokens.choice).
+export const tokenChoiceStats = { user: 0, reserve: 0, refused: 0 };
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
@@ -331,7 +337,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
     lifecycle: lifecycle(),
-    tokens: pool ? pool.stats() : { reserve: "not set up" },
+    tokens: { ...(pool ? pool.stats() : { reserve: "not set up" }), choice: { argument: "token: auto | user | reserve", ...tokenChoiceStats } },
     redaction: red.stats(),
     ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
@@ -416,7 +422,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const keyOk = runnerKeyMatches(runnerKey);
   // Innermost: the tool runs inside its own request's context (x-mcp-workflows), however the queue schedules it.
   const queued = withQueue(withCallContext((req, res) => h.http(req, res)), queue);
-  const deduped = withIdempotency(queued, idem);
+  // #152: the per-call `token` argument is taken off here (after idempotency: a different choice is a different call).
+  const deduped = withIdempotency(withTokenChoice(queued, pool, tokenChoiceStats), idem);
   const guarded = withMemoryGuard(deduped, memory);
   // #79 part 4: the Worker forwards github / github_call calls unchanged (x-mcp-unwrap) to save its CPU; unwrap FIRST so
   // the memory guard, idempotency keys and queue locks all see the inner tool and its arguments.

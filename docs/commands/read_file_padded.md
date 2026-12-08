@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly by default (setting `LISTED_TOOLS`) |
 | Permission class | read |
 
@@ -24,6 +24,10 @@ Read a small file (up to 1 MiB) as base64 inside a result padded to at least min
 | `ref` | string |  | Branch, tag or commit (default: default branch) |
 | `blob_sha` | string |  | Full 40-character blob sha instead of path |
 | `min_output_bytes` | integer |  | Pad the result to at least this many bytes (default 65536, max 2097152) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

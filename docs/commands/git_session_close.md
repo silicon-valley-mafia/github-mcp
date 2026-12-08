@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -19,6 +19,10 @@ Delete a git session's workspace (unpushed work is lost).
 | argument | type | required | meaning |
 |---|---|---|---|
 | `session_id` | string | **yes** |  |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

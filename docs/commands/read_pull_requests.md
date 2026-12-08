@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -23,6 +23,10 @@ Read several pull requests of one repository in ONE call (up to 30). Each item h
 | `numbers` | array of integer | **yes** | Pull request numbers (1-30, no repeats) |
 | `include` | array of string |  | Extra parts per PR: files, reviews, checks |
 | `body_chars` | integer |  | Body characters kept per PR (0-5000, default 300; 0 = no body) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

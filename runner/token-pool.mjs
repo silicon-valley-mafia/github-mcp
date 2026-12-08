@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
+import { tokenChoice, noteExtraTokenUsed } from "./call-context.mjs";
 
 const API = "https://api.github.com";
 const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -147,6 +148,10 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   // #124: like pick(), but a user-scoped call stays on the primary while that still has a call left (the reserve
   // could not do it anyway). The active source / switch stats are not changed by this.
   function pickFor(what) {
+    // #152: an explicit per-call choice wins (no switching stats; the active source is unchanged).
+    const want = tokenChoice();
+    if (want === "user") return sources[0];
+    if (want === "reserve") return bestReserve(now()) || sources[0];
     const choice = pick();
     if (choice.name === "primary" || !what || !isUserScoped(what)) return choice;
     const p = sources[0], t = now();
@@ -155,6 +160,35 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       return p;
     }
     return choice;
+  }
+
+  // #152: the reserve an explicit "reserve" call uses: usable, most calls left (an exhausted one only if nothing else).
+  function bestReserve(t) {
+    const rs = sources.slice(1).filter((s) => usable(s, t));
+    rs.sort((a, b) => (b.remaining ?? 5000) - (a.remaining ?? 5000));
+    return rs[0] || null;
+  }
+  const resetText = (s) => (s.exhaustedUntil > now() ? new Date(s.exhaustedUntil).toISOString() : s.resetAt ? new Date(s.resetAt).toISOString() : "the next hour");
+  // #152: can an explicit choice run now? -> { ok } or { ok: false, reason }
+  function choiceStatus(want) {
+    const t = now();
+    if (want === "user") {
+      const p = sources[0];
+      if (p.resetAt && p.resetAt <= t) return { ok: true };
+      if (p.exhaustedUntil > t || p.remaining === 0)
+        return { ok: false, reason: `RATE_LIMITED: the owner's own token has no calls left until ${resetText(p)} (this hourly pool is shared with every app the owner authorized). Use token "reserve" or "auto", or wait.` };
+      return { ok: true };
+    }
+    if (want === "reserve") {
+      if (switchAt() < 0) return { ok: false, reason: "TOKEN_CHOICE_REFUSED: the reserve is switched off on this server (TOKEN_RESERVE_SWITCH_AT=off). Use token \"user\" or \"auto\"." };
+      const any = sources.slice(1).filter((s) => s.enabled);
+      if (!any.length) return { ok: false, reason: "TOKEN_CHOICE_REFUSED: no reserve token is set up on this server (GitHub App or RESERVE_PAT; server_info.tokens). Use token \"user\" or \"auto\"." };
+      const r = bestReserve(t);
+      if (!r) return { ok: false, reason: `TOKEN_CHOICE_REFUSED: the reserve is not ready (${any.map((s) => `${s.name}: ${s.reason || "token not available yet"}`).join("; ")}). Use token "user" or "auto".` };
+      if (r.remaining === 0 || r.exhaustedUntil > t) return { ok: false, reason: `RATE_LIMITED: the reserve (${r.name}) has no calls left until ${resetText(r)}. Use token "user" or "auto", or wait.` };
+      return { ok: true };
+    }
+    return { ok: true };
   }
 
   async function mintApp(s) {
@@ -221,11 +255,14 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       if (extras) { try { await extras.refresh(); } catch {} }
     },
     // #131: the extra token a call on owner/repo should use ({ name, token }) or null = the main pool.
-    async extraFor(what) { return extras ? extras.resolve(what) : null; },
+    async extraFor(what) { return extras && tokenChoice() === "auto" ? extras.resolve(what) : null; }, // #152: explicit choice = no extras
     noteExtraReply(name, status, headers) { if (extras) extras.noteReply(name, status, headers); },
     extraOwners() { return extras ? extras.owners() : []; },
     // tool (optional): the official tool about to run; user-scoped tools keep the primary token (#124).
-    current(tool) { return pickFor(tool ? { tool } : null).token; },
+    current(tool) { const s = pickFor(tool ? { tool } : null); if (tokenChoice() !== "auto") noteExtraTokenUsed(s.name); return s.token; },
+    // #152: the per-call choice (auto | user | reserve) and whether it can run now.
+    choice() { return tokenChoice(); },
+    choiceStatus,
     currentName() { return pick().name; },
     // #125: which source a token belongs to (the official-server wrapper blames the token it really used).
     nameOf(tok) { const s = sources.find((x) => x.token && x.token === tok); return s ? s.name : (extras ? extras.nameOf(tok) : null); },
@@ -244,6 +281,16 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     async fetch(url, init = {}) {
       // #131: a repository an extra token should serve (connection allowed, preference, access) goes out with it.
+      // #152: an explicit choice uses exactly that identity: no extras, no switch-and-repeat.
+      const want = tokenChoice();
+      if (want !== "auto") {
+        const s = pickFor({ url });
+        noteExtraTokenUsed(s.name);
+        const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } });
+        const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : "";
+        observe(s.name, res.headers, res.status, text);
+        return res;
+      }
       if (extras) {
         const rr = repoOfUrl(url);
         const m = String(init.method || "GET").toUpperCase();

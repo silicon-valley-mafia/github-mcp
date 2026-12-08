@@ -3,10 +3,14 @@
 // and never sets them, so there the defaults apply.
 //   x-mcp-workflows: 1  -> this connection may write .github/workflows/ for this call (admin page -> workflows).
 //   x-mcp-tokens: * | - | a,b -> extra GitHub tokens this connection may use (#131; absent = no Worker = local mode).
+//   x-mcp-token-choice: user | reserve -> set by runner/token-choice.mjs from the call's `token` argument (#152).
+//   x-mcp-token-pin: user | reserve | auto -> the owner's pin for this connection (#152, Worker).
 // Read through AsyncLocalStorage, so deep guards (checkWritePath, git_push) need no extra arguments.
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const als = new AsyncLocalStorage();
+export const TOKEN_CHOICE_HEADER = "x-mcp-token-choice";
+export const TOKEN_PIN_HEADER = "x-mcp-token-pin";
 
 export function contextFromHeaders(headers = {}) {
   const t = headers["x-mcp-tokens"];
@@ -15,7 +19,8 @@ export function contextFromHeaders(headers = {}) {
     const v = t.trim();
     tokens = v === "*" ? "*" : v === "-" || v === "" ? [] : v.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 50);
   }
-  return { workflows: String(headers["x-mcp-workflows"] || "") === "1", tokens };
+  const c = String(headers[TOKEN_CHOICE_HEADER] || "").trim().toLowerCase();
+  return { workflows: String(headers["x-mcp-workflows"] || "") === "1", tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto" };
 }
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
@@ -25,7 +30,7 @@ export function withCallContext(handler) {
 
 // For tests and direct calls.
 export function runWithContext(ctx, fn) {
-  return als.run({ workflows: false, tokens: null, ...ctx }, fn);
+  return als.run({ workflows: false, tokens: null, tokenChoice: "auto", ...ctx }, fn);
 }
 
 // #131: extra tokens this call actually ran with (names), for its audit line.
@@ -44,6 +49,12 @@ export function extraTokensUsed() {
 export function allowedExtraTokens() {
   const s = als.getStore();
   return s && s.tokens !== undefined ? s.tokens : null;
+}
+
+// #152: the identity this call asked for: "auto" (default, also outside any call), "user" or "reserve".
+export function tokenChoice() {
+  const s = als.getStore();
+  return s && (s.tokenChoice === "user" || s.tokenChoice === "reserve") ? s.tokenChoice : "auto";
 }
 
 export function workflowsAllowed() {

@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -29,6 +29,10 @@ Wait on the server until the CI checks (check runs + commit statuses) of a commi
 | `ignore` | array of string |  | Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job |
 | `log_lines` | integer |  | Last log lines per failed Actions job (0-200, default 40; 0 = no logs) |
 | `max_failed_jobs` | integer |  | Failed Actions jobs to read logs for (0-10, default 3) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

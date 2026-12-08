@@ -148,6 +148,33 @@ read-only), `all`, `none`, or a list of names. `server_info.tokens.extra` shows 
 expiry and use counts (never the token). Commits made with an extra token appear as that account. Ask for a
 fine-grained, repository-limited, expiring token; remove it on the admin page when the project ends.
 
+## Choosing the GitHub identity per call — `token` (runner 0.49.0, #152)
+
+Every tool that talks to GitHub takes an optional `token` argument (not `server_info`, `upload_chunk`,
+`delete_upload`, `run_command`, `wake_runner`):
+
+| `token` | Runs as | Hourly pool | Author shown on commits / PRs / comments |
+|---|---|---|---|
+| `auto` (default) | the server decides: the main token, the reserve when the main one runs low ([Reserve token](#reserve-token--more-than-5000-calls-an-hour-runner-0180-todo-6-103)), extra tokens per repository ([Extra GitHub tokens](#extra-github-tokens--other-accounts-repositories-runner-0480--worker-0170-131)) | — | — |
+| `user` | the owner, with the main token (`MCP_GH_PAT`) | the owner's 5,000/hour, **shared** with every app the owner has authorized on GitHub (PATs, OAuth apps, GitHub Apps acting as the user) | the owner |
+| `reserve` | the reserve: the GitHub App installation (`<app>[bot]`) or `RESERVE_PAT` | the reserve's own pool | the app's bot (or the reserve account) |
+
+Example: `{"owner":"me","repo":"site","branch":"main","path":"a.txt","text":"hi","message":"m","token":"reserve"}`;
+through the prefix tool the argument goes inside `arguments`: `github {"tool":"create_or_update_file","arguments":{...,"token":"user"}}`.
+
+Rules:
+- **No silent fallback.** `user` when the main token has no calls left -> `RATE_LIMITED: ... until <time>`; `reserve` when
+  the reserve is exhausted -> the same for the reserve. An explicit choice is never repeated with the other token.
+- **Refused before anything is sent** (`TOKEN_CHOICE_REFUSED`): `reserve` for calls that only work as the signed-in
+  user (`get_me`, notifications, gists, stars, `create_repository`, `fork_repository`, Copilot spaces, user Projects,
+  `github_api` paths under `/user`, `/notifications`, `/gists`); `reserve` when no reserve is set up or
+  `TOKEN_RESERVE_SWITCH_AT=off`; a value other than `auto` / `user` / `reserve`.
+- With `user` or `reserve` the extra per-repository tokens (#131) are not used: the caller asked for one identity.
+- git sessions, `gh_run` and big-file pushes use the chosen identity for clone / push too.
+- The audit line records the source used (`token: primary` / `app` / `reserve_pat`, names only).
+- `server_info.tokens.choice` counts calls per choice and refusals.
+- `idempotency_key` repeats only match the same choice (a different `token` is a different call).
+
 ## Long sessions — hand-over to a fresh runner (runner 0.19.0 / Worker 0.7.7)
 
 A runner is one GitHub Actions job and must stop before GitHub's 6-hour cap: at most `MAX_MINUTES` (345). A runner still busy at `MAX_MINUTES - HANDOVER_MINUTES` (330 min) starts its successor itself. The new runner registers with the Worker, which sends every new call to it. The old one notices (another run id in the Worker's `/health`), keeps answering for 30 s more, waits for calls still running (up to 120 s) and stops. Clients see no gap, at most one call that takes a little longer.

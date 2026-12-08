@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -28,6 +28,10 @@ Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always re
 | `numbered` | boolean |  | With lines: prefix every line with its number and a tab (for patch_text lines edits) |
 | `max_inline_bytes` | integer |  | Largest slice returned inline (default 30000, max 200000) |
 | `as` | "auto" \| "text" \| "base64" \| "none" \| "link" \| "image" |  | auto (default): text if UTF-8, else base64; none: facts only; link: facts + a resource_link instead of the content; image: an MCP image item (PNG/JPEG/GIF/WebP, whole file, max 1 MiB) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

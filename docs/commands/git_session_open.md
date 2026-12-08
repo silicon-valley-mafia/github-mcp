@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -23,6 +23,10 @@ Clone a repository into a private temporary git workspace on the server (history
 | `ref` | string |  | Branch or tag to check out (default: the default branch) |
 | `depth` | integer |  | Optional: only the last N commits (faster for big repos; merges / rebases may need full history) |
 | `extra_sources` | array of object |  | Optional: other repositories to read from in this session. Each becomes a read-only remote named src1, src2, ... (git_run ["fetch","src1","dev"], then merge / cherry-pick / checkout src1/dev); git_push still goes only to owner/repo. Moves whole branches with history between repositories. |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

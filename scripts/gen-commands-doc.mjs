@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { addExtraTools, SERVER_VERSION } from "../runner/server.mjs";
 import { CUSTOM_TOOLS } from "../runner/aggregator.mjs";
+import { NO_TOKEN_TOOLS } from "../runner/token-choice.mjs";
 import { baseEffect, ARG_DEPENDENT, DRY_RUN_TOOLS } from "../worker/src/profiles.js";
 import { GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "../worker/src/listing.js";
 import { WAKE, cell, typeOf, listing, effect } from "./gen-tools-doc.mjs";
@@ -101,6 +102,7 @@ function extraArgs(c) {
   const w = new Set(c.source === "official" ? c.wrappers || [] : []);
   if (c.source !== "official") for (const k of ["verbosity", "all_pages", "max_items", "idempotency_key"]) if (props[k]) w.add(k);
   if (c.source === "server" && !props.idempotency_key && permission(c) !== "read") w.add("idempotency_key");
+  if (c.source !== "worker" && !NO_TOKEN_TOOLS.has(c.name)) w.add("token"); // #152
   return [...w].sort();
 }
 const EXTRA_TEXT = {
@@ -108,6 +110,7 @@ const EXTRA_TEXT = {
   all_pages: "`all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)",
   max_items: "`max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)",
   idempotency_key: "`idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice",
+  token: "`token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)",
 };
 function subActions(c) {
   const props = (c.inputSchema && c.inputSchema.properties) || {};

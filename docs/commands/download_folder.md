@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
@@ -34,6 +34,10 @@ Download a whole folder (all sub-folders and files) of a repository in ONE call:
 | `manifest_offset` | integer |  | zip: first manifest entry returned (default 0) |
 | `manifest_limit` | integer |  | zip: manifest entries returned (default 200, max 2000; 0 = none) |
 | `save_to` | object |  | Commit the zip to a repository instead of returning it (up to 100 MB) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 

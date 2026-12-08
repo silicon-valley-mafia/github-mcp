@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.48.3 |
+| Source | this server - runner 0.49.0 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | read |
 
@@ -24,6 +24,10 @@ One-call overview of a repository before reading its files: description, default
 | `depth` | integer |  | Folder outline depth (1-3, default 1) |
 | `max_entries` | integer |  | Most outline entries (1-300, default 100) |
 | `readme_chars` | integer |  | README characters returned (0-8000, default 1500; 0 = none) |
+
+## Extra arguments added by this server
+
+- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 
