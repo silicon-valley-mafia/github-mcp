@@ -16,7 +16,7 @@
 // --exec, -x, --upload-pack, --git-dir, absolute or ../ paths, URLs); nothing is written under .git/; git_push refuses
 // commits that touch .github/workflows unless the connection may (admin page -> workflows), never uses plain --force, and
 // force_with_lease needs the variable GIT_FORCE_PUSH=on (the Worker also treats it as destructive). Owner must be in
-// ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 4), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
+// ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 8), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
 // GIT_SESSION_MAX_MB (default 2000 per session), 100 s per command, output capped.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";

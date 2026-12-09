@@ -545,7 +545,7 @@ merge or rebase, then push again. Sessions are deleted after 15 idle minutes or 
 **Permissions.** Opening, editing and local commands count as reads (they change nothing on GitHub); `git_push` is a
 write, `force_with_lease` is destructive; `git_branch_transfer` is a write (target branch), with `delete_source` destructive (write branches must then also list the source branch); `extra_sources` must be on the repo list. Repo lists apply to `git_session_open` and `git_push`, write branches to
 `git_push` (tags can't be pushed by branch-limited connections), and connections with protected paths can't use
-`git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (4), `GIT_SESSION_IDLE_MS` (900000),
+`git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (8; at the limit the refusal lists each open session's repository and when it expires - never its id), `GIT_SESSION_IDLE_MS` (900000),
 `GIT_SESSION_MAX_MB` (2000 per session), 100 s per command.
 
 ## GitHub CLI — `gh_run` (runner 0.12.0, TODO-6 #94c)
