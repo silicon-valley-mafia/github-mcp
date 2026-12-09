@@ -997,6 +997,21 @@ export const REMOTE_TOOLSETS = process.env.REMOTE_TOOLSETS || "all,copilot,copil
 // Official server features: writes run directly (no MCP Apps form) + IFC labels on results unless IFC_LABELS=off.
 export const gmsFeatures = (env = process.env) => String(env.IFC_LABELS ?? "").trim().toLowerCase() === "off"
   ? "mcp_apps_disable_form_deferral" : "mcp_apps_disable_form_deferral,ifc_labels";
+// The Worker answers 2026-07-28 ("modern") clients itself and talks 2025-06-18 to the runner, but such a client's
+// call still carries params._meta["io.modelcontextprotocol/protocolVersion"] (and its siblings). The hosted server's
+// SDK refuses a request whose _meta version differs from the MCP-Protocol-Version header we send ("MCP-Protocol-Version
+// header ... does not match request io.modelcontextprotocol/protocolVersion ..."), which failed every official tool a
+// modern client (ChatGPT) called directly. Drop those per-request protocol keys; any other _meta (progressToken, ...) stays.
+export function stripProtocolMeta(msg) {
+  const meta = msg && msg.params && msg.params._meta;
+  if (!meta || typeof meta !== "object") return msg;
+  const keys = Object.keys(meta);
+  if (!keys.some((k) => k.startsWith("io.modelcontextprotocol/"))) return msg;
+  const kept = Object.fromEntries(keys.filter((k) => !k.startsWith("io.modelcontextprotocol/")).map((k) => [k, meta[k]]));
+  const params = { ...msg.params };
+  if (Object.keys(kept).length) params._meta = kept; else delete params._meta;
+  return { ...msg, params };
+}
 export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
   let session; // undefined = not initialized; null = server is stateless
   const post = (body, sid) => fetchImpl(url, {
@@ -1021,6 +1036,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
   }
   return {
     async call(msg) {
+      msg = stripProtocolMeta(msg);
       if (session === undefined) await init();
       let res = await post(msg, session);
       if (session && (res.status === 404 || res.status === 400)) { // session expired: start a new one once
