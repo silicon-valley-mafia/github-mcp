@@ -102,16 +102,6 @@ jobs:
             n=$((n + 1))
           done <<< "$out"
           echo "Workers VPC bindings added: $n"
-      - name: "Web chat link (optional, admin page 'Web chat users')"
-        env:
-          # Repository variable WEBCHAT_SERVICE = the agent-webchat Worker's name on the SAME Cloudflare account
-          # (a service binding: one *.workers.dev Worker can't always fetch another of the same account over the internet).
-          WEBCHAT_SERVICE: ${{ vars.WEBCHAT_SERVICE }}
-        run: |
-          if [ -z "$WEBCHAT_SERVICE" ]; then echo "WEBCHAT_SERVICE not set: no web chat binding"; exit 0; fi
-          if ! printf '%s' "$WEBCHAT_SERVICE" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$'; then echo "WEBCHAT_SERVICE must be a Worker name" >&2; exit 1; fi
-          printf '\n[[services]]\nbinding = "WEBCHAT"\nservice = "%s"\n' "$WEBCHAT_SERVICE" >> worker/wrangler.toml
-          echo "web chat binding added"
       - name: "Deploy Worker"
         working-directory: worker
         env:
@@ -123,11 +113,6 @@ jobs:
           DEFAULT_TIER: ${{ vars.DEFAULT_TIER }}
           # MCP_ALLOWED_ORIGINS = extra browser origins allowed to call /mcp (comma separated; "*" = no Origin check)
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
-          # Web chat users (admin page): WEBCHAT_URL (no binding), WEBCHAT_ORIGIN (sent as Origin), WEBCHAT_PAGE (invite text).
-          # All three can also be typed on the admin page; these variables win.
-          WEBCHAT_URL: ${{ vars.WEBCHAT_URL }}
-          WEBCHAT_ORIGIN: ${{ vars.WEBCHAT_ORIGIN }}
-          WEBCHAT_PAGE: ${{ vars.WEBCHAT_PAGE }}
         run: |
           # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
           # with every *.workers.dev address replaced.
@@ -135,7 +120,7 @@ jobs:
           [ -z "$pre" ] || { echo "::add-mask::$pre"; echo "::add-mask::${pre#https://}"; }
           rc=0
           extra=()
-          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS WEBCHAT_URL WEBCHAT_ORIGIN WEBCHAT_PAGE; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
+          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
           [ "$rc" = 0 ] || exit "$rc"

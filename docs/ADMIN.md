@@ -316,46 +316,6 @@ survive turning the admin page off and on. Emergency stop and resume do not add 
 Every save, reset, restore, stop and resume also starts the workflow "profiles - snapshot". It commits the
 permissions to your private config repo, so you have a history you can diff and copy back.
 
-## Web chat users
-
-Who may use the [agent web chat](https://github.com/silicon-valley-mafia/agent-webchat), and which agents each
-person may talk to - without editing files or secrets. The users live in the web chat's config repo
-(`config/people.json`); the web chat itself writes that file (one commit per change), because only the web chat
-Worker can make access codes (it holds the secret the code hash is made with). This section is a remote control for
-the web chat's own `POST /people`.
-
-**First time (once):**
-1. Open **Where is the web chat? (addresses)** and fill in
-   - **Web chat Worker**: `https://agent-webchat-token.<account>.workers.dev` (no path),
-   - **Chat page origin**: `https://<user>.github.io` (the web chat Worker only answers calls from this origin),
-   - **Chat page address**: the chat page, e.g. `https://<user>.github.io/agent-webchat/` (only used in the invite text).
-   Press **Save addresses**. Repository variables `WEBCHAT_URL` / `WEBCHAT_ORIGIN` / `WEBCHAT_PAGE` (set before a
-   deploy) win over these and show greyed out.
-2. Type the web chat **owner** access code and press **Connect**. Only a code the web chat accepts as the owner is
-   kept; it is stored encrypted on this server (AES-GCM, key derived from `RUNNER_KEY`) and never shown again.
-   **Disconnect** forgets it (the users stay as they are).
-
-**Every day:**
-
-| You want to | Do this |
-|---|---|
-| add a person | type the **Name**, tap the **agents** they may use (or type an agent id + Add), optionally pick **Opens with**, role, expiry, limits → **Add user**. The new access code appears once: **Copy code** or **Copy invite text** and send it to them |
-| give someone more agents | **Edit** on their row → tap more agent chips → **Save changes** (their code stays the same) |
-| every agent, also future ones | tap **all agents** |
-| make them read-only | role **read-only (can't send)** |
-| a lost / leaked code | **New code** on their row (the old code stops working at once) |
-| take access away | **Remove** (their code stops working at once; their old chats stay in the logs repo) |
-| temporary access | set **Expires** (the code stops working after that day) |
-
-People defined in the web chat's secrets (`ACCESS_CODE`, `ACCESS_CODES`) are listed read-only below the table;
-change those in the web chat repo's secrets. Every change appears in **Recent admin events**.
-
-If calls fail with "no answer from the web chat Worker": Cloudflare may block one `*.workers.dev` Worker from
-fetching another of the same account. Then set the repository variable `WEBCHAT_SERVICE` to the web chat Worker's
-name (e.g. `agent-webchat-token`) and redeploy: the deploy adds a direct service binding and calls go through it.
-
-The web chat has the same tool at its own `people.html` (owner code), see agent-webchat-config `docs/PEOPLE.md`.
-
 ## Extra GitHub tokens
 
 These are PATs of **other** GitHub accounts, for repositories your own token cannot reach (for example a friend's
