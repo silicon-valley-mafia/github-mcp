@@ -94,8 +94,12 @@ export function errKindOf(body) {
 //   - any run of 20+ token-like characters (keys, signatures, SHAs) -> [id]
 //   - XML/HTML tags dropped, whitespace collapsed, cut to MSG_MAX characters.
 export const MSG_MAX = 120;
+// Kinds whose (redacted) text is kept as msg: "other" (unknown failures, #246) and "refused" (2026-12-10: 46 git_run
+// refusals on 2026-12-09 said only err:refused, so nobody could tell WHICH command an agent kept trying; refusal texts
+// are our own words, e.g. "git_run: git push is not allowed here (...)").
+export const MSG_KINDS = new Set(["other", "refused"]);
 export function errMsgOf(body, kind) {
-  if (kind !== "other") return undefined;
+  if (!MSG_KINDS.has(kind)) return undefined;
   let text = "";
   try {
     const m = JSON.parse(body);
