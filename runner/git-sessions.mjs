@@ -122,6 +122,12 @@ export function checkWorkPath(p) {
   return null;
 }
 
+// The TEXT of a message option (-m / --message / --message=, or a short cluster ending in m such as -am) of these
+// commands is only a message: it is never read as a URL, remote, option or path, so it skips the URL and path checks
+// below (it still gets the length / NUL checks). Found 2026-12-09: a PR link in a commit body was refused.
+// -F / --file, pathspecs and every other argument are checked exactly as before.
+const MESSAGE_SUBS = new Set(["commit", "tag", "merge", "stash"]);
+
 // git_run argument check. Returns an error message or null.
 export function checkRunArgs(args) {
   if (!Array.isArray(args) || !args.length || args.length > 200) return "args must be a list of 1-200 strings";
@@ -130,8 +136,14 @@ export function checkRunArgs(args) {
   if (!RUN_ALLOWED.has(sub)) return `git ${sub} is not allowed here (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
   if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
   let afterDashes = false;
+  let messageNext = false;
   for (const a of rest) {
+    if (messageNext) { messageNext = false; continue; } // the message text itself
     if (a === "--") { afterDashes = true; continue; }
+    if (!afterDashes && MESSAGE_SUBS.has(sub)) {
+      if (a === "--message" || /^-[A-Za-z]*m$/.test(a)) { messageNext = true; continue; }
+      if (a.startsWith("--message=")) continue;
+    }
     if (!afterDashes && a.startsWith("--")) {
       const flag = a.split("=")[0];
       if (BAD_LONG.includes(flag)) return `option ${flag} is not allowed`;

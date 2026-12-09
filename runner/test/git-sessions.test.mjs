@@ -27,6 +27,24 @@ test("checkRunArgs: allowed commands pass", () => {
   }
 });
 
+test("checkRunArgs: message text may hold links and paths; everything else is still checked", () => {
+  const link = "see https://github.com/o/r/pull/3 and ../x and /abs and a::b and git@github.com:o/r";
+  for (const a of [["commit", "-m", link], ["commit", "-am", "title", "-m", link], ["commit", "--message", link],
+    ["commit", "--message=" + link], ["tag", "-a", "v1", "-m", link], ["merge", "--no-ff", "-m", link, "origin/dev"],
+    ["stash", "push", "-m", link], ["commit", "-m", "--exec=sh"]]) {
+    assert.equal(checkRunArgs(a), null, JSON.stringify(a));
+  }
+  const bad = [
+    [["commit", "-m", "ok", "https://evil/x"], /URL/], // a pathspec after the message is still checked
+    [["commit", "-F", "/etc/passwd"], /outside/], [["commit", "--file=/etc/x"], /outside/],
+    [["commit", "--", "-m", "https://x/y"], /URL/], // after -- these are paths
+    [["log", "-m", "https://x/y"], /URL/], // log -m is not a message option
+    [["fetch", "-m", "https://evil/x.git"], /URL/], [["rebase", "-m", "--exec=sh"], /--exec/],
+    [["commit", "-m", "x".repeat(4001)], /4000/],
+  ];
+  for (const [a, re] of bad) assert.match(String(checkRunArgs(a)), re, JSON.stringify(a).slice(0, 120));
+});
+
 test("checkRunArgs: refused commands and options", () => {
   const bad = [
     [["push", "origin"], /not allowed/], [["config", "core.hooksPath", "x"], /not allowed/], [["remote", "add", "x", "y"], /not allowed/],
