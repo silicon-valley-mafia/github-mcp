@@ -120,15 +120,22 @@ the call is checked and run like any other.
 
 What you see:
 
+What you see (a dashboard since 2026-12-09; before that it was text bars and long tables):
+
 | part | meaning |
 |------|---------|
-| top line | calls, errors, refused (by a profile / rule), successful writes, GitHub requests, average / p50 / p95 time |
-| Calls per hour / day | one text bar per hour (one day) or per day; errors in red; the server's own GitHub requests outside calls on the right |
-| GitHub requests by token source | `primary` (your PAT), `app` (the reserve App), `extra:<name>` (friend tokens) - where the rate limit goes. A suffix means "at least one, inner count not visible": `<source>/mcp` = one call to the hosted official server, `<source>/git` = one network git command in a git session (clone / fetch / push / LFS; from runner 0.56.2), `<source>/gh` = one `gh_run` (from runner 0.56.2) |
-| Most errors / Slowest on average | the 10 worst tools. **kinds** (runner 0.56.5 / Worker 0.30.3, #178) splits each tool's errors: `not found` (GitHub 404), `bad args` (the call's own arguments), `refused` (a rule or guard), `stale head` (the branch moved), `rate limited`, `other`; `unknown` = errors from before the runner recorded kinds |
-| Per tool / Per connection / Per token source | full tables; "per call" = GitHub requests per call; p50 / p95 are bucket bounds (`<=500 ms`) |
-| Repositories | calls and writes per repository (top 50) |
-| Slowest single calls | the 20 slowest calls in the range |
+| coloured sentence at the top | the period in plain words: how many calls, how many failed, the most common failure ("not found" is usually harmless), how fast half the calls were, and a **Watch out** if a token got below 20% of its hourly GitHub calls. Green = under 5% failed, yellow = 5-15%, red = more |
+| cards | Tool calls (and how many changed something), Failed (% and how many a rule refused), GitHub requests (and per tool call), Typical wait (half the calls were faster), Slow end (the slowest 5% took this long or more) |
+| Calls per hour / day | bar chart: blue = worked, red = failed. Hover or tap a bar for its exact numbers and the server's own background GitHub requests. Times are UTC |
+| Busiest tools / repositories | top 8 as bars; red part = failed calls; for repositories the dark part = writes |
+| How close each token came to its hourly limit | per token the fewest GitHub calls it had left in any hour: green over 50%, yellow 20-50%, red under 20%. At 0 the server switches to the other token |
+| Which token paid for the GitHub requests | one split bar: your token (main), reserve app, extra tokens. "via official server" = one call to the hosted official server (its inner requests are not visible); "via git" / "via gh" = one git network command / one gh_run |
+| What went wrong | each failure kind with its meaning and where it happened most: not found, wrong arguments, refused by a rule, branch moved, out of GitHub calls, other, not recorded (errors from before kinds were recorded, #178) |
+| Connections | which agent (connection label + id) made the calls; `self-test` = the e2e test workflows (only with **include test calls**) |
+| Slowest single calls | the 5 slowest, in words |
+| All numbers (tables) | folded at the bottom: the full per-tool / per-connection / per-token tables, as before |
+
+The drawing code is `worker/src/usage-view.js` (one function, tested in `worker/test/usage-view.test.mjs`).
 
 Messages:
 
