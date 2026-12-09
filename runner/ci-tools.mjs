@@ -288,7 +288,19 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const id = Number(a.job_id);
         if (!Number.isInteger(id) || id < 1) throw new Error("job_id must be a positive integer (wait_for_checks returns it)");
         searches++;
-        const buf = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${id}/logs`, undefined, { raw: true });
+        let buf;
+        try {
+          buf = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${id}/logs`, undefined, { raw: true });
+        } catch (e) {
+          // Live 2026-12-09: a job still running has no log yet; GitHub answered 404 with a raw Azure XML
+          // "BlobNotFound" page. Say what it means instead.
+          if (!(e && (e.status === 404 || /GitHub API 404\b/.test(String(e.message))))) throw e;
+          let job = null;
+          try { const j = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${id}`); job = j && j.data !== undefined ? j.data : j; } catch { /* job itself unknown */ }
+          if (!job || !job.status) throw new Error(`job ${id} not found in ${a.owner}/${a.repo} (check the job_id; wait_for_checks returns it). Nothing was read.`);
+          if (job.status !== "completed") throw new Error(`job ${id} is still ${job.status}: GitHub publishes a job's log only when the job finishes. Wait (wait_for_checks) and call again. Nothing was read.`);
+          throw new Error(`job ${id} finished (${job.conclusion || "no conclusion"}) but GitHub has no log for it: logs expire after the repository's retention period or were deleted. Nothing was read.`);
+        }
         return { job_id: id, ...searchLog(Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf && buf.data !== undefined ? buf.data : buf), a) };
       },
       async wait_for_checks(a = {}) {
