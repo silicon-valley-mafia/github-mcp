@@ -130,3 +130,18 @@ test("withAudit: X-Audit events get outcome + duration; /audit needs the key", a
   assert.equal(ok.status, 200);
   assert.equal(added.length, 3);
 });
+
+test("errMsgOf: only kind other, quotes / secrets / long ids removed, tags dropped, max 120 chars; wrapper logs it", async () => {
+  const { errMsgOf, MSG_MAX } = await import("../audit.mjs");
+  const reply = (t) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: t }] } });
+  assert.equal(errMsgOf(reply("GitHub API 404: not found"), "not_found"), undefined);
+  const tok = "ghp_" + "A".repeat(36);
+  const m = errMsgOf(reply(`boom: token ${tok} and file "secret line of code" and 'x y' sha ${"f".repeat(40)} <Error><Code>X</Code></Error>`), "other");
+  assert.ok(!m.includes(tok) && !m.includes("secret line") && !m.includes("f".repeat(40)) && !m.includes("<"), m);
+  assert.match(m, /^boom: token \[secret\] and file … and … sha \[id\]/);
+  const long = errMsgOf(reply("word ".repeat(100)), "other");
+  assert.equal(long.length, MSG_MAX);
+  assert.equal(errMsgOf("not json", "other"), undefined);
+  const ev = cleanEvent({ tool: "t", decision: "allow", msg: "z".repeat(500) });
+  assert.equal(ev.msg.length, 160);
+});
