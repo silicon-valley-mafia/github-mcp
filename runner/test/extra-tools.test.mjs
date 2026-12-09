@@ -176,6 +176,20 @@ test("grep_repo: long lines show the part around the match, marked, never silent
   assert.match(out.matches[0].text, /^a{300}\u2026 \[line is 606 chars\]$/, "a match near the start keeps the start");
 });
 
+test("grep_repo: files skipped as too large are named in a hint, never a silent 0", async () => {
+  const tgz = tarball([["me-r-abc/big.jsonl", "x".repeat(50) + "NEEDLE\n"], ["me-r-abc/small.txt", "NEEDLE\n"]]);
+  const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEEDLE", path_regex: "big", max_file_bytes: 20 });
+  assert.deepEqual([out.match_count, out.skipped_large], [0, 1]);
+  assert.match(out.hint, /^1 file\(s\) bigger than max_file_bytes \(20 bytes\) were NOT searched - so 0 matches does not mean the text is absent; pass a larger max_file_bytes/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEEDLE", max_file_bytes: 20 });
+  assert.equal(out.match_count, 1);
+  assert.match(out.hint, /^1 file\(s\) .* NOT searched; pass a larger/, "with matches the hint stays, without the 0-matches warning");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEEDLE" });
+  assert.deepEqual([out.match_count, out.hint], [2, undefined], "no hint when nothing was skipped");
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");

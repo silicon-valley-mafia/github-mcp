@@ -665,9 +665,16 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // A path_prefix that matched no file at all is almost always a typo or a wrong ref; say so instead of a bare 0.
       const prefixNote = () => (prefix && underPrefix === 0
         ? { note: `no files under path_prefix "${prefix}" at ${ref} - check the path (list_files shows what is there)` } : {});
+      // Bug hunt 2026-12-10: a day's audit .jsonl (> 2 MB) was skipped silently - the reply had 0 matches and only
+      // "skipped_large": 1, so the caller could not tell the search never looked. Now a hint names the fix.
+      const largeHint = () => (skippedLarge
+        ? { hint: `${skippedLarge} file(s) bigger than max_file_bytes (${maxFile} bytes) were NOT searched` +
+            (matches.length ? "" : " - so 0 matches does not mean the text is absent") +
+            "; pass a larger max_file_bytes (for example 60000000) to search them" } : {});
       const result = (extra) => ({
         ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
-        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...prefixNote(), ...extra, matches,
+        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...prefixNote(),
+        ...largeHint(), ...extra, matches,
       });
       // Big repository + a folder: read just that folder's files (big-repo.mjs) instead of the whole archive.
       if (prefix && info.bytes > BIG_REPO_BYTES) {
