@@ -239,6 +239,7 @@ export const EXTRA_TOOLS = [
       context: num("Lines of context around each match (0-3, default 0)"),
       max_matches: num("Stop after this many matches (default 200, max 2000)"),
       max_file_bytes: num("Skip files bigger than this (default 2000000)"),
+      max_line_chars: num("Longest line shown (default 300, 20-5000). A longer line shows the part around the match, marked with ... and its full length"),
     }, ["owner", "repo", "pattern"]),
   },
   {
@@ -619,6 +620,25 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const ctx = Math.min(3, Math.max(0, Number(a.context) || 0));
       const maxMatches = Math.min(2000, Math.max(1, Number(a.max_matches) || 200));
       const maxFile = Math.max(1, Number(a.max_file_bytes) || 2000000);
+      // Bug hunt 2026-12-10: lines were cut at 300 chars with no sign, and a match past char 300 was not even shown
+      // (audit .jsonl lines are ~600 chars). Now: a window around the match, "..." at each cut, the full length noted.
+      const maxLine = Math.min(5000, Math.max(20, Number(a.max_line_chars) || 300));
+      const matchAt = (line) => {
+        if (re) { const m = re.exec(line); return m ? m.index : 0; }
+        const i = (a.ignore_case ? line.toLowerCase() : line).indexOf(needle);
+        return i < 0 ? 0 : i;
+      };
+      const clip = (line, at = 0) => {
+        if (line.length <= maxLine) return line;
+        let start = at + needleLen(line, at) > maxLine ? Math.max(0, at - Math.floor(maxLine / 3)) : 0;
+        if (start + maxLine > line.length) start = line.length - maxLine;
+        const end = start + maxLine;
+        return (start > 0 ? "\u2026" : "") + line.slice(start, end) + (end < line.length ? "\u2026" : "") + ` [line is ${line.length} chars]`;
+      };
+      const needleLen = (line, at) => {
+        if (!re) return needle.length;
+        const m = re.exec(line.slice(at)); return m ? m[0].length : 0;
+      };
       const matches = [];
       const files = new Set();
       let scanned = 0; let skippedBinary = 0; let skippedLarge = 0; let truncated = false;
@@ -631,10 +651,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         for (let i = 0; i < lines.length; i++) {
           if (!hit(lines[i])) continue;
           if (matches.length >= maxMatches) { truncated = true; return false; }
-          const m = { path: rel, line: i + 1, text: lines[i].slice(0, 300) };
+          const m = { path: rel, line: i + 1, text: clip(lines[i], matchAt(lines[i])) };
           if (ctx) {
-            m.before = lines.slice(Math.max(0, i - ctx), i).map((l) => l.slice(0, 300));
-            m.after = lines.slice(i + 1, i + 1 + ctx).map((l) => l.slice(0, 300));
+            m.before = lines.slice(Math.max(0, i - ctx), i).map((l) => clip(l));
+            m.after = lines.slice(i + 1, i + 1 + ctx).map((l) => clip(l));
           }
           matches.push(m);
           files.add(rel);
