@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **164** = 4 answered by the Worker, 42 of this server's runner (0.57.1) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **164** = 4 answered by the Worker, 42 of this server's runner (0.58.0) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -201,7 +201,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`create_or_update_file`](create_or_update_file.md) | Create or update a single file in a GitHub repository. | write | official |
 | [`delete_file`](delete_file.md) | Delete a file from a GitHub repository | destructive | official |
 | [`delete_upload`](delete_upload.md) | Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). | write | this server |
-| [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder. | read | this server |
+| [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read | this server |
 | [`get_file_contents`](get_file_contents.md) | Get the contents of a file or directory from a GitHub repository | read | official |
 | [`get_repository_tree`](get_repository_tree.md) | Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA | read | official |
 | [`grep_repo`](grep_repo.md) | Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). | read | this server |
