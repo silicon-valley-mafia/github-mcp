@@ -236,3 +236,26 @@ test("#164 polling: wait_for_checks polls default to the reserve; repo rules and
     assert.equal(await by(await runInternal("polling", () => u.pool.fetch(U("me/a")))), "P", "polling=user: main although low");
   });
 });
+
+test("#274 user-scoped calls (star / watch) ignore repository rules and extra tokens: they act as the owner", async () => {
+  const { pool, gh } = await setup({ REPO_TOKEN_RULES: "me/a = reserve; friend/shared = friend" });
+  const seen = [];
+  const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
+  const call = makeCallOfficial(gms, pool);
+  const body = (name, owner, repo) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { owner, repo } } });
+  await runWithContext(ctx(), async () => {
+    await call("http://gms", (t) => pool.current(t), body("get_file_contents", "me", "a"));
+    await call("http://gms", (t) => pool.current(t), body("star_repository", "me", "a"));
+    await call("http://gms", (t) => pool.current(t), body("manage_repository_notification_subscription", "me", "a"));
+    await call("http://gms", (t) => pool.current(t), body("get_file_contents", "friend", "shared"));
+    await call("http://gms", (t) => pool.current(t), body("star_repository", "friend", "shared"));
+  });
+  assert.deepEqual(seen, ["Bearer B", "Bearer P", "Bearer P", "Bearer F", "Bearer P"],
+    "rule / extra token for repository content; the owner's token for starring and watching");
+  await runWithContext(ctx(), async () => {
+    assert.equal(await by(await pool.fetch(U("me/a"))), "B", "contents: the rule");
+    assert.equal(await by(await pool.fetch(U("me/a", "subscription"), { method: "PUT" })), "P", "watch: the owner");
+    assert.equal(await by(await pool.fetch(U("friend/shared", "subscription"), { method: "PUT" })), "P", "watch: the owner, not the friend");
+  });
+  assert.ok(gh.calls.length >= 3);
+});

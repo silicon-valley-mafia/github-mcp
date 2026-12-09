@@ -50,7 +50,8 @@ export const USER_SCOPED_TOOLS = new Set(["get_me", "get_teams", "list_notificat
   "create_repository", "fork_repository",
   // #125: Copilot per-user tools (they look up the signed-in user) and user-owned Projects v2 (Apps cannot reach them)
   "github_support_docs_search", "list_copilot_spaces", "get_copilot_space", "projects_list", "projects_get", "projects_write"]);
-export const USER_SCOPED_PATH = /^\/(user(?:[/?]|$)|notifications(?:[/?]|$)|gists(?:[/?]|$))/;
+// #274: /repos/o/r/subscription (watch / unwatch) is about the signed-in user too.
+export const USER_SCOPED_PATH = /^\/(user(?:[/?]|$)|notifications(?:[/?]|$)|gists(?:[/?]|$)|repos\/[^/]+\/[^/]+\/subscription(?:[/?]|$))/;
 export function isUserScoped({ tool, url } = {}) {
   if (tool && USER_SCOPED_TOOLS.has(String(tool))) return true;
   if (!url) return false;
@@ -431,7 +432,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         return res;
       }
       // #156: a repository rule (prefer / only a token for this repository).
-      const rr0 = repoOfUrl(url);
+      // #274: a user-scoped request (e.g. /repos/o/r/subscription) acts as the owner: no rule, no extra token.
+      const userCall = isUserScoped({ url });
+      const rr0 = userCall ? null : repoOfUrl(url);
       if (rr0) {
         const m0 = String(init.method || "GET").toUpperCase();
         const rt = ruleToken({ owner: rr0.owner, repo: rr0.repo, write: m0 !== "GET" && m0 !== "HEAD" });
@@ -446,7 +449,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         }
       }
       // #157: an internal call with its own INTERNAL_TOKEN choice skips the extra tokens (pickFor applies the choice).
-      if (extras && !hardInternal()) {
+      if (extras && !hardInternal() && !userCall) {
         const rr = repoOfUrl(url);
         const m = String(init.method || "GET").toUpperCase();
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
