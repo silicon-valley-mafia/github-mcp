@@ -51,6 +51,13 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["create needs a title", "bad_args"],
     ["search needs a query", "bad_args"],
     ["Copilot write: needs a Copilot user token", "other"],
+    ["delete_branch failed: main is the default branch; make another branch the default first (update_repository default_branch)", "refused"],
+    ["Repository does not have GitHub Advanced Security enabled.", "no_access"],
+    ["Failed to get team members: Could not resolve to an Organization with the login of 'x'.", "not_found"],
+    ["Could not find a Copilot space named 'a' owned by 'b'. Use the list_copilot_spaces tool to see available spaces.", "not_found"],
+    ["failed to update pull request branch: PUT ...: 422 There are no new commits on the base branch. []", "conflict"],
+    ["create_repository_from_template failed: o/r is not marked as a template repository (Settings > Template repository)", "bad_args"],
+    ["getaddrinfo: Could not resolve host api.github.com", "other"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);
