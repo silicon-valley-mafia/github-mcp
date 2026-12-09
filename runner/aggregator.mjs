@@ -248,6 +248,32 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   };
 }
 
+// Read-after-write lag (e2e-tools 48321443520, 2026-12-09: patch_text right after a commit_files on the same branch read
+// the OLD file and said "old text found 0 time(s)"): for a moment after a write GitHub can still answer the branch with
+// the previous commit. The runner remembers the commit each of its writes made (per branch, 60 s). When a later read
+// returns a different head, one compare call decides: our commit is AHEAD of what was read -> GitHub is lagging, use
+// ours; anything else (someone else wrote after us) -> keep what GitHub said.
+const RECENT_HEAD_MS = 60000;
+const recentHeads = new Map(); // "owner/repo#branch" (lower case) -> { sha, at }
+const headKey = (owner, repo, branch) => `${owner}/${repo}#${branch}`.toLowerCase();
+export const recentHeadStats = { lag_fixed: 0 };
+export function _resetRecentHeads() { recentHeads.clear(); recentHeadStats.lag_fixed = 0; }
+export function noteHead(owner, repo, branch, sha, now = Date.now()) {
+  const k = headKey(owner, repo, branch);
+  recentHeads.delete(k);
+  recentHeads.set(k, { sha, at: now });
+  while (recentHeads.size > 500) recentHeads.delete(recentHeads.keys().next().value);
+}
+export async function freshHead(gh, owner, repo, branch, readSha, now = Date.now()) {
+  const r = recentHeads.get(headKey(owner, repo, branch));
+  if (!r || r.sha === readSha || now - r.at > RECENT_HEAD_MS) return readSha;
+  try {
+    const c = await gh("GET", `/repos/${owner}/${repo}/compare/${readSha}...${r.sha}`, undefined, { allow: [404] });
+    if (c && c.status === 200 && c.data && c.data.status === "ahead") { recentHeadStats.lag_fixed++; return r.sha; }
+  } catch {}
+  return readSha;
+}
+
 export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   if (!message) throw new Error("message is required");
@@ -270,7 +296,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
   try {
   for (let i = 0; i < attempts; i++) {
     const ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`);
-    const head = ref.data.object.sha;
+    const head = await freshHead(gh, owner, repo, branch, ref.data.object.sha);
     if (expectedHead && head !== expectedHead) {
       if (planned) throw new Error(`stale plan: branch ${branch} moved to ${head} after the plan was made at ${planned.head}; nothing written - run dry_run again`);
       throw new Error(`branch ${branch} is at ${head}, not the expected ${expectedHead}; nothing written`);
@@ -347,14 +373,20 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     const c = await gh("POST", `/repos/${owner}/${repo}/git/commits`, { message, tree: t.data.sha, parents: [head] });
     try {
       const u = await gh("PATCH", `/repos/${owner}/${repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
-      if (u.status === 200) return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+      if (u.status === 200) {
+        noteHead(owner, repo, branch, c.data.sha);
+        return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+      }
       lastErr = new Error(`branch ${branch} moved while writing (GitHub ${u.status})`);
       if (expectedHead) throw lastErr;
     } catch (e) {
       // Transport failure: check whether the ref actually moved to our commit (report the real outcome).
       if (e.status === undefined) {
         const now = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`).catch(() => null);
-        if (now && now.data.object.sha === c.data.sha) return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+        if (now && now.data.object.sha === c.data.sha) {
+          noteHead(owner, repo, branch, c.data.sha);
+          return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
+        }
       }
       throw e;
     }
