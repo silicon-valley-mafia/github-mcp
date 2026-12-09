@@ -295,7 +295,9 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
   };
   try {
   for (let i = 0; i < attempts; i++) {
-    const ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`);
+    let ref;
+    try { ref = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`); }
+    catch (e) { throw await explainBranch404(gh, owner, repo, branch, e); }
     const head = await freshHead(gh, owner, repo, branch, ref.data.object.sha);
     if (expectedHead && head !== expectedHead) {
       if (planned) throw new Error(`stale plan: branch ${branch} moved to ${head} after the plan was made at ${planned.head}; nothing written - run dry_run again`);
@@ -436,6 +438,20 @@ export async function readRaw(gh, owner, repo, p, ref) {
 // GitHub's own blob sha for a file, from its folder listing (null if it can't be found).
 // GitHub's 404 says nothing about WHAT is missing: the repository, the branch/tag/commit, or the path (TODO #114, live
 // 2026-12-05: a misspelt branch gave "GitHub API 404: Not Found"). Only after a 404: ask, and name the missing part.
+// Every write (commit_files, append_text, patch_text, write_binary, ...) starts by reading the branch. Live 2026-12-09:
+// a misspelt branch or repository came back as the bare "GitHub API 404: Not Found" from all of them (copy_path already
+// said which part was missing). Name it, and say nothing was written.
+export async function explainBranch404(gh, owner, repo, branch, err) {
+  if (!err || err.status !== 404) return err;
+  let why = `branch ${branch} not found in ${owner}/${repo}`;
+  try {
+    const r = await gh("GET", `/repos/${owner}/${repo}`, undefined, { allow: [404] });
+    if (r.status === 404) why = `repository ${owner}/${repo} not found (or the token cannot see it)`;
+  } catch { return err; }
+  const hint = why.startsWith("branch") ? " (check the name with list_branches, or create it with update_ref create_if_missing)" : "";
+  return Object.assign(new Error(`${why}; nothing written${hint}`), { status: 404 });
+}
+
 export async function explain404(gh, owner, repo, ref, path, err) {
   if (!err || err.status !== 404) return err;
   try {
