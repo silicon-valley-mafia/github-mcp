@@ -105,6 +105,19 @@ test("big repo: grep_repo with path_prefix reads that folder only; skips binary 
   await assert.rejects(makeExtraTools({ gh: bigGh({ sizeKb: 900 * 1024 }) }).grep_repo({ owner: "me", repo: "big", pattern: "foo" }), /too large to search whole.*path_prefix/);
 });
 
+test("big repo: grep_repo path_prefix naming ONE file searches that file (was 'is a file, not a folder')", async () => {
+  const gh = bigGh();
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "docs/a.md" });
+  assert.equal(out.route, "folder files (big repository)");
+  assert.deepEqual([out.files_scanned, out.matches.map((m) => `${m.path}:${m.line}`)], [1, ["docs/a.md:1"]]);
+  assert.ok(!gh.calls.some((u) => u.includes(sha("docs/sub/run.sh"))), "only that one blob is read");
+  out = await t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "README.md" });
+  assert.deepEqual(out.matches.map((m) => m.path), ["README.md"], "a top-level file works too");
+  await assert.rejects(t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "README.md/x" }), /README\.md\/x is a file, not a folder/, "a file mid-path stays an error");
+  await assert.rejects(makeFolderTools({ gh: bigGh() }).tools.download_folder({ owner: "me", repo: "big", path: "README.md" }), /is a file, not a folder/, "download_folder unchanged");
+});
+
 test("big-repo helpers: thresholds sane, mapLimit keeps order and limits concurrency, truncated tree refused", async () => {
   assert.ok(BIG_REPO_BYTES >= 100 * 1024 * 1024 && TREE_ROUTE.files >= 1000);
   let live = 0, peak = 0;

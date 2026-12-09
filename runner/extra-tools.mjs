@@ -674,9 +674,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         const c = await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${encPath(ref)}`);
         const commit = c.data && c.data.sha;
         if (!commit) throw new Error(`ref ${ref} not found in ${a.owner}/${a.repo}`);
-        const list = (await folderTree(gh, a.owner, a.repo, commit, prefix))
+        const list = (await folderTree(gh, a.owner, a.repo, commit, prefix, { allowFile: true }))
           .filter((e) => e.mode !== "120000")
-          .map((e) => ({ ...e, rel: `${prefix}/${e.path}` }))
+          .map((e) => ({ ...e, rel: e.path ? `${prefix}/${e.path}` : prefix }))
           .filter((e) => !pathRe || pathRe.test(e.rel));
         const want = list.filter((e) => e.size <= maxFile);
         skippedLarge += list.length - want.length;
