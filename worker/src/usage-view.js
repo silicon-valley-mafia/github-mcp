@@ -43,7 +43,10 @@ export function usageView(d, names) {
   const errPct = pct(t.errors || 0, t.calls || 0);
   const tone = errPct >= 15 ? "bad" : errPct >= 5 ? "mid" : "good";
   const unit = (d.series && d.series.unit) || "day";
-  const period = unit === "hour" ? "today" : "in the last " + ((d.days || []).length + (d.missing || []).length) + " days";
+  const rg = d.range;
+  const period = rg
+    ? (rg.from === rg.to ? (rg.to === new Date().toISOString().slice(0, 10) ? "today" : "on " + rg.from) : "from " + rg.from + " to " + rg.to)
+    : unit === "hour" ? "today" : "in the last " + ((d.days || []).length + (d.missing || []).length) + " days";
 
   // ---- error kinds over all tools ----
   const kinds = {};
@@ -92,7 +95,7 @@ export function usageView(d, names) {
     pts.forEach((p, i) => {
       const x = L + i * step + (step - bw) / 2;
       const lab = unit === "hour" ? String(p.t).slice(11) + ":00" : String(p.t).slice(5);
-      g += "<g><title>" + esc((unit === "hour" ? p.t.slice(0, 10) + " " + lab + " UTC" : p.t) + ": " + p.calls + " calls, " + p.errors + " failed" + (p.internal_gh ? ", " + p.internal_gh + " background GitHub requests" : "")) + "</title>"
+      g += "<g><title>" + esc((unit === "hour" ? p.t.slice(0, 10) + " " + lab + " UTC" : unit === "week" ? "week of " + p.t : p.t) + ": " + p.calls + " calls, " + p.errors + " failed" + (p.internal_gh ? ", " + p.internal_gh + " background GitHub requests" : "")) + "</title>"
         + '<rect class="uv-ok" x="' + x.toFixed(1) + '" y="' + y(p.calls).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(p.errors) - y(p.calls)).toFixed(1) + '"/>'
         + (p.errors ? '<rect class="uv-bad" x="' + x.toFixed(1) + '" y="' + y(p.errors).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(0) - y(p.errors)).toFixed(1) + '"/>' : "")
         + '<rect class="uv-hit" x="' + (L + i * step).toFixed(1) + '" y="' + T + '" width="' + step.toFixed(1) + '" height="' + (H - T - B) + '"/></g>';

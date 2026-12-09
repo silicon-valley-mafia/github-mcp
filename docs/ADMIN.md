@@ -107,7 +107,11 @@ How much the server is used, and by what (Worker 0.28.0 / runner 0.54.0, #160). 
 rollup files the runner writes next to the audit log (`github-mcp-usage/<yyyy-mm>/<day>.json`, see USAGE_ROLLUP /
 USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
 
-1. Pick a range: **today (by hour)**, last 7, 14 or 31 days.
+1. Pick a period: **today (by hour)**, the last 7 / 14 / 31 / 90 / 365 days, **everything recorded** (from the first
+   day that has a rollup file), or **pick dates…** (two calendar boxes: from and/or to; an empty "from" = just that
+   day, an empty "to" = up to today). One period is at most 400 days (the page says when it was shortened). Periods
+   over 92 days are charted per week (Monday, UTC). Runner 0.58.0 / Worker 0.34.2; an older runner still answers
+   up to 31 days.
 2. Press **Load usage**. Nothing loads by itself: each day not read in the last 10 minutes (today: 1 minute) costs
    the runner one GitHub request on the audit-log token.
 3. **Download CSV (per tool)** saves the per-tool table of what is shown.
@@ -154,7 +158,8 @@ Messages:
   (missing tag, missing workflow, no wiki on the private sandbox, notifications that a fine-grained token / App may
   not read). Days before runner 0.54.1 have these mixed in as real calls. The **kinds** column tells the rest.
 
-API: `GET /admin/api/usage?days=N` (1-31, session cookie) returns the same data as JSON.
+API: `GET /admin/api/usage?days=N` (1-400), `?days=all` or `?from=YYYY-MM-DD&to=YYYY-MM-DD` (session cookie) returns the
+same data as JSON, with `range: {from, to, days, first_recorded, clamped}`.
 
 ## Connections
 

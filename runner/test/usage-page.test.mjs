@@ -53,7 +53,7 @@ test("summarise: one day gives an hourly series", () => {
   assert.deepEqual(v.series.points.map((p) => [p.t, p.calls, p.errors]), [["2026-12-07T10", 2, 0], ["2026-12-07T11", 1, 1]]);
 });
 
-test("reader: newest-first days, caches past days 10 min and today 60 s, bad / missing files are null, max 31 days", async () => {
+test("reader: newest-first days, caches past days 10 min and today 60 s, bad / missing files are null, max USAGE_RANGE_MAX (400) days", async () => {
   let t = Date.parse("2026-12-08T12:00:00Z");
   const asked = [];
   const r = makeUsageReader({ now: () => t, readDay: async (d) => { asked.push(d); return d === "2026-12-07" ? stringifyRollup(day1) : d === "2026-12-08" ? "not json" : null; } });
@@ -67,7 +67,7 @@ test("reader: newest-first days, caches past days 10 min and today 60 s, bad / m
   assert.deepEqual(asked.slice(2), ["2026-12-08"], "only today is re-read after 60 s");
   t += 600000; await r.days(2);
   assert.equal(asked.length, 5);
-  assert.equal((await r.days(500)).length, 31);
+  assert.equal((await r.days(500)).length, 400); // owner request 2026-12-09: no 31-day cap
   assert.equal((await r.days("x")).length, 1);
   const boom = makeUsageReader({ readDay: async () => { throw new Error("403"); } });
   assert.equal((await boom.days(1))[0].rollup, null);
@@ -133,7 +133,8 @@ test("makeServerUsageReader: off when the audit log or USAGE_ROLLUP is off; repo
   assert.ok(calls.includes(`/repos/o/logs/contents/github-mcp-usage/${today.slice(0, 7)}/${today}.json?ref=main`), "default branch looked up, path built");
   const f = makeServerUsageReader({ enabled: true }, { mode: "file", dir: "/nonexistent-dir-xyz" }, null, {});
   assert.equal((await f.days(1))[0].rollup, null, "file mode: missing file -> no data");
-  assert.ok(calls.every((p) => p === "/repos/o/logs" || p.startsWith("/repos/o/logs/contents/github-mcp-usage/")));
+  // only the log repo is read: its rollup files, and (2026-12-09) its git tree to list which days exist
+  assert.ok(calls.every((p) => p === "/repos/o/logs" || p.startsWith("/repos/o/logs/contents/github-mcp-usage/") || p.startsWith("/repos/o/logs/git/trees/")), calls.join(" "));
 });
 
 test("#162 step 2: oldLogRepos parses, drops invalid / duplicate / current, keeps at most 5", () => {

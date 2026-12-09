@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.34.1";
+export const VERSION = "0.34.2";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -819,13 +819,29 @@ export async function runnerLive(env) {
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
 }
 // #160 part 3: the usage rollups, served by the registered runner (it knows the log repo). Never wakes one.
-export async function runnerUsage(env, days, tests = false) {
+// Owner request 2026-12-09: no 31-day cap. period = { days: N | "all" } or { from, to } (YYYY-MM-DD); the runner
+// limits a period to USAGE_RANGE_MAX days and says so (range.clamped). A plain number is still accepted (old callers).
+export const USAGE_DAYS_LIMIT = 400;
+export function usageQuery(period) {
+  const p = period && typeof period === "object" ? period : { days: period };
+  const day = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "");
+  if (p.from !== undefined || p.to !== undefined) {
+    const f = day(p.from), t = day(p.to);
+    if ((p.from && !f) || (p.to && !t) || (!f && !t)) return { error: "from / to must be dates like 2026-12-01" };
+    return { q: (f ? `from=${f}` : "") + (f && t ? "&" : "") + (t ? `to=${t}` : "") };
+  }
+  if (String(p.days).toLowerCase() === "all") return { q: "days=all" };
+  return { q: `days=${Math.min(USAGE_DAYS_LIMIT, Math.max(1, Math.round(Number(p.days)) || 1))}` };
+}
+export async function runnerUsage(env, period, tests = false) {
+  const uq = usageQuery(period);
+  if (uq.error) return { error: uq.error };
   const runner = await getRunner(env);
   if (!runner) return { error: "runner asleep: the usage page reads through the runner (call wake_runner or wait for the next call)" };
   try {
-    const n = Math.min(31, Math.max(1, Math.round(Number(days)) || 1));
-    const r = await runnerFetch(env, runner, `/usage?days=${n}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
+    const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
     if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
+    if (r.status === 400) { const b = await r.json().catch(() => ({})); return { error: String(b.error || "bad period").slice(0, 200) }; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }
     return await r.json();
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
