@@ -1158,7 +1158,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
         let e = e0;
-        if (explainNotFound && /^GitHub API 404\b/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
+        // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
+        if (explainNotFound && /^GitHub API (404\b|422: No commit found)/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
       }
     }

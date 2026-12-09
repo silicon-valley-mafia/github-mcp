@@ -24,7 +24,7 @@ function isUtf8Text(buf) {
 }
 function checkSha(s, what) {
   const v = String(s || "").toLowerCase();
-  if (!SHA_RE.test(v)) throw new Error(`${what} must be a full 40-character sha`);
+  if (!SHA_RE.test(v)) throw new Error(`${what} must be a full 40-character sha (hexadecimal: 0-9, a-f)`);
   return v;
 }
 function checkBranch(b) {

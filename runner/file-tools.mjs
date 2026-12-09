@@ -248,7 +248,7 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       let buf, label;
       if (a.blob_sha) {
         const sha = String(a.blob_sha).toLowerCase();
-        if (!SHA_RE.test(sha)) throw new Error("blob_sha must be a full 40-character sha");
+        if (!SHA_RE.test(sha)) throw new Error("blob_sha must be a full 40-character sha (hexadecimal: 0-9, a-f)");
         buf = await rawBlob(gh, a.owner, a.repo, sha);
         label = { blob_sha: sha };
       } else {
