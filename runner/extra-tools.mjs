@@ -235,7 +235,7 @@ export const EXTRA_TOOLS = [
     inputSchema: S({
       owner: OWNER, repo: REPO, pattern: str("Text (or regex) to find"), ref: str("Branch, tag or commit (default: default branch)"),
       regex: bool("Treat pattern as a regular expression"), ignore_case: bool("Case-insensitive"),
-      path_prefix: str("Only files under this folder"), path_regex: str("Only paths matching this regex, e.g. \\.v$"),
+      path_prefix: str("Only files under this folder (a single file path works too)"), path_regex: str("Only paths matching this regex, e.g. \\.v$"),
       context: num("Lines of context around each match (0-3, default 0)"),
       max_matches: num("Stop after this many matches (default 200, max 2000)"),
       max_file_bytes: num("Skip files bigger than this (default 2000000)"),
@@ -641,9 +641,13 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         }
         return true;
       };
+      let underPrefix = 0;
+      // A path_prefix that matched no file at all is almost always a typo or a wrong ref; say so instead of a bare 0.
+      const prefixNote = () => (prefix && underPrefix === 0
+        ? { note: `no files under path_prefix "${prefix}" at ${ref} - check the path (list_files shows what is there)` } : {});
       const result = (extra) => ({
         ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
-        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...extra, matches,
+        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...prefixNote(), ...extra, matches,
       });
       // Big repository + a folder: read just that folder's files (big-repo.mjs) instead of the whole archive.
       if (prefix && info.bytes > BIG_REPO_BYTES) {
@@ -679,7 +683,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const tar = zlib.gunzipSync(tgz, { maxOutputLength: MAX_UNPACKED });
       for (const f of untar(tar)) {
         const rel = f.path.split("/").slice(1).join("/");
-        if (!rel || (prefix && !rel.startsWith(prefix + "/"))) continue;
+        // path_prefix is a folder or one file: before, a file path matched nothing (it only took "prefix/...")
+        if (!rel || (prefix && rel !== prefix && !rel.startsWith(prefix + "/"))) continue;
+        if (prefix) underPrefix++;
         if (pathRe && !pathRe.test(rel)) continue;
         if (!scanFile(rel, f.data)) break;
       }
