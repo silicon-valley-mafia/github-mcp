@@ -60,7 +60,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing/i;
+const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing|session events service rejected|projectsV2\/\d+\/items\/\d+: 404|scanning is (not enabled|disabled)|Dependabot alerts are disabled/i;
 const RATE_RE = /secondary rate limit|submitted too quickly|API rate limit exceeded|abuse detection|RATE_LIMITED:/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
@@ -511,6 +511,8 @@ async function main() {
   await t("pull_request_read get_check_runs", async () => { await call("pull_request_read", { method: "get_check_runs", owner: O, repo: R, pullNumber: pr }); }, { soft: true, label: "pull_request_read get_check_runs" });
   await t("pull_request_read", async () => { const m = ["get", "get_files", "get_diff", "get_status", "get_commits", "get_reviews", "get_comments", "get_review_comments"]; const bad = []; for (const x of m) { let err = null; for (let i = 0; i < 2; i++) { try { await call("pull_request_read", { method: x, owner: O, repo: R, pullNumber: pr }); err = null; break; } catch (e) { err = e; await sleep(3000); } } if (err) bad.push(`${x}: ${err.message.slice(0, 160)}`); /* #125: one retry - a fresh PR's files can briefly fail */ } ok(!bad.length, bad.join("; ")); return `${m.length} methods`; });
   await t("update_pull_request", async () => { await call("update_pull_request", { owner: O, repo: R, pullNumber: pr, title: `e2e ${RUN} (edited)` }); });
+  // #159 batch 3: asks Copilot to review the throwaway test PR (harmless there); LIMITED without Copilot on the account.
+  await t("request_copilot_review", async () => { await call("request_copilot_review", { owner: O, repo: R, pullNumber: pr }); }, { soft: true });
   await t("list_pull_requests", async () => { await call("list_pull_requests", { owner: O, repo: R, state: "open" }); });
   await t("search_pull_requests", async () => { await call("search_pull_requests", { query: `e2e ${RUN}`, owner: O, repo: R }); }, { soft: true });
   await t("pull_request_review_write", async () => {
@@ -594,6 +596,7 @@ async function main() {
   });
   await t("list_repository_security_advisories", async () => { await call("list_repository_security_advisories", { owner: O, repo: R }); }, { soft: true });
   await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { soft: true, label: "star_repository + unstar_repository" }); // 403 = PAT lacks the account permission "Starring"
+  let logJob;
   await t("get_job_logs", async () => {
     // Ask for completed runs: right after a runner restart the newest runs are all still in progress.
     const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 5, workflow_runs_filter: { status: "completed" } });
@@ -602,6 +605,7 @@ async function main() {
     const jobs = await call("actions_list", { method: "list_workflow_jobs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", resource_id: String(done.id) });
     const job = (jobs.jobs?.jobs || jobs.jobs || [])[0];
     ok(job, "no job");
+    logJob = job.id;
     await call("get_job_logs", { owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", job_id: job.id, return_content: false });
   });
   await t("actions_run_trigger", async () => { try { await call("actions_run_trigger", { method: "run_workflow", owner: O, repo: R, workflow_id: "no-such.yml", ref: "main" }); } catch (e) { ok(/404|not found/i.test(e.message), e.message); return "404 for a missing workflow (expected; nothing ran)"; } });
@@ -656,6 +660,35 @@ async function main() {
     return `discussion #${num}: get, comments, add/update/delete`;
   }, { soft: true, label: "discussion tools" });
 
+  // ---- #159 batch 3 (2026-12-09). Live probes 08:30 UTC with ids that do not exist, so nothing can change:
+  // automation / Copilot reads 400 ("Personal Access Tokens are not supported"), session events "rejected",
+  // alert updates 403/404 (Dependabot / code / secret scanning off in the sandbox), projects_write 404 (no project
+  // 999999), update_gist 404 (no such gist), repo watch 403 (PAT has no Watching permission). get_gist reads
+  // octocat's public hello-world gist; search_job_log reads the job get_job_logs found; github = the gateway tool.
+  const own = process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp";
+  await t("search_job_log", async () => {
+    ok(logJob, "no job from the get_job_logs test");
+    const r = await call("search_job_log", { owner: O, repo: own, job_id: logJob, pattern: ".", context: 0, max_matches: 1 });
+    ok(r.log_lines_total > 0 && r.matches === 1, JSON.stringify(r).slice(0, 160));
+    return `${r.log_lines_total} log lines`;
+  });
+  await t("github", async () => { const r = await call("github", { find: "gist", limit: 3 }); ok(JSON.stringify(r).includes("gist"), JSON.stringify(r).slice(0, 160)); return "find: gist"; });
+  await t("get_gist", async () => { const g = await call("get_gist", { gist_id: "6cad326836d38bd3a7ae" }); ok(g.id === "6cad326836d38bd3a7ae", JSON.stringify(g).slice(0, 160)); return "octocat public gist"; });
+  const expect404 = async (name, args) => { try { await call(name, args); } catch (e) { ok(/404/.test(e.message), e.message); return "404 for a missing id (expected; nothing changed)"; } throw new Error("call on a missing id succeeded"); };
+  await t("update_gist", () => expect404("update_gist", { gist_id: "0000000000000000000000000000e2e0", filename: "x.txt", content: "x" }));
+  for (const [name, args] of [
+    ["get_automation", { owner: O, repo: R, automation_id: "e2e-none" }],
+    ["get_automation_group", { owner: O, repo: R, group_id: "e2e-none" }],
+    ["get_automation_revision", { owner: O, repo: R, automation_id: "e2e-none", revision_id: "e2e-none" }],
+    ["list_automation_revisions", { owner: O, repo: R, automation_id: "e2e-none", perPage: 1 }],
+    ["get_copilot_session_events", { session_id: "00000000-0000-0000-0000-000000000000", page_size: 1 }],
+    ["update_dependabot_alert", { owner: O, repo: R, alertNumber: 999999, state: "open" }],
+    ["update_code_scanning_alert", { owner: O, repo: R, alertNumber: 999999, state: "open" }],
+    ["update_secret_scanning_alert", { owner: O, repo: R, alertNumber: 999999, state: "open" }],
+    ["projects_write", { method: "delete_project_item", owner: O, owner_type: "user", project_number: 999999, item_id: 1 }],
+    ["manage_repository_notification_subscription", { owner: O, repo: R, action: "watch" }],
+  ]) await t(name, async () => { await call(name, args); }, { soft: true });
+
   // ---------------- clean-up (issues closed, label deleted, test branch deleted) ----------------
   const cleanup = [];
   for (const n of [i1, i2].filter(Boolean)) { try { await call("issue_write", { method: "update", owner: O, repo: R, issue_number: n, state: "closed" }); cleanup.push(`closed #${n}`); } catch (e) { cleanup.push(`close #${n} failed`); } }
@@ -675,12 +708,20 @@ async function main() {
   // ---------------- report ----------------
   const tested = new Set(Object.values(results).flatMap((r) => [r.tool, ...String(r.tool).split(/\s*\+\s*/)]));
   for (const c of callLog) tested.add(c.tool);
-  const untested = all.filter((n) => !tested.has(n));
+  // #159 batch 3: tools this matrix leaves out ON PURPOSE, with the reason (shown separately from real gaps).
+  const ON_PURPOSE = {
+    ...Object.fromEntries(["git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer"].map((n) => [n, "e2e-git"])),
+    gh_run: "e2e-gh",
+    ...Object.fromEntries(["create_automation", "update_automation", "delete_automation", "run_automation", "create_automation_group", "add_automation_to_group", "remove_automation_from_group", "assign_copilot_to_issue", "assign_copilot_to_issue_with_intent"].map((n) => [n, "Copilot write: needs a Copilot user token, would start real automations / agent sessions"])),
+    ...Object.fromEntries(["dismiss_notification", "mark_all_notifications_read", "manage_notification_subscription"].map((n) => [n, "changes the owner's real notification inbox"])),
+  };
+  const untested = all.filter((n) => !tested.has(n) && !ON_PURPOSE[n]);
+  const onPurpose = all.filter((n) => !tested.has(n) && ON_PURPOSE[n]).map((n) => `${n} (${ON_PURPOSE[n]})`);
   const counts = {};
   for (const r of Object.values(results)) counts[r.status] = (counts[r.status] || 0) + 1;
   const out = {
     ...meta, total_seconds: Math.round((Date.now() - t0) / 1000), counts,
-    tools_called: [...tested].filter((n) => all.includes(n)).length, untested_count: untested.length, untested,
+    tools_called: [...tested].filter((n) => all.includes(n)).length, untested_count: untested.length, untested, not_called_on_purpose: onPurpose,
     biggest_results: [...callLog].sort((a, b) => b.bytes - a.bytes).slice(0, 5), cleanup, results,
   };
   fs.mkdirSync("e2e", { recursive: true });
@@ -689,7 +730,8 @@ async function main() {
     `Tools listed: ${all.length} · called: ${out.tools_called} · ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ")} · ${out.total_seconds} s`, "",
     "| test | status | ms | note |", "|---|---|---|---|",
     ...Object.entries(results).map(([k, r]) => `| ${k} | ${r.status} | ${r.ms} | ${(r.note || "").replace(/\|/g, "/")} |`), "",
-    `Not called (${untested.length}): ${untested.join(", ") || "none"}`, "", `Clean-up: ${cleanup.join(", ")}`];
+    `Not called (${untested.length}): ${untested.join(", ") || "none"}`, "",
+    `Not called on purpose (${onPurpose.length}): ${onPurpose.join(", ") || "none"}`, "", `Clean-up: ${cleanup.join(", ")}`];
   fs.writeFileSync("e2e/tools-result.md", md.join("\n") + "\n");
   console.log(md.join("\n"));
   if (counts.RATE) console.log(`::warning::${counts.RATE} test(s) hit GitHub throttling (RATE); re-run later to cover them.`);
