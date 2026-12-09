@@ -46,6 +46,11 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["unknown tool \"list_comits\"; did you mean list_commits? (github {find: \"words\"} searches every tool)", "bad_args"],
     ["lines start at 5000 but the file has 65 line(s)", "bad_args"],
     ["start a new upload with seq 0 and no upload_id", "bad_args"],
+    ["length -5: give 0 or more bytes (to read the end of a file use a negative offset, e.g. offset -2000)", "bad_args"],
+    ["unknown action", "bad_args"],
+    ["create needs a title", "bad_args"],
+    ["search needs a query", "bad_args"],
+    ["Copilot write: needs a Copilot user token", "other"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);

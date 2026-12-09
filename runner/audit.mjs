@@ -65,7 +65,8 @@ export const ERR_KINDS = [
   ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
   ["not_found", /not found|\b404\b|does not exist|no such/i],
   // + 2026-12-09 bug hunt: unknown tool names, lines past the end of a file, an upload piece without upload_id were "other".
-  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0/i],
+  // + 2026-12-10: "length -5: give 0 or more bytes", "unknown action", "create needs a title" were "other" too.
+  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
 ];
