@@ -128,7 +128,7 @@ export const PRESETS_MAX = 30;
 // toolsets / read-only mode, Copilot cloud agent, Claude Code GitHub Action). Each sets every permission field except
 // repos, listing and calls/min, so applying one gives a known state. PRESET_NOTES says what each allows.
 export const BUILTIN_PRESETS = {
-  "Reviewer (read-only)": {
+  "Risk 1: Reviewer (read-only)": {
     "write_branches": [],
     "deny_paths": [],
     "workflow_writes": "off",
@@ -139,7 +139,7 @@ export const BUILTIN_PRESETS = {
     "deny_tools": [],
     "tier": "read-only"
   },
-  "Commenter (issues and PR comments, no code)": {
+  "Risk 2: Commenter (issues and PR comments, no code)": {
     "write_branches": [
       "~no-branch-writes"
     ],
@@ -163,7 +163,7 @@ export const BUILTIN_PRESETS = {
     ],
     "tier": "read-write"
   },
-  "Branch writer (agent/* only)": {
+  "Risk 3: Branch writer (agent/* only)": {
     "write_branches": [
       "agent/*"
     ],
@@ -178,7 +178,7 @@ export const BUILTIN_PRESETS = {
     "deny_tools": [],
     "tier": "read-write"
   },
-  "Maintainer (any branch, no deleting)": {
+  "Risk 4: Maintainer (any branch, no deleting)": {
     "write_branches": [],
     "deny_paths": [
       ".github/workflows/**"
@@ -191,7 +191,7 @@ export const BUILTIN_PRESETS = {
     "deny_tools": [],
     "tier": "read-write"
   },
-  "Full access": {
+  "Risk 5: Full access": {
     "write_branches": [],
     "deny_paths": [],
     "workflow_writes": "off",
@@ -201,6 +201,30 @@ export const BUILTIN_PRESETS = {
     "allow_tools": [],
     "deny_tools": [],
     "tier": "full"
+  },
+  // Owner request 2026-12-09: a ChatGPT / Claude chat connection that can write like the bridge does, but with this
+  // server's missing second confirmation in mind: no deletes, merges, workflow files, raw API writes, gh or Actions
+  // triggers, and only the main token / reserve app (no other accounts' tokens).
+  "AI chat with writes (ChatGPT / Claude, no deletes)": {
+    "write_branches": [],
+    "deny_paths": [
+      ".github/workflows/**"
+    ],
+    "workflow_writes": "off",
+    "api_rules": [
+      "GET *"
+    ],
+    "extra_tokens": "none",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [
+      "gh_run",
+      "actions_run_trigger",
+      "actions_cleanup",
+      "update_repository",
+      "*automation*"
+    ],
+    "tier": "read-write"
   },
   "Like ChatGPT's GitHub app (read code)": {
     "write_branches": [],
@@ -353,11 +377,12 @@ export const BUILTIN_PRESETS = {
   }
 };
 export const PRESET_NOTES = {
-  "Reviewer (read-only)": "Risk 1 of 5. Reads only; no extra tokens. Same reach as GitHub's own MCP server in read-only mode.",
-  "Commenter (issues and PR comments, no code)": "Risk 2 of 5. Can open and comment on issues and pull requests, but cannot change any file or branch, merge, or make raw API writes.",
-  "Branch writer (agent/* only)": "Risk 3 of 5. Writes only to agent/* branches, never to .github/; cannot merge (merging writes the base branch).",
-  "Maintainer (any branch, no deleting)": "Risk 4 of 5. Writes to any branch including main, opens PRs; no deletes, merges or other destructive actions; workflow files protected.",
-  "Full access": "Risk 5 of 5. Everything, including deleting files, branches and repositories and merging. Workflow files stay off (separate switch).",
+  "Risk 1: Reviewer (read-only)": "Risk 1 of 5. Reads only; no extra tokens. Same reach as GitHub's own MCP server in read-only mode.",
+  "Risk 2: Commenter (issues and PR comments, no code)": "Risk 2 of 5. Can open and comment on issues and pull requests, but cannot change any file or branch, merge, or make raw API writes.",
+  "Risk 3: Branch writer (agent/* only)": "Risk 3 of 5. Writes only to agent/* branches, never to .github/; cannot merge (merging writes the base branch).",
+  "Risk 4: Maintainer (any branch, no deleting)": "Risk 4 of 5. Writes to any branch including main, opens PRs; no deletes, merges or other destructive actions; workflow files protected.",
+  "Risk 5: Full access": "Risk 5 of 5. Everything, including deleting files, branches and repositories and merging. Workflow files stay off (separate switch).",
+  "AI chat with writes (ChatGPT / Claude, no deletes)": "Between risk 3 and 4. For a chat app (ChatGPT, Claude) that should write like this bridge: files, branches (main too), issues, pull requests and comments. No deleting, merging, workflow files, raw API writes, gh, Actions triggers or other accounts' tokens. This server does not ask before a write; whether the chat app asks depends on the app.",
   "Like ChatGPT's GitHub app (read code)": "Like OpenAI's GitHub app in ChatGPT: reads code, READMEs and docs; never writes (writing is Codex's job there).",
   "Like Claude's GitHub integration (file contents only)": "Like Claude.ai's GitHub integration: file names and contents only - no commits, issues or pull requests.",
   "Like GitHub MCP server, read-only mode": "Like github-mcp-server with its default toolsets (context, repos, issues, pull_requests, users) and --read-only.",

@@ -321,7 +321,7 @@ test("presets: applyPreset overlays only permission fields; built-ins are valid"
   assert.deepEqual(Object.keys(applyPreset({}, all)).sort(), [...PRESET_FIELDS].sort());
   assert.deepEqual(Object.keys(presetFields(all)).sort(), [...PRESET_FIELDS].sort());
   for (const [n, f] of Object.entries(BUILTIN_PRESETS)) for (const k of Object.keys(f)) assert.ok(PRESET_FIELDS.includes(k), n + " " + k);
-  assert.equal(riskyChanges({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, applyPreset({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, BUILTIN_PRESETS["Full access"]), ["read-only", "read-write", "full"]).length >= 1, true, "Full preset triggers the big warning");
+  assert.equal(riskyChanges({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, applyPreset({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, BUILTIN_PRESETS["Risk 5: Full access"]), ["read-only", "read-write", "full"]).length >= 1, true, "Full preset triggers the big warning");
 });
 
 test("presets API: save / replace / delete, kept with the profiles across admin OFF/ON, validated, logged", async () => {
@@ -330,7 +330,8 @@ test("presets API: save / replace / delete, kept with the profiles across admin 
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "x", fields: {} } })).r.status, 401, "needs a session");
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "", fields: {} }, cookie })).r.status, 400);
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "a<b", fields: {} }, cookie })).r.status, 400);
-  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "Full access", fields: {} }, cookie })).r.status, 400, "built-in name");
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "Risk 5: Full access", fields: {} }, cookie })).r.status, 400, "built-in name");
+  assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "AI chat with writes (ChatGPT / Claude, no deletes)", fields: {} }, cookie })).r.status, 400, "built-in name (AI chat)");
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "p", fields: { tier: "god" } }, cookie })).r.status, 400);
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "p", fields: { workflow_writes: 7 } }, cookie })).r.status, 400);
   let { r, d } = await call(env, "/admin/api/presets", { body: { action: "save", name: "TDrive project", fields: { tier: "read-write", repos: "me/TDrive, me/TDrive-docs", write_branches: ["agent/*"], label: "dropped", enabled: false, expires_at: "2030-01-01T00:00:00Z" } }, cookie });

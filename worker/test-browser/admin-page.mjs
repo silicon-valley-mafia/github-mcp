@@ -161,7 +161,9 @@ try {
   step("Test a call: full may delete_file", await until(async () => /ALLOWED/.test(await P("[data-tres]").innerText())), await P("[data-tres]").innerText());
 
   // Preset -> read-only, unsaved values in the tester, then Save (narrowing: no question).
-  await P("[data-p]").selectOption("b:Reviewer (read-only)");
+  await P("[data-p]").selectOption("b:Risk 1: Reviewer (read-only)");
+  step("preset list is grouped (risk ladder first)", (await P("[data-p] optgroup").first().getAttribute("label") || "").startsWith("Risk ladder"));
+  step("presets table on the main page lists the ladder", /Risk 1: Reviewer/.test(await page.locator("#pstab").innerText()));
   step("preset note shows the risk level", /Risk 1 of 5/.test(await P("[data-pnote]").innerText()), await P("[data-pnote]").innerText());
   await P('[data-a="preset"]').click();
   step("preset fills tier read-only", (await P('[data-k="tier"]').inputValue()) === "read-only");

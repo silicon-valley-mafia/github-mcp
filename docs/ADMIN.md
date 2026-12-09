@@ -229,14 +229,18 @@ workflow edits, deletes and admin calls stay off unless you need them.
 - **Built-in (Worker 0.25.0):** a risk ladder (1 = safest) plus presets that mirror well-known GitHub connectors.
   Each sets every permission field except repos, listing and calls/min, so applying one gives a known state; none
   turns workflow-file writes on (that stays a separate switch). Choosing one shows its note under the list.
+  Since Worker 0.31.0 the ladder names start with their risk number (`Risk 1: ...` to `Risk 5: ...`), the side-panel
+  list is grouped (*Risk ladder*, *For AI chats*, *Like other GitHub connectors*, *your presets*), and a **Presets**
+  table under *Connections* on the main page lists every built-in preset with what it allows.
 
   | Preset | Risk | Reads | Issues / PR comments | Writes files | Merges, deletes |
   |---|---|---|---|---|---|
-  | Reviewer (read-only) | 1 | yes | no | no | no |
-  | Commenter (issues and PR comments, no code) | 2 | yes | yes, also opens PRs | no (no branch writes **and** every path protected, two guards) | no |
-  | Branch writer (agent/* only) | 3 | yes | yes | only `agent/*`, never `.github/` | no |
-  | Maintainer (any branch, no deleting) | 4 | yes | yes | any branch incl. main; workflow files protected | no |
-  | Full access | 5 | yes | yes | yes | yes (big red warning) |
+  | Risk 1: Reviewer (read-only) | 1 | yes | no | no | no |
+  | Risk 2: Commenter (issues and PR comments, no code) | 2 | yes | yes, also opens PRs | no (no branch writes **and** every path protected, two guards) | no |
+  | Risk 3: Branch writer (agent/* only) | 3 | yes | yes | only `agent/*`, never `.github/` | no |
+  | AI chat with writes (ChatGPT / Claude, no deletes) | 3-4 | yes | yes | any branch incl. main; workflow files protected | no; also no raw API writes, `gh`, Actions triggers, other accounts' tokens |
+  | Risk 4: Maintainer (any branch, no deleting) | 4 | yes | yes | any branch incl. main; workflow files protected | no |
+  | Risk 5: Full access | 5 | yes | yes | yes | yes (big red warning) |
   | Like ChatGPT's GitHub app (read code) | - | repo + search reads; raw API `GET` only | no | no | no |
   | Like Claude's GitHub integration (file contents only) | - | file names and contents only | no | no | no |
   | Like GitHub MCP server, read-only mode | - | its default toolsets (context, repos, issues, pull_requests, users) | no | no | no |
@@ -420,7 +424,8 @@ settings, timer, login mode, hand-overs, emergency stop / resume. The list start
 
 | Task | Steps |
 |---|---|
-| Let a new agent write to one repo | 1. Give it a key: add it to `MCP_KEY` and redeploy. 2. Its line appears as read-only; click it. 3. Preset *Branch writer* → Apply, then repos `me/that-repo` (or apply your project preset). 4. Save, then confirm. |
+| Let ChatGPT (or Claude.ai) write | 1. Open the admin page, click the line *OAuth: ChatGPT* (or *OAuth: Claude*). 2. Preset list → *For AI chats* → *AI chat with writes (ChatGPT / Claude, no deletes)* → Apply. 3. Optional: repos `me/that-repo` to keep it to some repositories, write branches `chatgpt/*` to keep it off main. 4. Save; the widening warning asks you to confirm. The next ChatGPT call can write. To undo: *Earlier versions* → Load → Save, or preset *Risk 1: Reviewer*. |
+| Let a new agent write to one repo | 1. Give it a key: add it to `MCP_KEY` and redeploy. 2. Its line appears as read-only; click it. 3. Preset *Risk 3: Branch writer* → Apply, then repos `me/that-repo` (or apply your project preset). 4. Save, then confirm. |
 | Make a project preset | Open any connection, set tier / repos / branches for the project, type a name (e.g. `TDrive project`) → **Save these settings as a preset**. Next time: open a connection → choose it → Apply → Save. |
 | Approve a chat app (OAuth) | 1. Set `OAUTH=on`. 2. Sign in from the app and approve with the master password. 3. Its row appears; set tier and repos. 4. Save. |
 | An app reconnected and lost its permissions | Its new row shows **Reconnected?** → **Restore these permissions**. |

@@ -54,7 +54,7 @@ test("page: field, preset notes, risk-ladder + connector presets in the state", 
   const cookie = await loggedIn(env);
   const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
   assert.ok(st.builtin_presets["Like Copilot cloud agent (copilot/* branch, no merge)"]);
-  assert.match(st.preset_notes["Reviewer (read-only)"], /^Risk 1 of 5/);
+  assert.match(st.preset_notes["Risk 1: Reviewer (read-only)"], /^Risk 1 of 5/);
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
   assert.doesNotThrow(() => new Function(js));
