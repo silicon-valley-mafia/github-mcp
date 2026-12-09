@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { rollupOf, stringifyRollup, summarise, percentileLabel, makeUsageReader, withUsage, MS_BUCKETS, rollupUpdater, addRateSamples, emptyRollup } from "../usage-rollup.mjs";
 import { makeAuditLog } from "../audit.mjs";
-import { makeServerUsageReader } from "../server.mjs";
+import { makeServerUsageReader, oldLogRepos } from "../server.mjs";
 
 const ev = (at, tool, extra = {}) => ({ at, tool, conn: "c1", decision: "allow", outcome: "ok", effect: "read", ...extra });
 const day1 = rollupOf("2026-12-07", [
@@ -134,6 +134,36 @@ test("makeServerUsageReader: off when the audit log or USAGE_ROLLUP is off; repo
   const f = makeServerUsageReader({ enabled: true }, { mode: "file", dir: "/nonexistent-dir-xyz" }, null, {});
   assert.equal((await f.days(1))[0].rollup, null, "file mode: missing file -> no data");
   assert.ok(calls.every((p) => p === "/repos/o/logs" || p.startsWith("/repos/o/logs/contents/github-mcp-usage/")));
+});
+
+test("#162 step 2: oldLogRepos parses, drops invalid / duplicate / current, keeps at most 5", () => {
+  assert.deepEqual(oldLogRepos({}), []);
+  assert.deepEqual(oldLogRepos({ AUDIT_LOG_REPOS_OLD: "o/logs, o/logs-1  o/LOGS-1,bad name,o/x/y" }, "o/logs"), ["o/logs-1"]);
+  assert.equal(oldLogRepos({ AUDIT_LOG_REPOS_OLD: "o/a o/b o/c o/d o/e o/f o/g" }).length, 5);
+});
+
+test("#162 step 2: a day missing in the current log repo is read from the old repos in order; unreadable old repo = no data", async () => {
+  const calls = [];
+  const gh = async (m, p) => {
+    calls.push(p);
+    if (/^\/repos\/o\/[a-z0-9-]+$/.test(p)) {
+      if (p === "/repos/o/gone") { const e = new Error("forbidden"); e.status = 403; throw e; }
+      return { data: { default_branch: p === "/repos/o/old2" ? "trunk" : "main" } };
+    }
+    if (p.startsWith("/repos/o/old2/contents/") && p.includes("2026-12-07.json?ref=trunk")) return Buffer.from(stringifyRollup(day1));
+    const e = new Error("nf"); e.status = 404; throw e;
+  };
+  const r = makeServerUsageReader({ enabled: true }, { mode: "repo" }, gh, { AUDIT_LOG_REPO: "o/logs", AUDIT_LOG_REPOS_OLD: "o/gone, o/old1, o/old2" });
+  const now = Date.parse("2026-12-07T12:00:00Z");
+  const real = Date.now; Date.now = () => now;
+  try {
+    const got = await r.days(1);
+    assert.ok(got.some((d) => d.rollup), "the day came from o/old2 (its own default branch)");
+  } finally { Date.now = real; }
+  const i = (p) => calls.findIndex((c) => c.startsWith(p));
+  assert.ok(i("/repos/o/logs/contents/") >= 0 && i("/repos/o/logs/contents/") < i("/repos/o/old1/contents/"), "current repo first");
+  assert.ok(i("/repos/o/old1/contents/") < i("/repos/o/old2/contents/"), "old repos in the given order");
+  assert.equal(calls.filter((c) => c.startsWith("/repos/o/gone/contents/")).length, 0, "unreadable repo skipped, no content read");
 });
 
 test("#160 2b: rate samples keep the lowest per hour + source, merge across flushes, summarise -> rate_low", () => {

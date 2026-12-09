@@ -164,6 +164,8 @@ jobs:
           USAGE_DIR: ${{ vars.USAGE_DIR }}
           # #172 (b): copy this runner's finished job logs to this repo (unset = off).
           LOG_KEEP_REPO: ${{ vars.LOG_KEEP_REPO }}
+          # #162 step 2: after a log repo rollover, the old audit repo(s), read-only, for the admin Usage page.
+          AUDIT_LOG_REPOS_OLD: ${{ vars.AUDIT_LOG_REPOS_OLD }}
           LOG_KEEP_EVERY_MIN: ${{ vars.LOG_KEEP_EVERY_MIN }}
           LOG_KEEP_RECENT: ${{ vars.LOG_KEEP_RECENT }}
           # #162: size watch on the log repos (empty = defaults 800 / 1000 MB, every 360 min; STORAGE_WATCH=off disables).
