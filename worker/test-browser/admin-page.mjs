@@ -324,7 +324,7 @@ try {
   await page.locator("#uout").screenshot({ path: `${SHOTS}/08-usage-desktop.png` });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
-  const wide = await page.evaluate(() => { const e = document.getElementById("uout"); return [e.scrollWidth, e.clientWidth, document.documentElement.scrollWidth, window.innerWidth]; });
+  const wide = await page.evaluate(() => { const e = document.getElementById("uout"); let w = null; for (const x of e.querySelectorAll("*")) { const r = x.getBoundingClientRect(); if (r.width && (!w || r.right > w.r)) w = { r: Math.round(r.right), d: x.tagName.toLowerCase() + "." + String(x.getAttribute("class") || "").replace(/ /g, ".") }; } return [e.scrollWidth, e.clientWidth, document.documentElement.scrollWidth, window.innerWidth, w ? "widest: " + w.d + " right=" + w.r : ""]; });
   step("usage fits a phone (no sideways scrolling)", wide[0] <= wide[1] + 1 && wide[2] <= wide[3] + 1, wide.join(" "));
   await page.locator("#uout").screenshot({ path: `${SHOTS}/09-usage-phone.png` });
   await page.setViewportSize({ width: 1400, height: 900 });
