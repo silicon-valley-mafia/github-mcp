@@ -96,6 +96,18 @@ test("search: own scope kept and checked, is:pr = one issue search, limit, kinds
   await assert.rejects(t.search({ query: " " }), /non-empty/);
   await assert.rejects(t.search({ query: "x".repeat(257) }), /256/);
   await assert.rejects(t.search({ query: "x", kinds: ["wiki"] }), /kinds/);
+  // repo:<missing>: GitHub 422s; the reply names the repository (one look-up), not "Validation Failed"
+  const gone = rig((m, url) => {
+    if (url === `/repos/${O}/nope`) throw err(404, "Not Found");
+    if (url.startsWith("/search/code")) return { data: { items: [] } };
+    throw err(422, "Validation Failed");
+  });
+  await assert.rejects(gone.search({ query: `x repo:${O}/nope` }), /repository zq-owner-7731\/nope \(in repo:\) not found, or this token cannot see it/);
+  assert.equal(gone.calls.filter((c) => c.url === `/repos/${O}/nope`).length, 1);
+  // the repository exists: the 422 stays a per-kind error, no internal mark leaks
+  const here = rig((m, url) => { if (url === `/repos/${O}/r1`) return { data: {} }; if (url.startsWith("/search/code")) throw err(422, "Validation Failed"); return { data: { items: [] } }; });
+  const ok = await here.search({ query: `x repo:${O}/r1`, kinds: ["repos", "code"] });
+  assert.deepEqual(Object.keys(ok.errors), ["code"]);
   const all = rig(() => { throw err(503, "down"); });
   await assert.rejects(all.search({ query: "x" }), /search failed: repos: GitHub API 503/);
 });

@@ -79,12 +79,20 @@ const notExist = (owner, repo) => new Error(`${owner}/${repo} has no wiki yet (o
   "(update_repository has_wiki:true), and on GitHub Free only public repositories have wikis.");
 
 // git = a git-sessions instance whose remoteUrl points at <repo>.wiki.git; root = its session folder.
-export function makeWikiTools({ git, root }) {
+export function makeWikiTools({ git, root, gh = null }) {
   const st = { calls: 0, reads: 0, writes: 0, write_retries: 0 };
 
   async function open(owner, repo) {
     try { return await git.tools.git_session_open({ owner, repo }); } catch (e) {
-      if (/not found|does not appear to be a git repository|Repository not found|could not read|404/i.test(String(e.message))) throw notExist(owner, repo);
+      if (/not found|does not appear to be a git repository|Repository not found|could not read|404/i.test(String(e.message))) {
+        // Bug hunt 2026-12-10: a repository that does not exist also said "has no wiki yet" (create a page on github.com...).
+        if (gh) {
+          let gone = false;
+          try { await gh("GET", `/repos/${owner}/${repo}`); } catch (e2) { gone = e2.status === 404; }
+          if (gone) throw new Error(`repository ${owner}/${repo} not found, or this token cannot see it (check the owner/repo names and the token's repository access)`);
+        }
+        throw notExist(owner, repo);
+      }
       throw e;
     }
   }
