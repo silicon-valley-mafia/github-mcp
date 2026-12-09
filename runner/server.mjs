@@ -269,7 +269,10 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
   return async (gmsUrl, token, body) => {
     const tool = body && body.params && String(body.params.name || "");
     // #131: a call on a repository an extra token should serve runs with that token (no reserve logic: other account).
-    if (pool.extraFor && tool && body.method === "tools/call") {
+    // #274: a user-scoped tool (star, watch, gists, notifications ...) acts as the owner's own account: a repository
+    // rule or another account's extra token must not pick its token (the App always gets 403; an extra PAT would
+    // star / watch as that other person). pool.current(tool) below keeps it on the owner's token (#124).
+    if (pool.extraFor && tool && body.method === "tools/call" && !isUserScoped({ tool })) {
       const a = (body.params && body.params.arguments) || {};
       if (a.owner && a.repo) {
         let eff = "write";

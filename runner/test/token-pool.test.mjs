@@ -222,6 +222,8 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
   assert.equal(isUserScoped({ url: "https://api.github.com/gists/abc" }), true);
   assert.equal(isUserScoped({ url: "https://api.github.com/users/octocat" }), false, "another user's profile works with an App token");
   assert.equal(isUserScoped({ url: "https://api.github.com/repos/o/user" }), false);
+  assert.equal(isUserScoped({ url: "https://api.github.com/repos/o/r/subscription" }), true, "#274 watching is per user");
+  assert.equal(isUserScoped({ url: "https://api.github.com/repos/o/r/subscribers" }), false);
   assert.equal(isUserScoped({ tool: "get_me" }), true);
   assert.equal(isUserScoped({ tool: "get_file_contents" }), false);
   assert.equal(isUserScoped({}), false);
