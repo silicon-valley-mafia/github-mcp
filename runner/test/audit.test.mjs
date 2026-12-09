@@ -142,6 +142,11 @@ test("errMsgOf: only kind other, quotes / secrets / long ids removed, tags dropp
   const long = errMsgOf(reply("word ".repeat(100)), "other");
   assert.equal(long.length, MSG_MAX);
   assert.equal(errMsgOf("not json", "other"), undefined);
+  // refusals keep their reason too (which command / option was refused), quoted values still blanked
+  assert.equal(errMsgOf(reply("git_run: git push is not allowed here (allowed: add, commit; pushing is git_push)"), "refused"),
+    "git_run: git push is not allowed here (allowed: add, commit; pushing is git_push)");
+  assert.equal(errMsgOf(reply('git_run: "/etc/passwd" points outside the work tree'), "refused"), "git_run: \u2026 points outside the work tree");
+  assert.equal(errMsgOf(reply("lines start at 9 but the file has 3 line(s)"), "bad_args"), undefined, "other kinds stay without msg");
   const ev = cleanEvent({ tool: "t", decision: "allow", msg: "z".repeat(500) });
   assert.equal(ev.msg.length, 160);
 });
