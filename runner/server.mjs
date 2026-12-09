@@ -43,28 +43,25 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
   const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(env.AUDIT_LOG_REPO || "").trim());
   if (!m) return null;
   let branch = auditSettings(env).branch || null;
-  const readFrom = async (repo, ref) => {
+  const readFrom = async (repo, ref, day) => {
     try {
-      const b = await auditGh("GET", `/repos/${repo}/contents/${rel(day0)}?ref=${encodeURIComponent(ref)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+      const b = await auditGh("GET", `/repos/${repo}/contents/${rel(day)}?ref=${encodeURIComponent(ref)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
       return Buffer.from(b).toString("utf8");
     } catch (e) { if (e.status === 404) return null; throw e; }
   };
-  let day0 = "";
   // #162 step 2: after a log repo rollover, the days written before it live in the old repo(s). AUDIT_LOG_REPOS_OLD
   // (up to 5, newest first) is only READ, and only for a day the current repo does not have. An old repo that can't
   // be read (no access, deleted) counts as "no data" for that day; it never breaks the page.
   const old = oldLogRepos(env, `${m[1]}/${m[2]}`);
   const oldBranch = new Map();
   return makeUsageReader({ readDay: async (day) => {
-    day0 = day;
     if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
-    const cur = await readFrom(`${m[1]}/${m[2]}`, branch);
+    const cur = await readFrom(`${m[1]}/${m[2]}`, branch, day);
     if (cur !== null) return cur;
     for (const repo of old) {
-      day0 = day;
       try {
         if (!oldBranch.has(repo)) oldBranch.set(repo, (await auditGh("GET", `/repos/${repo}`)).data.default_branch || "main");
-        const t = await readFrom(repo, oldBranch.get(repo));
+        const t = await readFrom(repo, oldBranch.get(repo), day);
         if (t !== null) return t;
       } catch { /* unreadable old repo: no data from it */ }
     }
