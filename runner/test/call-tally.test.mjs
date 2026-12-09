@@ -58,6 +58,9 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["failed to update pull request branch: PUT ...: 422 There are no new commits on the base branch. []", "conflict"],
     ["create_repository_from_template failed: o/r is not marked as a template repository (Settings > Template repository)", "bad_args"],
     ["getaddrinfo: Could not resolve host api.github.com", "other"],
+    ["patch_text failed: o/r: edit 1: old text found 2 time(s), expected 1 (at lines 2582, 2656; add surrounding text", "ambiguous"],
+    ["patch_text failed: these changes differ from the plan (other arguments, message or upload content); nothing written - run dry_run again", "stale_head"],
+    ["append_text failed: branch feature/url-import moved while writing (GitHub 422)", "stale_head"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);

@@ -53,8 +53,8 @@ export function outcomeOf(body) {
 // e.g. patch_text's "closest line"). Order matters: the first match wins.
 export const ERR_KINDS = [
   ["refused", /refused|off limits|not allowed|outside ALLOWED_OWNERS|read-only connection|needs approval|emergency stop|is the default branch/i],
-  ["stale_head", /stale plan|not the expected|branch moved|expected_head_sha|expected_blob_sha|differs from the plan/i],
-  ["ambiguous", /found \d+ times|matches \d+ times|must match exactly once|more than once/i],
+  ["stale_head", /stale plan|not the expected|branch (\S+ )?moved|moved while writing|expected_head_sha|expected_blob_sha|differs? from the plan/i],
+  ["ambiguous", /found \d+ time(s|\(s\))|matches \d+ time(s|\(s\))|must match exactly once|more than once/i],
   ["no_match", /closest line|did not match|no match|anchor .*not found|target .*not found|not found in the file/i],
   ["rate_limit", /rate limit|\b429\b|secondary limit/i],
   // After rate_limit (secondary limits also come as 403). Official tools pass GitHub's own words on (2026-12-09 audit:
@@ -68,6 +68,8 @@ export const ERR_KINDS = [
   // + 2026-12-10: "length -5: give 0 or more bytes", "unknown action", "create needs a title" were "other" too.
   // + 2026-12-10 (e2e audit): default-branch refusal, GHAS not enabled, "Could not resolve to an Organization",
   //   "Could not find a Copilot space", "no new commits", "not marked as a template" were "other".
+  // + 2026-12-10 (ChatGPT patch_text / append_text): "found 2 time(s)", "these changes differ from the plan",
+  //   "branch <name> moved while writing" were "other" (the patterns wanted "times", "differs", "branch moved").
   ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|not marked as a template|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
