@@ -97,6 +97,7 @@ test("read_blob: exact bytes by sha, flags a mismatch", async () => {
   const bad = await makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "f".repeat(40), as: "none" });
   assert.equal(bad.matches_sha, false);
   await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "abc" }), /40-character/);
+  await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "z".repeat(40) }), /40-character sha \(hexadecimal: 0-9, a-f\)/);
   await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "other", repo: "r", blob_sha: sha }), /not allowed/);
 });
 
