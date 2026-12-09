@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, eolOf, toEol, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
@@ -44,7 +44,8 @@ const leanIssue = (i) => ({
 // Same slice / inline rules as read_file_any_size.
 function sliceOut(buf, a, out, callFor) {
   const offset = startByte(a.offset, buf.length);
-  const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
+  const len = sliceLength(a.length);
+  const end = len === undefined ? buf.length : Math.min(buf.length, offset + len);
   const slice = buf.subarray(Math.min(offset, buf.length), end);
   const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
   out.slice = { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) };
@@ -57,6 +58,8 @@ function sliceOut(buf, a, out, callFor) {
   else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) out.content_base64 = slice.toString("base64");
   else if (!isUtf8Text(slice)) out.content_note = "slice is not valid UTF-8 text; use as=base64";
   else out.text = slice.toString("utf8");
+  const past = pastEndNote(a.offset, buf.length);
+  if (past && !out.content_note) out.content_note = past;
   return out;
 }
 

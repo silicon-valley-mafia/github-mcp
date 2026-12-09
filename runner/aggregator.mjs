@@ -660,6 +660,20 @@ export function startByte(raw, size) {
   return n < 0 ? Math.max(0, size + n) : n;
 }
 
+// Slice length: missing = rest of the file; negative is refused (it used to give an empty slice silently).
+export function sliceLength(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const n = Number(raw) || 0;
+  if (n < 0) throw new Error(`length ${raw}: give 0 or more bytes (to read the end of a file use a negative offset, e.g. offset -2000)`);
+  return n;
+}
+
+// Note for a slice that starts at or past the end of a non-empty file (otherwise it looks like an empty file).
+export function pastEndNote(rawOffset, size) {
+  const n = Number(rawOffset) || 0;
+  return size > 0 && n >= size ? `offset ${rawOffset} is at or past the end of the file (${size} bytes): nothing to read` : null;
+}
+
 export function readCalls(tool, args, offset, length, part) {
   const step = Math.max(1, Math.min(MAX_INLINE, Number(part) || DEFAULT_INLINE));
   const end = offset + Math.max(0, Number(length) || 0);
@@ -736,7 +750,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       if (lr && (a.offset !== undefined || a.length !== undefined)) throw new Error("give lines or offset/length, not both");
       if (a.numbered !== undefined && !lr) throw new Error("numbered only with lines");
       const offset = lr ? lr.offset : startByte(a.offset, buf.length);
-      const end = lr ? lr.offset + lr.length : a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
+      const len = lr ? undefined : sliceLength(a.length);
+      const end = lr ? lr.offset + lr.length : len === undefined ? buf.length : Math.min(buf.length, offset + len);
       const slice = buf.subarray(Math.min(offset, buf.length), end);
       const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
       const out = {
@@ -788,6 +803,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           out.numbered = true;
         }
       }
+      const past = lr ? null : pastEndNote(a.offset, buf.length);
+      if (past && !out.content_note) out.content_note = past;
       return out;
     },
 
