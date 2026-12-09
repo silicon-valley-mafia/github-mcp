@@ -116,7 +116,7 @@ test("pool: signed: true (runSigned) or BOT_COMMIT_SIGNING=on leaves the app's c
 });
 
 // ---- official writes rerouted when they would use the app token ----
-function routeRig({ tokenName = "app", existing = {} } = {}) {
+function routeRig({ tokenName = "app", existing = {}, rule = null, extra = null } = {}) {
   const commits = [];
   const gh = async (method, url) => {
     const m = /\/contents\/(.+)\?ref=/.exec(url);
@@ -132,7 +132,9 @@ function routeRig({ tokenName = "app", existing = {} } = {}) {
     for (const f of files) if (!f.delete) out[f.path] = { blob_sha: "b-" + f.path, bytes: f.bytes.length };
     return { commit: "C" + commits.length, files: out };
   };
-  const pool = { current: () => "TOK", nameOf: () => tokenName };
+  const pool = { current: () => "TOK", nameOf: () => tokenName,
+    ruleToken: () => (rule === "error" ? { error: "REPO_TOKEN_RULE: no" } : rule ? { name: rule, token: "R", src: { name: rule } } : null),
+    extraFor: async () => (extra ? { name: extra, token: "X" } : null) };
   const route = makeUnsignedOfficialWrites({ gh, pool, commitChanges, env: {}, stats: { routed_official: 0, route_errors: 0 } });
   return { route, commits };
 }
@@ -180,6 +182,19 @@ test("official route: not taken for a personal token, a signed call, other tools
   assert.equal(await route("merge_pull_request", { owner: "o", repo: "r", pullNumber: 1 }), null);
   assert.equal(await route("create_or_update_file", { ...base, branch: undefined }), null, "GitHub gives its own error");
   assert.equal(await route("push_files", { ...base, files: [] }), null);
+});
+
+test("official route follows the same token order as the official path: repo rule, extra token, current pick", async () => {
+  const base = { owner: "o", repo: "r", branch: "main", message: "msg", path: "n.txt", content: "x" };
+  // pool default is the PAT, but a repository rule sends this repo to the app -> ours (else GitHub would sign)
+  let r = await routeRig({ tokenName: "primary", rule: "app" }).route("create_or_update_file", base);
+  assert.equal(r && r.isError, false, "rule -> app is rerouted");
+  // pool default is the app, but the rule says main -> official tool unchanged (a PAT commit is never signed)
+  assert.equal(await routeRig({ tokenName: "app", rule: "primary" }).route("create_or_update_file", base), null);
+  // an extra token (friend's PAT) serves the repo -> official tool unchanged
+  assert.equal(await routeRig({ tokenName: "app", extra: "friend" }).route("create_or_update_file", base), null);
+  // an 'only' rule that cannot run -> the official path reports it; we step aside
+  assert.equal(await routeRig({ tokenName: "app", rule: "error" }).route("create_or_update_file", base), null);
 });
 
 // ---- the handler: `signed` is taken off the arguments and turns signing on for that call only ----
