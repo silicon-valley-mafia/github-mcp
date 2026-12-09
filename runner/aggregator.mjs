@@ -410,9 +410,27 @@ export async function pathKind(gh, owner, repo, p, ref) {
   return r.data.length >= 1000 ? "file" : "none"; // listing capped at 1,000 entries: let GitHub decide
 }
 
+// GitHub answers a raw read of a FOLDER with 200 and the folder's JSON listing, not an error. Live 2026-12-09:
+// read_file_any_size path "docs" returned that listing as if it were a 15 KB file (size, sha256, a made-up blob sha).
+// A listing is a non-empty JSON array whose every entry is {name, path = <folder>/<name>, type, _links}; a real file
+// with exactly that content is not a practical worry (git has no empty folders, so [] is never a listing).
+export function isFolderListing(buf, p) {
+  if (!buf || buf.length < 2 || buf[0] !== 0x5b) return false;
+  let j;
+  try { j = JSON.parse(Buffer.from(buf).toString("utf8")); } catch { return false; }
+  if (!Array.isArray(j) || !j.length) return false;
+  const base = String(p || "").replace(/^\/+|\/+$/g, "");
+  return j.every((e) => e && typeof e === "object" && typeof e.name === "string" && e._links && typeof e._links === "object"
+    && ["file", "dir", "symlink", "submodule"].includes(e.type) && e.path === (base ? base + "/" + e.name : e.name));
+}
+
 export async function readRaw(gh, owner, repo, p, ref) {
   const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
-  return gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+  const buf = await gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+  if (isFolderListing(buf, p)) {
+    throw Object.assign(new Error(`${String(p).replace(/\/+$/, "")} is a folder, not a file; use list_files (or download_folder)`), { status: 400 });
+  }
+  return buf;
 }
 
 // GitHub's own blob sha for a file, from its folder listing (null if it can't be found).

@@ -62,6 +62,7 @@ A slice bigger than `max_inline_bytes` (default 30000, max 200000) carries no co
 - 100 MB per file; Git LFS files return the pointer file.
 - `as: "image"`: PNG / JPEG / GIF / WebP only, whole file, at most 1 MiB.
 - `lines` and `offset`/`length` can't be combined (`give lines or offset/length, not both`).
+- A folder path is refused: `docs is a folder, not a file; use list_files (or download_folder)` (before 2026-12-09 GitHub's folder listing came back as if it were the file).
 
 ## Related
 

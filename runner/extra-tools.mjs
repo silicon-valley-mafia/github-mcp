@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
@@ -88,10 +88,6 @@ export function* untar(buf) {
   }
 }
 
-async function readRaw(gh, owner, repo, p, ref) {
-  const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
-  return gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
-}
 async function issueId(gh, owner, repo, number) {
   checkRepo(owner, repo);
   return (await gh("GET", `/repos/${owner}/${repo}/issues/${issueNumber(number, "issue number")}`)).data.id;

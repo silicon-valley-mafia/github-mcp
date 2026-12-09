@@ -6,7 +6,7 @@
 //                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
 // Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
 // the write-path rules (.github/workflows/ and .git are refused).
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, explainBadTree, gitBlobSha, sha256 } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_PADDED_FILE = 1024 * 1024;
@@ -254,8 +254,7 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       } else {
         if (!a.path) throw new Error("give path or blob_sha");
         checkReadPath(a.path);
-        const q = a.ref ? `?ref=${encodeURIComponent(a.ref)}` : "";
-        buf = await gh("GET", `/repos/${a.owner}/${a.repo}/contents/${encPath(a.path)}${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+        buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref);
         label = { path: a.path, ref: a.ref || null };
       }
       if (buf.length > MAX_PADDED_FILE) throw new Error(`file is ${buf.length} bytes; read_file_padded takes up to 1 MiB (use read_file_any_size slices)`);
