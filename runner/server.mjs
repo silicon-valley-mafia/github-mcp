@@ -43,13 +43,44 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
   const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(env.AUDIT_LOG_REPO || "").trim());
   if (!m) return null;
   let branch = auditSettings(env).branch || null;
-  return makeUsageReader({ readDay: async (day) => {
-    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
+  const readFrom = async (repo, ref, day) => {
     try {
-      const b = await auditGh("GET", `/repos/${m[1]}/${m[2]}/contents/${rel(day)}?ref=${encodeURIComponent(branch)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+      const b = await auditGh("GET", `/repos/${repo}/contents/${rel(day)}?ref=${encodeURIComponent(ref)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
       return Buffer.from(b).toString("utf8");
     } catch (e) { if (e.status === 404) return null; throw e; }
+  };
+  // #162 step 2: after a log repo rollover, the days written before it live in the old repo(s). AUDIT_LOG_REPOS_OLD
+  // (up to 5, newest first) is only READ, and only for a day the current repo does not have. An old repo that can't
+  // be read (no access, deleted) counts as "no data" for that day; it never breaks the page.
+  const old = oldLogRepos(env, `${m[1]}/${m[2]}`);
+  const oldBranch = new Map();
+  return makeUsageReader({ readDay: async (day) => {
+    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
+    const cur = await readFrom(`${m[1]}/${m[2]}`, branch, day);
+    if (cur !== null) return cur;
+    for (const repo of old) {
+      try {
+        if (!oldBranch.has(repo)) oldBranch.set(repo, (await auditGh("GET", `/repos/${repo}`)).data.default_branch || "main");
+        const t = await readFrom(repo, oldBranch.get(repo), day);
+        if (t !== null) return t;
+      } catch { /* unreadable old repo: no data from it */ }
+    }
+    return null;
   } });
+}
+
+// #162 step 2: AUDIT_LOG_REPOS_OLD = "owner/repo, owner/repo2" (comma or space separated). Invalid names, duplicates
+// and the current repo are dropped; at most 5 are kept.
+export function oldLogRepos(env, current = "") {
+  const seen = new Set([String(current).toLowerCase()]);
+  const out = [];
+  for (const s of String(env.AUDIT_LOG_REPOS_OLD || "").split(/[\s,]+/)) {
+    if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s) || seen.has(s.toLowerCase())) continue;
+    seen.add(s.toLowerCase());
+    out.push(s);
+    if (out.length === 5) break;
+  }
+  return out;
 }
 import { uploadDir, scratchRoot } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
