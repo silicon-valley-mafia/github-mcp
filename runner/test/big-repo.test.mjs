@@ -93,6 +93,7 @@ test("big repo: grep_repo with path_prefix reads that folder only; skips binary 
   const out = await t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "docs" });
   assert.equal(out.route, "folder files (big repository)");
   assert.deepEqual(out.matches.map((m) => `${m.path}:${m.line}`), ["docs/a.md:1", "docs/sub/run.sh:2"]);
+  assert.equal(out.note, undefined, "a folder with files gets no 'no files under path_prefix' note");
   assert.equal(out.skipped_binary, 1);
   assert.equal(out.archive_bytes, null);
   assert.ok(!gh.calls.some((u) => u.includes(sha("other/x.txt"))), "files outside the folder are never read");
@@ -111,6 +112,7 @@ test("big repo: grep_repo path_prefix naming ONE file searches that file (was 'i
   let out = await t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "docs/a.md" });
   assert.equal(out.route, "folder files (big repository)");
   assert.deepEqual([out.files_scanned, out.matches.map((m) => `${m.path}:${m.line}`)], [1, ["docs/a.md:1"]]);
+  assert.equal(out.note, undefined, "no false 'no files under path_prefix' note");
   assert.ok(!gh.calls.some((u) => u.includes(sha("docs/sub/run.sh"))), "only that one blob is read");
   out = await t.grep_repo({ owner: "me", repo: "big", pattern: "foo", path_prefix: "README.md" });
   assert.deepEqual(out.matches.map((m) => m.path), ["README.md"], "a top-level file works too");
