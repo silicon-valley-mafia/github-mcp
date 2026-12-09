@@ -70,11 +70,11 @@ export async function officialTokenName(pool, tool, owner, repo) {
     if (pool.ruleToken) {
       const rt = pool.ruleToken({ owner, repo, write: true });
       if (rt && rt.error) return null;
-      if (rt) return rt.src ? rt.src.name : rt.name;
+      if (rt) return rt.src ? rt.src.name : `extra:${rt.name}`; // no src = an extra (other-account) token
     }
     if (pool.extraFor) {
       const ex = await pool.extraFor({ owner, repo, write: true });
-      if (ex) return ex.name || "extra";
+      if (ex) return `extra:${ex.name || ""}`;
     }
     const tok = pool.current(tool);
     return tok ? pool.nameOf(tok) : null;
