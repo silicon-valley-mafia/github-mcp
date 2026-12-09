@@ -2,7 +2,7 @@
 // permission check, the audit line and forwarding.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fixRepoArgs } from "../src/repo-args.js";
+import { fixRepoArgs, fixApiPath } from "../src/repo-args.js";
 import { keyId } from "../src/profiles.js";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 
@@ -76,4 +76,36 @@ test("worker: per-repo permissions are checked against the split repo", async ()
   const r = await (await call(env, { name: "list_files", arguments: { owner: "o", repo: "o/r" } })).json();
   assert.equal(r.result.isError, false, JSON.stringify(r));
   assert.equal(forwarded.length, 1);
+});
+
+// Bug hunt 2026-12-09: github_api path "repos/o/r" (no leading "/") or a full https://api.github.com/... link (GitHub's
+// replies hand those out) was refused; the refusal also said "Nothing was read or changed." twice.
+test("fixApiPath: leading slash and api.github.com links only; everything else untouched", () => {
+  assert.deepEqual(fixApiPath("github_api", { path: "repos/o/r/releases" }), { path: "/repos/o/r/releases" });
+  assert.deepEqual(fixApiPath("github_api", { method: "GET", path: "https://api.github.com/repos/o/r/actions/jobs/5/logs" }),
+    { method: "GET", path: "/repos/o/r/actions/jobs/5/logs" });
+  assert.deepEqual(fixApiPath("github_api", { path: "search/issues?q=x" }), { path: "/search/issues?q=x" });
+  assert.equal(fixApiPath("github_api", { path: "/repos/o/r" }), null, "already fine");
+  assert.equal(fixApiPath("github_api", { path: "https://evil.example.com/repos/o/r" }), null, "other hosts are not rewritten");
+  assert.equal(fixApiPath("github_api", { path: "https://api.github.com.evil.com/repos" }), null);
+  assert.equal(fixApiPath("github_api", { path: "relative/thing" }), null, "unknown first segment: left for the normal refusal");
+  assert.equal(fixApiPath("github_api", { path: "repos/../user" }), null, "no .. segments");
+  assert.equal(fixApiPath("list_files", { path: "repos/x" }), null, "only github_api");
+  assert.equal(fixApiPath("github_api", { path: 5 }), null);
+});
+
+test("worker: github_api relative path / API link reach the runner fixed; a refusal says 'Nothing was read or changed.' once", async () => {
+  const env = await setup({ tier: "full" });
+  forwarded = [];
+  await call(env, { name: "github_api", arguments: { path: "repos/o/r/releases" } });
+  assert.equal(forwarded.at(-1).body.params.arguments.path, "/repos/o/r/releases");
+  forwarded = [];
+  await call(env, { name: "github", arguments: { api: { path: "https://api.github.com/repos/o/r/actions/runs" } } });
+  assert.equal(forwarded.at(-1).body.params.arguments.path, "/repos/o/r/actions/runs", "also through the github bridge tool");
+  forwarded = [];
+  const r = await (await call(env, { name: "github_api", arguments: { path: "relative/thing" } })).json();
+  const text = r.result.content[0].text;
+  assert.match(text, /path must start with \//);
+  assert.equal(text.split("Nothing was read or changed.").length - 1, 1, text);
+  assert.equal(forwarded.length, 0);
 });

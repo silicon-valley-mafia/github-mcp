@@ -27,3 +27,19 @@ export function fixRepoArgs(args) {
   }
   return out;
 }
+
+// github_api path without the leading "/" ("repos/o/r/...") or as a full API link ("https://api.github.com/repos/...",
+// which GitHub's own replies hand out as url / jobs_url / ...): bug hunt 2026-12-09, both were refused with "path must
+// start with /". Fixed here, before the permission check, so the check and the audit see the real path. Anything
+// else (another host, "..", a non-string) is left alone and still refused by the normal check.
+const API_HOST = /^https:\/\/api\.github\.com(?=\/)/i;
+export function fixApiPath(tool, args) {
+  if (tool !== "github_api" || !args || typeof args !== "object" || Array.isArray(args)) return null;
+  const p = args.path;
+  if (typeof p !== "string" || !p || p.startsWith("/")) return null;
+  let fixed = null;
+  if (API_HOST.test(p)) fixed = p.replace(API_HOST, "");
+  else if (/^(repos|orgs|users|user|search|gists|notifications|rate_limit|meta|licenses|emojis|graphql|repositories|app|installation|enterprises|teams|markdown)(\/|\?|$)/.test(p)) fixed = "/" + p;
+  if (!fixed || fixed.split(/[?#]/)[0].split("/").includes("..")) return null;
+  return { ...args, path: fixed };
+}
