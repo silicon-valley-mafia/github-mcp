@@ -432,3 +432,19 @@ test("cancelled job (e.g. no macOS runner): state cancelled, listed apart, its l
   assert.deepEqual(res2.cancelled.map((c) => c.name), ["mac"]);
   assert.ok(!r2.calls.some((u) => u.endsWith("/jobs/9/logs")));
 });
+
+test("search_job_log: a 404 log says why - job still running, finished without a log, or unknown job (no raw XML)", async () => {
+  const xml = () => { const e = new Error('GitHub API 404: <?xml version="1.0"?><Error><Code>BlobNotFound</Code></Error>'); e.status = 404; return e; };
+  const mk = (job) => makeCiTools({ now: () => 0, sleep: async () => {}, gh: async (m, url) => {
+    if (url.endsWith("/logs")) throw xml();
+    if (job === null) throw xml();
+    return { status: 200, data: job };
+  } });
+  const a = { owner: O, repo: R, job_id: 148426973212 };
+  await assert.rejects(mk({ status: "in_progress" }).tools.search_job_log(a), (e) => /still in_progress/.test(e.message) && !/BlobNotFound/.test(e.message));
+  await assert.rejects(mk({ status: "completed", conclusion: "success" }).tools.search_job_log(a), /finished \(success\) but GitHub has no log/);
+  await assert.rejects(mk(null).tools.search_job_log(a), /job 148426973212 not found/);
+  // other errors pass through unchanged
+  const t = makeCiTools({ now: () => 0, sleep: async () => {}, gh: async () => { const e = new Error("GitHub API 403: nope"); e.status = 403; throw e; } });
+  await assert.rejects(t.tools.search_job_log(a), /403: nope/);
+});

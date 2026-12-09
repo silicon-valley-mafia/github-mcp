@@ -147,7 +147,7 @@ try {
   await run(xsid, ["add", "-A"]); await run(xsid, ["commit", "-m", "x3: lfs"]);
   const xp = await tool("git_push", { session_id: xsid, owner: O, repo: XS, branch: "xfer" });
   const xp2 = await tool("git_push", { session_id: xsid, owner: O, repo: XS, branch: "xfer-move" });
-  check("transfer: source branches pushed (3 commits, exec, LFS)", ok(xp) && ok(xp2) && json(xp).lfs_uploaded, ok(xp) ? `lfs ${json(xp).lfs_uploaded}` : textOf(xp).slice(0, 200));
+  check("transfer: source branches pushed (3 commits, exec, LFS)", ok(xp) && ok(xp2) && json(xp).lfs_uploaded, !ok(xp) ? `xfer: ${textOf(xp).slice(0, 200)}` : !ok(xp2) ? `xfer-move: ${textOf(xp2).slice(0, 200)}` : `lfs ${json(xp).lfs_uploaded}`);
   await tool("git_session_close", { session_id: xsid });
   const commitsOf = async (repo, br) => { const c = await api({ path: `/repos/${O}/${repo}/commits`, query: { sha: br, per_page: 20 } }); return c && Array.isArray(c.data) ? c.data.map((x) => x.sha) : []; };
 
