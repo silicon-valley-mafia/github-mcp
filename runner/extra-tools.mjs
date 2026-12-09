@@ -90,7 +90,30 @@ export function* untar(buf) {
 
 async function issueId(gh, owner, repo, number) {
   checkRepo(owner, repo);
-  return (await gh("GET", `/repos/${owner}/${repo}/issues/${issueNumber(number, "issue number")}`)).data.id;
+  const n = issueNumber(number, "issue number");
+  try {
+    return (await gh("GET", `/repos/${owner}/${repo}/issues/${n}`)).data.id;
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    if (await repoGone(gh, owner, repo)) throw Object.assign(new Error(`repository ${owner}/${repo} not found (or the token cannot see it); nothing changed`), { status: 404 });
+    throw Object.assign(new Error(`issue #${n} not found in ${owner}/${repo}; nothing changed`), { status: 404 });
+  }
+}
+
+// GitHub's bare 404 says nothing about WHAT is missing. Live 2026-12-09 (bug hunt): update_ref / delete_branch on a
+// misspelt repository blamed the branch ("refs/heads/x does not exist", "branch not found"), and sub_issues /
+// issue_dependencies on a missing issue answered "GitHub API 404: Not Found". One extra read, only after a 404.
+async function repoGone(gh, owner, repo) {
+  try { return (await gh("GET", `/repos/${owner}/${repo}`, undefined, { allow: [404] })).status === 404; } catch { return false; }
+}
+async function explainIssue404(gh, owner, repo, number, what, err) {
+  if (!err || err.status !== 404 || !/^GitHub API 404/.test(String(err.message))) return err;
+  try {
+    if (await repoGone(gh, owner, repo)) return Object.assign(new Error(`repository ${owner}/${repo} not found (or the token cannot see it)`), { status: 404 });
+    const r = await gh("GET", `/repos/${owner}/${repo}/issues/${number}`, undefined, { allow: [404, 410] });
+    if (r.status === 404 || r.status === 410) return Object.assign(new Error(`issue #${number} not found in ${owner}/${repo}`), { status: 404 });
+    return Object.assign(new Error(`GitHub has no ${what} for issue #${number} in ${owner}/${repo} (404: the feature may not be available for this repository)`), { status: 404 });
+  } catch { return err; }
 }
 
 // ---------- tool definitions ----------
@@ -348,7 +371,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const b = checkBranch(a.branch);
       const ref = `heads/${b}`;
       const sha = await readRef(gh, a.owner, a.repo, ref);
-      if (sha === null) return { deleted: false, branch: b, reason: "branch not found" };
+      if (sha === null) {
+        if (await repoGone(gh, a.owner, a.repo)) throw Object.assign(new Error(`repository ${a.owner}/${a.repo} not found (or the token cannot see it); nothing deleted`), { status: 404 });
+        return { deleted: false, branch: b, reason: "branch not found" };
+      }
       if (a.expected_sha && checkSha(a.expected_sha, "expected_sha") !== sha) throw new Error(`branch ${b} is at ${sha}, not ${a.expected_sha}; nothing deleted`);
       const repo = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data;
       if (repo.default_branch === b) throw new Error(`${b} is the default branch; make another branch the default first (update_repository default_branch)`);
@@ -401,6 +427,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const expected = a.expected_sha ? checkSha(a.expected_sha, "expected_sha") : null;
       const old = await readRef(gh, a.owner, a.repo, ref);
       if (old === null) {
+        if (await repoGone(gh, a.owner, a.repo)) throw Object.assign(new Error(`repository ${a.owner}/${a.repo} not found (or the token cannot see it); nothing changed`), { status: 404 });
         // expected_sha means "it must exist at this commit": never create in that case.
         if (expected) throw new Error(`refs/${ref} does not exist (expected it at ${expected}); nothing changed`);
         if (!a.create_if_missing) throw new Error(`refs/${ref} does not exist (pass create_if_missing: true to create it)`);
@@ -560,15 +587,19 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     async issue_dependencies(a) {
       checkRepo(a.owner, a.repo);
       const n = issueNumber(a.issue_number);
-      const base = `/repos/${a.owner}/${a.repo}/issues/${n}/dependencies`;
-      const list = async (kind) => ((await gh("GET", `${base}/${kind}?per_page=100`)).data || []).map(leanIssue);
-      if (a.action === "list_blocked_by") return { issue: n, blocked_by: await list("blocked_by") };
-      if (a.action === "list_blocking") return { issue: n, blocking: await list("blocking") };
-      if (a.action !== "add_blocked_by" && a.action !== "remove_blocked_by") throw new Error("unknown action");
-      const id = await issueId(gh, a.blocking_owner || a.owner, a.blocking_repo || a.repo, a.blocking_issue_number);
-      if (a.action === "add_blocked_by") await gh("POST", `${base}/blocked_by`, { issue_id: id });
-      else await gh("DELETE", `${base}/blocked_by/${id}`);
-      return { issue: n, action: a.action, blocking_issue: a.blocking_issue_number, blocked_by: await list("blocked_by") };
+      try {
+        return await (async () => {
+          const base = `/repos/${a.owner}/${a.repo}/issues/${n}/dependencies`;
+          const list = async (kind) => ((await gh("GET", `${base}/${kind}?per_page=100`)).data || []).map(leanIssue);
+          if (a.action === "list_blocked_by") return { issue: n, blocked_by: await list("blocked_by") };
+          if (a.action === "list_blocking") return { issue: n, blocking: await list("blocking") };
+          if (a.action !== "add_blocked_by" && a.action !== "remove_blocked_by") throw new Error("unknown action");
+          const id = await issueId(gh, a.blocking_owner || a.owner, a.blocking_repo || a.repo, a.blocking_issue_number);
+          if (a.action === "add_blocked_by") await gh("POST", `${base}/blocked_by`, { issue_id: id });
+          else await gh("DELETE", `${base}/blocked_by/${id}`);
+          return { issue: n, action: a.action, blocking_issue: a.blocking_issue_number, blocked_by: await list("blocked_by") };
+        })();
+      } catch (e) { throw await explainIssue404(gh, a.owner, a.repo, n, "dependencies", e); }
     },
 
     async grep_repo(a) {
@@ -655,35 +686,39 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     async sub_issues(a) {
       checkRepo(a.owner, a.repo);
       const n = issueNumber(a.issue_number);
-      const base = `/repos/${a.owner}/${a.repo}/issues/${n}`;
-      const list = async () => ((await gh("GET", `${base}/sub_issues?per_page=100`)).data || []).map(leanIssue);
-      if (a.action === "list") return { parent: n, sub_issues: await list() };
-      const so = a.sub_owner || a.owner; const sr = a.sub_repo || a.repo;
-      const id = await issueId(gh, so, sr, a.sub_issue_number);
-      // GitHub sometimes answers 5xx on add/remove (seen right after a remove + re-add, e2e 47471004934), and
-      // may or may not have applied it. On 5xx: wait, look at the list, and send once more only if not applied.
-      const settle = async (send, wanted) => {
-        try { await send(); } catch (e) {
-          if (!(e.status >= 500)) throw e;
-          await sleep(1500);
-          if ((await list()).some((s) => s.id === id) === wanted) return;
-          await send();
-        }
-      };
-      if (a.action === "add") {
-        await settle(() => gh("POST", `${base}/sub_issues`, { sub_issue_id: id, ...(a.replace_parent ? { replace_parent: true } : {}) }), true);
-      } else if (a.action === "remove") {
-        await settle(() => gh("DELETE", `${base}/sub_issue`, { sub_issue_id: id }), false);
-      } else if (a.action === "reprioritize") {
-        const body = { sub_issue_id: id };
-        if (a.after_number) body.after_id = await issueId(gh, so, sr, a.after_number);
-        else if (a.before_number) body.before_id = await issueId(gh, so, sr, a.before_number);
-        else throw new Error("reprioritize needs after_number or before_number");
-        await gh("PATCH", `${base}/sub_issues/priority`, body);
-      } else {
-        throw new Error("unknown action");
-      }
-      return { parent: n, action: a.action, sub_issue: a.sub_issue_number, sub_issues: await list() };
+      try {
+        return await (async () => {
+          const base = `/repos/${a.owner}/${a.repo}/issues/${n}`;
+          const list = async () => ((await gh("GET", `${base}/sub_issues?per_page=100`)).data || []).map(leanIssue);
+          if (a.action === "list") return { parent: n, sub_issues: await list() };
+          const so = a.sub_owner || a.owner; const sr = a.sub_repo || a.repo;
+          const id = await issueId(gh, so, sr, a.sub_issue_number);
+          // GitHub sometimes answers 5xx on add/remove (seen right after a remove + re-add, e2e 47471004934), and
+          // may or may not have applied it. On 5xx: wait, look at the list, and send once more only if not applied.
+          const settle = async (send, wanted) => {
+            try { await send(); } catch (e) {
+              if (!(e.status >= 500)) throw e;
+              await sleep(1500);
+              if ((await list()).some((s) => s.id === id) === wanted) return;
+              await send();
+            }
+          };
+          if (a.action === "add") {
+            await settle(() => gh("POST", `${base}/sub_issues`, { sub_issue_id: id, ...(a.replace_parent ? { replace_parent: true } : {}) }), true);
+          } else if (a.action === "remove") {
+            await settle(() => gh("DELETE", `${base}/sub_issue`, { sub_issue_id: id }), false);
+          } else if (a.action === "reprioritize") {
+            const body = { sub_issue_id: id };
+            if (a.after_number) body.after_id = await issueId(gh, so, sr, a.after_number);
+            else if (a.before_number) body.before_id = await issueId(gh, so, sr, a.before_number);
+            else throw new Error("reprioritize needs after_number or before_number");
+            await gh("PATCH", `${base}/sub_issues/priority`, body);
+          } else {
+            throw new Error("unknown action");
+          }
+          return { parent: n, action: a.action, sub_issue: a.sub_issue_number, sub_issues: await list() };
+        })();
+      } catch (e) { throw await explainIssue404(gh, a.owner, a.repo, n, "sub-issues", e); }
     },
 
     async patch_text(a) {
