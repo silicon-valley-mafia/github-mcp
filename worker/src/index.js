@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.35.0";
+export const VERSION = "0.35.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -25,7 +25,7 @@ import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
-import { fixRepoArgs } from "./repo-args.js";
+import { fixRepoArgs, fixApiPath } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
@@ -478,7 +478,7 @@ async function handleMcp(request, env, ctx) {
   // repo: "owner/name" -> owner + name (src/repo-args.js), before permissions / audit / forwarding. A changed call is
   // always re-encoded (the runner's own unwrap would read the caller's original bytes).
   if (method === "tools/call" && params && params.arguments) {
-    const fixed = fixRepoArgs(params.arguments);
+    const fixed = fixApiPath(params.name, fixRepoArgs(params.arguments) || params.arguments) || fixRepoArgs(params.arguments);
     if (fixed) {
       params = { ...params, arguments: fixed };
       unwrapped = false;
@@ -555,7 +555,8 @@ async function handleMcp(request, env, ctx) {
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
     if (!verdict.ok) refuse(verdict.code);
-    if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason} Nothing was read or changed.`, true);
+    // github_api / gh_run argument refusals already end with the sentence (profiles.js); live 2026-12-09 it was doubled.
+    if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason}${/Nothing was read or changed\.\s*$/.test(String(verdict.reason)) ? "" : " Nothing was read or changed."}`, true);
     if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
       refuse("rate_limited");
       return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);

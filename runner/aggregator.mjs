@@ -1004,6 +1004,33 @@ export const OWN_PASS_ARGS = ["idempotency_key"];
 export const OFFICIAL_PASS_ARGS = ["idempotency_key", "verbosity", "all_pages", "max_items"];
 export const WRAPPER_ARGS = OFFICIAL_PASS_ARGS;
 // official = a tool of GitHub's server: its schemas leave additionalProperties out, so only an explicit `true` opts out.
+// Live 2026-12-09: a misspelt tool name came back as GitHub's bare "unknown tool \"x\"". The closest real names (edit
+// distance, or one name inside the other) are added to that message; the error itself is unchanged.
+function editDistance(a, b) {
+  const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0]; d[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = d[j];
+      d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return d[b.length];
+}
+export function closestNames(name, names, n = 3) {
+  const want = String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!want) return [];
+  const scored = [];
+  for (const real of new Set(names)) {
+    const r = String(real).toLowerCase();
+    const dist = editDistance(want, r);
+    const inside = want.length >= 4 && (r.includes(want) || want.includes(r));
+    if (dist <= Math.max(2, Math.floor(want.length / 3)) || inside) scored.push([inside && dist > 2 ? 2.5 : dist, real]);
+  }
+  return scored.sort((x, y) => x[0] - y[0] || String(x[1]).localeCompare(String(y[1]))).slice(0, n).map((x) => x[1]);
+}
+
 export function unknownArgs(tool, args, { official = false } = {}) {
   const s = tool && tool.inputSchema;
   if (!s || !s.properties || typeof s.properties !== "object" || !args || typeof args !== "object" || Array.isArray(args)) return null;
@@ -1126,7 +1153,13 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       }
     }
     // #111: a ref-moving official write refused because GitHub served a stale branch head is repeated (ref-retry.mjs).
-    return callWithRefRetry((m) => callOfficialImpl(gmsUrl, token, m), msg);
+    const out = await callWithRefRetry((m) => callOfficialImpl(gmsUrl, token, m), msg);
+    if (method === "tools/call" && params && out && out.error && out.error.code === -32602 && /^unknown tool/i.test(String(out.error.message || ""))) {
+      const names = [...((state.officialTools || []).map((t) => t.name)), ...CUSTOM_TOOLS.map((t) => t.name), ...state.remoteNames];
+      const near = closestNames(params.name, names);
+      out.error.message = `${out.error.message}${near.length ? `; did you mean ${near.join(", ")}?` : ""} (github {find: "words"} searches every tool)`;
+    }
+    return out;
   }
 
   return {

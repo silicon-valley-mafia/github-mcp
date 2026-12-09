@@ -74,7 +74,7 @@ GraphQL: `{ "status": 200, "graphql": "query", "data": {...} }`. With `all_pages
 
 ## Limits and refusals
 
-- Paths only (`/repos/...`), never full URLs; `/repos` and `/orgs` paths must belong to an allowed owner.
+- Paths only (`/repos/...`); `/repos` and `/orgs` paths must belong to an allowed owner. Since Worker 0.35.1 two common slips are fixed before the permission check: a missing leading `/` (`repos/o/r/...`) and a full `https://api.github.com/...` link (as GitHub's own replies give in `url` / `jobs_url`). Other hosts stay refused.
 - GET/HEAD and GraphQL queries = read; POST/PUT/PATCH = write; DELETE = destructive - the connection decides.
 - GraphQL mutations only when the server variable `API_GRAPHQL_WRITES=on` (their target can't be checked).
 - `fields` (dotted paths) keeps only those keys; `verbosity: "lean" | "minimal"` slims big objects; unknown arguments are refused.
