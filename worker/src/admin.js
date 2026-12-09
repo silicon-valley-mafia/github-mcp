@@ -405,6 +405,8 @@ export async function handleAdmin(request, env, path, deps) {
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
+  // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
+  if ((path === "/admin/usage" || path === "/admin/usage/") && request.method === "GET") return page(loginMode(s, env), "usage");
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -774,26 +776,33 @@ export async function handleAdmin(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode) {
+function page(mode, view = "main") {
+  const U = view === "usage";
   const nonce = randomHex(16);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>github-mcp admin</title><style nonce="${nonce}">
+<meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">
 body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 .warn{color:#9a6700}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.pk{margin:.2rem 0 .4rem}.chip{display:inline-block;margin:.1rem .2rem .1rem 0;padding:0 .1rem 0 .4rem;border:1px solid #8c959f;border-radius:10px;background:#f6f8fa}.chip button{border:0;background:none;padding:0 .3rem;cursor:pointer;color:#cf222e}.pkb{margin-top:.2rem;padding:.3rem;border:1px solid #d0d7de;border-radius:4px;max-height:220px;overflow:auto}.pkb input{width:100%;box-sizing:border-box;margin-bottom:.3rem}.pko button{margin:.1rem .2rem .1rem 0;border:1px solid #d0d7de;border-radius:10px;background:#fff;cursor:pointer}.pko button.on{background:#ddf4ff;border-color:#0969da}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
+<nav class="tabs"><a href="/admin"${U ? "" : ' aria-current="page"'}>Settings</a><a href="/admin/usage"${U ? ' aria-current="page"' : ""}>Usage statistics</a></nav>
+<section class="vmain"${U ? " hidden" : ""}>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
 <p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
-<h2>Usage</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Loads only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
+</section>
+<section id="vusage"${U ? "" : " hidden"}>
+<h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
 <p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
 <div id="uout"></div>
+</section>
+<section class="vmain"${U ? " hidden" : ""}>
 <h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <h3>Presets</h3><p class="muted">To use one: click a connection above, pick the preset in the side panel's <b>Preset</b> list, press <b>Apply</b>, check the fields, then <b>Save</b>. This server has <b>no second confirmation</b> before a write, so choose the narrowest preset that does the job. Workflow-file writes are never turned on by a preset.</p>
@@ -817,10 +826,10 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" class="s7" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
 <input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
-<h2>Recent admin events</h2><ul id="log" class="muted"></ul></div>
+<h2>Recent admin events</h2><ul id="log" class="muted"></ul></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
 <script nonce="${nonce}">
-var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
+const VIEW=${JSON.stringify(view)};var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);
 const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}return{s:r.status,d}};
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}};
@@ -828,7 +837,7 @@ window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
-let tiers=[];let profs={};let paused=null;let pend=null;let tLoaded=false;
+let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;
 ${wideningChanges.toString()}
 ${riskyChanges.toString()}
 ${usageView.toString()}
@@ -929,14 +938,14 @@ $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
-$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();if(!tLoaded){tLoaded=true;tLoad()}
+$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;if(VIEW==="usage"){if(!uAuto){uAuto=true;uLoad().catch((e)=>pageErr(e&&e.message))}}else{sLoad();if(!tLoaded){tLoaded=true;tLoad()}}
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
-$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(!rsLoaded){rsLoaded=true;rsLoad()}}
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad()}}
 let rsLoaded=false;
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};

@@ -315,8 +315,11 @@ try {
     slowest: [{ at: "2026-12-08T10:22:01Z", tool: "git_push", repo: "o/r", ms: 65000 }],
     rate_low: { primary: { min: 600, limit: 5000, at: "2026-12-08T10" }, app: { min: 7000, limit: 7600, at: "2026-12-08T01" } } };
   await page.route("**/admin/api/usage**", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(U) }));
-  await page.click("#uload");
-  step("usage dashboard draws", await until(async () => (await page.locator("#uout .uv-verdict").count()) === 1));
+  // Worker 0.35.0 (owner request 2026-12-09): usage lives on its own page; the settings page no longer shows it.
+  step("settings page hides usage", !(await page.locator("#uout").isVisible()) && (await page.locator("#rows").isVisible()));
+  await page.click("nav.tabs a[href='/admin/usage']");
+  step("usage page opens with the same login", await until(async () => /\/admin\/usage$/.test(page.url()) && await page.locator("#app").isVisible() && !(await page.locator("#rows").isVisible())));
+  step("usage dashboard draws (loads by itself on its page)", await until(async () => (await page.locator("#uout .uv-verdict").count()) === 1));
   step("usage verdict in plain words", /412 tool calls .* 9% of them failed/.test(await page.locator("#uout .uv-verdict").innerText()));
   step("usage chart has bars", (await page.locator("#uout svg.uv-chart rect.uv-ok").count()) === 3);
   step("usage tables folded", !(await page.locator("#uout details.uv-det table").first().isVisible()));
@@ -331,6 +334,8 @@ try {
   await page.locator("#uout").screenshot({ path: `${SHOTS}/09-usage-phone.png` });
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.unroute("**/admin/api/usage**");
+  await page.click("nav.tabs a[href='/admin']");
+  step("tab back to settings", await until(async () => /\/admin$/.test(page.url()) && await page.locator("#rows").isVisible()));
 
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design

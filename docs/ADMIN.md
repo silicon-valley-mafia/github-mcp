@@ -103,6 +103,9 @@ when an agent misbehaves and you are not sure which key it uses.
 
 ## Usage
 
+**Own page since Worker 0.35.0:** `/admin/usage` (tab **Usage statistics** at the top of the admin page; same login,
+so a logged-in browser goes straight in). Opening it loads the last 7 days once; the settings page no longer shows usage.
+
 How much the server is used, and by what (Worker 0.28.0 / runner 0.54.0, #160). The numbers come from the daily
 rollup files the runner writes next to the audit log (`github-mcp-usage/<yyyy-mm>/<day>.json`, see USAGE_ROLLUP /
 USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
