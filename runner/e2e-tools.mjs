@@ -298,7 +298,7 @@ async function main() {
   await t("dry_run + plan", async () => {
     const args = { owner: O, repo: R, branch: B, message: "e2e: planned", files: [{ path: `x/${RUN}/u/plan.txt`, text: "planned\n" }] };
     const d = await call("commit_files", { ...args, dry_run: true });
-    ok(d.dry_run === true && d.written === false && /^p1\./.test(d.plan || ""), `bad dry run ${JSON.stringify(d).slice(0, 160)}`);
+    ok(d.dry_run === true && d.written === false && /^p2\./.test(d.plan || ""), `bad dry run ${JSON.stringify(d).slice(0, 160)}`);
     ok(d.files?.[0]?.change === "create" && d.files[0].blob_after === gitBlobSha(Buffer.from("planned\n")), "dry run file wrong");
     let absent = false; try { await call("read_file_any_size", { owner: O, repo: R, path: `x/${RUN}/u/plan.txt`, ref: B, as: "none" }); } catch { absent = true; }
     ok(absent, "dry run WROTE the file");

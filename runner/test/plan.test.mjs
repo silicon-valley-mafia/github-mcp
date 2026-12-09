@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { diffOps, unifiedDiff, makePlan, parsePlan, planArgs, planDigest, previewChanges, DIFF_LIMITS, PLAN_RE } from "../plan.mjs";
+import { diffOps, unifiedDiff, makePlan, parsePlan, planArgs, planDigest, planMismatch, previewChanges, DIFF_LIMITS, PLAN_RE } from "../plan.mjs";
 import { makeTools, commitChanges } from "../aggregator.mjs";
 import { makeExtraTools } from "../extra-tools.mjs";
 import { makeLabeler } from "../ifc.mjs";
@@ -60,9 +60,33 @@ test("plan tokens: format, digest over message + exact changes (order-free), par
   assert.notEqual(planDigest("msg", f1), planDigest("other", f1));
   assert.notEqual(planDigest("msg", f1), planDigest("msg", [{ path: "b", bytes: Buffer.from("y") }, { path: "a", delete: true }]));
   assert.notEqual(planDigest("msg", f1), planDigest("msg", [{ path: "b", bytes: Buffer.from("x") }]));
-  assert.deepEqual(parsePlan(` ${p} `), { head: H1, digest: p.split(".")[2] });
+  assert.match(p, /^p2\.[0-9a-f]{40}\.[0-9a-f]{24}\.[0-9a-f]{8}\.[0-9a-f]{8}$/);
+  const [, , dg, mh, sh] = p.split(".");
+  assert.deepEqual(parsePlan(` ${p} `), { head: H1, digest: dg, msg: mh, set: sh });
+  // p1 tokens (made before 2026-12-10) are still accepted; mixed shapes are not
+  assert.deepEqual(parsePlan(`p1.${H1}.${dg}`), { head: H1, digest: dg });
+  assert.throws(() => parsePlan(`p1.${H1}.${dg}.${mh}.${sh}`), /plan must be the token/);
+  assert.throws(() => parsePlan(`p2.${H1}.${dg}`), /plan must be the token/);
   assert.throws(() => parsePlan("p1.abc.def"), /plan must be the token/);
   assert.throws(() => parsePlan(null), /plan must be the token/);
+});
+
+test("planMismatch names what differs (p2), stays generic for p1 tokens", () => {
+  const f = [{ path: "a.txt", bytes: Buffer.from("one") }, { path: "old.txt", delete: true }];
+  const planned = parsePlan(makePlan(H1, "msg", f));
+  assert.equal(planMismatch(planned, "msg", [...f].reverse()), null, "same changes, any order");
+  assert.match(planMismatch(planned, "other", f), /differ from the plan: the commit message is not the one in the dry run; nothing written - run dry_run again$/);
+  assert.match(planMismatch(planned, "msg", [{ path: "a.txt", bytes: Buffer.from("two") }, { path: "old.txt", delete: true }]),
+    /the new content of at least one file is not the one in the dry run/);
+  const m = planMismatch(planned, "msg", [{ path: "a.txt", bytes: Buffer.from("one") }, { path: "b.txt", bytes: Buffer.from("x") }]);
+  assert.match(m, /the files written or deleted are not the ones in the dry run \(this call: a\.txt, b\.txt\)/);
+  assert.doesNotMatch(m, /commit message/);
+  const both = planMismatch(planned, "other", [{ path: "z", bytes: Buffer.from("") }]);
+  assert.match(both, /commit message is not.*; the files written or deleted are not/);
+  const many = Array.from({ length: 13 }, (_, i) => ({ path: `f${String(i).padStart(2, "0")}`, bytes: Buffer.from("") }));
+  assert.match(planMismatch(planned, "msg", many), /f09, \+3 more\)/);
+  const old = { head: H1, digest: planned.digest };
+  assert.match(planMismatch(old, "other", f), /differ from the plan \(other arguments, message or upload content\)/);
 });
 
 test("planArgs: types and the one-of rule", () => {
@@ -161,7 +185,7 @@ test("commit_files: dry_run writes nothing, plan writes exactly that, stale / ch
   assert.equal(d.plan.split(".")[1], H1);
   // different content than planned -> refused
   await assert.rejects(t.commit_files({ ...args, files: [{ path: "a.txt", text: "three\n" }], plan: d.plan }), /differ from the plan.*dry_run again/);
-  await assert.rejects(t.commit_files({ ...args, message: "other", plan: d.plan }), /differ from the plan/);
+  await assert.rejects(t.commit_files({ ...args, message: "other", plan: d.plan }), /differ from the plan: the commit message is not the one in the dry run/);
   assert.equal(st.writes.length, 0);
   // expected_head_sha that disagrees with the plan
   await assert.rejects(t.commit_files({ ...args, plan: d.plan, expected_head_sha: H2 }), /differs from the plan's head/);

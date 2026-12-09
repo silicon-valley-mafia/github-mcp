@@ -2,7 +2,9 @@
 //   commit_files / patch_text / append_text {..., dry_run: true}
 //     -> the SAME code path builds the change, nothing is written (not even blobs), and the reply shows per file:
 //        create / modify / delete / unchanged / not_found, bytes and blob shas before/after, a unified diff for text,
-//        plus `plan` = p1.<branch head>.<digest of message + exact changes>.
+//        plus `plan` = p2.<branch head>.<digest of message + exact changes>.<message hash>.<file-list hash>.
+//     (p2, 2026-12-10: the two short hashes let a refused write say WHAT differs - the message, the set of files, or
+//     a file's content - instead of "other arguments, message or upload content". p1 tokens are still accepted.)
 //   the same call again with plan: "<token>" (and no dry_run)
 //     -> writes only if the branch is still at the planned head AND the call would write exactly the planned changes;
 //        otherwise nothing is written and the reply says to run dry_run again (stale plan).
@@ -15,7 +17,7 @@ export const DRY_RUN_PROPS = {
   dry_run: { type: "boolean", description: "Only show what would change (diff, blob shas) and return a plan token; nothing is written" },
   plan: { type: "string", description: "Token from a dry_run: write only if the branch is still at the planned commit and the changes are exactly the planned ones" },
 };
-export const PLAN_RE = /^p1\.([0-9a-f]{40})\.([0-9a-f]{24})$/;
+export const PLAN_RE = /^p([12])\.([0-9a-f]{40})\.([0-9a-f]{24})(?:\.([0-9a-f]{8})\.([0-9a-f]{8}))?$/;
 export const DIFF_LIMITS = { fileBytes: 512 * 1024, fileChars: 20000, totalChars: 60000, context: 3, cells: 4000000 };
 
 const blobSha = (buf) => crypto.createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
@@ -25,11 +27,38 @@ export function planDigest(message, files) {
   const changes = files.map((f) => [f.path, f.delete ? "D" : blobSha(f.bytes)]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return crypto.createHash("sha256").update(JSON.stringify([String(message), changes])).digest("hex").slice(0, 24);
 }
-export const makePlan = (head, message, files) => `p1.${head}.${planDigest(message, files)}`;
+const h8 = (s) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 8);
+const fileList = (files) => files.map((f) => [f.path, f.delete ? "D" : "W"]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+export function planParts(message, files) {
+  return { digest: planDigest(message, files), msg: h8(String(message)), set: h8(JSON.stringify(fileList(files))) };
+}
+export function makePlan(head, message, files) {
+  const p = planParts(message, files);
+  return `p2.${head}.${p.digest}.${p.msg}.${p.set}`;
+}
 export function parsePlan(token) {
   const m = PLAN_RE.exec(String(token || "").trim());
-  if (!m) throw new Error("plan must be the token a dry_run returned (p1.<40 hex>.<24 hex>); nothing written");
-  return { head: m[1], digest: m[2] };
+  if (!m || (m[1] === "2") !== (m[4] !== undefined)) {
+    throw new Error("plan must be the token a dry_run returned (p2.<40 hex>.<24 hex>.<8 hex>.<8 hex>); nothing written");
+  }
+  return m[1] === "2" ? { head: m[2], digest: m[3], msg: m[4], set: m[5] } : { head: m[2], digest: m[3] };
+}
+
+// null when the call would write exactly the planned changes, else the refusal text - naming what differs when the
+// token is a p2 one (the ChatGPT connection repeated a bare "differ from the plan" refusal 5x on 2026-12-09).
+export function planMismatch(planned, message, files) {
+  const p = planParts(message, files);
+  if (p.digest === planned.digest) return null;
+  const tail = "; nothing written - run dry_run again";
+  if (!planned.msg) return `these changes differ from the plan (other arguments, message or upload content)${tail}`;
+  const what = [];
+  if (p.msg !== planned.msg) what.push("the commit message is not the one in the dry run");
+  if (p.set !== planned.set) {
+    const now = fileList(files).map(([path, k]) => (k === "D" ? `${path} (delete)` : path));
+    what.push(`the files written or deleted are not the ones in the dry run (this call: ${now.slice(0, 10).join(", ")}${now.length > 10 ? `, +${now.length - 10} more` : ""})`);
+  }
+  if (!what.length) what.push("the new content of at least one file is not the one in the dry run (other text, edits or upload)");
+  return `these changes differ from the plan: ${what.join("; ")}${tail}`;
 }
 
 // dry_run / plan arguments of a write tool -> { dryRun, plan } (refuses both at once and wrong types).
