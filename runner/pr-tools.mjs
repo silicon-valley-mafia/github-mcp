@@ -72,13 +72,16 @@ export function latestReviews(reviews = []) {
   return [...by.values()];
 }
 
+const NOT_FOUND = Symbol("pr-404"); // internal mark, never in a reply
+
 export function makePrTools({ gh }) {
   let calls = 0, prs = 0, errors = 0;
 
   async function one(a, n, include, bodyChars) {
     let p;
     try { p = (await gh("GET", `/repos/${a.owner}/${a.repo}/pulls/${n}`)).data; } catch (e) {
-      return { number: n, error: e.status === 404 ? `pull request #${n} not found in ${a.owner}/${a.repo}` : short(e) };
+      if (e.status === 404) return { number: n, error: `pull request #${n} not found in ${a.owner}/${a.repo}`, [NOT_FOUND]: true };
+      return { number: n, error: short(e) };
     }
     if (!p || typeof p.number !== "number") return { number: n, error: "GitHub returned no pull request" };
     const item = summarise(p, bodyChars);
@@ -139,6 +142,17 @@ export function makePrTools({ gh }) {
         let next = 0;
         const worker = async () => { while (next < list.length) { const i = next++; out[i] = await one(a, list[i], include, bodyChars); } };
         await Promise.all(Array.from({ length: Math.min(PR_LIMITS.concurrency, list.length) }, worker));
+        // Bug hunt 2026-12-10: a repository that does not exist (or this token can't see) answered "ok" with every PR
+        // "not found in owner/repo" - it read like missing PRs. When EVERY item is a 404, look at the repository once.
+        if (out.every((x) => x[NOT_FOUND])) {
+          let repoMissing = false;
+          try { await gh("GET", `/repos/${a.owner}/${a.repo}`); } catch (e) { repoMissing = e.status === 404; }
+          if (repoMissing) {
+            errors += list.length;
+            throw new Error(`repository ${a.owner}/${a.repo} not found, or this token cannot see it (check the owner/repo names and the token's repository access); nothing read`);
+          }
+        }
+        for (const x of out) delete x[NOT_FOUND];
         const bad = out.filter((x) => x.error).length;
         prs += list.length - bad; errors += bad;
         return { owner: a.owner, repo: a.repo, requested: list.length, read: list.length - bad, failed: bad, pull_requests: out };
