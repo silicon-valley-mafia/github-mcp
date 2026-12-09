@@ -36,7 +36,7 @@ test("checkRunArgs: message text may hold links and paths; everything else is st
   }
   const bad = [
     [["commit", "-m", "ok", "https://evil/x"], /URL/], // a pathspec after the message is still checked
-    [["commit", "-F", "/etc/passwd"], /outside/], [["commit", "--file=/etc/x"], /outside/],
+    [["commit", "-F", "/etc/passwd"], /outside/], [["commit", "--file=/etc/x"], /option --file/],
     [["commit", "--", "-m", "https://x/y"], /URL/], // after -- these are paths
     [["log", "-m", "https://x/y"], /URL/], // log -m is not a message option
     [["fetch", "-m", "https://evil/x.git"], /URL/], [["rebase", "-m", "--exec=sh"], /--exec/],
