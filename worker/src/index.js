@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.34.0";
+export const VERSION = "0.34.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -670,6 +670,20 @@ async function handleMcp(request, env, ctx) {
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
     if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200); // keep earlier refusals
+    if (res) { try { await res.body?.cancel(); } catch {} }
+    // Live 2026-12-09 07:43 UTC (run 48240499822): ONE failed forward made the Worker drop a healthy runner; it was never
+    // asked again (it registers only at start), sat idle for 15 min holding its concurrency slot, and 4 wake runs
+    // queued behind it, each replacing the last - agents got RUNNER_STARTING for 15 minutes. Like the timeout path and
+    // wake_runner: ask the runner itself first; drop it only when it really does not answer.
+    if ((await runnerAlive(env, runner)) || (await runnerAlive(env, runner))) {
+      const name = method === "tools/call" && params ? String(params.name || "") : method;
+      let effect = "read";
+      try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
+      const text = effect === "read"
+        ? `RUNNER_BUSY (retryable): ${name} did not get through to the runner (a short network problem; the runner is up). Nothing was changed (it is a read). Repeat the same call.`
+        : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`;
+      return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+    }
     await forgetRunner(env, runner, role);
     const w = await wake(env, role);
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;

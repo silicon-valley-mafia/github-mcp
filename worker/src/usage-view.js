@@ -24,7 +24,18 @@ export function usageView(d, names) {
     bad_args: ["wrong arguments", "the caller (an AI agent) sent arguments the tool refused"],
     refused: ["refused by a rule", "a connection setting, repository rule or safety guard said no"],
     stale_head: ["branch moved", "someone else pushed in between; the write was not applied"],
+    // Every kind runner/audit.mjs ERR_KINDS can write (2026-12-09: "rate_limit" was listed as "rate_limited" and seven
+    // kinds had no words at all; worker/test/usage-view.test.mjs now checks the two lists match).
+    rate_limit: ["out of GitHub calls", "the token had no calls left this hour (or GitHub's short-term limit)"],
     rate_limited: ["out of GitHub calls", "the token had no calls left this hour"],
+    no_access: ["no access", "the token or plan may not do this (GitHub 403, feature not on this plan)"],
+    no_match: ["edit text not found", "an edit's old text / anchor was not in the file (often the file changed)"],
+    ambiguous: ["edit text found twice", "an edit's old text matched more than once; the caller must say which"],
+    too_large: ["too large", "the file, folder or repository was over a size limit"],
+    conflict: ["conflict", "it already existed, or GitHub refused the change as conflicting"],
+    gone_session: ["session ended", "a git session or upload was on a runner that has since been replaced"],
+    timeout: ["took too long", "the call was stopped before it finished"],
+    upstream: ["GitHub trouble", "GitHub answered 5xx or the connection broke"],
     other: ["other", "anything else - look at the audit log"],
     unknown: ["not recorded", "errors from before error kinds were recorded"],
   };

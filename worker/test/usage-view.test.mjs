@@ -55,3 +55,13 @@ test("usage view is self-contained (the admin page copies it with .toString())",
   assert.match(USAGE_VIEW_CSS, /\.uv-cards/);
   assert.doesNotMatch(USAGE_VIEW_CSS, /<\//);
 });
+
+test("usage view: every error kind the runner can record has plain words (lists kept in sync)", async () => {
+  const { ERR_KINDS } = await import("../../runner/audit.mjs");
+  for (const k of [...ERR_KINDS.map(([kind]) => kind), "other"]) {
+    const h = usageView({ ...D, by_tool: [{ tool: "t", calls: 1, errors: 1, error_kinds: { [k]: 1 } }] }, {});
+    const row = h.split("<tr>").find((r) => r.includes("<td>t (1)</td>"));
+    assert.ok(row, `no row for ${k}`);
+    assert.doesNotMatch(row, /<td class="muted"><\/td>/, `kind ${k} has no explanation in usage-view.js KIND`);
+  }
+});

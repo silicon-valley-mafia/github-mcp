@@ -329,11 +329,28 @@ handover_dispatch() {
   log "hand-over: could not start the next runner (HTTP $code); serving until ${MAX_MINUTES} min"
   return 1
 }
+# DROPPED=1: the Worker answered and has NO runner registered in this role (it dropped this one, e.g. after one failed
+# forward - live 2026-12-09 07:43 UTC: the healthy runner sat unused for 15 min while wake runs queued behind it).
+DROPPED=0
 replaced() {
-  local cur
-  cur=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" "$WORKER_URL/health" 2>/dev/null | jq -r --arg k "${HKEY}_run_id" '.[$k] // empty' 2>/dev/null || true)
+  local h cur ok
+  h=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" "$WORKER_URL/health" 2>/dev/null || true)
+  ok=$(printf '%s' "$h" | jq -r '.ok // empty' 2>/dev/null || true)
+  cur=$(printf '%s' "$h" | jq -r --arg k "${HKEY}_run_id" '.[$k] // empty' 2>/dev/null || true)
+  DROPPED=0
+  if [ "$ok" = true ] && [ -z "$cur" ]; then DROPPED=1; return 1; fi
   if [ -n "$cur" ] && [ "$cur" != "$RUN_ID" ]; then NEW_RUN=$cur; return 0; fi
   return 1
+}
+# Register again when dropped (not while handing over: the next runner is about to take the slot anyway). The Worker
+# then routes calls here again, and a wake run already queued for this slot exits at once when it starts (no pending
+# start any more).
+REREGISTERED=0
+reregister_if_dropped() {
+  [ "$DROPPED" = 1 ] && [ "$HANDED" != 1 ] || return 0
+  log "the Worker had no runner registered (it dropped this one); registering again"
+  register_once
+  if [ "$code" = 200 ]; then REREGISTERED=$(( REREGISTERED + 1 )); log "registered again ($REREGISTERED so far)"; else log "registering again failed (HTTP $code)"; fi
 }
 drain() {
   nap 30
@@ -362,6 +379,7 @@ while true; do
   # runner.yml -f reason=handover) or by another runner: check every minute (live 2026-12-05: without this the old run
   # kept its concurrency slot until the idle timeout, so the next hand-over into that slot stayed queued).
   if { [ "$HANDED" = 1 ] || [ $(( LOOP % 3 )) = 0 ]; } && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
+  reregister_if_dropped
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
 st=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)
