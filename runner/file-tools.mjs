@@ -37,8 +37,18 @@ export async function lookupPath(gh, owner, repo, treeSha, path) {
 
 async function headOf(gh, owner, repo, ref) {
   const branch = checkBranch(ref);
-  const r = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`, undefined, { allow: [404] });
-  if (r.status === 404) throw new Error(`branch ${branch} not found in ${owner}/${repo}`);
+  let r;
+  try { r = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`, undefined, { allow: [404] }); } catch (e) {
+    if (e.status !== 404) throw e;
+    r = { status: 404 };
+  }
+  if (r.status === 404) {
+    // Bug hunt 2026-12-10: copy_path on a repository that does not exist said "branch main not found".
+    let gone = false;
+    try { gone = (await gh("GET", `/repos/${owner}/${repo}`, undefined, { allow: [404] })).status === 404; } catch (e) { gone = e.status === 404; }
+    throw new Error(gone ? `repository ${owner}/${repo} not found (or the token cannot see it); nothing written`
+      : `branch ${branch} not found in ${owner}/${repo}; nothing written (check the name with list_branches)`);
+  }
   const head = r.data.object.sha;
   const tree = (await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`)).data.tree.sha;
   return { head, tree };

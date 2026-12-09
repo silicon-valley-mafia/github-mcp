@@ -89,10 +89,11 @@ test("gitConfig defaults and bounds", () => {
 });
 
 // ---------- with a fake git (run everywhere) ----------
-function fakeExec(log, { failClone = false, stdout = "" } = {}) {
+function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } = {}) {
   return async (args, opts) => {
     log.push({ args, env: opts.env, cwd: opts.cwd });
     const i = args.indexOf("clone");
+    if (i >= 0 && missingRepo) return { code: 128, stdout: "", stderr: `Cloning into '${args[args.length - 1]}'...\nremote: Repository not found.\nfatal: repository 'https://github.com/me/r.git/' not found` };
     if (i >= 0) { if (failClone) return { code: 128, stdout: "", stderr: `fatal: auth ${opts.env.GIT_CONFIG_VALUE_0}` }; fs.mkdirSync(args[args.length - 1], { recursive: true }); }
     if (args.includes("lfs") && args.includes("version")) return { code: 1, stdout: "", stderr: "" };
     return { code: 0, stdout: stdout || "abc123\n", stderr: "" };
@@ -124,6 +125,14 @@ test("open: owner checks, token only in env (never argv), session limit, unknown
   await assert.rejects(g.tools.git_run({ session_id: "nope", args: ["status"] }), /not found/);
   await g.tools.git_session_close({ session_id: s.session_id });
   await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
+  g.closeAll();
+});
+
+test("missing repository: named plainly, no temp folder in the message", async () => {
+  const root = tmp();
+  const g = makeGitSessions({ token: "t", env: ENV, root, exec: fakeExec([], { missingRepo: true }) });
+  const e = await g.tools.git_session_open({ owner: "me", repo: "r" }).catch((x) => x);
+  assert.equal(e.message, "git_session_open: repository me/r not found (or the token cannot see it); no session opened");
   g.closeAll();
 });
 
