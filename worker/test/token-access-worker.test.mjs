@@ -93,11 +93,12 @@ const C = {
 const K = Object.keys(C);
 // 1 = allowed, 0 = refused, in the order of K
 const WANT = {
-  "Reviewer (read-only)":                                          "1 0 0 0 0 0 0 0 0 0 0 0 1 0",
-  "Commenter (issues and PR comments, no code)":                   "1 1 1 0 0 0 0 0 0 0 0 0 1 0",
-  "Branch writer (agent/* only)":                                  "1 1 1 0 1 0 0 0 0 0 0 0 1 0",
-  "Maintainer (any branch, no deleting)":                          "1 1 1 1 1 1 1 0 0 0 0 1 1 1",
-  "Full access":                                                   "1 1 1 1 1 1 1 0 1 1 1 1 1 1",
+  "Risk 1: Reviewer (read-only)":                                  "1 0 0 0 0 0 0 0 0 0 0 0 1 0",
+  "Risk 2: Commenter (issues and PR comments, no code)":           "1 1 1 0 0 0 0 0 0 0 0 0 1 0",
+  "Risk 3: Branch writer (agent/* only)":                          "1 1 1 0 1 0 0 0 0 0 0 0 1 0",
+  "Risk 4: Maintainer (any branch, no deleting)":                  "1 1 1 1 1 1 1 0 0 0 0 1 1 1",
+  "Risk 5: Full access":                                           "1 1 1 1 1 1 1 0 1 1 1 1 1 1",
+  "AI chat with writes (ChatGPT / Claude, no deletes)":            "1 1 1 1 1 1 1 0 0 0 0 0 1 1",
   "Like ChatGPT's GitHub app (read code)":                         "1 0 0 0 0 0 0 0 0 0 0 0 1 0",
   "Like Claude's GitHub integration (file contents only)":         "1 0 0 0 0 0 0 0 0 0 0 0 0 0",
   "Like GitHub MCP server, read-only mode":                        "1 0 0 0 0 0 0 0 0 0 0 0 0 0",
@@ -125,6 +126,11 @@ test("presets: full definitions, notes for each, risk order 1..5", () => {
     assert.equal(f.workflow_writes, "off", `${n}: workflow writes never come from a preset`);
     assert.ok(PRESET_NOTES[n] && PRESET_NOTES[n].length > 20, `${n} has a note`);
   }
+  // the AI chat preset: gh, Actions triggers and other accounts' tokens are off
+  const ai = BUILTIN_PRESETS["AI chat with writes (ChatGPT / Claude, no deletes)"];
+  for (const t of ["gh_run", "actions_run_trigger"]) assert.ok(ai.deny_tools.includes(t), t);
+  assert.equal(ai.extra_tokens, "none");
+  assert.ok(Object.keys(BUILTIN_PRESETS).slice(0, 5).every((n, i) => n.startsWith(`Risk ${i + 1}: `)), "ladder names carry their risk number");
   const risk = Object.entries(PRESET_NOTES).filter(([, t]) => /^Risk \d of 5/.test(t)).map(([, t]) => Number(t[5]));
   assert.deepEqual(risk, [1, 2, 3, 4, 5]);
 });

@@ -321,7 +321,7 @@ test("presets: applyPreset overlays only permission fields; built-ins are valid"
   assert.deepEqual(Object.keys(applyPreset({}, all)).sort(), [...PRESET_FIELDS].sort());
   assert.deepEqual(Object.keys(presetFields(all)).sort(), [...PRESET_FIELDS].sort());
   for (const [n, f] of Object.entries(BUILTIN_PRESETS)) for (const k of Object.keys(f)) assert.ok(PRESET_FIELDS.includes(k), n + " " + k);
-  assert.equal(riskyChanges({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, applyPreset({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, BUILTIN_PRESETS["Full access"]), ["read-only", "read-write", "full"]).length >= 1, true, "Full preset triggers the big warning");
+  assert.equal(riskyChanges({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, applyPreset({ tier: "read-write", repos: ["me/a"], write_branches: ["x"] }, BUILTIN_PRESETS["Risk 5: Full access"]), ["read-only", "read-write", "full"]).length >= 1, true, "Full preset triggers the big warning");
 });
 
 test("presets API: save / replace / delete, kept with the profiles across admin OFF/ON, validated, logged", async () => {
