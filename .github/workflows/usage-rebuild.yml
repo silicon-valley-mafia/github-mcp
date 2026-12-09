@@ -88,10 +88,15 @@ jobs:
           if [ "$new_events" -lt "$cur_events" ] && [ "$FORCE" != true ]; then
             echo "::error::rebuilt rollup has fewer events ($new_events) than the current one ($cur_events): not written (use force)."; exit 1
           fi
-          if [ -n "$sha" ] && cmp -s <(jq -r '.content' cur.json | base64 -d) new.json; then echo "- unchanged: nothing written" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          if [ -n "$sha" ]; then
+            jq -r '.content' cur.json | base64 -d > cur.dec
+            if cmp -s cur.dec new.json; then echo "- unchanged: nothing written" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          fi
           br=""; [ -n "${BRANCH_IN:-}" ] && br="$BRANCH_IN"
+          # Content via a file: a busy day's rollup is >128 KB of base64, over Linux's per-argument limit.
+          base64 -w0 < new.json > content.b64
           jq -n --arg m "usage rollup: rebuild $day from the full raw audit log ($new_events events, #160)" \
-            --arg c "$(base64 -w0 < new.json)" --arg s "$sha" --arg b "$br" \
+            --rawfile c content.b64 --arg s "$sha" --arg b "$br" \
             '{message:$m, content:$c} + (if $s == "" then {} else {sha:$s} end) + (if $b == "" then {} else {branch:$b} end)' > put.json
           code=$(curl -sS -o put.out -w '%{http_code}' -X PUT "${H[@]}" -H "Accept: application/vnd.github+json" "$api/$udir/$month/$day.json" --data @put.json)
           if [ "$code" != 200 ] && [ "$code" != 201 ]; then echo "::error::writing the rollup failed (HTTP $code): $(jq -r '.message // empty' put.out)"; exit 1; fi
