@@ -37,6 +37,10 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["download_folder failed: repository archive is 1036942019 bytes, over 524288000", "too_large"],
     ["repository is about 989 MB, too large to download whole (archive limit 500 MB)", "too_large"],
     ["docs/a.md is a file, not a folder; use read_file_any_size", "bad_args"],
+    ["missing required parameter for method list_workflow_jobs: resource_id", "bad_args"],
+    ["failed to list alerts: GET https://api.github.com/repos/o/r/secret-scanning/alerts: 403 Resource not accessible by integration []", "no_access"],
+    ["failed to create repository ruleset: 403 Upgrade to GitHub Pro or make this repository public to enable this feature.", "no_access"],
+    ["You have exceeded a secondary rate limit (403)", "rate_limit"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);
