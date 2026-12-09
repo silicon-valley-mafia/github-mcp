@@ -145,6 +145,14 @@ test("grep_repo: one archive download, text matches, binary skipped, context", a
   out = await t.grep_repo({ owner: "me", repo: "r", pattern: "^module\\s", regex: true, path_regex: "\\.v$", ref: "main" });
   assert.equal(out.files_with_matches, 1);
   assert.equal(gh.calls.filter((c) => c.url.includes("/tarball/")).length, 3);
+  // path_prefix may name one file (before: 0 files scanned, no word)
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "foo", path_prefix: "src/a.v" });
+  assert.deepEqual([out.files_scanned, out.match_count, out.note], [1, 1, undefined]);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "foo", path_prefix: "/src/" });
+  assert.deepEqual([out.files_scanned, out.match_count, out.note], [1, 1, undefined]);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "foo", path_prefix: "src/a" });
+  assert.equal(out.files_scanned, 0, "a prefix is a path, not a string prefix");
+  assert.match(out.note, /no files under path_prefix "src\/a" at main/);
 });
 
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {

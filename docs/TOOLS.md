@@ -400,7 +400,7 @@ Search the text of every file in a repository at a ref, private repositories inc
 | `ref` | string |  | Branch, tag or commit (default: default branch) |
 | `regex` | boolean |  | Treat pattern as a regular expression |
 | `ignore_case` | boolean |  | Case-insensitive |
-| `path_prefix` | string |  | Only files under this folder |
+| `path_prefix` | string |  | Only files under this folder (a single file path works too) |
 | `path_regex` | string |  | Only paths matching this regex, e.g. \.v$ |
 | `context` | integer |  | Lines of context around each match (0-3, default 0) |
 | `max_matches` | integer |  | Stop after this many matches (default 200, max 2000) |
