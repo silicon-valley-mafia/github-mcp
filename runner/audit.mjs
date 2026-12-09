@@ -3,16 +3,17 @@
 // forwarded calls, or POST /audit for refused calls). The runner batches them and appends JSON lines to a PRIVATE repo
 // whose name comes ONLY from the secret AUDIT_LOG_REPO (never written in this repo, never printed).
 // Events hold who/what/where, never argument values: time, connection id, tool, effect, decision, code, repo,
-// branch, first path, outcome, duration.
+// branch, first path, outcome, duration. Errors of kind "other" also keep a short cleaned message (msg, errMsgOf).
 
 import { extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
 import { rollupUpdater, usageSettings } from "./usage-rollup.mjs";
+import { PATTERNS as SECRET_SHAPES } from "./redact.mjs";
 
 const MAX_BUFFER = 5000;
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
 // src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
 // internal area of a "(internal)" line (audit, labels, guards, polling, other).
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16 };
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16, msg: 160 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -78,6 +79,30 @@ export function errKindOf(body) {
   text = text.slice(0, 4000);
   for (const [k, re] of ERR_KINDS) if (re.test(text)) return k;
   return "other";
+}
+
+// Owner ruling 2026-12-09 (Deepesh: yes): for kind "other" ONLY, keep a short, cleaned message so unexplained errors
+// can be diagnosed. Written to the private audit log only - never sent anywhere else. Cleaning, in order:
+//   - anything quoted ("...", '...', `...`) -> "…" (quotes can carry file content or argument values)
+//   - secret shapes (redact.mjs PATTERNS) -> [secret]
+//   - any run of 20+ token-like characters (keys, signatures, SHAs) -> [id]
+//   - XML/HTML tags dropped, whitespace collapsed, cut to MSG_MAX characters.
+export const MSG_MAX = 120;
+export function errMsgOf(body, kind) {
+  if (kind !== "other") return undefined;
+  let text = "";
+  try {
+    const m = JSON.parse(body);
+    if (m && m.error) text = String(m.error.message || "");
+    else if (m && m.result && m.result.isError) text = (m.result.content || []).map((c) => (c && c.type === "text" ? c.text : "")).join(" ");
+  } catch { return undefined; }
+  text = text.slice(0, 4000)
+    .replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|\u201c[^\u201d\n]*\u201d/g, "\u2026");
+  for (const [, re] of SECRET_SHAPES) text = text.replace(new RegExp(re.source, re.flags), "[secret]");
+  text = text.replace(/[A-Za-z0-9+/=_.-]{20,}/g, (w) => (/^[a-z][a-z_.-]*$/.test(w) && !/^[0-9a-f]+$/.test(w) ? w : "[id]"))
+    .replace(/<[^>]{0,200}>/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  return text.length > MSG_MAX ? text.slice(0, MSG_MAX - 1) + "\u2026" : text;
 }
 
 // repoSpec = "owner/name" (from the secret). appendText = the append_text tool (server-side append with retries).
@@ -272,9 +297,10 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       const replyText = Buffer.concat(parts).toString("utf8");
       const outcome = outcomeOf(replyText);
       const err = outcome === "error" ? errKindOf(replyText) : undefined;
+      const msg = err ? errMsgOf(replyText, err) : undefined;
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);

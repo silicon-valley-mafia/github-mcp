@@ -98,6 +98,11 @@ repo: time, connection id, tool, effect, decision, code, repo, branch, first pat
 values or file contents**. Needs **Contents: Read and write** on that repo for `MCP_GH_PAT`, and its owner in
 `ALLOWED_OWNERS`. Refusals that happen while the runner sleeps are sent with the next call (best effort).
 
+Failed calls also carry `err`, one word saying why (refused, not_found, no_match, bad_args, rate_limit, no_access, ...).
+Only when no word fits (`err: "other"`) the line also keeps `msg`: the first 120 characters of the error text after
+cleaning - anything in quotes becomes `…`, secret-shaped strings become `[secret]`, long ids / SHAs / signatures become
+`[id]`, tags are dropped. `msg` goes to this private log only; the caller's reply is unchanged (runner 0.58.0).
+
 ## Rules tightened by the 2026-12-01 review (Worker 0.5.1)
 
 - **Protected paths** are checked on every path-like argument: `path`, `target`, `files[].path`, `parts[]`, `items[].from` / `items[].to` (copy_path), and more. Paths are normalised first (`./x`, `/x`, `a//b` all count as the plain path), and `*` also covers line breaks.
