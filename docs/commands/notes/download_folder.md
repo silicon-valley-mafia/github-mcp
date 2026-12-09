@@ -25,6 +25,9 @@ Next slices: same call plus `offset` = `next_offset`, `ref` = the returned `comm
 ## Limits and refusals
 
 - Folder at most 200 MB and 20,000 files; Git LFS files come back as pointer files.
+- Big repositories (over 150 MB, e.g. the artifacts shards): a folder is read file by file from its git tree instead
+  of the whole archive - at most 2,000 files (narrow with `include` / `exclude`); the reply says `route`. The whole
+  repository (`path: ""`) of one over the 500 MB archive limit is refused at once.
 - `include` / `exclude`: up to 50 globs each, relative to the folder.
 - A later slice whose zip differs (`expected_sha256`) is refused - always pin `ref` to the first reply's commit.
 - `save_to` writes a commit (write permission on the target).

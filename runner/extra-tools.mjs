@@ -8,6 +8,7 @@ import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTarg
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
+import { BIG_REPO_BYTES, TREE_ROUTE, repoInfo, folderTree, blobBytes, mapLimit, mb } from "./big-repo.mjs";
 
 const MAX_INLINE = 200000;
 const DEFAULT_INLINE = 30000;
@@ -207,7 +208,8 @@ export const EXTRA_TOOLS = [
     description:
       "Search the text of every file in a repository at a ref, private repositories included (GitHub code search " +
       "often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate " +
-      "limits. Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.",
+      "limits. In a repository over 150 MB give path_prefix: then only that folder's files are read (at most 2,000). " +
+      "Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.",
     inputSchema: S({
       owner: OWNER, repo: REPO, pattern: str("Text (or regex) to find"), ref: str("Branch, tag or commit (default: default branch)"),
       regex: bool("Treat pattern as a regular expression"), ignore_case: bool("Case-insensitive"),
@@ -578,7 +580,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (typeof a.pattern !== "string" || !a.pattern) throw new Error("pattern is required");
       const prefix = String(a.path_prefix || "").replace(/^\/+|\/+$/g, "");
       if (prefix) checkReadPath(prefix);
-      const ref = a.ref || (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data.default_branch;
+      const info = await repoInfo(gh, a.owner, a.repo);
+      const ref = a.ref || info.default_branch;
       const re = a.regex ? new RegExp(a.pattern, a.ignore_case ? "i" : "") : null;
       const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
       const hit = (line) => (re ? re.test(line) : (a.ignore_case ? line.toLowerCase() : line).includes(needle));
@@ -586,23 +589,18 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const ctx = Math.min(3, Math.max(0, Number(a.context) || 0));
       const maxMatches = Math.min(2000, Math.max(1, Number(a.max_matches) || 200));
       const maxFile = Math.max(1, Number(a.max_file_bytes) || 2000000);
-      const tgz = await gh("GET", `/repos/${a.owner}/${a.repo}/tarball/${encPath(ref)}`, undefined, { raw: true });
-      if (tgz.length > MAX_TARBALL) throw new Error(`archive is ${tgz.length} bytes, over ${MAX_TARBALL}`);
-      const tar = zlib.gunzipSync(tgz, { maxOutputLength: MAX_UNPACKED });
       const matches = [];
       const files = new Set();
       let scanned = 0; let skippedBinary = 0; let skippedLarge = 0; let truncated = false;
-      outer: for (const f of untar(tar)) {
-        const rel = f.path.split("/").slice(1).join("/");
-        if (!rel || (prefix && !rel.startsWith(prefix + "/"))) continue;
-        if (pathRe && !pathRe.test(rel)) continue;
-        if (f.data.length > maxFile) { skippedLarge++; continue; }
-        if (f.data.includes(0)) { skippedBinary++; continue; }
+      // false = stop (max_matches reached)
+      const scanFile = (rel, data) => {
+        if (data.length > maxFile) { skippedLarge++; return true; }
+        if (data.includes(0)) { skippedBinary++; return true; }
         scanned++;
-        const lines = f.data.toString("utf8").split(/\r?\n/);
+        const lines = data.toString("utf8").split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           if (!hit(lines[i])) continue;
-          if (matches.length >= maxMatches) { truncated = true; break outer; }
+          if (matches.length >= maxMatches) { truncated = true; return false; }
           const m = { path: rel, line: i + 1, text: lines[i].slice(0, 300) };
           if (ctx) {
             m.before = lines.slice(Math.max(0, i - ctx), i).map((l) => l.slice(0, 300));
@@ -611,12 +609,51 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           matches.push(m);
           files.add(rel);
         }
-      }
-      return {
-        ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
-        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge,
-        archive_bytes: tgz.length, matches,
+        return true;
       };
+      const result = (extra) => ({
+        ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
+        match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...extra, matches,
+      });
+      // Big repository + a folder: read just that folder's files (big-repo.mjs) instead of the whole archive.
+      if (prefix && info.bytes > BIG_REPO_BYTES) {
+        const c = await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${encPath(ref)}`);
+        const commit = c.data && c.data.sha;
+        if (!commit) throw new Error(`ref ${ref} not found in ${a.owner}/${a.repo}`);
+        const list = (await folderTree(gh, a.owner, a.repo, commit, prefix))
+          .filter((e) => e.mode !== "120000")
+          .map((e) => ({ ...e, rel: `${prefix}/${e.path}` }))
+          .filter((e) => !pathRe || pathRe.test(e.rel));
+        const want = list.filter((e) => e.size <= maxFile);
+        skippedLarge += list.length - want.length;
+        if (want.length > TREE_ROUTE.files) {
+          throw new Error(`${prefix} has ${want.length} files to search. The repository is about ${mb(info.bytes)}, so grep_repo ` +
+            `reads a folder file by file, at most ${TREE_ROUTE.files} files: pass a deeper path_prefix or a path_regex`);
+        }
+        for (let i = 0; i < want.length && !truncated; i += 32) {
+          const batch = want.slice(i, i + 32);
+          const datas = await mapLimit(batch, TREE_ROUTE.concurrency, (e) => blobBytes(gh, a.owner, a.repo, e.sha));
+          for (let k = 0; k < batch.length; k++) if (!scanFile(batch[k].rel, datas[k])) break;
+        }
+        return result({ commit, route: "folder files (big repository)", archive_bytes: null });
+      }
+      if (info.bytes > MAX_TARBALL) {
+        throw new Error(`repository is about ${mb(info.bytes)}, too large to search whole (archive limit ${mb(MAX_TARBALL)}). ` +
+          "Pass path_prefix (a folder): then only that folder's files are read");
+      }
+      const tgz = await gh("GET", `/repos/${a.owner}/${a.repo}/tarball/${encPath(ref)}`, undefined, { raw: true });
+      if (tgz.length > MAX_TARBALL) {
+        throw new Error(`repository archive is too large (${mb(tgz.length)}, limit ${mb(MAX_TARBALL)}). ` +
+          "Pass path_prefix (a folder): in a big repository only that folder's files are read");
+      }
+      const tar = zlib.gunzipSync(tgz, { maxOutputLength: MAX_UNPACKED });
+      for (const f of untar(tar)) {
+        const rel = f.path.split("/").slice(1).join("/");
+        if (!rel || (prefix && !rel.startsWith(prefix + "/"))) continue;
+        if (pathRe && !pathRe.test(rel)) continue;
+        if (!scanFile(rel, f.data)) break;
+      }
+      return result({ archive_bytes: tgz.length });
     },
 
     async sub_issues(a) {

@@ -9,6 +9,7 @@
 // Loaded by runner/server.mjs. Checks ALLOWED_OWNERS; save_to also follows the write-path rules.
 import zlib from "node:zlib";
 import { checkRepo, checkReadPath, checkWritePath, commitChanges, pathKind, gitBlobSha, sha256, readCalls } from "./aggregator.mjs";
+import { BIG_REPO_BYTES, TREE_ROUTE, repoInfo, folderTree, blobBytes, mapLimit, mb } from "./big-repo.mjs";
 
 export const LIMITS = {
   tarball: 500 * 1024 * 1024, // compressed archive download
@@ -158,7 +159,8 @@ export const FOLDER_TOOLS = [
     name: "download_folder",
     description:
       "Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository " +
-      "archive once and keeps only that folder. format \"zip\" (default): returns the zip's size, SHA-256, a file manifest " +
+      "archive once and keeps only that folder (in a repository over 150 MB it reads just that folder's files instead, at most " +
+      "2,000). format \"zip\" (default): returns the zip's size, SHA-256, a file manifest " +
       "(path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and " +
       "ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip " +
       "is committed to a repository instead (for chats that can't take big replies). format \"files\": the manifest plus " +
@@ -219,9 +221,23 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const hit = cache.get(key);
     if (hit && now() - hit.at < CACHE_TTL_MS) { stats.cache_hits++; return hit.result; }
     const inc = globList(a.include, "include"), exc = globList(a.exclude, "exclude");
+    const info = await repoInfo(gh, a.owner, a.repo);
+    if (folder && info.bytes > BIG_REPO_BYTES) {
+      const result = await collectByTree(a, commit, folder, inc, exc, info);
+      cache.set(key, { at: now(), result });
+      while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+      return result;
+    }
+    if (info.bytes > LIMITS.tarball) {
+      throw new Error(`repository is about ${mb(info.bytes)}, too large to download whole (archive limit ${mb(LIMITS.tarball)}). ` +
+        "Pass path = a folder: then only that folder's files are read");
+    }
     const tgz = await gh("GET", `/repos/${a.owner}/${a.repo}/tarball/${commit}`, undefined, { raw: true });
     stats.archives++;
-    if (tgz.length > LIMITS.tarball) throw new Error(`repository archive is ${tgz.length} bytes, over ${LIMITS.tarball}`);
+    if (tgz.length > LIMITS.tarball) {
+      throw new Error(`repository archive is too large (${mb(tgz.length)}, limit ${mb(LIMITS.tarball)}). ` +
+        "Pass path = a folder: in a big repository only that folder's files are read");
+    }
     let tar;
     try { tar = zlib.gunzipSync(tgz, { maxOutputLength: LIMITS.unpacked }); } catch (e) { throw new Error(`could not unpack the archive (${String(e.message).slice(0, 120)}); repository over 1 GB unpacked?`); }
     const pre = folder ? `${folder}/` : "";
@@ -254,6 +270,32 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     cache.set(key, { at: now(), result });
     while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
     return result;
+  }
+
+  // Big repository (big-repo.mjs): the folder's git tree, then each file as a blob. Same result shape as the archive
+  // route (git trees list no empty folders either, so the file lists match).
+  async function collectByTree(a, commit, folder, inc, exc, info) {
+    const entries = (await folderTree(gh, a.owner, a.repo, commit, folder))
+      .filter((e) => (!inc.length || inc.some((r) => r.test(e.path))) && !exc.some((r) => r.test(e.path)));
+    if (entries.length > TREE_ROUTE.files) {
+      throw new Error(`folder has ${entries.length} files. The repository is about ${mb(info.bytes)}, so download_folder reads a ` +
+        `folder file by file, at most ${TREE_ROUTE.files} files: narrow it with path / include / exclude`);
+    }
+    const total = entries.reduce((n, e) => n + e.size, 0);
+    if (total > LIMITS.folder) throw new Error(`folder is over ${LIMITS.folder} bytes; narrow it with path / include / exclude`);
+    stats.tree_reads = (stats.tree_reads || 0) + 1;
+    const datas = await mapLimit(entries, TREE_ROUTE.concurrency, (e) => blobBytes(gh, a.owner, a.repo, e.sha));
+    const files = entries.map((e, i) => {
+      const data = datas[i];
+      const symlink = e.mode === "120000";
+      return {
+        path: e.path, type: symlink ? "symlink" : "file", bytes: data.length,
+        mode: symlink ? "120000" : e.mode === "100755" ? "100755" : "100644",
+        git_blob_sha: gitBlobSha(data), data,
+        lfs_pointer: !symlink && data.length < 300 && data.subarray(0, LFS_HEAD.length).toString("utf8") === LFS_HEAD,
+      };
+    });
+    return { files, total: files.reduce((n, f) => n + f.bytes, 0), route: "folder files (big repository)" };
   }
 
   function zipOf(res) {
@@ -290,7 +332,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const lfs = res.files.filter((f) => f.lfs_pointer).length;
     const base = {
       owner: a.owner, repo: a.repo, path: folder, ref: a.ref || null, commit, format,
-      file_count: res.files.length, total_bytes: res.total,
+      file_count: res.files.length, total_bytes: res.total, ...(res.route ? { route: res.route } : {}),
       ...(lfs ? { lfs_pointers: lfs, lfs_note: "Git LFS files are returned as their pointer files (fetch real content with a git session)" } : {}),
     };
 

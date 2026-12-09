@@ -1,0 +1,79 @@
+// Audit 2026-12-09: repo: "owner/name" failed every tool with a bare "bad repo". The Worker now splits it before the
+// permission check, the audit line and forwarding.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fixRepoArgs } from "../src/repo-args.js";
+import { keyId } from "../src/profiles.js";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+
+test("fixRepoArgs: splits only unambiguous owner/name forms", () => {
+  assert.deepEqual(fixRepoArgs({ owner: "me", repo: "me/r", path: "a" }), { owner: "me", repo: "r", path: "a" });
+  assert.deepEqual(fixRepoArgs({ owner: "Me", repo: "me/r" }), { owner: "Me", repo: "r" }, "owner case is not a conflict");
+  assert.deepEqual(fixRepoArgs({ repo: "me/r" }), { owner: "me", repo: "r" }, "missing owner is filled");
+  assert.deepEqual(fixRepoArgs({ owner: "me", repo: "https://github.com/me/r.git" }), { owner: "me", repo: "r" });
+  assert.deepEqual(fixRepoArgs({ owner: "me", repo: "r", source_owner: "me", source_repo: "me/s" }), { owner: "me", repo: "r", source_owner: "me", source_repo: "s" });
+  assert.deepEqual(fixRepoArgs({ owner: "me", repo: "r", sub_repo: "you/s" }), { owner: "me", repo: "r", sub_owner: "you", sub_repo: "s" });
+  assert.equal(fixRepoArgs({ owner: "me", repo: "r" }), null, "nothing to fix");
+  assert.equal(fixRepoArgs({ owner: "you", repo: "me/r" }), null, "two different owners: never guessed");
+  assert.equal(fixRepoArgs({ owner: "me", repo: "me/r/x" }), null, "not owner/name");
+  assert.equal(fixRepoArgs({ owner: "me", repo: "me/.." }), null);
+  assert.equal(fixRepoArgs({ owner: 5, repo: "me/r" }), null);
+  assert.equal(fixRepoArgs(null), null);
+  assert.equal(fixRepoArgs([]), null);
+  const a = { owner: "me", repo: "me/r" };
+  fixRepoArgs(a);
+  assert.equal(a.repo, "me/r", "the input is not changed");
+});
+
+const MCP_KEY = "client-key-xxxxxxxxxxxxxxxx";
+const TUNNEL = "https://ra-test-tunnel.trycloudflare.com";
+function kv() {
+  const m = new Map();
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+}
+let forwarded = [];
+globalThis.fetch = async (url, init = {}) => {
+  if (String(url) === `${TUNNEL}/mcp`) {
+    forwarded.push({ headers: init.headers, body: JSON.parse(init.body) });
+    const m = JSON.parse(init.body);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "ran" }], isError: false } }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  return new Response(null, { status: 204 });
+};
+async function setup(profile) {
+  _resetMemory(); _resetSettings();
+  const env = { MCP_KEY, RUNNER_KEY: "runner-key-zzzzzzzzzzzzzzzz", MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", AUDIT: "on" };
+  env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now(), caps: ["unwrap"] }));
+  env.STATE.m.set("profiles", JSON.stringify({ version: 1, seeded: "x", connections: { [await keyId(MCP_KEY)]: profile } }));
+  return env;
+}
+const call = (env, params) => worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+  method: "POST",
+  headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params }),
+}), env, { waitUntil() {} });
+const audit = (h) => JSON.parse(Buffer.from(h["x-audit"], "base64url").toString("utf8"));
+
+test("worker: a direct call and a github-wrapped call both reach the runner as owner + name; audit shows the real repo", async () => {
+  const env = await setup({ tier: "full" });
+  forwarded = [];
+  const r1 = await call(env, { name: "list_files", arguments: { owner: "o", repo: "o/r", path: "x" } });
+  assert.equal(r1.status, 200);
+  assert.deepEqual(forwarded[0].body.params, { name: "list_files", arguments: { owner: "o", repo: "r", path: "x" } });
+  assert.equal(audit(forwarded[0].headers).at(-1).repo, "o/r");
+  forwarded = [];
+  await call(env, { name: "github", arguments: { tool: "list_commits", arguments: { owner: "o", repo: "o/r" } } });
+  assert.deepEqual(forwarded[0].body.params, { name: "list_commits", arguments: { owner: "o", repo: "r" } }, "re-encoded inner call");
+  assert.equal(forwarded[0].headers["x-mcp-unwrap"], undefined, "no runner-side unwrap of the original bytes");
+  forwarded = [];
+  await call(env, { name: "list_files", arguments: { owner: "o", repo: "r" } });
+  assert.deepEqual(forwarded[0].body.params.arguments, { owner: "o", repo: "r" }, "a normal call is untouched");
+});
+
+test("worker: per-repo permissions are checked against the split repo", async () => {
+  const env = await setup({ tier: "read-only", repos: ["o/r"] });
+  forwarded = [];
+  const r = await (await call(env, { name: "list_files", arguments: { owner: "o", repo: "o/r" } })).json();
+  assert.equal(r.result.isError, false, JSON.stringify(r));
+  assert.equal(forwarded.length, 1);
+});

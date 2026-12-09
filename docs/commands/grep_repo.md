@@ -6,13 +6,13 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.57.1 |
+| Source | this server - runner 0.58.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
 ## What it does
 
-Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate limits. Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.
+Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate limits. In a repository over 150 MB give path_prefix: then only that folder's files are read (at most 2,000). Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.
 
 ## Arguments
 
@@ -60,6 +60,9 @@ Finding text in a repository - especially a PRIVATE one, where GitHub code searc
 - `max_matches` default 200, max 2000; `context` 0-3 lines.
 - Binary files and files over `max_file_bytes` (default 2,000,000) are skipped and counted.
 - Regex = JavaScript syntax; an invalid regex is refused.
+- Big repositories (over 150 MB, e.g. the artifacts shards): give `path_prefix`. Then only that folder's files are
+  read one by one (at most 2,000 after `path_regex` / `max_file_bytes`; the reply says `route` and `commit`).
+  Without `path_prefix` such a repository is refused at once if it is over the 300 MB archive limit.
 
 ## Related
 

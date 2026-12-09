@@ -6,13 +6,13 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.57.1 |
+| Source | this server - runner 0.58.0 |
 | How to call | listed directly (core) |
 | Permission class | read |
 
 ## What it does
 
-Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder. format "zip" (default): returns the zip's size, SHA-256, a file manifest (path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip is committed to a repository instead (for chats that can't take big replies). format "files": the manifest plus the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path "" = whole repository. Limits: folder <= 200 MB, <= 20,000 files; Git LFS files come back as pointer files.
+Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a repository over 150 MB it reads just that folder's files instead, at most 2,000). format "zip" (default): returns the zip's size, SHA-256, a file manifest (path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip is committed to a repository instead (for chats that can't take big replies). format "files": the manifest plus the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path "" = whole repository. Limits: folder <= 200 MB, <= 20,000 files; Git LFS files come back as pointer files.
 
 ## Arguments
 
@@ -66,6 +66,9 @@ Next slices: same call plus `offset` = `next_offset`, `ref` = the returned `comm
 ## Limits and refusals
 
 - Folder at most 200 MB and 20,000 files; Git LFS files come back as pointer files.
+- Big repositories (over 150 MB, e.g. the artifacts shards): a folder is read file by file from its git tree instead
+  of the whole archive - at most 2,000 files (narrow with `include` / `exclude`); the reply says `route`. The whole
+  repository (`path: ""`) of one over the 500 MB archive limit is refused at once.
 - `include` / `exclude`: up to 50 globs each, relative to the folder.
 - A later slice whose zip differs (`expected_sha256`) is refused - always pin `ref` to the first reply's commit.
 - `save_to` writes a commit (write permission on the target).
