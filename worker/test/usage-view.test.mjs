@@ -1,0 +1,57 @@
+// Usage dashboard view (2026-12-09): pictures instead of number tables; pure function copied into the admin page.
+import test from "node:test";
+import assert from "node:assert/strict";
+import vm from "node:vm";
+import { usageView, USAGE_VIEW_CSS } from "../src/usage-view.js";
+
+const D = {
+  days: ["2026-12-07", "2026-12-08"], missing: ["2026-12-06"], test_calls: { calls: 5, errors: 2, included: false },
+  totals: { calls: 412, errors: 37, refused: 3, writes: 96, gh: 1530, avg_ms: 1840, p50: "<=1 s", p95: "<=10 s" },
+  by_tool: [
+    { tool: "patch_text", calls: 120, errors: 9, error_kinds: { stale_head: 2, bad_args: 7 } },
+    { tool: "get_file_contents", calls: 90, errors: 20, error_kinds: { not_found: 20 } },
+    { tool: "<img src=x onerror=alert(1)>", calls: 3, errors: 0 },
+  ],
+  by_conn: [{ conn: "2f537864", calls: 300, errors: 30 }, { conn: "test:e2e", calls: 5, errors: 2 }],
+  by_source: [{ source: "app", calls: 200 }, { source: "primary (internal:audit)", calls: 10 }],
+  gh_by_source: { app: 900, primary: 500, "app/mcp": 100, "extra:friend": 30, "primary/git": 4 },
+  repos: [{ repo: "o/TDrive", calls: 200, writes: 40 }],
+  series: { unit: "day", points: [{ t: "2026-12-06", calls: 0, errors: 0, internal_gh: 0 }, { t: "2026-12-07", calls: 200, errors: 30, internal_gh: 3 }, { t: "2026-12-08", calls: 212, errors: 7, internal_gh: 0 }] },
+  slowest: [{ at: "2026-12-08T10:22:01Z", tool: "git_push", repo: "o/r", ms: 65000 }],
+  rate_low: { primary: { min: 600, limit: 5000, at: "2026-12-08T10" }, app: { min: 7000, limit: 7600, at: "2026-12-08T01" } },
+};
+
+test("usage view: plain-words verdict, cards, chart, gauges, kinds; escaped; no inline styles", () => {
+  const h = usageView(D, { "2f537864": "bridge" });
+  assert.match(h, /412 tool calls in the last 3 days; 9% of them failed\./);
+  assert.match(h, /Most failures were \u201cnot found\u201d \(20\) - usually harmless\./);
+  assert.match(h, /Watch out: your token \(main\) got down to 12% of its hourly GitHub calls/);
+  assert.match(h, /<svg class="uv-chart"/);
+  assert.match(h, /reserve app via official server/);
+  assert.match(h, /extra token friend/);
+  assert.match(h, /your token \(main\) via git/);
+  assert.match(h, /bridge \(2f537864\)/);
+  assert.match(h, /self-test e2e/);
+  assert.match(h, /branch moved/);
+  assert.match(h, /git_push<\/b> on o\/r took <b>1\.1 min/);
+  assert.match(h, /<details class="uv-det">/);
+  assert.doesNotMatch(h, /<img/);
+  assert.doesNotMatch(h, / style=/, "CSP: no inline style attributes");
+  assert.doesNotMatch(h, /<\/script/i);
+});
+
+test("usage view: empty / one-day hourly / no rate data do not throw", () => {
+  const h = usageView({ totals: { calls: 0 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: [], missing: [] }, {});
+  assert.match(h, /No tool calls today\./);
+  const one = usageView({ ...D, rate_low: undefined, series: { unit: "hour", points: [{ t: "2026-12-08T10", calls: 3, errors: 1, internal_gh: 0 }] } });
+  assert.match(one, /10:00/);
+  assert.match(one, /Calls per hour/);
+});
+
+test("usage view is self-contained (the admin page copies it with .toString())", () => {
+  const ctx = vm.createContext({ D });
+  vm.runInContext("var __name=(f)=>f;" + usageView.toString() + ";globalThis.out=usageView(D,{})", ctx);
+  assert.match(ctx.out, /uv-verdict/);
+  assert.match(USAGE_VIEW_CSS, /\.uv-cards/);
+  assert.doesNotMatch(USAGE_VIEW_CSS, /<\//);
+});
