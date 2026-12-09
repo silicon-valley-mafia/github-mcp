@@ -797,3 +797,26 @@ test("read_file_any_size and list_files name the missing ref / path", async () =
   const L = await import("../list-files.mjs");
   await assert.rejects(L.makeListFiles({ gh })({ owner: base.owner, repo: base.repo, ref: "mian" }), /branch, tag or commit "mian" not found/);
 });
+
+test("hosted bridge: a modern client's per-request protocol _meta is not forwarded (header/body version clash)", async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body); sent.push(body);
+    if (body.method === "initialize") return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), { headers: { "content-type": "application/json" } });
+    if (!body.id) return new Response(null, { status: 202 });
+    const v = body.params && body.params._meta && body.params._meta["io.modelcontextprotocol/protocolVersion"];
+    if (v && v !== init.headers["mcp-protocol-version"]) return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32001, message: `MCP-Protocol-Version header "${init.headers["mcp-protocol-version"]}" does not match request io.modelcontextprotocol/protocolVersion "${v}"` } }), { status: 400, headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { ok: 1 } }), { headers: { "content-type": "application/json" } });
+  };
+  const r = A.makeRemote({ token: "t", url: "https://hosted/mcp/", fetchImpl });
+  const msg = { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "get_job_logs", arguments: { job_id: 1 },
+    _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, progressToken: "p1" } } };
+  const out = await r.call(msg);
+  assert.equal(out.result && out.result.ok, 1, JSON.stringify(out));
+  const call = sent.find((b) => b.method === "tools/call");
+  assert.deepEqual(call.params._meta, { progressToken: "p1" });
+  assert.equal(msg.params._meta["io.modelcontextprotocol/protocolVersion"], "2026-07-28", "caller's message untouched");
+  assert.deepEqual(A.stripProtocolMeta({ params: { _meta: { "io.modelcontextprotocol/protocolVersion": "x" } } }), { params: {} });
+  const plain = { params: { name: "a" } };
+  assert.equal(A.stripProtocolMeta(plain), plain);
+});
