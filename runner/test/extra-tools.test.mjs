@@ -89,6 +89,8 @@ test("read_blob: exact bytes by sha, flags a mismatch", async () => {
   const out = await makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: sha });
   assert.equal(out.matches_sha, true);
   assert.equal(Buffer.from(out.content_base64, "base64").equals(bytes), true);
+  const tail = await makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: sha, offset: -2, as: "base64" });
+  assert.deepEqual([tail.slice.offset, tail.slice.length, tail.content_base64], [3, 2, Buffer.from([255, 10]).toString("base64")]);
   const bad = await makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "f".repeat(40), as: "none" });
   assert.equal(bad.matches_sha, false);
   await assert.rejects(makeExtraTools({ gh }).read_blob({ owner: "me", repo: "r", blob_sha: "abc" }), /40-character/);

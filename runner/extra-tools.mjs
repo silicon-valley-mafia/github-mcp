@@ -4,7 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, eolOf, toEol, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
@@ -43,7 +43,7 @@ const leanIssue = (i) => ({
 
 // Same slice / inline rules as read_file_any_size.
 function sliceOut(buf, a, out, callFor) {
-  const offset = Math.max(0, Number(a.offset) || 0);
+  const offset = startByte(a.offset, buf.length);
   const end = a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
   const slice = buf.subarray(Math.min(offset, buf.length), end);
   const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));
@@ -154,7 +154,7 @@ export const EXTRA_TOOLS = [
       "slices (offset/length like read_file_any_size); a bigger slice lists read_calls, the exact calls that return it in parts.",
     inputSchema: S({
       owner: OWNER, repo: REPO, blob_sha: str("Full 40-character blob sha"),
-      offset: num("Start byte (default 0)"), length: num("Number of bytes (default: rest)"),
+      offset: num("Start byte (default 0); negative counts back from the end"), length: num("Number of bytes (default: rest)"),
       max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
       as: { type: "string", enum: ["auto", "text", "base64", "none"], description: "auto (default): text if UTF-8, else base64" },
       name_hint: str("Optional file name, only used to report a MIME type"),
