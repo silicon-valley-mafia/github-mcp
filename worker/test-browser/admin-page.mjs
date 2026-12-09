@@ -303,6 +303,33 @@ try {
   step("auto-off timer cleared", await until(async () => /auto-off: none/.test(await page.locator("#info").innerText())), await page.locator("#info").innerText());
   await shot("07-settings");
 
+  // Usage dashboard (2026-12-09): the runner is not part of this test, so the page's usage call gets sample data.
+  const U = { enabled: true, days: ["2026-12-07", "2026-12-08"], missing: ["2026-12-06"], test_calls: { calls: 4, errors: 2, included: false },
+    totals: { calls: 412, errors: 37, refused: 3, writes: 96, gh: 1530, avg_ms: 1840, p50: "<=1 s", p95: "<=10 s" },
+    by_tool: [{ tool: "patch_text", calls: 120, errors: 9, error_kinds: { stale_head: 2, bad_args: 7 }, p50: "<=1 s" }, { tool: "get_file_contents", calls: 90, errors: 20, error_kinds: { not_found: 20 } }, { tool: "commit_files", calls: 60, errors: 0 }, { tool: "a_very_long_tool_name_that_should_not_push_the_layout_sideways_on_a_phone", calls: 12, errors: 1, error_kinds: { other: 1 } }],
+    by_conn: [{ conn: id, calls: 300, errors: 30 }, { conn: "abc123", calls: 112, errors: 7 }],
+    by_source: [{ source: "app", calls: 200 }, { source: "primary (internal:audit)", calls: 10 }],
+    gh_by_source: { app: 900, primary: 500, "app/mcp": 100, "extra:friend": 30 },
+    repos: [{ repo: "silicon-valley-mafia/TDrive", calls: 200, writes: 40 }, { repo: "silicon-valley-mafia/github-mcp", calls: 150, writes: 50 }],
+    series: { unit: "day", points: [{ t: "2026-12-06", calls: 0, errors: 0, internal_gh: 0 }, { t: "2026-12-07", calls: 200, errors: 30, internal_gh: 3 }, { t: "2026-12-08", calls: 212, errors: 7, internal_gh: 0 }] },
+    slowest: [{ at: "2026-12-08T10:22:01Z", tool: "git_push", repo: "o/r", ms: 65000 }],
+    rate_low: { primary: { min: 600, limit: 5000, at: "2026-12-08T10" }, app: { min: 7000, limit: 7600, at: "2026-12-08T01" } } };
+  await page.route("**/admin/api/usage**", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(U) }));
+  await page.click("#uload");
+  step("usage dashboard draws", await until(async () => (await page.locator("#uout .uv-verdict").count()) === 1));
+  step("usage verdict in plain words", /412 tool calls .* 9% of them failed/.test(await page.locator("#uout .uv-verdict").innerText()));
+  step("usage chart has bars", (await page.locator("#uout svg.uv-chart rect.uv-ok").count()) === 3);
+  step("usage tables folded", !(await page.locator("#uout details.uv-det table").first().isVisible()));
+  await page.locator("#uout").scrollIntoViewIfNeeded();
+  await page.locator("#uout").screenshot({ path: `${SHOTS}/08-usage-desktop.png` });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(200);
+  const wide = await page.evaluate(() => { const e = document.getElementById("uout"); return [e.scrollWidth, e.clientWidth, document.documentElement.scrollWidth, window.innerWidth]; });
+  step("usage fits a phone (no sideways scrolling)", wide[0] <= wide[1] + 1 && wide[2] <= wide[3] + 1, wide.join(" "));
+  await page.locator("#uout").screenshot({ path: `${SHOTS}/09-usage-phone.png` });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.unroute("**/admin/api/usage**");
+
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design
   await page.click("#out");
