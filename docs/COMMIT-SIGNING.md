@@ -7,6 +7,8 @@ which reads like a deliberate, checked signature even though nobody asked for on
 
 ## What happens now (runner 0.57.0+)
 
+Which token a write uses is decided per call, in the same order everywhere (0.57.1 made the official write tools follow it too): **a repository rule** (admin page -> Token rules per repository, e.g. `TDrive = reserve`) -> **an extra token** for that repository -> the normal choice (your token until it runs low, then the reserve app; or the call's own `token` argument). Only when that answer is the reserve app is the commit made unsigned by this server; your own token and extra tokens never produce a signed commit in the first place. Inside one write every GitHub request still picks its token freshly, so if the app runs out of calls half-way the rest of the write continues with your token - no error, no badge.
+
 | Commit made by | Default | With `signed: true` (or `BOT_COMMIT_SIGNING=on`) |
 |---|---|---|
 | the GitHub App (bot), own tools (`commit_files`, `patch_text`, `append_text`, `copy_path`, `undo_commit`, `write_binary`, ...) | **unsigned** - the bot is named as committer + author, so GitHub does not sign; same bot name and avatar, no badge | signed by GitHub, **Verified** |
