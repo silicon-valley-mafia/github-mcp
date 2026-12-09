@@ -64,7 +64,7 @@ export const ERR_KINDS = [
   ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward/i],
   ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
   ["not_found", /not found|\b404\b|does not exist|no such/i],
-  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|give (exactly )?one|not a number|expected .* got/i],
+  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
 ];

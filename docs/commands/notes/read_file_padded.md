@@ -24,6 +24,7 @@ Decode `content_base64` only and check `size` / `sha256`; ignore `padding`.
 
 - Files up to 1 MiB (bigger: `file is N bytes; read_file_padded takes up to 1 MiB`); `min_output_bytes` default 65536, max 2097152.
 - Give `path` (+ `ref`) or a full 40-character `blob_sha`.
+- A folder path is refused (`<path> is a folder, not a file; use list_files (or download_folder)`).
 
 ## Related
 
