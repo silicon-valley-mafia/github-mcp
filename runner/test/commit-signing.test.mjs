@@ -195,11 +195,11 @@ async function call(h, key, msg) {
 test("handler: signed is stripped before the argument check and only that call is signed", async () => {
   const key = "k".repeat(20);
   const seen = [];
-  const tools = { server_info: async (a) => { seen.push({ args: a, signed: commitSigningRequested() }); return { ok: true }; } };
+  const tools = { read_file_any_size: async (a) => { seen.push({ args: a, signed: commitSigningRequested() }); return { ok: true }; } };
   const h = createHandler({ runnerKey: key, token: "T", gmsUrl: "http://x/", tools, callOfficialImpl: async () => ({ result: { tools: [] } }) });
-  let r = await call(h, key, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "server_info", arguments: { signed: true } } });
+  let r = await call(h, key, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_file_any_size", arguments: { signed: true } } });
   assert.equal(r.result.isError, false, JSON.stringify(r));
-  r = await call(h, key, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "server_info", arguments: {} } });
+  r = await call(h, key, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read_file_any_size", arguments: {} } });
   assert.deepEqual(seen, [{ args: {}, signed: true }, { args: {}, signed: false }]);
   // official calls: the route sees the signed flag too and steps aside
   const routed = [];

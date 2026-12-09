@@ -132,6 +132,17 @@ export function tokenAccess() {
   return s && s.access ? s.access : ALL_ACCESS;
 }
 
+// Commit signing (commit-signing.mjs): a call with `signed: true` runs inside runSigned; its bot commits are left for
+// GitHub to sign. Everything else stays as the caller's context.
+export function runSigned(fn) {
+  const s = als.getStore();
+  return als.run({ workflows: false, tokens: null, tokenChoice: "auto", access: ALL_ACCESS, ...(s || {}), sign: true }, fn);
+}
+export function commitSigningRequested() {
+  const s = als.getStore();
+  return !!(s && s.sign === true);
+}
+
 export function workflowsAllowed() {
   const s = als.getStore();
   return !!(s && s.workflows);

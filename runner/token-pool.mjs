@@ -15,6 +15,7 @@ import crypto from "node:crypto";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
+import { isCommitCreate, addCommitter, botIdentityFrom, signingWanted, signingStats } from "./commit-signing.mjs";
 import { parseInternalToken, ruleText, SOFT_INTERNAL_AREAS } from "../worker/src/token-rules.js";
 
 const API = "https://api.github.com";
@@ -325,6 +326,38 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (c) { s.remaining = c.remaining; s.limit = c.limit; s.resetAt = c.reset * 1000; if (c.remaining > 0 && s.exhaustedUntil > now() && s.resetAt <= now()) s.exhaustedUntil = 0; }
   }
 
+  // Unsigned bot commits (commit-signing.mjs, owner 2026-12-09): GitHub signs an app's API commit only when it names no
+  // author / committer, so the app's commit-creating requests name the bot itself - unless signing was asked for.
+  async function botIdentity(s) {
+    if (s.bot) return s.bot;
+    let slug = String(env.GH_APP_SLUG || "").trim();
+    let id = null;
+    const hd = (tok) => ({ authorization: "Bearer " + tok, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp" });
+    if (!slug && appId && appKey) {
+      try {
+        const r = await fetchImpl(API + "/app", { headers: hd(appJwt(appId, appKey, Math.floor(now() / 1000))) });
+        if (r.status === 200) { const d = await r.json().catch(() => null); if (d && typeof d.slug === "string") slug = d.slug; }
+      } catch {}
+    }
+    if (slug) {
+      try {
+        const r = await fetchImpl(`${API}/users/${encodeURIComponent(slug + "[bot]")}`, { headers: hd(s.token) });
+        if (r.status === 200) { const d = await r.json().catch(() => null); if (d && Number.isInteger(d.id)) id = d.id; }
+      } catch {}
+    }
+    const who = botIdentityFrom(slug, id);
+    if (slug) s.bot = who; // a failed lookup is tried again next time (the fallback name still keeps the commit unsigned)
+    return who;
+  }
+  async function unsign(s, url, init) {
+    if (!s || s.kind !== "app" || !isCommitCreate(init.method, url)) return init;
+    if (signingWanted(env)) { signingStats.signed_on_request++; return init; }
+    const body = addCommitter(init.body, await botIdentity(s));
+    if (body === init.body) return init;
+    signingStats.unsigned++;
+    return { ...init, body };
+  }
+
   const pool = {
     // One-time checks: who owns each PAT (same account = no extra capacity), first app token.
     async init() {
@@ -392,7 +425,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         const s = pickFor({ url });
         noteExtraTokenUsed(s.name);
         noteRequest(s.name);
-        const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } });
+        const res = await fetchImpl(url, await unsign(s, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } }));
         const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : "";
         observe(s.name, res.headers, res.status, text);
         return res;
@@ -406,7 +439,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         if (rt) {
           if (rt.src) noteExtraTokenUsed(rt.src.name);
           noteRequest(rt.src ? rt.src.name : rt.name);
-          const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } });
+          const res = await fetchImpl(url, await unsign(rt.src, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } }));
           if (rt.src) { const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : ""; observe(rt.src.name, res.headers, res.status, text); }
           else extras.noteReply(rt.name, res.status, res.headers);
           return res;
@@ -431,7 +464,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         else { try { s = restrict(pick()); } catch { return prev; } if (s.name === prev.__src) return prev; }
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
         noteRequest(s.name);
-        const res = await fetchImpl(url, { ...init, headers });
+        const res = await fetchImpl(url, await unsign(s, url, { ...init, headers }));
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");
         const limited = observe(s.name, res.headers, res.status, text);
@@ -448,6 +481,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         expiry_warn_days: wd, expiry_warning: sources.some((s) => { const e = ex(s); return !!(e && e.expiry_warning); })
           || (extras ? extras.stats().tokens.some((x) => x.enabled && typeof x.days_left === "number" && x.days_left <= wd) : false),
         ...(extras ? { extra: extras.stats() } : {}),
+        commit_signing: { default: String(env.BOT_COMMIT_SIGNING || "").trim().toLowerCase() === "on" ? "signed (BOT_COMMIT_SIGNING=on)" : "unsigned (signed: true asks GitHub to sign)", ...signingStats },
         // #156 / #157: what is configured (counters of what was used are in stats.rules / stats.internal above).
         ...(extras && extras.rules ? { repo_rules: extras.rules().map(ruleText), ...(extras.ruleErrors().length ? { repo_rule_errors: extras.ruleErrors() } : {}),
           internal_token: (() => { const p = parseInternalToken(extras.internalToken()); return p.error ? { error: p.error, using: p.value } : p.value; })() } : {}),

@@ -6,7 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -946,7 +946,7 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -973,6 +973,14 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
 
   async function handle(msg) {
     const { id, method, params } = msg;
+    // Commit signing (commit-signing.mjs): `signed: true` asks GitHub to sign this call's bot commits. No tool declares
+    // it, so it is taken off the arguments first and the call runs with the flag set (only that call).
+    if (method === "tools/call" && params && params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+      && Object.prototype.hasOwnProperty.call(params.arguments, "signed")) {
+      const { signed, ...rest } = params.arguments;
+      const next = { ...msg, params: { ...params, arguments: rest } };
+      return signed === true ? runSigned(() => handle(next)) : handle(next);
+    }
     if (method === "initialize") {
       return { jsonrpc: "2.0", id, result: {
         protocolVersion: (params && params.protocolVersion) || "2025-06-18",
@@ -1028,6 +1036,12 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
     if (method === "tools/call" && params && officialWriteGuard && GUARDED_OFFICIAL_WRITES.has(params.name)) {
       const bad = await officialWriteGuard(params.name, params.arguments || {});
       if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
+    }
+    // Unsigned bot commits: an official push_files / create_or_update_file / delete_file that would run with the app
+    // token is written by our own commit code instead - GitHub would sign it (commit-signing.mjs).
+    if (method === "tools/call" && params && officialCommitRoute) {
+      const routed = await officialCommitRoute(params.name, params.arguments || {});
+      if (routed) return { jsonrpc: "2.0", id, result: routed };
     }
     if (method === "tools/call" && params && state.remoteNames.has(params.name)) {
       try {
