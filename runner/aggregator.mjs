@@ -452,6 +452,25 @@ export async function explainBranch404(gh, owner, repo, branch, err) {
   return Object.assign(new Error(`${why}; nothing written${hint}`), { status: 404 });
 }
 
+// Any own tool whose error is GitHub's bare "404: Not Found" (bug hunt 2026-12-09: repo_overview, grep_repo,
+// download_folder, wait_for_checks on a misspelt repository): name the missing repository or ref. Returns null when
+// both exist (the 404 was about something else - the tool's own wording stays). At most two reads, only after a 404.
+export function makeNotFoundExplainer(gh) {
+  return async (args) => {
+    const owner = typeof args.owner === "string" ? args.owner : null;
+    const repo = typeof args.repo === "string" ? args.repo : null;
+    if (!owner || !repo) return null;
+    const r = await gh("GET", `/repos/${owner}/${repo}`, undefined, { allow: [404] });
+    if (r.status === 404) return Object.assign(new Error(`repository ${owner}/${repo} not found (or the token cannot see it)`), { status: 404 });
+    const ref = typeof args.ref === "string" && args.ref ? args.ref : typeof args.branch === "string" && args.branch ? args.branch : null;
+    if (ref) {
+      const c = await gh("GET", `/repos/${owner}/${repo}/commits/${encPath(ref)}`, undefined, { allow: [404, 422] });
+      if (c.status === 404 || c.status === 422) return Object.assign(new Error(`branch, tag or commit "${ref}" not found in ${owner}/${repo}`), { status: 404 });
+    }
+    return null;
+  };
+}
+
 export async function explain404(gh, owner, repo, ref, path, err) {
   if (!err || err.status !== 404) return err;
   try {
@@ -1048,7 +1067,7 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -1113,7 +1132,9 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.
         if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
-      } catch (e) {
+      } catch (e0) {
+        let e = e0;
+        if (explainNotFound && /^GitHub API 404\b/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
       }
     }
