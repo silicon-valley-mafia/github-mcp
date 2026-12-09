@@ -27,6 +27,12 @@ import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest } fr
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
 const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
 const NET_LFS = new Set(["push", "fetch", "pull"]);
+// git push --porcelain: every ref line "=" (already up to date) = nothing was sent.
+export function pushWasNoOp(stdout) {
+  const refLines = String(stdout || "").split("\n").filter((l) => /^[ +*=!-]\t/.test(l));
+  return refLines.length > 0 && refLines.every((l) => l.startsWith("="));
+}
+
 export function isNetworkGit(args) {
   const a = (args || []).filter((x) => typeof x === "string");
   let i = 0;
@@ -471,7 +477,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         const rejected = /rejected|non-fast-forward|fetch first|stale info/.test(msg);
         throw new Error(`git_push: ${rejected ? "rejected - the branch moved or has commits this session doesn't have (git_run fetch + merge/rebase, then push again)" : "failed"}: ${cap(msg).slice(0, 2000)}`);
       }
-      return { pushed: true, owner: s.owner, repo: s.repo, branch, commit: head, tags, lfs_uploaded: lfsPushed,
+      // --porcelain marks each ref: "=" up to date, " " fast-forward, "+" forced, "*" new. Live 2026-12-09 a push sent
+      // in the same parallel batch as its commit ran first and answered pushed: true although nothing was sent.
+      const upToDate = pushWasNoOp(r.stdout);
+      return { pushed: !upToDate, ...(upToDate ? { up_to_date: true,
+        note: `nothing new to push: ${branch} on GitHub is already at ${head.slice(0, 7)}. If you expected a new commit, it was not made yet (check git_run ["status"] / ["log","-1"]; run commit and push as separate, sequential calls)` } : {}),
+        owner: s.owner, repo: s.repo, branch, commit: head, tags, lfs_uploaded: lfsPushed,
         forced: !!a.force_with_lease, report: cap(r.stdout.trim()) };
     });
   }

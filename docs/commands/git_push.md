@@ -54,6 +54,7 @@ Publishing a session's commits (and tags) to a branch on GitHub - all commits of
 - Normal (fast-forward) pushes only; `force_with_lease` needs full access AND the server variable `GIT_FORCE_PUSH=on`.
 - Commits touching `.github/workflows` are refused unless the connection may write workflows.
 - Git LFS objects are uploaded first.
+- Nothing new to push (e.g. the commit wasn't made yet): `pushed: false`, `up_to_date: true` and a `note` - not an error. Always run `git_run commit` and `git_push` one after the other, never in the same parallel batch.
 
 ## Related
 
