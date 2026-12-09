@@ -116,6 +116,23 @@ test("service binding is used when present; an unreachable web chat is reported"
   assert.equal(down.error, "webchat_unreachable");
 });
 
+test("addresses can be saved on the page; a deploy-time variable wins; bad addresses are refused", async () => {
+  const env = { RUNNER_KEY, STATE: kv() };
+  const bad = await webchatAdmin(env, { op: "config", url: "http://x.example" });
+  assert.equal(bad.error, "bad_url");
+  const bad2 = await webchatAdmin(env, { op: "config", url: "https://x.example/people" });
+  assert.equal(bad2.error, "bad_url", "no path on the Worker address");
+  const st = await webchatAdmin(env, { op: "config", url: "https://chat.example.workers.dev/", origin: "https://me.github.io", page: "https://me.github.io/agent-webchat/" });
+  assert.deepEqual([st.configured, st.via, st.settings.url, st.settings.from.url], [true, "url", "https://chat.example.workers.dev", "page"]);
+  const seen = [];
+  const ok = await webchatAdmin(env, { op: "link", code: OWNER }, { fetchImpl: fakeWebchat(seen) });
+  assert.equal(ok.ok, true);
+  assert.equal(seen[0].url, "https://chat.example.workers.dev/people");
+  assert.equal(seen[0].headers.origin, "https://me.github.io");
+  const dep = await webchatAdmin({ ...env, WEBCHAT_URL: "https://deployed.example" }, { op: "status" });
+  assert.deepEqual([dep.settings.url, dep.settings.from.url, dep.settings.from.origin], ["https://deployed.example", "deploy", "page"]);
+});
+
 test("forwardBody keeps only the known fields", () => {
   assert.equal(forwardBody({ op: "x" }), null);
   assert.deepEqual(forwardBody({ op: "remove", slug: "a", extra: 1 }), { op: "remove", slug: "a" });

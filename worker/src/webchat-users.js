@@ -15,6 +15,26 @@
 import { sealToken, openToken } from "./extra-tokens.js";
 
 export const WEBCHAT_KV = "webchat_link";
+// The three addresses can also be set on the admin page (KV "webchat_cfg"); a deploy-time variable wins.
+export const WEBCHAT_CFG_KV = "webchat_cfg";
+const HTTPS_ORIGIN_RE = /^https:\/\/[a-z0-9.-]+(:\d+)?$/i;
+const HTTPS_URL_RE = /^https:\/\/[^\s"'<>]+$/i;
+
+/** env with WEBCHAT_URL / WEBCHAT_ORIGIN / WEBCHAT_PAGE filled from the page-saved settings where the deploy set none. */
+export function withSaved(env, saved) {
+  const s = saved && typeof saved === "object" ? saved : {};
+  return { ...env, WEBCHAT_URL: env.WEBCHAT_URL || s.url || "", WEBCHAT_ORIGIN: env.WEBCHAT_ORIGIN || s.origin || "", WEBCHAT_PAGE: env.WEBCHAT_PAGE || s.page || "" };
+}
+
+/** Pure: validate the page's settings -> {cfg} | {error}. Empty fields are allowed (= not set). */
+export function cleanCfg(b) {
+  const trim = (v) => String(v || "").trim().replace(/\/+$/, "");
+  const cfg = { url: trim(b && b.url), origin: trim(b && b.origin), page: String((b && b.page) || "").trim() };
+  if (cfg.url && !HTTPS_ORIGIN_RE.test(cfg.url)) return { error: "bad_url", detail: "the web chat Worker address: https://name.example.workers.dev (no path)" };
+  if (cfg.origin && !HTTPS_ORIGIN_RE.test(cfg.origin)) return { error: "bad_origin", detail: "the chat page origin: https://user.github.io (no path)" };
+  if (cfg.page && !HTTPS_URL_RE.test(cfg.page)) return { error: "bad_page", detail: "the chat page address: https://..." };
+  return { cfg };
+}
 const CODE_RE = /^[\x21-\x7e]{8,200}$/;
 
 export function webchatTarget(env) {
@@ -65,14 +85,26 @@ const ERR_STATUS = { webchat_not_configured: 409, not_linked: 409, bad_code: 400
  * -> {...answer, http} where http is the status to send to the page. The stored code never leaves the Worker; a new
  * user's code (from /people) is passed through once, as the web chat's own page does.
  */
-export async function webchatAdmin(env, b, { fetchImpl = fetch } = {}) {
+export async function webchatAdmin(env0, b, { fetchImpl = fetch } = {}) {
   const op = b && b.op;
+  const saved = env0.STATE ? await env0.STATE.get(WEBCHAT_CFG_KV, "json") : null;
+  const env = withSaved(env0, saved);
+  const err = (error, extra = {}) => ({ error, ...extra, http: ERR_STATUS[error] || 400 });
+  if (op === "config") {
+    const c = cleanCfg(b);
+    if (c.error) return err(c.error, { detail: c.detail });
+    if (!env0.STATE) return err("webchat_not_configured");
+    await env0.STATE.put(WEBCHAT_CFG_KV, JSON.stringify({ ...c.cfg, at: new Date().toISOString() }));
+    return webchatAdmin(env0, { op: "status" }, { fetchImpl });
+  }
   const t = webchatTarget(env);
   const page = String(env.WEBCHAT_PAGE || "").trim();
   const link = env.STATE ? await env.STATE.get(WEBCHAT_KV, "json") : null;
-  const err = (error, extra = {}) => ({ error, ...extra, http: ERR_STATUS[error] || 400 });
   if (op === "status") {
-    return { configured: !!t, via: t ? t.via : null, linked: !!(link && link.enc), linked_at: (link && link.at) || null, page, http: 200 };
+    const from = (k, sk) => (env0[k] ? "deploy" : saved && saved[sk] ? "page" : "");
+    return { configured: !!t, via: t ? t.via : null, linked: !!(link && link.enc), linked_at: (link && link.at) || null, page,
+      settings: { url: env.WEBCHAT_URL, origin: env.WEBCHAT_ORIGIN, page, binding: !!(env.WEBCHAT && env.WEBCHAT.fetch),
+        from: { url: from("WEBCHAT_URL", "url"), origin: from("WEBCHAT_ORIGIN", "origin"), page: from("WEBCHAT_PAGE", "page") } }, http: 200 };
   }
   if (op === "unlink") {
     if (env.STATE) await env.STATE.delete(WEBCHAT_KV);
@@ -102,6 +134,12 @@ export async function webchatAdmin(env, b, { fetchImpl = fetch } = {}) {
 
 export const WEBCHAT_SECTION_HTML = String.raw`<h2>Web chat users</h2><p class="muted">Who may use the agent web chat, and which agents each person may talk to. Saved by the web chat itself into its config repo (<code>config/people.json</code>, one commit per change). A new user gets a new access code that is shown <b>once</b>, right here: copy it or the invite text before you close it (only a hash is stored). Needs the web chat <b>owner</b> access code once (kept encrypted on this server, never shown again). People defined in the web chat's secrets are listed read-only. Guide: docs/ADMIN.md, "Web chat users".</p>
 <p id="wcst" class="muted">not loaded yet</p>
+<details id="wccfgd"><summary>Where is the web chat? (addresses)</summary>
+<p>Web chat Worker <input id="wcurl" class="s28" placeholder="https://agent-webchat-token.&lt;account&gt;.workers.dev"><br>
+Chat page origin <input id="wcorg" class="s22" placeholder="https://&lt;user&gt;.github.io"> <span class="muted">(the web chat Worker only answers this origin)</span><br>
+Chat page address <input id="wcpg" class="s28" placeholder="https://&lt;user&gt;.github.io/agent-webchat/"> <span class="muted">(only for the invite text)</span><br>
+<button id="wccfg">Save addresses</button> <span id="wccm"></span></p>
+<p class="muted">A repository variable set at deploy time (WEBCHAT_URL / WEBCHAT_ORIGIN / WEBCHAT_PAGE) wins over these. Calls go through a service binding instead when the deploy added one (WEBCHAT_SERVICE).</p></details>
 <p id="wclink" hidden><input id="wccode" type="password" autocomplete="off" class="s22" placeholder="web chat owner access code"> <button id="wcgo">Connect</button> <span id="wcmsg"></span></p>
 <div id="wcmain" hidden><table><thead><tr><th>name</th><th>agents</th><th>opens with</th><th>role</th><th>expires</th><th>limits</th><th></th></tr></thead><tbody id="wcrows"></tbody></table>
 <p class="muted" id="wcsec"></p>
@@ -120,7 +158,10 @@ let wcLoaded=false,wcAgents=[],wcSel=[],wcEdit="",wcPeople=[],wcPage="";
 const wcErrs={owner_only:"that is not the web chat OWNER code",admin_only:"that code is not a web chat admin",bad_access_code:"the web chat does not know this code",bad_code:"type the code (8 to 200 characters)",config_not_writable:"the web chat can read but not write its config repo (check its ops App's repository access)",config_off:"the web chat has no config repo set up",pepper_missing:"the web chat has no OWNER_PEPPER secret, so it can't make codes",people_page_off:"the web chat's PEOPLE_ADMIN is off",webchat_not_configured:"this server does not know where the web chat is (repo variables WEBCHAT_SERVICE / WEBCHAT_URL, see docs/ADMIN.md)",webchat_unreachable:"no answer from the web chat Worker",not_linked:"connect with the web chat owner code first",stored_code_rejected:"the stored owner code stopped working (changed?): Disconnect, then connect again",exists:"a user with that name already exists",name_in_secret:"that name belongs to someone in the web chat secrets",pick_an_agent:"pick at least one agent",default_not_in_agents:"'Opens with' must be one of the picked agents",unknown_agent:"unknown agent",bad_name:"use letters, digits, spaces or - in the name (max 24 after cleaning)",name_required:"type a name",bad_expires:"bad expiry date",bad_rate:"requests per minute: 1 to 1000",bad_upload_max:"upload max MB: 1 to 100000",busy_try_again:"someone saved at the same moment: press Save again",not_found:"that user is gone (refresh the list)",rate_limited:"too many calls: wait a minute"};
 const wcE=(d)=>esc(wcErrs[d.error]||d.error||"failed")+(d.agent?" ("+esc(d.agent)+")":"")+(d.detail?" - "+esc(d.detail):"");
 const wcCall=async(b)=>{const r=await api("/admin/api/webchat",b,45000);return r.d||{}};
-async function wcLoad(){const st=await wcCall({op:"status"});wcPage=st.page||"";
+async function wcLoad(){const st=await wcCall({op:"status"});wcPage=st.page||"";const se=st.settings||{};
+$("wcurl").value=se.url||"";$("wcorg").value=se.origin||"";$("wcpg").value=se.page||"";
+const fr=se.from||{};$("wcurl").disabled=fr.url==="deploy";$("wcorg").disabled=fr.origin==="deploy";$("wcpg").disabled=fr.page==="deploy";
+if(!st.configured)$("wccfgd").open=true;
 $("wcst").textContent=!st.configured?"Not set up on this server yet (see docs/ADMIN.md, \"Web chat users\").":st.linked?"Connected to the web chat (owner code saved "+String(st.linked_at||"").slice(0,16).replace("T"," ")+" UTC).":"Not connected yet: type the web chat owner access code and press Connect.";
 $("wclink").hidden=!st.configured||!!st.linked;$("wcmain").hidden=!st.linked;if(st.linked)await wcList()}
 function wcLimits(p){return [p.ratePerMin?p.ratePerMin+"/min":"",p.uploads===false?"no uploads":p.uploads===true?"uploads on":"",p.uploadMaxMB?"max "+p.uploadMaxMB+" MB":""].filter(Boolean).join(", ")||"default"}
@@ -151,6 +192,7 @@ if(t.dataset.wcn){const p=pe(t.dataset.wcn);if(!p||!confirm("Make a new access c
 if(t.dataset.wcr){const p=pe(t.dataset.wcr);if(!p||!confirm("Remove "+p.name+"? Their code stops working at once."))return;$("wcfm").textContent="removing...";const d=await wcCall({op:"remove",slug:p.slug});wcDone(d,"Removed "+p.name);if(!d.error){if(wcEdit===p.slug)wcClear();await wcList();wcDone(d,"Removed "+p.name)}}});
 $("wcgo").onclick=async()=>{$("wcmsg").textContent="checking...";const d=await wcCall({op:"link",code:$("wccode").value});$("wccode").value="";if(d.error){$("wcmsg").innerHTML='<span class="err">'+wcE(d)+'</span>';return}$("wcmsg").textContent="";await wcLoad()};
 $("wcunlink").onclick=async()=>{if(!confirm("Forget the stored web chat owner code? Users stay as they are."))return;await wcCall({op:"unlink"});await wcLoad()};
+$("wccfg").onclick=async()=>{$("wccm").textContent="saving...";const d=await wcCall({op:"config",url:$("wcurl").value,origin:$("wcorg").value,page:$("wcpg").value});if(d.error){$("wccm").innerHTML='<span class="err">'+wcE(d)+'</span>';return}$("wccm").innerHTML='<span class="ok">saved</span>';await wcLoad()};
 $("wcref").onclick=()=>wcList();$("wcclear").onclick=()=>wcClear();$("wcsave").onclick=()=>wcSave();
 $("wcagadd").onclick=()=>{const v=$("wcagt").value.trim();if(v&&wcSel.indexOf(v)<0){wcSel=wcSel.filter((x)=>x!=="*");wcSel.push(v)}$("wcagt").value="";wcChips()};
 $("wcagt").addEventListener("keydown",(e)=>{if(e.key==="Enter"){e.preventDefault();$("wcagadd").click()}});
