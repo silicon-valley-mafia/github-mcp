@@ -20,15 +20,21 @@ export const mb = (n) => `${Math.round(n / 1048576)} MB`;
 
 // Files under `folder` at `commit`: [{ path (relative to the folder), mode, sha, size }], sorted by path. Walks the
 // tree one folder level at a time (so a huge repository never needs its full recursive tree), then lists the folder
-// recursively. Throws "not found" / "is a file" / "too many entries".
-export async function folderTree(gh, owner, repo, commit, folder) {
+// recursively. Throws "not found" / "is a file" / "too many entries". allowFile (grep_repo, bug hunt 2026-12-10): a
+// folder that is really ONE file gives that file as [{ path: "" , ... }] instead of "is a file" (the archive route of
+// grep_repo already accepted a single-file path_prefix since #258; the big-repository route still refused it).
+export async function folderTree(gh, owner, repo, commit, folder, { allowFile = false } = {}) {
   const c = await gh("GET", `/repos/${owner}/${repo}/git/commits/${commit}`);
   let sha = c.data && c.data.tree && c.data.tree.sha;
   if (!sha) throw new Error(`commit ${commit} not found in ${owner}/${repo}`);
-  for (const seg of folder ? folder.split("/") : []) {
+  const segs = folder ? folder.split("/") : [];
+  for (let i = 0; i < segs.length; i++) {
     const t = await gh("GET", `/repos/${owner}/${repo}/git/trees/${sha}`);
-    const e = ((t.data && t.data.tree) || []).find((x) => x.path === seg);
+    const e = ((t.data && t.data.tree) || []).find((x) => x.path === segs[i]);
     if (!e) throw new Error(`folder ${folder} not found at ${commit}`);
+    if (e.type === "blob" && allowFile && i === segs.length - 1) {
+      return [{ path: "", mode: String(e.mode || "100644"), sha: e.sha, size: Math.max(0, Number(e.size) || 0) }];
+    }
     if (e.type !== "tree") throw new Error(`${folder} is a file, not a folder; use read_file_any_size`);
     sha = e.sha;
   }
