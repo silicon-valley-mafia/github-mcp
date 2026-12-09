@@ -202,6 +202,30 @@ export const BUILTIN_PRESETS = {
     "deny_tools": [],
     "tier": "full"
   },
+  // Owner request 2026-12-09 15:53 IST: higher tiers above Full access. These are the ONLY presets that turn
+  // workflow-file writes on (workflows run with the repository secrets); saving one shows the big red warning.
+  "Risk 6: Full access + workflow files": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "on",
+    "api_rules": [],
+    "extra_tokens": "none",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "full"
+  },
+  "Risk 7: Everything (workflows + other accounts' tokens)": {
+    "write_branches": [],
+    "deny_paths": [],
+    "workflow_writes": "on",
+    "api_rules": [],
+    "extra_tokens": "all",
+    "token_access": "default",
+    "allow_tools": [],
+    "deny_tools": [],
+    "tier": "full"
+  },
   // Owner request 2026-12-09: a ChatGPT / Claude chat connection that can write like the bridge does, but with this
   // server's missing second confirmation in mind: no deletes, merges, workflow files, raw API writes, gh or Actions
   // triggers, and only the main token / reserve app (no other accounts' tokens).
@@ -377,11 +401,13 @@ export const BUILTIN_PRESETS = {
   }
 };
 export const PRESET_NOTES = {
-  "Risk 1: Reviewer (read-only)": "Risk 1 of 5. Reads only; no extra tokens. Same reach as GitHub's own MCP server in read-only mode.",
-  "Risk 2: Commenter (issues and PR comments, no code)": "Risk 2 of 5. Can open and comment on issues and pull requests, but cannot change any file or branch, merge, or make raw API writes.",
-  "Risk 3: Branch writer (agent/* only)": "Risk 3 of 5. Writes only to agent/* branches, never to .github/; cannot merge (merging writes the base branch).",
-  "Risk 4: Maintainer (any branch, no deleting)": "Risk 4 of 5. Writes to any branch including main, opens PRs; no deletes, merges or other destructive actions; workflow files protected.",
-  "Risk 5: Full access": "Risk 5 of 5. Everything, including deleting files, branches and repositories and merging. Workflow files stay off (separate switch).",
+  "Risk 1: Reviewer (read-only)": "Risk 1 of 7. Reads only; no extra tokens. Same reach as GitHub's own MCP server in read-only mode.",
+  "Risk 2: Commenter (issues and PR comments, no code)": "Risk 2 of 7. Can open and comment on issues and pull requests, but cannot change any file or branch, merge, or make raw API writes.",
+  "Risk 3: Branch writer (agent/* only)": "Risk 3 of 7. Writes only to agent/* branches, never to .github/; cannot merge (merging writes the base branch).",
+  "Risk 4: Maintainer (any branch, no deleting)": "Risk 4 of 7. Writes to any branch including main, opens PRs; no deletes, merges or other destructive actions; workflow files protected.",
+  "Risk 5: Full access": "Risk 5 of 7. Everything, including deleting files, branches and repositories and merging. Workflow files stay off (Risk 6 turns them on).",
+  "Risk 6: Full access + workflow files": "Risk 6 of 7. Full access AND writes to .github/workflows/ in every repository it can write. A workflow runs with the repository's secrets, so a bad edit can leak them or run anything on push. Only your own token and the reserve app.",
+  "Risk 7: Everything (workflows + other accounts' tokens)": "Risk 7 of 7. Risk 6 plus the extra tokens of other GitHub accounts (e.g. de-zone) on their repositories. Nothing is limited except the repository list. Use only for a short, supervised task, ideally with an expiry.",
   "AI chat with writes (ChatGPT / Claude, no deletes)": "Between risk 3 and 4. For a chat app (ChatGPT, Claude) that should write like this bridge: files, branches (main too), issues, pull requests and comments. No deleting, merging, workflow files, raw API writes, gh, Actions triggers or other accounts' tokens. This server does not ask before a write; whether the chat app asks depends on the app.",
   "Like ChatGPT's GitHub app (read code)": "Like OpenAI's GitHub app in ChatGPT: reads code, READMEs and docs; never writes (writing is Codex's job there).",
   "Like Claude's GitHub integration (file contents only)": "Like Claude.ai's GitHub integration: file names and contents only - no commits, issues or pull requests.",
@@ -449,8 +475,12 @@ export const PICK_STATIC = {
 // profiles KV object (data.history), so it costs no extra KV write: each save / reset / restore / import that really
 // changes a connection pushes the version it replaced (the effective profile, stored or default). The page can load
 // one back into the side panel; it is then saved like any edit (warnings + edit-conflict guard still apply).
-export const HISTORY_MAX = 5;
-export const HISTORY_IDS_MAX = 60;
+// Owner request 2026-12-09: keep ALL older versions, not just 5. Caps exist only to keep the KV value far below its
+// 25 MiB limit (~600 B per entry -> 3000 entries ~ 2 MB); anything older is still in the config repo's git history.
+export const HISTORY_MAX = 500;
+export const HISTORY_IDS_MAX = 200;
+export const HISTORY_TOTAL_MAX = 3000;
+export const HISTORY_SHOWN = 5;
 export function pushHistory(data, id, prev, next, { reason = "", stored = true, at = new Date().toISOString() } = {}) {
   if (!data || !prev || JSON.stringify(prev) === JSON.stringify(next)) return false;
   const h = data.history && typeof data.history === "object" && !Array.isArray(data.history) ? data.history : {};
@@ -461,6 +491,19 @@ export function pushHistory(data, id, prev, next, { reason = "", stored = true, 
     const latest = (k) => (h[k] && h[k][0] ? String(h[k][0].at) : "");
     ids.filter((k) => k !== id).sort((x, y) => latest(x).localeCompare(latest(y)))
       .slice(0, ids.length - HISTORY_IDS_MAX).forEach((k) => delete h[k]);
+  }
+  let total = Object.values(h).reduce((n, a) => n + (Array.isArray(a) ? a.length : 0), 0);
+  while (total > HISTORY_TOTAL_MAX) {
+    let worst = null, worstAt = null;
+    for (const [k, a] of Object.entries(h)) {
+      if (!Array.isArray(a) || !a.length) continue;
+      const at = String(a[a.length - 1].at);
+      if (worstAt === null || at < worstAt) { worst = k; worstAt = at; }
+    }
+    if (worst === null) break;
+    h[worst].pop();
+    if (!h[worst].length) delete h[worst];
+    total--;
   }
   data.history = h;
   return true;

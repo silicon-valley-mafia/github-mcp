@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
-import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX, pushHistory, historyFor, HISTORY_MAX, HISTORY_IDS_MAX } from "../src/admin-status.js";
+import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX, pushHistory, historyFor, HISTORY_MAX, HISTORY_IDS_MAX, HISTORY_TOTAL_MAX } from "../src/admin-status.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
@@ -409,6 +409,18 @@ test("edit-conflict guard: a save from a stale page is refused (409 stale); a ma
   assert.match(html, /d\.code==="stale"\?' <button data-a="reload">/);
 });
 
+test("pushHistory: keeps far more than 5 (owner 2026-12-09), total cap drops the oldest entries across connections", () => {
+  assert.ok(HISTORY_MAX >= 100 && HISTORY_TOTAL_MAX >= 1000);
+  const d = {};
+  for (let i = 0; i < 40; i++) pushHistory(d, "a", { tier: "t" + i }, { tier: "x" }, { at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString() });
+  assert.equal(historyFor(d, "a").length, 40, "all 40 versions kept");
+  const e = {};
+  for (let i = 0; i < HISTORY_TOTAL_MAX + 7; i++) pushHistory(e, "id" + (i % 10), { tier: "t" + i }, { tier: "x" }, { at: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString() });
+  const all = Object.values(e.history).flat();
+  assert.equal(all.length, HISTORY_TOTAL_MAX);
+  assert.ok(all.some((x) => x.profile.tier === "t" + (HISTORY_TOTAL_MAX + 6)), "newest kept");
+  assert.ok(!all.some((x) => x.profile.tier === "t0" || x.profile.tier === "t6"), "oldest dropped first");
+});
 test("pushHistory: newest first, at most HISTORY_MAX, no entry without a change, oldest ids dropped past HISTORY_IDS_MAX", () => {
   const d = {};
   assert.equal(pushHistory(d, "a", { tier: "full" }, { tier: "full" }), false, "no change = no entry");
@@ -461,6 +473,7 @@ test("earlier versions: save / reset / restore keep the replaced version in the 
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
   assert.match(html, /<legend>Earlier versions<\/legend>/);
   assert.match(html, /data-a="hload"/);
+  assert.match(html, /data-a=\\"hall\\"|data-a="hall"/);
   assert.match(html, /from_history:tr\.dataset\.fh/);
 });
 

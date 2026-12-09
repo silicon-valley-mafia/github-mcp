@@ -241,6 +241,8 @@ workflow edits, deletes and admin calls stay off unless you need them.
   | AI chat with writes (ChatGPT / Claude, no deletes) | 3-4 | yes | yes | any branch incl. main; workflow files protected | no; also no raw API writes, `gh`, Actions triggers, other accounts' tokens |
   | Risk 4: Maintainer (any branch, no deleting) | 4 | yes | yes | any branch incl. main; workflow files protected | no |
   | Risk 5: Full access | 5 | yes | yes | yes | yes (big red warning) |
+  | Risk 6: Full access + workflow files | 6 | yes | yes | yes, **including `.github/workflows/`** | yes; the only presets that turn workflow writes on (big red warning) |
+  | Risk 7: Everything (workflows + other accounts' tokens) | 7 | yes | yes | yes, incl. workflows, also with other accounts' extra tokens | yes; nothing limited except repos - short supervised tasks only, set an expiry |
   | Like ChatGPT's GitHub app (read code) | - | repo + search reads; raw API `GET` only | no | no | no |
   | Like Claude's GitHub integration (file contents only) | - | file names and contents only | no | no | no |
   | Like GitHub MCP server, read-only mode | - | its default toolsets (context, repos, issues, pull_requests, users) | no | no | no |
@@ -302,8 +304,9 @@ asked about too, because wildcards are not compared and a needless question is t
 **Restore these permissions** or **Dismiss**. If the app returns to a different site than before, the page shows that
 in red; check it before restoring.
 
-**Earlier versions.** The side panel lists what the connection had before its last changes (newest first, up to 5
-per connection, for up to 60 connections). An entry is kept on every save, reset, restore or `PROFILES_CONFIG` import
+**Earlier versions.** The side panel lists what the connection had before its last changes (newest first; the newest 5 are shown and **Show all N earlier versions** opens the rest. Since Worker 0.32.0 up to 500
+are kept per connection, for up to 200 connections and 3,000 in total, so in practice every version; only past those caps
+are the oldest dropped, and they stay in the private config repo's `profiles/` git history). An entry is kept on every save, reset, restore or `PROFILES_CONFIG` import
 that really changes the connection; saving the same values adds nothing. **Load** fills the form with that version
 (label, on/off and expiry too). Nothing changes until you press **Save**, and the warnings and the edit-conflict guard
 still apply. "was the default" means nothing was stored then: saving it stores those values explicitly (use **Reset**
@@ -436,7 +439,7 @@ settings, timer, login mode, hand-overs, emergency stop / resume. The list start
 | Apply a changed runner setting now | Save it in Runner settings, then **Hand over runner now**. |
 | Give a connection temporary access | Set **expires** on its row. The Status panel warns 7 days before. |
 | Done for today | **Log out**. For safety, also run "admin: turn admin page OFF" or set the auto-off timer. |
-| Undo a bad permission change | 1. Open the row → **Earlier versions** → **Load** the one before the change. 2. Check the fields, then **Save**. Older than the last 5 changes: open the private config repo → `profiles/` history (snapshot commits) and copy the old values back on the page (or into `PROFILES_CONFIG`). |
+| Undo a bad permission change | 1. Open the row → **Earlier versions** → **Load** the one before the change. 2. Check the fields, then **Save**. Click **Show all** for older ones (up to 500 kept). Older still: open the private config repo → `profiles/` history (snapshot commits) and copy the old values back on the page (or into `PROFILES_CONFIG`). |
 
 ## For an AI agent (API)
 
