@@ -204,6 +204,20 @@ function rowsOf(map, keyName) {
 // daily otherwise) and the slowest calls. Internal lines ("(internal:area)") count in by_source and series only.
 // tests (#171): false (default) leaves out the e2e calls (connection "test:<id>"); their count is in test_calls.
 // gh_by_source always includes them: their GitHub requests did use the quota.
+// Owner request 2026-12-09: periods longer than this many days are charted per week (Monday, UTC) - a year of daily
+// bars is unreadable.
+export const WEEKLY_AFTER_DAYS = 92;
+function byWeek(points) {
+  const out = [];
+  for (const p of points) {
+    const d = new Date(p.t + "T00:00:00Z");
+    const monday = new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10);
+    let w = out[out.length - 1];
+    if (!w || w.t !== monday) out.push((w = { t: monday, calls: 0, errors: 0, internal_gh: 0 }));
+    w.calls += p.calls; w.errors += p.errors; w.internal_gh += p.internal_gh;
+  }
+  return out;
+}
 export function summarise(rollups, { tests = false } = {}) {
   const tools = {}, conns = {}, srcs = {};
   const testCalls = { calls: 0, errors: 0, included: !!tests };
@@ -251,40 +265,88 @@ export function summarise(rollups, { tests = false } = {}) {
     by_tool: rowsOf(tools, "tool"), by_conn: rowsOf(conns, "conn"), by_source: rowsOf(srcs, "source"),
     gh_by_source: ghBySource,
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
-    series: { unit: hourly ? "hour" : "day", points: series }, slowest,
+    series: hourly || series.length <= WEEKLY_AFTER_DAYS ? { unit: hourly ? "hour" : "day", points: series } : { unit: "week", points: byWeek(series) }, slowest,
     ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
   };
 }
 
-export const USAGE_DAYS_MAX = 31;
-// readDay(day) -> text | null (missing). Past days are cached 10 min, today 60 s (it changes with every flush).
-export function makeUsageReader({ readDay, now = () => Date.now(), maxDays = USAGE_DAYS_MAX }) {
+// Owner request 2026-12-09: no 31-day cap. A period may be any range of days up to USAGE_RANGE_MAX (about 13
+// months); "all" = from the first day that has a rollup file to today.
+export const USAGE_RANGE_MAX = 400;
+export const USAGE_DAYS_MAX = USAGE_RANGE_MAX; // kept for old callers
+const USAGE_CACHE_DAYS = 120; // parsed days kept in memory (a day rollup can be large)
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isDay = (v) => typeof v === "string" && DAY_RE.test(v) && new Date(v + "T00:00:00Z").toISOString().slice(0, 10) === v;
+const addDays = (day, n) => new Date(Date.parse(day + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+
+// q = { days: N | "all" } or { from, to } (YYYY-MM-DD, UTC). -> { from, to, clamped } or throws a plain-words error.
+export function usagePeriod(q, today, firstRecorded = null, max = USAGE_RANGE_MAX) {
+  let from, to = today, clamped = false;
+  if (q && (q.from !== undefined || q.to !== undefined)) {
+    if (q.from !== undefined && !isDay(q.from)) throw new Error("from must be a date like 2026-12-01");
+    if (q.to !== undefined && q.to !== "" && !isDay(q.to)) throw new Error("to must be a date like 2026-12-09");
+    to = q.to ? (q.to > today ? today : q.to) : today;
+    from = q.from || to;
+    if (from > to) throw new Error("from is after to");
+  } else if (q && String(q.days).toLowerCase() === "all") {
+    from = firstRecorded && firstRecorded <= today ? firstRecorded : today;
+  } else {
+    const n = Math.max(1, Math.round(Number(q && q.days)) || 1);
+    if (n > max) clamped = true;
+    from = addDays(today, -(Math.min(n, max) - 1));
+  }
+  const span = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+  if (span > max) { from = addDays(to, -(max - 1)); clamped = true; }
+  return { from, to, clamped };
+}
+
+// readDay(day) -> text | null (missing). listDays() (optional) -> every day that has a rollup file, so "all" knows
+// where the data starts and days without a file cost no GitHub request. Past days are cached 10 min, today 60 s.
+export function makeUsageReader({ readDay, listDays = null, now = () => Date.now(), maxDays = USAGE_RANGE_MAX }) {
   const cache = new Map(); // day -> { at, rollup }
-  let reads = 0;
+  let reads = 0, listed = null;
+  async function recorded() {
+    if (!listDays) return null;
+    if (listed && now() - listed.at < 600000) return listed.days;
+    try { listed = { at: now(), days: [...new Set((await listDays()) || [])].filter(isDay).sort() }; } catch { listed = null; return null; }
+    return listed.days;
+  }
+  async function one(day, today, known) {
+    const c = cache.get(day);
+    const ttl = day === today ? 60000 : 600000;
+    if (c && now() - c.at < ttl) return { day, rollup: c.rollup };
+    // A listed set says which past days exist; today may be written after the list was taken.
+    if (known && day !== today && !known.has(day)) return { day, rollup: null };
+    reads++;
+    let text = null;
+    try { text = await readDay(day); } catch { text = null; }
+    const rollup = text ? parseRollup(text, day) : null;
+    const r = rollup && rollup.events ? rollup : null;
+    cache.set(day, { at: now(), rollup: r });
+    if (cache.size > USAGE_CACHE_DAYS) cache.delete(cache.keys().next().value);
+    return { day, rollup: r };
+  }
+  async function period(q) {
+    const today = new Date(now()).toISOString().slice(0, 10);
+    const rec = await recorded();
+    const per = usagePeriod(q, today, rec && rec.length ? rec[0] : null, maxDays);
+    const list = [];
+    for (let d = per.to; d >= per.from; d = addDays(d, -1)) list.push(d);
+    // an empty list (folder not found, wrong branch) is "unknown", not "no data": every day is then read
+    const known = rec && rec.length ? new Set(rec) : null;
+    // 8 reads at a time: a long period must not fire hundreds of GitHub requests at once.
+    const out = [];
+    for (let i = 0; i < list.length; i += 8) out.push(...(await Promise.all(list.slice(i, i + 8).map((d) => one(d, today, known)))));
+    return { rollups: out, range: { from: per.from, to: per.to, days: list.length, ...(rec && rec.length ? { first_recorded: rec[0] } : {}), ...(per.clamped ? { clamped: true, max_days: maxDays } : {}) } };
+  }
   return {
     stats: () => ({ reads, cached: cache.size }),
-    async days(n) {
-      const count = Math.min(maxDays, Math.max(1, Math.round(Number(n)) || 1));
-      const today = new Date(now()).toISOString().slice(0, 10);
-      const list = Array.from({ length: count }, (_, i) => new Date(Date.parse(today) - i * 86400000).toISOString().slice(0, 10));
-      return Promise.all(list.map(async (day) => {
-        const c = cache.get(day);
-        const ttl = day === today ? 60000 : 600000;
-        if (c && now() - c.at < ttl) return { day, rollup: c.rollup };
-        reads++;
-        let text = null;
-        try { text = await readDay(day); } catch { text = null; }
-        const rollup = text ? parseRollup(text, day) : null;
-        const r = rollup && rollup.events ? rollup : null;
-        cache.set(day, { at: now(), rollup: r });
-        if (cache.size > 64) cache.delete(cache.keys().next().value);
-        return { day, rollup: r };
-      }));
-    },
+    period,
+    async days(n) { return (await period({ days: n })).rollups; },
   };
 }
 
-// GET /usage?days=N (X-Runner-Key) -> summarise(...). Read-only; the Worker's admin page is the only caller.
+// GET /usage?days=N|all or ?from=YYYY-MM-DD&to=YYYY-MM-DD (X-Runner-Key) -> {range, ...summarise(...)}. Read-only; the Worker's admin page is the only caller.
 export function withUsage(httpHandler, reader, keyOk) {
   return async (req, res) => {
     const [p, q = ""] = (req.url || "/").split("?");
@@ -292,11 +354,17 @@ export function withUsage(httpHandler, reader, keyOk) {
     if (!keyOk(req)) { res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"unauthorized"}'); return; }
     if (!reader) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ enabled: false, reason: "audit log or USAGE_ROLLUP is off" })); return; }
     const sp = new URLSearchParams(q);
-    const days = sp.get("days") || "1";
+    const query = sp.has("from") || sp.has("to") ? { from: sp.get("from") || undefined, to: sp.get("to") || undefined } : { days: sp.get("days") || "1" };
+    let got;
+    try { got = reader.period ? await reader.period(query) : { rollups: await reader.days(query.days || 1) }; } catch (e) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }));
+      return;
+    }
     try {
-      const view = summarise(await reader.days(days), { tests: sp.get("tests") === "1" });
+      const view = summarise(got.rollups, { tests: sp.get("tests") === "1" });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ enabled: true, ...view }));
+      res.end(JSON.stringify({ enabled: true, ...(got.range ? { range: got.range } : {}), ...view }));
     } catch (e) {
       res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }));

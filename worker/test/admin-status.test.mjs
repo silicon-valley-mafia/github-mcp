@@ -74,7 +74,7 @@ test("status: needs a session; shows Worker + live runner data and alerts; never
   assert.ok(!JSON.stringify(d).includes(TUNNEL), "the runner address never reaches the page");
 });
 
-test("usage (#160 part 3): needs a session; asleep / old runner explained; days clamped and passed on; never wakes", async () => {
+test("usage (#160 part 3): needs a session; asleep / old runner explained; period (days / all / from-to) checked and passed on; never wakes", async () => {
   const env = setup();
   const cookie = await loggedIn(env);
   assert.equal((await call(env, "/admin/api/usage?days=7", { method: "GET" })).r.status, 401, "no session");
@@ -91,7 +91,17 @@ test("usage (#160 part 3): needs a session; asleep / old runner explained; days 
   calls = [];
   ({ d } = await call(env, "/admin/api/usage?days=500", { method: "GET", cookie }));
   assert.equal(d.totals.calls, 3);
-  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=31"), "clamped to 31");
+  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=400"), "owner request 2026-12-09: limit 400 days, not 31");
+  calls = [];
+  await call(env, "/admin/api/usage?days=all", { method: "GET", cookie });
+  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=all"), "everything recorded");
+  calls = [];
+  await call(env, "/admin/api/usage?from=2026-11-01&to=2026-12-05", { method: "GET", cookie });
+  assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?from=2026-11-01&to=2026-12-05"), "custom dates passed on");
+  calls = [];
+  ({ d } = await call(env, "/admin/api/usage?from=yesterday", { method: "GET", cookie }));
+  assert.match(d.error, /dates like/);
+  assert.equal(calls.length, 0, "bad dates never reach the runner");
   calls = [];
   await call(env, "/admin/api/usage?days=2&tests=1", { method: "GET", cookie });
   assert.ok(calls.some((c) => c.url === TUNNEL + "/usage?days=2&tests=1"), "#171 tests flag passed on");
@@ -598,4 +608,17 @@ test("the page carries the status section, the same wideningChanges code, parses
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");
   for (const id of ["alerts", "st", "sref", "hand", "stop", "smsg"]) assert.ok(ids.includes(id), id);
+});
+
+test("usage period (owner request 2026-12-09): everything recorded + pick dates with two calendar boxes; script still parses", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.ok(html.includes(String.raw`<option value="all">everything recorded</option>`));
+  assert.ok(html.includes(String.raw`<option value="custom">`));
+  assert.ok(html.includes(String.raw`type="date" id="ufrom"`) && html.includes(String.raw`type="date" id="uto"`));
+  assert.ok(!html.includes(String.raw`value="31">last 31 days</option></select>`), "31 days is no longer the last choice");
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(js));
+  assert.match(js, /function uQuery\(\)/);
 });

@@ -39,6 +39,15 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
   if (sink.mode === "file") {
     return makeUsageReader({ readDay: async (day) => {
       try { return await fs.promises.readFile(path.join(sink.dir, ...rel(day).split("/")), "utf8"); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
+    }, listDays: async () => {
+      const root = path.join(sink.dir, ...usage.dir.split("/"));
+      const out = [];
+      let months = [];
+      try { months = await fs.promises.readdir(root); } catch (e) { if (e.code === "ENOENT") return []; throw e; }
+      for (const m of months.filter((x) => /^\d{4}-\d{2}$/.test(x))) {
+        for (const f of await fs.promises.readdir(path.join(root, m)).catch(() => [])) { const d = /^(\d{4}-\d{2}-\d{2})\.json$/.exec(f); if (d) out.push(d[1]); }
+      }
+      return out;
     } });
   }
   const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(env.AUDIT_LOG_REPO || "").trim());
@@ -55,7 +64,26 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
   // be read (no access, deleted) counts as "no data" for that day; it never breaks the page.
   const old = oldLogRepos(env, `${m[1]}/${m[2]}`);
   const oldBranch = new Map();
-  return makeUsageReader({ readDay: async (day) => {
+  // Owner request 2026-12-09 ("all" = everything recorded): which days have a rollup file - one git tree read per
+  // repo (current + old ones), cached 10 min by the reader. An unreadable repo adds nothing.
+  const daysIn = async (repo, ref) => {
+    try {
+      const t = await auditGh("GET", `/repos/${repo}/git/trees/${encodeURIComponent(ref + ":" + usage.dir)}?recursive=1`);
+      return ((t.data && t.data.tree) || []).map((e) => /^\d{4}-\d{2}\/(\d{4}-\d{2}-\d{2})\.json$/.exec(e.path || "")).filter(Boolean).map((x) => x[1]);
+    } catch (e) { if (e.status === 404) return []; throw e; }
+  };
+  const listDays = async () => {
+    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
+    const out = await daysIn(`${m[1]}/${m[2]}`, branch);
+    for (const repo of old) {
+      try {
+        if (!oldBranch.has(repo)) oldBranch.set(repo, (await auditGh("GET", `/repos/${repo}`)).data.default_branch || "main");
+        out.push(...(await daysIn(repo, oldBranch.get(repo))));
+      } catch { /* unreadable old repo: no days from it */ }
+    }
+    return out;
+  };
+  return makeUsageReader({ listDays, readDay: async (day) => {
     if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
     const cur = await readFrom(`${m[1]}/${m[2]}`, branch, day);
     if (cur !== null) return cur;

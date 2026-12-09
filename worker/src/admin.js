@@ -691,7 +691,8 @@ export async function handleAdmin(request, env, path, deps) {
   // token source). Read-only, never wakes a runner.
   if (path === "/admin/api/usage" && request.method === "GET") {
     const sp = new URL(request.url).searchParams;
-    return j(deps.runnerUsage ? await deps.runnerUsage(env, sp.get("days") || "1", sp.get("tests") === "1") : { error: "not available" });
+    const period = sp.has("from") || sp.has("to") ? { from: sp.get("from") || undefined, to: sp.get("to") || undefined } : { days: sp.get("days") || "1" };
+    return j(deps.runnerUsage ? await deps.runnerUsage(env, period, sp.get("tests") === "1") : { error: "not available" });
   }
 
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
@@ -791,7 +792,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 <h2>Usage</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Loads only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
-<p><select id="udays"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option></select> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
+<p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
 <div id="uout"></div>
 <h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
@@ -843,11 +844,13 @@ const ubar=(n,max)=>max?"\\u2588".repeat(Math.max(n?1:0,Math.round(30*n/max))):"
 const utab=(rows,cols,head)=>'<table><thead><tr>'+head.map((h)=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.map((r)=>'<tr>'+cols.map((c)=>'<td>'+esc(r[c]??"")+'</td>').join("")+'</tr>').join(""):'<tr><td colspan="'+cols.length+'" class="muted">nothing yet</td></tr>')+'</tbody></table>';
 const UCOLS=["calls","errors","error_pct","refused","writes","gh","gh_per_call","avg_ms","p50","p95"];
 const UHEAD=["calls","errors","error %","refused","writes","GitHub requests","per call","avg ms","p50","p95"];
-async function uLoad(){$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?days="+$("udays").value+($("utests").checked?"&tests=1":""),undefined,30000);
+function uQuery(){const v=$("udays").value;if(v!=="custom")return "days="+v;const f=$("ufrom").value,t=$("uto").value;if(!f&&!t)return null;if(f&&t&&f>t)return null;return [f?"from="+f:"",t?"to="+t:""].filter(Boolean).join("&")}
+$("udays").onchange=()=>{const c=$("udays").value==="custom";$("urange").hidden=!c;if(c&&!$("uto").value)$("uto").value=new Date().toISOString().slice(0,10)};
+async function uLoad(){const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":""),undefined,60000);
 if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';return}
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
 udata=d;$("ucsv").disabled=false;const t=d.totals;
-$("umsg").textContent=d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
+$("umsg").textContent=(d.range?d.range.from+" \\u2192 "+d.range.to+" \\u00b7 ":"")+(d.range&&d.range.clamped?"limited to the last "+d.range.max_days+" days of that period \\u00b7 ":"")+(!d.range&&$("udays").value!=="1"&&$("udays").value!=="7"&&$("udays").value!=="14"?"this runner is older: longer periods and dates work after the next hand-over \\u00b7 ":"")+d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
 const pts=d.series.points,mx=Math.max(0,...pts.map((p)=>p.calls));
 const gs=Object.entries(d.gh_by_source).sort((a,b)=>b[1]-a[1]),gmx=Math.max(0,...gs.map((x)=>x[1]));
 const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10).map((r)=>({...r,kinds:Object.entries(r.error_kinds||{}).map(([k,n])=>k.replace(/_/g," ")+" "+n).join(", ")}));
@@ -856,7 +859,7 @@ $("uout").innerHTML=usageView(d,Object.fromEntries(Object.entries(profs).map(([k
 $("uload").onclick=()=>uLoad().catch((e)=>pageErr(e&&e.message));
 $("ucsv").onclick=()=>{if(!udata)return;const q=(v)=>{const s=String(v??"");return /[",\\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};
 const lines=[["tool",...UCOLS].join(",")].concat(udata.by_tool.map((r)=>["tool",...UCOLS].map((c)=>q(r[c])).join(",")));
-const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines.join("\\n")+"\\n"],{type:"text/csv"}));a.download="github-mcp-usage-"+udata.days.concat(udata.missing).sort()[0]+"-"+$("udays").value+"d.csv";document.body.appendChild(a);a.click();a.remove()};
+const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines.join("\\n")+"\\n"],{type:"text/csv"}));const ud=udata.days.concat(udata.missing).sort();a.download="github-mcp-usage-"+(udata.range?udata.range.from+"_to_"+udata.range.to:ud[0]+"_to_"+ud[ud.length-1])+".csv";document.body.appendChild(a);a.click();a.remove()};
 const tres=(x)=>!x?'<span class="muted">never run</span>':x.error?'<span class="err">'+esc(x.error)+'</span>':x.status!=="completed"?'<b>'+esc(x.status)+'</b>':x.conclusion==="success"?'<span class="ok"><b>passed</b></span>':'<span class="err"><b>'+esc(x.conclusion||"?")+'</b></span>';
 async function tLoad(){const {s,d}=await api("/admin/api/tests");if(s!==200)return;$("trows").innerHTML=d.suites.map((t)=>'<tr data-suite="'+esc(t.id)+'"><td>'+esc(t.name)+' <span class="muted">('+esc(t.file)+')</span></td><td>'+(t.last&&t.last.created_at?(t.last.url?'<a href="'+esc(t.last.url)+'" target="_blank" rel="noopener noreferrer">'+esc(t.last.created_at)+'</a>':esc(t.last.created_at))+(t.last.sha?' <span class="muted">on '+esc(t.last.sha)+'</span>':''):'')+'</td><td>'+tres(t.last)+'</td><td><button data-tsuite="'+esc(t.id)+'">Run</button></td></tr>').join("")}
 $("tref").onclick=()=>tLoad();
