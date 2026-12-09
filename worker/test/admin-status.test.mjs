@@ -622,3 +622,18 @@ test("usage period (owner request 2026-12-09): everything recorded + pick dates 
   assert.doesNotThrow(() => new Function(js));
   assert.match(js, /function uQuery\(\)/);
 });
+
+test("usage on its own page (Worker 0.35.0): /admin/usage shows only usage, /admin only settings; tabs on both; same login", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const get = async (p) => (await worker.fetch(new Request("https://x.workers.dev" + p), env, ctx)).text();
+  const main = await get("/admin"), usage = await get("/admin/usage");
+  for (const h of [main, usage]) {
+    assert.ok(h.includes('<a href="/admin/usage"') && h.includes('<a href="/admin"'), "tab bar");
+    assert.doesNotThrow(() => new Function(h.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1]));
+  }
+  assert.ok(main.includes('<section id="vusage" hidden>') && main.includes('const VIEW="main"'));
+  assert.ok(usage.includes('<section id="vusage">') && usage.includes('<section class="vmain" hidden>') && usage.includes('const VIEW="usage"'));
+  assert.match(usage, /<title>github-mcp usage<\/title>/);
+  assert.equal((await worker.fetch(new Request("https://x.workers.dev/admin/usage/"), env, ctx)).status, 200);
+});
