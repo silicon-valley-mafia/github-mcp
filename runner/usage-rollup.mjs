@@ -85,6 +85,27 @@ export function addEvent(r, e) {
   return r;
 }
 
+// #160 part 2b: rate-limit samples. At every audit flush the token pool's last known remaining / limit per source (from
+// GitHub's x-ratelimit headers - no extra request) is folded into an optional map
+//   rate: { "HH": { "<source>": { min, limit, n } } }   = lowest calls left seen in that UTC hour, the limit, samples.
+// Only present when samples were taken, so older day files and sample-less days stay byte-identical.
+function rateCell(h, name, min, limit, n) {
+  const t = h[name];
+  if (!t) { h[name] = { min, limit: Number.isFinite(limit) ? limit : null, n }; return; }
+  t.min = Math.min(t.min, min);
+  if (Number.isFinite(limit)) t.limit = Math.max(t.limit ?? 0, limit);
+  t.n += n;
+}
+export function addRateSamples(r, at, samples) {
+  const hour = String(at || "").slice(11, 13);
+  if (!/^\d\d$/.test(hour) || !Array.isArray(samples)) return r;
+  for (const s of samples) {
+    if (!s || !s.source || !Number.isFinite(s.remaining)) continue;
+    rateCell(((r.rate ||= {})[hour] ||= {}), String(s.source).slice(0, 40), s.remaining, s.limit, 1);
+  }
+  return r;
+}
+
 // a + b (b's numbers added into a copy of a). Used when a flush adds its batch to the stored day file.
 export function mergeRollups(a, b) {
   const r = JSON.parse(JSON.stringify(a));
@@ -104,6 +125,9 @@ export function mergeRollups(a, b) {
     t.writes += v.writes;
   }
   for (const [s, n] of Object.entries(b.sources)) r.sources[s] = (r.sources[s] || 0) + n;
+  for (const [hour, srcs] of Object.entries(b.rate || {})) {
+    for (const [name, c] of Object.entries(srcs)) rateCell(((r.rate ||= {})[hour] ||= {}), name, c.min, c.limit, c.n || 0);
+  }
   r.slowest = [...r.slowest, ...b.slowest].sort((x, y) => y.ms - x.ms || (x.at < y.at ? -1 : 1)).slice(0, SLOWEST_MAX);
   return r;
 }
@@ -132,8 +156,10 @@ export function stringifyRollup(r) {
 }
 
 // The update the audit append applies to the day file: old text -> new text.
-export function rollupUpdater(day, events) {
+// rate (#160 part 2b, optional): { at, samples: [{source, remaining, limit}] } - used only when at is on this day.
+export function rollupUpdater(day, events, rate = null) {
   const add = rollupOf(day, events);
+  if (rate && String(rate.at || "").startsWith(day)) addRateSamples(add, rate.at, rate.samples);
   return (oldText) => stringifyRollup(mergeRollups(parseRollup(oldText, day), add));
 }
 
@@ -182,7 +208,7 @@ export function summarise(rollups, { tests = false } = {}) {
   const tools = {}, conns = {}, srcs = {};
   const testCalls = { calls: 0, errors: 0, included: !!tests };
   const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
-  const ghBySource = {}, repos = {}, series = [], days = [], missing = [];
+  const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {};
   let slowest = [];
   const hourly = rollups.length === 1;
   for (const { day, rollup } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
@@ -208,6 +234,13 @@ export function summarise(rollups, { tests = false } = {}) {
     }
     if (!hourly) series.push(dayPoint);
     for (const [s, n] of Object.entries(rollup.sources || {})) ghBySource[s] = (ghBySource[s] || 0) + n;
+    // #160 part 2b: per source the lowest calls left in the window, its limit and the UTC hour it was seen
+    for (const hour of Object.keys(rollup.rate || {}).sort()) {
+      for (const [s, c] of Object.entries(rollup.rate[hour])) {
+        if (!Number.isFinite(c.min)) continue;
+        if (!rateLow[s] || c.min < rateLow[s].min) rateLow[s] = { min: c.min, limit: c.limit ?? null, at: `${day}T${hour}` };
+      }
+    }
     for (const [r, v] of Object.entries(rollup.repos || {})) { const t = (repos[r] ||= { calls: 0, writes: 0 }); t.calls += v.calls; t.writes += v.writes; }
     slowest = [...slowest, ...(rollup.slowest || [])].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MAX);
   }
@@ -219,6 +252,7 @@ export function summarise(rollups, { tests = false } = {}) {
     gh_by_source: ghBySource,
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
     series: { unit: hourly ? "hour" : "day", points: series }, slowest,
+    ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
   };
 }
 
