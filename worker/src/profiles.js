@@ -485,7 +485,11 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
     const bad = (tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path }) : pathsOf(args)).find((x) => anyGlob(p.deny_paths, x));
     if (bad) return no("path_denied", `Path "${bad}" is protected for this connection (admin page → protected paths).`);
   }
-  const workflows = effect !== "read" && workflowsAllowedFor(p, tool, args);
+  // A dry run is a read for the tier check, but the runner still checks the paths it would write (plan.mjs), so a
+  // connection allowed to write workflows must get the flag for its previews too (live 2026-12-09: patch_text
+  // dry_run on deploy.yml refused for a connection with workflows: on).
+  const preview = DRY_RUN_TOOLS.has(tool) && args.dry_run === true;
+  const workflows = (effect !== "read" || preview) && workflowsAllowedFor(p, tool, args);
   if (effect !== "read" && !workflows) {
     const wf = workflowPathsOf(tool, args)[0];
     if (wf) {

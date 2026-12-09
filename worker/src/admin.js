@@ -7,6 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
+import { webchatAdmin, WEBCHAT_SECTION_HTML, WEBCHAT_SECTION_JS } from "./webchat-users.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
@@ -688,6 +689,15 @@ export async function handleAdmin(request, env, path, deps) {
 
   // #160 part 3: usage page data - the daily rollups summed by the runner (calls, errors, speed, GitHub requests per
   // token source). Read-only, never wakes a runner.
+  // Owner 2026-12-09: web chat users (agent-webchat) from this page - webchat-users.js.
+  if (path === "/admin/api/webchat" && request.method === "POST") {
+    const b = await readBody(request);
+    const { http, ...r } = await webchatAdmin(env, b);
+    const what = { config: "web chat addresses saved", link: "connected the web chat", unlink: "disconnected the web chat", save: b.slug ? (b.newCode ? "web chat: new code for " : "web chat: edited ") + String(b.slug).slice(0, 40) : "web chat: added a user", remove: "web chat: removed " + String(b.slug || "").slice(0, 40) }[b && b.op];
+    if (what && !r.error) { logEvent(s, what); await saveState(env, s); }
+    return j(r, http || 200);
+  }
+
   if (path === "/admin/api/usage" && request.method === "GET") {
     const sp = new URL(request.url).searchParams;
     return j(deps.runnerUsage ? await deps.runnerUsage(env, sp.get("days") || "1", sp.get("tests") === "1") : { error: "not available" });
@@ -799,7 +809,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p class="muted">Your presets: <span id="pslist">none</span> (save one from the side panel)</p>
 <aside id="cp" aria-label="connection settings"><div id="cpb"></div></aside>
 <datalist id="ttools">${["get_file_contents", "create_or_update_file", "commit_files", "patch_text", "delete_file", "create_branch", "delete_branch", "create_pull_request", "merge_pull_request", "issue_write", "push_files", "git_push", "github_api", "gh_run", "delete_repository"].map((t) => `<option value="${t}">`).join("")}</datalist>
-<h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
+${WEBCHAT_SECTION_HTML}<h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
 <table><thead><tr><th>name</th><th>account</th><th>token</th><th>expires</th><th>prefer</th><th>added</th><th>runner check</th><th></th></tr></thead><tbody id="xrows"></tbody></table><p class="muted" id="xrun"></p>
 <p>Add: <input id="xname" class="s8" placeholder="name, e.g. friend"> <input id="xtok" type="password" autocomplete="off" class="s22" placeholder="ghp_... or github_pat_..."> <select id="xpref"><option value="default">default</option><option>mine</option><option>this</option></select> <button id="xadd">Add</button> · Default preference: <select id="xdef"><option>mine</option><option>this</option></select> <button id="xdset">Set</button> <span id="xmsg"></span></p>
 <h3>Token rules per repository</h3><p class="muted">Optional. One rule per line, first match wins: <code>owner/repo = token</code> prefers that token for the repository; add <code>only</code> to refuse calls it cannot do. Token: <b>main</b> (your own token), <b>reserve</b> (the svm-mcp-reserve GitHub App: commits show the app as author) or an extra token name. <code>*</code> matches any name part (<code>owner/*</code>). A rule never widens a connection: its "GitHub tokens it may use" still applies, and a call's own <code>token</code> argument or the connection's identity pin wins. Repositories without a rule keep the normal choice.</p>
@@ -828,6 +838,7 @@ const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
 let tiers=[];let profs={};let paused=null;let pend=null;let tLoaded=false;
 ${wideningChanges.toString()}
+${WEBCHAT_SECTION_JS}
 ${riskyChanges.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
 $("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.dataset.ok="1";t.querySelector('[data-a="save"]').click()}};
@@ -934,7 +945,7 @@ $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
-$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();if(!tLoaded){tLoaded=true;tLoad()}
+$("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;sLoad();if(!tLoaded){tLoaded=true;tLoad()}if(!wcLoaded){wcLoaded=true;wcLoad().catch((e)=>{$("wcst").textContent="Web chat users: "+e.message})}
 $("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");

@@ -9,6 +9,22 @@ import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 const prof = (x = {}) => normalizeProfile({ tier: "read-write", ...x });
 const wf = { owner: "me", repo: "app", branch: "main", path: ".github/workflows/ci.yml", content: "on: push", message: "m" };
 
+test("dry-run previews of workflow files carry the flag when allowed (live 2026-12-09), and stay unflagged when off", () => {
+  const prev = { owner: "me", repo: "app", branch: "main", path: ".github/workflows/ci.yml", message: "m", dry_run: true, edits: [{ old: "a", new: "b" }] };
+  for (const tool of ["patch_text", "append_text", "commit_files"]) {
+    const a = tool === "commit_files" ? { ...prev, files: [{ path: prev.path, text: "x" }] } : prev;
+    const on = checkCall(prof({ workflow_writes: "on" }), tool, a);
+    assert.deepEqual([on.ok, on.effect, on.workflows], [true, "read", true], tool + " on");
+    const listed = checkCall(prof({ workflow_writes: ["me/app"] }), tool, a);
+    assert.equal(listed.workflows, true, tool + " listed");
+    const off = checkCall(prof(), tool, a);
+    assert.equal(off.ok, true, tool + " a preview is still a read");
+    assert.equal(!!off.workflows, false, tool + " off: no flag, the runner refuses the preview");
+  }
+  const other = checkCall(prof({ workflow_writes: "on" }), "read_file_any_size", { owner: "me", repo: "app", path: ".github/workflows/ci.yml", dry_run: true });
+  assert.equal(!!other.workflows, false, "plain reads never get the flag");
+});
+
 test("parseWorkflowWrites: off by default, on, repo lists, invalid input", () => {
   for (const v of [undefined, null, false, "", " ", "off", "OFF", "none", []]) assert.equal(parseWorkflowWrites(v), "off", String(v));
   for (const v of [true, "on", "ON", "all", "*", "*/*", ["on"]]) assert.equal(parseWorkflowWrites(v), "on", String(v));
