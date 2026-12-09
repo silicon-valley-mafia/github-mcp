@@ -68,9 +68,10 @@ test("checkWorkPath", () => {
 });
 
 test("gitConfig defaults and bounds", () => {
-  assert.deepEqual(gitConfig({}), { maxSessions: 4, idleMs: 900000, maxMb: 2000, forcePush: false, commandMs: 100000 });
+  assert.deepEqual(gitConfig({}), { maxSessions: 8, idleMs: 900000, maxMb: 2000, forcePush: false, commandMs: 100000 });
   const c = gitConfig({ GIT_MAX_SESSIONS: "99", GIT_SESSION_IDLE_MS: "", GIT_SESSION_MAX_MB: "300", GIT_FORCE_PUSH: "ON" });
-  assert.deepEqual([c.maxSessions, c.idleMs, c.maxMb, c.forcePush], [4, 900000, 300, true]);
+  assert.deepEqual([c.maxSessions, c.idleMs, c.maxMb, c.forcePush], [8, 900000, 300, true]);
+  assert.equal(gitConfig({ GIT_MAX_SESSIONS: "4" }).maxSessions, 4, "the variable still sets it");
 });
 
 // ---------- with a fake git (run everywhere) ----------
@@ -101,6 +102,11 @@ test("open: owner checks, token only in env (never argv), session limit, unknown
   assert.equal(clone.env.GIT_CONFIG_GLOBAL, "/dev/null");
   assert.equal(clone.env.GIT_ALLOW_PROTOCOL, "https");
   await assert.rejects(g.tools.git_session_open({ owner: "me", repo: "r2" }), /limit GIT_MAX_SESSIONS/);
+  // 2026-12-09: the refusal names the open sessions and when they expire, never their ids
+  const full = await g.tools.git_session_open({ owner: "me", repo: "r2" }).catch((e) => String(e.message));
+  assert.match(full, /me\/r: idle 0 min, expires in ~15 min/);
+  assert.match(full, /git_session_close/);
+  assert.ok(!full.includes(s.session_id), "no session id in the message");
   await assert.rejects(g.tools.git_run({ session_id: "nope", args: ["status"] }), /not found/);
   await g.tools.git_session_close({ session_id: s.session_id });
   await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
