@@ -61,6 +61,20 @@ test("checkRunArgs: refused commands and options", () => {
   assert.equal(checkRunArgs(["add", "--", "-weird-name"]), null, "after -- a leading dash is a path");
 });
 
+test("checkRunArgs: refused commands name the working alternative", () => {
+  assert.match(String(checkRunArgs(["pull", "--rebase"])), /^git pull is not allowed here - use git_run \["fetch","origin","<branch>"\] then \["rebase","FETCH_HEAD"\]/);
+  assert.match(String(checkRunArgs(["push", "origin", "HEAD"])), /git push is not allowed here - use git_push/);
+  assert.match(String(checkRunArgs(["config", "user.name", "x"])), /identity is set by git_session_open.*--author/);
+  assert.match(String(checkRunArgs(["remote", "-v"])), /one remote, origin/);
+  assert.match(String(checkRunArgs(["reflog"])), /log","-g"/);
+  // the suggested replacements are themselves allowed
+  for (const a of [["fetch", "origin", "main"], ["rebase", "FETCH_HEAD"], ["merge", "FETCH_HEAD"], ["log", "-g", "--oneline"], ["branch", "-r"], ["show-ref"],
+    ["commit", "--author=Name <e@x.y>", "-m", "m"]]) assert.equal(checkRunArgs(a), null, a.join(" "));
+  // no hint for an unknown command, and no prototype keys
+  assert.match(String(checkRunArgs(["frobnicate"])), /^git frobnicate is not allowed here \(allowed:/);
+  assert.match(String(checkRunArgs(["constructor"])), /^git constructor is not allowed here \(allowed:/);
+});
+
 test("checkWorkPath", () => {
   assert.equal(checkWorkPath("a/b.sh"), null);
   assert.equal(checkWorkPath(".github/workflows/x.yml"), null, "allowed locally; git_push refuses it");

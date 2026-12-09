@@ -133,13 +133,31 @@ export function checkWorkPath(p) {
 // below (it still gets the length / NUL checks). Found 2026-12-09: a PR link in a commit body was refused.
 // -F / --file, pathspecs and every other argument are checked exactly as before.
 const MESSAGE_SUBS = new Set(["commit", "tag", "merge", "stash"]);
+// What to do instead, for commands agents commonly try (2026-12-10: 46 git_run refusals on 2026-12-09, reasons
+// unrecorded until #268). Policy is unchanged; the refusal just names the working alternative.
+export const RUN_HINTS = {
+  push: "use git_push (it pushes the session branch and uploads LFS objects)",
+  pull: "use git_run [\"fetch\",\"origin\",\"<branch>\"] then [\"rebase\",\"FETCH_HEAD\"] (or merge FETCH_HEAD)",
+  clone: "use git_session_open (it clones the repository for you)",
+  init: "use git_session_open (it clones the repository for you)",
+  config: "identity is set by git_session_open; for one commit use git_run [\"commit\",\"--author=Name <email>\",\"-m\",\"...\"]",
+  remote: "the session has one remote, origin; fetch with git_run [\"fetch\",\"origin\",\"<branch>\"], list with [\"branch\",\"-r\"]",
+  "ls-remote": "fetch with git_run [\"fetch\",\"origin\",\"<branch>\"], then [\"branch\",\"-r\"] or [\"show-ref\"]",
+  reflog: "use git_run [\"log\",\"-g\",\"--oneline\"] (the reflog as a log)",
+  submodule: "submodules are not supported in sessions",
+  worktree: "open a second session with git_session_open instead",
+  gc: "not needed: sessions are temporary clones", prune: "not needed: sessions are temporary clones", fsck: "not needed: sessions are temporary clones",
+};
 
 // git_run argument check. Returns an error message or null.
 export function checkRunArgs(args) {
   if (!Array.isArray(args) || !args.length || args.length > 200) return "args must be a list of 1-200 strings";
   if (args.some((a) => typeof a !== "string" || a.length > 4000 || a.includes("\0"))) return "every arg must be a string (max 4000 characters, no NUL)";
   const [sub, ...rest] = args;
-  if (!RUN_ALLOWED.has(sub)) return `git ${sub} is not allowed here (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
+  if (!RUN_ALLOWED.has(sub)) {
+    const hint = Object.prototype.hasOwnProperty.call(RUN_HINTS, sub) ? ` - ${RUN_HINTS[sub]}` : "";
+    return `git ${sub} is not allowed here${hint} (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
+  }
   if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
   let afterDashes = false;
   let messageNext = false;
