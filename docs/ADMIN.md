@@ -137,6 +137,11 @@ Messages:
 - **usage rollups are off** - the audit log or USAGE_ROLLUP is off.
 - **no file for N day(s)** - nothing was logged those days, or they were before rollups existed (runner 0.53.0). Older
   days can be rebuilt from the raw audit lines with `node scripts/usage-rollup.mjs`.
+- **a day shows too few calls** - a runner hand-over during that day started its file with only the new runner's
+  events. Run **Actions -> "ops: usage rollup rebuild"** (`usage-rebuild.yml`) with the day (`yyyy-mm-dd`, empty =
+  yesterday UTC). It reads the day's full raw audit log in the log repo, rebuilds the file on GitHub (no download
+  needed, works for multi-MB days) and commits it. Only past UTC days; it refuses to write fewer events than are
+  already there unless `force` is ticked; `dry_run` only shows the counts in the run summary.
 - Calls before runner 0.53.0 show the token source `unknown`.
 - **A tool shows 100 % errors** - first tick **include test calls** off: the e2e suites make deliberate failing calls
   (missing tag, missing workflow, no wiki on the private sandbox, notifications that a fine-grained token / App may
