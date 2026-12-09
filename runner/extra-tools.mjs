@@ -674,7 +674,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         const c = await gh("GET", `/repos/${a.owner}/${a.repo}/commits/${encPath(ref)}`);
         const commit = c.data && c.data.sha;
         if (!commit) throw new Error(`ref ${ref} not found in ${a.owner}/${a.repo}`);
-        const list = (await folderTree(gh, a.owner, a.repo, commit, prefix, { allowFile: true }))
+        const tree = await folderTree(gh, a.owner, a.repo, commit, prefix, { allowFile: true });
+        underPrefix = tree.length; // was never counted here, so every big-repo search said "no files under path_prefix"
+        const list = tree
           .filter((e) => e.mode !== "120000")
           .map((e) => ({ ...e, rel: e.path ? `${prefix}/${e.path}` : prefix }))
           .filter((e) => !pathRe || pathRe.test(e.rel));
