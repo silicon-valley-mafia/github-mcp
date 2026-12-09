@@ -16,7 +16,7 @@
 // --exec, -x, --upload-pack, --git-dir, absolute or ../ paths, URLs); nothing is written under .git/; git_push refuses
 // commits that touch .github/workflows unless the connection may (admin page -> workflows), never uses plain --force, and
 // force_with_lease needs the variable GIT_FORCE_PUSH=on (the Worker also treats it as destructive). Owner must be in
-// ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 4), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
+// ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 8), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
 // GIT_SESSION_MAX_MB (default 2000 per session), 100 s per command, output capped.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -104,7 +104,7 @@ export const GIT_TOOLS = [
 const num = (v, d, lo, hi) => { const x = Number(v); return v === undefined || v === null || String(v).trim() === "" || !Number.isFinite(x) || x < lo || x > hi ? d : Math.floor(x); };
 export function gitConfig(env = process.env) {
   return {
-    maxSessions: num(env.GIT_MAX_SESSIONS, 4, 1, 20),
+    maxSessions: num(env.GIT_MAX_SESSIONS, 8, 1, 20), // 2026-12-09: 4 -> 8 (several agents share one runner)
     idleMs: num(env.GIT_SESSION_IDLE_MS, 900000, 60000, 6 * 3600000),
     maxMb: num(env.GIT_SESSION_MAX_MB, 2000, 50, 10000),
     forcePush: String(env.GIT_FORCE_PUSH || "").toLowerCase() === "on",
@@ -280,6 +280,22 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     }
     return `not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or opened on an earlier runner)`;
   }
+  // 2026-12-09: at the limit, say WHICH sessions are open and when they free up (several agents share the runner; a
+  // bare "close one" left callers stuck). Session ids are never shown: only their owner may close them.
+  function fullMessage() {
+    const t = now();
+    const rows = [...sessions.values()].map((s) => {
+      const idle = Math.max(0, t - s.last);
+      const left = Math.max(1, Math.ceil((cfg.idleMs - idle) / 60000));
+      const what = s.busy ? "running a command" : `idle ${Math.floor(idle / 60000)} min, expires in ~${left} min`;
+      return `${s.owner}/${s.repo}${s.internal ? " (git_branch_transfer)" : ""}: ${what}`;
+    });
+    return `already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}): ${rows.join("; ")}. ` +
+      `Close one of YOUR sessions with git_session_close, or retry after the soonest expiry (sessions end after ` +
+      `${cfg.idleMs / 60000} idle minutes). Other agents may be using the rest - don't wait idle; commit_files / ` +
+      `patch_text write without a session`;
+  }
+
   // One command at a time per session.
   function locked(s, fn) {
     const run = s.chain.then(async () => { s.busy = true; try { return await fn(); } finally { s.busy = false; s.last = now(); } });
@@ -312,7 +328,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       sources.push({ remote: `src${sources.length + 1}`, owner: so, repo: sr });
     }
     sweep();
-    if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
+    if (sessions.size >= cfg.maxSessions) refuse(fullMessage());
     await ensureIdentity();
     const id = runTag + crypto.randomBytes(10).toString("hex"); // 24 hex: 4 = this runner (#172), 20 random
     const base = path.join(root, id);
@@ -483,7 +499,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       if (def === sb) refuse(`git_branch_transfer: ${sb} is the default branch of ${so}/${sr}; it is never deleted (copy without delete_source, or change the default branch first)`);
     }
     sweep();
-    if (sessions.size >= cfg.maxSessions) refuse(`already ${sessions.size} open git sessions (limit GIT_MAX_SESSIONS = ${cfg.maxSessions}); close one with git_session_close`);
+    if (sessions.size >= cfg.maxSessions) refuse(fullMessage());
     await ensureIdentity();
     const id = `x${crypto.randomBytes(11).toString("hex")}`;
     const base = path.join(root, id);
