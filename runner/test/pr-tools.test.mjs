@@ -13,7 +13,7 @@ const pr = (n, extra = {}) => ({
   requested_reviewers: [{ login: "bob" }], requested_teams: [{ slug: "core" }], ...extra,
 });
 
-function rig({ prs = {}, files = {}, reviews = {}, runs = [], statuses = [], deny = [], fail = {} } = {}) {
+function rig({ prs = {}, files = {}, reviews = {}, runs = [], statuses = [], deny = [], fail = {}, repoMissing = false } = {}) {
   const calls = [];
   let inFlight = 0, maxInFlight = 0;
   const gh = async (method, url) => {
@@ -30,6 +30,7 @@ function rig({ prs = {}, files = {}, reviews = {}, runs = [], statuses = [], den
     if ((m = url.match(/\/pulls\/(\d+)$/))) { if (!prs[m[1]]) { const e = new Error("GitHub API 404: Not Found"); e.status = 404; throw e; } return { data: prs[m[1]] }; }
     if (url.includes("/check-runs")) return { data: { check_runs: runs } };
     if (url.includes("/status?")) return { data: { statuses } };
+    if (/^\/repos\/[^/]+\/[^/]+$/.test(url)) { if (repoMissing) { const e = new Error("GitHub API 404: Not Found"); e.status = 404; throw e; } return { data: { full_name: url.slice(7) } }; }
     throw new Error("unexpected " + url);
   };
   const t = makePrTools({ gh });
@@ -64,6 +65,22 @@ test("a missing PR is an item with error; the others still come back", async () 
   assert.match(out.pull_requests[1].error, /#99 not found/);
   assert.equal(out.pull_requests[1].number, 99);
   assert.deepEqual(r.stats(), { calls: 1, prs: 1, errors: 1 });
+});
+
+test("a repository that is missing (or hidden from the token) is an error, not N missing PRs", async () => {
+  const gone = rig({ repoMissing: true });
+  await assert.rejects(gone.call({ owner: O, repo: R, numbers: [1, 2] }), /repository zq-owner-7731\/r not found, or this token cannot see it/);
+  assert.equal(gone.calls.filter((u) => u === `/repos/${O}/${R}`).length, 1, "one repository look-up");
+  // the repository exists, the PRs do not: per-item errors as before, no throw
+  const here = rig();
+  const out = await here.call({ owner: O, repo: R, numbers: [7, 8] });
+  assert.deepEqual([out.read, out.failed], [0, 2]);
+  assert.match(out.pull_requests[0].error, /pull request #7 not found/);
+  assert.equal(Object.getOwnPropertySymbols(out.pull_requests[0]).length, 0, "the internal mark is not in the reply");
+  // one PR found: no repository look-up at all
+  const some = rig({ prs: { 1: pr(1) } });
+  await some.call({ owner: O, repo: R, numbers: [1, 2] });
+  assert.equal(some.calls.filter((u) => u === `/repos/${O}/${R}`).length, 0);
 });
 
 test("other errors keep GitHub's message, cut to 200 chars", async () => {
