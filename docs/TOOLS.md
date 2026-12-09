@@ -405,6 +405,7 @@ Search the text of every file in a repository at a ref, private repositories inc
 | `context` | integer |  | Lines of context around each match (0-3, default 0) |
 | `max_matches` | integer |  | Stop after this many matches (default 200, max 2000) |
 | `max_file_bytes` | integer |  | Skip files bigger than this (default 2000000) |
+| `max_line_chars` | integer |  | Longest line shown (default 300, 20-5000). A longer line shows the part around the match, marked with ... and its full length |
 | `fields` | array of string |  | Only these keys per item (path is always kept): path, line, text, before, after. Default: all |
 
 ### `issue_dependencies`

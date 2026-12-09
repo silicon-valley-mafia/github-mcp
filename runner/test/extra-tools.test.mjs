@@ -156,6 +156,26 @@ test("grep_repo: one archive download, text matches, binary skipped, context", a
   assert.match(out.note, /no files under path_prefix "src\/a" at main/);
 });
 
+test("grep_repo: long lines show the part around the match, marked, never silently cut", async () => {
+  const long = "a".repeat(500) + "NEEDLE" + "b".repeat(100);
+  const short = "x".repeat(250);
+  const tgz = tarball([["me-r-abc/log.jsonl", `${short}\n${long}\n${"c".repeat(400)}\n`]]);
+  const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEEDLE", context: 1 });
+  const m = out.matches[0];
+  assert.ok(m.text.includes("NEEDLE"), "the match itself is shown: " + m.text);
+  assert.match(m.text, /^\u2026a+NEEDLEb+(\u2026)? \[line is 606 chars\]$/);
+  assert.equal(m.before[0], short, "a short line is unchanged");
+  assert.match(m.after[0], /^c{300}\u2026 \[line is 400 chars\]$/, "a long context line is marked");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEE+DLE", regex: true });
+  assert.ok(out.matches[0].text.includes("NEEDLE"), "regex match shown too");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "NEEDLE", max_line_chars: 5000 });
+  assert.equal(out.matches[0].text, long, "max_line_chars shows the whole line");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "aaaa" });
+  assert.match(out.matches[0].text, /^a{300}\u2026 \[line is 606 chars\]$/, "a match near the start keeps the start");
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");
