@@ -52,21 +52,23 @@ export function outcomeOf(body) {
 // #171: WHY a call failed, as one word from a fixed list - never the message itself (messages can quote file content,
 // e.g. patch_text's "closest line"). Order matters: the first match wins.
 export const ERR_KINDS = [
-  ["refused", /refused|off limits|not allowed|outside ALLOWED_OWNERS|read-only connection|needs approval|emergency stop/i],
+  ["refused", /refused|off limits|not allowed|outside ALLOWED_OWNERS|read-only connection|needs approval|emergency stop|is the default branch/i],
   ["stale_head", /stale plan|not the expected|branch moved|expected_head_sha|expected_blob_sha|differs from the plan/i],
   ["ambiguous", /found \d+ times|matches \d+ times|must match exactly once|more than once/i],
   ["no_match", /closest line|did not match|no match|anchor .*not found|target .*not found|not found in the file/i],
   ["rate_limit", /rate limit|\b429\b|secondary limit/i],
   // After rate_limit (secondary limits also come as 403). Official tools pass GitHub's own words on (2026-12-09 audit:
   // "403 Resource not accessible by integration", "Upgrade to GitHub Pro" were all "other").
-  ["no_access", /\b403\b|resource not accessible|not accessible by|upgrade to github pro|must have admin|not supported for|are not supported/i],
+  ["no_access", /\b403\b|resource not accessible|not accessible by|upgrade to github pro|must have admin|not supported for|are not supported|advanced security (is )?not enabled|does not have github advanced security/i],
   ["too_large", /too large|\b413\b|exceeds|over the limit|bytes, over \d|is over \d+ bytes|at most \d+ files/i],
-  ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward/i],
+  ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward|no new commits|already up.to.date/i],
   ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
-  ["not_found", /not found|\b404\b|does not exist|no such/i],
+  ["not_found", /not found|\b404\b|does not exist|no such|could not resolve to an? |could not find a/i],
   // + 2026-12-09 bug hunt: unknown tool names, lines past the end of a file, an upload piece without upload_id were "other".
   // + 2026-12-10: "length -5: give 0 or more bytes", "unknown action", "create needs a title" were "other" too.
-  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w/i],
+  // + 2026-12-10 (e2e audit): default-branch refusal, GHAS not enabled, "Could not resolve to an Organization",
+  //   "Could not find a Copilot space", "no new commits", "not marked as a template" were "other".
+  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|not marked as a template|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
 ];
