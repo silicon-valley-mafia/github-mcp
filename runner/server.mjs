@@ -107,7 +107,7 @@ import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SERVER_VERSION = "0.57.0";
+export const SERVER_VERSION = "0.57.1";
 // How long the last audit flush may take on shutdown (AUDIT_SHUTDOWN_MS, 1-60 s, default 20 s).
 export function shutdownMs(env = {}) {
   const n = Number(env.AUDIT_SHUTDOWN_MS);

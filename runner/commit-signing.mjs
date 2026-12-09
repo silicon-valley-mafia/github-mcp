@@ -60,6 +60,27 @@ async function currentBlob(gh, owner, repo, p, ref) {
   return r.data && r.data.sha ? r.data.sha : null;
 }
 
+// The token source the official tool would run with - the same order as server.mjs makeCallOfficial: a repository
+// rule, then an extra token for the repository, then the pool's current pick (explicit token choice, rate-limit switch,
+// connection limits). Anything unclear -> null (the official tool runs unchanged). Inside the rerouted write every
+// GitHub request still goes through pool.fetch, so a rate-limited app switches to the main token mid-write exactly as
+// before (those requests are then plain PAT commits - never signed anyway).
+export async function officialTokenName(pool, tool, owner, repo) {
+  try {
+    if (pool.ruleToken) {
+      const rt = pool.ruleToken({ owner, repo, write: true });
+      if (rt && rt.error) return null;
+      if (rt) return rt.src ? rt.src.name : `extra:${rt.name}`; // no src = an extra (other-account) token
+    }
+    if (pool.extraFor) {
+      const ex = await pool.extraFor({ owner, repo, write: true });
+      if (ex) return `extra:${ex.name || ""}`;
+    }
+    const tok = pool.current(tool);
+    return tok ? pool.nameOf(tok) : null;
+  } catch { return null; }
+}
+
 const fail = (name, m) => ({ content: [{ type: "text", text: `${name} failed: ${m}` }], isError: true });
 
 // (name, args) -> MCP tool result, or null = not ours (the official server runs the call as before).
@@ -68,11 +89,9 @@ export function makeUnsignedOfficialWrites({ gh, pool, commitChanges, env = proc
   return async (name, args) => {
     if (!UNSIGNED_ROUTE_TOOLS.has(name) || !args || typeof args !== "object" || !pool || !commitChanges) return null;
     if (signingWanted(env)) return null;
-    let tok;
-    try { tok = pool.current(name); } catch { return null; }
-    if (!tok || pool.nameOf(tok) !== "app") return null;
     const { owner, repo, branch, message } = args;
     if (![owner, repo, branch, message].every((x) => typeof x === "string" && x)) return null; // GitHub's own error
+    if ((await officialTokenName(pool, name, owner, repo)) !== "app") return null;
     let files;
     if (name === "push_files") {
       if (!Array.isArray(args.files) || !args.files.length || !args.files.every((f) => f && typeof f.path === "string" && typeof f.content === "string")) return null;
