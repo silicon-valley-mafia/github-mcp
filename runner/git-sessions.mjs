@@ -363,7 +363,15 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
     const r = await locked(s, () => git(null, args, 110000, s.tok));
-    if (r.code !== 0) { drop(id); throw new Error(`git_session_open: clone failed: ${cap(r.stderr.trim()).slice(0, 2000)}`); }
+    if (r.code !== 0) {
+      drop(id);
+      const err = cap(r.stderr.trim());
+      // Bug hunt 2026-12-10: a missing repository came back as raw git output (with the runner's temp folder in it).
+      if (/remote: Repository not found|fatal: repository '[^']*' not found/i.test(err)) {
+        throw new Error(`git_session_open: repository ${owner}/${repo} not found (or the token cannot see it); no session opened`);
+      }
+      throw new Error(`git_session_open: clone failed: ${err.split(s.dir).join("<session folder>").slice(0, 2000)}`);
+    }
     for (const x of sources) {
       const ra = await locked(s, () => git(s, ["remote", "add", x.remote, remoteUrl(x.owner, x.repo)]));
       if (ra.code !== 0) { drop(id); throw new Error(`git_session_open: could not add ${x.owner}/${x.repo} as ${x.remote}: ${ra.stderr.trim().slice(0, 500)}`); }

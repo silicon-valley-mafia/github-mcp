@@ -146,6 +146,14 @@ test("copy_path refuses overwrite, missing source, workflows, and moves across r
   assert.equal(ow.written, true);
 });
 
+test("copy_path names a missing repository or branch, not just 'branch not found'", async () => {
+  const t = makeFileTools({ gh: fakeGh({ "me/r": fakeRepo({ "a.txt": "1" }) }) });
+  await assert.rejects(t.copy_path({ owner: "me", repo: "gone", branch: "main", message: "m", items: [{ from: "a.txt", to: "b.txt" }] }),
+    /^Error: repository me\/gone not found \(or the token cannot see it\); nothing written$/);
+  await assert.rejects(t.copy_path({ owner: "me", repo: "r", branch: "dev", message: "m", items: [{ from: "a.txt", to: "b.txt" }] }),
+    /branch dev not found in me\/r; nothing written/);
+});
+
 test("copy_path across repos: the runner copies the bytes and checks the blob sha", async () => {
   const repos = { "me/r": fakeRepo({ "a.txt": "1" }), "me/s": fakeRepo({ "d/z.bin": Buffer.from([0, 1, 2, 255]) }) };
   const gh = fakeGh(repos);
