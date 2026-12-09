@@ -302,6 +302,11 @@ test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", 
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 400000, max_inline_bytes: 100 });
   assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?offset=400000&length=50000`);
   assert.equal(r.resource_links[0].description, "big.txt bytes 400000-449999 of 450000");
+  // negative offset = from the end (was silently read from byte 0)
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "e.txt", offset: -5 });
+  assert.equal(r.slice.offset, 0, "empty file: clamps to 0");
+  r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: -10 });
+  assert.deepEqual([r.slice.offset, r.slice.length, r.text], [449990, 10, "BBBBBBBBBB"]);
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 0, length: 10 });
   assert.equal(r.text, "BBBBBBBBBB");
   assert.equal(r.resource_links, undefined, "small slices stay inline, no link");

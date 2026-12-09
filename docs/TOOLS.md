@@ -494,7 +494,7 @@ Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a
 | `owner` | string | **yes** | Repository owner (user or organization), e.g. octocat |
 | `repo` | string | **yes** | Repository name |
 | `blob_sha` | string | **yes** | Full 40-character blob sha |
-| `offset` | integer |  | Start byte (default 0) |
+| `offset` | integer |  | Start byte (default 0); negative counts back from the end |
 | `length` | integer |  | Number of bytes (default: rest) |
 | `max_inline_bytes` | integer |  | Largest slice returned inline (default 30000, max 200000) |
 | `as` | "auto" \| "text" \| "base64" \| "none" |  | auto (default): text if UTF-8, else base64 |
@@ -513,7 +513,7 @@ Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always re
 | `repo` | string | **yes** | Repository name |
 | `path` | string | **yes** | File path in the repo |
 | `ref` | string |  | Branch, tag or commit (default: default branch) |
-| `offset` | integer |  | Start byte (default 0) |
+| `offset` | integer |  | Start byte (default 0); negative counts back from the end, e.g. -2000 = the last 2000 bytes |
 | `length` | integer |  | Number of bytes to return (default: rest of file) |
 | `lines` | string |  | Instead of offset/length: whole lines, 1-based: "120", "120-160" or "120-" (to the end) |
 | `numbered` | boolean |  | With lines: prefix every line with its number and a tab (for patch_text lines edits) |

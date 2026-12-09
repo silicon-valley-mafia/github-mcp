@@ -562,7 +562,7 @@ export const CUSTOM_TOOLS = [
       "clients show directly (e.g. GUI screenshots of an interactive-runner session), plus the facts as text.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
-      offset: num("Start byte (default 0)"), length: num("Number of bytes to return (default: rest of file)"),
+      offset: num("Start byte (default 0); negative counts back from the end, e.g. -2000 = the last 2000 bytes"), length: num("Number of bytes to return (default: rest of file)"),
       lines: str("Instead of offset/length: whole lines, 1-based: \"120\", \"120-160\" or \"120-\" (to the end)"),
       numbered: bool("With lines: prefix every line with its number and a tab (for patch_text lines edits)"),
       max_inline_bytes: num("Largest slice returned inline (default 30000, max 200000)"),
@@ -653,6 +653,13 @@ export const CUSTOM_TOOLS = [
 // calls that return it inline: parts of at most `part` bytes covering [offset, offset+length), at most READ_CALLS_MAX
 // calls; read_calls_next_offset says where to continue when the list was cut short.
 export const READ_CALLS_MAX = 8;
+// Start byte of a slice: a negative offset counts back from the end (-2000 = the last 2000 bytes), clamped to the
+// file; before 0.58.0 a negative offset was silently read as 0 (the whole file).
+export function startByte(raw, size) {
+  const n = Number(raw) || 0;
+  return n < 0 ? Math.max(0, size + n) : n;
+}
+
 export function readCalls(tool, args, offset, length, part) {
   const step = Math.max(1, Math.min(MAX_INLINE, Number(part) || DEFAULT_INLINE));
   const end = offset + Math.max(0, Number(length) || 0);
@@ -728,7 +735,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const lr = a.lines === undefined || a.lines === null ? null : lineRange(buf, a.lines);
       if (lr && (a.offset !== undefined || a.length !== undefined)) throw new Error("give lines or offset/length, not both");
       if (a.numbered !== undefined && !lr) throw new Error("numbered only with lines");
-      const offset = lr ? lr.offset : Math.max(0, Number(a.offset) || 0);
+      const offset = lr ? lr.offset : startByte(a.offset, buf.length);
       const end = lr ? lr.offset + lr.length : a.length === undefined ? buf.length : Math.min(buf.length, offset + Math.max(0, Number(a.length) || 0));
       const slice = buf.subarray(Math.min(offset, buf.length), end);
       const maxInline = Math.min(MAX_INLINE, Math.max(0, Number(a.max_inline_bytes) || DEFAULT_INLINE));

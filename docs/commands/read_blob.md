@@ -21,7 +21,7 @@ Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a
 | `owner` | string | **yes** | Repository owner (user or organization), e.g. octocat |
 | `repo` | string | **yes** | Repository name |
 | `blob_sha` | string | **yes** | Full 40-character blob sha |
-| `offset` | integer |  | Start byte (default 0) |
+| `offset` | integer |  | Start byte (default 0); negative counts back from the end |
 | `length` | integer |  | Number of bytes (default: rest) |
 | `max_inline_bytes` | integer |  | Largest slice returned inline (default 30000, max 200000) |
 | `as` | "auto" \| "text" \| "base64" \| "none" |  | auto (default): text if UTF-8, else base64 |
