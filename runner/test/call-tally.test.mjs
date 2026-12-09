@@ -43,6 +43,9 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["failed to list alerts: GET https://api.github.com/repos/o/r/secret-scanning/alerts: 403 Resource not accessible by integration []", "no_access"],
     ["failed to create repository ruleset: 403 Upgrade to GitHub Pro or make this repository public to enable this feature.", "no_access"],
     ["You have exceeded a secondary rate limit (403)", "rate_limit"],
+    ["unknown tool \"list_comits\"; did you mean list_commits? (github {find: \"words\"} searches every tool)", "bad_args"],
+    ["lines start at 5000 but the file has 65 line(s)", "bad_args"],
+    ["start a new upload with seq 0 and no upload_id", "bad_args"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);
