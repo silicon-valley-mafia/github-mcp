@@ -205,6 +205,13 @@ test("real git: exec bit + annotated tag + push; workflow commit refused; stale 
   const p = await g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main", tags: ["v1.0"] });
   assert.equal(p.pushed, true);
   assert.match(G(dir, "--git-dir", bare, "ls-tree", "main", "bin/run.sh"), /^100755 /);
+  // pushing again with nothing new: honest answer (live 2026-12-09: was pushed: true)
+  const again = await g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main" });
+  assert.equal(again.pushed, false);
+  assert.equal(again.up_to_date, true);
+  assert.match(again.note, /^nothing new to push: main on GitHub is already at [0-9a-f]{7}/);
+  assert.equal(again.commit, p.commit);
+  assert.equal(p.up_to_date, undefined, "a real push carries no up_to_date flag");
   assert.equal(G(dir, "--git-dir", bare, "cat-file", "-t", "v1.0"), "tag");
   assert.equal(G(dir, "--git-dir", bare, "rev-parse", "main"), p.commit);
 
