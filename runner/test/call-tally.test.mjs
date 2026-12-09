@@ -31,6 +31,12 @@ test("#171 errKindOf: one word from a fixed list, never message text; ok replies
     ["limit / offset must be numbers", "bad_args"],
     ["GitHub API 502: Bad Gateway", "upstream"],
     ["API rate limit exceeded for user", "rate_limit"],
+    ["bad repo \"me/r\": repo must be just the repository name (e.g. \"TDrive\"), not owner/name", "bad_args"],
+    ["bad owner", "bad_args"],
+    ["id: bad repository name", "bad_args"],
+    ["download_folder failed: repository archive is 1036942019 bytes, over 524288000", "too_large"],
+    ["repository is about 989 MB, too large to download whole (archive limit 500 MB)", "too_large"],
+    ["docs/a.md is a file, not a folder; use read_file_any_size", "bad_args"],
     ["something odd", "other"],
   ];
   for (const [text, kind] of cases) assert.equal(errKindOf(tool(text)), kind, text);

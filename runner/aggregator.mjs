@@ -72,8 +72,17 @@ export const toEol = (text, eol) => (eol === "\r\n" ? text.replace(/\r?\n/g, "\r
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 export function checkRepo(owner, repo) {
-  if (!OWNER_RE.test(owner || "")) throw new Error("bad owner");
-  if (!REPO_RE.test(repo || "") || repo === "." || repo === "..") throw new Error("bad repo");
+  // Clear words (audit 2026-12-09: 30+ calls failed with a bare "bad repo" because an agent passed repo as
+  // "owner/name"; the Worker now splits that form itself, this is what is left for anything else).
+  if (!OWNER_RE.test(owner || "")) {
+    throw new Error(owner ? `bad owner "${String(owner).slice(0, 60)}": owner must be a GitHub user or organization name` : "bad owner: owner is required");
+  }
+  if (!REPO_RE.test(repo || "") || repo === "." || repo === "..") {
+    if (typeof repo === "string" && repo.includes("/")) {
+      throw new Error(`bad repo "${repo.slice(0, 100)}": repo must be just the repository name (e.g. "TDrive"), not owner/name; put the owner in owner`);
+    }
+    throw new Error(repo ? `bad repo "${String(repo).slice(0, 100)}": repo must be a repository name (letters, digits, . _ -)` : "bad repo: repo is required");
+  }
   // Set by runner.yml (repository variable ALLOWED_OWNERS, else the owner of the repo it runs in). Unset = refuse.
   const allowed = String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
   if (!allowed.length) throw new Error("ALLOWED_OWNERS is not set; the custom tools refuse every repository");

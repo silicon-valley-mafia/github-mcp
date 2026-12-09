@@ -56,11 +56,11 @@ export const ERR_KINDS = [
   ["ambiguous", /found \d+ times|matches \d+ times|must match exactly once|more than once/i],
   ["no_match", /closest line|did not match|no match|anchor .*not found|target .*not found|not found in the file/i],
   ["rate_limit", /rate limit|\b429\b|secondary limit/i],
-  ["too_large", /too large|\b413\b|exceeds|over the limit/i],
+  ["too_large", /too large|\b413\b|exceeds|over the limit|bytes, over \d|is over \d+ bytes|at most \d+ files/i],
   ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward/i],
   ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
   ["not_found", /not found|\b404\b|does not exist|no such/i],
-  ["bad_args", /must be|is required|invalid|unknown (field|argument)|bad (path|branch)|give (exactly )?one|not a number|expected .* got/i],
+  ["bad_args", /must be|is required|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|give (exactly )?one|not a number|expected .* got/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
 ];

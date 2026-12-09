@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.33.0";
+export const VERSION = "0.34.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
@@ -25,6 +25,7 @@ import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
+import { fixRepoArgs } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
@@ -473,6 +474,16 @@ async function handleMcp(request, env, ctx) {
     if (u.error) return tt(`${which}: ${u.error}. Nothing was read or changed.`, true);
     params = u.params;
     unwrapped = true;
+  }
+  // repo: "owner/name" -> owner + name (src/repo-args.js), before permissions / audit / forwarding. A changed call is
+  // always re-encoded (the runner's own unwrap would read the caller's original bytes).
+  if (method === "tools/call" && params && params.arguments) {
+    const fixed = fixRepoArgs(params.arguments);
+    if (fixed) {
+      params = { ...params, arguments: fixed };
+      unwrapped = false;
+      bodyOut = JSON.stringify({ ...msg, params });
+    }
   }
   if (method === "resources/read") {
     const rc = resourceCall(params);
