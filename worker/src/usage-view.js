@@ -88,7 +88,7 @@ export function usageView(d, names) {
       if (i % every === 0) g += '<text class="uv-ax" x="' + (x + bw / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(lab) + "</text>";
     });
     chart = '<h3>Calls per ' + esc(unit) + ' <span class="uv-key"><i class="uv-ok"></i>worked <i class="uv-bad"></i>failed</span></h3>'
-      + '<svg class="uv-chart" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="calls per ' + esc(unit) + '">' + g + "</svg>"
+      + '<svg class="uv-chart" width="100%" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="calls per ' + esc(unit) + '">' + g + "</svg>"
       + '<p class="muted uv-small">Hover (or tap) a bar for its numbers. Times are UTC.</p>';
   }
 
@@ -161,7 +161,7 @@ export function usageView(d, names) {
     + details + "</div>";
 }
 
-export const USAGE_VIEW_CSS = ".uv-verdict{font-size:15px;padding:.6rem .8rem;border-radius:6px;border:1px solid #d0d7de;background:#f6f8fa}.uv-verdict.uv-good{border-color:#1a7f37;background:#dafbe1}.uv-verdict.uv-mid{border-color:#bf8700;background:#fff8c5}.uv-verdict.uv-bad{border-color:#cf222e;background:#ffebe9}"
+export const USAGE_VIEW_CSS = ".uv{max-width:100%;min-width:0;overflow-wrap:anywhere}.uv svg{display:block;max-width:100%}.uv-grid2>div,.uv-row>*,.uv-cards>*{min-width:0}.uv-verdict{font-size:15px;padding:.6rem .8rem;border-radius:6px;border:1px solid #d0d7de;background:#f6f8fa}.uv-verdict.uv-good{border-color:#1a7f37;background:#dafbe1}.uv-verdict.uv-mid{border-color:#bf8700;background:#fff8c5}.uv-verdict.uv-bad{border-color:#cf222e;background:#ffebe9}"
   + ".uv-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.6rem;margin:.8rem 0}.uv-card{border:1px solid #d0d7de;border-radius:8px;padding:.5rem .7rem}.uv-card.uv-mid{border-color:#bf8700}.uv-card.uv-bad{border-color:#cf222e}.uv-l{font-size:12px;color:#656d76;text-transform:uppercase;letter-spacing:.03em}.uv-v{font-size:1.6rem;font-weight:600}.uv-s{font-size:12px;color:#656d76}"
   + ".uv-chart{width:100%;height:auto;max-height:260px}.uv-grid{stroke:#d0d7de;stroke-width:1}.uv-ax{font-size:11px;fill:#656d76}.uv-hit{fill:transparent}.uv-hit:hover{fill:rgba(9,105,218,.08)}"
   + ".uv-ok{fill:#54aeff;background:#54aeff}.uv-bad{fill:#cf222e;background:#cf222e}.uv-mid{fill:#d4a72c;background:#d4a72c}.uv-good{fill:#2da44e;background:#2da44e}.uv-mute{fill:#8c959f}.uv-c1{fill:#0969da;background:#0969da}.uv-c2{fill:#8bc4ff;background:#8bc4ff}.uv-c3{fill:#8250df;background:#8250df}.uv-c4{fill:#2da44e;background:#2da44e}.uv-c5{fill:#d4a72c;background:#d4a72c}.uv-c6{fill:#8c959f;background:#8c959f}"
