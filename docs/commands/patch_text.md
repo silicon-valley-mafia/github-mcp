@@ -57,7 +57,7 @@ Dry run (a real write has `"written": true`, `"commit"`, `"git_blob_sha"`, `"sha
   "summary": { "create": 0, "modify": 1, "delete": 0, "unchanged": 0, "not_found": 0 },
   "files": [ { "path": "t/log.md", "change": "modify", "bytes_before": 406, "bytes_after": 424, "blob_after": "93491b22...",
                "diff": "--- a/t/log.md\n+++ b/t/log.md\n@@ -1,3 +1,4 @@\n+# Example heading\n # log\n line 1\n line 2\n" } ],
-  "plan": "p1.dc988e58....76e40aadafcf02a79722c695",
+  "plan": "p2.dc988e58....76e40aadafcf02a79722c695.1f3a9c0e.7b2d4e61",
   "edits": [ { "edit": 1, "kind": "at_line", "at_line": 1, "at": { "line": 1, "before": [], "text": ["# Example heading"], "after": ["# log", "line 1"] } } ] }
 ```
 

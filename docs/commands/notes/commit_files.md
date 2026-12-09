@@ -21,7 +21,7 @@ Dry run:
   "summary": { "create": 1, "modify": 0, "delete": 1, "unchanged": 0, "not_found": 0 },
   "files": [ { "path": "t/new.txt", "change": "create", "bytes_after": 6, "blob_after": "ce013625...", "diff": "--- a/t/new.txt\n+++ b/t/new.txt\n@@ -0,0 +1,1 @@\n+hello\n" },
              { "path": "t/chunked.txt", "change": "delete", "bytes_before": 24, "blob_before": "dd42bbf5..." } ],
-  "plan": "p1.dc988e58....0f4d70c3d5eff9c21e6f0f29", "next": "Nothing was written. To write exactly this, call the same tool again ..." }
+  "plan": "p2.dc988e58....0f4d70c3d5eff9c21e6f0f29.1f3a9c0e.7b2d4e61", "next": "Nothing was written. To write exactly this, call the same tool again ..." }
 ```
 
 Real write: `{ "written": true, "commit": "<new sha>", "parent": "<old head>", "branch": "main", "files": { "<path>": { "bytes", "sha256", "blob_sha" } }, "deleted": [...], "not_found": [], "attempts": 1 }`; when every file already had that content: `"written": false, "unchanged": true, "note": "nothing to commit: every file already has this content"`.

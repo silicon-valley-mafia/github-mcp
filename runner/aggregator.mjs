@@ -16,7 +16,7 @@ import { uploadDir as uploadRoot } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
-import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planDigest, previewChanges } from "./plan.mjs";
+import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planMismatch, previewChanges } from "./plan.mjs";
 const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
@@ -312,9 +312,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     }
     const commit = await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`);
     const files = await build(head);
-    if (planned && planDigest(message, files) !== planned.digest) {
-      throw new Error("these changes differ from the plan (other arguments, message or upload content); nothing written - run dry_run again");
-    }
+    const mismatch = planned && planMismatch(planned, message, files);
+    if (mismatch) throw new Error(mismatch);
     const writePaths = files.filter((f) => !f.delete).map((f) => f.path);
     await checkWriteTargets(gh, owner, repo, branch, writePaths, head, files.filter((f) => f.delete).map((f) => f.path));
     const tree = [];
