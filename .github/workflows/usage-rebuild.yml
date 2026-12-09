@@ -1,0 +1,99 @@
+name: "ops: usage rollup rebuild"
+# #160: rebuild one day's usage rollup (<USAGE_DIR>/<yyyy-mm>/<yyyy-mm-dd>.json) from that day's FULL raw audit log
+# (<AUDIT_LOG_DIR>/<yyyy-mm>/<yyyy-mm-dd>.jsonl) in the private log repo, with scripts/usage-rollup.mjs (same code as
+# the live path). Needed when a runner hand-over started a day's rollup with only its own events, or after a
+# USAGE_ROLLUP=off period. Runs on GitHub so multi-MB raw logs never pass through a chat.
+# Safety: only past UTC days (today still gets live flushes); never writes a rollup with FEWER events than the current
+# one unless force; commits with the current file's sha (GitHub refuses if it changed in between). Public run: prints
+# only counts and sizes, never the repo name or contents.
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "UTC day yyyy-mm-dd (empty = yesterday UTC)"
+        required: false
+        default: ""
+      dry_run:
+        description: "only report the counts, write nothing"
+        type: boolean
+        default: false
+      force:
+        description: "write even if the new rollup has fewer events than the current one"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: usage-rebuild
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    env:
+      MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
+      AUDIT_LOG_TOKEN_IN: ${{ secrets.AUDIT_LOG_TOKEN }}
+      AUDIT_DIR_IN: ${{ vars.AUDIT_LOG_DIR }}
+      USAGE_DIR_IN: ${{ vars.USAGE_DIR }}
+      BRANCH_IN: ${{ vars.AUDIT_LOG_BRANCH }}
+      DAY_IN: ${{ inputs.day }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: "Private repo pointers"
+        env:
+          SEC_AUDIT: ${{ secrets.AUDIT_LOG_REPO }}
+          VAR_AUDIT: ${{ vars.AUDIT_LOG_REPO }}
+        run: bash scripts/resolve-pointers.sh
+      - name: "Rebuild the day's rollup"
+        run: |
+          set -euo pipefail
+          repo="${PTR_AUDIT_LOG_REPO:-}"
+          if [ -z "$repo" ]; then echo "::error::AUDIT_LOG_REPO is not set: nothing to rebuild."; exit 1; fi
+          tok="${AUDIT_LOG_TOKEN_IN:-$MCP_GH_PAT}"
+          trim() { local d="$1"; d="${d#/}"; d="${d%/}"; printf '%s' "$d"; }
+          adir=$(trim "${AUDIT_DIR_IN:-}"); [ -n "$adir" ] || adir=github-mcp-audit
+          udir=$(trim "${USAGE_DIR_IN:-}"); [ -n "$udir" ] || udir=github-mcp-usage
+          today=$(date -u +%F)
+          day="${DAY_IN:-}"; [ -n "$day" ] || day=$(date -u -d yesterday +%F)
+          if ! [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || ! date -u -d "$day" >/dev/null 2>&1; then echo "::error::day must be yyyy-mm-dd (got '$day')"; exit 1; fi
+          if [[ ! "$day" < "$today" ]]; then echo "::error::$day is not a past UTC day (today is $today): the live runner still writes it."; exit 1; fi
+          month=${day:0:7}
+          ref=""; [ -n "${BRANCH_IN:-}" ] && ref="?ref=$BRANCH_IN"
+          api="https://api.github.com/repos/$repo/contents"
+          H=(--oauth2-bearer "$tok" -H "X-GitHub-Api-Version: 2022-11-28")
+          mkdir -p work && cd work
+          # Raw media type: works for files up to 100 MB (the JSON contents API stops at 1 MB).
+          code=$(curl -sS -o "$day.jsonl" -w '%{http_code}' "${H[@]}" -H "Accept: application/vnd.github.raw" "$api/$adir/$month/$day.jsonl$ref")
+          if [ "$code" != 200 ]; then echo "::error::reading the raw audit log failed (HTTP $code)"; exit 1; fi
+          lines=$(grep -c . "$day.jsonl" || true)
+          node ../scripts/usage-rollup.mjs "$day.jsonl" new.json
+          new_events=$(jq '.events' new.json)
+          code=$(curl -sS -o cur.json -w '%{http_code}' "${H[@]}" -H "Accept: application/vnd.github+json" "$api/$udir/$month/$day.json$ref")
+          sha=""; cur_events=0
+          if [ "$code" = 200 ]; then
+            sha=$(jq -r '.sha' cur.json)
+            cur_events=$(jq -r '.content' cur.json | base64 -d | jq '.events // 0')
+          elif [ "$code" != 404 ]; then echo "::error::reading the current rollup failed (HTTP $code)"; exit 1; fi
+          {
+            echo "### Usage rollup rebuild $day"
+            echo "- raw audit lines: $lines ($(wc -c < "$day.jsonl") bytes)"
+            echo "- events: current rollup $cur_events -> rebuilt $new_events ($(wc -c < new.json) bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "events: current $cur_events -> rebuilt $new_events (raw lines $lines)"
+          if [ "$DRY_RUN" = true ]; then echo "- dry run: nothing written" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          if [ "$new_events" -lt "$cur_events" ] && [ "$FORCE" != true ]; then
+            echo "::error::rebuilt rollup has fewer events ($new_events) than the current one ($cur_events): not written (use force)."; exit 1
+          fi
+          if [ -n "$sha" ] && cmp -s <(jq -r '.content' cur.json | base64 -d) new.json; then echo "- unchanged: nothing written" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          br=""; [ -n "${BRANCH_IN:-}" ] && br="$BRANCH_IN"
+          jq -n --arg m "usage rollup: rebuild $day from the full raw audit log ($new_events events, #160)" \
+            --arg c "$(base64 -w0 < new.json)" --arg s "$sha" --arg b "$br" \
+            '{message:$m, content:$c} + (if $s == "" then {} else {sha:$s} end) + (if $b == "" then {} else {branch:$b} end)' > put.json
+          code=$(curl -sS -o put.out -w '%{http_code}' -X PUT "${H[@]}" -H "Accept: application/vnd.github+json" "$api/$udir/$month/$day.json" --data @put.json)
+          if [ "$code" != 200 ] && [ "$code" != 201 ]; then echo "::error::writing the rollup failed (HTTP $code): $(jq -r '.message // empty' put.out)"; exit 1; fi
+          echo "- written: commit $(jq -r '.commit.sha[0:8]' put.out)" >> "$GITHUB_STEP_SUMMARY"
+          cd .. && rm -rf work
