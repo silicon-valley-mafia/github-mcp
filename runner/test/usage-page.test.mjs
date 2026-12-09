@@ -1,7 +1,8 @@
 // #160 part 3 (2026-12-08): the runner side of the admin usage page - summarise(), the cached day reader and GET /usage.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rollupOf, stringifyRollup, summarise, percentileLabel, makeUsageReader, withUsage, MS_BUCKETS } from "../usage-rollup.mjs";
+import { rollupOf, stringifyRollup, summarise, percentileLabel, makeUsageReader, withUsage, MS_BUCKETS, rollupUpdater, addRateSamples, emptyRollup } from "../usage-rollup.mjs";
+import { makeAuditLog } from "../audit.mjs";
 import { makeServerUsageReader } from "../server.mjs";
 
 const ev = (at, tool, extra = {}) => ({ at, tool, conn: "c1", decision: "allow", outcome: "ok", effect: "read", ...extra });
@@ -133,4 +134,48 @@ test("makeServerUsageReader: off when the audit log or USAGE_ROLLUP is off; repo
   const f = makeServerUsageReader({ enabled: true }, { mode: "file", dir: "/nonexistent-dir-xyz" }, null, {});
   assert.equal((await f.days(1))[0].rollup, null, "file mode: missing file -> no data");
   assert.ok(calls.every((p) => p === "/repos/o/logs" || p.startsWith("/repos/o/logs/contents/github-mcp-usage/")));
+});
+
+test("#160 2b: rate samples keep the lowest per hour + source, merge across flushes, summarise -> rate_low", () => {
+  const day = "2026-12-09";
+  const evs = [ev("2026-12-09T06:10:00Z", "get_me", { gh: 1, src: "primary=1" })];
+  let text = rollupUpdater(day, evs, { at: "2026-12-09T06:10:00Z", samples: [{ source: "primary", remaining: 4224, limit: 5000 }, { source: "app", remaining: 6892, limit: 7600 }] })("");
+  text = rollupUpdater(day, evs, { at: "2026-12-09T06:40:00Z", samples: [{ source: "primary", remaining: 3900, limit: 5000 }, { source: "app", remaining: 7000, limit: 7600 }] })(text);
+  text = rollupUpdater(day, evs, { at: "2026-12-09T07:05:00Z", samples: [{ source: "primary", remaining: 4990, limit: 5000 }] })(text);
+  const r = JSON.parse(text);
+  assert.deepEqual(r.rate["06"].primary, { min: 3900, limit: 5000, n: 2 }, "lowest of the hour, 2 samples");
+  assert.deepEqual(r.rate["06"].app, { min: 6892, limit: 7600, n: 2 });
+  assert.deepEqual(r.rate["07"].primary, { min: 4990, limit: 5000, n: 1 }, "a new hour starts fresh");
+  assert.equal(r.events, 3, "events still counted once per flush");
+  const v = summarise([{ day, rollup: r }]);
+  assert.deepEqual(v.rate_low.primary, { min: 3900, limit: 5000, at: "2026-12-09T06" });
+  assert.deepEqual(v.rate_low.app, { min: 6892, limit: 7600, at: "2026-12-09T06" });
+});
+
+test("#160 2b: no samples = no rate key (old files byte-identical); bad samples / other day ignored", () => {
+  const day = "2026-12-09";
+  const evs = [ev("2026-12-09T06:10:00Z", "get_me", { gh: 1 })];
+  assert.equal(rollupUpdater(day, evs)(""), rollupUpdater(day, evs, null)(""));
+  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs)(""))));
+  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs, { at: "2026-12-08T23:59:00Z", samples: [{ source: "app", remaining: 1, limit: 2 }] })(""))), "sample from another day");
+  const r = addRateSamples(emptyRollup(day), "2026-12-09T06:00:00Z", [null, { source: "" , remaining: 1 }, { source: "app", remaining: "x" }, { source: "app", remaining: 5 }]);
+  assert.deepEqual(r.rate, { "06": { app: { min: 5, limit: null, n: 1 } } });
+  assert.equal(addRateSamples(emptyRollup(day), "bad", [{ source: "app", remaining: 5 }]).rate, undefined);
+  assert.equal(summarise([{ day, rollup: emptyRollup(day) }]).rate_low, undefined, "no samples -> no rate_low");
+});
+
+test("#160 2b: the audit flush folds the sampler into the rollup; a throwing sampler is ignored", async () => {
+  const writes = [];
+  const appendText = async (a) => { writes.push(a); };
+  const at = new Date("2026-12-09T06:30:00Z");
+  const log = makeAuditLog({ repoSpec: "o/logs", appendText, branch: "main", usage: { on: true, dir: "u" }, now: () => at,
+    rateSample: () => [{ source: "primary", remaining: 4100, limit: 5000 }] });
+  log.add([{ at: at.toISOString(), tool: "get_me", decision: "allow", outcome: "ok" }]);
+  await log.flush();
+  const r = JSON.parse(writes[0].also[0].update(""));
+  assert.deepEqual(r.rate["06"].primary, { min: 4100, limit: 5000, n: 1 });
+  const bad = makeAuditLog({ repoSpec: "o/logs", appendText, branch: "main", usage: { on: true, dir: "u" }, now: () => at, rateSample: () => { throw new Error("x"); } });
+  bad.add([{ at: at.toISOString(), tool: "get_me", decision: "allow", outcome: "ok" }]);
+  await bad.flush();
+  assert.ok(!("rate" in JSON.parse(writes[1].also[0].update(""))), "sampler error = no samples, flush still written");
 });

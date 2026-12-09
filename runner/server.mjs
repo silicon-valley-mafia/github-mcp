@@ -436,6 +436,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
     repoSpec: sink.mode === "repo" ? process.env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, commitChanges),
     getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
+    // #160 part 2b: last known calls left per token source, from GitHub's own reply headers
+    rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
+      .map((s) => ({ source: s.name, remaining: s.remaining, limit: s.limit })),
   });
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
   const queue = makeQueue(queueConfig());

@@ -93,7 +93,9 @@ export function auditSettings(env = process.env) {
 
 // local = true: the file sink (audit-sink.mjs makeFileAppend); repoSpec / branch are not used.
 // usage (#160 part 2): { on, dir } - the day's usage rollup is updated in the same write as the audit lines.
-export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, usage = usageSettings(), getDefaultBranch, now = () => new Date() }) {
+// rateSample (#160 part 2b, optional): () => [{source, remaining, limit}] - the token pool's last known counts, folded
+// into the rollup at each flush (no GitHub request). A throwing sampler is ignored.
+export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, usage = usageSettings(), getDefaultBranch, now = () => new Date(), rateSample = null }) {
   const m = local ? ["local", "local", "local"] : /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
   const enabled = !!m && typeof appendText === "function";
   const buf = [];
@@ -132,6 +134,8 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
       byDay.get(day).push(e);
     }
     let written = 0;
+    let rate = null;
+    if (typeof rateSample === "function") { try { rate = { at, samples: rateSample() }; } catch { rate = null; } }
     for (const [day, evs] of byDay) {
       const lines = evs.map((e) => JSON.stringify(e)).join("\n") + "\n";
       const dropped = stats.dropped;
@@ -140,7 +144,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
         await appendText({
           owner: m[1], repo: m[2], branch: resolvedBranch, path: `${dir}/${day.slice(0, 7)}/${day}.jsonl`,
           message: `audit: ${evs.length} event(s)`, text: note + lines,
-          ...(usage && usage.on ? { also: [{ path: `${usage.dir}/${day.slice(0, 7)}/${day}.json`, update: rollupUpdater(day, evs) }] } : {}),
+          ...(usage && usage.on ? { also: [{ path: `${usage.dir}/${day.slice(0, 7)}/${day}.json`, update: rollupUpdater(day, evs, rate) }] } : {}),
         });
         if (dropped) stats.dropped -= dropped;
         written += evs.length;
