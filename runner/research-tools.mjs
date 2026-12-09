@@ -121,7 +121,17 @@ export function makeResearchTools({ gh }) {
     };
     st.searches++;
     const errors = {};
-    const lists = await Promise.all(want.map(async (k) => { try { return await jobs[k](); } catch (e) { errors[k] = short(e); st.kind_errors++; return []; } }));
+    const lists = await Promise.all(want.map(async (k) => { try { return await jobs[k](); } catch (e) { errors[k] = short(e); if (e.status === 422) errors[k + "\u0000422"] = true; st.kind_errors++; return []; } }));
+    // Bug hunt 2026-12-10: repo:<missing> made GitHub answer 422 "Validation Failed" for repos/issues/prs while code
+    // search returned nothing - an ok reply with no results. On a 422, look the query's repo: names up once each.
+    if (Object.keys(errors).some((k) => k.endsWith("\u0000422"))) {
+      for (const r of searchScopes(q).repos) {
+        let gone = false;
+        try { await gh("GET", `/repos/${r.owner}/${r.repo}`); } catch (e) { gone = e.status === 404; }
+        if (gone) throw new Error(`repository ${r.owner}/${r.repo} (in repo:) not found, or this token cannot see it; nothing searched`);
+      }
+    }
+    for (const k of Object.keys(errors)) if (k.endsWith("\u0000422")) delete errors[k];
     if (Object.keys(errors).length === want.length) throw new Error(`search failed: ${Object.entries(errors).map(([k, v]) => `${k}: ${v}`).join("; ")}`);
     const results = interleave(lists, limit);
     st.results += results.length;

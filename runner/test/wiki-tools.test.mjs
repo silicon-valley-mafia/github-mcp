@@ -184,6 +184,15 @@ test("missing wiki -> plain explanation; other open errors pass through", async 
   await assert.rejects(W({ openError: "owner \"x\" is not allowed" }).w({ owner: "me", repo: "r", action: "list" }), /^Error: owner "x" is not allowed/);
 });
 
+test("missing REPOSITORY (not just its wiki) says so, with gh; an existing repo keeps the wiki explanation", async () => {
+  const f = fakeGit({ missing: true });
+  const ghGone = async () => { const e = new Error("GitHub API 404: Not Found"); e.status = 404; throw e; };
+  await assert.rejects(makeWikiTools({ git: f.git, root: f.root, gh: ghGone }).tools.wiki({ owner: "me", repo: "r", action: "list" }),
+    /repository me\/r not found, or this token cannot see it/);
+  const ghHere = async () => ({ data: { full_name: "me/r" } });
+  await assert.rejects(makeWikiTools({ git: f.git, root: f.root, gh: ghHere }).tools.wiki({ owner: "me", repo: "r", action: "list" }), /me\/r has no wiki yet/);
+});
+
 test("argument checks happen before any clone", async () => {
   const { w, log } = W({ pages: PAGES });
   const bad = [

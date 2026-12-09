@@ -390,7 +390,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const wikiRoot = path.join(scratchRoot(), "wiki-sessions");
   const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
     remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
-  const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot });
+  const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot, gh });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
   const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
