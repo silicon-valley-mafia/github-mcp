@@ -99,6 +99,8 @@ const WANT = {
   "Risk 4: Maintainer (any branch, no deleting)":                  "1 1 1 1 1 1 1 0 0 0 0 1 1 1",
   "Risk 5: Full access":                                           "1 1 1 1 1 1 1 0 1 1 1 1 1 1",
   "AI chat with writes (ChatGPT / Claude, no deletes)":            "1 1 1 1 1 1 1 0 0 0 0 0 1 1",
+  "Risk 6: Full access + workflow files":                          "1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+  "Risk 7: Everything (workflows + other accounts' tokens)":       "1 1 1 1 1 1 1 1 1 1 1 1 1 1",
   "Like ChatGPT's GitHub app (read code)":                         "1 0 0 0 0 0 0 0 0 0 0 0 1 0",
   "Like Claude's GitHub integration (file contents only)":         "1 0 0 0 0 0 0 0 0 0 0 0 0 0",
   "Like GitHub MCP server, read-only mode":                        "1 0 0 0 0 0 0 0 0 0 0 0 0 0",
@@ -123,14 +125,17 @@ test("presets: full definitions, notes for each, risk order 1..5", () => {
   for (const [n, f] of Object.entries(BUILTIN_PRESETS)) {
     for (const k of set) assert.ok(Object.prototype.hasOwnProperty.call(f, k), `${n} sets ${k}`);
     assert.ok(!("repos" in f), `${n} leaves repos alone`);
-    assert.equal(f.workflow_writes, "off", `${n}: workflow writes never come from a preset`);
+    assert.equal(f.workflow_writes, /^Risk [67]: /.test(n) ? "on" : "off", `${n}: only Risk 6 / 7 turn workflow writes on`);
     assert.ok(PRESET_NOTES[n] && PRESET_NOTES[n].length > 20, `${n} has a note`);
   }
   // the AI chat preset: gh, Actions triggers and other accounts' tokens are off
   const ai = BUILTIN_PRESETS["AI chat with writes (ChatGPT / Claude, no deletes)"];
   for (const t of ["gh_run", "actions_run_trigger"]) assert.ok(ai.deny_tools.includes(t), t);
   assert.equal(ai.extra_tokens, "none");
-  assert.ok(Object.keys(BUILTIN_PRESETS).slice(0, 5).every((n, i) => n.startsWith(`Risk ${i + 1}: `)), "ladder names carry their risk number");
-  const risk = Object.entries(PRESET_NOTES).filter(([, t]) => /^Risk \d of 5/.test(t)).map(([, t]) => Number(t[5]));
-  assert.deepEqual(risk, [1, 2, 3, 4, 5]);
+  const ladder = Object.keys(BUILTIN_PRESETS).filter((n) => n.startsWith("Risk "));
+  assert.deepEqual(ladder.map((n) => Number(n[5])), [1, 2, 3, 4, 5, 6, 7], "ladder names carry their risk number, in order");
+  assert.equal(BUILTIN_PRESETS[ladder[6]].extra_tokens, "all");
+  assert.equal(BUILTIN_PRESETS[ladder[5]].extra_tokens, "none");
+  const risk = Object.entries(PRESET_NOTES).filter(([, t]) => /^Risk \d of 7/.test(t)).map(([, t]) => Number(t[5]));
+  assert.deepEqual(risk, [1, 2, 3, 4, 5, 6, 7]);
 });
