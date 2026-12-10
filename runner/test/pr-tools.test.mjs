@@ -34,9 +34,6 @@ function rig({ prs = {}, files = {}, reviews = {}, runs = [], statuses = [], den
     throw new Error("unexpected " + url);
   };
   const t = makePrTools({ gh });
-  // name the offender (live 2026-12-10)
-  await assert.rejects(t.read_pull_requests({ owner: "me", repo: "r", numbers: [3, -1, "x"] }), /^Error: numbers must be whole numbers of 1 or more \(not -1, "x"\)$/);
-  await assert.rejects(t.read_pull_requests({ owner: "me", repo: "r", numbers: [7, 7, 8, 8, 9] }), /^Error: numbers contains a repeat: 7, 8 - give each pull request once$/);
   return { call: t.tools.read_pull_requests, stats: t.stats, calls, max: () => maxInFlight };
 }
 
@@ -46,6 +43,13 @@ test("schema: read-only, owner+repo+numbers required, no extra args", () => {
   assert.deepEqual(s.inputSchema.required, ["owner", "repo", "numbers"]);
   assert.equal(s.inputSchema.additionalProperties, false);
   assert.equal(baseEffect("read_pull_requests"), "read");
+});
+
+test("numbers: the refusal names the bad or repeated values; no GitHub call (live 2026-12-10)", async () => {
+  const r = rig();
+  await assert.rejects(r.call({ owner: O, repo: R, numbers: [3, -1, "x"] }), /^Error: numbers must be whole numbers of 1 or more \(not -1, "x"\)$/);
+  await assert.rejects(r.call({ owner: O, repo: R, numbers: [7, 7, 8, 8, 9] }), /^Error: numbers contains a repeat: 7, 8 - give each pull request once$/);
+  assert.deepEqual(r.calls, []);
 });
 
 test("reads several PRs in the asked order with the main facts only", async () => {
