@@ -666,8 +666,6 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (typeof a.pattern !== "string" || !a.pattern) throw new Error("pattern is required");
       const prefix = String(a.path_prefix || "").replace(/^\/+|\/+$/g, "");
       if (prefix) checkReadPath(prefix);
-      const info = await repoInfo(gh, a.owner, a.repo);
-      const ref = a.ref || info.default_branch;
       const re = a.regex ? new RegExp(a.pattern, a.ignore_case ? "i" : "") : null;
       const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
       const hit = (line) => (re ? re.test(line) : (a.ignore_case ? line.toLowerCase() : line).includes(needle));
@@ -678,6 +676,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // Bug hunt 2026-12-10: lines were cut at 300 chars with no sign, and a match past char 300 was not even shown
       // (audit .jsonl lines are ~600 chars). Now: a window around the match, "..." at each cut, the full length noted.
       const maxLine = numArg(a.max_line_chars, "max_line_chars", 20, 5000, 300);
+      // every argument is checked above, before the first GitHub call
+      const info = await repoInfo(gh, a.owner, a.repo);
+      const ref = a.ref || info.default_branch;
       const matchAt = (line) => {
         if (re) { const m = re.exec(line); return m ? m.index : 0; }
         const i = (a.ignore_case ? line.toLowerCase() : line).indexOf(needle);
