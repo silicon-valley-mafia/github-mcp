@@ -34,7 +34,7 @@ test("update_repository: a bad topic is refused before any GitHub call (other se
   const gh = async (m, u) => { calls.push(`${m} ${u}`); return { status: 200, data: { owner: { login: OWNER }, name: "r" } }; };
   const t = makeExtraTools({ gh });
   await assert.rejects(t.update_repository({ owner: OWNER, repo: "r", description: "new", topics: ["ok-topic", "Bad Topic!", "-dash"] }),
-    /^Error: bad topic\(s\) "bad topic!", "-dash": a topic is lowercase letters, digits and hyphens.*nothing changed$/);
+    /^Error: bad topic\(s\) "Bad Topic!", "-dash": a topic is lowercase letters, digits and hyphens.*nothing changed$/);
   assert.deepEqual(calls, [], "no PATCH of the description, no PUT of topics");
   await t.update_repository({ owner: OWNER, repo: "r", topics: ["Ok-Topic", "vlsi"] });
   assert.ok(calls.includes(`PUT /repos/${OWNER}/r/topics`), `valid topics still go through: ${calls.join(", ")}`);
