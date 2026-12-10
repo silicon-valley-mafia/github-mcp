@@ -44,3 +44,17 @@ test("repo argument refused: REST path, bad shape, owner not allowed - nothing s
   await assert.rejects(api({ graphql: "query { viewer { login } }", repo: "stranger/x" }), /not allowed/);
   assert.equal(calls.length, 0);
 });
+
+// Live 2026-12-11: the Worker split repo "o/r" into owner + repo and github_api refused "unknown argument owner".
+test("owner + repo (Worker split form) is joined back and routes; owner alone is refused", async () => {
+  const { gh, calls } = fake();
+  const api = makeGithubApi({ gh, env: ENV }).tools.github_api;
+  await api({ graphql: "query { viewer { login } }", owner: "friend", repo: "x" });
+  assert.equal(calls[0].opts.repo, "friend/x");
+  await assert.rejects(api({ graphql: "query { viewer { login } }", owner: "stranger", repo: "x" }), /not allowed/);
+  await assert.rejects(api({ graphql: "query { viewer { login } }", owner: "friend" }), /owner works only together with repo/);
+  await assert.rejects(api({ path: "/repos/me/r", owner: "me", repo: "r" }), /repo works with graphql only/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(joinRepoArgs({ owner: "a", repo: "b", graphql: "q" }), { repo: "a/b", graphql: "q" });
+  assert.deepEqual(joinRepoArgs({ owner: "a", repo: "a/b" }), { owner: "a", repo: "a/b" });
+});
