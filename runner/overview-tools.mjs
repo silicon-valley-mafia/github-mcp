@@ -5,6 +5,7 @@
 // found (README, manifests, CI workflows, Dockerfile, agent instructions ...), the start of the README and a summary of
 // package.json. About 7 GitHub calls, run in parallel; a part that fails is reported in `errors`, the rest still comes
 // back. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
+import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 
 export const OV_LIMITS = { readmeDefault: 1500, readmeMax: 8000, depthDefault: 1, depthMax: 3, entriesDefault: 100, entriesMax: 300, extTop: 15, keyMax: 60 };
@@ -134,9 +135,9 @@ export function makeOverviewTools({ gh }) {
       async repo_overview(a = {}) {
         checkRepo(a.owner, a.repo);
         if (a.ref !== undefined && (typeof a.ref !== "string" || !a.ref)) throw new Error("ref must be a non-empty branch, tag or commit");
-        const depth = clamp(a.depth, 1, OV_LIMITS.depthMax, OV_LIMITS.depthDefault);
-        const maxEntries = clamp(a.max_entries, 1, OV_LIMITS.entriesMax, OV_LIMITS.entriesDefault);
-        const readmeChars = clamp(a.readme_chars, 0, OV_LIMITS.readmeMax, OV_LIMITS.readmeDefault);
+        const depth = numArg(a.depth, "depth", 1, OV_LIMITS.depthMax, OV_LIMITS.depthDefault);
+        const maxEntries = numArg(a.max_entries, "max_entries", 1, OV_LIMITS.entriesMax, OV_LIMITS.entriesDefault);
+        const readmeChars = numArg(a.readme_chars, "readme_chars", 0, OV_LIMITS.readmeMax, OV_LIMITS.readmeDefault);
         calls++;
         const base = `/repos/${a.owner}/${a.repo}`;
         // The repository itself must exist; everything else is best effort.

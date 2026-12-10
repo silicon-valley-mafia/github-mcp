@@ -6,6 +6,7 @@
 //           repo:/user:/org: scope written in the query); results interleaved, ids usable by fetch
 //   fetch   one repository (facts + README), issue / pull request (body + comments, PR files) or file, as text
 // Ids (worker/src/research-ids.js): owner/repo | owner/repo#12 | owner/repo:path | owner/repo@ref:path | github.com link.
+import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 import { parseResearchId, searchScopes } from "../worker/src/research-ids.js";
 
@@ -104,7 +105,7 @@ export function makeResearchTools({ gh }) {
     if (a.query.length > 256) throw new Error("query: at most 256 characters (GitHub's search limit)");
     const kinds = a.kinds === undefined ? KINDS : a.kinds;
     if (!Array.isArray(kinds) || !kinds.length || kinds.some((k) => !KINDS.includes(k))) throw new Error(`kinds: any of ${KINDS.join(", ")}`);
-    const limit = clamp(a.limit, 1, RESEARCH_LIMITS.resultsMax, RESEARCH_LIMITS.resultsDefault);
+    const limit = numArg(a.limit, "limit", 1, RESEARCH_LIMITS.resultsMax, RESEARCH_LIMITS.resultsDefault);
     const q = scopedQuery(a.query.trim());
     // A query that already says is:issue / is:pr is an issue search only (GitHub requires one of them there).
     const typed = /(^|\s)is:(issue|pr|pull-request)(\s|$)/i.test(q);

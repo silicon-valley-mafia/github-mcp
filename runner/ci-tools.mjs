@@ -7,6 +7,7 @@
 // A call never waits longer than timeout_s (max 90 s: under the Worker's 110 s forward limit and the 120 s tool limit
 // of Copilot Studio; the 45 s default also fits ChatGPT's ~60 s). When checks are still running the reply has
 // `next` = the exact arguments for the next call. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
+import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 
 export const CI_LIMITS = {
@@ -172,11 +173,11 @@ export function searchLog(text, { pattern, ignore_case, context, max_matches, of
     if (typeof pattern !== "string" || !pattern || pattern.length > CI_LIMITS.patternMax) throw new Error(`pattern must be a regular expression of 1-${CI_LIMITS.patternMax} characters`);
     try { re = new RegExp(pattern, ignore_case ? "i" : ""); } catch (e) { throw new Error(`bad pattern: ${e.message}`); }
   } else if (ignore_case) re = new RegExp(FAILURE_RE.source, "i");
-  const ctx = clamp(context, 0, CI_LIMITS.contextMax, CI_LIMITS.contextDefault);
-  const max = clamp(max_matches, 1, CI_LIMITS.matchesMax, CI_LIMITS.matchesDefault);
+  const ctx = numArg(context, "context", 0, CI_LIMITS.contextMax, CI_LIMITS.contextDefault);
+  const max = numArg(max_matches, "max_matches", 1, CI_LIMITS.matchesMax, CI_LIMITS.matchesDefault);
   const lines = String(text || "").split(/\r?\n/).map(cleanLine);
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
-  const start = clamp(offset, 1, Math.max(1, lines.length), 1) - 1;
+  const start = Math.min(numArg(offset, "offset", 1, Number.MAX_SAFE_INTEGER, 1), Math.max(1, lines.length)) - 1;
   const cut = (l) => (l.length > CI_LIMITS.lineMax ? l.slice(0, CI_LIMITS.lineMax) + " ..." : l);
   const hits = [];
   let i = start, total = 0;

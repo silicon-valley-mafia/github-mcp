@@ -4,6 +4,7 @@
 // of each reviewer and a one-line CI summary. A PR that can't be read (wrong number, no access) becomes an item with
 // `error` - the others are still returned, so one bad number never fails the whole call. Reads only; checks
 // ALLOWED_OWNERS. Loaded by runner/server.mjs.
+import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 import { normalise, verdict } from "./ci-tools.mjs";
 
@@ -139,7 +140,7 @@ export function makePrTools({ gh }) {
         if (dup.length) throw new Error(`numbers contains a repeat: ${dup.slice(0, 10).join(", ")} - give each pull request once`);
         if (a.include !== undefined && (!Array.isArray(a.include) || a.include.some((x) => !PR_INCLUDE.includes(x)))) throw new Error(`include: only ${PR_INCLUDE.join(", ")}`);
         const include = a.include || [];
-        const bodyChars = clamp(a.body_chars, 0, PR_LIMITS.bodyMax, PR_LIMITS.bodyDefault);
+        const bodyChars = numArg(a.body_chars, "body_chars", 0, PR_LIMITS.bodyMax, PR_LIMITS.bodyDefault);
         calls++;
         const out = new Array(list.length);
         let next = 0;

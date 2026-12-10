@@ -5,6 +5,7 @@
 //   create_repository_from_template  new repository from a template repository (GitHub "Use this template")
 // Every target repository must pass ALLOWED_OWNERS; a template may live anywhere GitHub lets the token read it.
 // Replies are compact (GitHub's milestone / comment objects are mostly URL templates and copies of the user).
+import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 
 export const ISSUE_LIMITS = { commentsDefault: 50, commentsMax: 200, bodyDefault: 500, bodyMax: 20000, pagesMax: 30, milestonesMax: 100 };
@@ -203,8 +204,8 @@ export function makeIssueTools({ gh }) {
     const since = date(a.since, "since"), until = date(a.until, "until");
     const sort = a.sort || "oldest";
     if (!["oldest", "newest"].includes(sort)) throw new Error("sort: oldest or newest");
-    const limit = clamp(a.limit, 1, ISSUE_LIMITS.commentsMax, ISSUE_LIMITS.commentsDefault);
-    const bodyChars = clamp(a.body_chars, 0, ISSUE_LIMITS.bodyMax, ISSUE_LIMITS.bodyDefault);
+    const limit = numArg(a.limit, "limit", 1, ISSUE_LIMITS.commentsMax, ISSUE_LIMITS.commentsDefault);
+    const bodyChars = numArg(a.body_chars, "body_chars", 0, ISSUE_LIMITS.bodyMax, ISSUE_LIMITS.bodyDefault);
     const needle = a.contains ? a.contains.toLowerCase() : null;
     st.comment_calls++;
     let all = [], page = 1, more = true;

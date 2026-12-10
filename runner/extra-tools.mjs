@@ -3,6 +3,7 @@
 // dependencies, search that works in private repositories, lean sub-issue calls, in-place text edits).
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
+import { numArg } from "./num-arg.mjs";
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
@@ -671,12 +672,12 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
       const hit = (line) => (re ? re.test(line) : (a.ignore_case ? line.toLowerCase() : line).includes(needle));
       const pathRe = a.path_regex ? new RegExp(a.path_regex) : null;
-      const ctx = Math.min(3, Math.max(0, Number(a.context) || 0));
-      const maxMatches = Math.min(2000, Math.max(1, Number(a.max_matches) || 200));
-      const maxFile = Math.max(1, Number(a.max_file_bytes) || 2000000);
+      const ctx = numArg(a.context, "context", 0, 3, 0);
+      const maxMatches = numArg(a.max_matches, "max_matches", 1, 2000, 200);
+      const maxFile = numArg(a.max_file_bytes, "max_file_bytes", 1, Number.MAX_SAFE_INTEGER, 2000000);
       // Bug hunt 2026-12-10: lines were cut at 300 chars with no sign, and a match past char 300 was not even shown
       // (audit .jsonl lines are ~600 chars). Now: a window around the match, "..." at each cut, the full length noted.
-      const maxLine = Math.min(5000, Math.max(20, Number(a.max_line_chars) || 300));
+      const maxLine = numArg(a.max_line_chars, "max_line_chars", 20, 5000, 300);
       const matchAt = (line) => {
         if (re) { const m = re.exec(line); return m ? m.index : 0; }
         const i = (a.ignore_case ? line.toLowerCase() : line).indexOf(needle);
