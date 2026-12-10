@@ -616,6 +616,8 @@ test("handler: an official tool's bare 404 names what is missing (live 2026-12-1
   assert.match(await call("add_issue_comment", { owner: "o", repo: "r", issue_number: 99999, body: "x" }), /^add_issue_comment failed: issue or pull request #99999 not found/);
   assert.match(await call("create_branch", { owner: "o", repo: "r", branch: "new-one", from_branch: "nope" }), /^create_branch failed: branch, tag or commit "nope" not found in o\/r/);
   assert.match(await call("list_commits", { owner: "o", repo: "gone" }), /^list_commits failed: repository o\/gone not found/);
+  // live 2026-12-10: list_commits names the branch in `sha`
+  assert.match(await call("list_commits", { owner: "o", repo: "r", sha: "nope" }), /^list_commits failed: branch, tag or commit "nope" not found in o\/r/);
   // create_branch: the new branch name is never "missing"; with everything present GitHub's text stays
   assert.equal(await call("create_branch", { owner: "o", repo: "r", branch: "new-one" }), "failed: GET https://api.github.com/x: 404 Not Found []");
 });
