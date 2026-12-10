@@ -1329,7 +1329,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       if (/\b404 Not Found\b/.test(text)) {
         const a = params.arguments || {};
         const str = (v) => (typeof v === "string" && v ? v : null);
-        const ea = { owner: a.owner, repo: a.repo, ref: str(a.ref) || str(a.from_branch) || (params.name === "create_branch" ? null : str(a.branch)),
+        const ea = { owner: a.owner, repo: a.repo, ref: str(a.ref) || str(a.sha) || str(a.from_branch) || (params.name === "create_branch" ? null : str(a.branch)),
           issue_number: a.issue_number ?? a.issueNumber ?? a.pullNumber ?? a.pull_number };
         try {
           const e = await explainNotFound(ea);
