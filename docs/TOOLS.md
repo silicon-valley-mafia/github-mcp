@@ -735,7 +735,7 @@ Send a big file in small pieces (e.g. 3,600 base64 characters each) when one too
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** write
 
-Upload a file as an asset of a GitHub release (create/edit/publish the release itself with github_api). The release is found by tag (drafts too) or release_id. Bytes come from exactly one of: content_base64 (small), url (https download), upload_id (big files sent in pieces with upload_chunk) or from_path (a file already in this repository, at from_ref). An asset with the same name is refused unless overwrite is true (the old asset is deleted first). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.
+Upload a file as an asset of a GitHub release (create/edit/publish the release itself with github_api). The release is found by tag (drafts too) or release_id. Bytes come from exactly one of: content_base64 (small), url (https download), upload_id (big files sent in pieces with upload_chunk) or from_path (a file already in this repository, at from_ref). An asset with the same name is refused unless overwrite is true (the old asset is replaced only after the new file uploaded). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -753,7 +753,7 @@ Upload a file as an asset of a GitHub release (create/edit/publish the release i
 | `from_ref` | string |  | Branch, tag or commit for from_path (default: default branch) |
 | `max_bytes` | integer |  | Download limit for url (default and max 100 MB) |
 | `expected_sha256` | string |  | Refuse (nothing uploaded) if the bytes have another SHA-256 |
-| `overwrite` | boolean |  | Replace an existing asset with the same name (deletes it first). Default false |
+| `overwrite` | boolean |  | Replace an existing asset with the same name (deleted only after the new file uploaded). Default false |
 
 ### `wait_for_checks`
 

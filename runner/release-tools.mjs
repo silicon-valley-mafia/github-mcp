@@ -23,7 +23,7 @@ export const RELEASE_TOOLS = [
       "release is found by tag (drafts too) or release_id. Bytes come from exactly one of: content_base64 (small), " +
       "url (https download), upload_id (big files sent in pieces with upload_chunk) or from_path (a file already in " +
       "this repository, at from_ref). An asset with the same name is refused unless overwrite is true (the old asset " +
-      "is deleted first). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.",
+      "is replaced only after the new file uploaded). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -41,7 +41,7 @@ export const RELEASE_TOOLS = [
         from_ref: { type: "string", description: "Branch, tag or commit for from_path (default: default branch)" },
         max_bytes: { type: "integer", description: "Download limit for url (default and max 100 MB)" },
         expected_sha256: { type: "string", description: "Refuse (nothing uploaded) if the bytes have another SHA-256" },
-        overwrite: { type: "boolean", description: "Replace an existing asset with the same name (deletes it first). Default false" },
+        overwrite: { type: "boolean", description: "Replace an existing asset with the same name (deleted only after the new file uploaded). Default false" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,
