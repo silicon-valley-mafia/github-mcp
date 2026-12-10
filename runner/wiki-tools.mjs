@@ -10,6 +10,7 @@
 // Writes are retried up to 3 times when someone else changed the wiki in between (fresh clone each time).
 // GitHub creates the wiki repository only when its first page is saved on github.com, and on GitHub Free only public
 // repositories have wikis; both cases come back as a plain explanation, not a git error.
+import { numArg } from "./num-arg.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { checkRepo } from "./aggregator.mjs";
@@ -131,7 +132,7 @@ export function makeWikiTools({ git, root, gh = null }) {
           ...(cut ? { truncated: true, note: `text cut at ${WIKI_LIMITS.readMaxChars} characters` } : {}) };
       }
       // search
-      const limit = Math.min(WIKI_LIMITS.searchMax, Math.max(1, Math.round(Number(a.limit) || WIKI_LIMITS.searchDefault)));
+      const limit = numArg(a.limit, "limit", 1, WIKI_LIMITS.searchMax, WIKI_LIMITS.searchDefault);
       const needle = a.query.toLowerCase();
       const matches = [];
       let total = 0;
