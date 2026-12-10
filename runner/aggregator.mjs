@@ -377,9 +377,17 @@ export async function freshHead(gh, owner, repo, branch, readSha, now = Date.now
   return readSha;
 }
 
+// Bug hunt 2026-12-10 (live): commit_files with message "   " passed the dry run (only a missing message was refused).
+// Used by every tool that commits through commitChanges, and by copy_path (which creates its commit itself).
+export function checkMessage(message) {
+  if (typeof message !== "string" || !message.trim()) {
+    throw new Error(`message is required: give a commit message${typeof message === "string" && message ? " (it is only spaces)" : ""}`);
+  }
+}
+
 export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
-  if (!message) throw new Error("message is required");
+  checkMessage(message);
   const planned = plan ? parsePlan(plan) : null;
   if (planned) {
     if (expectedHead && expectedHead !== planned.head) throw new Error(`expected_head_sha ${expectedHead} differs from the plan's head ${planned.head}; nothing written`);
