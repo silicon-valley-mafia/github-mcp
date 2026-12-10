@@ -111,5 +111,5 @@ test("makeVerbosity: strips the arg, bad value refused without a call, default a
   assert.equal(JSON.parse(r2.result.content[0].text).user, "octo-org", "DEFAULT_VERBOSITY applies");
   const l = await off("u", "t", { id: 5, method: "tools/list" });
   assert.ok(l.result.tools[0].inputSchema.properties.verbosity);
-  assert.deepEqual(v.stats(), { defaultLevel: "full", slimmed: 1, refused: 1 });
+  assert.deepEqual(v.stats(), { defaultLevel: "full", slimmed: 1, refused: 1, kept: 0 });
 });
