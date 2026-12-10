@@ -34,6 +34,9 @@ function rig({ prs = {}, files = {}, reviews = {}, runs = [], statuses = [], den
     throw new Error("unexpected " + url);
   };
   const t = makePrTools({ gh });
+  // name the offender (live 2026-12-10)
+  await assert.rejects(t.read_pull_requests({ owner: "me", repo: "r", numbers: [3, -1, "x"] }), /^Error: numbers must be whole numbers of 1 or more \(not -1, "x"\)$/);
+  await assert.rejects(t.read_pull_requests({ owner: "me", repo: "r", numbers: [7, 7, 8, 8, 9] }), /^Error: numbers contains a repeat: 7, 8 - give each pull request once$/);
   return { call: t.tools.read_pull_requests, stats: t.stats, calls, max: () => maxInFlight };
 }
 

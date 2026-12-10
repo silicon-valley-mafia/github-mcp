@@ -120,10 +120,17 @@ export function gitConfig(env = process.env) {
 
 // A path inside the work tree: relative, no .. / empty segments, nothing under .git.
 export function checkWorkPath(p) {
-  if (typeof p !== "string" || !p || p.length > 1000 || p.includes("\0") || p.includes("\\")) return "bad path";
+  // Bug hunt 2026-12-10 (live): "../escape.txt" was refused with no reason; same wording as checkWritePath now.
+  if (typeof p !== "string" || !p) return "bad path: give a path such as docs/a.md";
+  if (p.length > 1000) return `bad path: ${p.length} characters, at most 1000`;
+  if (p.includes("\0")) return `refused path "${p}" (contains a NUL character)`;
+  if (p.includes("\\")) return `refused path "${p}" (use / between folders, not a backslash)`;
   if (p.startsWith("/") || p.startsWith("~")) return `refused path "${p}" (must be relative)`;
   const parts = p.split("/");
-  if (parts.some((s) => s === "" || s === "." || s === "..")) return `refused path "${p}"`;
+  if (parts.some((s) => s === "..")) return `refused path "${p}" (".." would leave the work tree)`;
+  if (parts.some((s) => s === ".")) return `refused path "${p}" ("." is not allowed as a path part)`;
+  if (p.endsWith("/")) return `refused path "${p}" (a file path can't end with /)`;
+  if (parts.includes("")) return `refused path "${p}" (empty folder name (//))`;
   if (parts[0].toLowerCase() === ".git") return `refused path "${p}" (.git is off limits)`;
   return null;
 }
