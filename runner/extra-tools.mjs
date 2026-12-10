@@ -324,6 +324,19 @@ async function repoNodeId(gh, owner, repo, known) {
   return r.data.node_id;
 }
 
+// #275: after GitHub refused a ref write - is the target commit / tag object simply not in the repository? (GitHub only
+// says "twirp error not_found: missing"). Asked only on that failure path; any doubt -> false (keep GitHub's text).
+async function objectMissing(gh, owner, repo, sha) {
+  try {
+    for (const kind of ["commits", "tags"]) {
+      const r = await gh("GET", `/repos/${owner}/${repo}/git/${kind}/${sha}`, undefined, { allow: [404, 422] });
+      if (r.status !== 404 && r.status !== 422) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+const missingObjectText = (owner, repo, sha) => `commit ${sha} does not exist in ${owner}/${repo} (mistyped, or only in another repository / not pushed yet? get the full sha with list_commits); nothing changed`;
+
 async function readRef(gh, owner, repo, ref) {
   const r = await gh("GET", `/repos/${owner}/${repo}/git/ref/${encPath(ref)}`, undefined, { allow: [404] });
   return r.status === 404 ? null : r.data.object.sha;
@@ -443,6 +456,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           const now = await readRef(gh, a.owner, a.repo, ref);
           if (now === sha) return { created: true, ref: `refs/${ref}`, new_sha: sha, ...(r.transport ? { note: "connection dropped; checked afterwards: created" } : {}) };
           if (now !== null) throw new Error(`refs/${ref} was created by someone else meanwhile (at ${now}); nothing changed. Retry with expected_sha ${now} to move it`);
+          if (await objectMissing(gh, a.owner, a.repo, sha)) throw new Error(missingObjectText(a.owner, a.repo, sha));
           throw new Error(`GitHub refused to create refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
         }
         return { created: true, ref: `refs/${ref}`, new_sha: sha };
@@ -458,6 +472,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         const now = await readRef(gh, a.owner, a.repo, ref);
         if (now === sha) return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha }, ...(r.transport ? { note: "connection dropped; checked afterwards: moved" } : {}) };
         if (now !== old) throw new Error(`refs/${ref} moved to ${now === null ? "(deleted)" : now} while updating (someone else wrote); nothing changed. Check it, then retry with expected_sha ${now}`);
+        if (await objectMissing(gh, a.owner, a.repo, sha)) throw new Error(missingObjectText(a.owner, a.repo, sha));
         throw new Error(`GitHub refused to move refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
       }
       return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
