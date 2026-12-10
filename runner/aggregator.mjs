@@ -145,7 +145,9 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
     const read = method === "GET" || method === "HEAD";
     const tries = read ? 1 + retries : 1;
     let res;
+    let used = 0;
     for (let i = 0; ; i++) {
+      used = i + 1;
       let why = null;
       try {
         res = await fetchImpl(target, {
@@ -167,14 +169,23 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       ghRetryStats.last = { at: new Date().toISOString(), method, path: String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0].slice(0, 120), why };
       await sleep(transientWaitMs(i, ra));
     }
+    // Live 2026-12-10 (GitHub answered 503s for minutes): the error said only "GitHub API 503: no healthy upstream".
+    // Say a read was retried and the trouble is GitHub's; for a write, that it may still have been applied.
+    const fiveXX = (e) => {
+      if (TRANSIENT_STATUS.has(e.status)) {
+        e.message += read ? (used > 1 ? ` (tried ${used} times; GitHub's servers are having trouble - try again in a minute)` : "")
+          : " (a 5xx answer to a write: GitHub may still have done it - check before repeating)";
+      }
+      return e;
+    };
     if (opts.raw) {
-      if (!res.ok) throw ghError(res.status, await res.text().catch(() => ""));
+      if (!res.ok) throw fiveXX(ghError(res.status, await res.text().catch(() => "")));
       return Buffer.from(await res.arrayBuffer());
     }
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!res.ok && !opts.allow?.includes(res.status)) throw ghError(res.status, data);
+    if (!res.ok && !opts.allow?.includes(res.status)) throw fiveXX(ghError(res.status, data));
     return { status: res.status, data };
   };
 }

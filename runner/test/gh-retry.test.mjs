@@ -55,6 +55,13 @@ test("GET: still 503 after all retries -> the same GitHub error as before, gave_
   await assert.rejects(r.gh("GET", "/repos/o/r"), (e) => e.status === 503 && /GitHub API 503: down/.test(e.message));
   assert.equal(r.calls.length, 3);
   assert.equal(ghRetryStats.gave_up, 1);
+  // live 2026-12-10: the message now says it was retried and the trouble is GitHub's
+  const r2 = rig([reply(503, '{"message":"no healthy upstream"}')]);
+  await assert.rejects(r2.gh("GET", "/repos/o/r"), (e) => e.message === "GitHub API 503: no healthy upstream (tried 3 times; GitHub's servers are having trouble - try again in a minute)");
+  const r3 = rig([reply(502, "bad")]);
+  await assert.rejects(r3.gh("GET", "/x", undefined, { raw: true }), /^Error: GitHub API 502: bad \(tried 3 times;/);
+  const r4 = rig([reply(404, '{"message":"Not Found"}')]);
+  await assert.rejects(r4.gh("GET", "/x"), (e) => e.message === "GitHub API 404: Not Found", "other statuses unchanged");
 });
 
 test("GET: dropped connection then 200 -> answer; network error every time -> thrown after 3 tries", async () => {
@@ -71,7 +78,7 @@ test("writes (POST/PUT/PATCH/DELETE) are never retried", async () => {
   for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
     reset();
     const r = rig([reply(503, '{"message":"down"}'), reply(200)]);
-    await assert.rejects(r.gh(m, "/repos/o/r/git/refs", { a: 1 }), /GitHub API 503/);
+    await assert.rejects(r.gh(m, "/repos/o/r/git/refs", { a: 1 }), /^Error: GitHub API 503: down \(a 5xx answer to a write: GitHub may still have done it - check before repeating\)$/);
     assert.equal(r.calls.length, 1, m);
     assert.equal(ghRetryStats.retried, 0, m);
     const n = rig([new TypeError("fetch failed"), reply(200)]);

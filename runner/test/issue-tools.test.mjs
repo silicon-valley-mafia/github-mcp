@@ -35,6 +35,18 @@ test("schemas: three tools, owner checks, effects per action", () => {
   assert.deepEqual(reposOf("create_repository_from_template", { template_owner: "tpl", template_repo: "t", owner: O, name: "new" }), ["tpl/t", `${O}/new`]);
 });
 
+test("milestones: a missing milestone (or repository) is named, not a bare 404 (live 2026-12-10)", async () => {
+  const t = rig((m, u) => { if (m === "GET") return { status: 200, data: {} }; throw err(404, "Not Found"); });
+  await assert.rejects(t.milestones({ owner: O, repo: R, action: "update", number: 99999, title: "x" }),
+    /^Error: milestone #99999 not found in zq-owner-7731\/r \(see the numbers with action: list, state: all\); nothing changed$/);
+  await assert.rejects(t.milestones({ owner: O, repo: R, action: "delete", number: 99999 }), /milestone #99999 not found/);
+  await assert.rejects(t.milestones({ owner: O, repo: R, action: "close", number: 99999 }), /milestone #99999 not found/);
+  const gone = rig((m) => { if (m === "GET") return { status: 404, data: {} }; throw err(404, "Not Found"); });
+  await assert.rejects(gone.milestones({ owner: O, repo: R, action: "update", number: 1, title: "x" }), /^Error: repository zq-owner-7731\/r not found/);
+  const boom = rig(() => { throw err(500); });
+  await assert.rejects(boom.milestones({ owner: O, repo: R, action: "update", number: 1, title: "x" }), /^Error: GitHub API 500: boom$/, "other errors unchanged");
+});
+
 test("milestones list: compact items, query, percent", async () => {
   const t = rig(() => ({ data: [ms(1), ms(2, { open_issues: 0, closed_issues: 0, due_on: "2026-12-31T08:00:00Z" })] }));
   const r = await t.milestones({ owner: O, repo: R, action: "list", state: "all", sort: "completeness", direction: "desc" });
