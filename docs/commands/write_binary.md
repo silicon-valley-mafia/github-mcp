@@ -53,7 +53,7 @@ Committing ONE file with exact bytes - images, PDFs, zips - especially when the 
   "sha256_match": true, "git_blob_sha": "...", "attempts": 1, "html_url": "https://github.com/your-name/your-repo/blob/main/assets/logo.png" }
 ```
 
-Mismatch: `{ "written": false, "reason": "sha256 mismatch, nothing written", "expected_sha256": "...", "actual_sha256": "...", "bytes": 5120 }`.
+Mismatch (an error reply, `isError: true`): `{ "written": false, "refused": true, "reason": "sha256 mismatch, nothing written", "expected_sha256": "...", "actual_sha256": "...", "bytes": 5120 }`.
 
 ## Limits and refusals
 
