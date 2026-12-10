@@ -384,6 +384,7 @@ Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) w
 | `max_items` | integer |  | With all_pages: stop after this many items (default 1000) |
 | `verbosity` | "full" \| "lean" \| "minimal" |  | full (default) \| lean: no API links, users -> login, repos -> full_name \| minimal: lean + long text cut |
 | `fields` | array of string |  | REST only: keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. ["number","title","head.sha"]; max 50 |
+| `show_tokens` | boolean |  | REST only: true keeps the short-lived tokens GitHub puts in some replies (temp_clone_token, ?token= on raw download links); by default they are hidden and the reply says tokens_hidden |
 
 ### `grep_repo`
 
