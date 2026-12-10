@@ -179,13 +179,13 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       return e;
     };
     if (opts.raw) {
-      if (!res.ok) throw fiveXX(ghError(res.status, await res.text().catch(() => "")));
+      if (!res.ok) throw fiveXX(ghError(res.status, await res.text().catch(() => ""), res.headers));
       return Buffer.from(await res.arrayBuffer());
     }
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!res.ok && !opts.allow?.includes(res.status)) throw fiveXX(ghError(res.status, data));
+    if (!res.ok && !opts.allow?.includes(res.status)) throw fiveXX(ghError(res.status, data, res.headers));
     return { status: res.status, data };
   };
 }
@@ -198,11 +198,39 @@ export function ghErrorDetails(errors) {
     : x && (x.message || [x.resource, x.field, x.code].filter(Boolean).join(" ")))).filter(Boolean);
   return parts.length ? ` (${parts.join("; ").slice(0, 300)})` : "";
 }
-export function ghError(status, data) {
+// F7 (token-aware errors): GitHub tells which permission an endpoint needs - x-accepted-github-permissions for GitHub
+// Apps / fine-grained PATs ("contents=write; administration=write": each ; is an alternative set) and
+// x-accepted-oauth-scopes (+ x-oauth-scopes = what the token has) for classic PATs. A 403 or 404 that carries them
+// gets one plain sentence naming the permission, so the owner knows what to add instead of guessing. 404 is worded
+// as "if it exists" (GitHub answers 404 for both a missing resource and a missing permission). Rate-limit 403s and
+// headers that don't look like permission lists are left alone.
+const PERM_VALUE = /^[a-z0-9_:=,; -]{1,300}$/i;
+const permHeader = (headers, name) => {
+  const v = headers && typeof headers.get === "function" ? headers.get(name) : null;
+  return typeof v === "string" && PERM_VALUE.test(v.trim()) ? v.trim() : null;
+};
+export function permissionHint(status, headers, msg = "") {
+  if (status !== 403 && status !== 404) return "";
+  if (/rate limit|abuse detection/i.test(String(msg))) return "";
+  const lead = status === 404 ? "if it exists, the token may lack" : "this needs";
+  const fine = permHeader(headers, "x-accepted-github-permissions");
+  if (fine) {
+    const sets = fine.split(";").map((s) => s.trim().split(",").map((p) => p.trim()).filter(Boolean).join(" + ")).filter(Boolean);
+    if (sets.length) return ` (${lead} the permission ${sets.join(" OR ")} - GitHub App / fine-grained token setting)`;
+  }
+  const want = permHeader(headers, "x-accepted-oauth-scopes");
+  if (want) {
+    const have = permHeader(headers, "x-oauth-scopes");
+    return ` (${lead} the classic token scope ${want.split(",").map((s) => s.trim()).filter(Boolean).join(" or ")}${have !== null ? `; the token has: ${have || "no scopes"}` : ""})`;
+  }
+  return "";
+}
+export function ghError(status, data, headers) {
   if (typeof data === "string" && /^\s*\{/.test(data)) { try { data = JSON.parse(data); } catch {} }
   const msg = (data && (data.message || data)) || "";
   const extra = data && typeof data === "object" ? ghErrorDetails(data.errors) : "";
-  const e = new Error(`GitHub API ${status}: ${String(typeof msg === "string" ? msg : JSON.stringify(msg)).slice(0, 300)}${extra}`);
+  const text = String(typeof msg === "string" ? msg : JSON.stringify(msg)).slice(0, 300);
+  const e = new Error(`GitHub API ${status}: ${text}${extra}${permissionHint(status, headers, text)}`);
   e.status = status;
   return e;
 }
