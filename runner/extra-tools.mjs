@@ -380,6 +380,21 @@ export async function casRef(gh, { owner, repo, repoInfo, ref, before, after, fo
   return { ok: false, nonff: /fast.?forward/i.test(message), message, transport: false };
 }
 
+// Live 2026-12-10 (~17:00-17:15 UTC): GitHub's GraphQL updateRefs failed with a generic "Something went wrong" on
+// every repository while the REST ref API worked. After re-reading the ref (still where we expected), update_ref
+// retries once through REST - only where REST is just as safe: create-only (POST fails if the ref exists) and
+// fast-forward-only moves (PATCH force:false fails unless the new commit contains the current head, so a push in
+// between is never lost). Force moves never fall back (REST has no compare-and-swap).
+export const GQL_FLAKE = /something went wrong|timed? ?out|internal server error|\b50[0-4]\b/i;
+async function restRef(gh, { owner, repo, ref, after, create }) {
+  try {
+    if (create) await gh("POST", `/repos/${owner}/${repo}/git/refs`, { ref: `refs/${ref}`, sha: after });
+    else await gh("PATCH", `/repos/${owner}/${repo}/git/refs/${encPath(ref)}`, { sha: after, force: false });
+    return true;
+  } catch { return false; }
+}
+const restNote = (what) => `GitHub's GraphQL ref write failed with a server error; ${what} through the REST API instead`;
+
 // ---------- implementations ----------
 const GAP_MS = 600; // between delete calls (GitHub asks for spacing between writes)
 export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
@@ -477,6 +492,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           if (now === sha) return { created: true, ref: `refs/${ref}`, new_sha: sha, ...(r.transport ? { note: "connection dropped; checked afterwards: created" } : {}) };
           if (now !== null) throw new Error(`refs/${ref} was created by someone else meanwhile (at ${now}); nothing changed. Retry with expected_sha ${now} to move it`);
           if (await objectMissing(gh, a.owner, a.repo, sha)) throw new Error(missingObjectText(a.owner, a.repo, sha));
+          if (GQL_FLAKE.test(r.message || "") && await restRef(gh, { owner: a.owner, repo: a.repo, ref, after: sha, create: true })) {
+            return { created: true, ref: `refs/${ref}`, new_sha: sha, via: "rest", note: restNote("created (create-only)") };
+          }
           throw new Error(`GitHub refused to create refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
         }
         return { created: true, ref: `refs/${ref}`, new_sha: sha };
@@ -493,6 +511,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         if (now === sha) return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha }, ...(r.transport ? { note: "connection dropped; checked afterwards: moved" } : {}) };
         if (now !== old) throw new Error(`refs/${ref} moved to ${now === null ? "(deleted)" : now} while updating (someone else wrote); nothing changed. Check it, then retry with expected_sha ${now}`);
         if (await objectMissing(gh, a.owner, a.repo, sha)) throw new Error(missingObjectText(a.owner, a.repo, sha));
+        if (!a.force && GQL_FLAKE.test(r.message || "") && await restRef(gh, { owner: a.owner, repo: a.repo, ref, after: sha, create: false })) {
+          return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: false, via: "rest", note: restNote("moved (fast-forward only)"), undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
+        }
         throw new Error(`GitHub refused to move refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
       }
       return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
