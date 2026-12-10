@@ -191,6 +191,21 @@ test("commit_files: the same path twice is refused before anything is written", 
   assert.ok(!g.log.some((l) => l.startsWith("PATCH")), "no branch update");
 });
 
+test("commit_files: a file and a folder with one name in one call is refused (also in a dry run); delete + nested write still allowed", async () => {
+  const g = fakeGitHub({ files: { "a.txt": "1" } });
+  const t = A.makeTools({ gh: g.gh });
+  const clash = /t\/zz is written as a file and is also the folder of t\/zz\/y\.txt in the same call.*nothing written/;
+  // live 2026-12-10: the dry run listed both as "create", the real call failed with 422 GitRPC::BadObjectState
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "t/zz", text: "file" }, { path: "t/zz/y.txt", text: "nested" }] }), clash);
+  await assert.rejects(t.commit_files({ ...base, files: [{ path: "t/zz/y.txt", text: "nested" }, { path: "t/zz", text: "file" }] }), clash, "order does not matter");
+  await assert.rejects(t.commit_files({ ...base, dry_run: true, files: [{ path: "t/zz", text: "file" }, { path: "t/zz/q/y.txt", text: "deep" }] }), /t\/zz is written as a file/);
+  assert.ok(!g.log.some((l) => l.startsWith("PATCH")), "no branch update");
+  // a file turning into a folder: delete "a.txt" and write "a.txt/b.txt" in one call is fine
+  const ok = await t.commit_files({ ...base, files: [{ path: "a.txt", delete: true }, { path: "a.txt/b.txt", text: "now a folder" }] });
+  assert.equal(ok.written, true);
+  assert.equal(g.fileAt("a.txt/b.txt").toString(), "now a folder");
+});
+
 test("commit_files: content that is already there makes no commit", async () => {
   const g = fakeGitHub({ files: { "a.txt": "same", "b.txt": "2" } });
   const t = A.makeTools({ gh: g.gh });
