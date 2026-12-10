@@ -95,6 +95,8 @@ export function guard(call, args, env = process.env) {
     let err; try { parseApiFields(args.fields); } catch (e) { err = e.message; }
     if (err) return err;
   }
+  if (args.show_tokens !== undefined && typeof args.show_tokens !== "boolean") return "show_tokens must be true or false";
+  if (args.show_tokens !== undefined && call.graphql) return "show_tokens works with REST paths only; GraphQL replies hold only the fields the query asks for";
   if (call.graphql) {
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
@@ -131,8 +133,6 @@ export function guard(call, args, env = process.env) {
   if (args.body !== undefined && (call.method === "GET" || call.method === "HEAD")) return "GET / HEAD take no body; use query";
   if (args.all_pages && call.method !== "GET") return "all_pages works with GET only";
   if (args.verbosity !== undefined && !LEVELS.includes(String(args.verbosity).toLowerCase())) return `verbosity must be one of ${LEVELS.join(", ")}`;
-  if (args.show_tokens !== undefined && typeof args.show_tokens !== "boolean") return "show_tokens must be true or false";
-  if (args.show_tokens !== undefined && call.graphql) return "show_tokens works with REST paths only; GraphQL replies hold only the fields the query asks for";
   return null;
 }
 
