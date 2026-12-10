@@ -131,7 +131,7 @@ import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
-import { workflowGuardStats } from "./workflow-guard.mjs";
+import { workflowGuardStats, checkGhWorkflows } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
 import { makeLabeler } from "./ifc.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
@@ -399,7 +399,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot, gh });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null,
+    guard: (call, args) => checkGhWorkflows(gh, call, args) });
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);

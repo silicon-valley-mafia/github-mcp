@@ -339,7 +339,8 @@ export function fileFolderClash(paths) {
   return null;
 }
 
-export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file", "merge_pull_request"]);
+// enable_pull_request_auto_merge (official main 2026-12-01, not yet released; args pull_number): a merge GitHub makes later.
+export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file", "merge_pull_request", "enable_pull_request_auto_merge"]);
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
@@ -350,8 +351,9 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
       stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() };
       return "message is required: give a commit message (it is only spaces); nothing written";
     }
-    if (name === "merge_pull_request") {
-      const { owner, repo, pullNumber } = args;
+    if (name === "merge_pull_request" || name === "enable_pull_request_auto_merge") {
+      const { owner, repo } = args;
+      const pullNumber = args.pullNumber ?? args.pull_number;
       if (typeof owner !== "string" || typeof repo !== "string" || !owner || !repo || !Number.isInteger(Number(pullNumber))) return null;
       return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber));
     }

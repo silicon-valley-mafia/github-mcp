@@ -64,7 +64,9 @@ The token above is what the **server** may do. On top of it, each client key (co
 enforced in the Worker **before** anything reaches the runner:
 
 - Level: `read-only` (get/list/search/read tools), `read-write` (+ create/update/commit/append), `full`
-  (+ delete, merge, force-move a ref, move or delete files). Unknown tools count as writes. Some arguments raise the
+  (+ delete, merge, force-move a ref, move or delete files). Every way to merge a pull request is `full`:
+  `merge_pull_request`, `enable_pull_request_auto_merge`, `gh_run pr merge`, `github_api PUT .../pulls/N/merge`.
+  Unknown tools count as writes. Some arguments raise the
   level of a call (e.g. `update_ref` with `force`, `commit_files` with a delete, `*_write` with method delete).
 - Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute,
   workflow writes (below).
@@ -80,7 +82,9 @@ enforced in the Worker **before** anything reaches the runner:
   the level must still allow the write, and repositories, write branches and protected paths still apply. The
   server's token also needs **Workflows RW**, or GitHub refuses the write. Since runner 0.47.0 the runner also refuses,
   when off, a **merge** whose pull request / head changes `.github/workflows/` (official `merge_pull_request`,
-  `github_api` `PUT .../pulls/N/merge` and `POST .../merges`) and **moving or creating a branch / tag** onto a commit
+  `github_api` `PUT .../pulls/N/merge` and `POST .../merges`; since 2026-12-11 also `gh_run` `pr merge` (with or
+  without `--auto`; give the PR number) and the official `enable_pull_request_auto_merge`), a `gh_run` `repo sync` that
+  would bring other workflow files from the parent repository, and **moving or creating a branch / tag** onto a commit
   whose workflow files are not already in the repository (`update_ref`, `github_api` `POST`/`PATCH .../git/refs`):
   allowed when the commit's `.github/workflows` tree equals the ref's old commit, the default branch, or their merge
   base. This check fails closed (if GitHub can't answer, the call is refused: try again); `server_info` →
