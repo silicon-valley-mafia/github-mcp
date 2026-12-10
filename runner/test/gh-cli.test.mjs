@@ -15,7 +15,7 @@ function rig(reply = { code: 0, stdout: "ok", stderr: "" }) {
     const walk = (d, pre = "") => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, pre + e.name + "/"); else files[pre + e.name] = fs.readFileSync(p, "utf8"); } };
     walk(o.cwd);
     const gitConfig = o.env && o.env.GIT_DIR ? fs.readFileSync(path.join(o.env.GIT_DIR, "config"), "utf8") : null;
-    calls.push({ args, env: o.env, cwd: o.cwd, input: o.input, files });
+    calls.push({ args, env: o.env, cwd: o.cwd, input: o.input, files, gitConfig });
     return typeof reply === "function" ? reply(args, o) : reply;
   };
   const c = makeGhCli({ token: TOKEN, env: { ALLOWED_OWNERS: "me", PATH: "/usr/bin:/bin" }, root, exec });
