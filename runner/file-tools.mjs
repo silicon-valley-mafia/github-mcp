@@ -134,11 +134,18 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       const sOwner = a.source_owner || a.owner, sRepo = a.source_repo || a.repo;
       if (cross) checkRepo(sOwner, sRepo);
       if (cross && a.delete_source) throw new Error("delete_source works only inside one repository; nothing written");
+      // Another branch of the same repository: the source is read there, but a delete entry would land on `branch` -
+      // removing whatever file has that path HERE while the source stays put (bug hunt 2026-12-10).
+      const otherBranch = !cross && !!a.source_branch && a.source_branch !== branch;
+      if (otherBranch && a.delete_source) {
+        throw new Error(`delete_source works only inside one branch: the files are read from ${a.source_branch} but the commit goes to ${branch}, ` +
+          `so the source would stay and the same path on ${branch} would be deleted instead. Copy without delete_source, then delete on ${a.source_branch}; nothing written`);
+      }
       const seen = new Set();
       for (const it of a.items) {
         checkReadPath(it.from); checkWritePath(it.to);
         if (a.delete_source) checkWritePath(it.from);
-        if (!cross && it.from === it.to) throw new Error(`from and to are the same (${it.to}); nothing written`);
+        if (!cross && !otherBranch && it.from === it.to) throw new Error(`from and to are the same (${it.to}); nothing written`);
         if (seen.has(it.to)) throw new Error(`destination ${it.to} given twice; nothing written`);
         seen.add(it.to);
       }

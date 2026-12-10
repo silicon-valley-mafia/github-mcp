@@ -34,7 +34,7 @@ function fakeRepo(files) {
   return { blobs, trees, root: build("") };
 }
 
-function fakeGh(repos, { failPatchOnce = false, dropPatch = null } = {}) {
+function fakeGh(repos, { failPatchOnce = false, dropPatch = null, branches = ["main"] } = {}) {
   const calls = [];
   let head = "h".repeat(40);
   const posted = { trees: [], blobs: [] };
@@ -46,7 +46,7 @@ function fakeGh(repos, { failPatchOnce = false, dropPatch = null } = {}) {
     const rest = m[3];
     if (!R) { const e = new Error("404"); e.status = 404; throw e; }
     if (method === "GET" && rest === "") return ok({ default_branch: "main" });
-    if (method === "GET" && /^\/git\/ref\/heads\/main$/.test(rest)) return ok({ object: { sha: head } });
+    if (method === "GET" && /^\/git\/ref\/heads\//.test(rest) && branches.includes(rest.slice("/git/ref/heads/".length))) return ok({ object: { sha: head } });
     if (method === "GET" && /^\/git\/ref\/heads\//.test(rest)) return { status: 404, data: {} };
     if (method === "GET" && /^\/git\/commits\//.test(rest)) return ok({ tree: { sha: R.root } });
     if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split("/").pop()) || [] });
@@ -144,6 +144,23 @@ test("copy_path refuses overwrite, missing source, workflows, and moves across r
   await assert.rejects(t.copy_path({ ...base, source_repo: "s", delete_source: true, items: [{ from: "z.bin", to: "z.bin" }] }), /one repository/);
   const ow = await t.copy_path({ ...base, overwrite: true, items: [{ from: "a.txt", to: "b.txt" }] });
   assert.equal(ow.written, true);
+});
+
+test("copy_path from another branch: same path allowed; delete_source refused before anything is read or written", async () => {
+  const gh = fakeGh({ "me/r": fakeRepo({ "a.txt": "1" }) }, { branches: ["main", "dev"] });
+  const t = makeFileTools({ gh });
+  const base = { owner: "me", repo: "r", branch: "main", message: "m", source_branch: "dev", overwrite: true };
+  // 2026-12-10: refused as "from and to are the same" although it is another branch
+  const r = await t.copy_path({ ...base, items: [{ from: "a.txt", to: "a.txt" }] });
+  assert.equal(r.written, true);
+  assert.deepEqual(gh.posted.trees[0].tree.map((e) => [e.path, e.sha === null]), [["a.txt", false]], "no delete entry");
+  const before = gh.calls.length;
+  // 2026-12-10: deleted a.txt on main (the destination) while dev kept its copy
+  await assert.rejects(t.copy_path({ ...base, delete_source: true, items: [{ from: "a.txt", to: "b.txt" }] }),
+    /delete_source works only inside one branch: the files are read from dev but the commit goes to main.*nothing written/);
+  assert.equal(gh.calls.length, before, "no GitHub call at all");
+  // same branch named explicitly still works as before
+  await assert.rejects(t.copy_path({ ...base, source_branch: "main", items: [{ from: "a.txt", to: "a.txt" }] }), /from and to are the same/);
 });
 
 test("copy_path names a missing repository or branch, not just 'branch not found'", async () => {
