@@ -87,6 +87,23 @@ How: the Worker stores the task in a Durable Object (`TaskStore`), forwards the 
 guard - a hand-over waits for it) and POSTs the reply to `/runner/task`. Writes keep the synchronous path (branch lock,
 `OUTCOME_UNKNOWN`). Worker variable `TASKS=off` switches it off; legacy clients see no change.
 
+## Files without the model (files extension `io.modelcontextprotocol/files`, DRAFT, Worker 0.39.0)
+
+The extension is still a draft (protocol 2026-07-28); breaking changes are expected. Off switch: Worker variable `FILES=off`.
+Only modern clients that declare the extension in `_meta` `io.modelcontextprotocol/clientCapabilities.extensions` see any change.
+
+- **Discover** advertises `{ upload: {}, maxInlineBytes }`. `maxInlineBytes` = min(1 MiB, 0.7 × the request cap `MCP_MAX_BODY_MB`).
+- **tools/list**: `write_binary` and `upload_release_asset` get a `file` argument (`x-mcp-file`, `maxSize` 100,000,000 bytes, the Cloudflare request limit). It has `id`, `mimeType`, `size` and optionally `name`, `digest` {sha-256, base64url} and `data` (base64). Give `file` OR `content_base64` / `url` / `upload_id` / `from_path`.
+- **Inline** (`data` present): the Worker checks the size from the base64 length and passes it on as `content_base64`. `digest` becomes `expected_sha256`, so the tool refuses other bytes. For `upload_release_asset`, `mimeType` fills `content_type` and the file name fills `name` when they are not given.
+- **Out of band** (no `data`, client declared `upload`):
+  1. The answer is `resultType: "upload_required"`. It holds one PUT target `/files/u/<signed token>`; append it to the MCP address. It uses `credentials: "include"` (send the same Authorization as for `/mcp`) and expires after 30 minutes. A signed `requestState` comes with it.
+  2. PUT exactly `size` bytes there. The Worker streams them to the runner, which stores them as an upload (same disk limits as `upload_chunk`). Each target accepts one write: wrong size → 400, second write → 409.
+  3. Repeat the same call with `requestState`. The Worker checks it (HMAC: connection, tool + arguments, expiry) and consumes it once (Durable Object), then runs the tool with `upload_id`. If the call is retried after that, or its arguments changed, the answer is -32602 and nothing is changed.
+- If `data` is missing and the client did not declare `upload`, the answer is -32021 with `requiredCapabilities`. A runner without caps `files` answers a tool error asking for inline data. An empty file (size 0) is refused.
+- **With F2 confirmation**: a destructive file call (e.g. `upload_release_asset` with `overwrite: true`) asks the person first. After the yes, the upload state remembers it, so the retry with the bytes is not asked again.
+- **Downloads**: `read_file_any_size` for a client that declared `download` adds `_meta["io.modelcontextprotocol/files"].downloads[0]`. It has the name, mimeType, size and sha-256 digest, plus a GET target `/files/d/<signed token>` (credentials `include`, 15 minutes). The target returns that exact git blob, streamed from the runner. Targets never appear in the content.
+- Uploads live on the runner's disk until they are used or idle out. A runner hand-over between the PUT and the retry loses the upload; the tool then says the upload_id is unknown, so start again.
+
 Not implemented (not needed by our tools yet): `subscriptions/listen` (task notifications: poll instead),
 `Mcp-Param-*` headers.
 
