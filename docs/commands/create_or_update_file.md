@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-08 |
+| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-10 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write |
 | GitHub's hints | writes |
@@ -65,4 +65,4 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Related
 
-[`append_text`](append_text.md), [`commit_files`](commit_files.md), [`concat_parts`](concat_parts.md), [`copy_path`](copy_path.md), [`delete_file`](delete_file.md), [`delete_upload`](delete_upload.md), [`download_folder`](download_folder.md), [`get_file_contents`](get_file_contents.md), [`get_repository_tree`](get_repository_tree.md), [`grep_repo`](grep_repo.md), [`list_files`](list_files.md), [`patch_text`](patch_text.md)
+[`append_text`](append_text.md), [`commit_files`](commit_files.md), [`concat_parts`](concat_parts.md), [`copy_path`](copy_path.md), [`delete_file`](delete_file.md), [`delete_upload`](delete_upload.md), [`download_folder`](download_folder.md), [`get_file_blame`](get_file_blame.md), [`get_file_contents`](get_file_contents.md), [`get_repository_tree`](get_repository_tree.md), [`grep_repo`](grep_repo.md), [`list_files`](list_files.md)

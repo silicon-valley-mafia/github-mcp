@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-08 |
+| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-10 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write |
 | GitHub's hints | writes |
