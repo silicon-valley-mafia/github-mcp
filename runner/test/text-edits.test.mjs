@@ -158,7 +158,8 @@ test("lines: also a number, [N, M] or [N]; bad shapes refused", () => {
   for (const bad of [[1, 2, 3], [], ["a"], { a: 1 }, true, 1.5]) {
     assert.throws(() => run([{ lines: bad, new: "x" }]), /lines must be|outside the file/, JSON.stringify(bad));
   }
-  assert.throws(() => run([{ lines: [3, 2], new: "x" }]), /lines 3-2 outside the file/);
+  assert.throws(() => run([{ lines: [3, 2], new: "x" }]), /lines 3-2 is backwards \(the first line comes after the last; did you mean 2-3\?\); nothing written/);
+  assert.throws(() => run([{ lines: "0-2", new: "x" }]), /lines start at 1 \(got 0\)/);
 });
 
 test("nth: touch only one occurrence (1-based, negative from the end) for every text kind", () => {

@@ -275,6 +275,21 @@ export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
 // the check itself (404 repo, 403, network) lets the call through so GitHub gives its own answer.
 // #126: merge_pull_request is checked too - a merge must not bring in workflow changes for a connection without
 // workflow writes (workflow-guard.mjs; this one fails CLOSED, it is a permission check).
+// One call writing both "p" and "p/x": a path can't be a file and a folder at once (GitHub: bare "422
+// GitRPC::BadObjectState", live 2026-12-10 for commit_files #287 AND the official push_files). Paths that are deleted in
+// the same call are not passed in (deleting "p" while writing "p/x" turns a file into a folder).
+export function fileFolderClash(paths) {
+  const set = new Set(paths);
+  for (const p of set) {
+    const parts = p.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      if (set.has(dir)) return `${dir} is written as a file and is also the folder of ${p} in the same call; a path can't be both; nothing written`;
+    }
+  }
+  return null;
+}
+
 export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file", "merge_pull_request"]);
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
 
@@ -292,6 +307,12 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
     const paths = [...new Set(raw.filter((p) => typeof p === "string").map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean))];
     if (!paths.length) return null;
     stats.checked++;
+    const clash = name === "push_files" ? fileFolderClash(paths) : null;
+    if (clash) {
+      stats.refused++;
+      stats.last = { tool: name, at: new Date().toISOString() };
+      return clash;
+    }
     try {
       await checkWriteTargets(gh, owner, repo, branch, paths, branch);
       return null;
@@ -954,14 +975,8 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       // One call writing both "p" and "p/x": a path can't be a file and a folder at once. The dry run promised both
       // and the real call got GitHub's bare "422 GitRPC::BadObjectState" (live 2026-12-10). Deleting "p" while
       // writing "p/x" stays allowed (that is how a file becomes a folder).
-      const writes = new Set(files.filter((f) => !f.delete).map((f) => f.path));
-      for (const p of writes) {
-        const parts = p.split("/");
-        for (let i = 1; i < parts.length; i++) {
-          const dir = parts.slice(0, i).join("/");
-          if (writes.has(dir)) throw new Error(`${dir} is written as a file and is also the folder of ${p} in the same call; a path can't be both; nothing written`);
-        }
-      }
+      const clash = fileFolderClash(files.filter((f) => !f.delete).map((f) => f.path));
+      if (clash) throw new Error(clash);
       const pa = planArgs(a);
       const r = await commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, skipUnchanged: true, ...pa,
