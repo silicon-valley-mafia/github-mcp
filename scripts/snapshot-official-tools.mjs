@@ -71,6 +71,20 @@ export function buildSnapshot(tools, { skip = new Set(), date, source }) {
   return { snapshot_date: date, source, count: list.length, tools: list };
 }
 
+// --merge (F8, 2026-12-11): keep the current snapshot and add / replace only the tools in the given replies - e.g. after
+// turning on an optional official feature. Without --merge the list is rebuilt from scratch (full refresh).
+export function mergeSnapshot(current, tools, { skip = new Set(), date }) {
+  const byName = new Map((current && Array.isArray(current.tools) ? current.tools : []).map((t) => [t.name, t]));
+  const added = [], replaced = [];
+  for (const t of tools) {
+    if (!t || !t.name || !t.inputSchema || skip.has(t.name)) continue;
+    (byName.has(t.name) ? replaced : added).push(t.name);
+    byName.set(t.name, slimTool(t));
+  }
+  const list = [...byName.values()].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+  return { snapshot: { snapshot_date: date, source: current && current.source, count: list.length, tools: list }, added, replaced };
+}
+
 // Names of this server's OWN tools (runner custom + extras, Worker entry tools): never part of the official snapshot.
 export async function ownToolNames() {
   const { addExtraTools } = await import("../runner/server.mjs");
@@ -91,13 +105,23 @@ export function officialDrift(snapshotNames, liveNames, own = new Set()) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const files = process.argv.slice(2);
-  if (!files.length) { console.error("usage: node scripts/snapshot-official-tools.mjs <saved reply files...>"); process.exit(2); }
+  const args = process.argv.slice(2);
+  const merge = args.includes("--merge");
+  const files = args.filter((a) => a !== "--merge");
+  if (!files.length) { console.error("usage: node scripts/snapshot-official-tools.mjs [--merge] <saved reply files...>"); process.exit(2); }
   const skip = await ownToolNames();
   const all = [];
   for (const f of files) all.push(...toolsIn(JSON.parse(fs.readFileSync(f, "utf8"))));
   const runSh = fs.readFileSync(path.join(ROOT, "runner", "run.sh"), "utf8");
   const ver = (runSh.match(/^GMS_VER="([^"]+)"/m) || [])[1] || "unknown";
+  if (merge) {
+    const cur = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, "utf8"));
+    const r = mergeSnapshot(cur, all, { skip, date: new Date().toISOString().slice(0, 10) });
+    if (!r.added.length && !r.replaced.length) { console.error("--merge: no official tool with a schema in those files"); process.exit(1); }
+    fs.writeFileSync(SNAPSHOT_PATH, JSON.stringify(r.snapshot, null, 1) + "\n");
+    console.log(`merged into ${path.relative(ROOT, SNAPSHOT_PATH)}: added ${r.added.join(", ") || "-"}; replaced ${r.replaced.join(", ") || "-"}; ${r.snapshot.count} official tools`);
+    process.exit(0);
+  }
   const snap = buildSnapshot(all, {
     skip,
     date: new Date().toISOString().slice(0, 10),
