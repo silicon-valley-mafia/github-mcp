@@ -1319,6 +1319,24 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
     }
     // #111: a ref-moving official write refused because GitHub served a stale branch head is repeated (ref-retry.mjs).
     const out = await callWithRefRetry((m) => callOfficialImpl(gmsUrl, token, m), msg);
+    // Bug hunt 2026-12-10 (live): official tools answered raw API lines like "PUT https://api.github.com/repos/o/r/pulls/
+    // 99999/merge: 404 Not Found []". Own tools already name what is missing; official 404s now get the same (at most
+    // two reads, only after a 404). GitHub's line is kept at the end. create_branch's `branch` is the NEW name, so only
+    // its from_branch is checked.
+    if (method === "tools/call" && params && explainNotFound && out && out.result && out.result.isError) {
+      const c = Array.isArray(out.result.content) ? out.result.content[0] : null;
+      const text = c && typeof c.text === "string" ? c.text : "";
+      if (/\b404 Not Found\b/.test(text)) {
+        const a = params.arguments || {};
+        const str = (v) => (typeof v === "string" && v ? v : null);
+        const ea = { owner: a.owner, repo: a.repo, ref: str(a.ref) || str(a.from_branch) || (params.name === "create_branch" ? null : str(a.branch)),
+          issue_number: a.issue_number ?? a.issueNumber ?? a.pullNumber ?? a.pull_number };
+        try {
+          const e = await explainNotFound(ea);
+          if (e) c.text = `${params.name} failed: ${e.message} (GitHub: ${text.slice(0, 300)})`;
+        } catch { /* keep GitHub's text */ }
+      }
+    }
     if (method === "tools/call" && params && out && out.error && out.error.code === -32602 && /^unknown tool/i.test(String(out.error.message || ""))) {
       const names = [...((state.officialTools || []).map((t) => t.name)), ...CUSTOM_TOOLS.map((t) => t.name), ...state.remoteNames];
       const near = closestNames(params.name, names);

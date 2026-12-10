@@ -589,6 +589,37 @@ test("official write guard: other tools and failed lookups are never refused", a
   assert.equal(await A.makeOfficialWriteGuard(broken.gh, { checked: 0, refused: 0, last: null })("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "p2/g" }] }), null, "fails open");
 });
 
+test("handler: an official tool's bare 404 names what is missing (live 2026-12-10); found things keep GitHub's text", async () => {
+  const gh = async (m, u) => {
+    if (u === "/repos/o/gone") return { status: 404, data: {} };
+    if (/^\/repos\/o\/r$/.test(u)) return { status: 200, data: {} };
+    if (u.includes("/commits/nope")) return { status: 404, data: {} };
+    if (u.includes("/commits/")) return { status: 200, data: {} };
+    if (u.endsWith("/issues/99999")) return { status: 404, data: {} };
+    if (u.includes("/issues/")) return { status: 200, data: {} };
+    throw new Error("no route " + u);
+  };
+  const h = A.createHandler({
+    runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x", tools: {},
+    callOfficialImpl: async (_u, _t, msg) => msg.method === "tools/list" ? { jsonrpc: "2.0", id: msg.id, result: { tools: [] } }
+      : { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `failed: GET https://api.github.com/x: 404 Not Found []` }], isError: true } },
+    explainNotFound: A.makeNotFoundExplainer(gh),
+  });
+  const call = async (name, args) => {
+    let out = "";
+    const req = (async function* () { yield Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })); })();
+    req.headers = { "x-runner-key": "rk-123456789012345" }; req.method = "POST"; req.url = "/mcp";
+    await h.http(req, { writeHead: () => {}, end: (b) => { out = b; } });
+    return JSON.parse(out).result.content[0].text;
+  };
+  assert.match(await call("merge_pull_request", { owner: "o", repo: "r", pullNumber: 99999 }), /^merge_pull_request failed: issue or pull request #99999 not found in o\/r \(GitHub: failed: GET .*404 Not Found \[\]\)$/);
+  assert.match(await call("add_issue_comment", { owner: "o", repo: "r", issue_number: 99999, body: "x" }), /^add_issue_comment failed: issue or pull request #99999 not found/);
+  assert.match(await call("create_branch", { owner: "o", repo: "r", branch: "new-one", from_branch: "nope" }), /^create_branch failed: branch, tag or commit "nope" not found in o\/r/);
+  assert.match(await call("list_commits", { owner: "o", repo: "gone" }), /^list_commits failed: repository o\/gone not found/);
+  // create_branch: the new branch name is never "missing"; with everything present GitHub's text stays
+  assert.equal(await call("create_branch", { owner: "o", repo: "r", branch: "new-one" }), "failed: GET https://api.github.com/x: 404 Not Found []");
+});
+
 test("handler: a guarded official write is refused before the official server is called", async () => {
   const sent = [];
   const { gh } = treeGh(TREE);
