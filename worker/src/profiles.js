@@ -246,6 +246,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
 // GitHub tokens). A list is the complete allow-list: tokens not in it are never used for this connection.
 const TA_MAIN = new Set(["main", "mine", "me", "pat", "user", "primary"]);
 const TA_RESERVE = new Set(["reserve", "app", "bot"]);
+// #187: an extra token name, or the connect App: app:<account> / app:* (every approved installation).
+const TOKEN_NAME_RE = /^(?:[a-z0-9][a-z0-9_-]{0,31}|app:(?:\*|[a-z0-9][a-z0-9-]{0,38}))$/;
 export function parseTokenAccess(v) {
   if (v === null || v === undefined || v === "" || v === true) return "default";
   const items = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
@@ -256,7 +258,7 @@ export function parseTokenAccess(v) {
   for (const x of items) {
     const n = TA_MAIN.has(x) ? "main" : TA_RESERVE.has(x) ? "reserve" : x;
     if (["default", "all", "*", "on", "none", "-", "off"].includes(n)) return undefined; // mixed with a list, or "none"
-    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(n)) return undefined;
+    if (!TOKEN_NAME_RE.test(n)) return undefined;
     if (!out.includes(n)) out.push(n);
   }
   return out;
@@ -304,7 +306,7 @@ export function parseExtraTokens(v) {
   if (items.length === 1 && ["default", "all", "none"].includes(items[0])) return items[0];
   if (items.length === 1 && ["*", "on", "yes"].includes(items[0])) return "all";
   if (items.length === 1 && ["-", "off", "no"].includes(items[0])) return "none";
-  if (items.length > 20 || items.some((x) => !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(x))) return undefined;
+  if (items.length > 20 || items.some((x) => !TOKEN_NAME_RE.test(x))) return undefined;
   return [...new Set(items)];
 }
 // Header x-mcp-tokens for the runner: "*" all, "-" none, else the names. No profile (profiles off) = all.
