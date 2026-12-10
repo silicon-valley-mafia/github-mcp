@@ -207,6 +207,17 @@ test("grep_repo: 0 matches for a regex-looking plain pattern -> regex_hint (bug 
   assert.equal(out.regex_hint, undefined, "a match: no hint");
 });
 
+test("grep_repo: path_regex that lets no file through -> path_note (bug hunt 2026-12-10)", async () => {
+  const tgz = tarball([["me-r-abc/a.js", "const x = 1;\n"]]);
+  const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "r", pattern: "x", path_regex: "\\.zzz$" });
+  assert.equal(out.files_scanned, 0);
+  assert.match(out.path_note, /^no file path matched path_regex "\\\.zzz\$", so nothing was searched/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "x", path_regex: "\\.js$" });
+  assert.deepEqual([out.files_scanned, out.path_note], [1, undefined]);
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");
