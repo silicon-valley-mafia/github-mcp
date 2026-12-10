@@ -108,8 +108,18 @@ test("non-zero exit is returned, not thrown", async () => {
   const { c } = rig({ code: 1, stdout: "", stderr: "HTTP 404" });
   const r = await run(c, { args: ["release", "view", "nope"] });
   assert.equal(r.exit_code, 1);
+  assert.equal(r.failed, true, "marked failed -> the handler answers isError: true");
   assert.match(r.stderr, /404/);
   assert.equal(c.stats().failed, 1);
+});
+
+test("exit 0 and exit 8 (checks pending) are not failures", async () => {
+  for (const code of [0, 8]) {
+    const { c } = rig({ code, stdout: "x", stderr: "" });
+    const r = await run(c, { args: ["release", "view", "v1"] });
+    assert.equal(r.exit_code, code);
+    assert.equal(r.failed, undefined, String(code));
+  }
 });
 
 test("tool schema", () => {

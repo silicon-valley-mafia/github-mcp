@@ -132,7 +132,11 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       const secrets = [...toks, ...toks.map((x) => Buffer.from(`x-access-token:${x}`).toString("base64")), a.stdin_text]
         .filter((x) => typeof x === "string" && x.length >= 4);
       const scrub = (t) => { let s = String(t || ""); for (const x of secrets) s = s.split(x).join("***"); return cap(s); };
-      return { exit_code: r.code, command: `gh ${call.group} ${call.sub}`, effect: call.effect, repo: `${call.owner}/${call.repo}`,
+      // Bug hunt 2026-12-10: a failed gh command (exit 1 "HTTP 404", 4 = not logged in, ...) answered isError: false, so a
+      // client that only checks the flag saw success. failed: true -> the handler sets isError (body unchanged).
+      // Exit 8 is gh's "checks still pending" (gh pr checks), an answer rather than a failure.
+      const failed = r.code !== 0 && r.code !== 8;
+      return { exit_code: r.code, ...(failed ? { failed: true } : {}), command: `gh ${call.group} ${call.sub}`, effect: call.effect, repo: `${call.owner}/${call.repo}`,
         stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
