@@ -7,6 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
+import { connectView, connectAdmin } from "./connect.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
@@ -585,6 +586,17 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ...r, note: "the runner picks this up within about a minute" });
   }
 
+  // #187 connect App: approve / revoke installations of other accounts (approval = installation id + account).
+  if (path === "/admin/api/connect" && request.method === "GET") return j(await connectView(env));
+  if (path === "/admin/api/connect" && request.method === "POST") {
+    const b = await readBody(request);
+    const r = await connectAdmin(env, b);
+    if (r.error) return j({ error: r.error }, r.status || 400);
+    logEvent(s, r.approved ? `connect App: approved ${r.approved.account} (installation ${r.approved.id})` : `connect App: revoked ${r.revoked.account} (installation ${r.revoked.id})`);
+    await saveState(env, s);
+    return j({ ...r, note: "the runner picks this up within about a minute" });
+  }
+
   if (path === "/admin/api/timer" && request.method === "POST") {
     const b = await readBody(request);
     if (b.minutes === null || b.minutes === undefined || b.minutes === "" || Number(b.minutes) === 0) s.expires_at = null;
@@ -813,6 +825,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <h2>Extra GitHub tokens</h2><p class="muted">PATs of <b>other</b> GitHub accounts (e.g. a friend's, for a joint project). A call on a repository one of them can reach (push access for writes) may run with it; everything else keeps the main token. Stored encrypted; this page never shows a token again. Prefer <b>mine</b> = the main token whenever it can do the call, the extra one only where needed; <b>this</b> = the extra token for every repository it reaches. Commits made with an extra token show that account as the author. Ask for a fine-grained, repository-limited, expiring token. Also possible: repo secret EXTRA_GH_PATS (one <code>name=token[,mine|this]</code> per line).</p>
 <table><thead><tr><th>name</th><th>account</th><th>token</th><th>expires</th><th>prefer</th><th>added</th><th>runner check</th><th></th></tr></thead><tbody id="xrows"></tbody></table><p class="muted" id="xrun"></p>
 <p>Add: <input id="xname" class="s8" placeholder="name, e.g. friend"> <input id="xtok" type="password" autocomplete="off" class="s22" placeholder="ghp_... or github_pat_..."> <select id="xpref"><option value="default">default</option><option>mine</option><option>this</option></select> <button id="xadd">Add</button> · Default preference: <select id="xdef"><option>mine</option><option>this</option></select> <button id="xdset">Set</button> <span id="xmsg"></span></p>
+<h2>Other accounts via the App</h2><p class="muted">Accounts that installed the public <b>connect</b> GitHub App on their repositories (#187, set up with docs/CONNECT-APP-187.md in github-mcp-config). An installation is used <b>only after you approve it here</b>; anyone can install a public App, so check the account first. A re-install gets a new id and must be approved again. Name in audit lines and in a connection's token list: <code>app:&lt;account&gt;</code>. Your own owners (ALLOWED_OWNERS) never use it.</p>
+<table><thead><tr><th>account</th><th>installation</th><th>repositories</th><th>permissions</th><th>state</th><th></th></tr></thead><tbody id="crows"></tbody></table><p class="muted" id="crun"></p><p><span id="cmsg"></span></p>
 <h3>Token rules per repository</h3><p class="muted">Optional. One rule per line, first match wins: <code>owner/repo = token</code> prefers that token for the repository; add <code>only</code> to refuse calls it cannot do. Token: <b>main</b> (your own token), <b>reserve</b> (the svm-mcp-reserve GitHub App: commits show the app as author) or an extra token name. <code>*</code> matches any name part (<code>owner/*</code>). A rule never widens a connection: its "GitHub tokens it may use" still applies, and a call's own <code>token</code> argument or the connection's identity pin wins. Repositories without a rule keep the normal choice.</p>
 <p><textarea id="rrules" rows="4" cols="60" placeholder="silicon-valley-mafia/github-mcp-config = reserve&#10;friend/* = friend only"></textarea></p>
 <p>Add a rule: <input id="rrepo" class="s22" list="rrepos" placeholder="owner/repo or owner/*"> = <select id="rtok"></select> <label><input type="checkbox" id="ronly"> only</label> <button id="radd">Add line</button> · <button id="rsave">Save rules</button> <span id="rmsg"></span></p><datalist id="rrepos"></datalist>
@@ -1006,6 +1020,11 @@ $("xadd").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"a
 $("xdset").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"default",prefer:$("xdef").value});xmsg(s,d,"default preference "+$("xdef").value);xLoad()};
 $("xrows").addEventListener("change",async(e)=>{const tr=e.target.closest("tr[data-x]");if(!tr||!e.target.matches("[data-xp]"))return;const {s,d}=await api("/admin/api/tokens",{action:"prefer",name:tr.dataset.x,prefer:e.target.value});xmsg(s,d,tr.dataset.x+" prefers "+e.target.value);xLoad()});
 $("xrows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-xa]");if(!b)return;const n=b.closest("tr").dataset.x;if(!confirm("Remove the extra token "+n+"?"))return;const {s,d}=await api("/admin/api/tokens",{action:"remove",name:n});xmsg(s,d,"removed "+n);xLoad()});
+async function cLoad(){const {s,d}=await api("/admin/api/connect");if(s!==200)return;const rows=[...d.installations,...d.gone];
+$("crows").innerHTML=rows.length?rows.map((x)=>'<tr data-c="'+esc(x.id)+'" data-cn="'+esc(x.account)+'"><td><code>'+esc(x.account)+'</code>'+(x.type==="Organization"?' <span class="muted">(org)</span>':'')+'</td><td>'+esc(x.id)+'</td><td>'+esc(x.repository_selection||"")+(x.repos!=null?' - '+esc(String(x.repos))+' repos':'')+'</td><td>'+esc(Object.entries(x.permissions||{}).map(([k,v])=>k+":"+v).join(", "))+'</td><td>'+(x.state==="pending"?'<span class="warn">pending</span>':esc(x.state))+'</td><td>'+(x.state==="pending"?'<button data-ca="approve">Approve</button>':'<button data-ca="revoke">Revoke</button>')+'</td></tr>').join(""):'<tr><td colspan="6" class="muted">none</td></tr>';
+$("crun").textContent=d.runner_at?"Runner report from "+d.runner_at+" (sent when something changes).":"No runner report yet: the App is not set up (GH_CONNECT_APP_ID / GH_CONNECT_APP_PRIVATE_KEY) or the runner has not started since."}
+$("crows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ca]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ca,n=tr.dataset.cn;if(!confirm(a==="approve"?"Approve "+n+"? The MCP may then read and write the repositories "+n+" gave the App.":"Revoke "+n+"? The MCP stops using this installation within a minute."))return;const {s,d}=await api("/admin/api/connect",{action:a,id:tr.dataset.c});rmsg("cmsg",s,d,s===200?(a==="approve"?"approved ":"revoked ")+n:"");cLoad()});
+cLoad();
 xLoad();
 $("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};
 load();

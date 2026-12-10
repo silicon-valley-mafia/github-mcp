@@ -129,6 +129,7 @@ import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
+import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
 import { workflowGuardStats } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
@@ -480,8 +481,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   // #103 reserve token: primary MCP_GH_PAT, reserve = GitHub App (GH_APP_*) and/or RESERVE_PAT of another account.
   // #131 extra tokens: secret EXTRA_GH_PATS (B) + the admin page list fetched from the Worker (A).
-  const extras = makeExtraTokens({ primary: token, envText: process.env.EXTRA_GH_PATS || "", workerUrl: process.env.WORKER_URL || "",
+  const extras0 = makeExtraTokens({ primary: token, envText: process.env.EXTRA_GH_PATS || "", workerUrl: process.env.WORKER_URL || "",
     runnerKey, log: (m) => console.log(m) });
+  // #187 connect App (public GitHub App other accounts install): used only for installations approved on the admin
+  // page, never for the owners in ALLOWED_OWNERS (snapshot before extra owners are merged in). Off without GH_CONNECT_APP_*.
+  const ownOwnersSnap = String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
+  const connect = makeConnectApp({ appId: process.env.GH_CONNECT_APP_ID || "", appKey: process.env.GH_CONNECT_APP_PRIVATE_KEY || "",
+    workerUrl: process.env.WORKER_URL || "", runnerKey, ownOwners: () => ownOwnersSnap, log: (m) => console.log(m) });
+  const extras = withConnect(extras0, connect);
   const pool = makeTokenPool({ primary: token, reservePat: process.env.RESERVE_PAT || "", appId: process.env.GH_APP_ID || "",
     appKey: process.env.GH_APP_PRIVATE_KEY || "", appInstallationId: process.env.GH_APP_INSTALLATION_ID || "", log: (m) => console.log(m), extras });
   await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r, 20000))]);
