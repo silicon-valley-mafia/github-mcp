@@ -117,6 +117,10 @@ test("runner handler: _meta.ifc on successful custom results only; official feat
   const f = await call("zz_ifc_fail");
   assert.equal(f.isError, true);
   assert.equal(f._meta, undefined);
-  assert.equal(A.gmsFeatures({}), "mcp_apps_disable_form_deferral,ifc_labels");
-  assert.equal(A.gmsFeatures({ IFC_LABELS: "Off" }), "mcp_apps_disable_form_deferral");
+  assert.equal(A.gmsFeatures({ GMS_EXTRA_FEATURES: "none" }), "mcp_apps_disable_form_deferral,ifc_labels");
+  assert.equal(A.gmsFeatures({ IFC_LABELS: "Off", GMS_EXTRA_FEATURES: "" }), "mcp_apps_disable_form_deferral");
+  // F8: optional official tools on by default; overridable; junk names dropped
+  assert.equal(A.gmsFeatures({}), "mcp_apps_disable_form_deferral,ifc_labels,issue_artifacts,pull_request_artifacts,file_blame,duplicate_detection");
+  assert.equal(A.gmsFeatures({ IFC_LABELS: "off", GMS_EXTRA_FEATURES: " File_Blame , bad-name!, " }), "mcp_apps_disable_form_deferral,file_blame");
+  assert.deepEqual(A.extraFeatures({}), A.EXTRA_FEATURES_DEFAULT.split(","));
 });

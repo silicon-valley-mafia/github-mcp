@@ -1157,8 +1157,22 @@ async function readMcpReply(res, who) {
 export const REMOTE_URL = process.env.REMOTE_MCP_URL || "https://api.githubcopilot.com/mcp/";
 export const REMOTE_TOOLSETS = process.env.REMOTE_TOOLSETS || "all,copilot,copilot_spaces,github_support_docs_search";
 // Official server features: writes run directly (no MCP Apps form) + IFC labels on results unless IFC_LABELS=off.
-export const gmsFeatures = (env = process.env) => String(env.IFC_LABELS ?? "").trim().toLowerCase() === "off"
-  ? "mcp_apps_disable_form_deferral" : "mcp_apps_disable_form_deferral,ifc_labels";
+// F8 (2026-12-11): plus optional official tools that github-mcp-server 2.3.0 keeps OFF by default - issue artifacts
+// (issue_artifact_read/_write), pull request artifacts (pull_request_artifact_read/_write), get_file_blame,
+// find_duplicate. GMS_EXTRA_FEATURES overrides the list ("none" or "" = none). Left off on purpose: issues_granular /
+// pull_requests_granular (~30 tools that repeat issue_write / pull_request_*) and issue_dependencies (repeats ours).
+// run.sh builds the same list for the local server.
+export const EXTRA_FEATURES_DEFAULT = "issue_artifacts,pull_request_artifacts,file_blame,duplicate_detection";
+export function extraFeatures(env = process.env) {
+  const v = env.GMS_EXTRA_FEATURES === undefined ? EXTRA_FEATURES_DEFAULT : String(env.GMS_EXTRA_FEATURES).trim();
+  if (!v || v.toLowerCase() === "none") return [];
+  return v.split(",").map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z0-9_]{1,60}$/.test(s));
+}
+export const gmsFeatures = (env = process.env) => [
+  "mcp_apps_disable_form_deferral",
+  ...(String(env.IFC_LABELS ?? "").trim().toLowerCase() === "off" ? [] : ["ifc_labels"]),
+  ...extraFeatures(env),
+].join(",");
 // The Worker answers 2026-07-28 ("modern") clients itself and talks 2025-06-18 to the runner, but such a client's
 // call still carries params._meta["io.modelcontextprotocol/protocolVersion"] (and its siblings). The hosted server's
 // SDK refuses a request whose _meta version differs from the MCP-Protocol-Version header we send ("MCP-Protocol-Version
