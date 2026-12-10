@@ -509,11 +509,21 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // exclude_pull_requests: GitHub otherwise works out linked PRs for every run, which makes big pages answer 502.
       // 50 per page and up to 3 tries on 5xx (seen live on a fork with ~200 runs).
       const PER = 50;
+      // Live 2026-12-10: workflow "nope.yml" answered a bare "GitHub API 404: Not Found". Say what is missing; for a
+      // workflow, list the real ones (one extra call, only on this error).
+      const explain404 = async (e) => {
+        if (!a.workflow) return new Error(`${e.message}: no Actions run list for ${full} (repository not found, or this token can't see its Actions); nothing deleted`);
+        let names = null;
+        try { names = (((await gh("GET", `${base}/workflows?per_page=100`)).data || {}).workflows || []).map((w) => `${String(w.path || w.name).split("/").pop()} (id ${w.id})`); } catch { /* keep the short form */ }
+        const known = names === null ? "" : names.length ? ` Workflows here: ${names.slice(0, 20).join(", ")}${names.length > 20 ? ", ..." : ""}.` : " This repository has no workflows.";
+        return new Error(`workflow "${a.workflow}" not found in ${full}: give its file name (e.g. ci.yml) or numeric id.${known} Nothing deleted`);
+      };
       const getPage = async (page) => {
         for (let t = 0; ; t++) {
           try {
             return await gh("GET", `${list}?per_page=${PER}&page=${page}&exclude_pull_requests=true`);
           } catch (e) {
+            if (e.status === 404 && page === 1) throw await explain404(e);
             if (!(e.status >= 500) || t >= 2) throw e;
             await sleep(2000 * (t + 1));
           }
@@ -711,7 +721,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // Only when nothing matched: say the pattern looks like a regular expression and name the switch.
       const regexHint = () => {
         if (a.regex || matches.length) return {};
-        const m = /\||\.\*|\.\+|\\[dwsbDWSB]|^\^|\$$/.exec(String(a.pattern || ""));
+        const m = /\||\.\*|\.\+|\\[dwsbDWSB().[\]{}*+?|^$\/]|^\^|\$$/.exec(String(a.pattern || ""));
+        // an escaped character ("\(", "\.") is searched with its backslash in plain text (live 2026-12-10)
+        if (m && /^\\[^dwsbDWSB]$/.test(m[0])) return { regex_hint: `pattern has "${m[0]}": plain text needs no escaping, so the backslash was searched too - drop it, or pass regex: true` };
         return m ? { regex_hint: `pattern looks like a regular expression (it has "${m[0]}") but regex is false, so it was searched as plain text; pass regex: true` } : {};
       };
       // Bug hunt 2026-12-10: a path_regex that let no file through answered files_scanned 0 and nothing else.
