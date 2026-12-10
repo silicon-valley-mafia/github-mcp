@@ -15,8 +15,9 @@ export const META_CAPS = "io.modelcontextprotocol/clientCapabilities";
 export const META_SERVER = "io.modelcontextprotocol/serverInfo";
 export const ERR = { HEADER_MISMATCH: -32020, UNSUPPORTED_VERSION: -32022, INVALID_PARAMS: -32602, METHOD_NOT_FOUND: -32601 };
 // Methods this server answers in the modern era (ping, logging/setLevel, initialize are not modern methods).
-export const MODERN_METHODS = new Set(["server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get", "resources/list", "resources/templates/list", "resources/read", "completion/complete"]); // tools + prompts + resources + completions (discover says so)
-const NAMED = new Set(["tools/call", "resources/read", "prompts/get"]);
+export const MODERN_METHODS = new Set(["server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get", "resources/list", "resources/templates/list", "resources/read", "completion/complete",
+  "tasks/get", "tasks/update", "tasks/cancel"]); // tools + prompts + resources + completions (discover says so) + Tasks extension (src/tasks.js)
+const NAMED = new Set(["tools/call", "resources/read", "prompts/get", "tasks/get", "tasks/update", "tasks/cancel"]);
 
 const metaOf = (msg) => {
   const p = msg && msg.params;
@@ -67,7 +68,7 @@ export function checkModern(msg, headers, legacyVersions) {
   if (hm !== msg.method) return fail(400, ERR.HEADER_MISMATCH, `Header mismatch: Mcp-Method header '${hm}' does not match body value '${msg.method}'.`);
   if (NAMED.has(msg.method)) {
     const p = msg.params || {};
-    const want = msg.method === "resources/read" ? p.uri : p.name;
+    const want = msg.method === "resources/read" ? p.uri : msg.method.startsWith("tasks/") ? p.taskId : p.name;
     const raw = get("mcp-name");
     if (!raw) return fail(400, ERR.HEADER_MISMATCH, "Header mismatch: required header Mcp-Name is missing.");
     const hn = decodeHeaderValue(raw);
@@ -89,8 +90,9 @@ export function modernResult(result, serverInfo, cache) {
   return r;
 }
 
-export function discoverResult(serverInfo, instructions) {
-  return modernResult({ supportedVersions: [...MODERN_PROTOCOLS], capabilities: { tools: {}, prompts: {}, resources: {}, completions: {} }, instructions }, serverInfo,
+// extraCaps: e.g. { extensions: { "io.modelcontextprotocol/tasks": {} } } when tasks are on.
+export function discoverResult(serverInfo, instructions, extraCaps) {
+  return modernResult({ supportedVersions: [...MODERN_PROTOCOLS], capabilities: { tools: {}, prompts: {}, resources: {}, completions: {}, ...(extraCaps || {}) }, instructions }, serverInfo,
     { ttlMs: 300000, cacheScope: "public" });
 }
 
