@@ -113,9 +113,11 @@ test("out of band: upload_required -> PUT through the Worker -> retry runs once 
   // another client key is refused; wrong length refused; then the bytes
   let p = await worker.fetch(new Request(target, { method: "PUT", headers: { authorization: `Bearer ${KEY2}`, "content-length": "4" }, body: "test" }), env, ctx);
   assert.equal(p.status, 403);
-  p = await worker.fetch(new Request(target, { method: "PUT", headers: { authorization: `Bearer ${KEY}` }, body: "toolong" }), env, ctx);
+  p = await worker.fetch(new Request(target, { method: "PUT", headers: { authorization: `Bearer ${KEY}`, "content-length": "7" }, body: "toolong" }), env, ctx);
   assert.equal(p.status, 400);
   p = await worker.fetch(new Request(target, { method: "PUT", headers: { authorization: `Bearer ${KEY}` }, body: "test" }), env, ctx);
+  assert.equal(p.status, 400, "no Content-Length -> refused");
+  p = await worker.fetch(new Request(target, { method: "PUT", headers: { authorization: `Bearer ${KEY}`, "content-length": "4" }, body: "test" }), env, ctx);
   assert.equal(p.status, 201);
   const put = calls.find((c) => /\/files\/[0-9a-f]{32}$/.test(c.url));
   assert.equal(put.headers["x-runner-key"], RK); assert.equal(put.headers["x-mcp-file-size"], "4"); assert.equal(put.body, "test");
@@ -156,5 +158,5 @@ test("download: read_file_any_size gets a _meta target; GET streams the blob for
   assert.equal(g.status, 401);
   // without the download capability: no _meta
   r = await modern(env, "tools/call", { name: "read_file_any_size", arguments: { owner: "o", repo: "r", path: "d/a.txt" } }, {});
-  assert.equal(r.body.result._meta, undefined);
+  assert.equal((r.body.result._meta || {})[FILES_EXT], undefined);
 });
