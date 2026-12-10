@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import * as A from "../aggregator.mjs";
 import { errKindOf } from "../audit.mjs";
 
+process.env.ALLOWED_OWNERS = process.env.ALLOWED_OWNERS || "me";
+
 function handler(reply) {
   const h = A.createHandler({ runnerKey: "rk-123456789012345", token: "t", gmsUrl: "x",
     tools: { read_file_any_size: async () => reply },
@@ -23,7 +25,7 @@ test("handler: refused: true -> isError true, body unchanged; plain no-ops stay 
   let r = await handler(refused)();
   assert.equal(r.isError, true);
   assert.deepEqual(JSON.parse(r.content[0].text), refused);
-  assert.equal(errKindOf(r.content[0].text), "refused", "audit names it refused");
+  assert.equal(errKindOf(JSON.stringify({ jsonrpc: "2.0", id: 1, result: r })), "refused", "audit names it refused");
   r = await handler({ dry_run: true, written: false })();
   assert.equal(r.isError, false, "dry run is not a refusal");
   r = await handler({ written: false, note: "nothing to undo" })();
@@ -34,7 +36,7 @@ test("handler: refused: true -> isError true, body unchanged; plain no-ops stay 
 
 test("write_binary: sha256 mismatch reply is marked refused (nothing read from GitHub)", async () => {
   const gh = async () => { throw new Error("no GitHub call expected"); };
-  const r = await A.makeTools({ gh }).write_binary({ owner: "me", repo: "r", branch: "main", path: "x.bin", message: "m", content_base64: "aGVsbG8=", expected_sha256: "00".repeat(32) });
+  const r = await A.makeTools({ gh }).write_binary({ owner: process.env.ALLOWED_OWNERS.split(",")[0].trim(), repo: "r", branch: "main", path: "x.bin", message: "m", content_base64: "aGVsbG8=", expected_sha256: "00".repeat(32) });
   assert.equal(r.written, false);
   assert.equal(r.refused, true);
   assert.equal(r.actual_sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
