@@ -590,6 +590,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (changed.length) info = (await gh("PATCH", `/repos/${a.owner}/${a.repo}`, body)).data;
       let topics = null;
       if (Array.isArray(a.topics)) {
+        // GitHub's rule (else a bare "422 Validation Failed"): lowercase letters, digits and hyphens, start with a letter
+        // or digit, at most 50 characters. Upper case is lowered for you, as before.
+        const bad = a.topics.map((t) => String(t).toLowerCase()).filter((t) => !/^[a-z0-9][a-z0-9-]{0,49}$/.test(t));
+        if (bad.length) throw new Error(`bad topic(s) ${bad.map((t) => JSON.stringify(t)).join(", ")}: a topic is lowercase letters, digits and hyphens, starts with a letter or digit, at most 50 characters; nothing changed`);
         const owner2 = info ? info.owner.login : a.owner; const repo2 = info ? info.name : a.repo;
         topics = (await gh("PUT", `/repos/${owner2}/${repo2}/topics`, { names: a.topics.map((t) => String(t).toLowerCase()) })).data.names;
         changed.push("topics");
