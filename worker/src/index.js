@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.40.0";
+export const VERSION = "0.40.1";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";

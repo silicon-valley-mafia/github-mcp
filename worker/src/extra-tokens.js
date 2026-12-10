@@ -118,7 +118,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const p = parseRepoRules(b.rules);
     if (p.errors.length) return { status: 400, error: p.errors.join("; ") };
     const known = new Set(["main", "reserve", ...d.tokens.map((t) => t.name), ...(Array.isArray(b.known) ? b.known.map((x) => String(x).toLowerCase()) : [])]);
-    const unknown = [...new Set(p.rules.map((r) => r.token).filter((t) => !known.has(t)))];
+    const unknown = [...new Set(p.rules.map((r) => r.token).filter((t) => !known.has(t) && !t.startsWith("app:")))];
     if (unknown.length) return { status: 400, error: `no extra token named ${unknown.map((u) => `"${u}"`).join(", ")} (add it first, or use main / reserve)` };
     d.repo_rules = p.rules;
     await saveExtra(env, d);

@@ -35,7 +35,7 @@ const PATTERN_RE = /^[A-Za-z0-9_.*-]{1,100}\/[A-Za-z0-9_.*-]{1,100}$/;
 export function normRuleToken(v) {
   const s = String(v ?? "").trim().toLowerCase();
   if (ALIASES[s]) return ALIASES[s];
-  return EXTRA_NAME_RE.test(s) ? s : null;
+  return EXTRA_NAME_RE.test(s) || /^app:[a-z0-9][a-z0-9-]{0,38}$/.test(s) ? s : null; // #187 app:<account>
 }
 
 // One rule from { repo, token, only } or a text line "owner/repo = token [only]". -> { rule } | { error }
