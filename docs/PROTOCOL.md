@@ -40,9 +40,32 @@ Answered by the Worker; none of them grants anything a tool call would not.
 | 400 | -32020 | A required header is missing, or a header does not match the body (`Mcp-Name` may be `=?base64?…?=`) |
 | 400 | -32022 | Version not supported; `data.supported` lists every version this server speaks, `data.requested` echoes yours |
 | 404 | -32601 | Method that does not exist in the modern era (`ping`, `logging/setLevel`, …) |
+| 400 | -32602 | `requestState` failed verification (changed, or issued to another connection) - see below |
 
-Not implemented (not needed by our tools yet): `subscriptions/listen`, multi round-trip `input_required` results,
-the Tasks extension, `Mcp-Param-*` headers.
+## A person confirms destructive calls (multi round-trip requests, Worker 0.36.0)
+
+For a modern client that declares form elicitation (`_meta` client capabilities `elicitation: {}` or
+`elicitation: { form: {} }`), a **destructive** `tools/call` (same table as the permission tiers: `delete_branch`,
+`delete_repository`, forced `update_ref`, `actions_cleanup` with `dry_run: false`, `github_api` DELETE, file deletions
+in `commit_files`, …; through the `github` prefix tool the inner tool counts) first answers:
+
+```json
+{ "resultType": "input_required",
+  "inputRequests": { "confirm": { "method": "elicitation/create", "params": { "mode": "form",
+    "message": "An AI agent wants to run a destructive GitHub action: delete_branch (owner: o, repo: r, branch: old). ...",
+    "requestedSchema": { "type": "object", "properties": { "confirm": { "type": "boolean" } }, "required": ["confirm"] } } } },
+  "requestState": "<signed>" }
+```
+
+The client asks the person and repeats the same call with `requestState` (unchanged) and
+`inputResponses: { "confirm": { "action": "accept", "content": { "confirm": true } } }`. Then it runs (audit code
+`user_confirmed`). Decline, cancel or an unticked box answer `CANCELLED_BY_USER ... Nothing was changed.` (audit
+`deny` / `user_declined`). `requestState` is HMAC-SHA256 signed and bound to the connection, the exact tool +
+arguments and 10 minutes: changed or foreign state is error -32602; expired state or changed arguments are asked again.
+Legacy clients and clients without elicitation see no change; the usual safeguards (typed `confirm`, `dry_run`,
+`expected_sha`) apply to everyone. Worker variable `CONFIRM_DESTRUCTIVE=off` switches the step off.
+
+Not implemented (not needed by our tools yet): `subscriptions/listen`, the Tasks extension, `Mcp-Param-*` headers.
 
 Spec: <https://modelcontextprotocol.io/specification/2026-07-28> (basic/versioning, basic/transports/streamable-http,
-server/discover).
+server/discover, basic/patterns/mrtr).
