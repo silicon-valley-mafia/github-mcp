@@ -314,6 +314,11 @@ export const officialGuardStats = { checked: 0, refused: 0, last: null };
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {
     if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;
+    // same rule as checkMessage (own tools): a message of only spaces is refused before GitHub sees it
+    if ((name === "push_files" || name === "create_or_update_file") && typeof args.message === "string" && args.message && !args.message.trim()) {
+      stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() };
+      return "message is required: give a commit message (it is only spaces); nothing written";
+    }
     if (name === "merge_pull_request") {
       const { owner, repo, pullNumber } = args;
       if (typeof owner !== "string" || typeof repo !== "string" || !owner || !repo || !Number.isInteger(Number(pullNumber))) return null;
