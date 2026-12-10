@@ -23,8 +23,9 @@ const api = async () => (apiMod ||= await import("./github-api.mjs"));
 export async function keepReply(reply, paths) {
   const r = reply && reply.result;
   if (!paths || !r || r.isError || !Array.isArray(r.content)) return reply;
-  const { projectReply } = await api();
+  const { projectReply, missingFields } = await api();
   let changed = false;
+  const notes = [];
   const content = r.content.map((c) => {
     if (!(c && c.type === "text" && typeof c.text === "string")) return c;
     const t = c.text.trim();
@@ -32,12 +33,14 @@ export async function keepReply(reply, paths) {
     let v;
     try { v = JSON.parse(t); } catch { return c; }
     changed = true;
+    const m = missingFields(v, paths);
+    if (m) notes.push(`keep_fields: not found in this reply: ${m.missing.join(", ")} (keys here: ${m.available.join(", ")})`);
     return { ...c, text: JSON.stringify(projectReply(v, paths), null, 1) };
   });
   // Live 2026-12-10: get_file_contents + keep_fields came back unchanged with no hint - an ignored argument looks like
   // it worked. Say so in one extra text item (the original content is left exactly as it was).
   if (!changed) return { ...reply, result: { ...r, content: [...r.content, { type: "text", text: KEEP_IGNORED }] } };
-  const res = { ...r, content };
+  const res = { ...r, content: notes.length ? [...content, { type: "text", text: notes.join("\n") }] : content };
   if (r.structuredContent !== undefined) res.structuredContent = projectReply(r.structuredContent, paths);
   return { ...reply, result: res };
 }
