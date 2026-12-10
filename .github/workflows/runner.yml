@@ -145,11 +145,12 @@ jobs:
           # GitHub account (same 5,000/hour bucket). A GitHub App has its own bucket: variable GH_APP_ID, secret
           # GH_APP_PRIVATE_KEY (the .pem text), optional variable GH_APP_INSTALLATION_ID. See docs/OWNER-SETUP.md.
           RESERVE_PAT: ${{ inputs.role == 'b' && secrets.MCP_GH_PAT || secrets.MCP_GH_PAT_B }}
-          GH_APP_ID: ${{ vars.GH_APP_ID }}
+          GH_APP_ID: ${{ vars.GH_APP_ID || secrets.GH_APP_ID }}
           GH_APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
           # #187 connect App (public, other accounts install it; used only for installations approved on the admin page)
-          GH_CONNECT_APP_ID: ${{ vars.GH_CONNECT_APP_ID }}
+          # an App ID is not secret, but saving it as a secret works too (live 2026-12-11)
+          GH_CONNECT_APP_ID: ${{ vars.GH_CONNECT_APP_ID || secrets.GH_CONNECT_APP_ID }}
           GH_CONNECT_APP_PRIVATE_KEY: ${{ secrets.GH_CONNECT_APP_PRIVATE_KEY }}
           # Optional audit log (TODO #76 Part B): "owner/repo" of a PRIVATE repo, kept only as a secret. It may belong to
           # any account; if that is not the MCP_GH_PAT account, also set AUDIT_LOG_TOKEN (a token of that account with
