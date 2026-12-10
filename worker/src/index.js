@@ -112,6 +112,19 @@ export function auditEvent(connId, tool, args, decision, code) {
     branch: clip(a.branch || a.ref || a.head, 120), path: clip(a.path || firstFile, 200),
   };
 }
+// F6 (MCP 2026-07-28 trace context): the trace id of a W3C traceparent ("00-<32 hex>-<16 hex>-<2 hex>") the client
+// sent in params._meta.traceparent or the traceparent HTTP header. Only the trace id goes on the audit line, so the
+// log can be joined with the client's own traces. Anything malformed, all-zero ids or version ff -> undefined.
+export function traceIdOf(...sources) {
+  for (const v of sources) {
+    if (typeof v !== "string" || v.length > 200) continue;
+    const m = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?$/.exec(v.trim().toLowerCase());
+    if (!m || m[1] === "ff" || (m[1] === "00" && m[5]) || /^0+$/.test(m[2]) || /^0+$/.test(m[3])) continue;
+    return m[2];
+  }
+  return undefined;
+}
+const metaTrace = (p) => (p && typeof p === "object" && p._meta && typeof p._meta === "object" ? p._meta.traceparent : undefined);
 const auditOn = (env) => String(env.AUDIT || "on").toLowerCase() !== "off";
 function queueAudit(ev) {
   auditQueue.push(ev);
@@ -551,6 +564,8 @@ async function handleMcp(request, env, ctx) {
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
+  const trace = method === "tools/call"
+    ? traceIdOf(metaTrace(msg && msg.params), metaTrace(params), request.headers.get("traceparent")) : undefined;
   if (method === "tools/call" && conn) {
     const name = params && params.name;
     const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
@@ -559,6 +574,7 @@ async function handleMcp(request, env, ctx) {
       if (!auditOn(env)) return;
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
       if (isTest) rev.test = "1";
+      if (trace) rev.trace = trace;
       queueAudit(rev);
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
@@ -619,6 +635,7 @@ async function handleMcp(request, env, ctx) {
     const ev = auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off");
     if (held && held.open) ev.lock = "open";
     if (isTest) ev.test = "1";
+    if (trace) ev.trace = trace;
     sent = [...auditQueue, ev];
     auditQueue = [];
     auditExtra = { "x-audit": auditHeader(sent) };

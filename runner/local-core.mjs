@@ -42,6 +42,10 @@ export function auditEventFor(msg, now = new Date(), conn = "local") {
   if (s(a.owner) && s(a.repo)) ev.repo = `${a.owner}/${a.repo}`;
   if (s(a.branch) || s(a.ref)) ev.branch = s(a.branch) || s(a.ref);
   if (s(a.path)) ev.path = a.path;
+  // F6: W3C trace id from params._meta.traceparent (same rule as the Worker's traceIdOf).
+  const tp = msg.params._meta && typeof msg.params._meta.traceparent === "string" && msg.params._meta.traceparent.length <= 200
+    ? /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/.exec(msg.params._meta.traceparent.trim().toLowerCase()) : null;
+  if (tp && tp[1] !== "ff" && !/^0+$/.test(tp[2]) && !/^0+$/.test(tp[3])) ev.trace = tp[2];
   // run_command (#85): which program in which folder - the program NAME only, never its arguments or input.
   if (name === "run_command") ev.path = `${s(a.cwd) || "."} $ ${String(a.command || "").split(/[\\/]/).pop()}`;
   return ev;
