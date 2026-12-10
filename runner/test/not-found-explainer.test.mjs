@@ -47,3 +47,20 @@ test("handler: an own tool's bare 404 is explained; other errors and a 404 with 
   assert.equal(await call("list_files", { owner: "me", repo: "gone" }), "list_files failed: folder docs not found at main", "own wording kept");
   assert.equal(await call("list_files", { owner: "me", repo: "bad" }), "list_files failed: GitHub API 502: Bad Gateway");
 });
+
+test("makeNotFoundExplainer: names a missing blob sha or issue once the repository exists (bug hunt 2026-12-10)", async () => {
+  const gh = async (method, url) => {
+    if (url === "/repos/me/r") return { status: 200, data: {} };
+    if (url === "/repos/me/r/issues/5") return { status: 200, data: { number: 5 } };
+    if (url === "/repos/me/r/issues/7") return { status: 410, data: {} };
+    return { status: 404, data: {} };
+  };
+  const x = A.makeNotFoundExplainer(gh);
+  assert.match((await x({ owner: "me", repo: "r", blob_sha: "0000000000000000000000000000000000000000" })).message,
+    /^blob 0{40} not found in me\/r \(a blob sha is a file's git_blob_sha/);
+  assert.equal((await x({ owner: "me", repo: "r", issue_number: 99999 })).message, "issue or pull request #99999 not found in me/r");
+  assert.equal((await x({ owner: "me", repo: "r", issue_number: "7" })).message, "issue or pull request #7 not found in me/r (deleted, or issues are turned off)");
+  assert.equal(await x({ owner: "me", repo: "r", issue_number: 5 }), null, "issue exists: the tool's own error stays");
+  assert.equal(await x({ owner: "me", repo: "r", issue_number: 0 }), null);
+  assert.equal((await x({ owner: "me", repo: "gone", blob_sha: "ab" })).message, "repository me/gone not found (or the token cannot see it)", "repository first");
+});

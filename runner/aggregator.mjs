@@ -506,6 +506,16 @@ export function makeNotFoundExplainer(gh) {
       const c = await gh("GET", `/repos/${owner}/${repo}/commits/${encPath(ref)}`, undefined, { allow: [404, 422] });
       if (c.status === 404 || c.status === 422) return Object.assign(new Error(`branch, tag or commit "${ref}" not found in ${owner}/${repo}`), { status: 404 });
     }
+    // Bug hunt 2026-12-10: read_blob on a missing sha answered GitHub's raw 404 JSON, read_issue_comments on a missing
+    // issue the bare "404: Not Found". The repository exists here, so name the missing blob / issue.
+    if (typeof args.blob_sha === "string" && args.blob_sha) {
+      return Object.assign(new Error(`blob ${args.blob_sha} not found in ${owner}/${repo} (a blob sha is a file's git_blob_sha from list_files or a tree, not a commit sha)`), { status: 404 });
+    }
+    const n = Number(args.issue_number);
+    if (Number.isInteger(n) && n > 0) {
+      const i = await gh("GET", `/repos/${owner}/${repo}/issues/${n}`, undefined, { allow: [404, 410] });
+      if (i.status === 404 || i.status === 410) return Object.assign(new Error(`issue or pull request #${n} not found in ${owner}/${repo}${i.status === 410 ? " (deleted, or issues are turned off)" : ""}`), { status: 404 });
+    }
     return null;
   };
 }
