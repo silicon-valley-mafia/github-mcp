@@ -862,7 +862,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const bytes = await sourceBytes(a, fetchImpl);
       const h = sha256(bytes);
       if (a.expected_sha256 && a.expected_sha256.toLowerCase() !== h) {
-        return { written: false, reason: "sha256 mismatch, nothing written", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
+        return { written: false, refused: true, reason: "sha256 mismatch, nothing written", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
       }
       const r = await commitChanges(gh, { owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, build: async () => [{ path: a.path, bytes }] });
       if (a.upload_id) markSpent(uploadDir(a.upload_id)); // #79: may be deleted first when room is needed
@@ -881,7 +881,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       if (!a.upload_id && seq !== 0) throw new Error("start a new upload with seq 0 and no upload_id");
       const bytes = decodeBase64Strict(a.data_base64, "data_base64");
       if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
-        return { stored: false, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
+        return { stored: false, refused: true, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
       }
       if (a.upload_id && !fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting); start again with seq 0 and no upload_id`);
       const piece = path.join(dir, String(seq).padStart(6, "0"));
@@ -1208,7 +1208,11 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       }
       try {
         const out = await tools[params.name](params.arguments || {});
-        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: false };
+        // Bug hunt 2026-12-10: a refused write (write_binary / upload_chunk / upload_release_asset checksum mismatch, asset
+        // name taken) answered isError: false, so a client that only checks the flag saw success. Tools mark such
+        // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
+        // are not refusals.
+        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && out.refused === true) };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
         if (out && Array.isArray(out.resource_links)) {
