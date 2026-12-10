@@ -18,6 +18,7 @@ function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "ht
   const gh = async (method, url, body, opts = {}) => {
     calls.push({ method, url, opts });
     let m;
+    if (method === "POST" && failUpload && url.startsWith("https://uploads.github.com/")) throw err(502, "Bad Gateway");
     if (method === "POST" && url.startsWith("https://uploads.github.com/")) {
       m = url.match(/\/releases\/(\d+)\/assets\?(.*)$/);
       const q = new URLSearchParams(m[2]);
@@ -30,7 +31,6 @@ function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "ht
       for (const k of Object.keys(assets)) for (const x of assets[k]) if (String(x.id) === m[1]) { Object.assign(x, body, { browser_download_url: `https://dl/${body.name}` }); return { status: 200, data: x }; }
       throw err(404);
     }
-    if (method === "POST" && failUpload && url.startsWith("https://uploads.github.com/")) throw err(502, "Bad Gateway");
     if (method === "DELETE" && (m = url.match(/\/releases\/assets\/(\d+)$/))) {
       for (const k of Object.keys(assets)) assets[k] = assets[k].filter((a) => String(a.id) !== m[1]);
       return { status: 204, data: null };
