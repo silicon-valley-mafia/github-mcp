@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { augmentTool, makeVerbosity, keepReply } from "../verbosity.mjs";
+import { augmentTool, makeVerbosity, keepReply, KEEP_IGNORED } from "../verbosity.mjs";
 
 const issues = { issues: [
   { number: 1, title: "a", body: "long text", user: { login: "me", avatar_url: "x", site_admin: false }, labels: [{ name: "bug", color: "f00" }] },
@@ -64,6 +64,8 @@ test("keep_fields: errors and plain text pass through untouched", async () => {
   const err = { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "{\"message\":\"Not Found\"}" }] } };
   assert.equal(await keepReply(err, ["number"]), err);
   const plain = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "no JSON here" }] } };
-  assert.equal(await keepReply(plain, ["number"]), plain);
+  const noted = await keepReply(plain, ["number"]);
+  assert.deepEqual(noted.result.content[0], plain.result.content[0], "original content untouched");
+  assert.equal(noted.result.content[1].text, KEEP_IGNORED);
   assert.equal(await keepReply(plain, null), plain);
 });
