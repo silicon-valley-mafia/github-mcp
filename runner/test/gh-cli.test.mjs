@@ -14,6 +14,7 @@ function rig(reply = { code: 0, stdout: "ok", stderr: "" }) {
     const files = {};
     const walk = (d, pre = "") => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, pre + e.name + "/"); else files[pre + e.name] = fs.readFileSync(p, "utf8"); } };
     walk(o.cwd);
+    const gitConfig = o.env && o.env.GIT_DIR ? fs.readFileSync(path.join(o.env.GIT_DIR, "config"), "utf8") : null;
     calls.push({ args, env: o.env, cwd: o.cwd, input: o.input, files });
     return typeof reply === "function" ? reply(args, o) : reply;
   };
@@ -31,6 +32,9 @@ test("release create: files in an empty folder, env fixed to the repo, folder re
   assert.deepEqual(k.args, ["release", "create", "v1", "dist/app.txt", "--notes", "see https://example.com"]);
   assert.deepEqual(k.files, { "dist/app.txt": "hello" });
   assert.equal(k.env.GH_REPO, "me/sandbox");
+  // 2026-12-10: gh repo view (no argument) needs a git remote - origin points at owner/repo, outside the files folder.
+  assert.ok(k.env.GIT_DIR && !k.env.GIT_DIR.startsWith(k.env.GIT_WORK_TREE), "git dir is not inside the files folder");
+  assert.match(k.gitConfig, /\[remote "origin"\]\n\turl = https:\/\/github\.com\/me\/sandbox\.git\n/);
   assert.equal(k.env.GH_TOKEN, TOKEN);
   assert.equal(k.env.GH_HOST, "github.com");
   assert.equal(k.env.GH_PROMPT_DISABLED, "1");
