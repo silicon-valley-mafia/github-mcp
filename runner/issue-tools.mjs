@@ -162,8 +162,17 @@ export function makeIssueTools({ gh }) {
       return { action: "create", milestone: slimMilestone((await gh("POST", base, body)).data) };
     }
     const n = num(a.number);
+    // live 2026-12-10: update #99999 answered a bare "GitHub API 404: Not Found" - name the milestone (or the repository)
+    const named404 = async (e) => {
+      if (!e || e.status !== 404) return e;
+      try {
+        const r = await gh("GET", `/repos/${a.owner}/${a.repo}`, undefined, { allow: [404] });
+        if (r && r.status === 404) return Object.assign(new Error(`repository ${a.owner}/${a.repo} not found (or the token cannot see it)`), { status: 404 });
+      } catch { return e; }
+      return Object.assign(new Error(`milestone #${n} not found in ${a.owner}/${a.repo} (see the numbers with action: list, state: all); nothing changed`), { status: 404 });
+    };
     if (a.action === "delete") {
-      await gh("DELETE", `${base}/${n}`);
+      try { await gh("DELETE", `${base}/${n}`); } catch (e) { throw await named404(e); }
       return { action: "delete", number: n, deleted: true };
     }
     const body = {};
@@ -177,7 +186,9 @@ export function makeIssueTools({ gh }) {
       if (a.state !== undefined) { if (!["open", "closed"].includes(a.state)) throw new Error("state: open or closed"); body.state = a.state; }
       if (!Object.keys(body).length) throw new Error("update needs at least one of title, description, due_on, state");
     }
-    return { action: a.action, milestone: slimMilestone((await gh("PATCH", `${base}/${n}`, body)).data) };
+    let out;
+    try { out = await gh("PATCH", `${base}/${n}`, body); } catch (e) { throw await named404(e); }
+    return { action: a.action, milestone: slimMilestone(out.data) };
   }
 
   async function read_issue_comments(a = {}) {
