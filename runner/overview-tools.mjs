@@ -8,7 +8,8 @@
 import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 
-export const OV_LIMITS = { readmeDefault: 1500, readmeMax: 8000, depthDefault: 1, depthMax: 3, entriesDefault: 100, entriesMax: 300, extTop: 15, keyMax: 60 };
+export const OV_LIMITS = { readmeDefault: 1500, readmeMax: 8000, depthDefault: 1, depthMax: 3, entriesDefault: 100, entriesMax: 300, extTop: 15, keyMax: 60,
+  docsMax: 300, docTitlesDefault: 10, docTitlesMax: 30, docTitleBytes: 200000 };
 const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d; };
 const short = (e) => String((e && e.message) || e).slice(0, 200);
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
@@ -47,6 +48,8 @@ export const OV_TOOLS = [
         depth: { type: "integer", description: "Folder outline depth (1-3, default 1)" },
         max_entries: { type: "integer", description: "Most outline entries (1-300, default 100)" },
         readme_chars: { type: "integer", description: "README characters returned (0-8000, default 1500; 0 = none)" },
+        docs: { type: "boolean", description: "true adds `docs`: every documentation file (Markdown / reStructuredText / AsciiDoc in docs/, doc/, documentation/, wiki/, guides/, top-level *.md, llms.txt) with its size - from the same tree, no extra calls" },
+        doc_titles: { type: "integer", description: "With docs: read the first N listed files for their title (first heading or front-matter title; 0-30, default 10; one call each)" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,
@@ -87,6 +90,42 @@ export function outline(tree, depth, maxEntries) {
   const out = { files: files.length, bytes, by_extension, entries: entries.slice(0, maxEntries) };
   if (entries.length > maxEntries) out.entries_truncated = entries.length - maxEntries;
   return out;
+}
+
+// G7 docs bundle (2026-12-10): the documentation files of a repository, from the recursive tree already read.
+const DOC_EXT = /\.(md|mdx|markdown|rst|adoc|asciidoc)$/i;
+const DOC_DIR = /^(docs?|documentation|wiki|guides?)\//i;
+export function docFiles(tree) {
+  const list = tree.filter((e) => e.type === "blob" && (
+    (DOC_EXT.test(e.path) && (DOC_DIR.test(e.path) || !e.path.includes("/"))) || /^llms(-full)?\.txt$/i.test(e.path)))
+    .map((e) => ({ path: e.path, bytes: e.size || 0 }));
+  const top = (p) => (p.includes("/") ? 1 : 0);
+  return list.sort((a, b) => top(a.path) - top(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+const cleanTitle = (s) => String(s).trim().replace(/^["']|["']$/g, "").replace(/\s+/g, " ").slice(0, 120) || null;
+// Title of a doc: front-matter `title:`, else the first Markdown / AsciiDoc heading or underlined (Setext / RST) line
+// within the first 60 lines. null when none.
+export function docTitle(text) {
+  const lines = String(text || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+  let i = 0;
+  if (lines[0] && lines[0].trim() === "---") {
+    const end = lines.findIndex((l, k) => k > 0 && l.trim() === "---");
+    if (end > 0) {
+      const t = lines.slice(1, end).find((l) => /^title:\s*\S/i.test(l));
+      if (t) return cleanTitle(t.replace(/^title:\s*/i, ""));
+      i = end + 1;
+    }
+  }
+  for (; i < lines.length && i < 60; i++) {
+    const l = lines[i].trim();
+    let m = /^#{1,6}\s+(.+?)\s*#*$/.exec(l);
+    if (m) return cleanTitle(m[1]);
+    m = /^=+\s+(.+)$/.exec(l);
+    if (m) return cleanTitle(m[1]);
+    const next = (lines[i + 1] || "").trim();
+    if (l && /^(=+|-+|~+)$/.test(next) && next.length >= 3 && !/^(=+|-+|~+)$/.test(l)) return cleanTitle(l);
+  }
+  return null;
 }
 
 // Kinds also looked for ONE folder down (monorepos: worker/package.json, api/go.mod, web/Dockerfile ...).
@@ -138,6 +177,9 @@ export function makeOverviewTools({ gh }) {
         const depth = numArg(a.depth, "depth", 1, OV_LIMITS.depthMax, OV_LIMITS.depthDefault);
         const maxEntries = numArg(a.max_entries, "max_entries", 1, OV_LIMITS.entriesMax, OV_LIMITS.entriesDefault);
         const readmeChars = numArg(a.readme_chars, "readme_chars", 0, OV_LIMITS.readmeMax, OV_LIMITS.readmeDefault);
+        if (a.docs !== undefined && typeof a.docs !== "boolean") throw new Error("docs must be true or false");
+        if (a.doc_titles !== undefined && a.docs !== true) throw new Error("doc_titles works with docs: true; nothing read");
+        const docTitles = numArg(a.doc_titles, "doc_titles", 0, OV_LIMITS.docTitlesMax, OV_LIMITS.docTitlesDefault);
         calls++;
         const base = `/repos/${a.owner}/${a.repo}`;
         // The repository itself must exist; everything else is best effort.
@@ -188,6 +230,20 @@ export function makeOverviewTools({ gh }) {
           out.tree = outline(entries, depth, maxEntries);
           if (tree.truncated) out.tree.github_truncated = true; // over GitHub's 100,000 entries / 7 MB limit: counts are partial
           out.key_files = keyFiles(entries);
+          if (a.docs === true) {
+            const list = docFiles(entries);
+            const shown = list.slice(0, OV_LIMITS.docsMax);
+            const toRead = shown.filter((d) => d.bytes <= OV_LIMITS.docTitleBytes).slice(0, docTitles);
+            await Promise.all(toRead.map(async (d) => {
+              try {
+                const raw = await gh("GET", `${base}/contents/${enc(d.path)}?${q}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+                const t = docTitle(raw.toString("utf8"));
+                if (t) d.title = t;
+              } catch {} // a title is a nicety: an unreadable file just has none
+            }));
+            out.docs = { files: list.length, bytes: list.reduce((s, d) => s + d.bytes, 0), titles_read: toRead.length, entries: shown };
+            if (list.length > shown.length) out.docs.entries_truncated = list.length - shown.length;
+          }
         }
         if (readme !== undefined) {
           if (readme === null) out.readme = null;
