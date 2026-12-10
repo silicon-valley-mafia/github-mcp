@@ -242,7 +242,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     try { tar = zlib.gunzipSync(tgz, { maxOutputLength: LIMITS.unpacked }); } catch (e) { throw new Error(`could not unpack the archive (${String(e.message).slice(0, 120)}); repository over 1 GB unpacked?`); }
     const pre = folder ? `${folder}/` : "";
     const files = [];
-    let total = 0, isFile = false, sawFolder = !folder;
+    let total = 0, isFile = false, sawFolder = !folder, seen = 0;
     for (const e of untarEntries(tar)) {
       const p = e.path.split("/").slice(1).join("/"); // drop "<owner>-<repo>-<sha>/"
       if (!p) continue;
@@ -251,6 +251,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
       sawFolder = true;
       if (e.type === "dir") continue; // git keeps no empty folders; every folder shows up through its files
       const rel = p.slice(pre.length);
+      seen++;
       if (inc.length && !inc.some((r) => r.test(rel))) continue;
       if (exc.some((r) => r.test(rel))) continue;
       total += e.data.length;
@@ -266,7 +267,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     if (isFile) throw new Error(`${folder} is a file, not a folder; use read_file_any_size`);
     if (!sawFolder) throw new Error(`folder ${folder} not found at ${commit}`);
     files.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
-    const result = { files, total };
+    const result = { files, total, seen };
     cache.set(key, { at: now(), result });
     while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
     return result;
@@ -275,8 +276,8 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
   // Big repository (big-repo.mjs): the folder's git tree, then each file as a blob. Same result shape as the archive
   // route (git trees list no empty folders either, so the file lists match).
   async function collectByTree(a, commit, folder, inc, exc, info) {
-    const entries = (await folderTree(gh, a.owner, a.repo, commit, folder))
-      .filter((e) => (!inc.length || inc.some((r) => r.test(e.path))) && !exc.some((r) => r.test(e.path)));
+    const all = await folderTree(gh, a.owner, a.repo, commit, folder);
+    const entries = all.filter((e) => (!inc.length || inc.some((r) => r.test(e.path))) && !exc.some((r) => r.test(e.path)));
     if (entries.length > TREE_ROUTE.files) {
       throw new Error(`folder has ${entries.length} files. The repository is about ${mb(info.bytes)}, so download_folder reads a ` +
         `folder file by file, at most ${TREE_ROUTE.files} files: narrow it with path / include / exclude`);
@@ -295,7 +296,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
         lfs_pointer: !symlink && data.length < 300 && data.subarray(0, LFS_HEAD.length).toString("utf8") === LFS_HEAD,
       };
     });
-    return { files, total: files.reduce((n, f) => n + f.bytes, 0), route: "folder files (big repository)" };
+    return { files, total: files.reduce((n, f) => n + f.bytes, 0), seen: all.length, route: "folder files (big repository)" };
   }
 
   function zipOf(res) {
@@ -334,6 +335,9 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
       owner: a.owner, repo: a.repo, path: folder, ref: a.ref || null, commit, format,
       file_count: res.files.length, total_bytes: res.total, ...(res.route ? { route: res.route } : {}),
       ...(lfs ? { lfs_pointers: lfs, lfs_note: "Git LFS files are returned as their pointer files (fetch real content with a git session)" } : {}),
+      // Bug hunt 2026-12-10: include ["**/*.zzz"] on a 3-file folder answered file_count 0 + "all files returned".
+      ...((a.include || a.exclude) && !res.files.length && res.seen
+        ? { filter_note: `include / exclude matched none of the ${res.seen} file(s) in the folder; the globs are relative to the folder (e.g. "**/*.md", not "${folder ? `${folder}/` : ""}...")` } : {}),
     };
 
     if (format === "files") {
@@ -355,7 +359,8 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
         return m;
       });
       const next = fo + page.length < res.files.length ? fo + page.length : null;
-      return { ...base, file_offset: fo, returned: out.length, next_file_offset: next, files: out,
+      const past = fo > 0 && fo >= res.files.length ? { offset_note: `file_offset ${fo} is past the last file (${res.files.length} file(s)); nothing returned - start at 0` } : {};
+      return { ...base, ...past, file_offset: fo, returned: out.length, next_file_offset: next, files: out,
         how_to_use: next === null ? "all files returned" : `call again with file_offset ${next} and ref ${commit}` };
     }
 
@@ -394,6 +399,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const slice = zip.subarray(start, Math.min(zip.length, start + want));
     const out = { ...base, zip: zipInfo, manifest_offset: mo, manifest, manifest_next_offset: manNext,
       slice: { offset: start, length: slice.length, sha256: sha256(slice) } };
+    if (off > 0 && off >= zip.length) out.offset_note = `offset ${off} is past the end of the zip (${zip.length} bytes); nothing returned - start at 0`;
     if (slice.length > maxInline) out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; ask for a smaller length`;
     else out.content_base64 = slice.toString("base64");
     out.next_offset = !out.content_note && start + slice.length < zip.length ? start + slice.length : null;
