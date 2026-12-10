@@ -289,6 +289,13 @@ export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
 // One call writing both "p" and "p/x": a path can't be a file and a folder at once (GitHub: bare "422
 // GitRPC::BadObjectState", live 2026-12-10 for commit_files #287 AND the official push_files). Paths that are deleted in
 // the same call are not passed in (deleting "p" while writing "p/x" turns a file into a folder).
+// Bug hunt 2026-12-10 (live): many tools start their own errors with "<tool>: " (git_* tools, fields.mjs), so the reply
+// read "git_session_write failed: git_session_write: refused path ...". The wrapper now names the tool once.
+export function failText(name, m) {
+  const s = String(m ?? "");
+  return `${name} failed: ${s.startsWith(`${name}: `) ? s.slice(String(name).length + 2) : s}`;
+}
+
 export function fileFolderClash(paths) {
   const set = new Set(paths);
   for (const p of set) {
@@ -1265,7 +1272,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       const bad = argStats.mode !== "off" && unknownArgs(custom.get(params.name), params.arguments);
       if (bad) {
         argStats.refused_own++; argStats.last_refused = params.name;
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
       }
       try {
         const out = await tools[params.name](params.arguments || {});
@@ -1290,7 +1297,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
         if (explainNotFound && /^GitHub API (404\b|422: No commit found)/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
       }
     }
     // Official / hosted tools: the same check against the schema GitHub's server lists (a silently ignored argument -
@@ -1307,13 +1314,13 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       const bad = def && unknownArgs(def, params.arguments, { official: true });
       if (bad) {
         argStats.refused_official++; argStats.last_refused = params.name;
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
       }
     }
     // #113: an official write that would replace a folder with a file (or put a file inside a file) is refused first.
     if (method === "tools/call" && params && officialWriteGuard && GUARDED_OFFICIAL_WRITES.has(params.name)) {
       const bad = await officialWriteGuard(params.name, params.arguments || {});
-      if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${bad}` }], isError: true } };
+      if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
     }
     // Unsigned bot commits: an official push_files / create_or_update_file / delete_file that would run with the app
     // token is written by our own commit code instead - GitHub would sign it (commit-signing.mjs).
@@ -1325,7 +1332,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       try {
         return await remote.call(msg);
       } catch (e) {
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${params.name} failed: ${e.message}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
       }
     }
     // #111: a ref-moving official write refused because GitHub served a stale branch head is repeated (ref-retry.mjs).
@@ -1344,7 +1351,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
           issue_number: a.issue_number ?? a.issueNumber ?? a.pullNumber ?? a.pull_number };
         try {
           const e = await explainNotFound(ea);
-          if (e) c.text = `${params.name} failed: ${e.message} (GitHub: ${text.slice(0, 300)})`;
+          if (e) c.text = `${failText(params.name, e.message)} (GitHub: ${text.slice(0, 300)})`;
         } catch { /* keep GitHub's text */ }
       }
     }
