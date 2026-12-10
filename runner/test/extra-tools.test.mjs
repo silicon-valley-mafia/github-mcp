@@ -516,6 +516,23 @@ test("actions_cleanup: a 4xx on the run list is never retried (only 5xx are)", a
   }
 });
 
+test("actions_cleanup: an unknown workflow names itself and lists the real ones; no workflow -> repository wording", async () => {
+  const calls = [];
+  const nf = () => { const e = new Error("GitHub API 404: Not Found"); e.status = 404; return e; };
+  const gh = async (m, u) => {
+    calls.push(`${m} ${u}`);
+    if (u.includes("/workflows/nope.yml/runs")) throw nf();
+    if (u.includes("/workflows?")) return { status: 200, data: { workflows: [{ id: 7, path: ".github/workflows/ci.yml" }, { id: 8, path: ".github/workflows/x.yml" }] } };
+    throw nf();
+  };
+  const t = makeExtraTools({ gh, sleep: noSleep });
+  await assert.rejects(t.actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", workflow: "nope.yml" }),
+    /^Error: workflow "nope\.yml" not found in me\/r: give its file name \(e\.g\. ci\.yml\) or numeric id\. Workflows here: ci\.yml \(id 7\), x\.yml \(id 8\)\. Nothing deleted$/);
+  assert.ok(!calls.some((c) => c.startsWith("DELETE")));
+  await assert.rejects(t.actions_cleanup({ owner: "me", repo: "r", confirm: "me/r" }),
+    /^Error: GitHub API 404: Not Found: no Actions run list for me\/r \(repository not found.*nothing deleted$/);
+});
+
 test("actions_cleanup: confirm required, dry run by default deletes nothing", async () => {
   const gh = actionsRepo(12);
   const t = makeExtraTools({ gh, sleep: noSleep });
