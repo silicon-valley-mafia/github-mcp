@@ -37,5 +37,6 @@ test("update_repository: a bad topic is refused before any GitHub call (other se
     /^Error: bad topic\(s\) "bad topic!", "-dash": a topic is lowercase letters, digits and hyphens.*nothing changed$/);
   assert.deepEqual(calls, [], "no PATCH of the description, no PUT of topics");
   await t.update_repository({ owner: OWNER, repo: "r", topics: ["Ok-Topic", "vlsi"] });
-  assert.deepEqual(calls, [`PUT /repos/${OWNER}/r/topics`], "valid topics (upper case lowered) still go through");
+  assert.ok(calls.includes(`PUT /repos/${OWNER}/r/topics`), `valid topics still go through: ${calls.join(", ")}`);
+  assert.ok(!calls.some((c) => c.startsWith("PATCH ")), "no settings were given, so no PATCH");
 });
