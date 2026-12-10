@@ -27,6 +27,7 @@ with the value passed as `stdin_text` when calling `gh_run` directly:
 - No shell, no `-R/--repo` (the repository is always owner/repo), no org/user secrets, no URLs.
 - The permission class comes from the sub-command (`list`/`view` = read, `delete` = destructive, others = write).
 - Output is scrubbed of secrets.
+- A failed command (exit code other than 0 or 8) is an error reply (`isError: true`) with the same body plus `"failed": true`; exit 8 (`gh pr checks`: checks still pending) is not a failure.
 
 ## Related
 

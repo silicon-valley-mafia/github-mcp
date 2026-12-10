@@ -30,6 +30,8 @@ test("handler: refused: true -> isError true, body unchanged; plain no-ops stay 
   assert.equal(r.isError, false, "dry run is not a refusal");
   r = await handler({ written: false, note: "nothing to undo" })();
   assert.equal(r.isError, false);
+  r = await handler({ exit_code: 1, failed: true, stderr: "HTTP 404" })();
+  assert.equal(r.isError, true, "gh_run failed: true -> isError");
   r = await handler({ refused: "yes" })();
   assert.equal(r.isError, false, "only the boolean true counts");
 });

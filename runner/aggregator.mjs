@@ -1212,7 +1212,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         // name taken) answered isError: false, so a client that only checks the flag saw success. Tools mark such
         // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
         // are not refusals.
-        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && out.refused === true) };
+        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && (out.refused === true || out.failed === true)) };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
         if (out && Array.isArray(out.resource_links)) {
