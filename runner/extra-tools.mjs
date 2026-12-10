@@ -686,10 +686,17 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         ? { hint: `${skippedLarge} file(s) bigger than max_file_bytes (${maxFile} bytes) were NOT searched` +
             (matches.length ? "" : " - so 0 matches does not mean the text is absent") +
             "; pass a larger max_file_bytes (for example 60000000) to search them" } : {});
+      // Bug hunt 2026-12-10: "errorlog|errorLog" without regex:true was searched as that literal text -> a silent 0.
+      // Only when nothing matched: say the pattern looks like a regular expression and name the switch.
+      const regexHint = () => {
+        if (a.regex || matches.length) return {};
+        const m = /\||\.\*|\.\+|\\[dwsbDWSB]|^\^|\$$/.exec(String(a.pattern || ""));
+        return m ? { regex_hint: `pattern looks like a regular expression (it has "${m[0]}") but regex is false, so it was searched as plain text; pass regex: true` } : {};
+      };
       const result = (extra) => ({
         ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
         match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...prefixNote(),
-        ...largeHint(), ...extra, matches,
+        ...largeHint(), ...regexHint(), ...extra, matches,
       });
       // Big repository + a folder: read just that folder's files (big-repo.mjs) instead of the whole archive.
       if (prefix && info.bytes > BIG_REPO_BYTES) {

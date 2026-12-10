@@ -190,6 +190,23 @@ test("grep_repo: files skipped as too large are named in a hint, never a silent 
   assert.deepEqual([out.match_count, out.hint], [2, undefined], "no hint when nothing was skipped");
 });
 
+test("grep_repo: 0 matches for a regex-looking plain pattern -> regex_hint (bug hunt 2026-12-10)", async () => {
+  const tgz = tarball([["me-r-abc/a.js", "const errorLogOn = 1;\n"]]);
+  const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorlog|errorLog" });
+  assert.equal(out.match_count, 0);
+  assert.match(out.regex_hint, /has "\|"\) but regex is false.*pass regex: true$/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorlog|errorLog", regex: true });
+  assert.deepEqual([out.match_count, out.regex_hint], [1, undefined], "regex on: matches, no hint");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "^const" });
+  assert.match(out.regex_hint, /has "\^"/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "nothing here" });
+  assert.equal(out.regex_hint, undefined, "plain words: no hint");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorLogOn" });
+  assert.equal(out.regex_hint, undefined, "a match: no hint");
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");
