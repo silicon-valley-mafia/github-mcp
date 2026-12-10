@@ -7,6 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
+import { withTasks } from "./tasks.mjs";
 import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
