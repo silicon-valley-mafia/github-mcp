@@ -93,10 +93,16 @@ export function checkRepo(owner, repo) {
 // Write paths: no absolute paths, no "..", no empty segments, nothing under .git/; .github/workflows/ only when the
 // Worker said this connection may write workflows for this call (admin page -> workflows, runner/call-context.mjs).
 export function checkWritePath(p) {
-  if (typeof p !== "string" || !p || p.length > 1000) throw new Error("bad path");
-  if (p.startsWith("/") || p.includes("\\") || p.includes("\0")) throw new Error(`refused path "${p}"`);
+  // Bug hunt 2026-12-10: these said only `refused path "t/zz/"` - now the reason is given (prefixes unchanged).
+  if (typeof p !== "string" || !p) throw new Error("bad path: give a file path such as docs/a.md");
+  if (p.length > 1000) throw new Error(`bad path: ${p.length} characters, at most 1000`);
+  const why = p.startsWith("/") ? "must be relative: no leading /" : p.includes("\\") ? "use / between folders, not a backslash" : p.includes("\0") ? "contains a NUL character" : null;
+  if (why) throw new Error(`refused path "${p}" (${why})`);
   const parts = p.split("/");
-  if (parts.some((s) => s === "" || s === "." || s === "..")) throw new Error(`refused path "${p}"`);
+  if (parts.some((s) => s === "" || s === "." || s === "..")) {
+    const r = p.endsWith("/") ? "a file path can't end with /" : parts.includes("") ? "empty folder name (//)" : "\".\" and \"..\" are not allowed as path parts";
+    throw new Error(`refused path "${p}" (${r})`);
+  }
   const low = p.toLowerCase();
   if (low.startsWith(".git/") || low === ".git") throw new Error(`refused path "${p}" (.git is off limits)`);
   if (low.startsWith(".github/workflows/") && !workflowsAllowed()) throw new Error(`refused path "${p}" (${WORKFLOWS_OFF_TEXT})`);

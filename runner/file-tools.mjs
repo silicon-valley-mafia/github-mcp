@@ -13,10 +13,13 @@ const MAX_PADDED_FILE = 1024 * 1024;
 const MAX_PAD = 2 * 1024 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REF_BAD = /[\s~^:?*[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$|^-/;
+import { refWhy } from "./extra-tools.mjs";
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
 
 function checkBranch(b) {
-  if (typeof b !== "string" || !b || b.length > 250 || REF_BAD.test(b)) throw new Error("bad branch name");
+  if (typeof b !== "string" || !b) throw new Error("bad branch name: it is empty");
+  if (b.length > 250) throw new Error(`bad branch name: ${b.length} characters, at most 250`);
+  if (REF_BAD.test(b)) throw new Error(`bad branch name "${b.slice(0, 100)}": ${refWhy(b)}`);
   return b;
 }
 

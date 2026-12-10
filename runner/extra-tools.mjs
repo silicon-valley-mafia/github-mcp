@@ -27,8 +27,21 @@ function checkSha(s, what) {
   if (!SHA_RE.test(v)) throw new Error(`${what} must be a full 40-character sha (hexadecimal: 0-9, a-f)`);
   return v;
 }
-function checkBranch(b) {
-  if (typeof b !== "string" || !b || b.length > 250 || REF_BAD.test(b)) throw new Error("bad branch name");
+// Which git ref-name rule a name breaks (the refusal said only "bad branch name" - also for tags; bug hunt 2026-12-10).
+export function refWhy(b) {
+  if (/\s/.test(b)) return "no spaces";
+  if (/[~^:?*[\\]/.test(b)) return "none of ~ ^ : ? * [ or backslash";
+  if (b.includes("..")) return "no \"..\"";
+  if (b.includes("@{")) return "no \"@{\"";
+  if (/^\/|\/$|\/\//.test(b)) return "no leading, trailing or double /";
+  if (b.endsWith(".lock")) return "can't end with \".lock\"";
+  if (b.startsWith("-")) return "can't start with \"-\"";
+  return "git does not allow it";
+}
+function checkBranch(b, kind = "branch") {
+  if (typeof b !== "string" || !b) throw new Error(`bad ${kind} name: it is empty`);
+  if (b.length > 250) throw new Error(`bad ${kind} name: ${b.length} characters, at most 250`);
+  if (REF_BAD.test(b)) throw new Error(`bad ${kind} name "${b.slice(0, 100)}": ${refWhy(b)}`);
   return b;
 }
 function issueNumber(n, what = "issue_number") {
@@ -436,7 +449,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       let ref = String(a.ref || "");
       if (ref.startsWith("refs/")) ref = ref.slice(5);
       if (!/^(heads|tags)\//.test(ref)) ref = `heads/${ref}`;
-      checkBranch(ref.replace(/^(heads|tags)\//, ""));
+      checkBranch(ref.replace(/^(heads|tags)\//, ""), ref.startsWith("tags/") ? "tag" : "branch");
       const sha = checkSha(a.sha, "sha");
       // GitHub treats the all-zero sha as "delete this ref" (live 2026-12-05: the branch vanished while this tool
       // answered updated: true). Deleting goes through delete_branch, which never deletes the default branch.
@@ -589,7 +602,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // lowercase letters, digits and hyphens, start with a letter or digit, at most 50 characters. Checked BEFORE any
       // change. Upper case is lowered for you, as before.
       if (Array.isArray(a.topics)) {
-        const bad = a.topics.map((t) => String(t).toLowerCase()).filter((t) => !/^[a-z0-9][a-z0-9-]{0,49}$/.test(t));
+        // quoted as given (the message showed the lowered form, e.g. "bad topic!" for "Bad Topic!")
+        const bad = a.topics.filter((t) => !/^[a-z0-9][a-z0-9-]{0,49}$/.test(String(t).toLowerCase()));
         if (bad.length) throw new Error(`bad topic(s) ${bad.map((t) => JSON.stringify(t)).join(", ")}: a topic is lowercase letters, digits and hyphens, starts with a letter or digit, at most 50 characters; nothing changed`);
       }
       const changed = Object.keys(body);
