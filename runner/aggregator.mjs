@@ -172,9 +172,20 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
     return { status: res.status, data };
   };
 }
-function ghError(status, data) {
+// Bug hunt 2026-12-10: update_repository with a bad topic said only "GitHub API 422: Validation Failed" - GitHub's
+// errors[] (which field, why) was dropped. They are appended now, as is the JSON message of raw-mode replies
+// (read_blob's 404 showed the whole JSON body).
+export function ghErrorDetails(errors) {
+  if (!Array.isArray(errors) || !errors.length) return "";
+  const parts = errors.slice(0, 5).map((x) => (typeof x === "string" ? x
+    : x && (x.message || [x.resource, x.field, x.code].filter(Boolean).join(" ")))).filter(Boolean);
+  return parts.length ? ` (${parts.join("; ").slice(0, 300)})` : "";
+}
+export function ghError(status, data) {
+  if (typeof data === "string" && /^\s*\{/.test(data)) { try { data = JSON.parse(data); } catch {} }
   const msg = (data && (data.message || data)) || "";
-  const e = new Error(`GitHub API ${status}: ${String(msg).slice(0, 300)}`);
+  const extra = data && typeof data === "object" ? ghErrorDetails(data.errors) : "";
+  const e = new Error(`GitHub API ${status}: ${String(typeof msg === "string" ? msg : JSON.stringify(msg)).slice(0, 300)}${extra}`);
   e.status = status;
   return e;
 }

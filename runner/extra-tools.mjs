@@ -585,6 +585,13 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       for (const k of keys) if (a[k] !== undefined && a[k] !== null) body[k] = a[k];
       if (body.name !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(body.name)) throw new Error("bad new name");
       if (body.default_branch !== undefined) checkBranch(body.default_branch);
+      // GitHub's topic rule (else a bare "422 Validation Failed", and after the other settings were already saved):
+      // lowercase letters, digits and hyphens, start with a letter or digit, at most 50 characters. Checked BEFORE any
+      // change. Upper case is lowered for you, as before.
+      if (Array.isArray(a.topics)) {
+        const bad = a.topics.map((t) => String(t).toLowerCase()).filter((t) => !/^[a-z0-9][a-z0-9-]{0,49}$/.test(t));
+        if (bad.length) throw new Error(`bad topic(s) ${bad.map((t) => JSON.stringify(t)).join(", ")}: a topic is lowercase letters, digits and hyphens, starts with a letter or digit, at most 50 characters; nothing changed`);
+      }
       const changed = Object.keys(body);
       let info = null;
       if (changed.length) info = (await gh("PATCH", `/repos/${a.owner}/${a.repo}`, body)).data;
