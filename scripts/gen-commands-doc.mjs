@@ -37,7 +37,7 @@ export const GROUPS = [
   ["Security (code scanning, Dependabot, secrets, advisories)", /scanning|dependabot|advisor|secret|vulnerab|code_quality/],
   ["Notifications", /notification/],
   ["Pull requests and reviews", /pull_request|review/],
-  ["Issues, labels, milestones", /issue|label|milestone/],
+  ["Issues, labels, milestones", /issue|label|milestone|duplicate/],
   ["Copilot, Spaces and automations", /copilot|automation|space/],
   ["Files and content", /file|blob|binary|upload|folder|patch_text|append_text|commit_files|copy_path|concat_parts|grep_repo|list_files|repo_overview|push_files|tree|undo_commit/],
   ["Branches, refs, commits and tags", /branch|_ref$|commit|_tag|tags$/],
