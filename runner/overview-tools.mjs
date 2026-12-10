@@ -9,7 +9,7 @@ import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 
 export const OV_LIMITS = { readmeDefault: 1500, readmeMax: 8000, depthDefault: 1, depthMax: 3, entriesDefault: 100, entriesMax: 300, extTop: 15, keyMax: 60,
-  docsMax: 300, docTitlesDefault: 10, docTitlesMax: 30, docTitleBytes: 200000 };
+  docsDefault: 60, docsMax: 300, docTitlesDefault: 10, docTitlesMax: 30, docTitleBytes: 200000 };
 const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d; };
 const short = (e) => String((e && e.message) || e).slice(0, 200);
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
@@ -50,6 +50,7 @@ export const OV_TOOLS = [
         readme_chars: { type: "integer", description: "README characters returned (0-8000, default 1500; 0 = none)" },
         docs: { type: "boolean", description: "true adds `docs`: every documentation file (Markdown / reStructuredText / AsciiDoc in docs/, doc/, documentation/, wiki/, guides/, top-level *.md, llms.txt) with its size - from the same tree, no extra calls" },
         doc_titles: { type: "integer", description: "With docs: read the first N listed files for their title (first heading or front-matter title; 0-30, default 10; one call each)" },
+        docs_max: { type: "integer", description: "With docs: most files listed (1-300, default 60; top level and shallow folders first, the reply says how many were left out)" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,
@@ -99,8 +100,9 @@ export function docFiles(tree) {
   const list = tree.filter((e) => e.type === "blob" && (
     (DOC_EXT.test(e.path) && (DOC_DIR.test(e.path) || !e.path.includes("/"))) || /^llms(-full)?\.txt$/i.test(e.path)))
     .map((e) => ({ path: e.path, bytes: e.size || 0 }));
-  const top = (p) => (p.includes("/") ? 1 : 0);
-  return list.sort((a, b) => top(a.path) - top(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Shallow first (top level, then docs/*.md, then docs/x/*.md ...): the guides before the deep reference pages.
+  const depth = (p) => p.split("/").length;
+  return list.sort((a, b) => depth(a.path) - depth(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 const cleanTitle = (s) => String(s).trim().replace(/^["']|["']$/g, "").replace(/\s+/g, " ").slice(0, 120) || null;
 // Title of a doc: front-matter `title:`, else the first Markdown / AsciiDoc heading or underlined (Setext / RST) line
@@ -179,6 +181,8 @@ export function makeOverviewTools({ gh }) {
         const readmeChars = numArg(a.readme_chars, "readme_chars", 0, OV_LIMITS.readmeMax, OV_LIMITS.readmeDefault);
         if (a.docs !== undefined && typeof a.docs !== "boolean") throw new Error("docs must be true or false");
         if (a.doc_titles !== undefined && a.docs !== true) throw new Error("doc_titles works with docs: true; nothing read");
+        if (a.docs_max !== undefined && a.docs !== true) throw new Error("docs_max works with docs: true; nothing read");
+        const docsMax = numArg(a.docs_max, "docs_max", 1, OV_LIMITS.docsMax, OV_LIMITS.docsDefault);
         const docTitles = numArg(a.doc_titles, "doc_titles", 0, OV_LIMITS.docTitlesMax, OV_LIMITS.docTitlesDefault);
         calls++;
         const base = `/repos/${a.owner}/${a.repo}`;
@@ -232,7 +236,7 @@ export function makeOverviewTools({ gh }) {
           out.key_files = keyFiles(entries);
           if (a.docs === true) {
             const list = docFiles(entries);
-            const shown = list.slice(0, OV_LIMITS.docsMax);
+            const shown = list.slice(0, docsMax);
             const toRead = shown.filter((d) => d.bytes <= OV_LIMITS.docTitleBytes).slice(0, docTitles);
             await Promise.all(toRead.map(async (d) => {
               try {

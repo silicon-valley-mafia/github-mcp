@@ -34,11 +34,25 @@ function fake() {
 }
 const docReads = (calls) => calls.filter((c) => c.opts.raw && /\/contents\//.test(c.url) && !/package\.json/.test(c.url));
 
-test("docFiles: doc folders + top-level docs + llms.txt; top level first; no code, images or nested READMEs", () => {
+test("docFiles: doc folders + top-level docs + llms.txt; shallow first; no code, images or nested READMEs", () => {
   assert.deepEqual(docFiles(TREE).map((d) => d.path), [
     "CHANGELOG.md", "README.md", "llms.txt",
-    "doc/x.adoc", "docs/api/ref.rst", "docs/big.md", "docs/guide.md", "guides/start.mdx", "wiki/Home.md",
+    "doc/x.adoc", "docs/big.md", "docs/guide.md", "guides/start.mdx", "wiki/Home.md",
+    "docs/api/ref.rst",
   ]);
+});
+
+test("repo_overview docs_max: list capped, the rest counted; only listed files are read", async () => {
+  const f = fake();
+  const out = await f.t({ owner: "me", repo: "r", docs: true, docs_max: 4, readme_chars: 0 });
+  assert.equal(out.docs.files, 9);
+  assert.equal(out.docs.entries.length, 4);
+  assert.equal(out.docs.entries_truncated, 5);
+  assert.equal(docReads(f.calls).length, 4);
+  const d = fake();
+  const def = await d.t({ owner: "me", repo: "r", docs: true });
+  assert.equal(def.docs.entries.length, 9, "default 60 shows all 9");
+  assert.equal(def.docs.entries_truncated, undefined);
 });
 
 test("docTitle: ATX, front matter, Setext / RST, AsciiDoc, none", () => {
@@ -89,6 +103,8 @@ test("repo_overview docs: bad arguments refused before any GitHub call", async (
     [{ docs: "yes" }, /^Error: docs must be true or false/],
     [{ doc_titles: 3 }, /^Error: doc_titles works with docs: true/],
     [{ docs: true, doc_titles: -1 }, /doc_titles/],
+    [{ docs_max: 5 }, /^Error: docs_max works with docs: true/],
+    [{ docs: true, docs_max: 0 }, /docs_max/],
   ]) {
     const f = fake();
     await assert.rejects(f.t({ owner: "me", repo: "r", ...args }), re);
