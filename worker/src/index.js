@@ -383,7 +383,9 @@ const INSTRUCTIONS =
   "expectedHeadSha. (2) Risky writes: dry_run: true first, then repeat with the returned plan; pass an " +
   "idempotency_key so a retry after a timeout never writes twice. (3) Reading: read_file_any_size lines + numbered " +
   "before a lines edit; grep_repo searches private repos too; list replies page with next_offset / next_page - " +
-  "keep calling until it is null. (4) server_info tells which runner commit is answering.";
+  "keep calling until it is null. (4) server_info tells which runner commit is answering. (5) Fallback: if an official tool fails " +
+  "(or GitHub's hosted MCP is down), the same action is one github {api:{method, path, body}} or {gh:{args}} call; " +
+  "tools whose description starts with \"Same as github_api\" are thin shortcuts - prefer the api call.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;

@@ -37,6 +37,7 @@ export const ISSUE_TOOLS = [
   {
     name: "milestones",
     description:
+      "Same as github_api /repos/{owner}/{repo}/milestones; prefer that. " +
       "Milestones of one repository. action: list (state open|closed|all, sort due_on|completeness, direction), " +
       "create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen " +
       "(number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date " +
@@ -88,6 +89,7 @@ export const ISSUE_TOOLS = [
   {
     name: "create_repository_from_template",
     description:
+      "Same as github_api POST /repos/{template_owner}/{template_repo}/generate; prefer that. " +
       "Create a new repository from a template repository (GitHub's \"Use this template\"): template_owner / " +
       "template_repo must be marked as a template and readable by the token; owner (default: the template owner) " +
       "must be allowed for this server. private defaults to true. include_all_branches copies every branch (default: " +

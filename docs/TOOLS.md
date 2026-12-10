@@ -174,7 +174,7 @@ Copy, move or rename files on the server without sending their bytes: inside one
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** write
 
-Create a new repository from a template repository (GitHub's "Use this template"): template_owner / template_repo must be marked as a template and readable by the token; owner (default: the template owner) must be allowed for this server. private defaults to true. include_all_branches copies every branch (default: only the default branch). GitHub fills the new repository a few seconds after this returns. Reply: full_name, url, private, default_branch, template.
+Same as github_api POST /repos/{template_owner}/{template_repo}/generate; prefer that. Create a new repository from a template repository (GitHub's "Use this template"): template_owner / template_repo must be marked as a template and readable by the token; owner (default: the template owner) must be allowed for this server. private defaults to true. include_all_branches copies every branch (default: only the default branch). GitHub fills the new repository a few seconds after this returns. Reply: full_name, url, private, default_branch, template.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -414,7 +414,7 @@ Search the text of every file in a repository at a ref, private repositories inc
 - **How to call:** listed directly by default (setting `LISTED_TOOLS`)
 - **Permission class:** write
 
-Read and write "blocked by" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo with blocking_owner / blocking_repo). Lean output (number, title, state).
+Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. Read and write "blocked by" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo with blocking_owner / blocking_repo). Lean output (number, title, state).
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -449,7 +449,7 @@ List files under a folder with size, git blob sha, type and an over-1-MiB flag (
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** depends on the arguments (judged per call)
 
-Milestones of one repository. action: list (state open\|closed\|all, sort due_on\|completeness, direction), create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen (number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date (2026-12-31, kept as that day) or a time; null/"" in update clears it. Replies are compact: number, title, state, due_on, open/closed issues, % done, dates, url. To put an issue in a milestone use issue_write with milestone: <number>.
+Same as github_api /repos/{owner}/{repo}/milestones; prefer that. Milestones of one repository. action: list (state open\|closed\|all, sort due_on\|completeness, direction), create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen (number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date (2026-12-31, kept as that day) or a time; null/"" in update clears it. Replies are compact: number, title, state, due_on, open/closed issues, % done, dates, url. To put an issue in a milestone use issue_write with milestone: <number>.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -694,7 +694,7 @@ Move a branch or tag to a commit (create it with create_if_missing). Fast-forwar
 - **How to call:** listed directly by default (setting `LISTED_TOOLS`)
 - **Permission class:** write
 
-Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs Administration write.
+Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs Administration write.
 
 | argument | type | required | meaning |
 |---|---|---|---|

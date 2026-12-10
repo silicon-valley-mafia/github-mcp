@@ -12,7 +12,7 @@
 
 ## What it does
 
-Read and write "blocked by" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo with blocking_owner / blocking_repo). Lean output (number, title, state).
+Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. Read and write "blocked by" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo with blocking_owner / blocking_repo). Lean output (number, title, state).
 
 ## Arguments
 

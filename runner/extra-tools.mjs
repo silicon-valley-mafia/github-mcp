@@ -216,6 +216,7 @@ export const EXTRA_TOOLS = [
   {
     name: "update_repository",
     description:
+      "Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. " +
       "Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, " +
       "projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs " +
       "Administration write.",
@@ -235,6 +236,7 @@ export const EXTRA_TOOLS = [
   {
     name: "issue_dependencies",
     description:
+      "Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. " +
       "Read and write \"blocked by\" links between issues. action: list_blocked_by, list_blocking, add_blocked_by, " +
       "remove_blocked_by. For add/remove, blocking_issue_number is the issue that blocks issue_number (another repo " +
       "with blocking_owner / blocking_repo). Lean output (number, title, state).",
