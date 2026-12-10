@@ -253,11 +253,12 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     }
     if (refused === 2) throw new Error(`this token can read neither the check runs nor the commit statuses of ${a.owner}/${a.repo}: give it "Checks: read" and "Commit statuses: read"`);
     let checks = normalise(runs, st.statuses || []);
+    const reported = checks.length;
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
     // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test");
     // an entry with * is an explicit wildcard ("*macos*").
     if (ignore.length) checks = checks.filter((c) => !ignoreMatch(ignore, String(c.name || "").toLowerCase()));
-    return { checks, warnings };
+    return { checks, warnings, dropped: reported - checks.length };
   }
 
   async function failureLogs(a, failed, logLines, maxJobs) {
@@ -326,12 +327,15 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const target = await resolve(a);
         const t0 = now();
         const deadline = t0 + timeout * 1000;
-        let polls = 0, checks, v, warnings;
+        let polls = 0, checks, v, warnings, dropped = 0;
         for (;;) {
-          ({ checks, warnings } = await look(a, target.sha, names, ignore));
+          ({ checks, warnings, dropped = 0 } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
-          const done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
+          // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
+          // polling. When names / ignore leave out every reported check there is nothing to wait for: stop and say so.
+          const allFiltered = v.state === "no_checks" && dropped > 0;
+          const done = allFiltered || v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
           const left = deadline - now();
           if (done || left <= 0) break;
           const nap = Math.min(poll * 1000, left);
@@ -350,6 +354,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           checks: checks.slice(0, CI_LIMITS.checksMax).map(({ started_at, completed_at, ...c }) => c),
           ...(checks.length > CI_LIMITS.checksMax ? { checks_truncated: checks.length - CI_LIMITS.checksMax } : {}),
           ...(warnings.length ? { warnings } : {}),
+          ...(dropped ? { filtered_out: dropped } : {}),
+          ...(v.state === "no_checks" && dropped
+            ? { filter_note: `all ${dropped} check(s) reported for this commit were left out by names / ignore - nothing left to wait for; widen or drop the filter` } : {}),
         };
         if (Object.keys(adjusted).length) {
           res.adjusted = adjusted;
@@ -360,7 +367,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
           res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result.";
         }
-        if (!finished) {
+        if (!finished && !(v.state === "no_checks" && dropped)) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
           for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
