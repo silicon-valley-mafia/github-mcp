@@ -4,7 +4,7 @@
 // Safety: argv only (never a shell); the command table, option rules and effect come from parseGhCall in
 // worker/src/profiles.js (the Worker judges permissions with the same function). The repository is fixed by GH_REPO;
 // -R / --repo / --hostname / --web, org- and user-level secrets / variables, URLs and other repositories are refused.
-// Each call runs in a new empty temp folder (no git repo, no gh config, no aliases, no extensions); "files" are
+// Each call runs in a new empty temp folder (no gh config, no aliases, no extensions; git sees only an origin remote); "files" are
 // written there first (relative names only) and the folder is deleted afterwards. Secret values only travel in
 // stdin_text, never in args; the token and stdin_text are scrubbed from the output. Owner must be in ALLOWED_OWNERS.
 // Limits: 100 s per command, files <= 100 MB in total, output capped.
@@ -61,6 +61,18 @@ export function spawnGh(args, { cwd, env, timeoutMs, input }) {
   });
 }
 
+// Bug hunt 2026-12-10: `gh repo view` (no argument) failed with "not a git repository" - gh honours GH_REPO only on
+// commands that have --repo; the others look for a git remote in the working folder. Each call now gets a minimal
+// git directory (outside the files folder, via GIT_DIR / GIT_WORK_TREE) whose origin is github.com/owner/repo.
+// Written by hand (HEAD, config, objects/, refs/) - no git process needed, nothing fetched.
+export function writeOriginGitDir(gitDir, owner, repo) {
+  for (const d of ["objects", "refs/heads", "refs/tags"]) fs.mkdirSync(path.join(gitDir, d), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n", { mode: 0o600 });
+  fs.writeFileSync(path.join(gitDir, "config"),
+    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n" +
+    `[remote "origin"]\n\turl = https://github.com/${owner}/${repo}.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`, { mode: 0o600 });
+}
+
 export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000,
   tokenFor = null, sourceOf = null } = {}) {
   // #131 tokenFor(owner, repo, write) -> an extra account's token for this repository, or null (main token).
@@ -94,6 +106,8 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
     try {
       const work = path.join(dir, "work"), home = path.join(dir, "home");
       fs.mkdirSync(work, { mode: 0o700 }); fs.mkdirSync(home, { mode: 0o700 });
+      const gitDir = path.join(dir, "git");
+      writeOriginGitDir(gitDir, call.owner, call.repo);
       for (const [name, b] of bufs) {
         const p = path.join(work, name);
         fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -109,6 +123,7 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
         GH_CONFIG_DIR: path.join(home, "gh"), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1",
         GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "cat", PAGER: "cat", NO_COLOR: "1",
         CLICOLOR: "0", BROWSER: "false", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_DIR: gitDir, GIT_WORK_TREE: work,
       };
       stats.calls++;
       const r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
