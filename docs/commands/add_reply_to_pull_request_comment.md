@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-08 |
+| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-10 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write |
 | GitHub's hints | writes |
@@ -60,4 +60,4 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Related
 
-[`add_comment_to_pending_review`](add_comment_to_pending_review.md), [`create_pull_request`](create_pull_request.md), [`list_pull_requests`](list_pull_requests.md), [`merge_pull_request`](merge_pull_request.md), [`pull_request_read`](pull_request_read.md), [`pull_request_review_write`](pull_request_review_write.md), [`read_pull_requests`](read_pull_requests.md), [`request_copilot_review`](request_copilot_review.md), [`update_pull_request`](update_pull_request.md), [`update_pull_request_branch`](update_pull_request_branch.md)
+[`add_comment_to_pending_review`](add_comment_to_pending_review.md), [`create_pull_request`](create_pull_request.md), [`list_pull_requests`](list_pull_requests.md), [`merge_pull_request`](merge_pull_request.md), [`pull_request_artifact_read`](pull_request_artifact_read.md), [`pull_request_artifact_write`](pull_request_artifact_write.md), [`pull_request_read`](pull_request_read.md), [`pull_request_review_write`](pull_request_review_write.md), [`read_pull_requests`](read_pull_requests.md), [`request_copilot_review`](request_copilot_review.md), [`update_pull_request`](update_pull_request.md), [`update_pull_request_branch`](update_pull_request_branch.md)

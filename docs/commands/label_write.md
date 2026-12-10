@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-08 |
+| Source | official GitHub MCP server - github-mcp-server 2.3.0 (toolsets: all) + GitHub's hosted MCP server (hosted-only tools), as served through this server; snapshot 2026-12-10 |
 | How to call | through `github` {tool, arguments} |
 | Permission class | write |
 | GitHub's hints | writes, may delete or overwrite |
@@ -70,4 +70,4 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Related
 
-[`add_issue_comment`](add_issue_comment.md), [`assign_copilot_to_issue`](assign_copilot_to_issue.md), [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md), [`get_label`](get_label.md), [`issue_dependencies`](issue_dependencies.md), [`issue_read`](issue_read.md), [`issue_write`](issue_write.md), [`list_issue_fields`](list_issue_fields.md), [`list_issue_types`](list_issue_types.md), [`list_issues`](list_issues.md), [`list_label`](list_label.md), [`milestones`](milestones.md)
+[`add_issue_comment`](add_issue_comment.md), [`assign_copilot_to_issue`](assign_copilot_to_issue.md), [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md), [`find_duplicate`](find_duplicate.md), [`get_label`](get_label.md), [`issue_artifact_read`](issue_artifact_read.md), [`issue_artifact_write`](issue_artifact_write.md), [`issue_dependencies`](issue_dependencies.md), [`issue_read`](issue_read.md), [`issue_write`](issue_write.md), [`list_issue_fields`](list_issue_fields.md), [`list_issue_types`](list_issue_types.md)

@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **164** = 4 answered by the Worker, 42 of this server's runner (0.58.0) and 118 official GitHub MCP tools (snapshot 2026-12-08). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **170** = 4 answered by the Worker, 42 of this server's runner (0.58.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -34,10 +34,10 @@ Unknown argument names are refused on every command, so a typo never runs silent
 - [Releases](#releases) (4)
 - [Security (code scanning, Dependabot, secrets, advisories)](#security-code-scanning-dependabot-secrets-advisories) (16)
 - [Notifications](#notifications) (6)
-- [Pull requests and reviews](#pull-requests-and-reviews) (11)
-- [Issues, labels, milestones](#issues-labels-milestones) (17)
+- [Pull requests and reviews](#pull-requests-and-reviews) (13)
+- [Issues, labels, milestones](#issues-labels-milestones) (20)
 - [Copilot, Spaces and automations](#copilot-spaces-and-automations) (20)
-- [Files and content](#files-and-content) (21)
+- [Files and content](#files-and-content) (22)
 - [Branches, refs, commits and tags](#branches-refs-commits-and-tags) (8)
 - [GitHub Actions and checks](#github-actions-and-checks) (6)
 - [Repositories and settings](#repositories-and-settings) (13)
@@ -137,6 +137,8 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`create_pull_request`](create_pull_request.md) | Create a new pull request in a GitHub repository. | write | official |
 | [`list_pull_requests`](list_pull_requests.md) | List pull requests in a GitHub repository. | read | official |
 | [`merge_pull_request`](merge_pull_request.md) | Merge a pull request in a GitHub repository. | destructive | official |
+| [`pull_request_artifact_read`](pull_request_artifact_read.md) | List GitHub pull request artifact versions including their bodies. | write | official |
+| [`pull_request_artifact_write`](pull_request_artifact_write.md) | Upsert or delete a GitHub pull request artifact using exactly one of name (the exact original name) or name_key (the lossless key returned by reads or writes),  | write | official |
 | [`pull_request_read`](pull_request_read.md) | Get information on a specific pull request in GitHub repository. | read | official |
 | [`pull_request_review_write`](pull_request_review_write.md) | Create and/or submit, delete review of a pull request. | write | official |
 | [`read_pull_requests`](read_pull_requests.md) | Read several pull requests of one repository in ONE call (up to 30). | read | this server |
@@ -151,7 +153,10 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`add_issue_comment`](add_issue_comment.md) | Add a comment and/or reaction to a specific issue or issue comment in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue`](assign_copilot_to_issue.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
+| [`find_duplicate`](find_duplicate.md) | Find likely duplicate issues for an existing issue in a GitHub repository. | write | official |
 | [`get_label`](get_label.md) | Get a specific label from a repository. | read | official |
+| [`issue_artifact_read`](issue_artifact_read.md) | List or get GitHub issue artifacts including their bodies. | write | official |
+| [`issue_artifact_write`](issue_artifact_write.md) | Create, update, or delete a GitHub issue artifact. | write | official |
 | [`issue_dependencies`](issue_dependencies.md) | Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. | write | this server |
 | [`issue_read`](issue_read.md) | Get information about a specific issue in a GitHub repository. | read | official |
 | [`issue_write`](issue_write.md) | Create a new or update an existing issue in a GitHub repository. | write | official |
@@ -203,6 +208,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`delete_file`](delete_file.md) | Delete a file from a GitHub repository | destructive | official |
 | [`delete_upload`](delete_upload.md) | Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). | write | this server |
 | [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read | this server |
+| [`get_file_blame`](get_file_blame.md) | Get git blame information for a file, showing the commit that last modified each line. | read | official |
 | [`get_file_contents`](get_file_contents.md) | Get the contents of a file or directory from a GitHub repository | read | official |
 | [`get_repository_tree`](get_repository_tree.md) | Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA | read | official |
 | [`grep_repo`](grep_repo.md) | Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). | read | this server |
