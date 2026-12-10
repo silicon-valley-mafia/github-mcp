@@ -113,6 +113,34 @@ try {
     }
   }
 
+  // F1 (Worker 0.37.0, runner caps "tasks"): a long read from a client with the Tasks extension becomes a task; poll it.
+  {
+    const TX = "io.modelcontextprotocol/tasks";
+    check("tasks: discover advertises the extension", !!(d && d.capabilities && d.capabilities.extensions && d.capabilities.extensions[TX]), d && JSON.stringify(d.capabilities));
+    const [to, tr] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
+    const tmeta = { ...META, "io.modelcontextprotocol/clientCapabilities": { extensions: { [TX]: {} } } };
+    const tpost = (method, params, nm) => post(method, { ...params, _meta: tmeta }, { "mcp-protocol-version": V, "mcp-method": method, "mcp-name": nm });
+    r = await tpost("tools/call", { name: "grep_repo", arguments: { owner: to, repo: tr, pattern: "io.modelcontextprotocol/tasks", path_prefix: "worker/src", max_matches: 3 } }, "grep_repo");
+    const ct = r.body && r.body.result;
+    if (ct && ct.resultType === "complete") warn("tasks: answered directly (runner without caps tasks yet? hand over and re-run)", String(ct.content && ct.content[0] && ct.content[0].text).slice(0, 80));
+    else {
+      check("tasks: tools/call -> resultType task (working)", r.status === 200 && !!(ct && ct.resultType === "task" && /^[0-9a-f-]{36}$/.test(ct.taskId) && ct.status === "working"),
+        `status ${r.status}, ${JSON.stringify(ct || (r.body && r.body.error)).slice(0, 120)}`);
+      let g = null;
+      for (let i = 0; ct && ct.taskId && i < 40; i++) {
+        await new Promise((s) => setTimeout(s, Math.max(1000, Math.min(5000, ct.pollIntervalMs || 3000))));
+        r = await tpost("tasks/get", { taskId: ct.taskId }, ct.taskId);
+        g = r.body && r.body.result;
+        if (!g || g.status !== "working") break;
+      }
+      const gt = g && g.result && g.result.content && g.result.content[0] && g.result.content[0].text;
+      check("tasks: tasks/get -> completed with the grep result", !!(g && g.resultType === "complete" && g.status === "completed" && /tasks\.js/.test(String(gt))),
+        `status ${g && g.status}, ${String(gt || JSON.stringify(g && g.error)).slice(0, 100)}`);
+      r = await tpost("tasks/get", { taskId: "00000000-0000-4000-8000-000000000000" }, "00000000-0000-4000-8000-000000000000");
+      check("tasks: unknown task id -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), `status ${r.status}`);
+    }
+  }
+
   // prompts (Worker 0.12.0, #83 P2): served by the Worker alone; discover + initialize advertise them.
   check("prompts: discover advertises prompts", !!(d && d.capabilities && d.capabilities.prompts), d && JSON.stringify(d.capabilities));
   r = await modern("prompts/list");
