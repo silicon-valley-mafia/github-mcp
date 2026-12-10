@@ -6,7 +6,7 @@
 //                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
 // Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
 // the write-path rules (.github/workflows/ and .git are refused).
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, checkMessage, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_PADDED_FILE = 1024 * 1024;
@@ -131,6 +131,7 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
   return {
     async copy_path(a) {
       checkRepo(a.owner, a.repo);
+      checkMessage(a.message);
       const branch = checkBranch(a.branch);
       if (!Array.isArray(a.items) || !a.items.length || a.items.length > 100) throw new Error("items must have 1 to 100 entries");
       const cross = !!(a.source_owner || a.source_repo);
