@@ -572,6 +572,11 @@ test("official write guard: push_files writing a file and a folder with one name
   assert.equal(calls.length, 0, "decided from the arguments alone");
   assert.equal(A.fileFolderClash(["a/b/c.txt", "a"]), "a is written as a file and is also the folder of a/b/c.txt in the same call; a path can't be both; nothing written");
   assert.equal(A.fileFolderClash(["a/b.txt", "a/c.txt", "ab"]), null, "a shared prefix is not a folder");
+  // live 2026-12-10: the same path twice committed only the second content, silently
+  assert.equal(await guard("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "t/dup.txt", content: "first" }, { path: "/t/dup.txt", content: "second" }] }),
+    "t/dup.txt is given twice; give each path once; nothing written");
+  assert.equal(stats.refused, 2);
+  assert.equal(calls.length, 0);
 });
 
 test("official write guard: other tools and failed lookups are never refused", async () => {

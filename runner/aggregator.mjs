@@ -307,7 +307,14 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
     const paths = [...new Set(raw.filter((p) => typeof p === "string").map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean))];
     if (!paths.length) return null;
     stats.checked++;
-    const clash = name === "push_files" ? fileFolderClash(paths) : null;
+    // live 2026-12-10: push_files with t/dup.txt twice committed only the LAST content, silently (commit_files refuses
+    // this as "given twice"). Same wording here.
+    let twice = null;
+    if (name === "push_files") {
+      const norm = raw.filter((p) => typeof p === "string").map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean);
+      twice = norm.find((p, i) => norm.indexOf(p) !== i) || null;
+    }
+    const clash = twice ? `${twice} is given twice; give each path once; nothing written` : name === "push_files" ? fileFolderClash(paths) : null;
     if (clash) {
       stats.refused++;
       stats.last = { tool: name, at: new Date().toISOString() };
