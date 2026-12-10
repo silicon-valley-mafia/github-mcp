@@ -4,6 +4,7 @@
 // the Worker's own Origin header).
 // Env: WORKER_URL, MCP_KEY. Writes e2e/protocol-result.md; exits 1 on any FAIL.
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const base = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const key = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16)[0];
@@ -147,6 +148,28 @@ try {
       r = await tpost("tasks/get", { taskId: "00000000-0000-4000-8000-000000000000" }, "00000000-0000-4000-8000-000000000000");
       check("tasks: unknown task id -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), `status ${r.status}`);
     }
+  }
+
+  // F4 (Worker 0.41.0): skills extension - discover declares it; every listed SKILL.md read back matches its digest + size.
+  {
+    const sk = d && d.capabilities && d.capabilities.extensions && d.capabilities.extensions["io.modelcontextprotocol/skills"];
+    check("skills: discover declares io.modelcontextprotocol/skills", !!sk, JSON.stringify(sk));
+    const sl = await modern("skills/list");
+    const slr = sl.body && sl.body.result;
+    const sks = slr && slr.skills;
+    check("skills: skills/list returns complete, cacheable entries", Array.isArray(sks) && sks.length >= 4 && slr.resultType === "complete" && Number.isInteger(slr.ttlMs) && !!slr.cacheScope,
+      `${sks && sks.length} skills: ${sks ? sks.map((s) => s.frontmatter && s.frontmatter.name).join(", ") : JSON.stringify(sl.body).slice(0, 120)}`);
+    let verified = 0;
+    for (const s of sks || []) {
+      const rr = await modern("resources/read", { uri: s.uri }, s.uri);
+      const c = rr.body && rr.body.result && rr.body.result.contents && rr.body.result.contents[0];
+      if (!c || typeof c.text !== "string" || !Array.isArray(s.resources) || !s.resources[0]) continue;
+      const b = Buffer.from(c.text, "utf8");
+      if ("sha256:" + createHash("sha256").update(b).digest("hex") === s.resources[0].digest && b.length === s.resources[0].size) verified++;
+    }
+    check("skills: every SKILL.md read back matches its digest and size", !!sks && sks.length > 0 && verified === sks.length, `${verified}/${sks && sks.length}`);
+    const g = await modern("skills/get", { uri: "skill://github-mcp/no-such-skill/SKILL.md" });
+    check("skills: skills/get of an unknown uri -> -32602", !!(g.body && g.body.error && g.body.error.code === -32602), JSON.stringify(g.body && g.body.error).slice(0, 120));
   }
 
   // F3 (Worker 0.39.0, runner caps "files"): files extension. Nothing is committed: the upload is stored on the runner
