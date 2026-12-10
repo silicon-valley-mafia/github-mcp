@@ -128,16 +128,29 @@ log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
 export GITHUB_TOOLSETS="${GMS_TOOLSETS:-all}"
 gms_up() { for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
 # #83 item 33: also ifc_labels (result._meta.ifc integrity/confidentiality labels) unless IFC_LABELS=off.
-GMS_FEATURES="mcp_apps_disable_form_deferral"
-[ "$(printf '%s' "${IFC_LABELS:-}" | tr '[:upper:]' '[:lower:]')" = "off" ] || GMS_FEATURES="$GMS_FEATURES,ifc_labels"
-./bin/github-mcp-server http --features "$GMS_FEATURES" > gms.log 2>&1 &
-GMS_PID=$!
-sleep 2
-if ! kill -0 "$GMS_PID" 2>/dev/null || ! gms_up; then
-  log "official server did not start with the features flag; retrying without it"
+GMS_BASE_FEATURES="mcp_apps_disable_form_deferral"
+[ "$(printf '%s' "${IFC_LABELS:-}" | tr '[:upper:]' '[:lower:]')" = "off" ] || GMS_BASE_FEATURES="$GMS_BASE_FEATURES,ifc_labels"
+# F8: optional official tools (off by default in the binary) - same default list as extraFeatures() in aggregator.mjs.
+GMS_EXTRA="$(printf '%s' "${GMS_EXTRA_FEATURES-issue_artifacts,pull_request_artifacts,file_blame,duplicate_detection}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_,')"
+GMS_FEATURES="$GMS_BASE_FEATURES"
+case "$GMS_EXTRA" in ""|none) ;; *) GMS_FEATURES="$GMS_BASE_FEATURES,$GMS_EXTRA" ;; esac
+start_gms() { # $1 = features ("" = none); 0 when the server answers
+  if [ -n "$1" ]; then ./bin/github-mcp-server http --features "$1" > gms.log 2>&1 &
+  else ./bin/github-mcp-server http > gms.log 2>&1 &
+  fi
+  GMS_PID=$!
+  sleep 2
+  kill -0 "$GMS_PID" 2>/dev/null && gms_up && return 0
   kill "$GMS_PID" 2>/dev/null
-  ./bin/github-mcp-server http > gms.log 2>&1 &
-  gms_up || { tail -c 400 gms.log; die "official server did not start"; }
+  return 1
+}
+# Fall back step by step: all features -> base features only (writes still run directly) -> none.
+if start_gms "$GMS_FEATURES"; then log "official server features: $GMS_FEATURES"
+elif [ "$GMS_FEATURES" != "$GMS_BASE_FEATURES" ] && { log "official server did not start with features $GMS_FEATURES; retrying with $GMS_BASE_FEATURES"; start_gms "$GMS_BASE_FEATURES"; }; then
+  log "official server features: $GMS_BASE_FEATURES (optional ones refused)"
+else
+  log "official server did not start with the features flag; retrying without it"
+  start_gms "" || { tail -c 400 gms.log; die "official server did not start"; }
 fi
 log "official server toolsets: $GITHUB_TOOLSETS"
 # supervise.mjs runs server.mjs and starts it again at once after a planned memory restart (#79 part 6).
