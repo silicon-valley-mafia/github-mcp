@@ -200,9 +200,9 @@ export function ghErrorDetails(errors) {
 }
 // F7 (token-aware errors): GitHub tells which permission an endpoint needs - x-accepted-github-permissions for GitHub
 // Apps / fine-grained PATs ("contents=write; administration=write": each ; is an alternative set) and
-// x-accepted-oauth-scopes (+ x-oauth-scopes = what the token has) for classic PATs. A 403 or 404 that carries them
-// gets one plain sentence naming the permission, so the owner knows what to add instead of guessing. 404 is worded
-// as "if it exists" (GitHub answers 404 for both a missing resource and a missing permission). Rate-limit 403s and
+// x-accepted-oauth-scopes (+ x-oauth-scopes = what the token has) for classic PATs. A 403 that carries them gets one
+// plain sentence naming the permission, so the owner knows what to add instead of guessing. NOT on 404: GitHub sends
+// the header on every reply, so a plain missing file would get a false "token may lack" hint. Rate-limit 403s and
 // headers that don't look like permission lists are left alone.
 const PERM_VALUE = /^[a-z0-9_:=,; -]{1,300}$/i;
 const permHeader = (headers, name) => {
@@ -210,9 +210,9 @@ const permHeader = (headers, name) => {
   return typeof v === "string" && PERM_VALUE.test(v.trim()) ? v.trim() : null;
 };
 export function permissionHint(status, headers, msg = "") {
-  if (status !== 403 && status !== 404) return "";
+  if (status !== 403) return "";
   if (/rate limit|abuse detection/i.test(String(msg))) return "";
-  const lead = status === 404 ? "if it exists, the token may lack" : "this needs";
+  const lead = "this needs";
   const fine = permHeader(headers, "x-accepted-github-permissions");
   if (fine) {
     const sets = fine.split(";").map((s) => s.trim().split(",").map((p) => p.trim()).filter(Boolean).join(" + ")).filter(Boolean);
