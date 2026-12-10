@@ -13,7 +13,7 @@ const MAX_BUFFER = 5000;
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
 // src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
 // internal area of a "(internal)" line (audit, labels, guards, polling, other).
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16, msg: 160 };
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16, msg: 160, trace: 32 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -25,6 +25,7 @@ export function cleanEvent(e) {
   }
   if (Number.isFinite(Number(e.ms)) && e.ms !== null && e.ms !== undefined) out.ms = Math.max(0, Math.round(Number(e.ms)));
   if (Number.isFinite(Number(e.gh)) && e.gh !== null && e.gh !== undefined && Number(e.gh) > 0) out.gh = Math.round(Number(e.gh));
+  if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;
   if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
   return out;

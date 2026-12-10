@@ -103,6 +103,11 @@ Only when no word fits (`err: "other"`) the line also keeps `msg`: the first 120
 cleaning - anything in quotes becomes `…`, secret-shaped strings become `[secret]`, long ids / SHAs / signatures become
 `[id]`, tags are dropped. `msg` goes to this private log only; the caller's reply is unchanged (runner 0.58.0).
 
+A call that carries W3C trace context - `params._meta.traceparent` (MCP 2026-07-28) or the `traceparent` HTTP header,
+`00-<32 hex trace id>-<16 hex span id>-<flags>` - gets `trace: "<32 hex trace id>"` on its audit line (allowed and
+refused calls, remote and local mode), so the log can be joined with the client's own traces. Only the trace id is
+kept; malformed or all-zero values are ignored.
+
 ## Rules tightened by the 2026-12-01 review (Worker 0.5.1)
 
 - **Protected paths** are checked on every path-like argument: `path`, `target`, `files[].path`, `parts[]`, `items[].from` / `items[].to` (copy_path), and more. Paths are normalised first (`./x`, `/x`, `a//b` all count as the plain path), and `*` also covers line breaks.
