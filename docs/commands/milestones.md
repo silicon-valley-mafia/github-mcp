@@ -12,7 +12,7 @@
 
 ## What it does
 
-Milestones of one repository. action: list (state open|closed|all, sort due_on|completeness, direction), create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen (number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date (2026-12-31, kept as that day) or a time; null/"" in update clears it. Replies are compact: number, title, state, due_on, open/closed issues, % done, dates, url. To put an issue in a milestone use issue_write with milestone: <number>.
+Same as github_api /repos/{owner}/{repo}/milestones; prefer that. Milestones of one repository. action: list (state open|closed|all, sort due_on|completeness, direction), create (title, description, due_on), update (number + any of title/description/due_on/state), close / reopen (number), delete (number; destructive - issues keep existing, they just lose the milestone). due_on is a date (2026-12-31, kept as that day) or a time; null/"" in update clears it. Replies are compact: number, title, state, due_on, open/closed issues, % done, dates, url. To put an issue in a milestone use issue_write with milestone: <number>.
 
 ## Arguments
 

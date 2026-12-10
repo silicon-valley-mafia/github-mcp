@@ -12,7 +12,7 @@
 
 ## What it does
 
-Create a new repository from a template repository (GitHub's "Use this template"): template_owner / template_repo must be marked as a template and readable by the token; owner (default: the template owner) must be allowed for this server. private defaults to true. include_all_branches copies every branch (default: only the default branch). GitHub fills the new repository a few seconds after this returns. Reply: full_name, url, private, default_branch, template.
+Same as github_api POST /repos/{template_owner}/{template_repo}/generate; prefer that. Create a new repository from a template repository (GitHub's "Use this template"): template_owner / template_repo must be marked as a template and readable by the token; owner (default: the template owner) must be allowed for this server. private defaults to true. include_all_branches copies every branch (default: only the default branch). GitHub fills the new repository a few seconds after this returns. Reply: full_name, url, private, default_branch, template.
 
 ## Arguments
 

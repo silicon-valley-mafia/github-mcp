@@ -12,7 +12,7 @@
 
 ## What it does
 
-Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs Administration write.
+Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, projects, discussions), merge options, archive, template flag, topics. Only the fields you pass change. Needs Administration write.
 
 ## Arguments
 
