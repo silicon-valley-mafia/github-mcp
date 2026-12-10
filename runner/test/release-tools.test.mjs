@@ -12,18 +12,24 @@ const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
 // Fake GitHub: releases (list incl. drafts, by id, by tag), assets, raw contents, uploads.github.com.
 function rig({ releases = [{ id: 11, tag_name: "v1", draft: false, html_url: "https://r/v1" }, { id: 12, tag_name: "v2-draft", draft: true, html_url: "https://r/v2" }],
-  assets = { 11: [], 12: [] }, files = {}, storedSize = null, many = 0, hiddenLists = 0, tagStatus = 0 } = {}) {
+  assets = { 11: [], 12: [] }, files = {}, storedSize = null, many = 0, hiddenLists = 0, tagStatus = 0, failUpload = false, failRename = false } = {}) {
   const calls = [], sleeps = [];
   let lists = 0;
   const gh = async (method, url, body, opts = {}) => {
     calls.push({ method, url, opts });
     let m;
+    if (method === "POST" && failUpload && url.startsWith("https://uploads.github.com/")) throw err(502, "Bad Gateway");
     if (method === "POST" && url.startsWith("https://uploads.github.com/")) {
       m = url.match(/\/releases\/(\d+)\/assets\?(.*)$/);
       const q = new URLSearchParams(m[2]);
       const a = { id: 900 + calls.length, name: q.get("name"), label: q.get("label"), size: storedSize ?? opts.rawBody.length, content_type: opts.contentType, state: "uploaded", browser_download_url: `https://dl/${q.get("name")}` };
       (assets[m[1]] = assets[m[1]] || []).push(a);
       return { status: 201, data: a };
+    }
+    if (method === "PATCH" && (m = url.match(/\/releases\/assets\/(\d+)$/))) {
+      if (failRename) throw err(500, "rename failed");
+      for (const k of Object.keys(assets)) for (const x of assets[k]) if (String(x.id) === m[1]) { Object.assign(x, body, { browser_download_url: `https://dl/${body.name}` }); return { status: 200, data: x }; }
+      throw err(404);
     }
     if (method === "DELETE" && (m = url.match(/\/releases\/assets\/(\d+)$/))) {
       for (const k of Object.keys(assets)) assets[k] = assets[k].filter((a) => String(a.id) !== m[1]);
@@ -128,6 +134,16 @@ test("release_id path; from_path copies a repo file (name defaults to its file n
   assert.equal(uploads(r)[0].opts.rawBody.toString(), "TARBYTES");
 });
 
+test("overwrite: a failed upload leaves the old asset in place; a failed rename names the new asset", async () => {
+  const r = rig({ assets: { 11: [{ id: 501, name: "app.zip", size: 3 }] }, failUpload: true });
+  await assert.rejects(r.call({ owner: O, repo: R, tag: "v1", name: "app.zip", content_base64: b64("new"), overwrite: true }), /502/);
+  assert.deepEqual(r.assets[11].map((x) => x.id), [501], "old asset still there");
+  assert.ok(!r.calls.some((c) => c.method === "DELETE"), "nothing deleted");
+  const r2 = rig({ assets: { 11: [{ id: 501, name: "app.zip", size: 3 }] }, failRename: true });
+  await assert.rejects(r2.call({ owner: O, repo: R, tag: "v1", name: "app.zip", content_base64: b64("new"), overwrite: true }),
+    /the new file is uploaded \(asset \d+, named "upload-[0-9a-f]{8}\.tmp"\) and the old "app\.zip" was deleted, but the rename failed: .*Rename it: github_api PATCH/);
+});
+
 test("same name: refused without overwrite (nothing uploaded), replaced with overwrite", async () => {
   const r = rig({ assets: { 11: [{ id: 501, name: "app.zip", size: 3 }] } });
   let out = await r.call({ owner: O, repo: R, tag: "v1", name: "app.zip", content_base64: b64("new") });
@@ -137,7 +153,11 @@ test("same name: refused without overwrite (nothing uploaded), replaced with ove
   assert.equal(out.uploaded, true); assert.deepEqual(out.replaced, { id: 501, size: 3 });
   assert.ok(r.calls.some((c) => c.method === "DELETE" && c.url.endsWith("/releases/assets/501")));
   const del = r.calls.findIndex((c) => c.method === "DELETE"), up = r.calls.findIndex((c) => c.url.startsWith("https://uploads"));
-  assert.ok(del < up, "old asset deleted before the upload");
+  const ren = r.calls.findIndex((c) => c.method === "PATCH");
+  assert.ok(up < del && del < ren, "upload (temp name) -> delete old -> rename (2026-12-10: was delete first)");
+  assert.match(new URL(r.calls[up].url).searchParams.get("name"), /^upload-[0-9a-f]{8}\.tmp$/);
+  assert.equal(out.asset.name, "app.zip");
+  assert.deepEqual(r.assets[11].map((x) => x.name), ["app.zip"], "exactly one app.zip left");
   assert.equal(r.stats().replaced, 1);
 });
 

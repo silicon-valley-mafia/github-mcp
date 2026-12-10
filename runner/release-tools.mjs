@@ -3,9 +3,11 @@
 // nothing else can do is the ASSET upload: it goes to uploads.github.com with the raw file bytes as the body, which a
 // JSON tool argument can't carry. This tool takes the bytes from content_base64, an https url, an upload_id (big files
 // sent in pieces with upload_chunk) or a file already in the repository (from_path), finds the release by tag (drafts
-// too) or id, and uploads. An asset with the same name is refused unless overwrite is true (then the old one is
-// deleted first: destructive). The uploaded size is checked against the bytes sent. Checks ALLOWED_OWNERS.
+// too) or id, and uploads. An asset with the same name is refused unless overwrite is true (destructive: the new file
+// is uploaded under a temporary name first, then the old asset is deleted and the new one renamed - so a failed upload
+// never leaves the release without the file; bug hunt 2026-12-10, it used to delete first). The uploaded size is checked against the bytes sent. Checks ALLOWED_OWNERS.
 import path from "node:path";
+import crypto from "node:crypto";
 import { checkRepo, checkReadPath, sourceBytes, readRaw, markUploadSpent, sha256, mimeOf } from "./aggregator.mjs";
 
 const UPLOADS = "https://uploads.github.com";
@@ -21,7 +23,7 @@ export const RELEASE_TOOLS = [
       "release is found by tag (drafts too) or release_id. Bytes come from exactly one of: content_base64 (small), " +
       "url (https download), upload_id (big files sent in pieces with upload_chunk) or from_path (a file already in " +
       "this repository, at from_ref). An asset with the same name is refused unless overwrite is true (the old asset " +
-      "is deleted first). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.",
+      "is replaced only after the new file uploaded). Returns the asset id, size, sha256 and download link. Up to 100 MB per call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -39,7 +41,7 @@ export const RELEASE_TOOLS = [
         from_ref: { type: "string", description: "Branch, tag or commit for from_path (default: default branch)" },
         max_bytes: { type: "integer", description: "Download limit for url (default and max 100 MB)" },
         expected_sha256: { type: "string", description: "Refuse (nothing uploaded) if the bytes have another SHA-256" },
-        overwrite: { type: "boolean", description: "Replace an existing asset with the same name (deletes it first). Default false" },
+        overwrite: { type: "boolean", description: "Replace an existing asset with the same name (deleted only after the new file uploaded). Default false" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,
@@ -117,17 +119,28 @@ export function makeReleaseTools({ gh, fetchImpl = fetch, sleep = pause, retryMs
           if (a.overwrite !== true) {
             return { uploaded: false, refused: true, reason: `release ${release.tag_name} already has an asset named "${name}" (id ${old.id}, ${old.size} bytes); pass overwrite: true to replace it`, existing_asset_id: old.id };
           }
+        }
+
+        // Replacing: upload under a temporary name first. Only when that worked is the old asset deleted and the new
+        // one renamed (GitHub has no atomic replace; a release can't hold two assets with one name).
+        const upName = old ? `upload-${crypto.randomBytes(4).toString("hex")}.tmp` : name;
+        const q = new URLSearchParams({ name: upName, ...(a.label ? { label: a.label } : {}) });
+        const type = a.content_type || mimeOf(name) || "application/octet-stream";
+        const r = await gh("POST", `${UPLOADS}/repos/${a.owner}/${a.repo}/releases/${release.id}/assets?${q}`, undefined, { rawBody: bytes, contentType: type });
+        let asset = r.data || {};
+        if (typeof asset.size === "number" && asset.size !== bytes.length) {
+          throw new Error(`GitHub stored ${asset.size} bytes but ${bytes.length} were sent (asset id ${asset.id}${old ? `, uploaded as "${upName}"; the old "${name}" was NOT touched` : ""}); check the asset before using it`);
+        }
+        if (old) {
           await gh("DELETE", `/repos/${a.owner}/${a.repo}/releases/assets/${old.id}`);
           replacedAsset = { id: old.id, size: old.size };
           replaced++;
-        }
-
-        const q = new URLSearchParams({ name, ...(a.label ? { label: a.label } : {}) });
-        const type = a.content_type || mimeOf(name) || "application/octet-stream";
-        const r = await gh("POST", `${UPLOADS}/repos/${a.owner}/${a.repo}/releases/${release.id}/assets?${q}`, undefined, { rawBody: bytes, contentType: type });
-        const asset = r.data || {};
-        if (typeof asset.size === "number" && asset.size !== bytes.length) {
-          throw new Error(`GitHub stored ${asset.size} bytes but ${bytes.length} were sent (asset id ${asset.id}); check the asset before using it`);
+          try {
+            asset = (await gh("PATCH", `/repos/${a.owner}/${a.repo}/releases/assets/${asset.id}`, { name, ...(a.label ? { label: a.label } : {}) })).data || asset;
+          } catch (e) {
+            throw new Error(`the new file is uploaded (asset ${asset.id}, named "${upName}") and the old "${name}" was deleted, but the rename failed: ${e.message}. ` +
+              `Rename it: github_api PATCH /repos/${a.owner}/${a.repo}/releases/assets/${asset.id} {"name": "${name}"}`);
+          }
         }
         if (sources[0] === "upload_id") markUploadSpent(a.upload_id);
         uploaded++; bytesTotal += bytes.length;

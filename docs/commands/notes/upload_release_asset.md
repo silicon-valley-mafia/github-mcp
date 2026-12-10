@@ -23,7 +23,7 @@ Attaching a file to a GitHub release (draft or published) with exact bytes: from
 ## Limits and refusals
 
 - Exactly one source: `content_base64`, `url`, `upload_id` or `from_path`; up to 100 MB per call.
-- Same asset name already there -> refused (`pass overwrite: true to replace it`); with `overwrite` the old asset is deleted first (destructive).
+- Same asset name already there -> refused (`pass overwrite: true to replace it`); with `overwrite` the new file is uploaded under a temporary name (`upload-<8 hex>.tmp`) first; only then is the old asset deleted and the new one renamed (still destructive). A failed upload leaves the old asset untouched; a failed rename says which asset to rename with `github_api`.
 - `expected_sha256` mismatch -> nothing uploaded.
 - The release is found by `tag` (drafts too, with a short retry for just-created ones) or `release_id`.
 
