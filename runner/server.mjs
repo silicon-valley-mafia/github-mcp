@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
+import { withFiles } from "./files.mjs";
 import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -559,7 +560,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).
   setInterval(() => { try { sweepUploads(UPLOADS_ROOT); } catch {} }, 300000).unref();
   setInterval(() => { try { memory.tick(); } catch {} }, 10000).unref();
-  http.createServer((req, res) => { tasked(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
+  // F3 files extension (files.mjs): PUT /files/<id> stores an out-of-band upload, GET /files/blob/... streams a blob.
+  const filed = withFiles(tasked, { root: UPLOADS_ROOT, keyOk, hooks: { enter: () => memory.enter(), leave: () => memory.leave() },
+    ownerAllowed: (o) => String(process.env.ALLOWED_OWNERS || "").toLowerCase().split(",").filter(Boolean).includes(String(o).toLowerCase()),
+    fetchBlob: (o, r, sha) => pool.fetch(`https://api.github.com/repos/${o}/${r}/git/blobs/${sha}`, { headers: { accept: "application/vnd.github.raw", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" } }) });
+  http.createServer((req, res) => { filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
   if (audit.enabled) {
     setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();

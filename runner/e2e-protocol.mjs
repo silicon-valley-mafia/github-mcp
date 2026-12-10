@@ -149,6 +149,60 @@ try {
     }
   }
 
+  // F3 (Worker 0.39.0, runner caps "files"): files extension. Nothing is committed: the upload is stored on the runner
+  // but the call is never retried, so it idles out (UPLOAD_IDLE_MS).
+  {
+    const FX = "io.modelcontextprotocol/files";
+    const fs0 = d && d.capabilities && d.capabilities.extensions && d.capabilities.extensions[FX];
+    check("files: discover advertises upload + maxInlineBytes", !!(fs0 && fs0.upload && fs0.maxInlineBytes > 0), JSON.stringify(fs0 || null));
+    const [fo, fr] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
+    const fpost = (fcaps, method, params, nm) => post(method, { ...params, _meta: { ...META, "io.modelcontextprotocol/clientCapabilities": { extensions: { [FX]: fcaps } } } },
+      { "mcp-protocol-version": V, "mcp-method": method, ...(nm ? { "mcp-name": nm } : {}) });
+    r = await fpost({ upload: {}, download: {} }, "tools/list", {});
+    const wb = r.body && r.body.result && Array.isArray(r.body.result.tools) ? r.body.result.tools.find((t) => t.name === "write_binary") : null;
+    const fp = wb && wb.inputSchema && wb.inputSchema.properties && wb.inputSchema.properties.file;
+    if (!wb) warn("files: write_binary not listed directly on this connection", "schema check skipped");
+    else check("files: write_binary has the x-mcp-file argument", !!(fp && fp["x-mcp-file"] && fp["x-mcp-file"].maxSize > 0), JSON.stringify(fp || null).slice(0, 120));
+    r = await fpost({ download: {} }, "tools/call", { name: "read_file_any_size", arguments: { owner: fo, repo: fr, path: "README.md", length: 10 } }, "read_file_any_size");
+    const dl = r.body && r.body.result && r.body.result._meta && r.body.result._meta[FX] && r.body.result._meta[FX].downloads;
+    if (!dl) warn("files: no download target (runner without caps files yet? hand over and re-run)", JSON.stringify(r.body && (r.body.result || r.body.error)).slice(0, 100));
+    else {
+      const t = dl[0];
+      const inContent = JSON.stringify(r.body.result.content).includes("/files/d/");
+      const g = await fetch(`${base}/mcp${t.path}`, { headers: { authorization: `Bearer ${key}` } });
+      const bytes = Buffer.from(await g.arrayBuffer());
+      const { createHash } = await import("node:crypto");
+      const sum = createHash("sha256").update(bytes).digest("base64url");
+      check("files: download target serves the exact bytes (digest + size)", g.status === 200 && bytes.length === t.size && t.digest && sum === t.digest.value && !inContent,
+        `status ${g.status}, ${bytes.length}/${t.size} bytes, digest ${t.digest && sum === t.digest.value}, target in content ${inContent}`);
+      const g2 = await fetch(`${base}/mcp${t.path}`);
+      check("files: download target without the key -> 401", g2.status === 401, `status ${g2.status}`);
+    }
+    const fileArg = (data) => ({ id: "e2e", name: "e2e-f3.bin", mimeType: "application/octet-stream", size: 4, ...(data ? { data } : {}) });
+    const wargs = { owner: fo, repo: fr, branch: "e2e-test", path: "e2e/f3-never-written.bin", message: "e2e F3 (never committed)", file: fileArg() };
+    r = await fpost({ download: {} }, "tools/call", { name: "write_binary", arguments: wargs }, "write_binary");
+    check("files: no data + client without upload -> -32021", !!(r.body && r.body.error && r.body.error.code === -32021), `status ${r.status}, ${JSON.stringify(r.body && (r.body.error || r.body.result)).slice(0, 100)}`);
+    r = await fpost({ upload: {} }, "tools/call", { name: "write_binary", arguments: wargs }, "write_binary");
+    const ur = r.body && r.body.result;
+    if (ur && ur.isError && /inline/.test(JSON.stringify(ur.content))) warn("files: out-of-band upload unavailable (runner without caps files yet?)", String(ur.content[0].text).slice(0, 80));
+    else {
+      const u = ur && Array.isArray(ur.uploads) ? ur.uploads[0] : null;
+      check("files: no data -> upload_required with a PUT target", !!(ur && ur.resultType === "upload_required" && u && u.method === "PUT" && /^\/files\/u\//.test(u.path) && typeof ur.requestState === "string"),
+        JSON.stringify(ur || (r.body && r.body.error)).slice(0, 120));
+      if (u) {
+        const bad = await fetch(`${base}/mcp${u.path}`, { method: "PUT", headers: { authorization: `Bearer ${key}`, "content-type": "application/octet-stream" }, body: Buffer.from("toolong") });
+        check("files: PUT with the wrong size -> 400", bad.status === 400, `status ${bad.status}`);
+        const ok = await fetch(`${base}/mcp${u.path}`, { method: "PUT", headers: { authorization: `Bearer ${key}`, "content-type": "application/octet-stream" }, body: Buffer.from("test") });
+        const ob = await ok.json().catch(() => null);
+        check("files: PUT the bytes -> 201 (stored, not committed)", ok.status === 201 && !!(ob && ob.size === 4), `status ${ok.status}, ${JSON.stringify(ob).slice(0, 100)}`);
+        const again = await fetch(`${base}/mcp${u.path}`, { method: "PUT", headers: { authorization: `Bearer ${key}` }, body: Buffer.from("test") });
+        check("files: second PUT to the same target -> 409", again.status === 409, `status ${again.status}`);
+        r = await fpost({ upload: {} }, "tools/call", { name: "write_binary", arguments: { ...wargs, path: "e2e/other.bin" }, requestState: ur.requestState }, "write_binary");
+        check("files: requestState with changed arguments -> -32602", !!(r.body && r.body.error && r.body.error.code === -32602), `status ${r.status}`);
+      }
+    }
+  }
+
   // prompts (Worker 0.12.0, #83 P2): served by the Worker alone; discover + initialize advertise them.
   check("prompts: discover advertises prompts", !!(d && d.capabilities && d.capabilities.prompts), d && JSON.stringify(d.capabilities));
   r = await modern("prompts/list");
