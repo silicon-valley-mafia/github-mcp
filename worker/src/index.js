@@ -11,12 +11,13 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.38.0";
+export const VERSION = "0.39.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
+import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
@@ -474,7 +475,10 @@ async function handleMcp(request, env, ctx) {
     if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
     if (method === "server/discover") {
       ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
-      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), INSTRUCTIONS, tasksOn(env) ? { extensions: { [TASKS_EXT]: {} } } : null));
+      const ext = {};
+      if (tasksOn(env)) ext[TASKS_EXT] = {};
+      if (filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
+      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), INSTRUCTIONS, Object.keys(ext).length ? { extensions: ext } : null));
     }
     // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
     if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
@@ -570,7 +574,10 @@ async function handleMcp(request, env, ctx) {
       return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
     }
     const mode = listingMode(env, conn && conn.profile);
-    return reply({ tools: withIcons(listFor(mode, visible, env), origin, env) }, LIST_CACHE);
+    // F3: a modern client that declares the files extension sees a `file` argument (x-mcp-file) on the file tools.
+    const listed = listFor(mode, visible, env);
+    const outerList = (msg && msg.params) || {};
+    return reply({ tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) }, LIST_CACHE);
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
@@ -600,7 +607,13 @@ async function handleMcp(request, env, ctx) {
   // before a destructive call runs (input_required + signed requestState; the retry carries inputResponses). Legacy
   // clients and clients without elicitation: unchanged (typed confirm / dry_run / expected_sha still apply).
   let userConfirmed = false;
-  if (modern && method === "tools/call" && params && !completion && !resourceUri) {
+  // F3: the retry of an out-of-band upload that a person already confirmed carries our own upload state (c: 1).
+  let fileConfirmed = false;
+  if (modern && method === "tools/call" && params && !completion && !resourceUri && FILE_TOOLS.has(String(params.name || ""))) {
+    fileConfirmed = await confirmedByFileState({ env, name: String(params.name), args: params.arguments || {}, outer: (msg && msg.params) || {}, principal: await keyId(clientKey) });
+    if (fileConfirmed) userConfirmed = true;
+  }
+  if (modern && method === "tools/call" && params && !completion && !resourceUri && !fileConfirmed) {
     const outer = (msg && msg.params) || {};
     const principal = conn ? conn.id : await keyId(clientKey);
     const g = await confirmGate({ env, name: String(params.name || ""), args: params.arguments || {}, outer,
@@ -624,6 +637,7 @@ async function handleMcp(request, env, ctx) {
       bodyOut = JSON.stringify({ ...msg, params });
     }
   }
+  const confirmedNow = userConfirmed && !fileConfirmed; // this request carried the person's yes (F2 form)
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
     let r = await getRunner(env, true);
     // A registration can outlive its runner (a cancelled / crashed run that never signed off, or a stale KV read just
@@ -650,6 +664,24 @@ async function handleMcp(request, env, ctx) {
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
     runner = await waitForRunner(env, role);
     if (!runner) return method === "tools/call" ? tt(STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
+  }
+  // F3 files extension (src/files.js): a `file` argument becomes the tool's own content_base64 (inline) or upload_id
+  // (out of band: upload_required first, then the retry with requestState, consumed once).
+  if (modern && method === "tools/call" && params && !completion && !resourceUri && filesOn(env) && FILE_TOOLS.has(String(params.name || ""))) {
+    const outer = (msg && msg.params) || {};
+    const principal = await keyId(clientKey);
+    const fg = await fileGate({ env, name: String(params.name), args: params.arguments || {}, outer, caps: outer._meta && outer._meta[META_CAPS],
+      principal, maxBody: maxBodyBytes(env), runnerFiles: Array.isArray(runner.caps) && runner.caps.includes("files"), confirmed: confirmedNow,
+      consume: async (k) => (await storeCall(env, `upload:${k}`, "create", { taskId: `upload:${k}`, principal, tool: "upload" })).status === 200 });
+    if (fg.rpcError) return json({ jsonrpc: "2.0", id, error: fg.rpcError }, 400);
+    if (fg.upload) return reply(fg.upload);
+    if (fg.toolError) return tt(fg.toolError, true);
+    if (fg.args) {
+      const { requestState, inputResponses, ...rest } = params;
+      params = { ...rest, arguments: fg.args };
+      unwrapped = false;
+      bodyOut = JSON.stringify({ ...msg, params });
+    }
   }
   // #77: a write that names a branch waits for that branch's turn across ALL runners (branch-lock.js), so two runners
   // serving calls at once (hand-over overlap, split layout) can't race. Taken after the runner is known (a start can
@@ -797,12 +829,56 @@ async function handleMcp(request, env, ctx) {
     const text = await res.text();
     const m = pickMessage(text, res.headers.get("content-type"), id);
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
+    // F3: read_file_any_size for a client that declared download gets a download target in _meta (never in content).
+    if (filesOn(env) && method === "tools/call" && params && params.name === "read_file_any_size" && m.result && !m.result.isError
+      && Array.isArray(runner.caps) && runner.caps.includes("files")) {
+      const outer = (msg && msg.params) || {};
+      if (clientFiles(outer._meta && outer._meta[META_CAPS]).download) {
+        try {
+          const a = params.arguments || {};
+          const facts = JSON.parse(m.result.content[0].text);
+          const dm = await downloadMeta(env, await keyId(clientKey), a.owner, a.repo, { ...facts, path: facts.path || a.path });
+          if (dm) m.result._meta = { ...(m.result._meta || {}), [FILES_EXT]: dm };
+        } catch {}
+      }
+    }
     return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status);
   }
   return new Response(res.body, {
     status: res.status,
     headers: { "content-type": res.headers.get("content-type") || "application/json", "cache-control": "no-store" },
   });
+}
+
+// F3: <MCP address>/files/u/<token> (PUT, upload) and /files/d/<token> (GET, download). Same keys as /mcp; the signed
+// token names the connection, the bytes and the expiry (src/files.js). The bytes stream through to the runner.
+async function handleFilesRoute(request, env, path) {
+  if (!filesOn(env)) return json({ error: "not found" }, 404);
+  if (!originAllowed(request, env)) return json({ error: "Forbidden: this Origin is not allowed" }, 403);
+  let clientKey = await clientKeyMatch(request, env);
+  if (clientKey === null) clientKey = await oauthBearer(request, env);
+  if (clientKey === null) return json({ error: "unauthorized: send the same Authorization as for the MCP address" }, 401, { "www-authenticate": "Bearer" });
+  const m = /^\/mcp\/files\/(u|d)\/([A-Za-z0-9_.-]{1,3000})$/.exec(path);
+  if (!m) return json({ error: "not found" }, 404);
+  const up = m[1] === "u";
+  if (request.method !== (up ? "PUT" : "GET")) return new Response("Method Not Allowed", { status: 405, headers: { allow: up ? "PUT" : "GET" } });
+  const principal = await keyId(clientKey);
+  const runner = await getRunner(env, false, roleFor(env, up ? "write_binary" : "read_file_any_size"));
+  if (!runner || !Array.isArray(runner.caps) || !runner.caps.includes("files")) {
+    return json({ error: "the runner is starting or changing; try again in a minute" }, 503, { "retry-after": "30" });
+  }
+  const pass = (r) => new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") || "application/json", "cache-control": "no-store" } });
+  try {
+    if (up) {
+      return await handleUpload(request, env, principal, m[2], async (k, size, body) => pass(await runnerFetch(env, runner, `/files/${k}`, {
+        method: "PUT", headers: { "x-runner-key": env.RUNNER_KEY, "x-mcp-file-size": String(size), "content-length": String(size) },
+        body, duplex: "half", signal: AbortSignal.timeout(600000) })));
+    }
+    return await handleDownload(env, principal, m[2], (o, r, b) => runnerFetch(env, runner, `/files/blob/${o}/${r}/${b}`, {
+      method: "GET", headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(600000) }));
+  } catch (e) {
+    return json({ error: `the runner could not be reached (${(e && e.name) || "error"}); try again` }, 502);
+  }
 }
 
 async function handleRegister(request, env) {
@@ -1002,6 +1078,7 @@ export default {
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
+      if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path); // F3
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
       if (path === "/runner/task" && request.method === "POST") { // F1: a runner reports a finished task
