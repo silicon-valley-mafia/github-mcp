@@ -85,9 +85,9 @@ test("wantsTasks / taskEligible", () => {
 });
 
 test("discover advertises the extension only when tasks are on", async () => {
-  let r = await modern(setup(), "server/discover", {});
+  let r = await modern(setup({ FILES: "off" }), "server/discover", {});
   assert.deepEqual(r.body.result.capabilities.extensions, { [TASKS_EXT]: {} });
-  r = await modern(setup({ TASKS: "off" }), "server/discover", {});
+  r = await modern(setup({ TASKS: "off", FILES: "off" }), "server/discover", {});
   assert.equal(r.body.result.capabilities.extensions, undefined);
 });
 

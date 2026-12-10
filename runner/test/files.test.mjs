@@ -70,11 +70,14 @@ test("PUT refusals keep nothing: short, long, wrong sha, bad size, no key", asyn
   assert.equal(r.status, 401);
 });
 
-test("PUT respects the upload limits (UPLOAD_MAX_TOTAL_MB)", async () => {
-  const { h } = setup({ env: { UPLOAD_MIN_FREE_MB: "off", UPLOAD_MAX_TOTAL_MB: "1" } });
+test("PUT respects the upload limits (UPLOAD_MAX_OPEN)", async () => {
+  const { root, h } = setup({ env: { UPLOAD_MIN_FREE_MB: "off", UPLOAD_MAX_OPEN: "1" } });
+  fs.mkdirSync(path.join(root, "fedcba9876543210"));
+  fs.writeFileSync(path.join(root, "fedcba9876543210", "000000"), "old");
   const r = res();
-  await h(req("PUT", `/files/${ID}`, ["x"], { "x-mcp-file-size": String(2 * 1048576) }), r);
-  assert.equal(r.status, 507); assert.match(r.json().error, /UPLOAD_MAX_TOTAL_MB/);
+  await h(req("PUT", `/files/${ID}`, ["test"], { "x-mcp-file-size": "4" }), r);
+  assert.equal(r.status, 507); assert.match(r.json().error, /UPLOAD_MAX_OPEN/);
+  assert.equal(fs.existsSync(path.join(root, ID)), false);
 });
 
 test("GET blob streams; owner check; other paths and methods pass through", async () => {
