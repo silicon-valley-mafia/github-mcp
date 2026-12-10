@@ -88,6 +88,31 @@ try {
   r = await modern("ping");
   check("modern: ping -> 404 / -32601", r.status === 404 && r.body && r.body.error && r.body.error.code === -32601, `status ${r.status}`);
 
+  // F2 (Worker 0.36.0): a destructive call from a client with form elicitation is asked first (MRTR). Never confirmed
+  // here, so nothing runs: ask -> decline -> CANCELLED_BY_USER; a changed requestState -> -32602.
+  {
+    const [fo, fr] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
+    const del = { name: "delete_branch", arguments: { owner: fo, repo: fr, branch: `e2e-confirm-never-${Date.now()}` } };
+    const withCaps = (extra) => post("tools/call", { ...del, ...extra, _meta: { ...META, "io.modelcontextprotocol/clientCapabilities": { elicitation: {} } } },
+      { "mcp-protocol-version": V, "mcp-method": "tools/call", "mcp-name": "delete_branch" });
+    r = await withCaps({});
+    const a = r.body && r.body.result;
+    const at = a && a.content && a.content[0] && a.content[0].text;
+    if (a && a.isError && /PERMISSION_DENIED/.test(String(at))) warn("confirm: skipped (this key may not delete branches)", String(at).slice(0, 120));
+    else {
+      const q = a && a.inputRequests && a.inputRequests.confirm;
+      check("confirm: destructive call -> input_required + elicitation form", r.status === 200 && !!(a && a.resultType === "input_required" && q &&
+        q.method === "elicitation/create" && q.params.mode === "form" && typeof a.requestState === "string"), `status ${r.status}, ${String(q && q.params && q.params.message).slice(0, 90)}`);
+      const rs = a && a.requestState;
+      r = await withCaps({ requestState: rs, inputResponses: { confirm: { action: "decline" } } });
+      const n = r.body && r.body.result;
+      const nt = n && n.content && n.content[0] && n.content[0].text;
+      check("confirm: decline -> CANCELLED_BY_USER, nothing run", !!(n && n.isError && /^CANCELLED_BY_USER/.test(String(nt))), String(nt).slice(0, 90));
+      r = await withCaps({ requestState: `${String(rs).slice(0, -4)}AAAA`, inputResponses: { confirm: { action: "accept", content: { confirm: true } } } });
+      check("confirm: changed requestState -> 400 / -32602", r.status === 400 && !!(r.body && r.body.error && r.body.error.code === -32602), `status ${r.status}`);
+    }
+  }
+
   // prompts (Worker 0.12.0, #83 P2): served by the Worker alone; discover + initialize advertise them.
   check("prompts: discover advertises prompts", !!(d && d.capabilities && d.capabilities.prompts), d && JSON.stringify(d.capabilities));
   r = await modern("prompts/list");
