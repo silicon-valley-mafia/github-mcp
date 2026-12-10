@@ -151,15 +151,16 @@ test("another connection cannot see a task; bad / unknown ids are -32602; Mcp-Na
 
 test("no task: client without the extension, old runner, tool not in the list, TASKS=off", async () => {
   runnerMode = "task";
-  for (const [env, opts, params] of [
-    [setup(), { caps: {} }, WAIT],
-    [setup({}, ["unwrap"]), {}, WAIT],
-    [setup(), {}, { name: "list_commits", arguments: { owner: "o", repo: "r" } }],
-    [setup({ TASKS: "off" }), {}, WAIT],
-  ]) {
+  const cases = [
+    ["no extension", () => setup(), { caps: {} }, WAIT],
+    ["old runner", () => setup({}, ["unwrap"]), {}, WAIT],
+    ["not a task tool", () => setup(), {}, { name: "list_commits", arguments: { owner: "o", repo: "r" } }],
+    ["TASKS=off", () => setup({ TASKS: "off" }), {}, WAIT],
+  ];
+  for (const [label, mk, opts, params] of cases) {
     calls = [];
-    const r = await modern(env, "tools/call", params, opts);
-    assert.equal(r.body.result.resultType, "complete");
+    const r = await modern(mk(), "tools/call", params, opts); // setup() resets the Worker's cached runner
+    assert.equal(r.body.result.resultType, "complete", label);
     assert.equal(r.body.result.content[0].text, "ran");
     assert.equal(runs()[0].headers["x-mcp-task"], undefined);
   }
