@@ -11,10 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.37.0";
+export const VERSION = "0.38.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
+import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
@@ -456,6 +457,7 @@ async function handleMcp(request, env, ctx) {
   let bodyOut = bodyText;
   let unwrapped = false; // github / github_call: re-encoded only for a runner that can't unwrap itself (see forward below)
   const protocol = request.headers.get("mcp-protocol-version");
+  const origin = new URL(request.url).origin; // F9: icons are served from this Worker (/icons/*.svg)
   // #171: the e2e scripts send "x-mcp-test: 1"; their audit lines get test:1 so the usage page can leave their deliberate
   // failures out. Otherwise checked and run like any other call, with one exception (2026-12-08): a test call never gets
   // workflow writes, so the e2e guard checks see the same refusal whatever the owner set for the shared connection
@@ -472,7 +474,7 @@ async function handleMcp(request, env, ctx) {
     if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
     if (method === "server/discover") {
       ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
-      return rpcResult(id, discoverResult(SERVER_INFO, INSTRUCTIONS, tasksOn(env) ? { extensions: { [TASKS_EXT]: {} } } : null));
+      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), INSTRUCTIONS, tasksOn(env) ? { extensions: { [TASKS_EXT]: {} } } : null));
     }
     // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
     if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
@@ -542,7 +544,7 @@ async function handleMcp(request, env, ctx) {
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
       capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {} },
-      serverInfo: SERVER_INFO,
+      serverInfo: serverInfoWithIcons(SERVER_INFO, origin, env),
       instructions: INSTRUCTIONS,
     });
   }
@@ -550,7 +552,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
   if (method === "resources/templates/list") return reply({ resourceTemplates: RESOURCE_TEMPLATES }, { ttlMs: 300000, cacheScope: "public" });
   // Prompts (#83 P2, src/prompts.js): the same for every connection, answered here without the runner.
-  if (method === "prompts/list") return reply({ prompts: listPrompts() }, { ttlMs: 300000, cacheScope: "public" });
+  if (method === "prompts/list") return reply({ prompts: promptsWithIcons(listPrompts(), origin, env) }, { ttlMs: 300000, cacheScope: "public" });
   if (method === "prompts/get") {
     const g = getPrompt(params || {});
     return g.error ? json({ jsonrpc: "2.0", id, error: g.error }) : reply(g.result);
@@ -568,7 +570,7 @@ async function handleMcp(request, env, ctx) {
       return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
     }
     const mode = listingMode(env, conn && conn.profile);
-    return reply({ tools: listFor(mode, visible, env) }, LIST_CACHE);
+    return reply({ tools: withIcons(listFor(mode, visible, env), origin, env) }, LIST_CACHE);
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
@@ -998,6 +1000,7 @@ export default {
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
+      if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);

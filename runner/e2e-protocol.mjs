@@ -62,6 +62,14 @@ try {
   check("modern: tools/list", r.status === 200 && l && l.resultType === "complete" && Array.isArray(l.tools) && l.tools.length > 10 && l.cacheScope === "private" && Number.isInteger(l.ttlMs),
     `status ${r.status}, ${l && l.tools && l.tools.length} tools, ttlMs ${l && l.ttlMs}, scope ${l && l.cacheScope}`);
 
+  // F9 (Worker 0.38.0): every listed tool carries a same-origin icon, and the icon URL serves an SVG.
+  {
+    const ic = l && Array.isArray(l.tools) ? l.tools.filter((t) => Array.isArray(t.icons) && t.icons[0] && String(t.icons[0].src).startsWith(`${base}/icons/`)) : [];
+    let svgOk = false, src = ic[0] && ic[0].icons[0].src;
+    if (src) { try { const ir = await fetch(src); svgOk = ir.ok && /image\/svg\+xml/.test(ir.headers.get("content-type") || "") && /^<svg /.test(await ir.text()); } catch {} }
+    check("icons: listed tools carry same-origin icons that serve SVG", !!(l && l.tools && ic.length === l.tools.length && svgOk), `${ic.length}/${l && l.tools && l.tools.length} with icons, svg ${svgOk}`);
+  }
+
   r = await modern("tools/call", { name: "wake_runner", arguments: {} }, "wake_runner");
   check("modern: wake_runner", r.status === 200 && r.body && r.body.result && r.body.result.resultType === "complete", r.body && r.body.result && r.body.result.content && r.body.result.content[0].text);
 
