@@ -59,7 +59,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`github_tools`](github_tools.md) | Find tools of this server that are not listed directly (compact listing). | read (metadata from the cached tool list; nothing is read from GitHub) | Worker |
 | [`search`](search.md) | Search GitHub (read-only) for repositories, issues, pull requests and code of this server's allowed owners. | read | this server |
 | [`server_info`](server_info.md) | Identify this MCP server: returns server = "custom-github-mcp", runner version, the commit it runs, when it started and its own tool names. | read | this server |
-| [`ui_get`](ui_get.md) | Fetch UI data for MCP Apps (labels, assignees, milestones, issue types, branches, issue fields, reviewers). | write | official |
+| [`ui_get`](ui_get.md) | Fetch UI data for MCP Apps (labels, assignees, milestones, issue types, branches, issue fields, reviewers). | read | official |
 | [`wake_runner`](wake_runner.md) | Start the runner ahead of time (it sleeps after 15 idle minutes and needs about 1 minute to start). | read | Worker |
 
 ## Git sessions (clone, run git, push)
@@ -137,7 +137,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`create_pull_request`](create_pull_request.md) | Create a new pull request in a GitHub repository. | write | official |
 | [`list_pull_requests`](list_pull_requests.md) | List pull requests in a GitHub repository. | read | official |
 | [`merge_pull_request`](merge_pull_request.md) | Merge a pull request in a GitHub repository. | destructive | official |
-| [`pull_request_artifact_read`](pull_request_artifact_read.md) | List GitHub pull request artifact versions including their bodies. | write | official |
+| [`pull_request_artifact_read`](pull_request_artifact_read.md) | List GitHub pull request artifact versions including their bodies. | read | official |
 | [`pull_request_artifact_write`](pull_request_artifact_write.md) | Upsert or delete a GitHub pull request artifact using exactly one of name (the exact original name) or name_key (the lossless key returned by reads or writes),  | write | official |
 | [`pull_request_read`](pull_request_read.md) | Get information on a specific pull request in GitHub repository. | read | official |
 | [`pull_request_review_write`](pull_request_review_write.md) | Create and/or submit, delete review of a pull request. | write | official |
@@ -153,9 +153,9 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`add_issue_comment`](add_issue_comment.md) | Add a comment and/or reaction to a specific issue or issue comment in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue`](assign_copilot_to_issue.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
-| [`find_duplicate`](find_duplicate.md) | Find likely duplicate issues for an existing issue in a GitHub repository. | write | official |
+| [`find_duplicate`](find_duplicate.md) | Find likely duplicate issues for an existing issue in a GitHub repository. | read | official |
 | [`get_label`](get_label.md) | Get a specific label from a repository. | read | official |
-| [`issue_artifact_read`](issue_artifact_read.md) | List or get GitHub issue artifacts including their bodies. | write | official |
+| [`issue_artifact_read`](issue_artifact_read.md) | List or get GitHub issue artifacts including their bodies. | read | official |
 | [`issue_artifact_write`](issue_artifact_write.md) | Create, update, or delete a GitHub issue artifact. | write | official |
 | [`issue_dependencies`](issue_dependencies.md) | Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. | write | this server |
 | [`issue_read`](issue_read.md) | Get information about a specific issue in a GitHub repository. | read | official |

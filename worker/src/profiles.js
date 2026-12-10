@@ -40,6 +40,9 @@ const EXPLICIT = {
   projects_get: "read", projects_list: "read", custom_properties_read: "read", repository_ruleset_read: "read",
   check_dependency_vulnerabilities: "read", semantic_issue_similarity_search: "read", github_support_docs_search: "read",
   run_secret_scanning: "read",
+  // read-only per GitHub's own annotations, but their names don't match READ_RE (2026-12-11: read-only connections
+  // were refused them as "write")
+  ui_get: "read", find_duplicate: "read", issue_artifact_read: "read", pull_request_artifact_read: "read",
   merge_pull_request: "destructive", mark_all_notifications_read: "write", delete_file: "destructive",
   // Official main 2026-12-01 (github-mcp-server PR #3986, not yet in a release): auto-merge is a merge that happens
   // later, so it gets the same level as merge_pull_request (without this line the name would fall to "write").
@@ -105,12 +108,24 @@ export function apiRuleMatches(rules, call) {
   });
 }
 
+// Repository settings that are hard to take back (2026-12-11): making a repository public exposes everything in it
+// (forks / clones can't be recalled), archiving makes it read-only for everyone, renaming breaks every link and clone
+// URL others hold. Same level as transferring or deleting it. Other settings stay writes.
+export function riskyRepoSettings(b, current = "") {
+  if (!b || typeof b !== "object") return false;
+  return String(b.visibility || "").toLowerCase() === "public" || b.private === false || b.private === "false" ||
+    b.archived === true || b.archived === "true" || (typeof b.name === "string" && b.name.trim() !== "" && b.name.trim().toLowerCase() !== String(current).toLowerCase());
+}
+
 // Arguments can make a call more dangerous than its name.
 export function effectOf(tool, args = {}) {
   if (tool === "github_api") {
     const c = parseApiCall(args);
-    return c.error ? "write" : c.effect;
+    if (c.error) return "write";
+    if (c.method === "PATCH" && /^\/repos\/[^/]+\/[^/]+\/?$/.test(c.path) && riskyRepoSettings(args.body, c.repo)) return "destructive";
+    return c.effect;
   }
+  if (tool === "update_repository" && riskyRepoSettings(args, args.repo)) return "destructive";
   if (tool === "gh_run") {
     const c = parseGhCall(args);
     return c.error ? "write" : c.effect;
