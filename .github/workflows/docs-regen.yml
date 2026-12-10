@@ -1,0 +1,74 @@
+name: "dev: regenerate docs"
+# Runs the doc generators on a FEATURE branch and commits the result back to that branch (never main/master):
+#   scripts/gen-tools-doc.mjs    -> docs/TOOLS.md
+#   scripts/gen-commands-doc.mjs -> docs/commands/ (per-command pages + index)
+# merge_files (optional): comma list of saved tool replies under scripts/snapshot-input/ (e.g. a `github {schema:[...]}`
+# reply) merged into docs/commands/official-tools.json first (scripts/snapshot-official-tools.mjs --merge); the input files
+# are deleted in the same commit. Pushes with MCP_GH_PAT so the PR's checks run again on the new commit (a GITHUB_TOKEN
+# push would not start them). Nothing secret is printed; the job only runs this repository's own scripts.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Feature branch to regenerate and commit to (not main)"
+        required: true
+      merge_files:
+        description: "Optional: comma list of files under scripts/snapshot-input/ to merge into the official snapshot"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: docs-regen-${{ inputs.branch }}
+  cancel-in-progress: false
+jobs:
+  regen:
+    runs-on: ubuntu-latest
+    environment: custom-github-mcp
+    steps:
+      - name: "Check the inputs"
+        env:
+          BRANCH: ${{ inputs.branch }}
+          MERGE: ${{ inputs.merge_files }}
+        run: |
+          case "$BRANCH" in ""|main|master) echo "::error::refusing to write to '$BRANCH' (feature branches only)"; exit 1;; esac
+          printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::bad branch name"; exit 1; }
+          case "$BRANCH" in *..*) echo "::error::bad branch name"; exit 1;; esac
+          if [ -n "$MERGE" ]; then
+            IFS=',' read -ra F <<< "$MERGE"
+            for f in "${F[@]}"; do
+              f="${f// /}"
+              printf '%s' "$f" | grep -Eq '^scripts/snapshot-input/[A-Za-z0-9._-]{1,80}\.json$' || { echo "::error::merge file must be scripts/snapshot-input/<name>.json: $f"; exit 1; }
+            done
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.MCP_GH_PAT }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: "Merge snapshot inputs, regenerate, commit when changed"
+        env:
+          BRANCH: ${{ inputs.branch }}
+          MERGE: ${{ inputs.merge_files }}
+        run: |
+          set -euo pipefail
+          used=()
+          if [ -n "$MERGE" ]; then
+            IFS=',' read -ra F <<< "$MERGE"
+            for f in "${F[@]}"; do used+=("${f// /}"); done
+            node scripts/snapshot-official-tools.mjs --merge "${used[@]}"
+            git rm -q -- "${used[@]}"
+          fi
+          node scripts/gen-tools-doc.mjs
+          node scripts/gen-commands-doc.mjs
+          node scripts/gen-tools-doc.mjs --check
+          node scripts/gen-commands-doc.mjs --check
+          git add -A docs
+          if git diff --cached --quiet; then echo "### docs already up to date on $BRANCH" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          n=$(git diff --cached --name-only | wc -l)
+          git -c user.name="github-actions[bot]" -c user.email="41898283+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "docs: regenerate (docs-regen workflow)"
+          git push -q origin "HEAD:refs/heads/$BRANCH"
+          echo "### docs regenerated on $BRANCH: $n file(s) changed" >> "$GITHUB_STEP_SUMMARY"
