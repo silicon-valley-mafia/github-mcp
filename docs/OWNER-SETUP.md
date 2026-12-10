@@ -143,6 +143,27 @@ GitHub tokens*, or put lines `name=token[,mine|this]` in the repo secret `EXTRA_
 `EXTRA_GH_PATS: ${{ secrets.EXTRA_GH_PATS }}` to the runner step's `env:` in `.github/workflows/runner.yml`. Details:
 USAGE.md → *Extra GitHub tokens*.
 
+## Connect App: other accounts' repositories without their PAT (optional, #187)
+
+A second way to work in other people's repositories: **your own** public GitHub App that they install on the repos
+they choose. Every deployment (every fork of this project) creates its **own** App; an App and its private key are
+never shared between deployments.
+
+1. GitHub -> Settings -> Developer settings -> GitHub Apps -> **New GitHub App**. Webhook **off**. Repository
+   permissions: Contents, Pull requests, Issues **Read and write** (Metadata read is automatic; Workflows / Checks
+   only if you need them). "Where can this GitHub App be installed?" -> **Any account**.
+2. Generate a private key. In the environment the runner job uses (`custom-github-mcp`): variable
+   `GH_CONNECT_APP_ID` = the App ID, secret `GH_CONNECT_APP_PRIVATE_KEY` = the whole `.pem` text. `runner.yml`
+   already passes both; restart the runner.
+3. Send `https://github.com/apps/<your-app>/installations/new` to the repo owner. Their installation appears on the
+   admin page under **Other accounts via the App** as *pending*; nothing is used until you **Approve** it (approval =
+   installation id + account; a re-install must be approved again). **Revoke** stops it within a minute.
+
+After approval, calls on that owner's repositories (only the ones they selected; writes need Contents write) use the
+App; your own `ALLOWED_OWNERS` never do. Name in audit lines, connection token lists and repository rules:
+`app:<account>` (`app:*` in a token list = every approved installation). `server_info` -> `tokens.extra.connect_app`
+shows the state.
+
 ## Token expiry reminder (optional, nothing to set up)
 
 Tokens without an expiry date are fine: they show as "never expires". If you give a token an expiry date, you get a reminder before it runs out:
