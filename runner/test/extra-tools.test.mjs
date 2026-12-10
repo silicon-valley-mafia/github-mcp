@@ -249,13 +249,14 @@ test("delete_repository needs confirm = owner/repo", async () => {
 
 // Stateful fake of GitHub refs: REST reads + GraphQL updateRefs with GitHub's beforeOid / force rules.
 // race(ref) runs just before the mutation is applied, to simulate another writer in between.
-function refStore(initial, { ancestors = {}, race = null, dropAfterApply = false } = {}) {
+function refStore(initial, { ancestors = {}, race = null, dropAfterApply = false, missing = [] } = {}) {
   const refs = { ...initial };
   const Z = "0".repeat(40);
   const isFF = (from, to) => (ancestors[to] || []).includes(from);
   const gh = fakeGh([
     ["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main", node_id: "R_1" })],
     ["GET", /\/git\/trees\//, () => ok({ tree: [] })], // #126 workflow check: no .github anywhere
+    ["GET", /\/git\/(commits|tags)\//, (u) => (missing.includes(u.split("/").pop()) || /\/git\/tags\//.test(u) ? ok({ message: "Not Found" }, 404) : ok({ sha: u.split("/").pop() }))],
     ["GET", /\/git\/ref\//, (u) => {
       const name = decodeURIComponent(u.split("/git/ref/")[1]);
       return name in refs ? ok({ object: { sha: refs[name] } }) : ok({ message: "Not Found" }, 404);
@@ -266,6 +267,7 @@ function refStore(initial, { ancestors = {}, race = null, dropAfterApply = false
       const up = b.variables.u[0];
       const name = up.name.replace(/^refs\//, "");
       if (race) race(refs, name);
+      if (missing.includes(up.afterOid)) return ok({ data: null, errors: [{ type: "NOT_FOUND", message: "twirp error not_found: missing" }] });
       const cur = name in refs ? refs[name] : Z;
       if (up.beforeOid !== cur) return ok({ data: null, errors: [{ message: "Something went wrong while executing your query." }] });
       if (up.afterOid === Z) delete refs[name];
@@ -610,4 +612,15 @@ test("delete_repository gives up after about a minute of 'being created'", async
   ]);
   await assert.rejects(makeExtraTools({ gh, sleep: async () => {} }).delete_repository({ owner: "me", repo: "slow", confirm: "me/slow" }), /still creating/);
   assert.equal(n, 7);
+});
+
+test("#275 update_ref names a commit that is not in the repository (GitHub only says 'twirp error not_found: missing')", async () => {
+  const D = "d".repeat(40);
+  const gh = refStore({ "heads/main": A }, { missing: [D], ancestors: { [D]: [A] } });
+  const t = makeExtraTools({ gh });
+  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "new", sha: D, create_if_missing: true }),
+    /^Error: commit d{40} does not exist in me\/r .*list_commits.*nothing changed$/);
+  await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "main", sha: D }), /commit d{40} does not exist in me\/r/);
+  assert.equal(gh.refs["heads/main"], A);
+  assert.equal("heads/new" in gh.refs, false);
 });
