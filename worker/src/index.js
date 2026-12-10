@@ -11,9 +11,10 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.35.1";
+export const VERSION = "0.36.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
-import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR } from "./protocol.js";
+import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
+import { confirmGate } from "./confirm.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
@@ -586,6 +587,34 @@ async function handleMcp(request, env, ctx) {
       return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
   }
+  // F2 (src/confirm.js, MCP 2026-07-28 MRTR): a modern client that declares form elicitation gets a person's yes / no
+  // before a destructive call runs (input_required + signed requestState; the retry carries inputResponses). Legacy
+  // clients and clients without elicitation: unchanged (typed confirm / dry_run / expected_sha still apply).
+  let userConfirmed = false;
+  if (modern && method === "tools/call" && params && !completion && !resourceUri) {
+    const outer = (msg && msg.params) || {};
+    const principal = conn ? conn.id : await keyId(clientKey);
+    const g = await confirmGate({ env, name: String(params.name || ""), args: params.arguments || {}, outer,
+      caps: outer._meta && outer._meta[META_CAPS], principal });
+    if (g.error) return json({ jsonrpc: "2.0", id, error: g.error }, 400);
+    if (g.ask) return reply(g.ask);
+    if (g.cancel) {
+      if (auditOn(env)) {
+        const ev = auditEvent(principal, String(params.name || ""), params.arguments || {}, "deny", "user_declined");
+        if (trace) ev.trace = trace;
+        queueAudit(ev);
+        ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+      }
+      return tt(g.cancel, true);
+    }
+    if (g.confirmed) {
+      userConfirmed = true;
+      const { inputResponses, requestState, ...rest } = params; // the runner speaks the older protocol
+      params = rest;
+      unwrapped = false;
+      bodyOut = JSON.stringify({ ...msg, params });
+    }
+  }
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
     let r = await getRunner(env, true);
     // A registration can outlive its runner (a cancelled / crashed run that never signed off, or a stale KV read just
@@ -634,6 +663,7 @@ async function handleMcp(request, env, ctx) {
     const cid = conn ? conn.id : await keyId(clientKey);
     const ev = auditEvent(cid, String(params.name || ""), params.arguments || {}, "allow", conn ? "ok" : "profiles_off");
     if (held && held.open) ev.lock = "open";
+    if (userConfirmed) ev.code = "user_confirmed";
     if (isTest) ev.test = "1";
     if (trace) ev.trace = trace;
     sent = [...auditQueue, ev];
