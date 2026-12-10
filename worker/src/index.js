@@ -11,10 +11,11 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.36.0";
+export const VERSION = "0.37.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
+import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
@@ -28,6 +29,7 @@ import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMP
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
 import { fixRepoArgs, fixApiPath } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
+export { TaskStore } from "./tasks.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -470,7 +472,12 @@ async function handleMcp(request, env, ctx) {
     if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
     if (method === "server/discover") {
       ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
-      return rpcResult(id, discoverResult(SERVER_INFO, INSTRUCTIONS));
+      return rpcResult(id, discoverResult(SERVER_INFO, INSTRUCTIONS, tasksOn(env) ? { extensions: { [TASKS_EXT]: {} } } : null));
+    }
+    // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
+    if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
+      const t = await taskMethod(env, method, (msg && msg.params) || {}, await keyId(clientKey));
+      return t.error ? json({ jsonrpc: "2.0", id, error: t.error }, t.status || 400) : rpcResult(id, modernResult(t.result, SERVER_INFO));
     }
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
@@ -684,6 +691,18 @@ async function handleMcp(request, env, ctx) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
     else bodyOut = JSON.stringify({ ...msg, params });
   }
+  // F1: a long READ from a client that declared the Tasks extension runs in the background on the runner (caps
+  // "tasks"); the task exists in its Durable Object before the CreateTaskResult goes out.
+  let taskRec = null;
+  if (modern && method === "tools/call" && params && !completion && !resourceUri && !(held && held.token)) {
+    const outer = (msg && msg.params) || {};
+    if (taskEligible(env, runner, String(params.name || ""), params.arguments || {}, outer._meta && outer._meta[META_CAPS])) {
+      try {
+        taskRec = await createTask(env, await keyId(clientKey), String(params.name));
+        auditExtra = { ...auditExtra, [TASK_HEADER]: taskRec.taskId };
+      } catch { taskRec = null; } // store unavailable: run it the normal way
+    }
+  }
   let res, timedOut = false;
   try {
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
@@ -700,6 +719,14 @@ async function handleMcp(request, env, ctx) {
     timedOut = !!(e && (e.name === "TimeoutError" || e.name === "AbortError"));
   } finally {
     if (held) await releaseBranch(held);
+  }
+  if (taskRec) {
+    if (res && res.status === 202) {
+      try { await res.body?.cancel(); } catch {}
+      return reply(createResult(taskRec));
+    }
+    // The runner answered in full (it ignored the header) or failed: the task is not used.
+    ctx.waitUntil(storeCall(env, taskRec.taskId, "drop", {}).catch(() => {}));
   }
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
@@ -974,6 +1001,13 @@ export default {
       if (path === "/mcp") return await handleMcp(request, env, ctx);
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
+      if (path === "/runner/task" && request.method === "POST") { // F1: a runner reports a finished task
+        if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        let b = null;
+        try { b = await request.json(); } catch { return json({ error: "invalid JSON" }, 400); }
+        const r = await finishTask(env, b);
+        return json(r.body, r.status);
+      }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
         return json(await runnerTokens(env));
