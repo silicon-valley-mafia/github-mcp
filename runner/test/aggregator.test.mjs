@@ -561,6 +561,19 @@ test("official write guard: push_files over a folder is refused, nothing sent to
   assert.equal(await guard("create_or_update_file", { owner: "o", repo: "r", branch: "b", path: "p2/log.txt", content: "a" }), null, "updating a file passes");
 });
 
+test("official write guard: push_files writing a file and a folder with one name is refused without any lookup (live 2026-12-10)", async () => {
+  const { gh, calls } = treeGh(TREE);
+  const stats = { checked: 0, refused: 0, last: null };
+  const guard = A.makeOfficialWriteGuard(gh, stats);
+  // live: GitHub answered a bare "422 GitRPC::BadObjectState" for exactly this call
+  assert.equal(await guard("push_files", { owner: "o", repo: "r", branch: "b", files: [{ path: "t/zz", content: "file" }, { path: "t/zz/y.txt", content: "nested" }] }),
+    "t/zz is written as a file and is also the folder of t/zz/y.txt in the same call; a path can't be both; nothing written");
+  assert.equal(stats.refused, 1);
+  assert.equal(calls.length, 0, "decided from the arguments alone");
+  assert.equal(A.fileFolderClash(["a/b/c.txt", "a"]), "a is written as a file and is also the folder of a/b/c.txt in the same call; a path can't be both; nothing written");
+  assert.equal(A.fileFolderClash(["a/b.txt", "a/c.txt", "ab"]), null, "a shared prefix is not a folder");
+});
+
 test("official write guard: other tools and failed lookups are never refused", async () => {
   const quiet = treeGh(TREE);
   const guard = A.makeOfficialWriteGuard(quiet.gh, { checked: 0, refused: 0, last: null });

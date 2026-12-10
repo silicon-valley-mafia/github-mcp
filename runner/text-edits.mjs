@@ -79,7 +79,10 @@ function parseRange(v, total, i) {
   const m = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(typeof v === "number" || typeof v === "string" ? String(v) : "");
   if (!m) throw new Error(`edit ${i + 1}: lines must be "N", "N-M", N or [N, M] (1-based), got ${JSON.stringify(v)}`);
   const a = Number(m[1]), b = m[2] === undefined ? a : Number(m[2]);
-  if (a < 1 || b < a || b > total) throw new Error(`edit ${i + 1}: lines ${a}-${b} outside the file (it has ${total} lines); nothing written`);
+  // live 2026-12-10: "3-2" in a 10-line file was called "outside the file" - it is backwards
+  if (b < a) throw new Error(`edit ${i + 1}: lines ${a}-${b} is backwards (the first line comes after the last; did you mean ${b}-${a}?); nothing written`);
+  if (a < 1) throw new Error(`edit ${i + 1}: lines start at 1 (got ${a}); nothing written`);
+  if (b > total) throw new Error(`edit ${i + 1}: lines ${a}-${b} outside the file (it has ${total} lines); nothing written`);
   return [a, b];
 }
 
