@@ -45,6 +45,7 @@ export const GITHUB_API_TOOL = {
       accept: { type: "string", description: "Optional media type, e.g. application/vnd.github.raw+json or application/vnd.github.diff" },
       graphql: { type: "string", description: "A GraphQL document (instead of method + path). Mutations need API_GRAPHQL_WRITES=on on the server." },
       variables: { type: "object", description: "GraphQL variables" },
+      repo: { type: "string", description: "GraphQL only: OWNER/REPO the query is about, so the call uses that repository's token (another account's repo via the connect App or an extra token). Default: taken from variables owner + name (or repo) when that owner is allowed" },
       all_pages: { type: "boolean", description: "GET only: follow page=1,2,... and merge list results in whole pages (max_items, at most 20 pages); _auto_paging.next_page continues" },
       max_items: { type: "integer", minimum: 1, maximum: 5000, description: "With all_pages: stop after this many items (default 1000)" },
       verbosity: { type: "string", enum: LEVELS, description: "full (default) | lean: no API links, users -> login, repos -> full_name | minimal: lean + long text cut" },
@@ -82,6 +83,20 @@ export function hideTokens(v, c = { n: 0 }, depth = 0) {
   return v;
 }
 
+const REPO_ARG_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
+// 2026-12-11: which repository a GraphQL call is about, for token routing (POST /graphql names none, so without this
+// the call used the main token and another account's private repo looked missing). Explicit repo wins; else
+// variables { owner, name | repo } when that owner is allowed; else none (main token, as before).
+export function graphqlRoute(args = {}, env = process.env) {
+  if (typeof args.repo === "string" && args.repo.trim()) return args.repo.trim();
+  const v = args.variables;
+  if (!v || typeof v !== "object") return null;
+  const owner = v.owner, name = typeof v.name === "string" ? v.name : v.repo;
+  if (typeof owner !== "string" || typeof name !== "string") return null;
+  const s = `${owner}/${name}`;
+  if (!REPO_ARG_RE.test(s) || !allowedOwners(env).includes(owner.toLowerCase())) return null;
+  return s;
+}
 const allowedOwners = (env) => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
 
 // Server-wide checks on a parsed call. Returns an error message or null.
@@ -97,6 +112,13 @@ export function guard(call, args, env = process.env) {
   }
   if (args.show_tokens !== undefined && typeof args.show_tokens !== "boolean") return "show_tokens must be true or false";
   if (args.show_tokens !== undefined && call.graphql) return "show_tokens works with REST paths only; GraphQL replies hold only the fields the query asks for";
+  if (args.repo !== undefined) {
+    if (!call.graphql) return "repo works with graphql only; a REST path already names its repository (/repos/OWNER/REPO/...)";
+    const m = typeof args.repo === "string" ? REPO_ARG_RE.exec(args.repo.trim()) : null;
+    if (!m) return "repo must be OWNER/REPO";
+    const allowed = allowedOwners(env);
+    if (!allowed.includes(m[1].toLowerCase())) return `owner "${m[1]}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`;
+  }
   if (call.graphql) {
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
@@ -234,7 +256,8 @@ export function makeGithubApi({ gh, env = process.env }) {
     const miss = (d) => { const m = missingFields(d, paths); return m ? { fields_not_found: m.missing, keys_available: m.available } : {}; };
     const opts = args.accept ? { accept: args.accept } : {};
     if (call.graphql) {
-      const r = await gh("POST", "/graphql", { query: args.graphql, variables: args.variables || {} }, opts);
+      const route = graphqlRoute(args, env);
+      const r = await gh("POST", "/graphql", { query: args.graphql, variables: args.variables || {} }, route ? { ...opts, repo: route } : opts);
       const d = r.data || {};
       if (Array.isArray(d.errors) && d.errors.length && !d.data) {
         throw new Error(`github_api: GraphQL error: ${d.errors.map((e) => e && e.message).filter(Boolean).join("; ").slice(0, 500)}`);

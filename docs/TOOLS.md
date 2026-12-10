@@ -380,6 +380,7 @@ Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) w
 | `accept` | string |  | Optional media type, e.g. application/vnd.github.raw+json or application/vnd.github.diff |
 | `graphql` | string |  | A GraphQL document (instead of method + path). Mutations need API_GRAPHQL_WRITES=on on the server. |
 | `variables` | object |  | GraphQL variables |
+| `repo` | string |  | GraphQL only: OWNER/REPO the query is about, so the call uses that repository's token (another account's repo via the connect App or an extra token). Default: taken from variables owner + name (or repo) when that owner is allowed |
 | `all_pages` | boolean |  | GET only: follow page=1,2,... and merge list results in whole pages (max_items, at most 20 pages); _auto_paging.next_page continues |
 | `max_items` | integer |  | With all_pages: stop after this many items (default 1000) |
 | `verbosity` | "full" \| "lean" \| "minimal" |  | full (default) \| lean: no API links, users -> login, repos -> full_name \| minimal: lean + long text cut |
