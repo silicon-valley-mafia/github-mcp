@@ -66,6 +66,8 @@ enforced in the Worker **before** anything reaches the runner:
 - Level: `read-only` (get/list/search/read tools), `read-write` (+ create/update/commit/append), `full`
   (+ delete, merge, force-move a ref, move or delete files). Every way to merge a pull request is `full`:
   `merge_pull_request`, `enable_pull_request_auto_merge`, `gh_run pr merge`, `github_api PUT .../pulls/N/merge`.
+  So are repository settings that are hard to undo - making it public, archiving it, renaming it
+  (`update_repository` or `github_api PATCH /repos/OWNER/REPO`); other settings stay `read-write`.
   Unknown tools count as writes. Some arguments raise the
   level of a call (e.g. `update_ref` with `force`, `commit_files` with a delete, `*_write` with method delete).
 - Also: on/off, expiry, allowed / denied tools, repositories, write branches, protected paths, calls per minute,
