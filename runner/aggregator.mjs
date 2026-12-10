@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planMismatch, previewChanges } from "./plan.mjs";
+import { nearPathsHint } from "./near-paths.mjs";
 const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
@@ -626,6 +627,16 @@ export function makeNotFoundExplainer(gh) {
   };
 }
 
+// Usage audit 2026-12-11: 3 of 48 merges on 2026-12-10 got GitHub's bare "500 []" (a short GitHub outage), which says
+// nothing about whether the merge happened. After a 5xx the runner reads the pull request once and reports the truth.
+export function makeMergeChecker(gh) {
+  return async (owner, repo, n) => {
+    const r = await gh("GET", `/repos/${owner}/${repo}/pulls/${n}`, undefined, { allow: [404] });
+    if (!r || r.status === 404 || !r.data) return null;
+    return { merged: !!r.data.merged, merge_commit_sha: r.data.merge_commit_sha || null, state: r.data.state, head_sha: (r.data.head && r.data.head.sha) || null };
+  };
+}
+
 export async function explain404(gh, owner, repo, ref, path, err) {
   if (!err || err.status !== 404) return err;
   try {
@@ -635,7 +646,8 @@ export async function explain404(gh, owner, repo, ref, path, err) {
       const c = await gh("GET", `/repos/${owner}/${repo}/commits/${encPath(ref)}`, undefined, { allow: [404, 422] });
       if (c.status === 404 || c.status === 422) return new Error(`branch, tag or commit "${ref}" not found in ${owner}/${repo}`);
     }
-    if (path) return new Error(`${path} not found at ${ref || "the default branch"} in ${owner}/${repo}`);
+    // Usage audit 2026-12-11: name close real paths (other letter case, same name elsewhere, similar name) - one tree read.
+    if (path) return new Error(`${path} not found at ${ref || "the default branch"} in ${owner}/${repo}${await nearPathsHint(gh, owner, repo, ref, path)}`);
   } catch {}
   return err;
 }
@@ -1283,7 +1295,7 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -1411,6 +1423,25 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         try {
           const e = await explainNotFound(ea);
           if (e) c.text = `${failText(params.name, e.message)} (GitHub: ${text.slice(0, 300)})`;
+        } catch { /* keep GitHub's text */ }
+      }
+    }
+    if (method === "tools/call" && params && params.name === "merge_pull_request" && checkMerge && out && out.result && out.result.isError) {
+      const c = Array.isArray(out.result.content) ? out.result.content[0] : null;
+      const text = c && typeof c.text === "string" ? c.text : "";
+      const st = /: (5\d\d)\b/.exec(text);
+      const a = params.arguments || {};
+      const n = Number(a.pullNumber ?? a.pull_number);
+      if (st && typeof a.owner === "string" && typeof a.repo === "string" && Number.isInteger(n) && n > 0) {
+        try {
+          if (mergeCheckDelayMs > 0) await new Promise((r) => setTimeout(r, mergeCheckDelayMs));
+          const p = await checkMerge(a.owner, a.repo, n);
+          if (p && p.merged) {
+            out.result = { content: [{ type: "text", text: JSON.stringify({ sha: p.merge_commit_sha, merged: true, message: "Pull Request successfully merged",
+              note: `GitHub answered ${st[1]}, but reading the pull request afterwards shows it IS merged - do not merge again.` }) }] };
+          } else if (p) {
+            c.text = `${text} - checked afterwards: #${n} is NOT merged (state ${p.state}); nothing was changed. GitHub had a short server error: repeat the merge in a minute${p.head_sha ? ` (pass expectedHeadSha ${p.head_sha} to be safe)` : ""}.`;
+          }
         } catch { /* keep GitHub's text */ }
       }
     }
