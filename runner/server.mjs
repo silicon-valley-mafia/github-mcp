@@ -14,7 +14,7 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
-import { makeNotFoundExplainer, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats } from "./aggregator.mjs";
+import { makeNotFoundExplainer, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
@@ -431,6 +431,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     undo_commit: undoT.stats(),
     strict_args: { ...argStats },
     ref_retry: { tries: refRetryTries(), ...refRetryStats },
+    gh_read_retry: { retries: ghReadRetries(), statuses: [502, 503, 504], ...ghRetryStats },
     official_write_guard: { ...officialGuardStats },
     workflow_merge_guard: { ...workflowGuardStats },
     ...Object.fromEntries(extras.filter((x) => x && x.tool && x.stats).map((x) => [x.tool.name, x.stats()])),

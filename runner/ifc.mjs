@@ -56,7 +56,7 @@ export function ifcEnabled(env = process.env) {
 export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttlMs = 600000 }) {
   const enabled = ifcEnabled(env);
   const cache = new Map(); // "o/r" -> { priv, at }
-  const st = { enabled, labelled: 0, unlabelled: 0, lookups: 0, lookup_failures: 0 };
+  const st = { enabled, labelled: 0, unlabelled: 0, lookups: 0, lookup_failures: 0, last_failure: null };
 
   async function isPrivate(owner, repo) {
     const k = `${owner}/${repo}`.toLowerCase();
@@ -69,7 +69,12 @@ export function makeLabeler({ gh, env = process.env, now = () => Date.now(), ttl
       cache.set(k, { priv: d.private, at: now() });
       if (cache.size > 2000) cache.delete(cache.keys().next().value);
       return d.private;
-    } catch { st.lookup_failures++; return null; }
+    } catch (e) {
+      st.lookup_failures++;
+      // Live 2026-12-10: 2 of 3 lookups failed with no way to tell why. Keep the repository and a short reason.
+      st.last_failure = { at: new Date(now()).toISOString(), repo: `${owner}/${repo}`, why: String((e && e.message) || e).slice(0, 120) };
+      return null;
+    }
   }
 
   // tool, its arguments, its (successful) output -> label or null.

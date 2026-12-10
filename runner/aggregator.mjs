@@ -107,7 +107,24 @@ export function checkReadPath(p) {
 const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
 
 // ---------- GitHub API ----------
-export function makeGh(token, fetchImpl = fetch) {
+// GitHub now and then answers a READ with 502/503/504 ("No server is currently available to service your request")
+// or drops the connection. Live 2026-12-10: grep_repo failed twice in a row with that 503 and the agent got the raw
+// error. Reads (GET/HEAD) are now retried up to GH_READ_RETRIES (default 2) times after a short wait (0.5 s, then
+// 1.5 s; Retry-After is honoured up to 5 s). Writes are never retried here: GitHub may have applied a POST/PUT/PATCH
+// even when the answer was a 502, and a second try could do it twice (commitChanges has its own safe retry).
+export const ghRetryStats = { retried: 0, recovered: 0, gave_up: 0, last: null };
+const TRANSIENT_STATUS = new Set([502, 503, 504]);
+export function ghReadRetries(env = process.env) {
+  const n = Number(env.GH_READ_RETRIES);
+  return env.GH_READ_RETRIES != null && env.GH_READ_RETRIES !== "" && Number.isInteger(n) && n >= 0 && n <= 5 ? n : 2;
+}
+export function transientWaitMs(attempt, retryAfter) {
+  const ra = Number(retryAfter);
+  if (retryAfter != null && retryAfter !== "" && Number.isFinite(ra) && ra >= 0) return Math.min(ra * 1000, 5000);
+  return attempt === 0 ? 500 : 1500;
+}
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = ghReadRetries() } = {}) {
   return async function gh(method, url, body, opts = {}) {
     const headers = {
       authorization: `Bearer ${token}`,
@@ -118,9 +135,32 @@ export function makeGh(token, fetchImpl = fetch) {
     const rawBody = opts.rawBody !== undefined; // Buffer sent as-is (release asset uploads), with opts.contentType
     if (rawBody) { headers["content-type"] = opts.contentType || "application/octet-stream"; headers["content-length"] = String(opts.rawBody.length); }
     else if (body !== undefined) headers["content-type"] = "application/json";
-    const res = await fetchImpl(url.startsWith("http") ? url : API + url, {
-      method, headers, body: rawBody ? opts.rawBody : body === undefined ? undefined : JSON.stringify(body),
-    });
+    const target = url.startsWith("http") ? url : API + url;
+    const read = method === "GET" || method === "HEAD";
+    const tries = read ? 1 + retries : 1;
+    let res;
+    for (let i = 0; ; i++) {
+      let why = null;
+      try {
+        res = await fetchImpl(target, {
+          method, headers, body: rawBody ? opts.rawBody : body === undefined ? undefined : JSON.stringify(body),
+        });
+      } catch (e) {
+        if (i + 1 >= tries) { if (i) ghRetryStats.gave_up++; throw e; }
+        why = `network: ${String((e && e.message) || e).slice(0, 80)}`;
+        res = undefined;
+      }
+      if (!why) {
+        if (!TRANSIENT_STATUS.has(res.status) || opts.allow?.includes(res.status)) { if (i) ghRetryStats.recovered++; break; }
+        if (i + 1 >= tries) { if (i) ghRetryStats.gave_up++; break; }
+        why = `HTTP ${res.status}`;
+      }
+      const ra = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
+      if (res && typeof res.arrayBuffer === "function") await res.arrayBuffer().catch(() => {}); // free the connection
+      ghRetryStats.retried++;
+      ghRetryStats.last = { at: new Date().toISOString(), method, path: String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0].slice(0, 120), why };
+      await sleep(transientWaitMs(i, ra));
+    }
     if (opts.raw) {
       if (!res.ok) throw ghError(res.status, await res.text().catch(() => ""));
       return Buffer.from(await res.arrayBuffer());
