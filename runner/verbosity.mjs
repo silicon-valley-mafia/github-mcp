@@ -16,6 +16,7 @@
 // official tools have their own `fields` argument. Applied after verbosity; never on errors or non-JSON text.
 export const LEVELS = ["full", "lean", "minimal"];
 const KEEP_DESC = "Keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. [\"number\",\"title\",\"user.login\"]; max 50. Cuts replies a lot";
+export const KEEP_IGNORED = "keep_fields ignored: this reply has no JSON object or list to filter (content left unchanged)";
 let apiMod = null;
 const api = async () => (apiMod ||= await import("./github-api.mjs"));
 
@@ -33,7 +34,9 @@ export async function keepReply(reply, paths) {
     changed = true;
     return { ...c, text: JSON.stringify(projectReply(v, paths), null, 1) };
   });
-  if (!changed) return reply;
+  // Live 2026-12-10: get_file_contents + keep_fields came back unchanged with no hint - an ignored argument looks like
+  // it worked. Say so in one extra text item (the original content is left exactly as it was).
+  if (!changed) return { ...reply, result: { ...r, content: [...r.content, { type: "text", text: KEEP_IGNORED }] } };
   const res = { ...r, content };
   if (r.structuredContent !== undefined) res.structuredContent = projectReply(r.structuredContent, paths);
   return { ...reply, result: res };
