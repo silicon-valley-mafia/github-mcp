@@ -49,10 +49,38 @@ export const GITHUB_API_TOOL = {
       max_items: { type: "integer", minimum: 1, maximum: 5000, description: "With all_pages: stop after this many items (default 1000)" },
       verbosity: { type: "string", enum: LEVELS, description: "full (default) | lean: no API links, users -> login, repos -> full_name | minimal: lean + long text cut" },
       fields: { type: "array", items: { type: "string" }, description: "REST only: keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. [\"number\",\"title\",\"head.sha\"]; max 50" },
+      show_tokens: { type: "boolean", description: "REST only: true keeps the short-lived tokens GitHub puts in some replies (temp_clone_token, ?token= on raw download links); by default they are hidden and the reply says tokens_hidden" },
     },
     additionalProperties: false,
   },
 };
+
+// G6: short-lived tokens GitHub puts in some REST replies (a repo's temp_clone_token, ?token= on private raw
+// download links). Hidden by default so they do not end up in chat transcripts; show_tokens: true keeps them.
+export const TOKEN_HIDDEN = "[hidden - show_tokens: true shows it]";
+const RAW_RE = /^https:\/\/raw\.githubusercontent\.com\//i;
+export function hideTokens(v, c = { n: 0 }, depth = 0) {
+  if (v === null || depth > 40) return v;
+  if (typeof v === "string") {
+    if (RAW_RE.test(v) && /[?&]token=/i.test(v)) {
+      try {
+        const u = new URL(v);
+        if (u.searchParams.has("token")) { u.searchParams.delete("token"); c.n++; return u.toString(); }
+      } catch {}
+    }
+    return v;
+  }
+  if (Array.isArray(v)) return v.map((x) => hideTokens(x, c, depth + 1));
+  if (typeof v === "object") {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (k === "temp_clone_token" && typeof x === "string" && x) { o[k] = TOKEN_HIDDEN; c.n++; }
+      else o[k] = hideTokens(x, c, depth + 1);
+    }
+    return o;
+  }
+  return v;
+}
 
 const allowedOwners = (env) => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
 
@@ -185,7 +213,10 @@ export function makeGithubApi({ gh, env = process.env }) {
     stats.calls++;
     const level = args.verbosity === undefined ? "full" : String(args.verbosity).toLowerCase();
     const paths = args.fields === undefined ? null : parseApiFields(args.fields);
-    const shape = (d) => projectReply(slim(d, level), paths);
+    const hidden = { n: 0 };
+    const hide = (d) => (args.show_tokens === true ? d : hideTokens(d, hidden));
+    const shape = (d) => projectReply(slim(hide(d), level), paths);
+    const told = () => (hidden.n ? { tokens_hidden: hidden.n } : {});
     const opts = args.accept ? { accept: args.accept } : {};
     if (call.graphql) {
       const r = await gh("POST", "/graphql", { query: args.graphql, variables: args.variables || {} }, opts);
@@ -198,7 +229,7 @@ export function makeGithubApi({ gh, env = process.env }) {
     const query = { ...(args.query || {}) };
     if (!args.all_pages) {
       const r = await gh(call.method, withQuery(args.path, query), args.body, opts);
-      return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}) };
+      return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}), ...told() };
     }
     const per = Math.min(100, Math.max(1, Number(query.per_page) || 100));
     const max = Math.min(5000, Math.max(1, Number(args.max_items) || 1000));
@@ -208,7 +239,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       const r = await gh("GET", withQuery(args.path, { ...query, per_page: per, page }), undefined, opts);
       stats.pages++; pages++;
       const l = listOf(r.data);
-      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}) }; break; }
+      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}), ...told() }; break; }
       if (pages === 1) { merged = r.data; key = l.key; }
       items.push(...l.items);
       if (l.items.length < per) break; // a short page is the last one
@@ -218,7 +249,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       page++;
     }
     const data = key ? { ...merged, [key]: items } : items;
-    return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}),
+    return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}), ...told(),
       _auto_paging: { pages, items: items.length, per_page: per, stopped, next_page: next } };
   }
   return { tools: { github_api }, stats: () => ({ ...stats, graphql_writes: String(env.API_GRAPHQL_WRITES || "").toLowerCase() === "on" }) };

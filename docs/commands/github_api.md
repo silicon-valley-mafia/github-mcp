@@ -26,6 +26,7 @@ Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) w
 | `graphql` | string |  | A GraphQL document (instead of method + path). Mutations need API_GRAPHQL_WRITES=on on the server. |
 | `variables` | object |  | GraphQL variables |
 | `fields` | array of string |  | REST only: keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. ["number","title","head.sha"]; max 50 |
+| `show_tokens` | boolean |  | REST only: true keeps the short-lived tokens GitHub puts in some replies (temp_clone_token, ?token= on raw download links); by default they are hidden and the reply says tokens_hidden |
 
 ## Sub-actions (`method`)
 

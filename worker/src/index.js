@@ -377,7 +377,13 @@ const INSTRUCTIONS =
   "the REST/GraphQL API, the gh CLI, git sessions - goes through the one prefix tool `github`: {tool, arguments} | " +
   "{api:{...}} | {gh:{args:[...]}} | {find:\"words\"} | {schema:[names]}. Which extra tools are listed directly is the " +
   "owner's setting LISTED_TOOLS (admin page, or repo variable + workflow worker-settings.yml). The runner sleeps when idle; an error starting with " +
-  "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call.";
+  "RUNNER_STARTING means call wake_runner (or wait ~60 s) and repeat the same call. Proven recipes: (1) change code = " +
+  "update_ref {create_if_missing} a branch from the base commit, then patch_text (edits) or commit_files (new files, " +
+  "many files, one commit), open the pull request (create_pull_request), wait_for_checks, merge_pull_request with " +
+  "expectedHeadSha. (2) Risky writes: dry_run: true first, then repeat with the returned plan; pass an " +
+  "idempotency_key so a retry after a timeout never writes twice. (3) Reading: read_file_any_size lines + numbered " +
+  "before a lines edit; grep_repo searches private repos too; list replies page with next_offset / next_page - " +
+  "keep calling until it is null. (4) server_info tells which runner commit is answering.";
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
