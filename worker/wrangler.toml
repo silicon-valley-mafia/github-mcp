@@ -32,6 +32,16 @@ class_name = "BranchLock"
 tag = "v2"
 new_sqlite_classes = ["BranchLock"]
 
+# MCP Tasks (F1, src/tasks.js): one object per task id holds its status and result (strongly consistent, so tasks/get
+# resolves as soon as the task handle is sent); an alarm deletes it after the TTL (1 hour). Off: TASKS = "off".
+[[durable_objects.bindings]]
+name = "TASK_STORE"
+class_name = "TaskStore"
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["TaskStore"]
+
 # Every 5 minutes: if the admin page's auto-off timer ran out, turn the page off and start "admin page - DISABLE"
 # (deletes the passcode file). Does nothing (no GitHub call) otherwise. Cron triggers are on the Workers free plan.
 [triggers]

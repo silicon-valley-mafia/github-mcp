@@ -293,9 +293,9 @@ log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://
 register_once() {
   if [ "$TRANSPORT" = vpc ]; then
     jq -n --arg run "$RUN_ID" --arg role "$ROLE" --arg slot "$VPC_SLOT" --slurpfile t tools.json \
-      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap"], tools:$t[0].result.tools}' > register.json
+      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks"], tools:$t[0].result.tools}' > register.json
   else
-    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap"], tools:$t[0].result.tools}' > register.json
+    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap","tasks"], tools:$t[0].result.tools}' > register.json
   fi
   local tries=5 pause=3
   [ "$TRANSPORT" = vpc ] && { tries=8; pause=5; }

@@ -551,10 +551,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const usageReader = makeServerUsageReader(audit, sink, auditGh);
   const serve = withUsage(withAudit(gated, audit, keyOk, tally), usageReader, keyOk);
   const port = Number(process.env.PORT || 8090);
+  // F1 MCP Tasks (tasks.mjs): an x-mcp-task call is answered 202 and re-sent to this server itself (full pipeline);
+  // counted as in flight (memory guard) until its result is reported, so a hand-over waits for it.
+  const tasked = withTasks(serve, { selfUrl: `http://127.0.0.1:${port}`, workerUrl: process.env.WORKER_URL || "", runnerKey, keyOk,
+    hooks: { enter: () => memory.enter(), leave: () => memory.leave() }, log: (m) => console.log(m) });
   // #79: delete idle uploads every 5 minutes even when nobody uploads (frees disk in long runner sessions).
   setInterval(() => { try { sweepUploads(UPLOADS_ROOT); } catch {} }, 300000).unref();
   setInterval(() => { try { memory.tick(); } catch {} }, 10000).unref();
-  http.createServer((req, res) => { serve(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
+  http.createServer((req, res) => { tasked(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
   if (audit.enabled) {
     setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
