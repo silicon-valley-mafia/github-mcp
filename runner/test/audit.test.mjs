@@ -150,3 +150,21 @@ test("errMsgOf: only kind other, quotes / secrets / long ids removed, tags dropp
   const ev = cleanEvent({ tool: "t", decision: "allow", msg: "z".repeat(500) });
   assert.equal(ev.msg.length, 160);
 });
+
+test("failed command tools (gh_run / git_run / run_command): kind from stderr, msg = command + exit + stderr", async () => {
+  const { errKindOf, errMsgOf, commandErrorText } = await import("../audit.mjs");
+  const reply = (o) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: JSON.stringify(o, null, 1) }] } });
+  const gh404 = reply({ exit_code: 1, failed: true, command: "gh pr view", effect: "read", repo: "o/r", stdout: "", stderr: "HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/9)\n" });
+  assert.equal(errKindOf(gh404), "not_found", "was other: the JSON keys hid the stderr meaning");
+  const odd = reply({ exit_code: 1, failed: true, command: "gh workflow run", stdout: "", stderr: "could not create workflow dispatch event: HTTP 422: Workflow does not have workflow_dispatch trigger" });
+  assert.equal(errKindOf(odd), "other");
+  assert.equal(errMsgOf(odd, "other"), "gh workflow exit 1: could not create workflow dispatch event: HTTP 422: Workflow does not have workflow_dispatch trigger");
+  // only the first 2 words of a command are kept (a git commit message or file name never reaches the log)
+  assert.equal(commandErrorText(JSON.stringify({ command: "git commit -m secret words", exit_code: 128, stderr: "fatal: boom" })), "git commit exit 128: fatal: boom");
+  assert.equal(commandErrorText(JSON.stringify({ command: "npm test", exit_code: 2, stdout: "1 failing" })), "npm test exit 2: 1 failing", "stdout when stderr is empty");
+  assert.equal(commandErrorText("{\"a\":1}"), null, "no exit_code: not a command result");
+  assert.equal(commandErrorText("plain words"), null);
+  const plain = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "GitHub API 404: not found" }] } });
+  assert.equal(errKindOf(plain), "not_found", "other replies unchanged");
+  assert.equal(errKindOf(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })), undefined);
+});

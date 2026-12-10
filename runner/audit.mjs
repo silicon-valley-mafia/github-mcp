@@ -75,14 +75,33 @@ export const ERR_KINDS = [
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
   ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
 ];
-export function errKindOf(body) {
-  let text = "";
+// The error text of a JSON-RPC reply (null = not an error). A failed command tool (gh_run, git_run, run_command) answers
+// with a JSON object { command, exit_code, stderr, ... }: audit 2026-12-10 found 5 gh_run errors logged as kind "other"
+// with msg "{ …: 1, …: true, … }" (every quoted value blanked) - nobody could tell why they failed. Such a result becomes
+// "<first 2 words of the command> exit <code>: <stderr, else stdout>" before it is classified and cleaned.
+export function commandErrorText(text) {
+  const t = String(text || "").trim();
+  if (!t.startsWith("{")) return null;
+  let o;
+  try { o = JSON.parse(t); } catch { return null; }
+  if (!o || typeof o !== "object" || !Number.isInteger(o.exit_code)) return null;
+  const cmd = String(o.command || "command").trim().split(/\s+/).slice(0, 2).join(" ");
+  const out = String(o.stderr || "").trim() || String(o.stdout || "").trim();
+  return `${cmd} exit ${o.exit_code}${out ? `: ${out.slice(0, 600)}` : ""}`;
+}
+function errTextOf(body) {
+  let text;
   try {
     const m = JSON.parse(body);
     if (m && m.error) text = String(m.error.message || "");
     else if (m && m.result && m.result.isError) text = (m.result.content || []).map((c) => (c && c.type === "text" ? c.text : "")).join(" ");
-    else return undefined;
-  } catch { return undefined; }
+    else return null;
+  } catch { return null; }
+  return commandErrorText(text) ?? text;
+}
+export function errKindOf(body) {
+  let text = errTextOf(body);
+  if (text === null) return undefined;
   text = text.slice(0, 4000);
   for (const [k, re] of ERR_KINDS) if (re.test(text)) return k;
   return "other";
@@ -101,12 +120,8 @@ export const MSG_MAX = 120;
 export const MSG_KINDS = new Set(["other", "refused"]);
 export function errMsgOf(body, kind) {
   if (!MSG_KINDS.has(kind)) return undefined;
-  let text = "";
-  try {
-    const m = JSON.parse(body);
-    if (m && m.error) text = String(m.error.message || "");
-    else if (m && m.result && m.result.isError) text = (m.result.content || []).map((c) => (c && c.type === "text" ? c.text : "")).join(" ");
-  } catch { return undefined; }
+  let text = errTextOf(body);
+  if (text === null) return undefined;
   text = text.slice(0, 4000)
     .replace(/"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|\u201c[^\u201d\n]*\u201d/g, "\u2026");
   for (const [, re] of SECRET_SHAPES) text = text.replace(new RegExp(re.source, re.flags), "[secret]");
