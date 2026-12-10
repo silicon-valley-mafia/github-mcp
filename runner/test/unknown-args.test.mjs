@@ -9,7 +9,7 @@ test("unknownArgs: declared args and wrapper args pass; anything else is named, 
   assert.equal(A.unknownArgs(T, {}), null);
   assert.equal(A.unknownArgs(T, undefined), null);
   assert.deepEqual(A.OWN_PASS_ARGS, ["idempotency_key"]);
-  assert.deepEqual(A.OFFICIAL_PASS_ARGS, ["idempotency_key", "verbosity", "all_pages", "max_items"]);
+  assert.deepEqual(A.OFFICIAL_PASS_ARGS, ["idempotency_key", "verbosity", "all_pages", "max_items", "keep_fields"]);
   assert.equal(A.unknownArgs(T, { owner: "o", idempotency_key: "k" }), null);
   // wrapper args of the OFFICIAL path are not consumed for own tools: refused, not silently ignored
   for (const w of ["verbosity", "all_pages", "max_items", "fields"]) {

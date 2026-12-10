@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const SNAPSHOT_PATH = path.join(ROOT, "docs", "commands", "official-tools.json");
-export const WRAPPER_ARGS = ["all_pages", "idempotency_key", "max_items", "verbosity"];
+export const WRAPPER_ARGS = ["all_pages", "idempotency_key", "keep_fields", "max_items", "verbosity"];
 
 function toolsIn(value) {
   if (!value || typeof value !== "object") return [];

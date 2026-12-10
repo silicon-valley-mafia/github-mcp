@@ -1192,7 +1192,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
 // list_files / grep_repo schemas); verbosity + auto-paging wrap official / hosted calls only (verbosity.mjs, pager.mjs).
 // Letting e.g. `verbosity` through on an own tool was a silent ignore again (found live 2026-12-04, wait_for_checks).
 export const OWN_PASS_ARGS = ["idempotency_key"];
-export const OFFICIAL_PASS_ARGS = ["idempotency_key", "verbosity", "all_pages", "max_items"];
+export const OFFICIAL_PASS_ARGS = ["idempotency_key", "verbosity", "all_pages", "max_items", "keep_fields"];
 export const WRAPPER_ARGS = OFFICIAL_PASS_ARGS;
 // official = a tool of GitHub's server: its schemas leave additionalProperties out, so only an explicit `true` opts out.
 // Live 2026-12-09: a misspelt tool name came back as GitHub's bare "unknown tool \"x\"". The closest real names (edit

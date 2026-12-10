@@ -10,7 +10,34 @@
 // Advertised on read-only tools only (keeps tool schemas small); DEFAULT_VERBOSITY applies to every official /
 // hosted call that does not pass it - useful for clients whose tool list cannot be refreshed. Non-JSON text,
 // resources and errors are never touched. Runs after auto-paging and before the reply budget.
+// keep_fields (G1, 2026-12-10): read-only official / hosted tools also take keep_fields - a list of key names (dotted
+// paths allowed) to keep in every list item (or in the single object), the same rules as github_api `fields`
+// (parseApiFields / projectReply, loaded lazily: github-api.mjs imports this module). Named keep_fields because some
+// official tools have their own `fields` argument. Applied after verbosity; never on errors or non-JSON text.
 export const LEVELS = ["full", "lean", "minimal"];
+const KEEP_DESC = "Keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. [\"number\",\"title\",\"user.login\"]; max 50. Cuts replies a lot";
+let apiMod = null;
+const api = async () => (apiMod ||= await import("./github-api.mjs"));
+
+export async function keepReply(reply, paths) {
+  const r = reply && reply.result;
+  if (!paths || !r || r.isError || !Array.isArray(r.content)) return reply;
+  const { projectReply } = await api();
+  let changed = false;
+  const content = r.content.map((c) => {
+    if (!(c && c.type === "text" && typeof c.text === "string")) return c;
+    const t = c.text.trim();
+    if (!(t.startsWith("{") || t.startsWith("["))) return c;
+    let v;
+    try { v = JSON.parse(t); } catch { return c; }
+    changed = true;
+    return { ...c, text: JSON.stringify(projectReply(v, paths), null, 1) };
+  });
+  if (!changed) return reply;
+  const res = { ...r, content };
+  if (r.structuredContent !== undefined) res.structuredContent = projectReply(r.structuredContent, paths);
+  return { ...reply, result: res };
+}
 const KEEP_URLS = new Set(["html_url", "download_url", "browser_download_url"]);
 const DROP_KEYS = new Set(["node_id", "gravatar_id", "_links"]);
 const CUT = 400;
@@ -75,11 +102,12 @@ export function augmentTool(t) {
   if (!readOnly(t) || !t.inputSchema || !t.inputSchema.properties || t.inputSchema.properties.verbosity) return t;
   return { ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties,
     verbosity: { type: "string", enum: LEVELS, description: "full (default) | lean: no API links, users -> login, repos -> full_name | minimal: lean + long text cut" },
+    ...(t.inputSchema.properties.keep_fields ? {} : { keep_fields: { type: "array", items: { type: "string" }, description: KEEP_DESC } }),
   } } };
 }
 
 export function makeVerbosity(cfg = verbosityConfig()) {
-  const stats = { slimmed: 0, refused: 0 };
+  const stats = { slimmed: 0, refused: 0, kept: 0 };
   const onList = (r) => (r && r.result && Array.isArray(r.result.tools) ? { ...r, result: { ...r.result, tools: r.result.tools.map(augmentTool) } } : r);
   async function call(msg, send) {
     const p = msg.params || {};
@@ -96,9 +124,24 @@ export function makeVerbosity(cfg = verbosityConfig()) {
       level = v;
       fwd = { ...msg, params: { ...p, arguments: rest } };
     }
+    let paths = null;
+    const fa = fwd.params.arguments || {};
+    if ("keep_fields" in fa) {
+      const { keep_fields, ...rest } = fa;
+      try { paths = (await api()).parseApiFields(keep_fields); } catch (e) {
+        stats.refused++;
+        return { jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: `${p.name}: keep_${e.message}; nothing was read` }] } };
+      }
+      fwd = { ...fwd, params: { ...fwd.params, arguments: rest } };
+    }
     const r = await send(fwd);
-    const out = slimReply(r, level);
+    let out = slimReply(r, level);
     if (out !== r) stats.slimmed++;
+    if (paths) {
+      const kept = await keepReply(out, paths);
+      if (kept !== out) stats.kept++;
+      out = kept;
+    }
     return out;
   }
   return {
