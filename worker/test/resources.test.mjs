@@ -91,7 +91,8 @@ test("Worker: initialize + templates advertise resources; resources/read goes to
   j = await (await rpc(e, "resources/templates/list", {})).json();
   assert.deepEqual(j.result.resourceTemplates, RESOURCE_TEMPLATES);
   j = await (await rpc(e, "resources/list", {})).json();
-  assert.deepEqual(j.result.resources, []);
+  // F4: the only listed resources are the skills' SKILL.md files (github:// files are never enumerated)
+  assert.ok(j.result.resources.length >= 4 && j.result.resources.every((x) => x.uri.startsWith("skill://github-mcp/")));
   runnerReply = toolText({ text: "# hello", mime: "text/markdown", size: 7 });
   j = await (await rpc(e, "resources/read", { uri: "github://o/r/README.md?ref=main" })).json();
   assert.equal(sentToRunner.length, 1);
