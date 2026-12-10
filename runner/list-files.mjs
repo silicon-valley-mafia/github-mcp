@@ -95,6 +95,8 @@ export function makeListFiles({ gh }) {
       ref, path: prefix || "/", count: entries.length, offset, returned: files.length,
       next_offset: end < entries.length ? end : null,
       truncated_by_limit: end < entries.length, github_tree_truncated: !!t.truncated, files,
+      // Bug hunt 2026-12-10: offset 500 on a 9-entry folder answered returned 0 with no word why.
+      ...(offset > 0 && offset >= entries.length ? { offset_note: `offset ${offset} is past the last entry (${entries.length}); nothing returned - start at 0` } : {}),
     };
   };
 }
