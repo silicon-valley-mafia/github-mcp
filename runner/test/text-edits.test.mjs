@@ -96,8 +96,8 @@ test("lines: replace / delete whole lines; expect guards stale numbers", () => {
   assert.equal(run([{ lines: "1-2", new: "x\ny", expect: "one\ntwo\n" }]).text, "x\ny\nthree\nfour\nfive\n");
   assert.throws(() => run([{ lines: "1-2", new: "x", expect: "one\nTWO" }]), /lines 1-2 do not hold the expected text; they are now: "one\\ntwo"/);
   assert.throws(() => run([{ lines: "4-6", new: "x" }]), /lines 4-6 outside the file \(it has 5 lines\)/);
-  assert.throws(() => run([{ lines: "3-2", new: "x" }]), /outside the file/);
-  assert.throws(() => run([{ lines: "0", new: "x" }]), /outside the file/);
+  assert.throws(() => run([{ lines: "3-2", new: "x" }]), /lines 3-2 is backwards/);
+  assert.throws(() => run([{ lines: "0", new: "x" }]), /lines start at 1 \(got 0\)/);
   assert.throws(() => run([{ lines: "a-b", new: "x" }]), /lines must be "N", "N-M", N or \[N, M\]/);
 });
 
