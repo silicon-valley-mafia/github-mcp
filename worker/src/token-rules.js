@@ -58,7 +58,9 @@ export function parseRule(x) {
 // Text (lines, ";" also separates) or a list -> { rules, errors }. Blank lines and lines starting with # are skipped.
 export function parseRepoRules(input) {
   const items = Array.isArray(input) ? input
-    : String(input ?? "").split(/[\n;]+/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+    // 2026-12-11 (owner): "# ..." comment lines AND a trailing "# note" after a rule are allowed (no repository or
+    // token name contains "#"). The admin page keeps the text as typed (extra-tokens.js repo_rules_raw).
+    : String(input ?? "").split(/[\n;]+/).map((l) => l.replace(/#.*$/, "").trim()).filter(Boolean);
   const rules = [], errors = [];
   for (const it of items) {
     const r = parseRule(it);

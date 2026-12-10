@@ -12,7 +12,8 @@ test("rules: saved (text), normalised, shown as text, sent to the runner; versio
   const r = await extraAdmin(env, { action: "rules", rules: "Me/App = app\nme/* = main only\n# comment" });
   assert.equal(r.ok, true);
   assert.deepEqual(r.repo_rules, [{ repo: "me/app", token: "reserve", only: false }, { repo: "me/*", token: "main", only: true }]);
-  assert.equal(r.repo_rules_text, "me/app = reserve\nme/* = main only");
+  // 2026-12-11: shown as typed (comments kept); the rules themselves (above, and for the runner) stay normalised
+  assert.equal(r.repo_rules_text, "Me/App = app\nme/* = main only\n# comment");
   const rt = await runnerTokens(env);
   assert.deepEqual(rt.repo_rules, r.repo_rules);
   assert.equal(rt.version, 1);

@@ -38,6 +38,8 @@ export async function loadExtra(env) {
     tokens: Array.isArray(d && d.tokens) ? d.tokens : [],
     // #156 / #157 (token-rules.js): per-repository token rules and the internal-actions choice.
     repo_rules: Array.isArray(d && d.repo_rules) ? parseRepoRules(d.repo_rules).rules : [],
+    // 2026-12-11 (owner): the rules text as typed, so "# ..." comment lines survive a save
+    repo_rules_raw: typeof (d && d.repo_rules_raw) === "string" ? d.repo_rules_raw : "",
     internal_token: typeof (d && d.internal_token) === "string" ? parseInternalToken(d.internal_token).canonical : "" };
 }
 async function saveExtra(env, d) {
@@ -50,7 +52,16 @@ export function publicView(d) {
   return { prefer_default: d.prefer_default, max: EXTRA_MAX,
     tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
       expires: t.expires || null, added_at: t.added_at || null })),
-    repo_rules: d.repo_rules || [], repo_rules_text: (d.repo_rules || []).map(ruleText).join("\n"), internal_token: d.internal_token || "" };
+    repo_rules: d.repo_rules || [], repo_rules_text: rulesTextOf(d), internal_token: d.internal_token || "" };
+}
+// The text shown on the admin page: as typed (with its comments) when it still means exactly the saved rules, else
+// the rules written out one per line.
+export function rulesTextOf(d) {
+  const rules = (d && d.repo_rules) || [];
+  const canon = rules.map(ruleText).join("\n");
+  const raw = d && typeof d.repo_rules_raw === "string" ? d.repo_rules_raw : "";
+  if (raw && parseRepoRules(raw).rules.map(ruleText).join("\n") === canon) return raw;
+  return canon;
 }
 
 // GitHub check of a new token: the account it belongs to + its expiry ("never" for none).
@@ -120,7 +131,9 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const known = new Set(["main", "reserve", ...d.tokens.map((t) => t.name), ...(Array.isArray(b.known) ? b.known.map((x) => String(x).toLowerCase()) : [])]);
     const unknown = [...new Set(p.rules.map((r) => r.token).filter((t) => !known.has(t) && !t.startsWith("app:")))];
     if (unknown.length) return { status: 400, error: `no extra token named ${unknown.map((u) => `"${u}"`).join(", ")} (add it first, or use main / reserve)` };
+    if (typeof b.rules === "string" && b.rules.length > 20000) return { status: 400, error: "the rules text is longer than 20,000 characters" };
     d.repo_rules = p.rules;
+    d.repo_rules_raw = typeof b.rules === "string" ? b.rules.replace(/\r\n/g, "\n").replace(/\s+$/, "") : "";
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }

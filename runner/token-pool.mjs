@@ -23,6 +23,19 @@ const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").repla
 
 // #153: which installation-token format GitHub handed out (never the token itself): "stateless" = ghs_<APPID>_<JWT>
 // (two dots, ~520 characters, the default since 2026-10-02), "classic" = the old 40-character opaque form.
+// Internal routing hint (2026-12-11): { repo: "owner/repo" | null, init without the header }. Only a well-formed
+// owner/repo counts; the header is always removed so GitHub never receives it.
+export const ROUTE_HEADER = "x-mcp-route-repo";
+export function takeRouteHint(init = {}) {
+  const h = init && init.headers;
+  if (!h || typeof h !== "object" || Array.isArray(h)) return { repo: null, init };
+  const key = Object.keys(h).find((k) => k.toLowerCase() === ROUTE_HEADER);
+  if (!key) return { repo: null, init };
+  const { [key]: v, ...rest } = h;
+  const repo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(v || "")) ? String(v) : null;
+  return { repo, init: { ...init, headers: rest } };
+}
+
 export function tokenFormat(t) {
   if (typeof t !== "string" || !t) return null;
   const dots = (t.match(/\./g) || []).length;
@@ -419,11 +432,17 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     async fetch(url, init = {}) {
+      // Live 2026-12-11 (#187 test): POST /graphql names no repository, so a GraphQL ref update for another account's
+      // repo went out with the main token ("Could not resolve to a node"). Callers that know the repository send the
+      // internal header x-mcp-route-repo: owner/repo (gh opts.repo); routing uses it, GitHub never sees it.
+      const hint = takeRouteHint(init);
+      init = hint.init;
+      const route = hint.repo ? `https://api.github.com/repos/${hint.repo}/graphql` : url;
       // #131: a repository an extra token should serve (connection allowed, preference, access) goes out with it.
       // #152: an explicit choice uses exactly that identity: no extras, no switch-and-repeat.
       const want = tokenChoice();
       if (want !== "auto") {
-        const s = pickFor({ url });
+        const s = pickFor({ url: route });
         noteExtraTokenUsed(s.name);
         noteRequest(s.name);
         const res = await fetchImpl(url, await unsign(s, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } }));
@@ -433,8 +452,8 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       }
       // #156: a repository rule (prefer / only a token for this repository).
       // #274: a user-scoped request (e.g. /repos/o/r/subscription) acts as the owner: no rule, no extra token.
-      const userCall = isUserScoped({ url });
-      const rr0 = userCall ? null : repoOfUrl(url);
+      const userCall = isUserScoped({ url: route });
+      const rr0 = userCall ? null : repoOfUrl(route);
       if (rr0) {
         const m0 = String(init.method || "GET").toUpperCase();
         const rt = ruleToken({ owner: rr0.owner, repo: rr0.repo, write: m0 !== "GET" && m0 !== "HEAD" });
@@ -450,7 +469,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       }
       // #157: an internal call with its own INTERNAL_TOKEN choice skips the extra tokens (pickFor applies the choice).
       if (extras && !hardInternal() && !userCall) {
-        const rr = repoOfUrl(url);
+        const rr = repoOfUrl(route);
         const m = String(init.method || "GET").toUpperCase();
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
         if (ex) {
@@ -463,7 +482,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       let prev = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         let s;
-        if (attempt === 0) s = pickFor({ url });
+        if (attempt === 0) s = pickFor({ url: route });
         else { try { s = restrict(pick()); } catch { return prev; } if (s.name === prev.__src) return prev; }
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
         noteRequest(s.name);
@@ -471,7 +490,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");
         const limited = observe(s.name, res.headers, res.status, text);
-        if (!limited || attempt === 1 || pick().name === s.name || isUserScoped({ url })) return res;
+        if (!limited || attempt === 1 || pick().name === s.name || isUserScoped({ url: route })) return res;
         prev = res; prev.__src = s.name;
         stats.retried++;
       }

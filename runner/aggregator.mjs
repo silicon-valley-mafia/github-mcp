@@ -139,6 +139,9 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       "x-github-api-version": "2022-11-28",
       "user-agent": "custom-github-mcp",
     };
+    // opts.repo "owner/repo": routing hint for calls whose URL names no repository (POST /graphql); token-pool.mjs
+    // picks the token for that repository and strips the header before GitHub sees it.
+    if (typeof opts.repo === "string" && opts.repo) headers["x-mcp-route-repo"] = opts.repo;
     const rawBody = opts.rawBody !== undefined; // Buffer sent as-is (release asset uploads), with opts.contentType
     if (rawBody) { headers["content-type"] = opts.contentType || "application/octet-stream"; headers["content-length"] = String(opts.rawBody.length); }
     else if (body !== undefined) headers["content-type"] = "application/json";
