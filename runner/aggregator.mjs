@@ -220,7 +220,9 @@ export function permissionHint(status, headers, msg = "") {
   }
   const want = permHeader(headers, "x-accepted-oauth-scopes");
   if (want) {
-    const have = permHeader(headers, "x-oauth-scopes");
+    // x-oauth-scopes may be present but EMPTY (a classic token with no scopes) - that is the most useful case to say.
+    const raw = headers.get("x-oauth-scopes");
+    const have = typeof raw === "string" && (raw.trim() === "" || PERM_VALUE.test(raw.trim())) ? raw.trim() : null;
     return ` (${lead} the classic token scope ${want.split(",").map((s) => s.trim()).filter(Boolean).join(" or ")}${have !== null ? `; the token has: ${have || "no scopes"}` : ""})`;
   }
   return "";
