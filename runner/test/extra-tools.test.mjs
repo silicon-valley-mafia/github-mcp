@@ -205,6 +205,15 @@ test("grep_repo: 0 matches for a regex-looking plain pattern -> regex_hint (bug 
   assert.equal(out.regex_hint, undefined, "plain words: no hint");
   out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorLogOn" });
   assert.equal(out.regex_hint, undefined, "a match: no hint");
+  // live 2026-12-10: "actions_cleanup\(" searched the backslash too -> 0, and no hint
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorLogOn\\ =" });
+  assert.equal(out.regex_hint, undefined, "backslash + space is not punctuation: no hint");
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "errorLogOn\\(" });
+  assert.match(out.regex_hint, /^pattern has "\\\(": plain text needs no escaping, so the backslash was searched too - drop it, or pass regex: true$/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "a\\.js" });
+  assert.match(out.regex_hint, /has "\\\.": plain text needs no escaping/);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "x\\d" });
+  assert.match(out.regex_hint, /looks like a regular expression/, "\\d keeps the regex wording");
 });
 
 test("grep_repo: path_regex that lets no file through -> path_note (bug hunt 2026-12-10)", async () => {
