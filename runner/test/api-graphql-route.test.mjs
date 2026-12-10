@@ -2,7 +2,7 @@
 // another account's repo (connect App / extra token) does not go out with the main token.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeGithubApi, graphqlRoute, GITHUB_API_TOOL } from "../github-api.mjs";
+import { makeGithubApi, graphqlRoute, joinRepoArgs, GITHUB_API_TOOL } from "../github-api.mjs";
 
 const ENV = { ALLOWED_OWNERS: "me,friend" };
 function fake() {
