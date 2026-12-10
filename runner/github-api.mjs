@@ -95,6 +95,8 @@ export function guard(call, args, env = process.env) {
     let err; try { parseApiFields(args.fields); } catch (e) { err = e.message; }
     if (err) return err;
   }
+  if (args.show_tokens !== undefined && typeof args.show_tokens !== "boolean") return "show_tokens must be true or false";
+  if (args.show_tokens !== undefined && call.graphql) return "show_tokens works with REST paths only; GraphQL replies hold only the fields the query asks for";
   if (call.graphql) {
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
@@ -183,6 +185,18 @@ export function projectReply(data, paths) {
   return l.key === null ? items : { ...data, [l.key]: items };
 }
 
+// Live 2026-12-10: keep_fields ["nubmer","titel"] answered [{},{}] - a typo looked like empty data. Paths whose first
+// key is in none of the projected objects are reported, with the keys that are there. null = every path matched.
+export function missingFields(data, paths) {
+  if (!paths) return null;
+  const l = listOf(data);
+  const targets = !l || (l.key !== null && paths.every((x) => Object.hasOwn(data, x.split(".")[0]))) ? [data] : l.items;
+  const objs = targets.filter((o) => o && typeof o === "object" && !Array.isArray(o));
+  if (!objs.length) return null; // empty list: nothing to judge
+  const missing = paths.filter((p) => !objs.some((o) => Object.hasOwn(o, p.split(".")[0])));
+  return missing.length ? { missing, available: Object.keys(objs[0]).slice(0, 40) } : null;
+}
+
 function withQuery(path, query) {
   const [base, q0] = path.split("?");
   const sp = new URLSearchParams(q0 || "");
@@ -217,6 +231,7 @@ export function makeGithubApi({ gh, env = process.env }) {
     const hide = (d) => (args.show_tokens === true ? d : hideTokens(d, hidden));
     const shape = (d) => projectReply(slim(hide(d), level), paths);
     const told = () => (hidden.n ? { tokens_hidden: hidden.n } : {});
+    const miss = (d) => { const m = missingFields(d, paths); return m ? { fields_not_found: m.missing, keys_available: m.available } : {}; };
     const opts = args.accept ? { accept: args.accept } : {};
     if (call.graphql) {
       const r = await gh("POST", "/graphql", { query: args.graphql, variables: args.variables || {} }, opts);
@@ -229,7 +244,7 @@ export function makeGithubApi({ gh, env = process.env }) {
     const query = { ...(args.query || {}) };
     if (!args.all_pages) {
       const r = await gh(call.method, withQuery(args.path, query), args.body, opts);
-      return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}), ...told() };
+      return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() };
     }
     const per = Math.min(100, Math.max(1, Number(query.per_page) || 100));
     const max = Math.min(5000, Math.max(1, Number(args.max_items) || 1000));
@@ -239,7 +254,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       const r = await gh("GET", withQuery(args.path, { ...query, per_page: per, page }), undefined, opts);
       stats.pages++; pages++;
       const l = listOf(r.data);
-      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}), ...told() }; break; }
+      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() }; break; }
       if (pages === 1) { merged = r.data; key = l.key; }
       items.push(...l.items);
       if (l.items.length < per) break; // a short page is the last one
@@ -249,7 +264,7 @@ export function makeGithubApi({ gh, env = process.env }) {
       page++;
     }
     const data = key ? { ...merged, [key]: items } : items;
-    return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}), ...told(),
+    return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}), ...miss(data), ...told(),
       _auto_paging: { pages, items: items.length, per_page: per, stopped, next_page: next } };
   }
   return { tools: { github_api }, stats: () => ({ ...stats, graphql_writes: String(env.API_GRAPHQL_WRITES || "").toLowerCase() === "on" }) };
