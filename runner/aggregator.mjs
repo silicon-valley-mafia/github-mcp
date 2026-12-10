@@ -945,6 +945,17 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           : src[0] === "content_base64" ? decodeBase64Strict(f.content_base64, `${f.path} content_base64`) : readUpload(f.upload_id);
         return { path: f.path, bytes };
       });
+      // One call writing both "p" and "p/x": a path can't be a file and a folder at once. The dry run promised both
+      // and the real call got GitHub's bare "422 GitRPC::BadObjectState" (live 2026-12-10). Deleting "p" while
+      // writing "p/x" stays allowed (that is how a file becomes a folder).
+      const writes = new Set(files.filter((f) => !f.delete).map((f) => f.path));
+      for (const p of writes) {
+        const parts = p.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          const dir = parts.slice(0, i).join("/");
+          if (writes.has(dir)) throw new Error(`${dir} is written as a file and is also the folder of ${p} in the same call; a path can't be both; nothing written`);
+        }
+      }
       const pa = planArgs(a);
       const r = await commitChanges(gh, {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, skipUnchanged: true, ...pa,
