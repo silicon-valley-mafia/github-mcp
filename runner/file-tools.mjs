@@ -6,7 +6,7 @@
 //                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
 // Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
 // the write-path rules (.github/workflows/ and .git are refused).
-import { checkRepo, checkWritePath, checkReadPath, checkMessage, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, checkMessage, explain404, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_PADDED_FILE = 1024 * 1024;
@@ -275,7 +275,8 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       } else {
         if (!a.path) throw new Error("give path or blob_sha");
         checkReadPath(a.path);
-        buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref);
+        // Bug hunt 2026-12-10 (live): a missing file said only "GitHub API 404: Not Found"; same explanation as read_file_any_size now
+        try { buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, a.path, e); }
         label = { path: a.path, ref: a.ref || null };
       }
       if (buf.length > MAX_PADDED_FILE) throw new Error(`file is ${buf.length} bytes; read_file_padded takes up to 1 MiB (use read_file_any_size slices)`);

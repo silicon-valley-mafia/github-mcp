@@ -145,7 +145,8 @@ export function makeOverviewTools({ gh }) {
         const ref = a.ref || r.default_branch;
         const q = `ref=${encodeURIComponent(ref)}`;
         const errors = {};
-        const part = async (name, fn) => { try { return await fn(); } catch (e) { errors[name] = short(e); return undefined; } };
+        const statuses = {};
+        const part = async (name, fn) => { try { return await fn(); } catch (e) { errors[name] = short(e); if (e && e.status) statuses[name] = e.status; return undefined; } };
         const [langs, commit, release, tree, readme, pkg] = await Promise.all([
           part("languages", async () => (await gh("GET", `${base}/languages`)).data || {}),
           part("last_commit", async () => ((await gh("GET", `${base}/commits?sha=${encodeURIComponent(ref)}&per_page=1`)).data || [])[0] || null),
@@ -156,6 +157,11 @@ export function makeOverviewTools({ gh }) {
             : undefined,
           part("package_json", async () => { try { return (await gh("GET", `${base}/contents/package.json?${q}`, undefined, { accept: "application/vnd.github.raw", raw: true })).toString("utf8"); } catch (e) { if (e.status === 404) return null; throw e; } }),
         ]);
+        // Bug hunt 2026-12-10 (live): ref "nope-branch" answered ok with errors {tree: 404, last_commit: 404} - looked like an
+        // empty repository. A ref the caller gave that neither the commits nor the tree call can find does not exist.
+        if (a.ref && [404, 422].includes(statuses.last_commit) && [404, 422].includes(statuses.tree)) {
+          throw new Error(`branch, tag or commit "${String(a.ref).slice(0, 100)}" not found in ${a.owner}/${a.repo} (default branch: ${r.default_branch}); nothing read`);
+        }
         const out = {
           repository: {
             full_name: r.full_name, description: r.description || null, url: r.html_url, private: !!r.private,
