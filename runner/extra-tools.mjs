@@ -28,6 +28,12 @@ function checkSha(s, what) {
   return v;
 }
 // Which git ref-name rule a name breaks (the refusal said only "bad branch name" - also for tags; bug hunt 2026-12-10).
+// The other issue (owner/repo default to the call's) is the issue itself?
+function sameIssue(a, owner, repo, number, n) {
+  const lc = (x) => String(x || "").toLowerCase();
+  return lc(owner || a.owner) === lc(a.owner) && lc(repo || a.repo) === lc(a.repo) && Number(number) === Number(n);
+}
+
 export function refWhy(b) {
   if (/\s/.test(b)) return "no spaces";
   if (/[~^:?*[\\]/.test(b)) return "none of ~ ^ : ? * [ or backslash";
@@ -637,6 +643,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     async issue_dependencies(a) {
       checkRepo(a.owner, a.repo);
       const n = issueNumber(a.issue_number);
+      // Bug hunt 2026-12-10 (live): GitHub refused it with a 422 only after the issue lookup; say it up front.
+      if (a.action === "add_blocked_by" && sameIssue(a, a.blocking_owner, a.blocking_repo, a.blocking_issue_number, n)) throw new Error(`issue #${n} can't block itself; nothing changed`);
       try {
         return await (async () => {
           const base = `/repos/${a.owner}/${a.repo}/issues/${n}/dependencies`;
@@ -782,6 +790,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
     async sub_issues(a) {
       checkRepo(a.owner, a.repo);
       const n = issueNumber(a.issue_number);
+      if (a.action === "add" && sameIssue(a, a.sub_owner, a.sub_repo, a.sub_issue_number, n)) throw new Error(`issue #${n} can't be its own sub-issue; nothing changed`);
       try {
         return await (async () => {
           const base = `/repos/${a.owner}/${a.repo}/issues/${n}`;
