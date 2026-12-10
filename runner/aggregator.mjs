@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planMismatch, previewChanges } from "./plan.mjs";
+import { nearPathsHint } from "./near-paths.mjs";
 const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
@@ -635,7 +636,8 @@ export async function explain404(gh, owner, repo, ref, path, err) {
       const c = await gh("GET", `/repos/${owner}/${repo}/commits/${encPath(ref)}`, undefined, { allow: [404, 422] });
       if (c.status === 404 || c.status === 422) return new Error(`branch, tag or commit "${ref}" not found in ${owner}/${repo}`);
     }
-    if (path) return new Error(`${path} not found at ${ref || "the default branch"} in ${owner}/${repo}`);
+    // Usage audit 2026-12-11: name close real paths (other letter case, same name elsewhere, similar name) - one tree read.
+    if (path) return new Error(`${path} not found at ${ref || "the default branch"} in ${owner}/${repo}${await nearPathsHint(gh, owner, repo, ref, path)}`);
   } catch {}
   return err;
 }
