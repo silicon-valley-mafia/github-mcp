@@ -79,6 +79,13 @@ test("checkWorkPath", () => {
   assert.equal(checkWorkPath("a/b.sh"), null);
   assert.equal(checkWorkPath(".github/workflows/x.yml"), null, "allowed locally; git_push refuses it");
   for (const p of ["/etc/x", "../x", "a/../b", "a//b", ".git/hooks/pre-commit", ".GIT/config", "~/x", "a\\b", "", 5]) assert.ok(checkWorkPath(p), String(p));
+  // the reason is named (live 2026-12-10: "../escape.txt" said only `refused path "../escape.txt"`)
+  assert.equal(checkWorkPath("../escape.txt"), 'refused path "../escape.txt" (".." would leave the work tree)');
+  assert.equal(checkWorkPath("a//b"), 'refused path "a//b" (empty folder name (//))');
+  assert.equal(checkWorkPath("a/"), 'refused path "a/" (a file path can\'t end with /)');
+  assert.equal(checkWorkPath("./a"), 'refused path "./a" ("." is not allowed as a path part)');
+  assert.match(checkWorkPath("a\\b"), /not a backslash/);
+  assert.match(checkWorkPath(""), /^bad path: give a path/);
 });
 
 test("gitConfig defaults and bounds", () => {

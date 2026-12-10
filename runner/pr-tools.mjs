@@ -132,8 +132,11 @@ export function makePrTools({ gh }) {
         if (!Array.isArray(nums) || !nums.length) throw new Error("numbers must be a list of 1-30 pull request numbers");
         if (nums.length > PR_LIMITS.numbersMax) throw new Error(`numbers: at most ${PR_LIMITS.numbersMax} pull requests per call (got ${nums.length}); split into several calls`);
         const list = nums.map((x) => Number(x));
-        if (list.some((x) => !Number.isInteger(x) || x < 1)) throw new Error("numbers must be whole numbers of 1 or more");
-        if (new Set(list).size !== list.length) throw new Error("numbers contains a repeat");
+        // name the offender (live 2026-12-10: "numbers contains a repeat" did not say which)
+        const badN = nums.filter((x, i) => !Number.isInteger(list[i]) || list[i] < 1);
+        if (badN.length) throw new Error(`numbers must be whole numbers of 1 or more (not ${badN.slice(0, 5).map((x) => JSON.stringify(x)).join(", ")})`);
+        const dup = [...new Set(list.filter((x, i) => list.indexOf(x) !== i))];
+        if (dup.length) throw new Error(`numbers contains a repeat: ${dup.slice(0, 10).join(", ")} - give each pull request once`);
         if (a.include !== undefined && (!Array.isArray(a.include) || a.include.some((x) => !PR_INCLUDE.includes(x)))) throw new Error(`include: only ${PR_INCLUDE.join(", ")}`);
         const include = a.include || [];
         const bodyChars = clamp(a.body_chars, 0, PR_LIMITS.bodyMax, PR_LIMITS.bodyDefault);
