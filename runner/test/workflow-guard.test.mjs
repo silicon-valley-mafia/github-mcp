@@ -125,3 +125,10 @@ test("update_ref refuses creating or moving a ref onto new workflow content (not
   await assert.rejects(t.update_ref({ owner: "me", repo: "r", ref: "feat", sha: h("c"), force: true }), /refs\/heads\/feat to cccccccccccc would change/);
   assert.equal(gh.calls.filter((c) => c.startsWith("POST")).length, 0, "no write reached GitHub");
 });
+
+test("official enable_pull_request_auto_merge (pull_number) goes through the guard like merge_pull_request", async () => {
+  const g = makeOfficialWriteGuard(repo(base()), { checked: 0, refused: 0, last: null });
+  assert.match(await g("enable_pull_request_auto_merge", { owner: "me", repo: "r", pull_number: 1 }), /pull request #1 would change/);
+  assert.equal(await g("enable_pull_request_auto_merge", { owner: "me", repo: "r", pull_number: 2 }), null);
+  assert.equal(await runWithContext({ workflows: true }, () => g("enable_pull_request_auto_merge", { owner: "me", repo: "r", pull_number: 1 })), null);
+});

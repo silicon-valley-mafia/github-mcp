@@ -41,6 +41,9 @@ const EXPLICIT = {
   check_dependency_vulnerabilities: "read", semantic_issue_similarity_search: "read", github_support_docs_search: "read",
   run_secret_scanning: "read",
   merge_pull_request: "destructive", mark_all_notifications_read: "write", delete_file: "destructive",
+  // Official main 2026-12-01 (github-mcp-server PR #3986, not yet in a release): auto-merge is a merge that happens
+  // later, so it gets the same level as merge_pull_request (without this line the name would fall to "write").
+  enable_pull_request_auto_merge: "destructive",
 };
 const READ_RE = /^(get_|list_|search_|read_)/;
 const DESTRUCTIVE_RE = /^(delete_|remove_|dismiss_)/;
@@ -88,6 +91,9 @@ export function parseApiCall(args = {}) {
   else if ((segs[0] === "orgs" || segs[0] === "users") && segs[1]) { owner = segs[1]; scope = segs[0] === "orgs" ? "org" : "user"; }
   let effect = method === "GET" || method === "HEAD" ? "read" : method === "DELETE" ? "destructive" : "write";
   if (effect === "write" && /\/transfer$/.test(path)) effect = "destructive"; // moving a repository away
+  // Merging a pull request is destructive everywhere else (merge_pull_request, gh pr merge); the raw API was "write",
+  // so a read-write connection could merge through github_api (found 2026-12-11).
+  if (method === "PUT" && /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge\/?$/.test(path)) effect = "destructive";
   return { method, path, graphql: false, write: effect !== "read", effect, owner, repo, scope };
 }
 // "METHOD path-glob" rules, e.g. "GET *", "POST /repos/me/*/releases*", "GRAPHQL query".
@@ -479,7 +485,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
         : tool === "git_branch_transfer" ? [args.branch || args.source_branch, args.delete_source ? args.source_branch : null]
         : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
         .map((v) => v.replace(/^(refs\/)?heads\//, ""));
-      if (tool === "merge_pull_request") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
+      if (tool === "merge_pull_request" || tool === "enable_pull_request_auto_merge") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
       if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
       const badB = names.find((b) => !anyGlob(p.write_branches, b));
       if (badB) return no("branch_not_allowed", `Writing to branch "${badB}" is not allowed for this connection (admin page → write branches).`);

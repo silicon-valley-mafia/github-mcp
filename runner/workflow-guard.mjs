@@ -127,3 +127,58 @@ export async function checkApiWorkflows(gh, call, body, readRef = currentRef, st
   }
   return null;
 }
+
+// gh_run (found 2026-12-11): two gh commands change a branch without a file write and never reached the checks above -
+// `gh pr merge` (also with --auto: GitHub merges later) and `gh repo sync` (brings the parent's branch into a fork).
+// Options that take a value, per command, so the value is not mistaken for the pull request number.
+const PR_MERGE_VALUE_OPTS = new Set(["--body", "-b", "--body-file", "-F", "--subject", "-t", "--author-email", "-A", "--match-head-commit"]);
+function ghPositionals(args, valueOpts) {
+  const out = [];
+  for (let i = 2; i < args.length; i++) {
+    const a = String(args[i]);
+    if (a.startsWith("-") && a !== "-") { if (!a.includes("=") && valueOpts.has(a)) i++; continue; }
+    out.push(a);
+  }
+  return out;
+}
+function ghOption(args, names) {
+  for (let i = 2; i < args.length; i++) {
+    const a = String(args[i]);
+    for (const n of names) {
+      if (a === n) return args[i + 1] === undefined ? null : String(args[i + 1]);
+      if (n.startsWith("--") && a.startsWith(`${n}=`)) return a.slice(n.length + 1);
+    }
+  }
+  return null;
+}
+
+// `call` = parseGhCall result, `args` = the gh argument list. Returns a refusal text or null.
+export function checkGhWorkflows(gh, call, args, stats = workflowGuardStats) {
+  if (!call || call.error || !Array.isArray(args)) return null;
+  const { owner, repo } = call;
+  if (call.group === "pr" && call.sub === "merge") {
+    const n = ghPositionals(args, PR_MERGE_VALUE_OPTS)[0];
+    if (n !== undefined && /^\d+$/.test(n)) return checkPullMergeWorkflows(gh, owner, repo, Number(n), stats);
+    return run(stats, "gh pr merge", async () => {
+      stats.refused++;
+      stats.last = { what: "gh pr merge", at: new Date().toISOString() };
+      return `gh pr merge: give the pull request NUMBER (e.g. ["pr","merge","12","--squash"]) so the merge can be checked for .github/workflows/ changes; ${WORKFLOWS_OFF_TEXT}. Nothing was changed`;
+    });
+  }
+  if (call.group === "repo" && call.sub === "sync") {
+    const g = G(gh);
+    const what = `gh repo sync of ${owner}/${repo}`;
+    return run(stats, what, async () => {
+      const info = await g("GET", `/repos/${owner}/${repo}`);
+      const d = info.data || {};
+      const branch = ghOption(args, ["--branch", "-b"]) || d.default_branch;
+      const src = ghOption(args, ["--source", "-s"]) || (d.parent && d.parent.full_name);
+      if (!src) return null; // not a fork and no --source: gh refuses it itself
+      const [so, sr] = String(src).split("/");
+      if (!so || !sr || !branch) throw new Error(`can't tell the source (${src}) or branch (${branch})`);
+      const [mine, theirs] = await Promise.all([workflowsSig(g, owner, repo, branch), workflowsSig(g, so, sr, branch)]);
+      return mine === theirs ? null : refused(stats, what, `${src} ${branch} has other workflow files than ${owner}/${repo} ${branch}`);
+    });
+  }
+  return null;
+}
