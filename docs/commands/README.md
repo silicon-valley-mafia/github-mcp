@@ -35,7 +35,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 - [Security (code scanning, Dependabot, secrets, advisories)](#security-code-scanning-dependabot-secrets-advisories) (16)
 - [Notifications](#notifications) (6)
 - [Pull requests and reviews](#pull-requests-and-reviews) (13)
-- [Issues, labels, milestones](#issues-labels-milestones) (19)
+- [Issues, labels, milestones](#issues-labels-milestones) (20)
 - [Copilot, Spaces and automations](#copilot-spaces-and-automations) (20)
 - [Files and content](#files-and-content) (22)
 - [Branches, refs, commits and tags](#branches-refs-commits-and-tags) (8)
@@ -47,7 +47,6 @@ Unknown argument names are refused on every command, so a typo never runs silent
 - [Users, teams and organizations](#users-teams-and-organizations) (3)
 - [REST, GraphQL and gh CLI](#rest-graphql-and-gh-cli) (2)
 - [Wiki](#wiki) (1)
-- [Other](#other) (1)
 
 ## Server and connection
 
@@ -154,6 +153,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`add_issue_comment`](add_issue_comment.md) | Add a comment and/or reaction to a specific issue or issue comment in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue`](assign_copilot_to_issue.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
+| [`find_duplicate`](find_duplicate.md) | Find likely duplicate issues for an existing issue in a GitHub repository. | write | official |
 | [`get_label`](get_label.md) | Get a specific label from a repository. | read | official |
 | [`issue_artifact_read`](issue_artifact_read.md) | List or get GitHub issue artifacts including their bodies. | write | official |
 | [`issue_artifact_write`](issue_artifact_write.md) | Create, update, or delete a GitHub issue artifact. | write | official |
@@ -312,12 +312,6 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | command | what it does | class | source |
 |---|---|---|---|
 | [`wiki`](wiki.md) | The wiki of a repository (GitHub has no API for wikis; this works through git). | depends on the arguments (judged per call) | this server |
-
-## Other
-
-| command | what it does | class | source |
-|---|---|---|---|
-| [`find_duplicate`](find_duplicate.md) | Find likely duplicate issues for an existing issue in a GitHub repository. | write | official |
 
 ## Keeping this reference current
 
