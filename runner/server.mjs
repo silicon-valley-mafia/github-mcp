@@ -16,7 +16,7 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
-import { makeNotFoundExplainer, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries } from "./aggregator.mjs";
+import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
@@ -464,9 +464,10 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Unsigned bot commits (commit-signing.mjs): official commit writes that would use the app token run as our own.
   const officialCommitRoute = pool ? makeUnsignedOfficialWrites({ gh, pool, commitChanges }) : null;
   const explainNotFound = makeNotFoundExplainer(gh);
-  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound })
+  const checkMerge = makeMergeChecker(gh);
+  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
     : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
-      callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound });
+      callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge });
   return { ...h, http: withRedaction(h.http, red) };
 }
 
