@@ -17,7 +17,7 @@ Next pieces: `{ "upload_id": "<id from the first reply>", "seq": 1, "data_base64
 { "stored": true, "upload_id": "3f2a...e9", "seq": 0, "chunk_bytes": 2700, "chunk_sha256": "...", "pieces": 1, "total_bytes": 2700 }
 ```
 
-With `chunk_sha256` and a damaged piece: `{ "stored": false, "reason": "chunk_sha256 mismatch, piece not stored; send it again", ... }`.
+With `chunk_sha256` and a damaged piece (an error reply, `isError: true`): `{ "stored": false, "refused": true, "reason": "chunk_sha256 mismatch, piece not stored; send it again", ... }`.
 
 ## Limits and refusals
 

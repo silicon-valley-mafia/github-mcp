@@ -106,7 +106,7 @@ export function makeReleaseTools({ gh, fetchImpl = fetch, sleep = pause, retryMs
         if (bytes.length > MAX_FILE) throw new Error(`file is ${bytes.length} bytes, over this tool's 100 MB limit`);
         const h = sha256(bytes);
         if (a.expected_sha256 && a.expected_sha256.toLowerCase() !== h) {
-          return { uploaded: false, reason: "sha256 mismatch, nothing uploaded", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
+          return { uploaded: false, refused: true, reason: "sha256 mismatch, nothing uploaded", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
         }
 
         // Same name already there? GitHub would answer 422; say it plainly, or replace when asked.
@@ -115,7 +115,7 @@ export function makeReleaseTools({ gh, fetchImpl = fetch, sleep = pause, retryMs
         let replacedAsset = null;
         if (old) {
           if (a.overwrite !== true) {
-            return { uploaded: false, reason: `release ${release.tag_name} already has an asset named "${name}" (id ${old.id}, ${old.size} bytes); pass overwrite: true to replace it`, existing_asset_id: old.id };
+            return { uploaded: false, refused: true, reason: `release ${release.tag_name} already has an asset named "${name}" (id ${old.id}, ${old.size} bytes); pass overwrite: true to replace it`, existing_asset_id: old.id };
           }
           await gh("DELETE", `/repos/${a.owner}/${a.repo}/releases/assets/${old.id}`);
           replacedAsset = { id: old.id, size: old.size };
