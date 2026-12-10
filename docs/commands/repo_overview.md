@@ -26,6 +26,7 @@ One-call overview of a repository before reading its files: description, default
 | `readme_chars` | integer |  | README characters returned (0-8000, default 1500; 0 = none) |
 | `docs` | boolean |  | true adds `docs`: every documentation file (Markdown / reStructuredText / AsciiDoc in docs/, doc/, documentation/, wiki/, guides/, top-level *.md, llms.txt) with its size - from the same tree, no extra calls |
 | `doc_titles` | integer |  | With docs: read the first N listed files for their title (first heading or front-matter title; 0-30, default 10; one call each) |
+| `docs_max` | integer |  | With docs: most files listed (1-300, default 60; top level and shallow folders first, the reply says how many were left out) |
 
 ## Extra arguments added by this server
 
