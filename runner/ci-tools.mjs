@@ -257,8 +257,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
     // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test");
     // an entry with * is an explicit wildcard ("*macos*").
+    const named = checks.length;
     if (ignore.length) checks = checks.filter((c) => !ignoreMatch(ignore, String(c.name || "").toLowerCase()));
-    return { checks, warnings, dropped: reported - checks.length };
+    return { checks, warnings, dropped: reported - checks.length, ignoredAll: named > 0 && checks.length === 0 };
   }
 
   async function failureLogs(a, failed, logLines, maxJobs) {
@@ -327,14 +328,15 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const target = await resolve(a);
         const t0 = now();
         const deadline = t0 + timeout * 1000;
-        let polls = 0, checks, v, warnings, dropped = 0;
+        let polls = 0, checks, v, warnings, dropped = 0, ignoredAll = false;
         for (;;) {
-          ({ checks, warnings, dropped = 0 } = await look(a, target.sha, names, ignore));
+          ({ checks, warnings, dropped = 0, ignoredAll = false } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
           // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
-          // polling. When names / ignore leave out every reported check there is nothing to wait for: stop and say so.
-          const allFiltered = v.state === "no_checks" && dropped > 0;
+          // polling. When ignore leaves out every (named) check there is nothing to wait for: stop and say so. A names
+          // filter that matches nothing YET keeps waiting (that job may simply not have started).
+          const allFiltered = v.state === "no_checks" && ignoredAll;
           const done = allFiltered || v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
           const left = deadline - now();
           if (done || left <= 0) break;
@@ -356,7 +358,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ...(warnings.length ? { warnings } : {}),
           ...(dropped ? { filtered_out: dropped } : {}),
           ...(v.state === "no_checks" && dropped
-            ? { filter_note: `all ${dropped} check(s) reported for this commit were left out by names / ignore - nothing left to wait for; widen or drop the filter` } : {}),
+            ? { filter_note: ignoredAll
+              ? `all ${dropped} check(s) reported for this commit were left out by ignore - nothing left to wait for; narrow the ignore list`
+              : `${dropped} check(s) are reported for this commit but none matches names (yet); check the names or keep waiting` } : {}),
         };
         if (Object.keys(adjusted).length) {
           res.adjusted = adjusted;
@@ -367,7 +371,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
           res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result.";
         }
-        if (!finished && !(v.state === "no_checks" && dropped)) {
+        if (!finished && !(v.state === "no_checks" && ignoredAll)) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
           for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
