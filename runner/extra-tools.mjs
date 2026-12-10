@@ -693,10 +693,13 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         const m = /\||\.\*|\.\+|\\[dwsbDWSB]|^\^|\$$/.exec(String(a.pattern || ""));
         return m ? { regex_hint: `pattern looks like a regular expression (it has "${m[0]}") but regex is false, so it was searched as plain text; pass regex: true` } : {};
       };
+      // Bug hunt 2026-12-10: a path_regex that let no file through answered files_scanned 0 and nothing else.
+      const pathRegexNote = () => (a.path_regex && !scanned && !skippedBinary && !skippedLarge && !(prefix && underPrefix === 0)
+        ? { path_note: `no file path matched path_regex "${a.path_regex}"${prefix ? ` under "${prefix}"` : ""}, so nothing was searched - it is a JavaScript regex tested against each file's path (e.g. \\.md$)` } : {});
       const result = (extra) => ({
         ref, pattern: a.pattern, regex: !!a.regex, files_scanned: scanned, files_with_matches: files.size,
         match_count: matches.length, truncated, skipped_binary: skippedBinary, skipped_large: skippedLarge, ...prefixNote(),
-        ...largeHint(), ...regexHint(), ...extra, matches,
+        ...largeHint(), ...regexHint(), ...pathRegexNote(), ...extra, matches,
       });
       // Big repository + a folder: read just that folder's files (big-repo.mjs) instead of the whole archive.
       if (prefix && info.bytes > BIG_REPO_BYTES) {

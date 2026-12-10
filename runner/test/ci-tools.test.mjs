@@ -241,6 +241,20 @@ test("ignore: exact names skipped (case-insensitive), kept in next; not a contai
   await assert.rejects(r2.tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: [""] }), /ignore must be/);
 });
 
+test("filters that leave out every check: filter_note instead of 'the repository has no CI' (bug hunt 2026-12-10)", async () => {
+  const frames = [[run("runner", "in_progress", null), run("Test", "completed", "success"), run("local (ubuntu-latest, 22)", "completed", "success")]];
+  const all = await rig({ frames }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["*"], timeout_s: 0 });
+  assert.equal(all.state, "no_checks");
+  assert.equal(all.filtered_out, 3);
+  assert.match(all.filter_note, /^all 3 check\(s\) reported so far were left out by ignore \(the repository does have CI\)/);
+  assert.match(all.note, /^Only checks your filters leave out/);
+  assert.ok(all.next, "still offers next: more checks may start");
+  const nm = await rig({ frames }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, names: ["deploy"], timeout_s: 0 });
+  assert.match(nm.filter_note, /^3 check\(s\) are reported for this commit but none matches names \(yet\)/);
+  const ok = await rig({ frames }).tools.wait_for_checks({ owner: O, repo: R, ref: SHA, ignore: ["runner"] });
+  assert.deepEqual([ok.state, ok.filtered_out, ok.filter_note], ["success", 1, undefined]);
+});
+
 test("ignore wildcard: *macos* skips every macOS leg; plain word stays exact; regex characters are literal", async () => {
   const frames = [[run("local (macos-latest, 20)", "queued", null), run("local (macos-latest, 22)", "in_progress", null),
     run("local (ubuntu-latest, 22)", "completed", "success"), run("test", "completed", "success")]];

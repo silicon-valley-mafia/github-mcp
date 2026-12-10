@@ -253,11 +253,13 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     }
     if (refused === 2) throw new Error(`this token can read neither the check runs nor the commit statuses of ${a.owner}/${a.repo}: give it "Checks: read" and "Commit statuses: read"`);
     let checks = normalise(runs, st.statuses || []);
+    const reported = checks.length;
     if (names.length) checks = checks.filter((c) => names.some((n) => String(c.name || "").toLowerCase().includes(n)));
     // ignore = EXACT names (a "contains" match would silently drop e.g. every "ubuntu-latest" leg for "test");
     // an entry with * is an explicit wildcard ("*macos*").
+    const named = checks.length;
     if (ignore.length) checks = checks.filter((c) => !ignoreMatch(ignore, String(c.name || "").toLowerCase()));
-    return { checks, warnings };
+    return { checks, warnings, dropped: reported - checks.length, ignoredAll: named > 0 && checks.length === 0 };
   }
 
   async function failureLogs(a, failed, logLines, maxJobs) {
@@ -326,11 +328,14 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const target = await resolve(a);
         const t0 = now();
         const deadline = t0 + timeout * 1000;
-        let polls = 0, checks, v, warnings;
+        let polls = 0, checks, v, warnings, dropped = 0, ignoredAll = false;
         for (;;) {
-          ({ checks, warnings } = await look(a, target.sha, names, ignore));
+          ({ checks, warnings, dropped = 0, ignoredAll = false } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
+          // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
+          // polling. Polling stays as it was (other checks may still appear after the ignored ones); the reply now says
+          // how many checks the filters left out instead of suggesting the repository has no CI.
           const done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
           const left = deadline - now();
           if (done || left <= 0) break;
@@ -350,6 +355,11 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           checks: checks.slice(0, CI_LIMITS.checksMax).map(({ started_at, completed_at, ...c }) => c),
           ...(checks.length > CI_LIMITS.checksMax ? { checks_truncated: checks.length - CI_LIMITS.checksMax } : {}),
           ...(warnings.length ? { warnings } : {}),
+          ...(dropped ? { filtered_out: dropped } : {}),
+          ...(v.state === "no_checks" && dropped
+            ? { filter_note: ignoredAll
+              ? `all ${dropped} check(s) reported so far were left out by ignore (the repository does have CI) - narrow the ignore list, or keep waiting if more checks are still to start`
+              : `${dropped} check(s) are reported for this commit but none matches names (yet); check the names or keep waiting` } : {}),
         };
         if (Object.keys(adjusted).length) {
           res.adjusted = adjusted;
@@ -366,7 +376,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
           if (v.state === "failing") next.fail_fast = false;
           res.next = next;
-          res.note = v.state === "no_checks"
+          res.note = v.state === "no_checks" && dropped
+            ? "Only checks your filters leave out are reported so far (see filter_note). Call again with `next` to keep waiting."
+            : v.state === "no_checks"
             ? "No checks reported for this commit yet (they can take a few seconds to appear, or the repository has no CI). Call again with `next` to keep waiting."
             : v.state === "failing"
               ? "At least one check failed; others are still running. Call again with `next` (fail_fast: false) to wait for all."
