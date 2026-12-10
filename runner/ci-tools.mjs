@@ -334,10 +334,9 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           polls++;
           v = verdict(checks);
           // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
-          // polling. When ignore leaves out every (named) check there is nothing to wait for: stop and say so. A names
-          // filter that matches nothing YET keeps waiting (that job may simply not have started).
-          const allFiltered = v.state === "no_checks" && ignoredAll;
-          const done = allFiltered || v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
+          // polling. Polling stays as it was (other checks may still appear after the ignored ones); the reply now says
+          // how many checks the filters left out instead of suggesting the repository has no CI.
+          const done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
           const left = deadline - now();
           if (done || left <= 0) break;
           const nap = Math.min(poll * 1000, left);
@@ -359,7 +358,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ...(dropped ? { filtered_out: dropped } : {}),
           ...(v.state === "no_checks" && dropped
             ? { filter_note: ignoredAll
-              ? `all ${dropped} check(s) reported for this commit were left out by ignore - nothing left to wait for; narrow the ignore list`
+              ? `all ${dropped} check(s) reported so far were left out by ignore (the repository does have CI) - narrow the ignore list, or keep waiting if more checks are still to start`
               : `${dropped} check(s) are reported for this commit but none matches names (yet); check the names or keep waiting` } : {}),
         };
         if (Object.keys(adjusted).length) {
@@ -371,13 +370,15 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
           res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result.";
         }
-        if (!finished && !(v.state === "no_checks" && ignoredAll)) {
+        if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
           for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
           if (v.state === "failing") next.fail_fast = false;
           res.next = next;
-          res.note = v.state === "no_checks"
+          res.note = v.state === "no_checks" && dropped
+            ? "Only checks your filters leave out are reported so far (see filter_note). Call again with `next` to keep waiting."
+            : v.state === "no_checks"
             ? "No checks reported for this commit yet (they can take a few seconds to appear, or the repository has no CI). Call again with `next` to keep waiting."
             : v.state === "failing"
               ? "At least one check failed; others are still running. Call again with `next` (fail_fast: false) to wait for all."
