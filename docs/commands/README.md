@@ -152,7 +152,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`assign_copilot_to_issue`](assign_copilot_to_issue.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
 | [`assign_copilot_to_issue_with_intent`](assign_copilot_to_issue_with_intent.md) | Assign Copilot to a specific issue in a GitHub repository. | write | official |
 | [`get_label`](get_label.md) | Get a specific label from a repository. | read | official |
-| [`issue_dependencies`](issue_dependencies.md) | Read and write "blocked by" links between issues. | write | this server |
+| [`issue_dependencies`](issue_dependencies.md) | Same as github_api /repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by; prefer that. | write | this server |
 | [`issue_read`](issue_read.md) | Get information about a specific issue in a GitHub repository. | read | official |
 | [`issue_write`](issue_write.md) | Create a new or update an existing issue in a GitHub repository. | write | official |
 | [`label_write`](label_write.md) | Perform write operations on repository labels. | write | official |
@@ -160,7 +160,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`list_issue_types`](list_issue_types.md) | List supported issue types for a repository or its owner organization. | read | official |
 | [`list_issues`](list_issues.md) | List issues in a GitHub repository. | read | official |
 | [`list_label`](list_label.md) | List labels from a repository, ordered by issue count (descending) so the most-used labels are returned first. | read | official |
-| [`milestones`](milestones.md) | Milestones of one repository. | depends on the arguments (judged per call) | this server |
+| [`milestones`](milestones.md) | Same as github_api /repos/{owner}/{repo}/milestones; prefer that. | depends on the arguments (judged per call) | this server |
 | [`read_issue_comments`](read_issue_comments.md) | Comments of ONE issue or pull request conversation (not inline code-review comments), filtered and sorted on the server: authors / exclude_authors (logins, e.g. | read | this server |
 | [`sub_issue_write`](sub_issue_write.md) | Add a sub-issue to a parent issue in a GitHub repository. | write | official |
 | [`sub_issues`](sub_issues.md) | List, add, remove or reorder sub-issues with lean output (number, id, title, state; no repository objects). | write | this server |
@@ -246,7 +246,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | command | what it does | class | source |
 |---|---|---|---|
 | [`create_repository`](create_repository.md) | Create a new GitHub repository in your account or specified organization | write | official |
-| [`create_repository_from_template`](create_repository_from_template.md) | Create a new repository from a template repository (GitHub's "Use this template"): template_owner / template_repo must be marked as a template and readable by t | write | this server |
+| [`create_repository_from_template`](create_repository_from_template.md) | Same as github_api POST /repos/{template_owner}/{template_repo}/generate; prefer that. | write | this server |
 | [`create_repository_ruleset`](create_repository_ruleset.md) | Create a new ruleset at the repository, organization, or enterprise level | write | official |
 | [`custom_properties_read`](custom_properties_read.md) | Read custom properties at the repository, organization, or enterprise level. | read | official |
 | [`custom_properties_write`](custom_properties_write.md) | Create or update custom properties at the repository, organization, or enterprise level. | write | official |
@@ -257,7 +257,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`repository_ruleset_read`](repository_ruleset_read.md) | Read rulesets at the repository, organization, or enterprise level, and rule suites at the repository or organization level. | read | official |
 | [`star_repository`](star_repository.md) | Star a GitHub repository | write | official |
 | [`unstar_repository`](unstar_repository.md) | Unstar a GitHub repository | write | official |
-| [`update_repository`](update_repository.md) | Change repository settings: name, description, homepage, visibility, default branch, features (issues, wiki, projects, discussions), merge options, archive, tem | write | this server |
+| [`update_repository`](update_repository.md) | Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. | write | this server |
 
 ## Discussions
 
