@@ -140,8 +140,8 @@ start_gms() { # $1 = features ("" = none); 0 when the server answers
   fi
   GMS_PID=$!
   sleep 2
-  kill -0 "$GMS_PID" 2>/dev/null && gms_up && return 0
-  kill "$GMS_PID" 2>/dev/null
+  if kill -0 "$GMS_PID" 2>/dev/null && gms_up; then return 0; fi
+  kill "$GMS_PID" 2>/dev/null || true
   return 1
 }
 # Fall back step by step: all features -> base features only (writes still run directly) -> none.
