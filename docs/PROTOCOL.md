@@ -65,7 +65,30 @@ arguments and 10 minutes: changed or foreign state is error -32602; expired stat
 Legacy clients and clients without elicitation see no change; the usual safeguards (typed `confirm`, `dry_run`,
 `expected_sha`) apply to everyone. Worker variable `CONFIRM_DESTRUCTIVE=off` switches the step off.
 
-Not implemented (not needed by our tools yet): `subscriptions/listen`, the Tasks extension, `Mcp-Param-*` headers.
+## Long reads as tasks (Tasks extension `io.modelcontextprotocol/tasks`, Worker 0.37.0)
+
+`server/discover` lists `capabilities.extensions["io.modelcontextprotocol/tasks"]`. A modern client that declares the
+same in `_meta` client capabilities (`extensions: { "io.modelcontextprotocol/tasks": {} }`) and calls one of
+`wait_for_checks`, `download_folder`, `search_job_log`, `get_job_logs`, `grep_repo` as a **read** (never a write, e.g.
+not `download_folder` with `save_to`) gets at once:
+
+```json
+{ "resultType": "task", "taskId": "<uuid>", "status": "working", "createdAt": "...", "lastUpdatedAt": "...",
+  "ttlMs": 3600000, "pollIntervalMs": 3000 }
+```
+
+Poll `tasks/get { taskId }` (header `Mcp-Name: <taskId>`) until `status` is `completed` (`result` = the normal
+tool result), `failed` (`error` = JSON-RPC error) or `cancelled`. `tasks/cancel` marks it cancelled (a read: nothing to
+undo; the work itself may still finish). `tasks/update` is accepted and ignored (these tasks never ask for input).
+A task is visible only to the connection that created it; it is kept 1 hour. No report from the runner for 30 minutes
+(it was restarted) = `failed`. Results over 1.5 MB are replaced by a `RESULT_TOO_LARGE` tool error.
+How: the Worker stores the task in a Durable Object (`TaskStore`), forwards the call with `x-mcp-task`; the runner
+(caps `tasks`) answers 202, runs the call through its own normal pipeline in the background (audit, queue, memory
+guard - a hand-over waits for it) and POSTs the reply to `/runner/task`. Writes keep the synchronous path (branch lock,
+`OUTCOME_UNKNOWN`). Worker variable `TASKS=off` switches it off; legacy clients see no change.
+
+Not implemented (not needed by our tools yet): `subscriptions/listen` (task notifications: poll instead),
+`Mcp-Param-*` headers.
 
 Spec: <https://modelcontextprotocol.io/specification/2026-07-28> (basic/versioning, basic/transports/streamable-http,
 server/discover, basic/patterns/mrtr).
