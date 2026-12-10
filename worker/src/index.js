@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.40.1";
+export const VERSION = "0.41.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
@@ -21,6 +21,7 @@ import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileAr
 import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
+import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
@@ -405,6 +406,11 @@ const INSTRUCTIONS =
   "keep calling until it is null. (4) server_info tells which runner commit is answering. (5) Fallback: if an official tool fails " +
   "(or GitHub's hosted MCP is down), the same action is one github {api:{method, path, body}} or {gh:{args}} call; " +
   "tools whose description starts with \"Same as github_api\" are thin shortcuts - prefer the api call.";
+// F4: pointer to the skills (SEP-2640 allows naming skill URIs in the instructions; any client can resources/read them).
+const SKILLS_HINT = " Step-by-step guides (Agent Skills, read with resources/read): skill://github-mcp/safe-code-change/SKILL.md " +
+  "(any change: branch, edit, pull request, checks, merge), skill://github-mcp/read-repository/SKILL.md, " +
+  "skill://github-mcp/triage-ci-failure/SKILL.md, skill://github-mcp/troubleshoot-github-mcp/SKILL.md.";
+const instructionsFor = (env) => (skillsOn(env) ? INSTRUCTIONS + SKILLS_HINT : INSTRUCTIONS);
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
@@ -479,7 +485,8 @@ async function handleMcp(request, env, ctx) {
       const ext = {};
       if (tasksOn(env)) ext[TASKS_EXT] = {};
       if (filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
-      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), INSTRUCTIONS, Object.keys(ext).length ? { extensions: ext } : null));
+      if (skillsOn(env)) ext[SKILLS_EXT] = {}; // F4 (src/skills.js), no directoryRead
+      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), instructionsFor(env), Object.keys(ext).length ? { extensions: ext } : null));
     }
     // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
     if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
@@ -489,6 +496,14 @@ async function handleMcp(request, env, ctx) {
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
+  // F4 skills (src/skills.js): answered here for both eras, same for every connection, no runner and no GitHub call.
+  if (method === "skills/list" || method === "skills/get" || (method === "resources/read" && params && isSkillUri(params.uri))) {
+    if (skillsOn(env)) {
+      const s = method === "skills/list" ? await listSkills(params) : method === "skills/get" ? await getSkill(params) : await readSkillResource(params.uri);
+      return s.error ? json({ jsonrpc: "2.0", id, error: s.error }) : reply(s.result, SKILLS_CACHE);
+    }
+    if (method !== "resources/read") return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, modern ? 404 : 200);
+  }
   // resources/read runs as a read_file_any_size tools/call (src/resources.js); its early refusals (permission, rate,
   // runner starting) must reach the client as JSON-RPC errors, not tool results.
   let resourceUri = null;
@@ -548,13 +563,14 @@ async function handleMcp(request, env, ctx) {
     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
-      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {} },
+      capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {},
+        ...(skillsOn(env) ? { extensions: { [SKILLS_EXT]: {} } } : {}) },
       serverInfo: serverInfoWithIcons(SERVER_INFO, origin, env),
-      instructions: INSTRUCTIONS,
+      instructions: instructionsFor(env),
     });
   }
   if (method === "ping") return rpcResult(id, {});
-  if (method === "resources/list") return reply({ resources: [] }, LIST_CACHE);
+  if (method === "resources/list") return reply({ resources: skillsOn(env) ? await skillResourceList() : [] }, LIST_CACHE); // F4: the SKILL.md files
   if (method === "resources/templates/list") return reply({ resourceTemplates: RESOURCE_TEMPLATES }, { ttlMs: 300000, cacheScope: "public" });
   // Prompts (#83 P2, src/prompts.js): the same for every connection, answered here without the runner.
   if (method === "prompts/list") return reply({ prompts: promptsWithIcons(listPrompts(), origin, env) }, { ttlMs: 300000, cacheScope: "public" });

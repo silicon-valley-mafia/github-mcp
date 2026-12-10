@@ -87,6 +87,29 @@ How: the Worker stores the task in a Durable Object (`TaskStore`), forwards the 
 guard - a hand-over waits for it) and POSTs the reply to `/runner/task`. Writes keep the synchronous path (branch lock,
 `OUTCOME_UNKNOWN`). Worker variable `TASKS=off` switches it off; legacy clients see no change.
 
+## Skills (Skills extension `io.modelcontextprotocol/skills`, SEP-2640, Worker 0.41.0)
+
+The server's proven recipes are served as Agent Skills, answered by the Worker alone (no runner, no GitHub call, the
+same for every connection):
+
+| Skill | Use it for |
+|---|---|
+| `skill://github-mcp/safe-code-change/SKILL.md` | any change: base commit -> branch -> patch_text / commit_files -> pull request -> wait_for_checks -> merge |
+| `skill://github-mcp/read-repository/SKILL.md` | exact, complete reads: big files, folder listings, grep in private repos, paging rules |
+| `skill://github-mcp/triage-ci-failure/SKILL.md` | red checks: wait_for_checks -> search_job_log -> name the failing test |
+| `skill://github-mcp/troubleshoot-github-mcp/SKILL.md` | this server's error replies (RUNNER_STARTING, PERMISSION_DENIED, ...) and checking what is live |
+
+- `server/discover` (and legacy `initialize`) declare `capabilities.extensions["io.modelcontextprotocol/skills"] = {}`
+  (no `directoryRead`: every skill is one SKILL.md).
+- `skills/list` returns all skills on one page (a `cursor` is refused with -32602); `skills/get {uri}` returns one entry,
+  -32602 for an unknown URI. Each entry: `uri`, `frontmatter` (`name`, `description`, identical to the SKILL.md YAML),
+  `resources` = complete manifest with `sha256:<hex>` digest and byte size. `ttlMs` 300000, `cacheScope` public.
+- `resources/read` of a `skill://` URI returns the exact bytes the digest covers; `resources/list` lists the SKILL.md
+  files (name + description from the frontmatter). `github://` reads keep going to the runner as before.
+- The server instructions name the four URIs, so clients without the extension can still read them.
+- Worker variable `SKILLS=off` removes the extension, both methods (method not found) and the resources.
+- Live check: `e2e-protocol` (declared, listed, every SKILL.md digest + size verified, unknown URI refused).
+
 ## Files without the model (files extension `io.modelcontextprotocol/files`, DRAFT, Worker 0.39.0)
 
 The extension is still a draft (protocol 2026-07-28); breaking changes are expected. Off switch: Worker variable `FILES=off`.
