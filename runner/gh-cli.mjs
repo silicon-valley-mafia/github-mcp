@@ -74,7 +74,8 @@ export function writeOriginGitDir(gitDir, owner, repo) {
 }
 
 export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000,
-  tokenFor = null, sourceOf = null } = {}) {
+  tokenFor = null, sourceOf = null, guard = null } = {}) {
+  // guard(call, args) -> refusal text or null: the workflow check for `pr merge` / `repo sync` (workflow-guard.mjs).
   // #131 tokenFor(owner, repo, write) -> an extra account's token for this repository, or null (main token).
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
@@ -88,6 +89,10 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
     if (owners.length && !owners.includes(call.owner.toLowerCase())) refuse(`owner ${call.owner} is not in ALLOWED_OWNERS`);
     if (a.stdin_text !== undefined && typeof a.stdin_text !== "string") refuse("stdin_text must be a string");
     if (call.group === "secret" && call.sub === "set" && !a.stdin_text) refuse("give the secret value in stdin_text");
+    if (guard && call.effect !== "read") {
+      const why = await guard(call, a.args);
+      if (why) { stats.refused++; throw new Error(`gh_run: ${why}`); }
+    }
     const files = Array.isArray(a.files) ? a.files : [];
     if (files.length > 50) refuse("at most 50 files");
     const bufs = [];
