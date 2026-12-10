@@ -144,6 +144,36 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
     } catch (e) { x.reason = String((e && e.message) || e).slice(0, 160); return null; }
   }
 
+  // Keeps a token + repository list ready for every approved installation, so a repository rule naming app:<account>
+  // (token-pool ruleToken is synchronous) can be answered from memory. Runs at start and on every refresh (60 s).
+  async function warm() {
+    for (const x of insts.values()) {
+      if (!isApproved(x) || x.exhaustedUntil > now()) continue;
+      try { await repos(x); await mint(x); } catch (e) { x.reason = String((e && e.message) || e).slice(0, 160); }
+    }
+  }
+
+  // #156-style repository rule "owner/repo = app:<account> [only]": { name, token } or { problem }.
+  function useNamed({ name, owner, repo, write = false } = {}) {
+    if (!enabled) return { problem: "the connect GitHub App is not set up on this server (GH_CONNECT_APP_ID / GH_CONNECT_APP_PRIVATE_KEY)" };
+    const login = String(name || "").toLowerCase().slice(4);
+    const o = String(owner || "").toLowerCase();
+    if (own().has(o)) return { problem: `"${name}" is never used for the server owner's own repositories` };
+    if (o !== login) return { problem: `"${name}" only reaches repositories of ${login}` };
+    const x = [...insts.values()].find((i) => i.login === login);
+    if (!x) return { problem: `${login} has not installed the connect App (or it was not seen yet)` };
+    if (!isApproved(x)) return { problem: `the installation of ${login} is not approved on the admin page` };
+    if (!mayUse(name)) return { problem: `this connection may not use "${name}"` };
+    if (x.exhaustedUntil > now()) return { problem: `"${name}" has no calls left this hour` };
+    if (write && x.permissions.contents !== "write") return { problem: `${login} gave the App no write access to code` };
+    if (!x.reposAt) return { problem: `"${name}": repository list not loaded yet (${x.reason || "try again in a minute"})` };
+    if (!x.repos.has(`${o}/${String(repo || "").toLowerCase()}`)) return { problem: `${login} did not give the App access to ${owner}/${repo}` };
+    if (!x.token || x.expiresAt - now() < 60000) return { problem: `"${name}": token not ready yet (try again in a minute)` };
+    stats.used[name] = (stats.used[name] || 0) + 1;
+    noteExtraTokenUsed(name);
+    return { name: connectName(login), token: x.token };
+  }
+
   function byName(name) { return [...insts.values()].find((x) => connectName(x.login) === name) || null; }
   function noteReply(name, status, headers) {
     const x = byName(name);
@@ -163,9 +193,10 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
 
   return {
     enabled,
-    async init() { if (!enabled) return; await list(); await pullApprovals(); await pushReport(); },
-    async refresh() { if (!enabled) return; if (now() - listedAt >= LIST_TTL_MS) await list(); await pullApprovals(); await pushReport(); },
+    async init() { if (!enabled) return; await list(); await pullApprovals(); await warm(); await pushReport(); },
+    async refresh() { if (!enabled) return; if (now() - listedAt >= LIST_TTL_MS) await list(); await pullApprovals(); await warm(); await pushReport(); },
     resolve,
+    useNamed,
     noteReply,
     nameOf(tok) { const x = [...insts.values()].find((i) => i.token && i.token === tok); return x ? connectName(x.login) : null; },
     secrets() { return [...insts.values()].map((x) => x.token).filter((t) => typeof t === "string" && t.length >= 4); },
@@ -185,6 +216,8 @@ export function withConnect(extras, connect) {
   if (!connect || !extras) return extras;
   return new Proxy(extras, {
     get(t, k) {
+      const isApp = (a) => String((a && a.name) || "").toLowerCase().startsWith("app:");
+      if (k === "useNamed") return (a) => (isApp(a) ? connect.useNamed(a) : t.useNamed(a));
       if (!connect.enabled) {
         if (k === "stats") return () => ({ ...t.stats(), connect_app: connect.stats() });
         const v0 = t[k];

@@ -193,3 +193,38 @@ test("withConnect with the App not set up: extras unchanged, stats show connect_
   assert.deepEqual(x.owners(), []);
   assert.equal(withConnect(null, makeConnectApp({})), null);
 });
+
+test("repo rule app:<account>: answered from the warm cache (synchronous), with clear problems otherwise", async () => {
+  const w = world({ insts: [inst(15, "lee", { contents: "read" }), inst(16, "max")], approved: [{ id: "15", account: "lee" }], repos: { 15: ["lee/r"], 16: ["max/r"] } });
+  const c = mk(w);
+  await c.init();
+  assert.equal(w.calls.filter((x) => x.url.includes("access_tokens")).length, 1, "only the approved installation is warmed");
+  await asConn("*", async () => {
+    const ok = c.useNamed({ name: "app:lee", owner: "Lee", repo: "R" });
+    assert.equal(ok.name, "app:lee");
+    assert.match(ok.token, /^ghs_inst15_/);
+    assert.match(c.useNamed({ name: "app:lee", owner: "lee", repo: "r", write: true }).problem, /no write access/);
+    assert.match(c.useNamed({ name: "app:lee", owner: "lee", repo: "other" }).problem, /did not give the App access/);
+    assert.match(c.useNamed({ name: "app:lee", owner: "max", repo: "r" }).problem, /only reaches repositories of lee/);
+    assert.match(c.useNamed({ name: "app:max", owner: "max", repo: "r" }).problem, /not approved/);
+    assert.match(c.useNamed({ name: "app:zed", owner: "zed", repo: "r" }).problem, /has not installed/);
+    assert.match(c.useNamed({ name: "app:silicon-valley-mafia", owner: "silicon-valley-mafia", repo: "x" }).problem, /own repositories/);
+  });
+  assert.match(await asConn(["friend"], () => c.useNamed({ name: "app:lee", owner: "lee", repo: "r" }).problem), /may not use/);
+  assert.match(makeConnectApp({}).useNamed({ name: "app:lee", owner: "lee", repo: "r" }).problem, /not set up/);
+});
+
+test("withConnect routes app: names in rules to the connect App, other names to the extra tokens", async () => {
+  const w = world({ insts: [inst(17, "nia")], approved: [{ id: "17", account: "nia" }], repos: { 17: ["nia/r"] } });
+  const c = mk(w);
+  const extras = { async init() {}, async refresh() {}, async resolve() { return null; }, useNamed: ({ name }) => ({ name, token: "ghp_x" }), stats: () => ({ tokens: [] }), owners: () => [], secrets: () => [], nameOf: () => null, noteReply() {} };
+  const x = withConnect(extras, c);
+  await x.init({});
+  await asConn("*", async () => {
+    assert.equal(x.useNamed({ name: "app:nia", owner: "nia", repo: "r" }).name, "app:nia");
+    assert.equal(x.useNamed({ name: "friend", owner: "nia", repo: "r" }).token, "ghp_x");
+  });
+  const off = withConnect(extras, makeConnectApp({}));
+  assert.match(off.useNamed({ name: "app:nia", owner: "nia", repo: "r" }).problem, /not set up/);
+  assert.equal(off.useNamed({ name: "friend" }).token, "ghp_x");
+});
