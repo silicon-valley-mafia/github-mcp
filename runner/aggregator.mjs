@@ -842,7 +842,9 @@ export function lineRange(buf, v) {
   const total = starts.length;
   const from = Number(m[1]);
   const want = m[2] === undefined ? from : m[2] === "" ? total : Number(m[2]);
-  if (from < 1 || want < from) throw new Error(`lines ${from}-${want}: give 1-based lines with start <= end`);
+  // Bug hunt 2026-12-10 (live): "0" said "lines 0-0: give 1-based lines with start <= end"; same wording as patch_text now.
+  if (from < 1) throw new Error(`lines start at 1 (got ${from})`);
+  if (want < from) throw new Error(`lines ${from}-${want} is backwards (the first line comes after the last; did you mean ${want}-${from}?)`);
   if (from > total) throw new Error(`lines start at ${from} but the file has ${total} line(s)`);
   const to = Math.min(want, total);
   const offset = starts[from - 1];

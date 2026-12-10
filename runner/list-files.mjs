@@ -55,8 +55,13 @@ export function makeListFiles({ gh }) {
     // #171: "." / "./x" / "a//b" are the same as "" / "x" / "a/b" (audit: path "." failed as "folder . not found").
     const prefix = String(a.path || "").split("/").filter((s) => s && s !== ".").join("/");
     if (prefix) checkReadPath(prefix);
-    const limit = Math.min(2000, Math.max(1, toInt(a.limit, 500) || 500));
-    const offset = Math.max(0, toInt(a.offset, 0));
+    // Bug hunt 2026-12-10 (live): offset -5 was quietly read as 0 and limit 0 as 500; now refused (a limit over 2000 is
+    // still cut to 2000, as documented).
+    const lim = toInt(a.limit, 500);
+    if (lim < 1) throw new Error(`limit ${lim}: give 1 or more (at most 2000)`);
+    const limit = Math.min(2000, lim);
+    const offset = toInt(a.offset, 0);
+    if (offset < 0) throw new Error(`offset ${offset}: give 0 or more (the next_offset of the last reply)`);
     let ref = a.ref;
     if (!ref) ref = (await gh("GET", `/repos/${a.owner}/${a.repo}`)).data.default_branch;
     const recursive = a.recursive !== false;

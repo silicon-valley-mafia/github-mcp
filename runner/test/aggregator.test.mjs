@@ -806,8 +806,8 @@ test("lineRange + read_file_any_size lines / numbered", async () => {
   assert.deepEqual(A.lineRange(B, [2, 99]), { from: 2, to: 4, total: 4, offset: 4, length: 15 }, "end cut to the last line");
   assert.deepEqual(A.lineRange(Buffer.from("a\nb"), "2"), { from: 2, to: 2, total: 2, offset: 2, length: 1 }, "last line without a break");
   assert.throws(() => A.lineRange(B, "5"), /lines start at 5 but the file has 4 line\(s\)/);
-  assert.throws(() => A.lineRange(B, "3-2"), /start <= end/);
-  assert.throws(() => A.lineRange(B, "0"), /start <= end/);
+  assert.throws(() => A.lineRange(B, "3-2"), /^Error: lines 3-2 is backwards \(the first line comes after the last; did you mean 2-3\?\)$/);
+  assert.throws(() => A.lineRange(B, "0"), /^Error: lines start at 1 \(got 0\)$/);
   assert.throws(() => A.lineRange(B, "x"), /lines must be/);
   const g = fakeGitHub({ files: { "f.txt": "one\ntwo\nthree\nfour\n" } });
   const t = A.makeTools({ gh: g.gh });
