@@ -371,7 +371,7 @@ export async function casRef(gh, { owner, repo, repoInfo, ref, before, after, fo
   if (force) u.force = true;
   let r;
   try {
-    r = await gh("POST", "/graphql", { query: CAS_MUTATION, variables: { id, u: [u] } });
+    r = await gh("POST", "/graphql", { query: CAS_MUTATION, variables: { id, u: [u] } }, { repo: `${owner}/${repo}` });
   } catch (e) {
     if (e.status !== undefined) return { ok: false, nonff: false, message: e.message, transport: false };
     return { ok: false, nonff: false, message: String(e.message || e), transport: true };
