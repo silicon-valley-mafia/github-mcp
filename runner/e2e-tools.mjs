@@ -60,7 +60,7 @@ async function call(name, args = {}) {
 const callLog = [];
 
 const results = {};
-const LIMIT_RE = /403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing|session events service rejected|projectsV2\/\d+\/items\/\d+: 404|scanning is (not enabled|disabled)|Dependabot alerts are disabled/i;
+const LIMIT_RE = /\/artifacts[^ ]*: 404|403|Resource not accessible|Must have admin|admin rights|not found: twirp|not indexed|disabled|not enabled|Advanced Security|404 Not Found.*(alerts|discussions|projects)|requires.*(Copilot|license)|validation failed.*search|422.*(not.*allowed|Reference already exists)|\/orgs\/[^ ]+ 404|may not have access|security_events|Resource not accessible|Copilot|not found as user or organization|Personal Access Tokens are not support|properties\/values: 404|security-advisories: 404|projectsV2\/\d+: 404|Upgrade to GitHub Pro|Could not resolve to an Organization|code-quality\/findings\/\d+: 404|automation service request failed|fixture missing|session events service rejected|projectsV2\/\d+\/items\/\d+: 404|scanning is (not enabled|disabled)|Dependabot alerts are disabled/i;
 const RATE_RE = /secondary rate limit|submitted too quickly|API rate limit exceeded|abuse detection|RATE_LIMITED:/i;
 async function t(tool, fn, { soft = false, label = tool } = {}) {
   const t0 = Date.now();
@@ -123,6 +123,12 @@ async function main() {
   await t("get_file_contents", async () => {
     const r = await call("get_file_contents", { owner: O, repo: R, path: `x/${RUN}/a.txt`, ref: `refs/heads/${B}` });
     ok(JSON.stringify(r).includes("alpha v2") || String(r).includes("alpha v2"), "content mismatch");
+  });
+  // 2026-12-11: get_file_blame on the file just written (a missing path answers an EMPTY blame, not 404 - official behaviour)
+  await t("get_file_blame", async () => {
+    const r = await call("get_file_blame", { owner: O, repo: R, path: `x/${RUN}/a.txt`, ref: B });
+    ok(Array.isArray(r.ranges) && r.ranges.length >= 1 && r.commits && Object.keys(r.commits).length >= 1, `no blame: ${JSON.stringify(r).slice(0, 160)}`);
+    return `${r.ranges.length} range(s)`;
   });
   await t("push_files", async () => { await call("push_files", { owner: O, repo: R, branch: B, message: "e2e: push 2", files: [{ path: `x/${RUN}/p1.md`, content: "# p1\n" }, { path: `x/${RUN}/p2.md`, content: "# p2\n" }] }); });
   await t("delete_file", async () => { await call("delete_file", { owner: O, repo: R, branch: B, path: `x/${RUN}/p2.md`, message: "e2e: delete" }); });
@@ -597,6 +603,35 @@ async function main() {
     ok(g, "no GHSA id in the list");
     await call("get_global_security_advisory", { ghsaId: g[0] });
   });
+  // 2026-12-11: the newer official issue tools (never called before; find_duplicate / artifacts on the e2e issue)
+  await t("find_duplicate", async () => {
+    const r = await call("find_duplicate", { owner: O, repo: R, issue_number: i1 });
+    ok(Array.isArray(r) || Array.isArray(r?.candidates), `not a list: ${JSON.stringify(r).slice(0, 120)}`);
+    return `${(Array.isArray(r) ? r : r.candidates).length} candidate(s)`;
+  }, { soft: true });
+  await t("issue_artifact_write + issue_artifact_read", async () => {
+    const c = await call("issue_artifact_write", { owner: O, repo: R, issue_number: i1, method: "create", type: "generic", name: `e2e-${RUN}`, body: "e2e artifact" });
+    const n = c?.artifact?.number;
+    ok(n, `create: ${JSON.stringify(c).slice(0, 120)}`);
+    try {
+      const l = await call("issue_artifact_read", { owner: O, repo: R, issue_number: i1, method: "list" });
+      ok((l?.list?.artifacts || []).some((a) => a.number === n), `list: ${JSON.stringify(l).slice(0, 120)}`);
+      const g = await call("issue_artifact_read", { owner: O, repo: R, issue_number: i1, method: "get", artifact_number: n });
+      ok(g?.artifact?.body === "e2e artifact", `get: ${JSON.stringify(g).slice(0, 120)}`);
+    } finally {
+      await call("issue_artifact_write", { owner: O, repo: R, issue_number: i1, method: "delete", artifact_number: n });
+    }
+    return "create, list, get, delete";
+  }, { soft: true, label: "issue_artifact_write + issue_artifact_read" });
+  await t("pull_request_artifact_read", async () => {
+    const r = await call("pull_request_artifact_read", { owner: O, repo: R, pull_number: pr, method: "list" });
+    return `listed (${JSON.stringify(r).length} B)`;
+  }, { soft: true }); // LIMITED while GitHub's pull_request_artifacts_api rollout misses the repo (404)
+  await t("pull_request_artifact_write", async () => {
+    // upsert only: delete needs an elicitation form the e2e client does not answer; the sandbox PR is throwaway
+    await call("pull_request_artifact_write", { owner: O, repo: R, pull_number: pr, method: "upsert", name: `e2e-${RUN}`, body: "e2e" });
+    return "upsert";
+  }, { soft: true });
   await t("list_repository_security_advisories", async () => { await call("list_repository_security_advisories", { owner: O, repo: R }); }, { soft: true });
   await t("star_repository + unstar_repository", async () => { await call("star_repository", { owner: O, repo: R }); await call("unstar_repository", { owner: O, repo: R }); }, { soft: true, label: "star_repository + unstar_repository" }); // 403 = PAT lacks the account permission "Starring"
   let logJob;
