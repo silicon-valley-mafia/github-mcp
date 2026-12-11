@@ -11,7 +11,7 @@ This guide covers every section and the common tasks. Setup details (secrets, va
 [OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
 
 Contents: [Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Status](#status) ·
-[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Tools listed directly](#tools-listed-directly) ·
+[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Tools listed directly](#tools-listed-directly) ·
 [Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
 [Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
 [Limits and safety](#limits-and-safety) · [Problems](#problems)
@@ -402,6 +402,28 @@ shows the choice in force and `server_info.tokens.internal` counts uses (`audit:
 The reserve app has read and write access to actions, actions variables, administration, artifact metadata, checks,
 code, commit statuses, issues, pull requests, secrets and workflows on all your repositories (installation settings,
 checked 2026-12-08), so every internal area can run on it.
+
+## Other accounts via the App
+
+Shown when the optional connect GitHub App is set up ([OWNER-SETUP.md - Connect App](OWNER-SETUP.md#connect-app-other-accounts-repositories-without-their-pat-optional-187)).
+One row per installation the runner saw (it re-lists them every 5 minutes): **account** (`(org)` for an
+organisation), **installation** id, **repositories** (`all` or `selected`, and how many), **permissions** they granted,
+**state** and a button.
+
+| State | Meaning | Button |
+|---|---|---|
+| pending | Installed, not approved: never used. Anyone can install a public App, so check the account first. | **Approve** |
+| approved | Calls on that account's repositories (only the ones they selected) use the App. | **Revoke** |
+| approved (suspended by them) | They suspended the installation; nothing works until they unsuspend it. | **Revoke** |
+| approved, not installed any more | They uninstalled it (access ended at once on GitHub's side). | **Revoke** (tidies the list) |
+
+- Approval is per installation id **and** account: a re-install gets a new id and is pending again.
+- **Revoke** takes effect within about a minute (the runner re-reads approvals every 60 s).
+- Commits made through the App show `<app-name>[bot]` as author. Name in audit lines, connection token lists and
+  repository rules: `app:<account>` (`app:*` in a token list = every approved installation).
+- Your own owners (the `ALLOWED_OWNERS` variable as you set it) never use the App, even if you install it on your
+  own account.
+- Approve / Revoke start a profiles snapshot: the private config repo gets `profiles/connect.json`.
 
 ## Tools listed directly
 
