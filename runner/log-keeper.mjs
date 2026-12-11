@@ -5,6 +5,10 @@
 // when that file is not there yet. Off unless LOG_KEEP_REPO (owner/repo) is set. The GitHub calls run as internal area
 // "logs" (INTERNAL_TOKEN; default the reserve App), so they never use the caller's limits. A run that is still going
 // (this runner's own) is skipped until a later sweep - usually the next runner's, after the hand-over.
+// 2026-12-11 (#172 rest): the same commit adds a row to runner-logs/<yyyy-mm>/INDEX.md (run, job, times, result, commit,
+// size, the stop summary's call/error counts). The row is built from the branch head of each commit attempt, so two
+// runners copying at once (hand-over overlap) never drop each other's rows. Logs already in the folder without a row
+// (copied before the index existed) get a short row at the next copy.
 const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
 
 export function logKeepConfig(env = process.env) {
@@ -33,6 +37,53 @@ export function logKeepConfig(env = process.env) {
 }
 
 export const logPath = (folder, run, job) => `${folder}/${String(run.run_started_at || run.created_at || "").slice(0, 7) || "unknown"}/run-${run.id}-job-${job.id}.txt`;
+
+export const INDEX_NAME = "INDEX.md";
+const NAME_RE = /^run-(\d+)-job-(\d+)\.txt$/;
+const cellOf = (v) => String(v === undefined || v === null || v === "" ? "-" : v).replace(/[|\r\n]+/g, " ").slice(0, 120);
+const when = (t) => (t ? String(t).replace("T", " ").replace(/\.\d+Z$|Z$/, "") : "");
+
+// What the runner's stop summary (run.sh) says, read from the log text: requests served, tool calls, errors.
+export function summaryOf(text) {
+  const s = String(text || "");
+  const req = /served (\d+) requests/.exec(s);
+  const calls = /tool calls: (\d+) \((\d+) errors, (\d+) refused/.exec(s);
+  const parts = [];
+  if (req) parts.push(`${req[1]} requests`);
+  if (calls) parts.push(`${calls[1]} calls, ${calls[2]} errors, ${calls[3]} refused`);
+  return parts.join("; ");
+}
+
+export function indexRow(source, run, job, bytes, summary) {
+  const name = `run-${run.id}-job-${job.id}.txt`;
+  const runUrl = source ? `https://github.com/${source.owner}/${source.repo}/actions/runs/${run.id}` : "";
+  return `| ${runUrl ? `[${run.id}](${runUrl})` : run.id} | ${job.id} | ${cellOf(when(job.started_at || run.run_started_at))} | ${cellOf(when(job.completed_at))} | ` +
+    `${cellOf(job.conclusion)} | ${cellOf(run.head_sha ? String(run.head_sha).slice(0, 8) : "")} | ${cellOf(bytes)} | ${cellOf(summary)} | [log](${name}) |`;
+}
+
+const HEADER = (month) => [
+  `# Runner job logs ${month}`,
+  "",
+  "Copied by the github-mcp runner's log keeper (runner/log-keeper.mjs). One row per copied job log; times in UTC.",
+  "",
+  "| run | job | started | ended | result | commit | bytes | stop summary | file |",
+  "|---|---|---|---|---|---|---|---|---|",
+];
+
+// The INDEX.md text after adding `row` for `name`, plus short rows for `others` (log names already in the folder) that
+// have none. Unchanged text when every row is already there.
+export function updateIndex(old, month, name, row, others = []) {
+  const lines = old && String(old).trim() ? String(old).replace(/\s+$/, "").split("\n") : HEADER(month);
+  const has = (n) => lines.some((l) => l.includes(`](${n})`));
+  const add = [];
+  for (const o of [...others].sort()) {
+    const m = NAME_RE.exec(o);
+    if (!m || o === name || has(o)) continue;
+    add.push(`| ${m[1]} | ${m[2]} | - | - | - | - | - | (copied before this index) | [log](${o}) |`);
+  }
+  if (!has(name)) add.push(row);
+  return add.length ? [...lines, ...add].join("\n") + "\n" : String(old);
+}
 
 // gh(method, path, body, opts) - opts.raw returns the bytes. commit({ owner, repo, branch, message, files:[{path, bytes}] }).
 export function makeLogKeeper({ gh, commit, config, log = () => {} }) {
@@ -75,7 +126,21 @@ export function makeLogKeeper({ gh, commit, config, log = () => {} }) {
           const bytes = await gh("GET", `/repos/${s.owner}/${s.repo}/actions/jobs/${job.id}/logs`, undefined, { raw: true });
           const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || "");
           if (!buf.length) { out.errors.push(`job ${job.id}: empty log (expired?)`); continue; }
-          await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files: [{ path: p, bytes: buf }] });
+          const files = [{ path: p, bytes: buf }];
+          const month = dir.slice(dir.lastIndexOf("/") + 1);
+          const row = indexRow(s, run, job, buf.length, summaryOf(buf.toString("utf8")));
+          const others = [...(await listing(d, dir, cache))];
+          // build(head): the log + INDEX.md as it is at that head plus this row (re-run on every commit attempt)
+          const build = async (head) => {
+            let old = "";
+            try {
+              const r = await gh("GET", `/repos/${d.owner}/${d.repo}/contents/${dir}/${INDEX_NAME}${head ? `?ref=${encodeURIComponent(head)}` : ""}`);
+              old = r && r.data && r.data.content ? Buffer.from(r.data.content, "base64").toString("utf8") : "";
+            } catch (e) { if (!/404|Not Found/i.test(String(e && e.message))) throw e; }
+            const next = updateIndex(old, month, name, row, others.filter((n) => n !== INDEX_NAME));
+            return next === old ? files : [...files, { path: `${dir}/${INDEX_NAME}`, bytes: Buffer.from(next, "utf8") }];
+          };
+          await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files, build });
           cache.get(dir).add(name);
           out.copied.push({ path: p, bytes: buf.length });
         } catch (e) { out.errors.push(`job ${job.id}: ${String(e && e.message).slice(0, 160)}`); }
