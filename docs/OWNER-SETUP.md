@@ -12,6 +12,11 @@ so the Worker picks it up.
 - Choose a strong password (5+ random words) and keep it in a password manager.
 - The deploy workflow stores it as an encrypted Worker secret; it is never printed or returned by any route.
 - Change: update the secret, re-run deploy. Remove the secret to remove it from the Worker.
+- What a change affects: only **new** admin logins and **new** OAuth approvals ask for the new password. Nothing
+  else uses it: client keys (`MCP_KEY`), signed-in chat apps (OAuth tokens are signed with `RUNNER_KEY`), the
+  runner and every connection's settings keep working. An admin page already open stays logged in until its session
+  ends (at most 1 hour) or you log out. (What DOES sign every app out: changing `RUNNER_KEY`; what cuts one agent
+  off: removing its key from `MCP_KEY`.)
 
 ## 2. Private repo for the passcode and the audit log — secret `AUDIT_LOG_REPO`
 - Value: `owner/repo` of a **private** repository. The name is never written in any file or log, so you can switch
