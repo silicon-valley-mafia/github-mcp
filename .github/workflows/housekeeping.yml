@@ -38,7 +38,9 @@ concurrency:
 jobs:
   clean:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # ~45 deletes/minute: a first clean-up of a big backlog (1,100 runs in one repo) needs more than 30 minutes.
+    # A cut-off run is safe (the next one backs up and deletes what is left) but shows as cancelled.
+    timeout-minutes: 120
     environment: custom-github-mcp
     steps:
       - name: "Hide the target repository name in the log"
