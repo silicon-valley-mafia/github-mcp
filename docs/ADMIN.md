@@ -505,6 +505,7 @@ GitHub instead:
 | `GET/POST /admin/api/tests` | latest run per suite · `{suite:"e2e"/"safety"/"tools"/"protocol"}` starts one |
 | `POST /admin/api/handover` | `{confirm:"handover"}` |
 | `GET/POST /admin/api/tokens` | list (with `repo_rules` and the internal-actions choice) · `{action:"add"/"remove"/"prefer"/"default"/"rules"/"internal", …}` |
+| `GET/POST /admin/api/backups` | named saves + recent snapshot versions + last result · `{action:"save", name, overwrite?}` / `{action:"delete", name}` / `{action:"restore", from:"latest"\|"save:<name>"\|"commit:<sha>", parts:["profiles","settings","tokens","connect"]}` / `{action:"refresh"}` — each starts `profiles-backups.yml` |
 | `POST /admin/api/listed` | `{value: ""}` (default) · `{value: "none"}` · `{value: "a,b"}` |
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
