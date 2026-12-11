@@ -456,9 +456,37 @@ test("search_job_log: a 404 log says why - job still running, finished without a
   } });
   const a = { owner: O, repo: R, job_id: 148426973212 };
   await assert.rejects(mk({ status: "in_progress" }).tools.search_job_log(a), (e) => /still in_progress/.test(e.message) && !/BlobNotFound/.test(e.message));
-  await assert.rejects(mk({ status: "completed", conclusion: "success" }).tools.search_job_log(a), /finished \(success\) but GitHub has no log/);
+  await assert.rejects(mk({ status: "completed", conclusion: "success", runner_id: 7, runner_name: "GitHub Actions 7" }).tools.search_job_log(a), /finished \(success\) but GitHub has no log/);
   await assert.rejects(mk(null).tools.search_job_log(a), /job 148426973212 not found/);
   // other errors pass through unchanged
   const t = makeCiTools({ now: () => 0, sleep: async () => {}, gh: async () => { const e = new Error("GitHub API 403: nope"); e.status = 403; throw e; } });
   await assert.rejects(t.tools.search_job_log(a), /403: nope/);
+});
+
+test("search_job_log: a job that never got a runner says so and quotes GitHub's failure annotations", async () => {
+  // Shaped like github-mcp job 149637556293 (2026-12-11): e2e run from a feature branch, refused by the environment.
+  const nf = () => { const e = new Error("GitHub API 404: Not Found"); e.status = 404; return e; };
+  const ann = [
+    { annotation_level: "failure", message: 'Branch "e2e-x" is not allowed to deploy to custom-github-mcp due to environment protection rules.' },
+    { annotation_level: "failure", message: "The deployment was rejected or didn't satisfy other protection rules." },
+    { annotation_level: "notice", message: "not shown" },
+  ];
+  const urls = [];
+  const mk = (job, annotations) => makeCiTools({ now: () => 0, sleep: async () => {}, gh: async (m, url) => {
+    urls.push(url);
+    if (url.endsWith("/logs")) throw nf();
+    if (url.endsWith("/annotations")) { if (annotations === null) throw nf(); return { status: 200, data: annotations }; }
+    return { status: 200, data: job };
+  } });
+  const a = { owner: O, repo: R, job_id: 149637556293 };
+  const never = { status: "completed", conclusion: "failure", runner_id: 0, runner_name: "" };
+  await assert.rejects(mk(never, ann).tools.search_job_log(a), (e) =>
+    /finished \(failure\) without ever running/.test(e.message) && /environment protection rules/.test(e.message)
+    && /rejected or didn't satisfy/.test(e.message) && !/not shown/.test(e.message) && !/retention/.test(e.message));
+  assert.ok(urls.includes(`/repos/${O}/${R}/check-runs/149637556293/annotations`));
+  // no annotations readable: still "never ran", with the typical causes
+  await assert.rejects(mk(never, null).tools.search_job_log(a), /without ever running.*Typical causes: environment protection rules/);
+  // a job that did run keeps the retention message, plus any annotation
+  await assert.rejects(mk({ status: "completed", conclusion: "failure", runner_id: 5, runner_name: "r5" }, [ann[1]]).tools.search_job_log(a),
+    (e) => /but GitHub has no log for it: logs expire/.test(e.message) && /GitHub says: "The deployment was rejected/.test(e.message));
 });

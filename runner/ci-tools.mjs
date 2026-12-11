@@ -302,7 +302,22 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           try { const j = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${id}`); job = j && j.data !== undefined ? j.data : j; } catch { /* job itself unknown */ }
           if (!job || !job.status) throw new Error(`job ${id} not found in ${a.owner}/${a.repo} (check the job_id; wait_for_checks returns it). Nothing was read.`);
           if (job.status !== "completed") throw new Error(`job ${id} is still ${job.status}: GitHub publishes a job's log only when the job finishes. Wait (wait_for_checks) and call again. Nothing was read.`);
-          throw new Error(`job ${id} finished (${job.conclusion || "no conclusion"}) but GitHub has no log for it: logs expire after the repository's retention period or were deleted. Nothing was read.`);
+          // Live 2026-12-11 (job 149637556293): a job refused before it started (environment protection rules) never got
+          // a runner, so it has no log; GitHub puts the reason in the check run's annotations. Quote them instead of
+          // blaming log retention.
+          let said = "";
+          try {
+            const an = await gh("GET", `/repos/${a.owner}/${a.repo}/check-runs/${id}/annotations`);
+            const arr = an && an.data !== undefined ? an.data : an;
+            const why = (Array.isArray(arr) ? arr : []).filter((x) => x && x.message && x.annotation_level === "failure")
+              .slice(0, 3).map((x) => `"${String(x.message).replace(/\s+/g, " ").slice(0, 200)}"`);
+            if (why.length) said = ` GitHub says: ${why.join("; ")}.`;
+          } catch { /* annotations are only a hint */ }
+          const fin = `job ${id} finished (${job.conclusion || "no conclusion"})`;
+          if (!job.runner_name && !job.runner_id) {
+            throw new Error(`${fin} without ever running: no runner picked it up, so there is no log.${said || " Typical causes: environment protection rules (allowed deployment branches), a job cancelled or skipped before it started, or no matching runner."} Nothing was read.`);
+          }
+          throw new Error(`${fin} but GitHub has no log for it: logs expire after the repository's retention period or were deleted.${said} Nothing was read.`);
         }
         return { job_id: id, ...searchLog(Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf && buf.data !== undefined ? buf.data : buf), a) };
       },
