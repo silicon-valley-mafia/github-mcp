@@ -3,6 +3,7 @@
 // Env: WORKER_URL, MCP_KEY, TARGET (owner/repo), MODE (runs | logs_artifacts), KEEP (default 5),
 // DRY_RUN ("true" default), WORKFLOW (optional). Prints counts only (never run ids or repo names: public logs).
 import { appendFileSync } from "node:fs";
+import { backupRuns } from "./housekeeping-backup.mjs";
 
 const base = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const key = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16)[0];
@@ -48,6 +49,23 @@ const say = (s) => { console.log(s); if (process.env.GITHUB_STEP_SUMMARY) append
 
 // Wake the runner (tool calls answer RUNNER_STARTING until it is up).
 await callTool("wake_runner", {});
+
+// Back up the records of the runs that may be deleted (BACKUP_REPO, e.g. the private artifacts repo). A failed backup
+// stops here: nothing is deleted without its record. No BACKUP_REPO = old behaviour (delete without a backup).
+const backupRepo = String(process.env.BACKUP_REPO || "").trim();
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const hide = (s) => String(s).replace(new RegExp(esc(target), "gi"), "<repo>").replace(backupRepo ? new RegExp(esc(backupRepo), "gi") : /$^/, "<backup repo>").slice(0, 300);
+if (!args.dry_run) {
+  if (backupRepo) {
+    console.log(`::add-mask::${backupRepo}`);
+    const b = await backupRuns({ callTool, owner: args.owner, repo: args.repo, keep: args.keep_latest, workflow: args.workflow || "",
+      backupRepo, waitMs: Number(process.env.RETRY_MS) || 20000 });
+    if (b.error) { say(`**FAIL** (backup; nothing was deleted): ${hide(b.error)}`); process.exit(1); }
+    say(`- backed up: ${b.records} run records in ${b.files} file(s) before deleting`);
+  } else {
+    say("- no BACKUP_REPO: deleting without a backup of the run records");
+  }
+}
 const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
 let last = null;
 for (let i = 0; i < 60; i++) {
