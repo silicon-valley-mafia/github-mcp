@@ -43,6 +43,10 @@ test("parseApiCall: paths are validated and scoped", () => {
   assert.ok(parseApiCall({ graphql: "{a}", path: "/x" }).error, "graphql + path");
   assert.ok(parseApiCall({ graphql: "  " }).error);
   assert.equal(parseApiCall({ path: "/repos/me/r/" }).error, undefined, "trailing slash ok");
+  for (const p of ["/graphql", "/graphql/", "/GraphQL?x=1"]) {
+    assert.match(parseApiCall({ method: "POST", path: p }).error || "", /give graphql/, p);
+  }
+  assert.equal(parseApiCall({ path: "/graphql-x" }).error, undefined, "only the exact /graphql path");
 });
 
 test("github_api is visible to every tier, annotated as not read-only", () => {
