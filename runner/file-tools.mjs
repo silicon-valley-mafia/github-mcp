@@ -9,11 +9,15 @@
 import { checkRepo, checkWritePath, checkReadPath, checkMessage, explain404, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
-const MAX_PADDED_FILE = 1024 * 1024;
 const MAX_PAD = 2 * 1024 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REF_BAD = /[\s~^:?*[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$|^-/;
 import { refWhy } from "./extra-tools.mjs";
+import { gzipSync } from "node:zlib";
+// read_file_padded slices (2026-12-11, asked for by the VLSI coach): one call returns up to MAX_PADDED_SLICE bytes of
+// any file up to MAX_FILE, so a 100 MB file needs 6 calls instead of ~100 x 1 MiB parts. The live-tested ceiling is
+// in docs/commands/notes/read_file_padded.md.
+const MAX_PADDED_SLICE = 16 * 1024 * 1024;
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
 
 function checkBranch(b) {
@@ -116,13 +120,18 @@ export const FILE_TOOLS = [
   {
     name: "read_file_padded",
     description:
-      "Read a small file (up to 1 MiB) as base64 inside a result padded to at least min_output_bytes (default 65536), " +
-      "for clients that show small tool results inline instead of saving them to disk. Decode content_base64 only " +
-      "(ignore padding); check size, sha256 and git_blob_sha. Give path (+ ref) or blob_sha.",
+      "Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least " +
+      "min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only " +
+      "(ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 " +
+      "of the joined file. A bigger file comes back in parts: call again with offset = next_offset until it is null. " +
+      "Give path (+ ref) or blob_sha.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path (or use blob_sha)"), ref: str("Branch, tag or commit (default: default branch)"),
       blob_sha: str("Full 40-character blob sha instead of path"),
       min_output_bytes: num("Pad the result to at least this many bytes (default 65536, max 2097152)"),
+      offset: num("Start byte of the slice (default 0); use next_offset from the previous reply"),
+      length: num("Bytes in this slice (default and max 16777216 = 16 MiB)"),
+      compression: { type: "string", enum: ["none", "gzip"], description: "gzip: content_base64 holds the slice gzip-compressed (Python: gzip.decompress); size and sha256 stay those of the uncompressed slice. Default none" },
     }, ["owner", "repo"]),
   },
 ];
@@ -279,10 +288,30 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
         try { buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, a.path, e); }
         label = { path: a.path, ref: a.ref || null };
       }
-      if (buf.length > MAX_PADDED_FILE) throw new Error(`file is ${buf.length} bytes; read_file_padded takes up to 1 MiB (use read_file_any_size slices)`);
+      if (buf.length > MAX_FILE) throw new Error(`file is ${buf.length} bytes; read_file_padded takes files up to 100 MB`);
+      const offset = a.offset === undefined ? 0 : Number(a.offset);
+      if (!Number.isInteger(offset) || offset < 0) throw new Error("offset must be a whole number, 0 or more");
+      if (offset > buf.length || (offset === buf.length && buf.length > 0)) throw new Error(`offset ${offset} is past the end of the file (${buf.length} bytes)`);
+      let length = a.length === undefined ? MAX_PADDED_SLICE : Number(a.length);
+      if (!Number.isInteger(length) || length < 1) throw new Error("length must be a whole number, 1 or more");
+      length = Math.min(length, MAX_PADDED_SLICE);
+      const comp = a.compression === undefined ? "none" : String(a.compression);
+      if (comp !== "none" && comp !== "gzip") throw new Error(`compression must be none or gzip (got ${comp.slice(0, 20)})`);
+      const slice = buf.subarray(offset, Math.min(buf.length, offset + length));
+      const stop = offset + slice.length;
+      const whole = offset === 0 && slice.length === buf.length;
+      const fileSha = sha256(buf);
+      const sent = comp === "gzip" ? gzipSync(slice, { level: 6 }) : slice;
       const min = Math.min(MAX_PAD, Math.max(0, a.min_output_bytes === undefined ? 65536 : Number(a.min_output_bytes) || 0));
-      const out = { ...label, size: buf.length, sha256: sha256(buf), git_blob_sha: gitBlobSha(buf), encoding: "base64", content_base64: buf.toString("base64"),
-        how_to_use: "decode content_base64 only; padding is filler; check size, sha256 and git_blob_sha" };
+      const out = { ...label, size: slice.length, sha256: whole ? fileSha : sha256(slice), git_blob_sha: gitBlobSha(buf),
+        file_size: buf.length, file_sha256: fileSha, offset, next_offset: stop < buf.length ? stop : null,
+        encoding: "base64", compression: comp };
+      if (comp === "gzip") { out.compressed_size = sent.length; out.compressed_sha256 = sha256(sent); }
+      out.content_base64 = sent.toString("base64");
+      out.how_to_use = (comp === "gzip" ? "base64-decode content_base64, then gunzip; " : "decode content_base64 only; ") +
+        "padding is filler; check size and sha256 of this slice" +
+        (out.next_offset === null ? (whole ? "" : "; join all slices in offset order and check file_sha256") :
+          `; then call again with offset ${out.next_offset} (same path/ref or blob_sha) and check file_sha256 of the joined bytes at the end`);
       const base = Buffer.byteLength(JSON.stringify(out));
       const need = min - base - 16;
       out.padding = need > 0 ? ".".repeat(need) : "";

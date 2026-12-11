@@ -529,7 +529,7 @@ Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always re
 - **How to call:** listed directly by default (setting `LISTED_TOOLS`)
 - **Permission class:** read
 
-Read a small file (up to 1 MiB) as base64 inside a result padded to at least min_output_bytes (default 65536), for clients that show small tool results inline instead of saving them to disk. Decode content_base64 only (ignore padding); check size, sha256 and git_blob_sha. Give path (+ ref) or blob_sha.
+Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only (ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 of the joined file. A bigger file comes back in parts: call again with offset = next_offset until it is null. Give path (+ ref) or blob_sha.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -539,6 +539,9 @@ Read a small file (up to 1 MiB) as base64 inside a result padded to at least min
 | `ref` | string |  | Branch, tag or commit (default: default branch) |
 | `blob_sha` | string |  | Full 40-character blob sha instead of path |
 | `min_output_bytes` | integer |  | Pad the result to at least this many bytes (default 65536, max 2097152) |
+| `offset` | integer |  | Start byte of the slice (default 0); use next_offset from the previous reply |
+| `length` | integer |  | Bytes in this slice (default and max 16777216 = 16 MiB) |
+| `compression` | "none" \| "gzip" |  | gzip: content_base64 holds the slice gzip-compressed (Python: gzip.decompress); size and sha256 stay those of the uncompressed slice. Default none |
 
 ### `read_issue_comments`
 
