@@ -361,6 +361,14 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 **From the Actions tab:** workflow *ops: Actions housekeeping* (`housekeeping.yml`): inputs `repo`,
 `mode`, `keep_latest`, `workflow`, `dry_run` (ticked by default). It calls the tool through the Worker in batches
 until done and writes counts only to the log (the target repository name is masked; this repository is public).
+Leave `repo` empty to run the weekly schedule below right now.
+
+**Backup before deleting:** when the repository variable `HOUSEKEEPING_BACKUP_REPO` (else `LOG_KEEP_REPO`) names a
+repository, every real (non-dry) clean-up first commits the records of the runs it may delete there, as JSON lines in
+`actions-runs/<owner>/<repo>/<yyyy-mm-dd>T<hhmm>Z-pN.jsonl` (id, workflow name and file, run number / attempt, event,
+status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted. Logs and
+artifacts are not copied (the runner's own job logs are kept separately by the log keeper, `LOG_KEEP_REPO`). Use a
+**private** repository: run titles and branch names of private repositories end up there.
 
 **Weekly (optional):** the same workflow also runs every Sunday at 02:30 UTC. It cleans the repositories listed
 in the repository variable `HOUSEKEEPING_SCHEDULE` (Settings → Secrets and variables → Actions → Variables),

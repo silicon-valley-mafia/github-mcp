@@ -3,15 +3,17 @@ name: "ops: Actions housekeeping"
 # and the actions_cleanup tool. Never touches the newest keep_latest runs or runs that are still going.
 # Manual run: dry run by default. Weekly run (Sunday 02:30 UTC): cleans the targets listed in the repository
 # variable HOUSEKEEPING_SCHEDULE, one per line "owner/repo [runs|logs_artifacts] [keep_latest] [dry]";
-# no variable = the weekly run does nothing. The log shows counts only (this repository is public).
+# no variable = the weekly run does nothing. A manual run with an EMPTY repo runs that same schedule now.
+# Before deleting, the records of the runs to be deleted are committed to BACKUP_REPO (variable
+# HOUSEKEEPING_BACKUP_REPO, else LOG_KEEP_REPO; unset = no backup). The log shows counts only (this repository is public).
 on:
   schedule:
     - cron: "30 2 * * 0"
   workflow_dispatch:
     inputs:
       repo:
-        description: "owner/repo to clean (the owner must be in ALLOWED_OWNERS)"
-        required: true
+        description: "owner/repo to clean (the owner must be in ALLOWED_OWNERS); empty = run HOUSEKEEPING_SCHEDULE now"
+        required: false
       mode:
         description: "runs = delete old runs; logs_artifacts = delete only their logs and artifacts"
         type: choice
@@ -40,7 +42,7 @@ jobs:
     environment: custom-github-mcp
     steps:
       - name: "Hide the target repository name in the log"
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.repo != ''
         env:
           TARGET: ${{ inputs.repo }}
         run: |
@@ -64,9 +66,10 @@ jobs:
           echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
       - name: "Clean up"
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.repo != ''
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
+          BACKUP_REPO: ${{ vars.HOUSEKEEPING_BACKUP_REPO || vars.LOG_KEEP_REPO }}
           TARGET: ${{ inputs.repo }}
           MODE: ${{ inputs.mode }}
           KEEP: ${{ inputs.keep_latest }}
@@ -74,8 +77,9 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: node runner/housekeeping.mjs
       - name: "Weekly clean-up (HOUSEKEEPING_SCHEDULE)"
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.repo == ''
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
+          BACKUP_REPO: ${{ vars.HOUSEKEEPING_BACKUP_REPO || vars.LOG_KEEP_REPO }}
           PLAN: ${{ vars.HOUSEKEEPING_SCHEDULE }}
         run: bash scripts/housekeeping-schedule.sh
