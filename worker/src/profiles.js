@@ -87,6 +87,8 @@ export function parseApiCall(args = {}) {
   if (typeof raw !== "string" || !raw.startsWith("/") || raw.length > 2000) return bad("path must start with / and be at most 2000 characters (for example /repos/OWNER/REPO/releases)");
   if (/[\x00-\x20\\]|:\/\/|%(2e|2f|5c|00)/i.test(raw)) return bad("path must not contain spaces, control characters, backslashes, a scheme or encoded . / \\");
   const path = raw.split("?")[0];
+  // Live 2026-12-11 07:36Z: POST path "/graphql" was refused as an account-wide write with no hint of the right form.
+  if (/^\/graphql\/?$/i.test(path)) return bad("for GraphQL give graphql (the query text) and optional variables instead of method + path /graphql");
   const segs = path.split("/").slice(1);
   if (segs.some((s, i) => s === "." || s === ".." || (s === "" && i < segs.length - 1))) return bad("path must not contain empty, . or .. segments");
   let owner = null, repo = null, scope = "global";
