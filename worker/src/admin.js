@@ -13,6 +13,7 @@ import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } fr
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
+import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -403,7 +404,18 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     // Read back by the snapshot workflow only (runner key). Never printed there.
     return j({ ok: true, exported_at: new Date().toISOString(), ...(await exportState(env)) });
   }
-  return j({ error: "action must be enable, disable, import_profiles, settings or export_profiles" }, 400);
+  if (b.action === "restore_state") {
+    // Owner request 2026-12-11: a backup read from the private config repo by profiles-backups.yml (backups.js).
+    const r = await restoreState(env, b, { applySettings: (e, v, src) => applySettings(e, v, src, onSettings), setRepoVariable,
+      settingRules: SETTING_RULES, clientKeys });
+    if (r.error) return j({ error: r.error }, r.status || 400);
+    const s = await env.STATE.get("admin", "json");
+    if (s) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
+    const snapshot = await requestSnapshot(env, `restore ${r.from}`);
+    return j({ ...r, snapshot });
+  }
+  if (b.action === "backups_catalog") return j(await storeCatalog(env, b));
+  return j({ error: "action must be enable, disable, import_profiles, settings, export_profiles, restore_state or backups_catalog" }, 400);
 }
 
 export async function handleAdmin(request, env, path, deps) {
@@ -594,6 +606,17 @@ export async function handleAdmin(request, env, path, deps) {
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, `admin page: extra tokens ${String(b.action).slice(0, 20)}`);
     return j({ ...r, snapshot, note: "the runner picks this up within about a minute" });
+  }
+
+  // Owner request 2026-12-11: named saves + restore from the private config repo (backups.js, profiles-backups.yml).
+  if (path === "/admin/api/backups" && request.method === "GET") return j(await backupsView(env));
+  if (path === "/admin/api/backups" && request.method === "POST") {
+    const b = await readBody(request);
+    const r = await backupsAdmin(env, b, { dispatch: (inputs) => dispatchWorkflow(env, BACKUP_WORKFLOW, inputs) });
+    if (r.error) return j({ error: r.error, ...(r.exists ? { exists: true } : {}) }, r.status || 400);
+    logEvent(s, `backups: ${r.started.op}${r.started.arg ? " " + r.started.arg : ""}${r.started.op === "restore" ? " (" + r.started.parts + ")" : ""} started`);
+    await saveState(env, s);
+    return j(r);
   }
 
   // #187 connect App: approve / revoke installations of other accounts (approval = installation id + account).
@@ -843,6 +866,10 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p>Add a rule: <input id="rrepo" class="s22" list="rrepos" placeholder="owner/repo or owner/*"> = <select id="rtok"></select> <label><input type="checkbox" id="ronly"> only</label> <button id="radd">Add line</button> · <button id="rsave">Save rules</button> <span id="rmsg"></span></p><datalist id="rrepos"></datalist>
 <h3>Internal actions</h3><p class="muted">GitHub calls the server makes for itself: <b>audit</b> = writing the audit log, <b>labels</b> = repository look-ups for result labels, <b>guards</b> = read-only safety checks before writes, <b>polling</b> = wait_for_checks polls (default reserve; a repository rule or extra token for the repository still comes first), <b>logs</b> = copying finished runner job logs to LOG_KEEP_REPO (default reserve). <b>auto</b> = the normal choice (your token until it runs low, then the reserve); <b>reserve</b> = the reserve GitHub App, saving your own hourly calls; <b>user</b> = always your token. A choice that cannot run now falls back to auto.</p>
 <p>${["audit", "labels", "guards", "polling", "logs"].map((a) => `${a}: <select id="it_${a}" data-it="${a}"><option>auto</option><option>reserve</option><option>user</option></select>`).join(" ")} <button id="iset">Save</button> <span id="imsg"></span></p>
+<h2>Backups (private config repo)</h2><p class="muted">Every save on this page is already copied to the private config repo (<code>profiles/</code>: connections + presets, settings, token page, connect-App approvals; never a token) and its git history keeps every version. Here you can also keep <b>named saves</b> and <b>restore</b> any of them. Each button starts the workflow "ops: profiles backups" (about a minute). A restore replaces the ticked parts: each connection in the backup gets an undo entry, connections not in the backup stay as they are, settings are also written to their repo variables, and tokens themselves are never in a backup (paste them again).</p>
+<p>Save the current state as <input id="bname" class="s22" placeholder="e.g. before-cleanup"> <button id="bsave">Save</button> <button id="bref">Refresh list</button> <span id="bmsg"></span></p>
+<p>Restore these parts: <label><input type="checkbox" data-bp="profiles" checked> connections + presets</label> <label><input type="checkbox" data-bp="settings" checked> settings</label> <label><input type="checkbox" data-bp="tokens" checked> token page</label> <label><input type="checkbox" data-bp="connect" checked> connect-App approvals</label></p>
+<table><thead><tr><th>backup</th><th>time (UTC)</th><th>contents</th><th></th></tr></thead><tbody id="brows"></tbody></table><p class="muted" id="bstate"></p>
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
 <p id="lchecks"></p><p>Other tools: <input id="lextra" class="s28" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
 <h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
@@ -1007,7 +1034,7 @@ if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){con
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
 const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>');return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
-$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad()}else $("lmsg").textContent=d.error||("error "+s)};
+$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad();bLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
 $("tclr").onclick=async()=>{await api("/admin/api/timer",{minutes:null});load()};
@@ -1037,6 +1064,17 @@ $("crun").textContent=d.runner_at?"Runner report from "+d.runner_at+" (sent when
 $("crows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ca]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ca,n=tr.dataset.cn;if(!confirm(a==="approve"?"Approve "+n+"? The MCP may then read and write the repositories "+n+" gave the App.":"Revoke "+n+"? The MCP stops using this installation within a minute."))return;const {s,d}=await api("/admin/api/connect",{action:a,id:tr.dataset.c});rmsg("cmsg",s,d,s===200?(a==="approve"?"approved ":"revoked ")+n:"");cLoad()});
 cLoad();
 xLoad();
+async function bLoad(){const {s,d}=await api("/admin/api/backups");if(s!==200)return;const row=(k,label,at,what,del)=>'<tr data-b="'+esc(k)+'" data-bl="'+esc(label)+'"><td>'+(k.startsWith("save:")?'<code>'+esc(label)+'</code>':esc(label))+'</td><td class="muted">'+esc(at||"")+'</td><td>'+esc(what||"")+'</td><td><button data-ba="restore">Restore</button>'+(del?' <button data-ba="delete">Delete</button>':'')+'</td></tr>';
+$("brows").innerHTML=[row("latest","latest snapshot","","the current copy in profiles/",false),...d.saves.map((x)=>row("save:"+x.name,x.name,x.at,(x.connections==null?"?":x.connections)+" connection(s)",true)),...d.versions.map((v)=>row("commit:"+v.sha,"version "+v.sha.slice(0,8),v.at,v.message,false))].join("");
+$("bstate").textContent=(d.pending?"Running: "+d.pending.op+(d.pending.arg?" "+d.pending.arg:"")+" (started "+d.pending.at+"). ":"")+(d.last?"Last result ("+d.last.at+"): "+(d.last.ok?"":"PROBLEM - ")+d.last.detail+". ":"")+(d.catalog_at?"List from "+d.catalog_at+".":"No list yet: press Refresh list.")}
+let bTimer=null;const bLater=()=>{clearTimeout(bTimer);let n=0;const t=()=>{bLoad();if(++n<6)bTimer=setTimeout(t,20000)};bTimer=setTimeout(t,20000)};
+const bPost=async(body,ok)=>{let r;try{r=await api("/admin/api/backups",body)}catch(e){$("bmsg").innerHTML='<span class="err">'+esc(String((e&&e.message)||e))+'</span>';return null}rmsg("bmsg",r.s,r.d,ok);if(r.s===200){bLoad();bLater()}return r};
+$("bsave").onclick=async()=>{const n=$("bname").value.trim();if(!n)return;const r=await bPost({action:"save",name:n},"saving as "+n);if(r&&r.s===409&&confirm("A save named "+n+" exists. Replace it with the current state?"))await bPost({action:"save",name:n,overwrite:true},"replacing "+n)};
+$("bref").onclick=()=>bPost({action:"refresh"},"refreshing the list");
+$("brows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ba]");if(!b)return;const tr=b.closest("tr");const k=tr.dataset.b,l=tr.dataset.bl;if(b.dataset.ba==="delete"){if(!confirm("Delete the save "+l+"? (It stays in the config repo history.)"))return;await bPost({action:"delete",name:k.slice(5)},"deleting "+l);return}
+const parts=[...document.querySelectorAll("[data-bp]")].filter((x)=>x.checked).map((x)=>x.dataset.bp);if(!parts.length){$("bmsg").textContent="tick at least one part";return}
+if(!confirm("Restore "+parts.join(", ")+" from "+l+"? The live values are replaced (connections keep an undo entry)."))return;await bPost({action:"restore",from:k,parts},"restoring from "+l)});
+bLoad();
 $("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};
 load();
 </script></body></html>`;

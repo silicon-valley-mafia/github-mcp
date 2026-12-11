@@ -1,0 +1,220 @@
+// custom GitHub MCP Worker - named backups + restore from the private config repo (owner request 2026-12-11:
+// "Restore from github-mcp-config sure, allow to have multiple saves too").
+// The Worker does not know the config repo (CONFIG_REPO lives only in GitHub), so every step that touches it runs in
+// the workflow "ops: profiles backups" (profiles-backups.yml):
+//   save    = export the live state -> profiles/saves/<name>/ (profiles, settings, tokens, connect + meta.json)
+//   delete  = remove profiles/saves/<name>/
+//   restore = read a backup (latest snapshot, a named save or the snapshot files at a commit) -> POST /admin/control
+//             { action: "restore_state", ... } (runner key) -> restoreState() below applies it
+//   catalog = list of the named saves + the recent snapshot commits -> POST /admin/control backups_catalog
+// The public dispatch carries only op / name or commit / parts: never profile data.
+// KV "profiles_backups": { saves: [{ name, at, connections }], versions: [{ sha, at, message }], catalog_at,
+//   pending: { op, arg, at }, last: { op, arg, ok, at, detail } }.
+import { loadProfiles, saveProfiles, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
+import { pushHistory, PRESETS_MAX } from "./admin-status.js";
+import { loadExtra, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
+import { CONNECT_KV } from "./connect.js";
+
+export const BACKUPS_KV = "profiles_backups";
+export const BACKUP_WORKFLOW = "profiles-backups.yml";
+export const PARTS = ["profiles", "settings", "tokens", "connect"];
+export const SAVES_MAX = 50;
+export const VERSIONS_MAX = 30;
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+export const validSaveName = (n) => NAME_RE.test(String(n || "")) && !String(n).includes("..");
+
+// "latest" | "save:<name>" | "commit:<40 hex>" -> the same string, or null.
+export function parseFrom(v) {
+  const s = String(v || "").trim();
+  if (s === "latest") return s;
+  if (s.startsWith("save:") && validSaveName(s.slice(5))) return s;
+  if (/^commit:[a-f0-9]{40}$/.test(s)) return s;
+  return null;
+}
+export function parseParts(v) {
+  const list = (Array.isArray(v) ? v : String(v ?? "").split(",")).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  return { parts: PARTS.filter((p) => list.includes(p)), bad: list.filter((p) => !PARTS.includes(p)) };
+}
+
+export async function loadBackups(env) {
+  const d = env.STATE ? await env.STATE.get(BACKUPS_KV, "json").catch(() => null) : null;
+  return { saves: Array.isArray(d && d.saves) ? d.saves : [], versions: Array.isArray(d && d.versions) ? d.versions : [],
+    catalog_at: (d && d.catalog_at) || null, pending: (d && d.pending) || null, last: (d && d.last) || null };
+}
+async function saveBackups(env, d) { await env.STATE.put(BACKUPS_KV, JSON.stringify(d)); }
+export async function backupsView(env) {
+  return { ...(await loadBackups(env)), parts: PARTS, max_saves: SAVES_MAX };
+}
+
+// Admin API body { action: save | delete | restore | refresh, name?, from?, parts?, overwrite? }.
+// dispatch(inputs) starts profiles-backups.yml and returns the HTTP status (204 = started).
+export async function backupsAdmin(env, b, { dispatch, now = () => new Date() } = {}) {
+  const action = String((b && b.action) || "");
+  const d = await loadBackups(env);
+  let inputs;
+  if (action === "save") {
+    const name = String((b && b.name) || "").trim();
+    if (!validSaveName(name)) return { status: 400, error: "name: 1-40 of A-Z a-z 0-9 . _ - (starting with a letter or digit)" };
+    const exists = d.saves.some((x) => x.name === name);
+    if (exists && !(b && b.overwrite === true)) return { status: 409, error: `a save named "${name}" exists`, exists: true };
+    if (!exists && d.saves.length >= SAVES_MAX) return { status: 400, error: `at most ${SAVES_MAX} named saves: delete one first` };
+    inputs = { op: "save", arg: name, parts: PARTS.join(",") };
+  } else if (action === "delete") {
+    const name = String((b && b.name) || "").trim();
+    if (!validSaveName(name)) return { status: 400, error: "name: not a valid save name" };
+    if (!d.saves.some((x) => x.name === name)) return { status: 404, error: `no save named "${name}" (refresh the list?)` };
+    inputs = { op: "delete", arg: name, parts: PARTS.join(",") };
+  } else if (action === "restore") {
+    const from = parseFrom(b && b.from);
+    if (!from) return { status: 400, error: "from: latest, save:<name> or commit:<40-hex sha>" };
+    const p = parseParts(b && b.parts !== undefined ? b.parts : PARTS);
+    if (p.bad.length) return { status: 400, error: `parts: unknown ${p.bad.join(", ")} (known: ${PARTS.join(", ")})` };
+    if (!p.parts.length) return { status: 400, error: "parts: tick at least one of " + PARTS.join(", ") };
+    inputs = { op: "restore", arg: from, parts: p.parts.join(",") };
+  } else if (action === "refresh") {
+    inputs = { op: "catalog", arg: "", parts: PARTS.join(",") };
+  } else {
+    return { status: 400, error: "action: save, delete, restore or refresh" };
+  }
+  const st = await dispatch(inputs);
+  if (st < 0) return { status: 503, error: "GH_REPO / MCP_GH_PAT not set: the workflow cannot be started" };
+  if (st !== 204 && st !== 200) return { status: 502, error: `GitHub refused to start ${BACKUP_WORKFLOW} (HTTP ${st || "no response"})` };
+  d.pending = { op: inputs.op, arg: inputs.arg, parts: inputs.parts, at: now().toISOString() };
+  await saveBackups(env, d);
+  return { ok: true, started: inputs, ...d, parts: PARTS, max_saves: SAVES_MAX,
+    note: `workflow ${BACKUP_WORKFLOW} started: the list updates in about a minute` };
+}
+
+const str = (v, n) => String(v ?? "").slice(0, n);
+// POST /admin/control { action: "backups_catalog", saves, versions, result? } from the workflow (runner key).
+export async function storeCatalog(env, b, now = () => new Date()) {
+  const d = await loadBackups(env);
+  if (Array.isArray(b.saves)) {
+    d.saves = b.saves.filter((x) => x && validSaveName(x.name)).slice(0, SAVES_MAX * 2)
+      .map((x) => ({ name: String(x.name), at: str(x.at, 40) || null, connections: Number.isFinite(Number(x.connections)) ? Number(x.connections) : null }))
+      .sort((a, c) => String(c.at || "").localeCompare(String(a.at || "")));
+  }
+  if (Array.isArray(b.versions)) {
+    d.versions = b.versions.filter((x) => x && /^[a-f0-9]{40}$/.test(String(x.sha))).slice(0, VERSIONS_MAX)
+      .map((x) => ({ sha: String(x.sha), at: str(x.at, 40) || null, message: str(x.message, 120) }));
+  }
+  d.catalog_at = now().toISOString();
+  const r = b.result && typeof b.result === "object" ? b.result : null;
+  if (r) {
+    d.last = { op: str(r.op, 20), arg: str(r.arg, 60), ok: r.ok === true, at: now().toISOString(), detail: str(r.detail, 600) };
+    if (d.pending && d.pending.op === d.last.op && d.pending.arg === d.last.arg) d.pending = null;
+  } else if (d.pending && d.pending.op === "catalog") d.pending = null;
+  await saveBackups(env, d);
+  return { ok: true, saves: d.saves.length, versions: d.versions.length };
+}
+
+// POST /admin/control { action: "restore_state", from, parts, profiles?, settings?, tokens?, connect? } (runner key).
+// deps: { applySettings(env, values, source), setRepoVariable(env, name, value), settingRules, clientKeys? }.
+// profiles: each connection in the backup replaces the live one (an undo entry "before restore" is kept); connections
+//   not in the backup stay as they are; the presets are replaced. History and the emergency stop are not touched.
+// settings: applied now AND written to the repo variables (the variables are the source of truth: otherwise the next
+//   "Worker settings" run would undo the restore).
+// tokens: default preference, internal choice, repository rules, per-token preference. Tokens themselves are never
+//   backed up: a name that is not on the page now is reported (paste it again, then restore once more).
+// connect: the approval list is replaced.
+export async function restoreState(env, b, deps) {
+  const from = parseFrom(b && b.from);
+  if (!from) return { status: 400, error: "from: latest, save:<name> or commit:<40-hex sha>" };
+  const p = parseParts(b.parts !== undefined ? b.parts : PARTS);
+  if (p.bad.length || !p.parts.length) return { status: 400, error: `parts: give some of ${PARTS.join(", ")}` };
+  const parts = p.parts, done = {}, problems = [];
+  const at = new Date().toISOString();
+
+  if (parts.includes("profiles")) {
+    const pr = b.profiles;
+    if (!pr || typeof pr !== "object" || !pr.connections || typeof pr.connections !== "object") problems.push("profiles: not in this backup");
+    else {
+      const ids = Object.keys(pr.connections).filter((id) => /^[a-f0-9]{16}$/.test(id));
+      const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadProfiles(env);
+      for (const id of ids) {
+        const before = profileFor(data, id, env);
+        const was = !!data.connections[id];
+        data.connections[id] = normalizeProfile(pr.connections[id] || {}, before.tier);
+        pushHistory(data, id, before, profileFor(data, id, env), { reason: `before restore (${from})`.slice(0, 80), stored: was });
+      }
+      let presets = null;
+      if (pr.presets && typeof pr.presets === "object" && !Array.isArray(pr.presets)) {
+        const e = Object.entries(pr.presets).slice(0, PRESETS_MAX);
+        data.presets = Object.fromEntries(e);
+        presets = e.length;
+      }
+      data.restored_at = at;
+      await saveProfiles(env, data);
+      const kept = Object.keys(data.connections).filter((id) => !ids.includes(id)).length;
+      done.profiles = { connections: ids.length, presets, kept_not_in_backup: kept };
+    }
+  }
+
+  if (parts.includes("settings")) {
+    const v = b.settings && typeof b.settings === "object" && !Array.isArray(b.settings) ? b.settings : null;
+    if (!v) problems.push("settings: not in this backup");
+    else {
+      const known = Object.fromEntries(Object.entries(v).filter(([k]) => deps.settingRules && deps.settingRules[k]));
+      const prevDoc = await env.STATE.get("settings", "json").catch(() => null);
+      const prev = prevDoc && prevDoc.values && typeof prevDoc.values === "object" ? prevDoc.values : {};
+      const r = await deps.applySettings(env, known, `restore ${from}`);
+      if (r.error) problems.push(`settings: ${r.error}`);
+      else {
+        const variables = {};
+        for (const k of Object.keys(known)) {
+          if (String(prev[k] ?? "") === String(r.applied[k] ?? "")) continue;
+          variables[k] = await deps.setRepoVariable(env, k, String(r.applied[k] ?? ""));
+          if (String(variables[k]).startsWith("error")) problems.push(`settings: repo variable ${k} not written (${variables[k]}); the next "Worker settings" run would undo it`);
+        }
+        done.settings = { values: Object.keys(known).length, changed: Object.keys(variables).length, variables };
+      }
+    }
+  }
+
+  if (parts.includes("tokens")) {
+    const t = b.tokens && typeof b.tokens === "object" && !Array.isArray(b.tokens) ? b.tokens : null;
+    if (!t) problems.push("tokens: not in this backup");
+    else {
+      const cur = await loadExtra(env);
+      const names = new Set(cur.tokens.map((x) => x.name));
+      const out = { applied: [], missing: [] };
+      const step = async (body, label) => {
+        const r = await extraAdmin(env, body);
+        if (r.error) problems.push(`tokens ${label}: ${r.error}`); else out.applied.push(label);
+      };
+      if (t.prefer_default) await step({ action: "default", prefer: t.prefer_default }, "default preference");
+      if (t.internal_token !== undefined) await step({ action: "internal", value: t.internal_token || "" }, "internal actions");
+      if (typeof t.repo_rules_text === "string") {
+        let known = [];
+        try { const rs = await loadRunnerStatus(env); known = ((rs && rs.tokens) || []).filter((x) => x.source === "secret").map((x) => x.name); } catch {}
+        await step({ action: "rules", rules: t.repo_rules_text, known }, "repository rules");
+      }
+      for (const x of Array.isArray(t.tokens) ? t.tokens : []) {
+        if (!x || !x.name) continue;
+        if (!names.has(x.name)) { out.missing.push(String(x.name)); continue; }
+        if (x.prefer) await step({ action: "prefer", name: x.name, prefer: x.prefer }, `${x.name} preference`);
+      }
+      done.tokens = out;
+      if (out.missing.length) problems.push(`tokens not on the page now (tokens are never backed up: paste them again, then restore once more for their preference): ${out.missing.join(", ")}`);
+    }
+  }
+
+  if (parts.includes("connect")) {
+    const c = b.connect && Array.isArray(b.connect.approved) ? b.connect.approved : null;
+    if (!c) problems.push("connect: not in this backup");
+    else {
+      const approved = {};
+      for (const a of c) if (a && /^\d{1,20}$/.test(String(a.id)) && a.account) approved[String(a.id)] = { account: str(a.account, 100), at: a.at ? str(a.at, 40) : at };
+      const old = (await env.STATE.get(CONNECT_KV, "json").catch(() => null)) || {};
+      await env.STATE.put(CONNECT_KV, JSON.stringify({ ...old, approved }));
+      done.connect = { approved: Object.keys(approved).length };
+    }
+  }
+
+  const d = await loadBackups(env);
+  const summary = Object.entries(done).map(([k, v]) => k + (v && v.connections !== undefined ? ` (${v.connections} connection(s))` : "")).join(", ");
+  d.last = { op: "restore", arg: from, ok: problems.length === 0, at, detail: (problems.length ? problems.join("; ") : `restored: ${summary || "nothing"}`).slice(0, 600) };
+  if (d.pending && d.pending.op === "restore") d.pending = null;
+  await saveBackups(env, d);
+  return { ok: true, from, parts, done, problems };
+}
