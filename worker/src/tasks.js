@@ -15,7 +15,7 @@ export const TASK_TTL_MS = 60 * 60 * 1000;
 export const TASK_POLL_MS = 3000;
 export const TASK_STALE_MS = 30 * 60 * 1000; // working this long without a report: the runner is gone
 export const TASK_RESULT_MAX = 1_500_000;
-export const TASK_TOOLS = new Set(["wait_for_checks", "download_folder", "search_job_log", "get_job_logs", "grep_repo"]);
+export const TASK_TOOLS = new Set(["wait_for_checks", "download_folder", "search_job_log", "get_job_logs", "grep_repo", "fetch_url"]);
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const validTaskId = (id) => typeof id === "string" && ID_RE.test(id);
 

@@ -22,7 +22,7 @@ export const PU = Object.freeze({ integrity: "untrusted", confidentiality: "priv
 export const UT = Object.freeze({ integrity: "trusted", confidentiality: "public" });
 export const UU = Object.freeze({ integrity: "untrusted", confidentiality: "public" });
 
-const CONTENT = new Set(["read_file_any_size", "read_blob", "read_file_padded", "list_files", "grep_repo", "download_folder",
+const CONTENT = new Set(["read_file_any_size", "read_blob", "read_file_padded", "list_files", "grep_repo", "download_folder", "fetch_url",
   "read_pull_requests", "repo_overview", "read_issue_comments", "wait_for_checks", "search_job_log", "fetch", "git_session_open", "gh_run"]);
 const METADATA = new Set(["write_binary", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts", "update_ref",
   "delete_branch", "update_repository", "issue_dependencies", "sub_issues", "actions_cleanup", "upload_release_asset",

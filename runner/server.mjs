@@ -20,6 +20,7 @@ import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemo
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
+import { URL_TOOLS, makeUrlTools } from "./url-tools.mjs";
 import { CI_TOOLS, makeCiTools } from "./ci-tools.mjs";
 import { PR_TOOLS, makePrTools } from "./pr-tools.mjs";
 import { OV_TOOLS, makeOverviewTools } from "./overview-tools.mjs";
@@ -193,7 +194,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, ...WIKI_TOOLS, ...UNDO_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...URL_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, ...WIKI_TOOLS, ...UNDO_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -362,6 +363,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // download_folder (TODO-6 #101): a whole folder in one call (zip slices / file pages / save_to).
   const folderT = makeFolderTools({ gh });
   Object.assign(tools, folderT.tools);
+  // fetch_url (owner 2026-12-12): download an https link -> save to a repo (split into < 100 MB parts) / send back / both.
+  const urlT = makeUrlTools({ gh });
+  Object.assign(tools, urlT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
   const ciT = makeCiTools({ gh: internalGh("polling", gh) });
@@ -425,6 +429,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     git_sessions: gitS.stats(),
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
+    fetch_url: urlT.stats(),
     wait_for_checks: ciT.stats(),
     read_pull_requests: prT.stats(),
     repo_overview: ovT.stats(),
