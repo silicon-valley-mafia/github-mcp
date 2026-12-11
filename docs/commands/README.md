@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **171** = 4 answered by the Worker, 43 of this server's runner (0.58.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **171** = 4 answered by the Worker, 43 of this server's runner (0.59.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
