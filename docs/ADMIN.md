@@ -328,8 +328,10 @@ still apply. "was the default" means nothing was stored then: saving it stores t
 to go back to "nothing stored"). The versions live inside the same stored permissions, so they cost no extra write and
 survive turning the admin page off and on. Emergency stop and resume do not add entries.
 
-Every save, reset, restore, stop and resume also starts the workflow "profiles - snapshot". It commits the
-permissions to your private config repo, so you have a history you can diff and copy back.
+Every connection save, reset or restore, preset change, settings change, token-page save, connect-App approve /
+revoke, emergency stop and resume also starts the workflow "ops: profiles snapshot". It commits
+`profiles/profiles.json`, `settings.json`, `tokens.json` and `connect.json` to your private config repo (only files
+that changed; never a token, password or sign-in), so you have a history you can diff and copy back.
 
 ## Extra GitHub tokens
 
