@@ -43,3 +43,41 @@ export function fixApiPath(tool, args) {
   if (!fixed || fixed.split(/[?#]/)[0].split("/").includes("..")) return null;
   return { ...args, path: fixed };
 }
+
+// OWNER_ALIASES (Worker variable, repo variable via deploy.yml): "old=new" pairs, comma / space separated, for an
+// account that was RENAMED. GitHub still redirects the old name, but ALLOWED_OWNERS and per-repo rules only know the
+// new one, so an agent with an old note ("old/My-Repo") was refused: "owner old is not allowed" (live 2026-12-11, web
+// chat CONDUCTOR -> Coach could not read a private repo). The old owner is replaced by the new one BEFORE permissions,
+// audit and forwarding: owner-type arguments, "old/name" repo values, github_api /repos|/orgs|/users/OLD/... paths and
+// GraphQL variables.owner.
+export function parseAliases(raw) {
+  const map = new Map();
+  for (const part of String(raw || "").split(/[\s,]+/)) {
+    const m = /^([A-Za-z0-9-]{1,39})=([A-Za-z0-9-]{1,39})$/.exec(part.trim());
+    if (m && m[1].toLowerCase() !== m[2].toLowerCase()) map.set(m[1].toLowerCase(), m[2]);
+  }
+  return map;
+}
+const OWNER_KEYS = ["owner", "source_owner", "sub_owner", "blocking_owner", "parent_owner"];
+export function fixOwnerAliases(tool, args, env) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const map = parseAliases(env && env.OWNER_ALIASES);
+  if (!map.size) return null;
+  const to = (o) => (typeof o === "string" ? map.get(o.trim().toLowerCase()) : undefined);
+  let out = null;
+  const set = (k, v) => { out = out || { ...args }; out[k] = v; };
+  for (const k of OWNER_KEYS) { const n = to(args[k]); if (n) set(k, n); }
+  for (const [, k] of PAIRS) {
+    const r = args[k];
+    const m = typeof r === "string" ? FULL.exec(r.trim()) : null;
+    if (m && to(m[1])) set(k, `${to(m[1])}/${m[2]}`);
+  }
+  if (tool === "github_api" && typeof args.path === "string") {
+    const m = /^\/(repos|orgs|users)\/([^/?#]+)(.*)$/.exec(args.path);
+    if (m && to(m[2])) set("path", `/${m[1]}/${to(m[2])}${m[3]}`);
+  }
+  if (tool === "github_api" && args.variables && typeof args.variables === "object" && to(args.variables.owner)) {
+    set("variables", { ...args.variables, owner: to(args.variables.owner) });
+  }
+  return out;
+}

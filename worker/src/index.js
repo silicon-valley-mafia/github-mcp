@@ -31,7 +31,7 @@ import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
-import { fixRepoArgs, fixApiPath } from "./repo-args.js";
+import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
@@ -529,7 +529,11 @@ async function handleMcp(request, env, ctx) {
   // repo: "owner/name" -> owner + name (src/repo-args.js), before permissions / audit / forwarding. A changed call is
   // always re-encoded (the runner's own unwrap would read the caller's original bytes).
   if (method === "tools/call" && params && params.arguments) {
-    const fixed = fixApiPath(params.name, fixRepoArgs(params.arguments) || params.arguments) || fixRepoArgs(params.arguments);
+    const a0 = params.arguments;
+    const a1 = fixRepoArgs(a0) || a0;
+    const a2 = fixApiPath(params.name, a1) || a1;
+    const a3 = fixOwnerAliases(params.name, a2, env) || a2; // renamed account: old owner -> new (OWNER_ALIASES)
+    const fixed = a3 !== a0 ? a3 : null;
     if (fixed) {
       params = { ...params, arguments: fixed };
       unwrapped = false;

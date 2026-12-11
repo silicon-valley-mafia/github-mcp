@@ -113,6 +113,8 @@ jobs:
           DEFAULT_TIER: ${{ vars.DEFAULT_TIER }}
           # MCP_ALLOWED_ORIGINS = extra browser origins allowed to call /mcp (comma separated; "*" = no Origin check)
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
+          # OWNER_ALIASES = old=new owner names of a renamed account (comma separated); calls naming the old one are mapped
+          OWNER_ALIASES: ${{ vars.OWNER_ALIASES }}
         run: |
           # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
           # with every *.workers.dev address replaced.
@@ -120,7 +122,7 @@ jobs:
           [ -z "$pre" ] || { echo "::add-mask::$pre"; echo "::add-mask::${pre#https://}"; }
           rc=0
           extra=()
-          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
+          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
           [ "$rc" = 0 ] || exit "$rc"
