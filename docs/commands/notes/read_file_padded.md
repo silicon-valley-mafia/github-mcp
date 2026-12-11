@@ -24,7 +24,7 @@ Decode `content_base64` only and check `size` / `sha256`; ignore `padding`. A fi
 ## Limits and refusals
 
 - Files up to 100 MB (bigger: `file is N bytes; read_file_padded takes files up to 100 MB`); up to 16 MiB (16777216 bytes) per call (`length` default and max); `offset` past the end is refused; `compression` none (default) or gzip; `min_output_bytes` default 65536, max 2097152.
-- Live check 2026-12-11 (Copilot Studio connector): replies of 2,097,514 bytes arrived whole; larger slices are measured in the PR that added slices.
+- Live check 2026-12-11 (Copilot Studio connector): replies of 2,097,514 / 5,994,186 / 24,049,541 bytes (a full 16 MiB slice) arrived whole; a 30,574,382-byte .deb came through in 3 calls (4 MiB + 16 MiB + gzip rest) and matched file_sha256. gzip saves almost nothing on .deb/.whl/.zip (already compressed); use it for text, tar or uncompressed files.
 - Give `path` (+ `ref`) or a full 40-character `blob_sha`.
 - A folder path is refused (`<path> is a folder, not a file; use list_files (or download_folder)`).
 
