@@ -39,7 +39,7 @@ export const GROUPS = [
   ["Pull requests and reviews", /pull_request|review/],
   ["Issues, labels, milestones", /issue|label|milestone|duplicate/],
   ["Copilot, Spaces and automations", /copilot|automation|space/],
-  ["Files and content", /file|blob|binary|upload|folder|patch_text|append_text|commit_files|copy_path|concat_parts|grep_repo|list_files|repo_overview|push_files|tree|undo_commit/],
+  ["Files and content", /file|blob|binary|upload|folder|patch_text|append_text|commit_files|copy_path|concat_parts|grep_repo|list_files|repo_overview|push_files|tree|undo_commit|^fetch_url$/],
   ["Branches, refs, commits and tags", /branch|_ref$|commit|_tag|tags$/],
   ["GitHub Actions and checks", /actions|job_logs|wait_for_checks/],
   ["Repositories and settings", /repositor|fork|star|ruleset|custom_properties|collaborator/],

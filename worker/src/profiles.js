@@ -13,6 +13,7 @@ const EXPLICIT = {
   // custom tools (runner/*.mjs)
   read_file_any_size: "read", list_files: "read", read_blob: "read", grep_repo: "read", read_file_padded: "read",
   download_folder: "read", // save_to is upgraded to write by effectOf()
+  fetch_url: "write", // mode "send" (nothing written to GitHub) is downgraded to read by effectOf()
   server_info: "read", wake_runner: "read",
   wait_for_checks: "read", // waits for CI + reads failed-job logs (runner/ci-tools.mjs)
   search_job_log: "read", // greps one whole job log (runner/ci-tools.mjs)
@@ -146,6 +147,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "milestones") return args.action === "list" ? "read" : args.action === "delete" ? "destructive" : "write";
   if (tool === "wiki") return ["list", "read", "search"].includes(args.action) ? "read" : args.action === "delete" ? "destructive" : "write";
   if (tool === "download_folder" && args.save_to) return "write"; // commits the zip to save_to
+  if (tool === "fetch_url") return args.mode === "send" || (args.download_id && !args.url) ? "read" : "write"; // follow-ups only read the job
   if (/^(delete|remove)/i.test(String(args.method || args.action || ""))) return "destructive";
   return base;
 }
@@ -394,6 +396,8 @@ export function reposOf(tool, args) {
   if (tool === "fetch") { const p = parseResearchId(args.id); if (!p.error) add(p.owner, p.repo); else out.push("*/*"); return out; }
   if (tool === "create_repository_from_template") { add(args.template_owner, args.template_repo); add(args.owner || args.template_owner, args.name); return out; }
   add(args.owner, args.repo);
+  // fetch_url saving to its default repository (no owner / repo given): the runner picks it, so count it as "*/*".
+  if (tool === "fetch_url" && !args.owner && !args.repo && args.mode !== "send" && args.url) out.push("*/*");
   if (args.source_owner || args.source_repo) add(args.source_owner || args.owner, args.source_repo || args.repo);
   if (tool === "download_folder" && args.save_to && typeof args.save_to === "object") add(args.save_to.owner, args.save_to.repo);
   // git sessions may read other repositories (remotes src1..); every one must be on the connection's repo list.
@@ -430,7 +434,7 @@ export function workflowsAllowedFor(profile, tool, args = {}) {
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
 const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
-  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder",
+  "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder", "fetch_url",
   "git_branch_transfer", "undo_commit"]);
 
 // Which tools this connection may SEE (tools/list). Hidden tools are also refused at call time.

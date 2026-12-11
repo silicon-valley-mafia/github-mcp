@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| Source | this server - runner 0.58.0 |
+| Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
 | Permission class | destructive |
 

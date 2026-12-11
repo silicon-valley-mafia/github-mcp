@@ -16,7 +16,7 @@
 
 export const REDACT_MODES = ["logs", "on", "off"];
 export const LOG_TOOLS = new Set(["get_job_logs", "wait_for_checks", "search_job_log", "gh_run"]);
-export const EXACT_TOOLS = new Set(["read_file_any_size", "read_blob", "read_file_padded", "download_folder", "get_file_contents",
+export const EXACT_TOOLS = new Set(["read_file_any_size", "read_blob", "read_file_padded", "download_folder", "fetch_url", "get_file_contents",
   "upload_chunk", "write_binary", "commit_files", "concat_parts", "copy_path", "patch_text", "append_text", "git_session_write",
   // G2 audit 2026-12-10: these also return a file's / wiki page's exact text, which an agent may edit and write back.
   "fetch", "wiki"]);

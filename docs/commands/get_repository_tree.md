@@ -58,4 +58,4 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Related
 
-[`append_text`](append_text.md), [`commit_files`](commit_files.md), [`concat_parts`](concat_parts.md), [`copy_path`](copy_path.md), [`create_or_update_file`](create_or_update_file.md), [`delete_file`](delete_file.md), [`delete_upload`](delete_upload.md), [`download_folder`](download_folder.md), [`get_file_blame`](get_file_blame.md), [`get_file_contents`](get_file_contents.md), [`grep_repo`](grep_repo.md), [`list_files`](list_files.md)
+[`append_text`](append_text.md), [`commit_files`](commit_files.md), [`concat_parts`](concat_parts.md), [`copy_path`](copy_path.md), [`create_or_update_file`](create_or_update_file.md), [`delete_file`](delete_file.md), [`delete_upload`](delete_upload.md), [`download_folder`](download_folder.md), [`fetch_url`](fetch_url.md), [`get_file_blame`](get_file_blame.md), [`get_file_contents`](get_file_contents.md), [`grep_repo`](grep_repo.md)

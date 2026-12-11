@@ -28,7 +28,7 @@ export const PREFIX_CORE = [
   "read_file_any_size", "read_blob", "list_files", "grep_repo", "download_folder",
   // writes the generic tools can't do (binary-exact, chunked, atomic multi-file, server-side edits, CAS refs)
   "write_binary", "upload_chunk", "commit_files", "append_text", "patch_text", "copy_path", "concat_parts",
-  "update_ref", "delete_branch",
+  "update_ref", "delete_branch", "fetch_url",
 ];
 
 // prefix mode, optional extras (owner 2026-12-02): our tools that work just as well through `github`, but are listed

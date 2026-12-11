@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **170** = 4 answered by the Worker, 42 of this server's runner (0.58.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **171** = 4 answered by the Worker, 43 of this server's runner (0.59.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -37,7 +37,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 - [Pull requests and reviews](#pull-requests-and-reviews) (13)
 - [Issues, labels, milestones](#issues-labels-milestones) (20)
 - [Copilot, Spaces and automations](#copilot-spaces-and-automations) (20)
-- [Files and content](#files-and-content) (22)
+- [Files and content](#files-and-content) (23)
 - [Branches, refs, commits and tags](#branches-refs-commits-and-tags) (8)
 - [GitHub Actions and checks](#github-actions-and-checks) (6)
 - [Repositories and settings](#repositories-and-settings) (13)
@@ -208,6 +208,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`delete_file`](delete_file.md) | Delete a file from a GitHub repository | destructive | official |
 | [`delete_upload`](delete_upload.md) | Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). | write | this server |
 | [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read | this server |
+| [`fetch_url`](fetch_url.md) | Download a file from an https link on the server (like curl) and save it to a repository, send it back to you, or both (mode: save (default) \| send \| save_and | write | this server |
 | [`get_file_blame`](get_file_blame.md) | Get git blame information for a file, showing the commit that last modified each line. | read | official |
 | [`get_file_contents`](get_file_contents.md) | Get the contents of a file or directory from a GitHub repository | read | official |
 | [`get_repository_tree`](get_repository_tree.md) | Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA | read | official |
