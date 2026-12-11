@@ -2,7 +2,24 @@
 // permission check, the audit line and forwarding.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fixRepoArgs, fixApiPath } from "../src/repo-args.js";
+import { fixRepoArgs, fixApiPath, parseAliases, fixOwnerAliases } from "../src/repo-args.js";
+
+const AENV = { OWNER_ALIASES: "old-name=new-name, Bad=, x=x  Other=acme" };
+test("parseAliases keeps valid old=new pairs only", () => {
+  assert.deepEqual([...parseAliases(AENV.OWNER_ALIASES)], [["old-name", "new-name"], ["other", "acme"]]);
+  assert.equal(parseAliases("").size, 0);
+});
+test("fixOwnerAliases maps a renamed owner everywhere, else null", () => {
+  assert.deepEqual(fixOwnerAliases("list_files", { owner: "Old-Name", repo: "R" }, AENV), { owner: "new-name", repo: "R" });
+  assert.deepEqual(fixOwnerAliases("x", { repo: "old-name/R" }, AENV), { repo: "new-name/R" });
+  assert.deepEqual(fixOwnerAliases("copy_path", { owner: "me", source_owner: "other", source_repo: "a" }, AENV), { owner: "me", source_owner: "acme", source_repo: "a" });
+  assert.deepEqual(fixOwnerAliases("github_api", { path: "/repos/old-name/R/contents/a?ref=b" }, AENV), { path: "/repos/new-name/R/contents/a?ref=b" });
+  assert.deepEqual(fixOwnerAliases("github_api", { graphql: "q", variables: { owner: "old-name", name: "R" } }, AENV), { graphql: "q", variables: { owner: "new-name", name: "R" } });
+  assert.equal(fixOwnerAliases("list_files", { owner: "new-name", repo: "R" }, AENV), null);
+  assert.equal(fixOwnerAliases("github_api", { path: "/user/repos" }, AENV), null);
+  assert.equal(fixOwnerAliases("list_files", { owner: "old-name" }, {}), null, "no variable = no change");
+  assert.equal(fixOwnerAliases("x", null, AENV), null);
+});
 import { keyId } from "../src/profiles.js";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 
