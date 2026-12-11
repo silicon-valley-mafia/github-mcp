@@ -489,7 +489,9 @@ An agent normally does **not** use these endpoints, because it has no session. A
 GitHub instead:
 - repo variables plus the workflow "Worker settings";
 - the secret `PROFILES_CONFIG` plus a deploy;
-- for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`.
+- for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`. The live slot is in
+  `server_info` → `lifecycle.slot` (`default` or `h`); use the other one (`h`, or `""` for default). A runner the
+  Worker wakes after a sleep always starts on the default slot, so do not assume the slot of the last hand-over.
 
 | Endpoint | Does |
 |---|---|
