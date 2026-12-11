@@ -538,7 +538,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // #172 (b): copy finished runner job logs to LOG_KEEP_REPO (internal area "logs", default the reserve App).
   const logsGh = internalGh("logs", gh, { inherit: false });
   const logKeeper = makeLogKeeper({ gh: logsGh, config: logKeepConfig(), log: (m) => console.log(m),
-    commit: ({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
+    commit: ({ owner, repo, branch, message, files, build }) => commitChanges(logsGh, { owner, repo, branch, message, build: build || (async () => files), skipUnchanged: true }) });
   logKeeper.start();
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
   const storageWatch = makeStorageWatch({ gh: logsGh, config: storageConfig(), log: (m) => console.log(m) });
