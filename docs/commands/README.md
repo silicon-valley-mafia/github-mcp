@@ -217,7 +217,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`push_files`](push_files.md) | Push multiple files to a GitHub repository in a single commit | write | official |
 | [`read_blob`](read_blob.md) | Read a git blob by its sha (up to 100 MB, exact bytes), e.g. | read | this server |
 | [`read_file_any_size`](read_file_any_size.md) | Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). | read | this server |
-| [`read_file_padded`](read_file_padded.md) | Read a small file (up to 1 MiB) as base64 inside a result padded to at least min_output_bytes (default 65536), for clients that show small tool results inline i | read | this server |
+| [`read_file_padded`](read_file_padded.md) | Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that | read | this server |
 | [`repo_overview`](repo_overview.md) | One-call overview of a repository before reading its files: description, default branch, visibility, size, topics, license, languages (%), last commit, latest r | read | this server |
 | [`undo_commit`](undo_commit.md) | Undo one commit on a branch with ONE new commit (history is never rewritten). | write (with `dry_run: true`: read) | this server |
 | [`upload_chunk`](upload_chunk.md) | Send a big file in small pieces (e.g. | write | this server |

@@ -233,3 +233,46 @@ test("read_file_padded: base64 + checks, padded past min_output_bytes, by path o
   assert.equal(b.padding, ""); assert.equal(b.sha256, r.sha256);
   await assert.rejects(t.read_file_padded({ owner: "me", repo: "r" }), /path or blob_sha/);
 });
+
+// read_file_padded slices + gzip (2026-12-11, VLSI coach: pull 3-100 MB binaries in few calls).
+import { gunzipSync } from "node:zlib";
+const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+
+test("read_file_padded: a file over length comes back in slices that join to file_sha256", async () => {
+  const data = Buffer.alloc(2500);
+  for (let i = 0; i < data.length; i++) data[i] = (i * 7) & 255;
+  const t = makeFileTools({ gh: fakeGh({ "me/r": fakeRepo({ "big.bin": data }) }) });
+  const parts = [];
+  let off = 0, calls = 0;
+  while (off !== null) {
+    const r = await t.read_file_padded({ owner: "me", repo: "r", path: "big.bin", offset: off, length: 1000, min_output_bytes: 0 });
+    const b = Buffer.from(r.content_base64, "base64");
+    assert.equal(b.length, r.size); assert.equal(sha(b), r.sha256);
+    assert.equal(r.file_size, 2500); assert.equal(r.file_sha256, sha(data)); assert.equal(r.offset, off);
+    parts.push(b); off = r.next_offset; calls++;
+  }
+  assert.equal(calls, 3);
+  assert.equal(sha(Buffer.concat(parts)), sha(data));
+});
+
+test("read_file_padded: whole small file keeps the old fields; gzip round-trips", async () => {
+  const data = Buffer.from("hello hello hello hello hello hello hello\n".repeat(200));
+  const t = makeFileTools({ gh: fakeGh({ "me/r": fakeRepo({ "a.txt": data }) }) });
+  const r = await t.read_file_padded({ owner: "me", repo: "r", path: "a.txt", min_output_bytes: 0 });
+  assert.equal(r.size, data.length); assert.equal(r.sha256, sha(data)); assert.equal(r.next_offset, null);
+  assert.equal(r.compression, "none"); assert.equal(r.padding, "");
+  const z = await t.read_file_padded({ owner: "me", repo: "r", path: "a.txt", compression: "gzip", min_output_bytes: 0 });
+  const raw = Buffer.from(z.content_base64, "base64");
+  assert.equal(raw.length, z.compressed_size); assert.equal(sha(raw), z.compressed_sha256);
+  assert.ok(z.compressed_size < data.length / 10, "compressible text shrinks");
+  assert.deepEqual(gunzipSync(raw), data); assert.equal(z.sha256, sha(data));
+});
+
+test("read_file_padded: bad offset / length / compression refused", async () => {
+  const t = makeFileTools({ gh: fakeGh({ "me/r": fakeRepo({ "a.bin": Buffer.alloc(10) }) }) });
+  const a = { owner: "me", repo: "r", path: "a.bin" };
+  await assert.rejects(t.read_file_padded({ ...a, offset: 10 }), /past the end/);
+  await assert.rejects(t.read_file_padded({ ...a, offset: -1 }), /offset must be/);
+  await assert.rejects(t.read_file_padded({ ...a, length: 0 }), /length must be/);
+  await assert.rejects(t.read_file_padded({ ...a, compression: "xz" }), /none or gzip/);
+});
