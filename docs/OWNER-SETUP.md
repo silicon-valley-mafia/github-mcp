@@ -153,16 +153,18 @@ never shared between deployments.
    permissions: Contents, Pull requests, Issues **Read and write** (Metadata read is automatic; Workflows / Checks
    only if you need them). "Where can this GitHub App be installed?" -> **Any account**.
 2. Generate a private key. In the environment the runner job uses (`custom-github-mcp`): variable
-   `GH_CONNECT_APP_ID` = the App ID, secret `GH_CONNECT_APP_PRIVATE_KEY` = the whole `.pem` text. `runner.yml`
+   (or secret) `GH_CONNECT_APP_ID` = the App ID, secret `GH_CONNECT_APP_PRIVATE_KEY` = the whole `.pem` text. `runner.yml`
    already passes both; restart the runner.
 3. Send `https://github.com/apps/<your-app>/installations/new` to the repo owner. Their installation appears on the
    admin page under **Other accounts via the App** as *pending*; nothing is used until you **Approve** it (approval =
    installation id + account; a re-install must be approved again). **Revoke** stops it within a minute.
 
 After approval, calls on that owner's repositories (only the ones they selected; writes need Contents write) use the
-App; your own `ALLOWED_OWNERS` never do. Name in audit lines, connection token lists and repository rules:
+App; the owners in your `ALLOWED_OWNERS` variable never do (`server_info`'s `allowed_owners` also lists owners added
+later by extra tokens and approved installations - those are not "own"). Name in audit lines, connection token lists and repository rules:
 `app:<account>` (`app:*` in a token list = every approved installation). `server_info` -> `tokens.extra.connect_app`
-shows the state.
+shows the state; the admin guide explains the page section ([ADMIN.md](ADMIN.md#other-accounts-via-the-app)).
+Approvals are copied to `profiles/connect.json` in your config repo by the profiles snapshot.
 
 ## Token expiry reminder (optional, nothing to set up)
 
