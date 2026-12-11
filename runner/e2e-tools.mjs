@@ -239,8 +239,11 @@ async function main() {
       const a1 = crypto.randomBytes(3000);
       const u1 = await call("upload_release_asset", { owner: O, repo: R, tag, name: "e2e.bin", content_base64: a1.toString("base64"), expected_sha256: sha256(a1) });
       ok(u1.uploaded && u1.asset.size === 3000 && u1.sha256 === sha256(a1) && u1.release.id === id && u1.release.draft, `upload 1: ${JSON.stringify(u1).slice(0, 200)}`);
-      const dup = await call("upload_release_asset", { owner: O, repo: R, release_id: id, name: "e2e.bin", content_base64: "eA==" });
-      ok(dup.uploaded === false && dup.existing_asset_id === u1.asset.id, `same name not refused: ${JSON.stringify(dup).slice(0, 160)}`);
+      // Since the 2026-12-10 bug hunt a refusal (refused: true) answers isError: true with the same JSON body.
+      let dup = null, dupIsError = false;
+      try { dup = await call("upload_release_asset", { owner: O, repo: R, release_id: id, name: "e2e.bin", content_base64: "eA==" }); }
+      catch (e) { dupIsError = true; const m = String(e.message || ""); try { dup = JSON.parse(m.slice(m.indexOf("{"))); } catch { dup = { raw: m.slice(0, 200) }; } }
+      ok(dupIsError && dup.uploaded === false && dup.refused === true && dup.existing_asset_id === u1.asset.id, `same name not refused as an error: ${JSON.stringify(dup).slice(0, 160)}`);
       const a2 = crypto.randomBytes(5000);
       const up = await call("upload_chunk", { seq: 0, data_base64: a2.toString("base64") });
       const u2 = await call("upload_release_asset", { owner: O, repo: R, release_id: id, name: "e2e.bin", upload_id: up.upload_id, overwrite: true });
