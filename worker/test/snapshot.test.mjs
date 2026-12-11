@@ -106,3 +106,36 @@ test("PROFILE_SNAPSHOTS=off: nothing dispatched, stale mark dropped", async () =
   assert.equal(dispatched.length, 0);
   assert.equal(env.STATE.m.has(SNAPSHOT_KEY), false);
 });
+
+// 2026-12-11: token page + connect approvals are exported too, without any secret, and their saves start a snapshot.
+test("export_profiles includes tokens (no token / sealed blob / hint) and connect approvals", async () => {
+  const env = setup(); mockFetch();
+  await env.STATE.put("extra_tokens", JSON.stringify({ version: 3, prefer_default: "mine", internal_token: "logs=reserve",
+    repo_rules: [{ repo: "me/app", token: "reserve", only: false }], repo_rules_raw: "# note\nme/app = reserve",
+    tokens: [{ name: "friend", enc: "SEALED-BLOB", iv: "IV-VALUE", hint: "ghp_\u2026wxyz", prefer: "this", account: "pal", expires: "never", added_at: "2026-12-01T00:00:00Z" }] }));
+  await env.STATE.put("connect_app", JSON.stringify({ approved: { "191451492": { account: "account-xt", at: "2026-12-10T22:40:00Z" } } }));
+  const x = (await control(env, { action: "export_profiles" })).d;
+  assert.equal(x.ok, true);
+  assert.deepEqual(x.tokens.tokens, [{ name: "friend", account: "pal", prefer: "this", expires: "never", added_at: "2026-12-01T00:00:00Z" }]);
+  assert.equal(x.tokens.repo_rules_text, "# note\nme/app = reserve");
+  assert.equal(x.tokens.prefer_default, "mine");
+  assert.deepEqual(x.connect.approved, [{ id: "191451492", account: "account-xt", at: "2026-12-10T22:40:00Z" }]);
+  const all = JSON.stringify(x);
+  for (const bad of ["SEALED-BLOB", "IV-VALUE", "wxyz", "\"enc\"", "\"hint\""]) assert.ok(!all.includes(bad), `leaked ${bad}`);
+});
+
+test("token-page and connect-App saves start profiles-snapshot.yml", async () => {
+  const env = setup(); mockFetch();
+  await control(env, { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT });
+  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  const cookie = (lg.r.headers.get("set-cookie") || "").split(";")[0];
+  const before = snapUrls().length;
+  const t = await call(env, "/admin/api/tokens", { body: { action: "default", prefer: "this" }, cookie });
+  assert.equal(t.r.status, 200);
+  assert.ok(t.d.snapshot, "token save reports a snapshot state");
+  await env.STATE.put("connect_app_status", JSON.stringify({ at: "x", installations: [{ id: "42", account: "pal", type: "User" }] }));
+  const c = await call(env, "/admin/api/connect", { body: { action: "approve", id: "42" }, cookie });
+  assert.equal(c.r.status, 200);
+  assert.ok(c.d.snapshot, "approval reports a snapshot state");
+  assert.ok(snapUrls().length + (await env.STATE.get(SNAPSHOT_KEY, "json") ? 1 : 0) > before, "a snapshot was requested");
+});

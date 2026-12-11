@@ -7,7 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
-import { connectView, connectAdmin } from "./connect.js";
+import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
@@ -143,7 +143,16 @@ export async function snapshotTick(env) {
 async function exportState(env) {
   const profiles = await loadProfiles(env);
   const settings = await env.STATE.get("settings", "json").catch(() => null);
-  return { profiles, settings: settings && settings.values ? settings.values : {} };
+  // 2026-12-11 (owner question "is it not the config repo?"): the token page and the connect-App approvals were not
+  // backed up at all. Exported without ANY secret: no token, no sealed blob, no 8-character hint (a git history keeps
+  // everything for ever); names, accounts, preferences, expiry, the rules text as typed and the approval list.
+  const ex = await loadExtra(env);
+  const v = publicView(ex);
+  const tokens = { prefer_default: v.prefer_default, internal_token: v.internal_token, repo_rules_text: v.repo_rules_text,
+    tokens: v.tokens.map(({ hint, ...t }) => t) };
+  const ap = await loadApprovals(env);
+  const connect = { approved: Object.entries(ap.approved || {}).map(([id, a]) => ({ id, account: a.account, at: a.at || null })) };
+  return { profiles, settings: settings && settings.values ? settings.values : {}, tokens, connect };
 }
 
 // ---------- runtime settings (KV "settings") ----------
@@ -583,7 +592,8 @@ export async function handleAdmin(request, env, path, deps) {
       : b.action === "internal" ? `internal actions use: ${r.internal_token || "auto"}` : `"${String(b.name)}" prefers ${String(b.prefer)}`;
     logEvent(s, `extra token: ${what}`);
     await saveState(env, s);
-    return j({ ...r, note: "the runner picks this up within about a minute" });
+    const snapshot = await requestSnapshot(env, `admin page: extra tokens ${String(b.action).slice(0, 20)}`);
+    return j({ ...r, snapshot, note: "the runner picks this up within about a minute" });
   }
 
   // #187 connect App: approve / revoke installations of other accounts (approval = installation id + account).
@@ -594,7 +604,8 @@ export async function handleAdmin(request, env, path, deps) {
     if (r.error) return j({ error: r.error }, r.status || 400);
     logEvent(s, r.approved ? `connect App: approved ${r.approved.account} (installation ${r.approved.id})` : `connect App: revoked ${r.revoked.account} (installation ${r.revoked.id})`);
     await saveState(env, s);
-    return j({ ...r, note: "the runner picks this up within about a minute" });
+    const snapshot = await requestSnapshot(env, r.approved ? "admin page: connect App approved" : "admin page: connect App revoked");
+    return j({ ...r, snapshot, note: "the runner picks this up within about a minute" });
   }
 
   if (path === "/admin/api/timer" && request.method === "POST") {

@@ -3,6 +3,8 @@ name: "ops: profiles snapshot"
 # admin-page save / reset, PROFILES_CONFIG import or settings change (and retried by its cron), or by hand.
 # Reads the state back from the Worker (/admin/control export_profiles, runner key) and commits it to the PRIVATE repo
 # named by CONFIG_REPO: profiles/profiles.json + profiles/settings.json, only when they changed (git history = versions).
+# Since 2026-12-11 also profiles/tokens.json (token page: names, accounts, preferences, repository rules text, internal
+# choice - never a token or hint) and profiles/connect.json (connect-App approvals: installation id + account).
 # Public run: nothing of the profiles is printed; the dispatch carries no data.
 on:
   workflow_dispatch:
@@ -61,11 +63,13 @@ jobs:
           if [ "$code" != 200 ] || [ "$(jq -r '.ok' export.json)" != "true" ]; then echo "export failed (HTTP $code)"; rm -f export.json; exit 1; fi
           jq -S '.profiles' export.json > profiles.json
           jq -S '.settings' export.json > settings.json
+          jq -S '.tokens // {}' export.json > tokens.json
+          jq -S '.connect // {}' export.json > connect.json
           rm -f export.json
           when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           n=$(jq '.connections | length' profiles.json)
           changed=0
-          for f in profiles.json settings.json; do
+          for f in profiles.json settings.json tokens.json connect.json; do
             api="https://api.github.com/repos/$repo/contents/profiles/$f"
             curl -sS "${gh_h[@]}" "$api" > cur.json || true
             sha=$(jq -r '.sha // empty' cur.json)
@@ -81,5 +85,5 @@ jobs:
             rm -f put.out
             echo "profiles/$f written"; changed=$((changed+1))
           done
-          rm -f profiles.json settings.json
+          rm -f profiles.json settings.json tokens.json connect.json
           echo "### Profiles snapshot: $changed file(s) written ($n connection(s)); config repo not shown" >> "$GITHUB_STEP_SUMMARY"
