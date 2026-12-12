@@ -29,6 +29,8 @@ on:
         type: string
 permissions:
   contents: read
+# #194: role and slot in the run title, so the Worker can tell which concurrency slot a run holds (stuck-run check).
+run-name: "runner: ${{ inputs.reason || 'manual' }} role=${{ inputs.role == 'b' && 'b' || 'a' }} slot=${{ inputs.slot == 'h' && 'h' || 'default' }}"
 concurrency:
   # One queue per role: runner B must not wait behind a live runner A. A hand-over run uses the OTHER slot, so it starts
   # at once instead of queuing behind the runner it replaces.
@@ -177,6 +179,11 @@ jobs:
           STORAGE_WARN_MB: ${{ vars.STORAGE_WARN_MB }}
           STORAGE_FULL_MB: ${{ vars.STORAGE_FULL_MB }}
           STORAGE_EVERY_MIN: ${{ vars.STORAGE_EVERY_MIN }}
+          # #194: heartbeat note in the audit every N min (default 5, off = none); live log tail to LOG_KEEP_REPO
+          # runner-logs/<yyyy-mm>/live/ every N min (default 30, off = none) and on stop; tail size in KB (default 256).
+          HEARTBEAT_MIN: ${{ vars.HEARTBEAT_MIN }}
+          LIVE_LOG_EVERY_MIN: ${{ vars.LIVE_LOG_EVERY_MIN }}
+          LIVE_LOG_MAX_KB: ${{ vars.LIVE_LOG_MAX_KB }}
           AUDIT_LOG_BRANCH: ${{ vars.AUDIT_LOG_BRANCH }}
         # exec: on cancel GitHub signals ONLY the step's own shell process. Without exec that is a `bash -e` parent that
         # just waits, run.sh never sees SIGINT, its cleanup trap never runs (no unregister, no audit flush) and GitHub

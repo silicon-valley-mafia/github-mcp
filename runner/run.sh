@@ -20,7 +20,10 @@ ROLE=${RUNNER_ROLE:-a}
 [ "$ROLE" = b ] || ROLE=a
 HKEY=$([ "$ROLE" = b ] && echo runner_b || echo runner)
 
-log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
+# #194: the same lines also go to runner-console.log; the server uploads its tail (with agg.log) to LOG_KEEP_REPO
+# every LIVE_LOG_EVERY_MIN min and on stop, because a runner whose VM dies leaves an EMPTY GitHub log.
+CONSOLE_LOG="$PWD/runner-console.log"
+log() { local l; l="[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; echo "$l"; echo "$l" >> "$CONSOLE_LOG" 2>/dev/null || true; }
 # ann LEVEL TITLE TEXT: a GitHub annotation, readable through the API (check-run annotations) even when the runner
 # is down and reading its log would need the runner (TODO #86). One line, max 400 chars; masked values stay masked.
 ann() { printf '::%s title=%s::%s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\r\n' '  ' | cut -c1-400 | sed 's/%/%25/g')"; }
@@ -154,7 +157,7 @@ else
 fi
 log "official server toolsets: $GITHUB_TOOLSETS"
 # supervise.mjs runs server.mjs and starts it again at once after a planned memory restart (#79 part 6).
-GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/supervise.mjs > agg.log 2>&1 &
+RUNNER_LOG_FILES="$CONSOLE_LOG,$PWD/agg.log" GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/supervise.mjs > agg.log 2>&1 &
 AGG_PID=$!
 for i in $(seq 1 30); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" || true)" = "200" ] && break

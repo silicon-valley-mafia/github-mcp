@@ -1,0 +1,150 @@
+// #194 (c)+(d): evidence that survives a runner whose VM dies.
+// Live 2026-12-11 21:44 UTC (run 48853465512): the runner's VM was lost; GitHub kept the job "in progress" for 24 min
+// and the run log came back EMPTY, so nothing said how long the runner had lived or how much memory it used.
+//   (c) heartbeat - every HEARTBEAT_MIN minutes (default 5; 0 / off = none) one "(internal)" note in the audit log
+//       (area "heartbeat") + one line in agg.log: uptime, memory %, RSS, heap, calls in flight, free disk, load.
+//       The last heartbeat in the audit = when the runner was last alive, give or take one period + one flush.
+//   (d) live log - every LIVE_LOG_EVERY_MIN minutes (default 30; off = none) and when the server stops, the tail
+//       (LIVE_LOG_MAX_KB, default 256 KB) of the files in RUNNER_LOG_FILES (run.sh's own lines + agg.log) is written,
+//       with the server's secrets scrubbed, to LOG_KEEP_REPO : runner-logs/<yyyy-mm>/live/run-<run_id>.txt (one file
+//       per run, replaced each time). Off unless LOG_KEEP_REPO is set (like the log keeper). Internal area "logs".
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { readMemory, memoryPct } from "./memory-guard.mjs";
+
+const MB = 1048576;
+const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
+const minutes = (v, d, lo, hi) => {
+  const s = String(v ?? "").trim().toLowerCase();
+  if (s === "") return d;
+  if (s === "off" || s === "0") return 0;
+  const n = Number(s);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : d;
+};
+
+export function heartbeatConfig(env = process.env) {
+  return { every_min: minutes(env.HEARTBEAT_MIN, 5, 1, 60) };
+}
+
+export function liveLogConfig(env = process.env) {
+  const m = REPO_RE.exec(String(env.LOG_KEEP_REPO || "").trim());
+  const files = String(env.RUNNER_LOG_FILES || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 5);
+  const kb = minutes(env.LIVE_LOG_MAX_KB, 256, 16, 2048) || 256;
+  const cfg = { enabled: false, dest: m ? { owner: m[1], repo: m[2] } : null, files, every_min: minutes(env.LIVE_LOG_EVERY_MIN, 30, 5, 720),
+    max_bytes: kb * 1024, run_id: String(env.GITHUB_RUN_ID || "").trim(), folder: "runner-logs" };
+  if (!m) cfg.why = String(env.LOG_KEEP_REPO || "").trim() ? "LOG_KEEP_REPO is not owner/repo" : "LOG_KEEP_REPO not set";
+  else if (!files.length) cfg.why = "RUNNER_LOG_FILES not set";
+  else if (!/^[0-9]{1,20}$/.test(cfg.run_id)) cfg.why = "GITHUB_RUN_ID not set (not running in GitHub Actions)";
+  else cfg.enabled = true;
+  return cfg;
+}
+
+// One short line (<= 160 chars: the audit's msg field).
+export function heartbeatText({ uptimeS, mem, inFlight = 0, diskFreeMb = null, load = null }) {
+  const parts = [`up=${Math.round(uptimeS / 60)}m`, `mem=${memoryPct(mem)}%`, `rss=${Math.round(mem.rss / MB)}MB`,
+    `heap=${Math.round(mem.heapUsed / MB)}/${Math.round(mem.heapLimit / MB)}MB`, `ram=${Math.round(mem.total / MB)}MB`, `inflight=${inFlight}`];
+  if (Number.isFinite(diskFreeMb)) parts.push(`disk_free=${(diskFreeMb / 1024).toFixed(1)}GB`);
+  if (Number.isFinite(load)) parts.push(`load=${load.toFixed(2)}`);
+  return parts.join(" ").slice(0, 160);
+}
+
+export function diskFreeMb(dir) {
+  try { const s = fs.statfsSync(dir); return Math.round((Number(s.bavail) * Number(s.bsize)) / MB); } catch { return null; }
+}
+
+// audit: makeAuditLog result (add); memory: memory guard (stats().in_flight); log: console line.
+export function makeHeartbeat({ audit, memory = null, log = () => {}, config = heartbeatConfig(), readMem = readMemory,
+  disk = () => diskFreeMb(os.tmpdir()), load = () => os.loadavg()[0], t0 = Date.now(), now = Date.now } = {}) {
+  let timer = null, beats = 0, last = null;
+  function beat() {
+    let inFlight = 0;
+    try { inFlight = memory ? memory.stats().in_flight : 0; } catch {}
+    const msg = heartbeatText({ uptimeS: (now() - t0) / 1000, mem: readMem(), inFlight, diskFreeMb: disk(), load: load() });
+    beats++; last = new Date(now()).toISOString();
+    try { if (audit && audit.enabled) audit.add([{ at: last, tool: "(internal)", decision: "note", area: "heartbeat", msg }]); } catch {}
+    try { log(`heartbeat ${last}: ${msg}`); } catch {}
+    return msg;
+  }
+  return {
+    beat,
+    start() {
+      if (!config.every_min || timer) return false;
+      timer = setInterval(beat, config.every_min * 60000);
+      if (timer.unref) timer.unref();
+      return true;
+    },
+    stop() { if (timer) clearInterval(timer); timer = null; },
+    stats: () => ({ every_min: config.every_min || "off", beats, last }),
+  };
+}
+
+// The last max bytes of each file, oldest file first, under a header line each. Missing files are noted, not fatal.
+export function liveText(files, maxBytes, { read = (f, n) => tailOf(f, n), now = () => new Date() } = {}) {
+  const per = Math.max(1024, Math.floor(maxBytes / Math.max(1, files.length)));
+  const out = [`# live runner log (#194), written ${now().toISOString()}; last ${Math.round(per / 1024)} KB of each file`];
+  for (const f of files) {
+    let t;
+    try { t = read(f, per); } catch (e) { t = `(not readable: ${String((e && e.code) || e).slice(0, 60)})`; }
+    out.push(`\n===== ${path.basename(f)} =====`, t);
+  }
+  return out.join("\n") + "\n";
+}
+
+export function tailOf(file, n) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, n);
+    const b = Buffer.alloc(len);
+    fs.readSync(fd, b, 0, len, size - len);
+    let s = b.toString("utf8");
+    if (size > len) { const i = s.indexOf("\n"); s = `(... ${size - len} earlier bytes)\n` + (i >= 0 ? s.slice(i + 1) : s); }
+    return s;
+  } finally { fs.closeSync(fd); }
+}
+
+// Tunnel / Worker addresses never leave the VM, even into a private repo (run.sh never prints them either).
+export function scrubAddresses(s) {
+  return String(s).replace(/https?:\/\/[^\s"'<>]+/g, (u) => (/^https:\/\/(github\.com|api\.github\.com)\//.test(u) ? u : "<address>"));
+}
+
+// gh(method, path) for the default branch; commit({ owner, repo, branch, message, files:[{path, bytes}] });
+// redact(text) scrubs the server's own secrets.
+export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogConfig(), log = () => {}, now = () => new Date(), read } = {}) {
+  let timer = null, branch = null, busy = null;
+  const st = { uploads: 0, failures: 0, last: null, last_error: null, path: null };
+  const target = () => `${config.folder}/${now().toISOString().slice(0, 7)}/live/run-${config.run_id}.txt`;
+  async function upload(reason = "timer") {
+    if (!config.enabled) return { skipped: config.why };
+    if (busy) return busy;
+    busy = (async () => {
+      try {
+        const d = config.dest;
+        if (!branch) branch = ((await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {}).default_branch || "main";
+        const text = scrubAddresses(redact(liveText(config.files, config.max_bytes, { ...(read ? { read } : {}), now }))) ;
+        const p = st.path || (st.path = target());
+        await commit({ owner: d.owner, repo: d.repo, branch, message: `runner live log: run ${config.run_id} (${reason})`,
+          files: [{ path: p, bytes: Buffer.from(text, "utf8") }] });
+        st.uploads++; st.last = now().toISOString();
+        return { ok: true, path: p, bytes: Buffer.byteLength(text) };
+      } catch (e) {
+        st.failures++; st.last_error = String((e && e.message) || e).slice(0, 160);
+        try { log(`live log upload failed: ${st.last_error}`); } catch {}
+        return { ok: false, error: st.last_error };
+      } finally { busy = null; }
+    })();
+    return busy;
+  }
+  return {
+    upload,
+    start() {
+      if (!config.enabled || !config.every_min || timer) return false;
+      timer = setInterval(() => { upload("timer").catch(() => {}); }, config.every_min * 60000);
+      if (timer.unref) timer.unref();
+      return true;
+    },
+    stop() { if (timer) clearInterval(timer); timer = null; },
+    stats: () => ({ enabled: config.enabled, ...(config.why ? { why: config.why } : {}), every_min: config.every_min || "off", ...st }),
+  };
+}
