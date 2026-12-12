@@ -192,7 +192,8 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
           tree.push({ path: it.to, mode: e.mode === "100755" ? "100755" : "100644", type: "blob", sha });
           // A source that is also a destination (swap a<->b, rotation) is overwritten, not deleted: GitHub applies tree
           // entries in order, so a later delete would remove the file another item just wrote (live 2026-12-05).
-          if (a.delete_source && !seen.has(it.from)) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
+          // Bug hunt 2026-12-13: one source copied to two places (a->b, a->c) queued its delete twice; once is enough.
+          if (a.delete_source && !seen.has(it.from) && !tree.some((x) => x.path === it.from && x.sha === null)) tree.push({ path: it.from, mode: "100644", type: "blob", sha: null });
           report.push({ from: it.from, to: it.to, blob_sha: e.sha, bytes: e.size ?? null });
         }
         let t;
