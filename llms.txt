@@ -1,15 +1,20 @@
 # custom GitHub MCP
 
-> An MCP server for GitHub: every tool of GitHub's official MCP server plus about 30 own tools (exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder download, real git incl. moving branches between repos, raw REST/GraphQL API, gh CLI). Runs on demand as a GitHub Actions job behind a free Cloudflare Worker with one fixed address. Clients authenticate with a header `Authorization: Bearer <key>`; each key has its own permission profile.
+> An MCP server for GitHub: every tool of GitHub's official MCP server plus 43 own tools (2026-12-12) (exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder download, real git incl. moving branches between repos, raw REST/GraphQL API, gh CLI). Runs on demand as a GitHub Actions job behind a free Cloudflare Worker with one fixed address. Clients authenticate with a header `Authorization: Bearer <key>`; each key has its own permission profile.
 
 Key facts for an agent:
 - An error starting with RUNNER_STARTING is not a failure: call wake_runner (or wait ~60 s) and repeat the same call.
-- In the default "prefix" listing only ~23 tools are listed; everything else (all official tools, github_api, gh_run, git sessions) is called through the one tool `github` with {tool, arguments}, {api: {...}}, {gh: {...}}, {find: "words"} or {schema: [names]}.
+- In the default "prefix" listing only the 17 core tools + `github` + a few owner-chosen extras are listed; everything else (all official tools, github_api, gh_run, git sessions) is called through the one tool `github` with {tool, arguments}, {api: {...}}, {gh: {...}}, {find: "words"} or {schema: [names]}.
 - PERMISSION_DENIED, RATE_LIMITED, TIMEOUT, QUEUE_* errors mean nothing was changed; OUTCOME_UNKNOWN means check state before retrying (use idempotency_key).
 
 ## Docs
 
 - [README](README.md): what it is, start here, safety, limits, repo map
+- [Quick start](docs/QUICKSTART.md): clone, set up and run - three ways (local stdio, self-hosted HTTP, hosted) and three levels (just run it, recommended extras, full customisation)
+- [Local mode](docs/LOCAL.md): run on your own computer over stdio (no Worker, no runner)
+- [Self-hosting](docs/HOSTING.md): HTTP mode on your own server or container
+- [Clients](docs/CLIENTS.md): which AI tools can connect and how
+- [Admin page](docs/ADMIN.md): permissions, tokens, status, hand-over, emergency stop
 - [Tool reference](docs/TOOLS.md): every own tool with arguments and permission class (generated from the code)
 - [Command reference](docs/commands/README.md): one page per command - this server's and the official GitHub MCP tools - with when to use, example call, example reply, limits and related commands
 - [Agent instructions](docs/AGENT-INSTRUCTIONS.md): a block to paste into an agent's instructions
