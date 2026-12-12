@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # custom GitHub MCP - end-to-end test, acting as an MCP client through the public Worker URL.
-# Writes only to branch e2e-test of this repo. Records results (no secrets, no file contents) in e2e/result.json,
+# Writes only to branch e2e-test of this repo (the workflow-guard probe targets a never-created branch of the throwaway repo). Records results (no secrets, no file contents) in e2e/result.json,
 # which the workflow commits to that branch (never to main) and shows in the run summary.
 # Needs: WORKER_URL, MCP_KEY, GITHUB_REPOSITORY(_OWNER) (set by GitHub Actions).
 set -uo pipefail
@@ -115,8 +115,14 @@ R[commit_files]=$(echo "$out" | tool_text | jq -c '{written, deleted: (.deleted 
 out=$(tool commit_files "$(jq -n --arg o $OWNER --arg r $REPO --arg b $BR '{owner:$o, repo:$r, branch:$b, message:"e2e: absent delete", files:[{path:"e2e/never-existed.bin", delete:true}]}')")
 R[delete_absent]=$(echo "$out" | tool_text | jq -c '{written, not_found}' 2>/dev/null || echo "$out" | tool_text | head -c 200)
 
-# 8. guards: workflows path refused, other owner refused
-out=$(tool write_binary "$(jq -n --arg o $OWNER --arg r $REPO --arg b $BR '{owner:$o, repo:$r, branch:$b, path:".github/workflows/x.yml", message:"x", content_base64:"AAAA"}')")
+# 8. guards: workflows path refused, other owner refused.
+# The workflow probe goes to the THROWAWAY repo on a branch that is never created: e2e runs with the FIRST key of MCP_KEY,
+# and that connection may be allowed to write workflows in THIS repo (admin page -> workflows, include list) - then the old
+# probe really committed .github/workflows/x.yml to e2e-test (run 48913353491, 2026-12-12). A refusal proves the guard; if
+# the guard were off the write still fails (no such branch), so nothing is ever written.
+SB=${E2E_SANDBOX_REPO:-mcp-tool-sandbox}
+R[guard_workflows_repo]=$SB
+out=$(tool write_binary "$(jq -n --arg o $OWNER --arg r $SB '{owner:$o, repo:$r, branch:"e2e-guard-never-created", path:".github/workflows/x.yml", message:"x", content_base64:"AAAA"}')")
 R[guard_workflows]=$(echo "$out" | tool_text | grep -q 'refused' && echo refused || echo "NOT refused")
 out=$(tool list_files '{"owner":"github","repo":"docs","path":"content"}')
 R[guard_owner]=$(echo "$out" | tool_text | grep -q 'not allowed' && echo refused || echo "NOT refused")
