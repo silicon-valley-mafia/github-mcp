@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { makeUndoTools, planUndo, UNDO_TOOLS } from "../undo-tools.mjs";
+import { makeUndoTools, planUndo, UNDO_TOOLS, UNDO_LIMITS } from "../undo-tools.mjs";
 import { effectOf, DRY_RUN_TOOLS } from "../../worker/src/profiles.js";
 import { makeLabeler } from "../ifc.mjs";
 
@@ -228,4 +228,43 @@ test("planUndo: a folder now at a changed path is a conflict; submodule at head 
   assert.match(planUndo({ parent, target, head: new Map([["p", e("s", "160000", "commit")]]) }).skipped[0].reason, /submodule/);
   assert.deepEqual(planUndo({ parent, target, head: new Map([["p", e("2")]]) }).restore, [{ path: "p", from: e("1") }]);
   assert.deepEqual(planUndo({ parent, target, head: new Map([["p", e("2", "100755")]]) }).restore, [], "mode changed since -> not the commit's state");
+});
+
+test("bug hunt 2026-12-13: the 100 MB limit is checked (sizes from the tree, else while reading); nothing written", async () => {
+  const R = fakeRepo();
+  const c1 = R.commit(null, { "a.txt": "a".repeat(40), "b.txt": "b".repeat(40), "keep.txt": "k" });
+  const c2 = R.commit(c1, { "a.txt": null, "b.txt": null });
+  const { tools } = makeUndoTools({ gh: R.gh });
+  const old = UNDO_LIMITS.maxBytes;
+  try {
+    UNDO_LIMITS.maxBytes = 60; // two 40-byte files = 80
+    const before = R.writes.length;
+    await assert.rejects(tools.undo_commit({ owner: "me", repo: "r", commit: c2 }), /would put back 80 bytes or more \(limit 60\).*nothing written/);
+    assert.equal(R.writes.length, before, "nothing written");
+    const r = await tools.undo_commit({ owner: "me", repo: "r", commit: c2, paths: ["a.txt"] });
+    assert.equal(r.written, true, "a part under the limit still works");
+    assert.deepEqual(r.undone, [{ path: "a.txt", action: "restored" }]);
+    UNDO_LIMITS.maxBytes = old;
+  } finally { UNDO_LIMITS.maxBytes = old; }
+});
+
+test("bug hunt 2026-12-13: tree sizes refuse a too-big undo before any file is read", async () => {
+  const sized = new Map([["big.bin", { sha: "1".repeat(40), mode: "100644", type: "blob", size: UNDO_LIMITS.maxBytes + 1 }]]);
+  const P = "a".repeat(40), C = "c".repeat(40); // parent added big.bin, C deleted it
+  let blobReads = 0;
+  const gh = async (method, url, body, opts = {}) => {
+    const u = url.replace(/^\/repos\/me\/r/, "");
+    if (u === "") return { status: 200, data: { default_branch: "main" } };
+    if (u === `/git/commits/${C}`) return { status: 200, data: { sha: C, tree: { sha: "tc" }, parents: [{ sha: P }], message: "del" } };
+    if (u === `/git/commits/${P}`) return { status: 200, data: { sha: P, tree: { sha: "tp" }, parents: [], message: "add" } };
+    if (u.startsWith("/compare/")) return { status: 200, data: { status: "identical" } };
+    if (u.startsWith("/git/ref/heads/main")) return { status: 200, data: { object: { sha: C } } };
+    if (u.startsWith("/git/trees/tp")) return { status: 200, data: { tree: [...sized].map(([path, e]) => ({ path, ...e })) } };
+    if (u.startsWith("/git/trees/tc")) return { status: 200, data: { tree: [] } };
+    if (u.includes("/git/blobs/")) { blobReads++; return { status: 200, data: { content: "", encoding: "base64" } }; }
+    return { status: 200, data: {} };
+  };
+  const { tools } = makeUndoTools({ gh });
+  await assert.rejects(tools.undo_commit({ owner: "me", repo: "r", commit: C }), /would put back \d+ bytes or more/);
+  assert.equal(blobReads, 0, "refused from the sizes alone");
 });
