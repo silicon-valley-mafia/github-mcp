@@ -146,7 +146,15 @@ test("errMsgOf: only kind other, quotes / secrets / long ids removed, tags dropp
   assert.equal(errMsgOf(reply("git_run: git push is not allowed here (allowed: add, commit; pushing is git_push)"), "refused"),
     "git_run: git push is not allowed here (allowed: add, commit; pushing is git_push)");
   assert.equal(errMsgOf(reply('git_run: "/etc/passwd" points outside the work tree'), "refused"), "git_run: \u2026 points outside the work tree");
-  assert.equal(errMsgOf(reply("lines start at 9 but the file has 3 line(s)"), "bad_args"), undefined, "other kinds stay without msg");
+  // bad_args keeps its reason (2026-12-12): which argument was wrong / what the tool takes
+  assert.equal(errMsgOf(reply("lines start at 9 but the file has 3 line(s)"), "bad_args"), "lines start at 9 but the file has 3 line(s)");
+  assert.equal(errMsgOf(reply("actions_list failed: unknown argument(s) per_page; actions_list takes method, owner, perPage, repo. Nothing was read or changed."), "bad_args"),
+    "actions_list failed: unknown argument(s) per_page; actions_list takes method, owner, perPage, repo. Nothing was read or changed.");
+  assert.equal(errMsgOf(reply('bad path "secret/file name.txt" given'), "bad_args"), "bad path \u2026 given", "quoted values still blanked");
+  // kinds that can quote file content stay without msg
+  assert.equal(errMsgOf(reply('old text not found; closest line 12: "const key = 1"'), "no_match"), undefined, "no_match stays without msg");
+  assert.equal(errMsgOf(reply("found 2 time(s)"), "ambiguous"), undefined);
+  assert.equal(errMsgOf(reply("GitHub API 404: not found"), "not_found"), undefined);
   const ev = cleanEvent({ tool: "t", decision: "allow", msg: "z".repeat(500) });
   assert.equal(ev.msg.length, 160);
 });
