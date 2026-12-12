@@ -43,6 +43,10 @@ export const RUNNER_SETTINGS = {
     def: 2, lo: 1, hi: 100, off: Infinity, unit: "MB", scope: "worker",
     help: "Largest MCP call the Worker accepts (1 .. 100; off = only Cloudflare's own 100 MB cap). Bigger calls are refused with a clear message (send big content with upload_chunk pieces). Worker setting: applies within ~30 s, no runner restart. On the free plan (10 ms CPU per request) keep it at 2-4: a 4 MB call already costs ~10 ms.",
   },
+  RUNNER_STUCK_MIN: {
+    def: 10, lo: 2, hi: 60, off: Infinity, unit: "minutes", scope: "worker",
+    help: "#194: when no runner answers, a runner run still \"in progress\" for longer than this (or one that already registered) is treated as dead: the Worker force-cancels it and starts the new runner on the free slot, instead of queuing behind it (2 .. 60; off = no run check: start a runner as before). Worker setting: applies within ~30 s.",
+  },
   MEM_RESTART_PCT: {
     def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",

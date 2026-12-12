@@ -310,7 +310,6 @@ export async function wake(env, role = "a") {
 // (the hand-over slot "h" exists exactly for this) and force-cancel the stuck run so it frees its slot too. A queued
 // run or a young in-progress run means a start is already on its way: no new dispatch (it would only replace it).
 const ACTIVE_RUN = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
-const STUCK_MS_DEFAULT = 600000; // 10 min: a healthy start registers within ~1-2 min
 // run-name in runner.yml: "runner: <reason> role=<a|b> slot=<default|h>". Older runs (no run-name) = role a, default.
 export function runMeta(run) {
   const t = String((run && run.display_title) || "");
@@ -327,7 +326,11 @@ async function ghApi(env, method, path, timeout = 10000) {
 }
 // Returns { wait, why, run_id } | { slot, why, cancelled } | null (could not tell).
 export async function wakePlan(env, repo, wf, role, now = Date.now()) {
-  if (String(env.WAKE_RUN_CHECK || "on").toLowerCase() === "off") return null;
+  // RUNNER_STUCK_MIN (Worker setting, admin page / variable + "Worker settings"): default 10 min, "off" = no check.
+  // A healthy start registers within ~1-2 min.
+  const stuckMin = parseRunnerSetting("RUNNER_STUCK_MIN", env.RUNNER_STUCK_MIN).value;
+  if (stuckMin === Infinity) return null;
+  const stuckMs = stuckMin * 60000;
   let runs;
   try {
     const r = await ghApi(env, "GET", `/repos/${repo}/actions/workflows/${wf}/runs?per_page=30&exclude_pull_requests=true`);
@@ -336,7 +339,6 @@ export async function wakePlan(env, repo, wf, role, now = Date.now()) {
     if (!b || !Array.isArray(b.workflow_runs)) return null;
     runs = b.workflow_runs;
   } catch { return null; }
-  const stuckMs = Math.max(120000, Number(env.RUNNER_STUCK_MS) || STUCK_MS_DEFAULT);
   const mine = runs.filter((x) => x && ACTIVE_RUN.has(x.status) && runMeta(x).role === role);
   const slots = { "": { live: [], queued: [] }, h: { live: [], queued: [] } };
   for (const x of mine) slots[runMeta(x).slot][x.status === "in_progress" ? "live" : "queued"].push(x);
@@ -1156,7 +1158,7 @@ async function healthBody(env, detailed) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH"];
+export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
