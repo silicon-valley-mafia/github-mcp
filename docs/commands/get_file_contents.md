@@ -43,14 +43,34 @@ Get file or directory contents. See "What it does". For calls this server can do
   "tool": "get_file_contents",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "path": ".dockerignore"
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+[
+  {
+    "type": "text",
+    "text": "successfully downloaded text file (SHA: 98666ac231fbc0ba35e9d77b66d052dd142e8de2)"
+  },
+  {
+    "type": "resource",
+    "resource": {
+      "uri": "repo://your-name/your-repo/sha/a0f6073f37f5d7b00039483aff6b99dfef80c188/contents/.dockerignore",
+      "mimeType": "text/plain; charset=utf-8",
+      "text": "# Only runner/ and worker/src are needed in the image (see Dockerfile).\n.git\n.github\ndocs\n..."
+    }
+  }
+]
+```
+
+The reply is a list of MCP content items: a status line, then the file as a resource (text for text files, base64 `blob` for binary).
 
 ## Limits and refusals
 

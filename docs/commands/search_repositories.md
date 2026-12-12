@@ -44,14 +44,41 @@ Search repositories. See "What it does". For calls this server can do better (ex
 {
   "tool": "search_repositories",
   "arguments": {
-    "query": "search words"
+    "query": "your-repo user:your-name",
+    "perPage": 1
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "total_count": 5,
+  "incomplete_results": false,
+  "items": [
+    {
+      "id": 1476444415,
+      "name": "your-repo",
+      "full_name": "your-name/your-repo",
+      "description": "On-demand MCP ",
+      "html_url": "https://github.com/your-name/your-repo",
+      "language": "JavaScript",
+      "stargazers_count": 0,
+      "forks_count": 0,
+      "open_issues_count": 0,
+      "updated_at": "2026-11-29T12:48:33Z",
+      "created_at": "2026-11-29T09:14:40Z",
+      "private": false,
+      "fork": false,
+      "archived": false,
+      "default_branch": "main"
+    }
+  ]
+}
+```
 
 ## Limits and refusals
 

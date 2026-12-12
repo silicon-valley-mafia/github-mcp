@@ -55,16 +55,36 @@ List GitHub Actions workflows in a repository. See "What it does". For calls thi
 {
   "tool": "actions_list",
   "arguments": {
-    "method": "list_workflows",
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "method": "list_workflows",
+    "perPage": 2
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "total_count": 27,
+  "workflows": [
+    {
+      "id": 445416786,
+      "node_id": "W_kwDOWADA_84ajIVS",
+      "name": "admin-browser",
+      "path": ".github/workflows/admin-browser.yml",
+      "state": "active",
+      "created_at": "2026-12-08T11:27:24Z",
+      "updated_at": "2026-12-08T11:29:13Z",
+      "html_url": "https://github.com/your-name/your-repo/blob/main/.github/workflows/admin-browser.yml"
+    },
+    "... 1 more workflow"
+  ]
+}
+```
 
 ## Limits and refusals
 

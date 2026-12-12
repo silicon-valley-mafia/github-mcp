@@ -59,17 +59,57 @@ Get details for a single pull request. See "What it does". For calls this server
 {
   "tool": "pull_request_read",
   "arguments": {
-    "method": "get",
     "owner": "your-name",
     "repo": "your-repo",
-    "pullNumber": 1
+    "method": "get",
+    "pullNumber": 359
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "number": 359,
+  "title": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image",
+  "body": "#149 rest ... (shortened)",
+  "state": "closed",
+  "draft": false,
+  "merged": true,
+  "mergeable_state": "unknown",
+  "html_url": "https://github.com/your-name/your-repo/pull/359",
+  "user": {
+    "login": "your-app[bot]",
+    "id": 1000001
+  },
+  "merged_by": "your-name",
+  "head": {
+    "ref": "feat/149-ubi9-image",
+    "sha": "5dddf4e6f0f343798a89f03434691cf042fe9760",
+    "repo": {
+      "full_name": "your-name/your-repo"
+    }
+  },
+  "base": {
+    "ref": "main",
+    "sha": "6d4cc085b4863d9d812d560d6c18f2e375eb0c75",
+    "repo": {
+      "full_name": "your-name/your-repo"
+    }
+  },
+  "additions": 54,
+  "deletions": 6,
+  "changed_files": 5,
+  "commits": 3,
+  "created_at": "2026-12-12T20:08:02Z",
+  "updated_at": "2026-12-12T20:11:16Z",
+  "closed_at": "2026-12-12T20:11:13Z",
+  "merged_at": "2026-12-12T20:11:13Z"
+}
+```
 
 ## Limits and refusals
 

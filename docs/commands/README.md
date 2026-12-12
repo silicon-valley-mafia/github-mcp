@@ -318,3 +318,4 @@ Unknown argument names are refused on every command, so a typo never runs silent
 
 - Tools of this server: change the schema in `runner/*.mjs`, write or update `docs/commands/notes/<name>.md` (sections: `## When to use`, `## Example call`, `## Example reply`, `## Limits and refusals`, `## Related`), run `node scripts/gen-commands-doc.mjs`. CI fails while a page is stale or a note is missing.
 - Official tools: refresh the snapshot with `scripts/snapshot-official-tools.mjs` (steps in the file), then regenerate. A note for an official tool is optional and replaces its generated guide.
+- Real example replies for official tools: `docs/commands/official-examples.json` (call the tool through `github`, shorten with `...`, anonymise owner / repo / app names), then regenerate. Pages without one keep the generic text.
