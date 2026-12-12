@@ -11,6 +11,7 @@ import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
 import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
+import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
 import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
@@ -347,7 +348,7 @@ export const tokenChoiceStats = { user: 0, reserve: 0, refused: 0 };
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null }) {
+  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
   // #83 item 33: _meta.ifc labels on our own tools' results (official tools are labelled by the official server).
   const ifcL = makeLabeler({ gh });
@@ -466,7 +467,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const startedAt = new Date().toISOString();
   const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
-    ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}) });
+    ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
+    ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });
   const officialWriteGuard = makeOfficialWriteGuard(gh);
   // Unsigned bot commits (commit-signing.mjs): official commit writes that would use the app token run as our own.
   const officialCommitRoute = pool ? makeUnsignedOfficialWrites({ gh, pool, commitChanges }) : null;
@@ -548,7 +550,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
   const storageWatch = makeStorageWatch({ gh: logsGh, config: storageConfig(), log: (m) => console.log(m) });
   storageWatch.start();
-  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch });
+  // #194 (c)+(d): heartbeat note in the audit every HEARTBEAT_MIN min; live log tail to LOG_KEEP_REPO every
+  // LIVE_LOG_EVERY_MIN min and on stop (a runner whose VM dies leaves an EMPTY GitHub log).
+  const heartbeat = makeHeartbeat({ audit, memory, log: (m) => console.log(m) });
+  if (heartbeat.start()) heartbeat.beat();
+  const liveRedactor = makeRedactor({ extraSecrets: () => [...pool.secrets(), ...(typeof token === "string" ? [token] : [])] });
+  const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),
+    commit: ({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
+  liveLog.start();
+  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog });
   auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
@@ -580,11 +590,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     fetchBlob: (o, r, sha) => pool.fetch(`https://api.github.com/repos/${o}/${r}/git/blobs/${sha}`, { headers: { accept: "application/vnd.github.raw", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" } }) });
   http.createServer((req, res) => { filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
-  if (audit.enabled) {
-    setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
-    // Last audit flush on shutdown. 8 s was too short for a full batch to the log repo (several GitHub calls);
-    // run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
-    const last = () => Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => process.exit(0));
+  if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
+  if (audit.enabled || liveLog.stats().enabled) {
+    // Last audit flush (+ #194 last live log) on shutdown. 8 s was too short for a full batch to the log repo (several
+    // GitHub calls); run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
+    let leaving = null;
+    const last = () => leaving || (leaving = Promise.race([
+      Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, liveLog.upload("stop").catch(() => {})]),
+      new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => process.exit(0)));
     process.on("SIGTERM", last);
     process.on("SIGINT", last);
   }

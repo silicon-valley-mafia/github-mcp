@@ -11,7 +11,7 @@
 // Free plan care: 10 ms CPU per request (this file only checks keys and forwards), KV writes only on
 // register / unregister / wake (never per call).
 
-export const VERSION = "0.41.3";
+export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
@@ -261,6 +261,16 @@ export async function wake(env, role = "a") {
   }
   wakeMem[role] = Date.now();
   const wf = env.RUNNER_WORKFLOW || "runner.yml";
+  // #194: look at this role's active runner runs before dispatching (null = could not tell: dispatch as before).
+  const plan = await wakePlan(env, repo, wf, role);
+  if (plan && plan.wait) {
+    // A run is already starting or waiting for a machine: a new dispatch would only replace it (same concurrency group).
+    try { await env.STATE.put(KEYS[role].waking, JSON.stringify({ at: Date.now() }), { expirationTtl: 600 }); } catch {}
+    await noteWake(env, role, { result: "already-starting", why: plan.why, run_id: plan.run_id || null });
+    return "already-starting";
+  }
+  const slot = plan ? plan.slot : "";
+  const inputs = { reason: "wake", ...(role === "b" ? { role: "b" } : {}), ...(slot ? { slot } : {}) };
   let res;
   try {
     res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
@@ -274,7 +284,7 @@ export async function wake(env, role = "a") {
     },
     // Only "reason" is sent: dispatch inputs are shown in the public run log, so the runner finds this Worker's
     // address itself (optional secret WORKER_URL, else Cloudflare) and masks it.
-    body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: role === "b" ? { reason: "wake", role: "b" } : { reason: "wake" } }),
+    body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs }),
     signal: AbortSignal.timeout(15000),
   });
   } catch (e) {
@@ -288,7 +298,77 @@ export async function wake(env, role = "a") {
     return `error: GitHub answered ${res.status} when starting the runner`;
   }
   try { await env.STATE.put(KEYS[role].waking, JSON.stringify({ at: Date.now() }), { expirationTtl: 600 }); } catch {}
+  await noteWake(env, role, { result: "started", slot: slot || "default", ...(plan && plan.why ? { why: plan.why } : {}),
+    ...(plan && plan.cancelled && plan.cancelled.length ? { force_cancelled: plan.cancelled } : {}) });
   return "started";
+}
+
+// #194 (live 2026-12-11 21:44 UTC, run 48853465512): the runner's VM died, but its job stayed "in progress" for 24 min
+// (GitHub force-ended it at 22:08). It held the concurrency slot, so every wake run (#278-#283) sat Pending behind it,
+// each replacing the last - clients got RUNNER_STARTING for ~25 min. wake() is only called when no runner answers, so
+// an in-progress run of this role older than RUNNER_STUCK_MS is not serving anyone: start the new run on a FREE slot
+// (the hand-over slot "h" exists exactly for this) and force-cancel the stuck run so it frees its slot too. A queued
+// run or a young in-progress run means a start is already on its way: no new dispatch (it would only replace it).
+const ACTIVE_RUN = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+const STUCK_MS_DEFAULT = 600000; // 10 min: a healthy start registers within ~1-2 min
+// run-name in runner.yml: "runner: <reason> role=<a|b> slot=<default|h>". Older runs (no run-name) = role a, default.
+export function runMeta(run) {
+  const t = String((run && run.display_title) || "");
+  const role = /\brole=b\b/.test(t) ? "b" : "a";
+  const slot = /\bslot=h\b/.test(t) ? "h" : "";
+  return { role, slot };
+}
+async function ghApi(env, method, path, timeout = 10000) {
+  return fetch(`https://api.github.com${path}`, {
+    method,
+    headers: { authorization: `Bearer ${env.MCP_GH_PAT}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" },
+    signal: AbortSignal.timeout(timeout),
+  });
+}
+// Returns { wait, why, run_id } | { slot, why, cancelled } | null (could not tell).
+export async function wakePlan(env, repo, wf, role, now = Date.now()) {
+  if (String(env.WAKE_RUN_CHECK || "on").toLowerCase() === "off") return null;
+  let runs;
+  try {
+    const r = await ghApi(env, "GET", `/repos/${repo}/actions/workflows/${wf}/runs?per_page=30&exclude_pull_requests=true`);
+    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return null; }
+    const b = await r.json();
+    if (!b || !Array.isArray(b.workflow_runs)) return null;
+    runs = b.workflow_runs;
+  } catch { return null; }
+  const stuckMs = Math.max(120000, Number(env.RUNNER_STUCK_MS) || STUCK_MS_DEFAULT);
+  const mine = runs.filter((x) => x && ACTIVE_RUN.has(x.status) && runMeta(x).role === role);
+  const slots = { "": { live: [], queued: [] }, h: { live: [], queued: [] } };
+  for (const x of mine) slots[runMeta(x).slot][x.status === "in_progress" ? "live" : "queued"].push(x);
+  const startedAt = (x) => Date.parse(x.run_started_at || x.created_at || "") || now;
+  // A run that already registered and stopped answering is not "starting", however young it is.
+  let served = "";
+  try { served = String((await env.STATE.get(role === "b" ? "last_reg_b" : "last_reg")) || ""); } catch {}
+  for (const s of ["", "h"]) {
+    const young = slots[s].live.find((x) => now - startedAt(x) < stuckMs && String(x.id) !== served);
+    if (young) return { wait: true, why: `run ${young.id} started ${Math.round((now - startedAt(young)) / 1000)} s ago and has not registered yet`, run_id: young.id };
+    if (slots[s].queued.length && !slots[s].live.length) {
+      const q = slots[s].queued[0];
+      return { wait: true, why: `run ${q.id} is ${q.status} (waiting for a GitHub machine)`, run_id: q.id };
+    }
+  }
+  // Every live run left is stuck (older than stuckMs, no runner answering). Free them; start on a slot without one.
+  const stuck = [...slots[""].live, ...slots.h.live];
+  const cancelled = [];
+  for (const x of stuck) {
+    try {
+      const r = await ghApi(env, "POST", `/repos/${repo}/actions/runs/${x.id}/force-cancel`);
+      try { await r.body?.cancel(); } catch {}
+      if (r.status === 202 || r.status === 200 || r.status === 409) cancelled.push(x.id);
+    } catch {}
+  }
+  const slot = !slots[""].live.length ? "" : !slots.h.live.length ? "h" : "";
+  const why = stuck.length ? `stuck run(s) ${stuck.map((x) => x.id).join(", ")} held the slot; starting on slot ${slot || "default"}` : null;
+  return { slot, why, cancelled };
+}
+// Last wake decision per role (KV "last_wake[_b]"), shown on /health?detail for incident evidence.
+async function noteWake(env, role, o) {
+  try { await env.STATE.put(role === "b" ? "last_wake_b" : "last_wake", JSON.stringify({ at: new Date().toISOString(), ...o }), { expirationTtl: 86400 * 7 }); } catch {}
 }
 
 async function waitForRunner(env, role = "a") {
@@ -927,6 +1007,7 @@ async function handleRegister(request, env) {
   const runner = { url, run_id: runId, at: Date.now(), ...(role === "b" ? { role } : {}), ...(caps.length ? { caps } : {}),
     ...(vpc ? { transport: "vpc", slot } : {}) };
   await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
+  if (runId) { try { await env.STATE.put(role === "b" ? "last_reg_b" : "last_reg", runId, { expirationTtl: 86400 }); } catch {} }
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
   if (Array.isArray(b.tools) && b.tools.length && (role === "a" || !(await env.STATE.get("tools", "json")))) {
@@ -1065,6 +1146,9 @@ async function healthBody(env, detailed) {
     configured: { mcp_key: !!env.MCP_KEY, runner_key: !!env.RUNNER_KEY, gh_pat: !!env.MCP_GH_PAT, kv: !!env.STATE, wake_lock: !!env.WAKE_LOCK, branch_lock: branchLockOn(env), profiles: String(env.PROFILES || "on").toLowerCase() !== "off", admin_password: !!env.ADMIN_MASTER_PASSWORD, audit: String(env.AUDIT || "on").toLowerCase() !== "off", oauth: oauthOn(env) },
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
+    // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
+    last_wake: await env.STATE.get("last_wake", "json").catch(() => null),
+    last_wake_b: await env.STATE.get("last_wake_b", "json").catch(() => null),
   };
 }
 
