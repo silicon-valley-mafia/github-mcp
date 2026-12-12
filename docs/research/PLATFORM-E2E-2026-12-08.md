@@ -53,5 +53,5 @@ Not tested anywhere here: SELinux enforcing, firewalld and the systemd unit. Con
 
 ## Not covered yet
 
-- Hosted modes on other platforms: the Worker + Actions runner mode only runs on ubuntu; the Docker image is not yet built FROM ubi9. These are #149 items (3) / container target. [2026-12-13: UBI 9 image added - `Dockerfile.ubi9`, tested in container.yml.] [2026-12-12 note: still true; the `Dockerfile` is `FROM node:22-slim`.]
+- Hosted modes on other platforms: the Worker + Actions runner mode only runs on ubuntu; the Docker image is not yet built FROM ubi9. These are #149 items (3) / container target. [2026-12-13: UBI 9 image added - `Dockerfile.ubi9`, tested in container.yml.] [2026-12-13: hosted mode on other runner OSes closed by design - see docs/platforms/README.md.] [2026-12-12 note: still true; the `Dockerfile` is `FROM node:22-slim`.]
 - The #150 platform guides (TODO #150 = the per-OS setup guides in `docs/platforms/`) should only document what this workflow actually ran.
