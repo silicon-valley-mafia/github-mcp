@@ -69,5 +69,5 @@ Host jobs also re-run the local/path tests from a folder whose path has spaces a
 
 **Not tested by CI:** Task Scheduler / launchd / systemd units, SELinux and firewalld, and the MS Store build of a client.
 The steps for those in each guide are guidance, not tested steps. The hosted mode (Worker + Actions runner) is tested on
-Ubuntu runners only. The container image (`Dockerfile`, `FROM node:22-slim`) is tested by "dev: test - container image"
-(`container.yml`), not on these platforms.
+Ubuntu runners only. The container images (`Dockerfile`, `FROM node:22-slim`, and `Dockerfile.ubi9`, `FROM ubi9/nodejs-22-minimal`) are
+tested by "dev: test - container image" (`container.yml`, both images, same checks), not on these platforms.
