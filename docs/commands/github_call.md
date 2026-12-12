@@ -39,7 +39,9 @@ Exactly the reply of the tool it ran.
 ## Limits and refusals
 
 - Same permission check, audit and limits as calling the tool itself.
-- Unknown tool name -> refused with a hint to use `github_tools`.
+- `name` is required; `arguments` must be an object. `github`, `github_call` and `github_tools` can't be run through it - call them directly.
+- An unknown tool name fails like any unknown tool; find real names with `github_tools`.
+- A refusal reads `github_call: <reason>. Nothing was read or changed.`
 
 ## Related
 

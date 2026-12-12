@@ -57,9 +57,11 @@ Mismatch (an error reply, `isError: true`): `{ "written": false, "refused": true
 
 ## Limits and refusals
 
-- Exactly one source: `content_base64`, `url` (must start with `https://`, `max_bytes` default 100 MB) or `upload_id`.
+- Exactly one source: `content_base64`, `url` (must start with `https://`; `max_bytes` default and max 100 MB) or `upload_id` (else `give exactly one of content_base64, url, upload_id`). Files up to 100 MB.
+- `expected_sha256` is optional; without it `sha256_match` is `null`.
 - Never forced; retries if the branch moved.
-- Writing over a folder is refused.
+- Writing over a folder is refused, and so are paths this server never writes (`.github/workflows`, `.git`).
+- After a successful write from `upload_id` the upload is marked used (it may be deleted early when the runner needs room).
 
 ## Related
 

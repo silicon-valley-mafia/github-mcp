@@ -20,8 +20,11 @@ Already gone: `{ "deleted": false, "branch": "feature/old", "reason": "branch no
 
 ## Limits and refusals
 
-- The default branch is refused.
+- The default branch is refused (make another branch the default first: `update_repository` `default_branch`).
+- `expected_sha`: refused (nothing deleted) if the branch is at another commit.
+- A missing repository (or one the token cannot see) is an error; a missing branch is not (`deleted: false`).
 - Atomic: if someone pushes between the check and the delete, nothing is deleted (`branch ... moved to <sha> while deleting`).
+- If someone else deleted it meanwhile: `deleted: false`, `reason: "deleted by someone else meanwhile"`, with `was_at` and `restore`.
 - Destructive class.
 
 ## Related

@@ -1,6 +1,9 @@
 # Authentication
 
-Names and formats only. No secret values are ever stored in this repository.
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: how clients prove who they are (API key header or OAuth sign-in), which secrets exist, and
+which part uses which key. Names and formats only. No secret values are ever stored in this repository.
 
 ## Client -> server: API key in a header
 
@@ -28,7 +31,8 @@ in with OAuth use the Worker's own sign-in below.
 
 Claude (claude.ai, Desktop, phone; Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity can only add a
 remote MCP server through a **sign-in button**; they have no field for the header above. With the repository variable
-**`OAUTH=on`** the Worker is its own small OAuth 2.1 server for `/mcp`. The header keeps working exactly as before.
+**`OAUTH=on`** the Worker is its own small OAuth 2.1 server for `/mcp`. (TODO-6 #76 A1 in the heading = the backlog
+item that added this sign-in; the heading keeps the tag because other pages link to it.) The header keeps working exactly as before.
 
 **Switch on / off:** set the variable `OAUTH` to `on` (or delete it / set `off`), then run the workflow
 "ops: apply Worker settings". No redeploy. `/health` (with a key) shows `configured.oauth`.
@@ -116,14 +120,15 @@ refresh 1, each revoke 1; the cleanup runs every 6 hours and writes 1 (its time 
 
 Why not sign in with GitHub itself: GitHub has no Dynamic Client Registration (github/github-mcp-server issue #1404),
 and a GitHub OAuth app would bring per-user GitHub sign-in back. The Worker's own sign-in only decides **which app may
-use this server**; the GitHub work is always done with `MCP_GH_PAT`, limited by the connection's permissions.
+use this server**; the GitHub work is always done with the server's own tokens (`MCP_GH_PAT`, or the optional reserve
+GitHub App / extra tokens, see [OWNER-SETUP.md](OWNER-SETUP.md)), limited by the connection's permissions.
 
 ## Secrets (environment `custom-github-mcp` of your repository)
 
 | Secret | What it is | Used by |
 |---|---|---|
 | `MCP_KEY` | one or more long random keys (comma or space separated, each 16+ chars) | Worker (checks clients); e2e test (first key) |
-| `MCP_GH_PAT` | fine-grained GitHub token ([PERMISSIONS.md](PERMISSIONS.md)) | runner (all GitHub work); Worker (only to start the runner workflow) |
+| `MCP_GH_PAT` | fine-grained GitHub token ([PERMISSIONS.md](PERMISSIONS.md)) | runner (all GitHub work); Worker (only calls about its own repository: start workflows, read repo variables and workflow runs, list repositories for the admin page; see "Flow" step 5) |
 | `RUNNER_KEY` | long random key | Worker <-> runner |
 | `CLOUDFLARE_API_TOKEN` | template "Edit Cloudflare Workers" | deploy, and looking up the Worker address |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account id | same |
@@ -131,13 +136,22 @@ use this server**; the GitHub work is always done with `MCP_GH_PAT`, limited by 
 ## Flow
 
 1. Client -> Worker: `Authorization: Bearer <MCP_KEY>`, checked in constant time against every key in `MCP_KEY`.
-2. Worker -> runner (through the Quick Tunnel): the request body plus `X-Runner-Key` only. The client's key is not
+2. Worker -> runner (through the named tunnel via the Workers VPC binding, or a Quick Tunnel; repository variable
+   `RUNNER_TUNNEL`, see [DESIGN.md](DESIGN.md#tunnel)): the request body plus `X-Runner-Key` only. The client's key is not
    forwarded and the Worker never sends the GitHub token to the runner.
 3. Runner: refuses anything without the right `X-Runner-Key`. It uses its own copy of `MCP_GH_PAT` for the official
    server (127.0.0.1 only), the hosted-server bridge and the custom tools.
-4. Runner -> Worker (`/runner/register`, `/runner/unregister`): `X-Runner-Key`; the tunnel URL must be
-   `https://<name>.trycloudflare.com`.
-5. Worker -> GitHub: `MCP_GH_PAT` only for `workflow_dispatch` of `runner.yml` in the repository it was deployed from.
+4. Runner -> Worker (`/runner/register`, `/runner/unregister`): `X-Runner-Key`. A Quick Tunnel URL must be
+   `https://<name>.trycloudflare.com`; a named-tunnel runner sends its run id instead, and the Worker tests the route
+   through the VPC binding before it accepts it.
+5. Worker -> GitHub: `MCP_GH_PAT`, only for the repository it was deployed from (`GH_REPO`), plus one repository list:
+   - start workflows (`workflow_dispatch`): `runner.yml` on a wake-up or an admin-page hand-over; also, from the admin
+     page and its timers, `admin-disable.yml` (auto-off), `profiles-snapshot.yml`, `profiles-backups.yml` and the live
+     test suites (`e2e.yml`, `e2e-safety.yml`, `e2e-tools.yml`, `e2e-protocol.yml`);
+   - read workflow runs (wake-up checks, the admin page's self-check) and read / write repository variables (an
+     admin-page setting also writes its variable);
+   - list the repositories the token can see, as suggestions on the admin page;
+   - check an extra token added on the admin page (which account it belongs to).
 
 Rotating: change the secret and re-run "ops: test + deploy Worker". For `MCP_KEY`, add the new key
 next to the old one first, update the clients, then remove the old one.

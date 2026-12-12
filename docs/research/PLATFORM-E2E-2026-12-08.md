@@ -1,5 +1,11 @@
 # Platform end-to-end run - 2026-12-08 (TODO #149)
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: the report of the first full platform test run (TODO #149 = test local mode on every platform
+GitHub hosts, plus RHEL-family containers). Historical record; current info lives in
+[docs/platforms/README.md](../platforms/README.md) and [`platform-e2e.yml`](../../.github/workflows/platform-e2e.yml).
+
 Workflow `.github/workflows/platform-e2e.yml` (PR #202, main `1965b42a`). It runs on dispatch, weekly (Monday 02:17 UTC) and on PRs touching itself, `scripts/e2e-local.mjs` or `scripts/cf-vpc.sh`.
 
 Each job:
@@ -47,5 +53,5 @@ Not tested anywhere here: SELinux enforcing, firewalld and the systemd unit. Con
 
 ## Not covered yet
 
-- Hosted modes on other platforms: the Worker + Actions runner mode only runs on ubuntu; the Docker image is not yet built FROM ubi9. These are #149 items (3) / container target.
-- The #150 platform guides should only document what this workflow actually ran.
+- Hosted modes on other platforms: the Worker + Actions runner mode only runs on ubuntu; the Docker image is not yet built FROM ubi9. These are #149 items (3) / container target. [2026-12-12 note: still true; the `Dockerfile` is `FROM node:22-slim`.]
+- The #150 platform guides (TODO #150 = the per-OS setup guides in `docs/platforms/`) should only document what this workflow actually ran.

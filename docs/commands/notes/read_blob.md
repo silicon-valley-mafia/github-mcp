@@ -20,9 +20,10 @@ Reading a file by its git blob sha: an old version of a file (blob sha from a tr
 
 ## Limits and refusals
 
-- The FULL 40-character sha is required; an unknown sha answers `read_blob failed: GitHub API 404`.
-- Up to 100 MB; big slices come back as `read_calls` like [`read_file_any_size`](read_file_any_size.md).
-- `name_hint` only sets the reported MIME type.
+- The FULL 40-character sha is required (`blob_sha must be a full 40-character sha (hexadecimal: 0-9, a-f)`). An unknown sha: `blob <sha> not found in your-name/your-repo (a blob sha is a file's git_blob_sha from list_files or a tree, not a commit sha)`; a missing repository is named as such.
+- Up to 100 MB. A slice over `max_inline_bytes` (default 30000, max 200000) carries no content: a `content_note` plus `read_calls` (the exact follow-up calls), like [`read_file_any_size`](read_file_any_size.md).
+- `as`: `auto` (default: text if UTF-8, else `content_base64`), `text`, `base64`, `none` (facts only). No `lines`, `link` or `image` here.
+- `name_hint` only sets the reported MIME type (else `mime` is null).
 
 ## Related
 

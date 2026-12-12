@@ -14,14 +14,17 @@ Joining part files already in the repository (`x.zip.001`, `x.zip.002`, ...) int
 
 ```json
 { "written": true, "commit": "<new sha>", "target": "dist/app.zip", "bytes": 41943040, "sha256": "...", "git_blob_sha": "...",
-  "parts": 2, "parts_deleted": true, "attempts": 1 }
+  "parts": [ { "path": "dist/app.zip.001", "bytes": 20971520, "blob_sha": "..." }, { "path": "dist/app.zip.002", "bytes": 20971520, "blob_sha": "..." } ],
+  "parts_deleted": true, "attempts": 1 }
 ```
 
 ## Limits and refusals
 
-- 1 to 1000 parts; result up to 100 MB.
-- `expected_sha256` mismatch -> nothing written.
-- An existing target is refused unless `overwrite: true`; the target can't be one of the parts unless `delete_parts`.
+- 1 to 1000 parts, joined in the order given; the result is at most 100 MB.
+- All parts are read from `branch`. A missing part is refused (after two short re-reads, because GitHub can lag just after a write).
+- `expected_sha256` must be 64 hex characters; a mismatch -> nothing written.
+- An existing target is refused unless `overwrite: true`; the target can't be one of the parts unless `delete_parts: true`.
+- `delete_parts` makes the call destructive (needs that permission).
 
 ## Related
 

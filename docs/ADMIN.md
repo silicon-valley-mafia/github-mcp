@@ -1,17 +1,24 @@
 # Admin page guide
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+This file explains the admin web page (`/admin`) of the Worker (0.42.0): what each section shows, what each button
+does, and the JSON API behind it.
+
 The admin page is the owner's control panel for this server. It covers:
 - who may do what (connections);
 - other accounts' tokens;
 - which tools are listed;
 - runner settings;
-- a status panel with alerts and emergency controls.
+- named backups and restore from the private config repo;
+- a status panel with alerts and emergency controls;
+- a separate usage statistics page (`/admin/usage`).
 
 This guide covers every section and the common tasks. Setup details (secrets, variables) are in
 [OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
 
-Contents: [Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Status](#status) ·
-[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Tools listed directly](#tools-listed-directly) ·
+Contents: [Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Status](#status) · [Usage](#usage) ·
+[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Backups and restore](#backups-and-restore) · [Tools listed directly](#tools-listed-directly) ·
 [Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
 [Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
 [Limits and safety](#limits-and-safety) · [Problems](#problems)
@@ -37,6 +44,7 @@ Each ON run makes a new passcode and ends every open admin session.
 - 5 wrong logins lock the login for 15 minutes.
 - A session lasts 60 minutes. After that, log in again. The passcode stays the same while the page stays on.
 - **Log out** ends the session at once.
+- The page has two tabs: **Settings** (`/admin`) and **Usage statistics** (`/admin/usage`). One login covers both.
 - The page never shows a client key, a token, the runner address or a secret.
 
 ## Status
@@ -49,8 +57,8 @@ This is the first section. It only reads: it writes nothing to storage and never
 |---|---|---|
 | runner is sleeping / starting | No runner is up right now. | Nothing. The next MCP call (or `wake_runner`) starts one in about 60 s. |
 | a runner is registered but did not answer its status check | The registered runner is stuck or gone. | Click **Hand over runner now**, or wait: the next call notices and starts a new one. |
-| N write(s) went ahead without the cross-runner branch lock | The lock store could not be reached, so a write ran unlocked. This is rare. | Check those writes in the audit log (`lock: "open"`). See TROUBLESHOOTING "branch lock". |
-| PROFILES=off | Connection permissions are **not** enforced. | Set the variable `PROFILES` back to on (or unset it), then run "Worker settings". |
+| N write(s) went ahead without the cross-runner branch lock | The lock store could not be reached, so a write ran unlocked. This is rare. | Check those writes in the audit log (`lock: "open"`). See [USAGE.md](USAGE.md), "One writer per branch". |
+| PROFILES=off | Connection permissions are **not** enforced. | Set the variable `PROFILES` back to on (or unset it), then run "ops: apply Worker settings". |
 | AUDIT=off | Tool calls are not logged. | If you did not mean this, set `AUDIT` back to on. |
 | ADMIN_MASTER_PASSWORD is not set | Login depends on the passcode alone. | Add the secret, then redeploy. |
 | extra token "x" expires … / expired | A friend's token runs out within 14 days, or already has. | Ask for a new token, then Remove the old one and Add the new one. |
@@ -75,7 +83,7 @@ This is the first section. It only reads: it writes nothing to storage and never
 
 **Refresh** reloads it.
 
-**Hand over runner now.** This starts a new runner (workflow `runner.yml`, `reason=handover`) in the *other*
+**Hand over runner now.** This starts a new runner (workflow "ops: runner (started by the Worker)", file `runner.yml`, `reason=handover`) in the *other*
 concurrency slot.
 - The new runner registers in about 60 s. The old one finishes the calls it is running and then stops.
 - Use it when:
@@ -86,8 +94,9 @@ concurrency slot.
 - Each hand-over is logged in Recent admin events.
 - It needs `MCP_GH_PAT` with **Actions: Read and write** on this repo. The token already needs that to wake the runner.
 
-**Self-check (live tests).** A table of the four live test workflows (end-to-end, write safety, tool matrix,
-protocol) with the time, commit and result of the latest run (linked to GitHub) and a **Run** button for each.
+**Self-check (live tests).** A table of the four live test workflows ("dev: test - end-to-end" `e2e.yml`,
+"dev: test - write safety" `e2e-safety.yml`, "dev: test - tool matrix" `e2e-tools.yml`, "dev: test - protocol"
+`e2e-protocol.yml`) with the time, commit and result of the latest run (linked to GitHub) and a **Run** button for each.
 - Run them after a change, as a health check. They use the throwaway repo `mcp-tool-sandbox`, never your projects.
 - At most one start per test per 10 minutes; each start is logged in Recent admin events.
 - Results load once when the page opens; **Refresh results** loads them again (a run takes a few minutes).
@@ -106,7 +115,7 @@ when an agent misbehaves and you are not sure which key it uses.
 **Own page since Worker 0.35.0:** `/admin/usage` (tab **Usage statistics** at the top of the admin page; same login,
 so a logged-in browser goes straight in). Opening it loads the last 7 days once; the settings page no longer shows usage.
 
-How much the server is used, and by what (Worker 0.28.0 / runner 0.54.0, #160). The numbers come from the daily
+How much the server is used, and by what (Worker 0.28.0 / runner 0.54.0, TODO #160 "usage statistics"). The numbers come from the daily
 rollup files the runner writes next to the audit log (`github-mcp-usage/<yyyy-mm>/<day>.json`, see USAGE_ROLLUP /
 USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
 
@@ -125,8 +134,6 @@ page leaves them out unless **include test calls** is ticked; the status line sa
 GitHub requests still count in "GitHub requests by token source" (they did use the quota). The header is only a label:
 the call is checked and run like any other.
 
-What you see:
-
 What you see (a dashboard since 2026-12-09; before that it was text bars and long tables):
 
 | part | meaning |
@@ -137,7 +144,7 @@ What you see (a dashboard since 2026-12-09; before that it was text bars and lon
 | Busiest tools / repositories | top 8 as bars; red part = failed calls; for repositories the dark part = writes |
 | How close each token came to its hourly limit | per token the fewest GitHub calls it had left in any hour: green over 50%, yellow 20-50%, red under 20%. At 0 the server switches to the other token |
 | Which token paid for the GitHub requests | one split bar: your token (main), reserve app, extra tokens. "via official server" = one call to the hosted official server (its inner requests are not visible); "via git" / "via gh" = one git network command / one gh_run |
-| What went wrong | each failure kind with its meaning and where it happened most: not found, wrong arguments, refused by a rule, branch moved, out of GitHub calls, other, not recorded (errors from before kinds were recorded, #178) |
+| What went wrong | each failure kind with its meaning and where it happened most: not found, wrong arguments, refused by a rule, branch moved, out of GitHub calls, other, not recorded (errors from before kinds were recorded; TODO #178 "record error kinds") |
 | Connections | which agent (connection label + id) made the calls; `self-test` = the e2e test workflows (only with **include test calls**) |
 | Slowest single calls | the 5 slowest, in words |
 | All numbers (tables) | folded at the bottom: the full per-tool / per-connection / per-token tables, as before |
@@ -303,7 +310,7 @@ can now do, and the save happens only after **Yes, save anyway** (**Cancel** kee
   including main);
 - API rules emptied (raw REST / GraphQL no longer limited).
 
-**Every Save shows its result** next to the Save button (Worker 0.26.1, #158): `saved at HH:MM:SS UTC` (with the stored
+**Every Save shows its result** next to the Save button (Worker 0.26.1, TODO #158 "show save result"): `saved at HH:MM:SS UTC` (with the stored
 workflow-file setting), or `Not saved: <reason>`. `your admin login ended` means the page session ran out (or the page
 was switched off): log in again and redo the change. If the line stays empty, the save did not happen.
 Since Worker 0.26.2 the line shows `saving…` at once; a request with no answer is stopped after 25 s
@@ -354,7 +361,7 @@ joint project).
 
 More: [USAGE.md → Extra GitHub tokens](USAGE.md).
 
-### Token rules per repository (Worker 0.26.0 / runner 0.51.0, #156)
+### Token rules per repository (Worker 0.26.0 / runner 0.51.0, TODO #156 "token per repository")
 
 Optional, server-wide: for chosen repositories, which token their calls should use. One rule per line; the first
 matching line wins; repositories without a rule keep the normal choice.
@@ -362,7 +369,7 @@ matching line wins; repositories without a rule keep the normal choice.
 | Line | Meaning |
 |---|---|
 | `owner/repo = main` | prefer your own token (PAT) for this repository |
-| `owner/* = reserve` | prefer the reserve GitHub App (svm-mcp-reserve) for every repository of `owner`; commits show the app as author |
+| `owner/* = reserve` | prefer the reserve GitHub App (for example `my-mcp-reserve`) for every repository of `owner`; commits show the app as author |
 | `friend/game = friend` | prefer the extra token named `friend` |
 | `friend/game = friend only` | **only** that token: a call it cannot do (no access, no push permission, out of calls, not allowed for the connection) is refused with `REPO_TOKEN_RULE`, nothing is sent |
 
@@ -378,7 +385,7 @@ matching line wins; repositories without a rule keep the normal choice.
   `repo`. The runner picks up a change within about a minute (no restart). `server_info.tokens.repo_rules` shows the
   rules in force; `server_info.tokens.rules` counts uses and fallbacks.
 
-### Internal actions (#157)
+### Internal actions (TODO #157 "token for the server's own calls")
 
 GitHub calls the server makes for itself, not for a tool result:
 
@@ -387,11 +394,11 @@ GitHub calls the server makes for itself, not for a tool result:
 | `audit` | writing the audit log to `AUDIT_LOG_REPO` (not used when the secret `AUDIT_LOG_TOKEN` is set) |
 | `labels` | repository look-ups for the confidentiality labels on results |
 | `guards` | read-only safety checks before writes (the workflow-file guard for merges and ref moves) |
-| `polling` | `wait_for_checks` polls (#164; many small reads). **Default reserve.** A soft area: a repository rule or an extra token for the repository still comes first |
-| `logs` | #172 (b): copying finished runner job logs to `LOG_KEEP_REPO` (see OWNER-SETUP). **Default reserve** |
+| `polling` | `wait_for_checks` polls (TODO #164 "wait_for_checks tool"; many small reads). **Default reserve.** A soft area: a repository rule or an extra token for the repository still comes first |
+| `logs` | TODO #172 (b) "keep runner logs": copying finished runner job logs to `LOG_KEEP_REPO` (see OWNER-SETUP). **Default reserve** |
 
-Each area: **auto** (default for audit / labels / guards: your token until it runs low, then the reserve), **reserve** (the svm-mcp-reserve
-GitHub App: saves your own 5,000 calls/hour, which every app you authorized shares) or **user** (always your token).
+Each area: **auto** (default for audit / labels / guards: your token until it runs low, then the reserve), **reserve** (the reserve
+GitHub App, e.g. `my-mcp-reserve`: saves your own 5,000 calls/hour, which every app you authorized shares) or **user** (always your token).
 A choice that cannot run now (reserve switched off, out of calls, or not allowed for the calling connection) falls back
 to auto. `labels` and `guards` keep the calling connection's token limits; `audit` does not (the log is the server's
 own business). Stored with the extra tokens (no repository variable, so no workflow-file change was needed); the
@@ -424,6 +431,34 @@ organisation), **installation** id, **repositories** (`all` or `selected`, and h
 - Your own owners (the `ALLOWED_OWNERS` variable as you set it) never use the App, even if you install it on your
   own account.
 - Approve / Revoke start a profiles snapshot: the private config repo gets `profiles/connect.json`.
+
+## Backups and restore
+
+Every save on the page is already copied to the private config repo by "ops: profiles snapshot" (see
+*Earlier versions* under [Connections](#connections)): `profiles/profiles.json` (connections + presets),
+`settings.json`, `tokens.json` (token page choices, never a token) and `connect.json` (connect-App approvals). Its git
+history keeps every version. The **Backups (private config repo)** section adds **named saves** and **restore**. Each
+button starts the workflow "ops: profiles backups" (`profiles-backups.yml`), because only GitHub knows the config
+repo. A job takes about a minute; the page re-reads the list every 20 s for 2 minutes.
+
+- **Save the current state as** `<name>` + **Save**: writes `profiles/saves/<name>/` in the config repo. Names: 1-40
+  of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. At most 50 named saves. Saving under an existing name asks
+  before it replaces it.
+- **Refresh list**: re-reads the named saves and the last 30 snapshot commits from the config repo.
+- The table lists **latest snapshot** (the current copy in `profiles/`), every named save (time, number of
+  connections, **Delete**) and recent snapshot **versions** (commit, time, message). Each row has **Restore**.
+- **Restore these parts**: tick any of *connections + presets*, *settings*, *token page*, *connect-App approvals*
+  (all ticked by default), then **Restore** on a row. It asks first.
+  - connections: each connection in the backup replaces the live one and gets an undo entry ("before restore") in
+    *Earlier versions*; connections not in the backup stay as they are. Presets are replaced.
+  - settings: applied at once **and** written to the repo variables, so the next "ops: apply Worker settings" run
+    does not undo them.
+  - token page: default preference, internal actions, repository rules and per-token preference. Tokens are never in
+    a backup: a token that is not on the page now is reported; add it again, then restore once more.
+  - connect-App approvals: the list is replaced.
+- **Delete** removes a named save (it stays in the config repo's git history).
+- The line under the table shows the running job and the last result (`PROBLEM - ...` if something failed).
+- Needs `GH_REPO` and `MCP_GH_PAT` (Actions write), like the hand-over.
 
 ## Tools listed directly
 
@@ -478,6 +513,7 @@ settings, timer, login mode, hand-overs, emergency stop / resume. The list start
 | Apply a changed runner setting now | Save it in Runner settings, then **Hand over runner now**. |
 | Give a connection temporary access | Set **expires** on its row. The Status panel warns 7 days before. |
 | Done for today | **Log out**. For safety, also run "admin: turn admin page OFF" or set the auto-off timer. |
+| Go back to an older full state | Backups → tick the parts → **Restore** on a named save or a snapshot version (see [Backups and restore](#backups-and-restore)). |
 | Undo a bad permission change | 1. Open the row → **Earlier versions** → **Load** the one before the change. 2. Check the fields, then **Save**. Click **Show all** for older ones (up to 500 kept). Older still: open the private config repo → `profiles/` history (snapshot commits) and copy the old values back on the page (or into `PROFILES_CONFIG`). |
 
 ## For an AI agent (API)
@@ -487,7 +523,7 @@ cookie. Every POST also needs the header `x-admin: 1` and `content-type: applica
 
 An agent normally does **not** use these endpoints, because it has no session. Agents change the same things through
 GitHub instead:
-- repo variables plus the workflow "Worker settings";
+- repo variables plus the workflow "ops: apply Worker settings";
 - the secret `PROFILES_CONFIG` plus a deploy;
 - for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`. The live slot is in
   `server_info` → `lifecycle.slot` (`default` or `h`); use the other one (`h`, or `""` for default). A runner the
@@ -506,10 +542,16 @@ GitHub instead:
 | `POST /admin/api/handover` | `{confirm:"handover"}` |
 | `GET/POST /admin/api/tokens` | list (with `repo_rules` and the internal-actions choice) · `{action:"add"/"remove"/"prefer"/"default"/"rules"/"internal", …}` |
 | `GET/POST /admin/api/backups` | named saves + recent snapshot versions + last result · `{action:"save", name, overwrite?}` / `{action:"delete", name}` / `{action:"restore", from:"latest"\|"save:<name>"\|"commit:<sha>", parts:["profiles","settings","tokens","connect"]}` / `{action:"refresh"}` — each starts `profiles-backups.yml` |
+| `GET/POST /admin/api/connect` | connect-App installations (`installations`, `gone`) · `{action:"approve"/"revoke", id}` |
+| `GET /admin/api/usage` | usage numbers: `?days=N` (1-400), `?days=all` or `?from=…&to=…` (see [Usage](#usage)) |
 | `POST /admin/api/listed` | `{value: ""}` (default) · `{value: "none"}` · `{value: "a,b"}` |
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
+
+Other routes: `GET /admin` and `GET /admin/usage` (the two pages), `POST /admin/login` `{passcode, password}` and
+`POST /admin/logout`. `POST /admin/control` is not for the browser: the admin ON/OFF, snapshot, backups and
+"ops: apply Worker settings" workflows call it with the runner key.
 
 ## Limits and safety
 

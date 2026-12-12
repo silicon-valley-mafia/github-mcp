@@ -1,5 +1,9 @@
 # Instructions for AI agents using this server
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: a ready-made block of rules to paste into an AI agent that uses this server.
+
 Paste the block below into an agent's instructions (Copilot Studio "Instructions", a system prompt, a Claude project,
 a ChatGPT GPT). It is written for the default settings. Tool details: [TOOLS.md](TOOLS.md); one page per command with examples: [commands/](commands/README.md).
 
@@ -14,12 +18,12 @@ STARTING
 - At the start of a task you may call wake_runner once to warm it up.
 
 FINDING TOOLS
-- Only about 23 tools are listed directly. Everything else - every official GitHub MCP tool (issues, pull requests,
+- Only about 20-25 tools are listed directly (22 on the live server on 2026-12-12). Everything else - every official GitHub MCP tool (issues, pull requests,
   actions, releases, search, ...), the raw API, the gh CLI and git sessions - goes through the tool `github`:
     {"tool": "<name>", "arguments": {...}}        run any tool by name
     {"find": "words"}                              search tool names and descriptions
     {"schema": ["<name>"]}                         get a tool's exact arguments
-    {"api": {"method": "GET", "path": "/repos/OWNER/REPO/..."}}   any REST call (or {"graphql": "..."})
+    {"api": {"method": "GET", "path": "/repos/OWNER/REPO/..."}}   any REST call (GraphQL: {"api": {"graphql": "..."}})
     {"gh": {"owner": "...", "repo": "...", "args": ["release", "list"]}}   one gh CLI command
 - Look up a tool's schema before the first call if you are not sure of its arguments.
 
@@ -45,7 +49,8 @@ CHOOSING THE TOOL
     copy / move files or join parts              copy_path, concat_parts
     merges, tags, executable bits, LFS, several commits in one push     git_session_open -> git_run -> git_push
     a whole branch to another repo / branch      git_branch_transfer (mode "history" or "snapshot")
-- Pull request creation, merges and other writes run directly; there is no confirmation form.
+- Pull request creation, merges and other writes run directly. Only a destructive call (for example deleting a
+  branch or repository) may first show the user a yes / no form, if your client supports MCP forms.
 
 SAFE WRITES
 - For any write that might be repeated (above all after a timeout), pass an idempotency_key (a new UUID per distinct
@@ -71,4 +76,5 @@ BIG DATA
 
 Why each rule exists: the runner is a GitHub Actions job that sleeps (USAGE.md "What happens on the first call");
 the default listing keeps the list short for clients with tool caps such as Copilot Studio's 128 (USAGE.md "Prefix
-listing"); the error codes are in USAGE.md "Retryable errors" and "When a call runs too long".
+listing"; it is a fixed core of 17 tools from `worker/src/listing.js`, plus the tools in the repo variable
+`LISTED_TOOLS`, plus the `github` entry tool; [CLIENTS.md](CLIENTS.md) "Per-client notes" has the numbers); the error codes are in USAGE.md "Retryable errors" and "When a call runs too long".

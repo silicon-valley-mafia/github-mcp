@@ -1,4 +1,9 @@
-# Connecting AI tools (TODO-6 #104)
+# Connecting AI tools
+
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: which chat apps, assistants and editors can use this server, and how to connect each one.
+(It was written for backlog item TODO-6 #104, the client guide.)
 
 Which chat apps, assistants and editors can use this server, and how. **Checked 2026-12-03 from each vendor's public
 pages; these products change often.** A row marked "not tried live" has not yet been connected end to end by us.
@@ -68,8 +73,9 @@ is read-only until you raise it on the admin page.
 - **ChatGPT (web):** chatgpt.com/plugins → **Add** → **Create custom MCP server** → address, authentication **OAuth**
   → save → sign in → approve. Which plans may add custom servers changes often (see the table).
   Deep research and company knowledge use only two tools, `search` and `fetch` (GitHub search over the allowed
-  owners + the full text of one repository / issue / pull request / file). They are not listed by default: add
-  them to LISTED_TOOLS (admin page → Tools listed directly, or the repo variable), e.g.
+  owners + the full text of one repository / issue / pull request / file). They are not in the code's default list:
+  add them to LISTED_TOOLS (admin page → Tools listed directly, or the repo variable; the live value on 2026-12-12
+  already includes them), e.g.
   `delete_repository,update_repository,issue_dependencies,sub_issues,actions_cleanup,read_file_padded,search,fetch`.
 - **Grok (grok.com):** grok.com/connectors → **New Connector** → **Custom** → address → sign in → approve.
 - **Gemini app:** gemini.google.com → Settings → **Connected Apps** → **Custom apps** → address (DCR) → sign in →
@@ -84,8 +90,11 @@ reachable. Then decide on the admin page what that app may do.
 - **Browser-based clients** (a page that calls `/mcp` from JavaScript, e.g. a browser MCP inspector): the Worker refuses a
   request whose `Origin` is not its own. Add the page's origin to the variable `MCP_ALLOWED_ORIGINS`. App connectors that
   call from their own servers (Copilot Studio, Le Chat, Claude, ChatGPT, Grok) send no Origin and need nothing.
-- **Tool limits**: Copilot Studio takes at most 128 tools per agent. The default listing (`TOOL_LISTING=prefix`) shows
-  22 tools, including the `github` entry tool that reaches all the others, so it fits everywhere. In local mode the full official set is listed;
+- **Tool limits**: Copilot Studio takes at most 128 tools per agent. The default listing (`TOOL_LISTING=prefix`) is
+  built from three parts (`worker/src/listing.js`): a fixed core of 17 tools (`PREFIX_CORE`), the extra tools named in
+  the repo variable `LISTED_TOOLS`, and the `github` entry tool that reaches all the others. With the live
+  `LISTED_TOOLS` of 2026-12-12 (4 extras: `actions_cleanup,read_file_padded,search,fetch`) that is 22 tools for a
+  connection that may see them all; unset, `LISTED_TOOLS` adds 6 default extras (24 tools). It fits everywhere. In local mode the full official set is listed;
   narrow it with `REMOTE_TOOLSETS` if a client complains.
 - **Timeouts**: the first call after a quiet period wakes the runner (about 1 minute). Clients with a short tool timeout
   may report a failure once; repeat the call, or call `wake_runner` first.

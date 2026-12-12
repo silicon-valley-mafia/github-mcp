@@ -57,10 +57,12 @@ Copying, moving or renaming files without sending their bytes: inside one reposi
 ## Limits and refusals
 
 - Files only (no folders); up to 100 items per call.
-- An existing destination is refused unless `overwrite: true`.
-- `delete_source` only inside one repository and one branch (refused with a `source_branch` other than `branch`), and makes the call destructive.
+- An existing destination is refused unless `overwrite: true`. A folder at the destination is always refused (it would replace the whole folder).
+- Refused: the same destination twice, `from` equal to `to` (same repository and branch), a source that is not a file, a symbolic link.
+- `delete_source` only inside one repository and one branch (refused with `source_owner` / `source_repo` or a `source_branch` other than `branch`), and makes the call destructive.
 - With a different `source_branch`, `from` and `to` may be the same path (bring a file over from another branch).
-- `expected_head_sha`: refuses if the branch moved; otherwise retries (3 tries).
+- `expected_head_sha`: refuses if the branch moved; otherwise it retries when someone pushed meanwhile (3 tries).
+- Cross-repository: `source_branch` defaults to the source repository's default branch; each file is at most 100 MB.
 
 ## Related
 

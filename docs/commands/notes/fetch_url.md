@@ -34,8 +34,11 @@ A long download first answers `"status": "running"` with `bytes_so_far`: call ag
 ## Limits and refusals
 
 - https only, on every redirect (at most 5); local / private addresses are refused.
-- At most `max_bytes` (default 1,000,000,000, max 2,000,000,000); at most 99 parts; 3 downloads at a time.
-- Existing target files are refused unless `overwrite: true`; `expected_sha256` mismatch saves nothing.
+- At most `max_bytes` (default 1,000,000,000, max 2,000,000,000); at most 99 parts; `part_bytes` 1,000,000 to 99,000,000; `split_over` at most 100,000,000.
+- 3 downloads running at a time and 20 jobs kept on the server; one download may take at most 30 minutes.
+- `wait_s` default 50, max 80. `max_inline_bytes` (send) default 30,000, max 200,000.
+- Give `url` (new download) or `download_id` (follow-up), not both. An unknown or expired `download_id` is refused.
+- Existing target files are refused unless `overwrite: true`; `expected_sha256` (64 hex characters) mismatch saves nothing. A failed job answers `status: "failed"` with `error` (and `partly_saved` if some parts were committed).
 - One commit per part (memory stays at one part); `.parts.sha256` comes with the last part.
 - `mode: "send"` writes nothing (it is a read for permissions) and refuses `owner` / `repo` / `branch` / `path`.
 - Jobs and their bytes stay on the server for 60 minutes and end when the server stops - a saved file is then read

@@ -1,5 +1,10 @@
 # GitHub token (`MCP_GH_PAT`) permissions
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+**What this file is for:** which GitHub permissions the server token needs (sections A, B and the recommended set),
+and the per-connection rules the Worker adds on top (levels, workflow writes, audit log).
+
 Fine-grained personal access token (GitHub -> Settings -> Developer settings -> Personal access tokens ->
 Fine-grained tokens). Resource owner: you (or your organization). Repository access: All repositories (simplest), or
 Selected repositories that include **this repository** and every repository your agents use.
@@ -56,9 +61,13 @@ editing workflow files).
 - **Issues: Read and write** for `issue_dependencies` and `sub_issues`.
 - **Contents: Read and write** for `read_blob`, `grep_repo`, `patch_text`, `delete_branch`, `update_ref`.
 - **Workflows: Read and write** only if `update_ref` moves a branch to commits that change `.github/workflows/`.
-- `ALLOWED_OWNERS` still limits every extra tool. Per-caller, per-tool permission profiles are TODO #76.
+- `ALLOWED_OWNERS` still limits every extra tool. Per-connection, per-tool permissions are built: see the next section.
+- A reserve GitHub App or extra tokens (OWNER-SETUP.md) need the same permissions on the repositories they serve.
 
 ## Per-connection permissions (Worker 0.4.0) — TODO #76 Part B, now built
+
+(Work item #76 = per-connection permissions. Built in Worker 0.4.0 and live today; the heading keeps its old wording
+because other pages link to it.)
 
 The token above is what the **server** may do. On top of it, each client key (connection) gets its own limits,
 enforced in the Worker **before** anything reaches the runner:
@@ -94,20 +103,25 @@ enforced in the Worker **before** anything reaches the runner:
   Local mode always refuses workflow writes.
 - `tools/list` only shows a connection the tools it may call, with `readOnlyHint` / `destructiveHint` annotations
   (ChatGPT treats tools without `readOnlyHint` as writes).
-- Set them on the admin page or with the secret `PROFILES_CONFIG` — see `docs/OWNER-SETUP.md` sections 4–5.
-- Emergency off switch: repository variable `PROFILES=off`, then redeploy.
+- Set them on the admin page or with the secret `PROFILES_CONFIG` — see [OWNER-SETUP.md](OWNER-SETUP.md) sections 4–5.
+- Emergency off switch: repository variable `PROFILES=off`, then run **"ops: apply Worker settings"** (or redeploy).
 
 ## Audit log (runner 0.6.0)
 
 With the secret `AUDIT_LOG_REPO` set, every tool call (allowed or refused) becomes one JSON line in that private
 repo: time, connection id, tool, effect, decision, code, repo, branch, first path, outcome, duration — **never argument
-values or file contents**. Needs **Contents: Read and write** on that repo for `MCP_GH_PAT`, and its owner in
-`ALLOWED_OWNERS`. Refusals that happen while the runner sleeps are sent with the next call (best effort).
+values or file contents**. Needs **Contents: Read and write** on that repo for `MCP_GH_PAT` (or for the secret
+`AUDIT_LOG_TOKEN` when the repo belongs to another account). The repo does not have to be in `ALLOWED_OWNERS`: its
+name comes only from the owner's secret. Setup:
+[OWNER-SETUP.md](OWNER-SETUP.md) section 2. Refusals that happen while the runner sleeps are sent with the next call (best effort).
 
 Failed calls also carry `err`, one word saying why (refused, not_found, no_match, bad_args, rate_limit, no_access, ...).
-Only when no word fits (`err: "other"`) the line also keeps `msg`: the first 120 characters of the error text after
-cleaning - anything in quotes becomes `…`, secret-shaped strings become `[secret]`, long ids / SHAs / signatures become
-`[id]`, tags are dropped. `msg` goes to this private log only; the caller's reply is unchanged (runner 0.58.0).
+For three kinds the line also keeps `msg`: `other` (no word fits; runner 0.58.0), `refused` (2026-12-10) and
+`bad_args` (runner 0.59.0, 2026-12-12), so the Usage page can say which command or argument agents keep getting
+wrong. `msg` is the first 120 characters of the error text after cleaning - anything in quotes becomes `…`,
+secret-shaped strings become `[secret]`, long ids / SHAs / signatures become `[id]`, tags are dropped. Never for
+`no_match` / ambiguous errors (they can quote file lines). `msg` goes to this private log only; the caller's reply is
+unchanged.
 
 A call that carries W3C trace context - `params._meta.traceparent` (MCP 2026-07-28) or the `traceparent` HTTP header,
 `00-<32 hex trace id>-<16 hex span id>-<flags>` - gets `trace: "<32 hex trace id>"` on its audit line (allowed and

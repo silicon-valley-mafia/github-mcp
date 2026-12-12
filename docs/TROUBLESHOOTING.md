@@ -1,5 +1,8 @@
 # Troubleshooting
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: a symptom -> cause -> fix list for the hosted server (Worker + Actions runner) and local mode.
 Find the symptom, check the cause, apply the fix. First check is always the health page:
 `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/health` (no key needed) shows `runner`: `up` /
 `starting` / `sleeping`. With your key (header `Authorization`, value `Bearer` + space + key) it also shows which
@@ -13,7 +16,7 @@ secrets are set (true / false only), the layout and the cached tool count.
 | HTTP **403** `Forbidden: this Origin is not allowed` | a browser-based client sends an `Origin` header | Add that origin to the variable `MCP_ALLOWED_ORIGINS`, run **"ops: apply Worker settings"**. |
 | HTTP **405** | a GET to `/mcp` | MCP uses POST; set the client's transport to "Streamable HTTP". |
 | HTTP 400 with code `-32022` / `-32020` | protocol version not supported / headers don't match the body (modern clients) | See [PROTOCOL.md](PROTOCOL.md); update the client. |
-| The client lists only ~23 tools | default `prefix` listing | Intended: everything else goes through `github` {tool, arguments}. Other modes: USAGE.md "Prefix listing" / "Compact tool listing". |
+| The client lists only about 22 tools | default `prefix` listing: the 17 core tools in `worker/src/listing.js`, the `github` dispatcher, and the extras named in the variable `LISTED_TOOLS` (4 on 2026-12-12, so 22; with `LISTED_TOOLS` unset the 6 default extras give 24) | Intended: everything else goes through `github` {tool, arguments}. Other modes: [USAGE.md](USAGE.md) "Prefix listing" / "Compact tool listing". |
 | A new tool is missing in the client | the client cached the old list | Start a new chat / reconnect / republish the agent. Meanwhile call it through `github` {tool: "<name>", arguments}. |
 | Copilot Studio refuses the server (too many tools) | Copilot Studio caps a server at 128 tools | Keep the default `prefix` listing (setting `TOOL_LISTING`). |
 
@@ -41,8 +44,10 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | Symptom | Cause | Fix |
 |---|---|---|
 | `RUNNER_STARTING` | the runner was asleep | Normal. Call `wake_runner` or wait ~60 s, repeat the same call. |
-| `RUNNER_BUSY` | more than 200 calls in flight at the same moment: the runner's Cloudflare quick tunnel refuses the rest at the edge (documented hard limit; seen live with 300 parallel upload pieces) | Nothing happened. Repeat after a few seconds and send fewer calls in parallel (up to ~100 at once is safe). A named Cloudflare Tunnel (needs a Cloudflare account token) would lift the limit. |
-| `REQUEST_TOO_LARGE` (or HTTP 413) | the call is bigger than `MCP_MAX_BODY_MB` (default 2 MB), checked by the Worker before reading it | Nothing happened. Send the content in pieces with `upload_chunk`, then `write_binary` / `commit_files` with the `upload_id`. Owner can raise the limit (admin page → Runner settings, or variable + workflow "Worker settings"); on the free plan above ~4 MB the Worker may run out of CPU (Cloudflare error 1102). |
+| `RUNNER_BUSY (retryable): too many calls in flight at once` | more than 200 calls in flight at the same moment: the runner's Cloudflare tunnel refuses the rest at the edge with a bare 429 (hard limit of a Quick Tunnel; seen live on 2026-12-02 with 300 parallel upload pieces) | Nothing happened. Repeat after a few seconds and send fewer calls in parallel (up to ~100 at once is safe). The tunnel type is the variable `RUNNER_TUNNEL` ([OWNER-SETUP.md](OWNER-SETUP.md#runner-tunnel-quick-tunnel-or-named-tunnel-optional-104) "Runner tunnel"). |
+| `RUNNER_BUSY (retryable): <tool> did not get through to the runner` | a short network problem between Worker and runner on a **read**; the runner is up | Nothing was changed. Repeat the same call. |
+| `OUTCOME_UNKNOWN (verify before retrying): <tool> did not get a reply from the runner` | the same network problem on a **write**: it may or may not have landed | Read the current state first; retry with the same `idempotency_key`, or `expected_head_sha` / `expected_blob_sha`. |
+| `REQUEST_TOO_LARGE` (or HTTP 413) | the call is bigger than `MCP_MAX_BODY_MB` (default 2 MB), checked by the Worker before reading it | Nothing happened. Send the content in pieces with `upload_chunk`, then `write_binary` / `commit_files` with the `upload_id`. Owner can raise the limit (admin page → Runner settings, or variable + workflow **"ops: apply Worker settings"**); on the free plan above ~4 MB the Worker may run out of CPU (Cloudflare error 1102). |
 | Cloudflare error 1102 "Worker exceeded resource limits" | one call needed more than 10 ms of Worker CPU (free plan) | Usually a big call: lower `MCP_MAX_BODY_MB` back to 2, or send smaller pieces. |
 | `RUNNER_STARTING` again and again for more than 3 minutes | the runner job fails to start | Actions → **"ops: runner (started by the Worker)"**: open the newest run and read the failed step. Common: `MCP_GH_PAT` expired or without **Actions: Read and write** on this repo; a download failed (re-run). |
 | `Could not start the runner: error: GH_REPO is not set` | the Worker was not deployed by the workflow | Run **"ops: test + deploy Worker"**. |
@@ -65,7 +70,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | `branch x not found in owner/repo; nothing written (...)` or `repository owner/repo not found (or the token cannot see it); nothing written` | a write tool (`commit_files`, `append_text`, `patch_text`, `write_binary`, `update_ref`, `delete_branch`, ...) was given a misspelt branch or repository (before 2026-12-09 this was a bare `GitHub API 404: Not Found`) | Check the name with `list_branches`; create a new branch with `update_ref` + `create_if_missing`. A repository the token can't see looks the same as a missing one. Since 2026-12-09 every own tool (reads too: `repo_overview`, `grep_repo`, `download_folder`, `wait_for_checks`, ...) names a missing repository or `ref` instead of GitHub's bare `404: Not Found`. |
 | `issue #N not found in owner/repo` or `GitHub has no sub-issues / dependencies for issue #N ...` | `sub_issues` / `issue_dependencies` got a wrong issue number (the parent, or the `sub_issue_number` / `blocking_issue_number`), or the repository doesn't offer that feature | Check the number with `issue_read`; links across repositories need `sub_owner`/`sub_repo` or `blocking_owner`/`blocking_repo`. |
 | `unknown tool "x"; did you mean a, b? (github {find: "words"} searches every tool)` | a misspelt tool name (the suggestions are the closest real names) | Use one of the suggestions, or search with `github {find: "words"}`. |
-| `path is a folder, not a file; use list_files (or download_folder)` | `read_file_any_size` / `read_file_padded` was given a folder | List it with `list_files`, then read a file inside. |
+| `<path> is a folder, not a file; use list_files (or download_folder)` | `read_file_any_size` / `read_file_padded` was given a folder | List it with `list_files`, then read a file inside. |
 | GitHub `403 Resource not accessible by personal access token` | `MCP_GH_PAT` lacks that permission (or the feature needs a classic token, e.g. notifications) | Add the permission ([PERMISSIONS.md](PERMISSIONS.md)), update the secret, restart the runner. |
 | GitHub `403 API rate limit exceeded` | 5,000 calls per hour per **GitHub account**; every token of one account shares it | Wait for the reset time in the message. A second token of the same account does not help; one of another account (or a GitHub App) does. |
 | `TIMEOUT (retryable)` | a read took over ~110 s | Repeat, or ask for less (smaller slice, fewer pages, `fields`, `verbosity: "lean"`). |
@@ -86,6 +91,34 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | `git_push` rejected | the branch moved | `git_run ["fetch","origin","<branch>"]`, then rebase / merge, push again. |
 | `git_branch_transfer`: "never rewrites a branch" | the target branch has commits the source lacks | Pick another target branch, or `mode: "snapshot"` to add one commit on top. |
 | `git session "..." not found` | idle 15 minutes, closed, or the runner restarted | Open a new session; push before long pauses. |
+| `unknown argument(s) x; <tool> takes a, b, ...` | an argument name the tool does not have (misspelt, or from another tool). Unknown arguments are refused (variable `STRICT_ARGS`, default `all` = own and official tools) | Use one of the names listed in the message. Nothing was read or changed. |
+| `QUEUE_TIMEOUT (retryable): waited ... ms for another write to owner/repo#branch to finish` | another write to the same branch held its turn for longer than the wait (default 60 s); see [Branch lock](#branch-lock) | Nothing was read or changed. Wait a few seconds and repeat the same call. |
+| `QUEUE_TIMEOUT` / `QUEUE_FULL` from the runner | the runner's own write queue: a write to a busy branch waited `QUEUE_MAX_WAIT_MS` (60 s), or (only with `QUEUE=on`) more than `QUEUE_MAX_PENDING` (100) calls were already waiting | Repeat after a few seconds; send fewer writes to one branch at once. |
+| `IDEMPOTENCY_CONFLICT: ... was already used with different arguments` | the same `idempotency_key` was sent with other arguments or another tool | Use a new key for a different write. Nothing was changed. |
+| `IDEMPOTENCY_BUSY (retryable)` | too many keyed calls running at once | Wait a few seconds and repeat the same call. |
+| `IDEMPOTENCY_OUTCOME_UNKNOWN` / `IDEMPOTENCY_IN_FLIGHT_FAILED` | the first call with that key ended without a clear result (the change MAY have been made) / failed | Unknown: check the state, then retry with a NEW key if it is not there. Failed: repeat the call. |
+| `IDEMPOTENCY_KEY_INVALID` | the key is not 1-200 printable characters without spaces | Pick a shorter key without spaces. |
+| `TOKEN_CHOICE_REFUSED: ...` | the call asked for `token: "reserve"` but no reserve is set up / ready / allowed, or the call only works as the signed-in user | Use `token: "user"` or `"auto"`; `server_info` → `tokens` shows the reserve's state. |
+| `CANCELLED_BY_USER: the person did not allow ...` | a destructive call asked the person to confirm (modern clients with form elicitation) and they did not accept | Nothing was changed. Do not repeat it unless they ask again. The owner can switch the question off with the Worker variable `CONFIRM_DESTRUCTIVE=off`. |
+| `RESULT_TOO_LARGE` | a call run as an MCP task produced more than 1,500,000 characters, so the result was not kept | Repeat without tasks, or ask for less (smaller range / fewer items). |
+
+## Branch lock
+
+Writes to one branch run one at a time, in two layers:
+
+- **Runner lock** (`runner/queue.mjs`, variable `BRANCH_LOCK`, on unless `off`): inside ONE runner, a write that names
+  a branch waits for the previous write to that `owner/repo#branch`. `server_info` → `queue.branchLock` is `true`
+  when it is on (`queue.mode` is `branch_lock`, or `queue` with `QUEUE=on`).
+- **Cross-runner lock** (Worker, Durable Object `BranchLock`, binding `BRANCH_LOCKS`, one object per
+  `owner/repo#branch`): during a hand-over or in the split layout two runners serve calls at once, so the Worker takes
+  the branch's turn before it forwards the write. Reads never lock. A turn ends when the call ends, or by itself after
+  the forward timeout + 10 s. Off switch: Worker variable `WORKER_BRANCH_LOCK=off` (redeploy); the runner lock stays.
+  The health page with your key shows `configured.branch_lock`.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `QUEUE_TIMEOUT (retryable): waited 60000 ms for another write to owner/repo#branch to finish (place N in line)` | other writes to that branch took longer than `BRANCH_LOCK_WAIT_MS` (default 60 s) | Nothing was read or changed. Repeat the same call; send writes to one branch one after another. |
+| Admin page warning `N write(s) went ahead without the cross-runner branch lock since ...; see TROUBLESHOOTING "branch lock"` | the Worker could not reach the lock store (Durable Object error). The lock **fails open**: it coordinates writes, it is not a permission, so the write went ahead (the runner lock still applied). Every such pass is recorded: a console warning, `lock: "open"` on that call's audit line, and `branch_lock_open` {first_at, at, reason, count} on the health page (with key) | Rare and usually short. Check the writes marked `lock: "open"` in the audit log (two writes to one branch at the same moment could have raced; a `expected_head_sha` / `expected_blob_sha` guard would have refused the loser). If it keeps happening, look at the reason and the Cloudflare logs. |
 
 ## Deploying
 
@@ -100,7 +133,7 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 ## Still stuck
 
 Run the live checks in the Actions tab; each acts as a real client against your deployment and the run summary names
-the failing step:
+the failing step. They use the environment `custom-github-mcp`, so start them from `main`:
 
 - **"dev: test - protocol"**: connect, list, call (no writes).
 - **"dev: test - OAuth sign-in"**: the whole chat-app sign-in (needs `OAUTH=on`; no writes; its final

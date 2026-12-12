@@ -1,8 +1,12 @@
 # custom GitHub MCP
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: a short overview of the server, where to start reading, and a map of this repository.
+
 One MCP server for GitHub that any agent or platform can use (Copilot Studio, Claude, ChatGPT connectors, VS Code,
-scripts). It serves **every tool of GitHub's official MCP server** (all toolsets, writes run directly with no
-confirmation forms, plus the tools only GitHub's hosted server has) **and about 30 tools of its own** for what the
+scripts). It serves **every tool of GitHub's official MCP server** (all toolsets, writes run directly; only
+destructive calls from clients that support MCP forms get a yes / no question, see [PROTOCOL.md](docs/PROTOCOL.md); plus the tools only GitHub's hosted server has) **and 43 tools of its own** (count on 2026-12-12, runner 0.59.0; [TOOLS.md](docs/TOOLS.md) has the current list) for what the
 official one can't do: exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder
 downloads, real git (merges, tags, executable bits, LFS, moving branches between repos), the raw REST / GraphQL API
 and the `gh` CLI.
@@ -14,7 +18,8 @@ It costs nothing to run: the tools run on a **GitHub Actions job that starts onl
 any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key and the connection's permissions)
                                     | tools/call                     ^ registers itself
                                     v                                |
-                               GitHub Actions job "runner" (started on demand, Quick Tunnel)
+                               GitHub Actions job "runner" (started on demand; reached through a named
+                               Cloudflare Tunnel via Workers VPC, or a Quick Tunnel)
                                     official github-mcp-server + hosted-only tools + this repo's tools
 ```
 
@@ -73,5 +78,5 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | `worker/` | the Cloudflare Worker (front door: keys, permissions, wake-up, listing) and its tests |
 | `runner/` | the runner: `server.mjs` (entry), `aggregator.mjs` (official server + hosted bridge), one module per tool group, tests, live end-to-end suites (`e2e-*.mjs`) |
 | `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md`; `gen-commands-doc.mjs` writes `docs/commands/` (per-command reference) and `snapshot-official-tools.mjs` refreshes its official-tool snapshot |
-| `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, housekeeping |
+| `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, backups, housekeeping (full list: [DESIGN.md](docs/DESIGN.md#workflows)) |
 | `docs/` | everything above |

@@ -1,5 +1,10 @@
 # Bot commits and the "Verified" badge
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: why commits made by this server are unsigned by default, and how to ask for a signed
+("Verified") commit when you want one.
+
 GitHub signs a commit with its own key - and shows a green **Verified** badge - whenever a **GitHub App** creates it
 through the API without naming an author or committer (GitHub docs: *Signature verification for bots*). Before
 runner 0.57.0 every commit this server made with the reserve app (the `...[bot]` account) therefore looked verified,
@@ -7,7 +12,7 @@ which reads like a deliberate, checked signature even though nobody asked for on
 
 ## What happens now (runner 0.57.0+)
 
-Which token a write uses is decided per call, in the same order everywhere (0.57.1 made the official write tools follow it too): **a repository rule** (admin page -> Token rules per repository, e.g. `TDrive = reserve`) -> **an extra token** for that repository -> the normal choice (your token until it runs low, then the reserve app; or the call's own `token` argument). Only when that answer is the reserve app is the commit made unsigned by this server; your own token and extra tokens never produce a signed commit in the first place. Inside one write every GitHub request still picks its token freshly, so if the app runs out of calls half-way the rest of the write continues with your token - no error, no badge.
+Which token a write uses is decided per call, in the same order everywhere (0.57.1 made the official write tools follow it too): **a repository rule** (admin page -> Token rules per repository, e.g. `my-repo = reserve`) -> **an extra token** for that repository -> the normal choice (your token until it runs low, then the reserve app; or the call's own `token` argument). Only when that answer is the reserve app is the commit made unsigned by this server; your own token and extra tokens never produce a signed commit in the first place. Inside one write every GitHub request still picks its token freshly, so if the app runs out of calls half-way the rest of the write continues with your token - no error, no badge.
 
 | Commit made by | Default | With `signed: true` (or `BOT_COMMIT_SIGNING=on`) |
 |---|---|---|
@@ -23,7 +28,7 @@ Which token a write uses is decided per call, in the same order everywhere (0.57
   `"token": "reserve"` so the bot makes the commit - only the bot's commits can get GitHub's signature.
 - Whole server: repository variable / runner env `BOT_COMMIT_SIGNING=on` (old behaviour).
 
-Optional `GH_APP_SLUG` (e.g. `svm-mcp-reserve`) saves one lookup when the runner works out the bot's name.
+Optional `GH_APP_SLUG` (the App's URL name, e.g. `my-mcp-reserve`) saves one lookup when the runner works out the bot's name.
 
 `server_info.tokens.commit_signing` counts unsigned / signed-on-request commits and rerouted official writes. Replies
 of rerouted official writes carry `"unsigned_bot_commit": true`.

@@ -1,5 +1,10 @@
 # Hosting it yourself (HTTP mode)
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: running the server on your own machine or container over HTTP, without Cloudflare or GitHub
+Actions.
+
 Three ways to run this server:
 
 | Way | Runs on | Reached by | Sign-in | Guide |
@@ -89,7 +94,7 @@ Then the client address is `https://<your host>/mcp` with header `Authorization:
   ```
   Publish the port only to the proxy (`127.0.0.1:8080`), or pass variables with `--env-file` (mode 600) so they stay
   out of your shell history. `gh` is not in the image (`gh_run` reports it missing); add it in your own layer if needed.
-  The `container` workflow builds this image on every change and runs the smoke check below against it.
+  The workflow "dev: test - container image" (`container.yml`) builds this image on every change and runs the smoke check below against it.
 - **PaaS** (Render, Railway, Fly.io ...): start command `node runner/local.mjs`, variables in the dashboard,
   `MCP_HTTP_HOST=0.0.0.0`, `MCP_HTTP_PORT` = the port the platform gives (often `$PORT`). The platform's HTTPS is
   the front. Uploads and git sessions live on its disk until a restart.

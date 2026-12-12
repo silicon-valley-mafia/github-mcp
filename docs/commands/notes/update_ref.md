@@ -20,10 +20,12 @@ Created: `{ "created": true, "ref": "refs/tags/v1.0", "new_sha": "..." }`; no ch
 
 ## Limits and refusals
 
-- Fast-forward only unless `force: true` (destructive; the old commit stays reachable by its sha).
-- `expected_sha`: the ref must exist and be exactly there, else nothing moves.
-- A full 40-character sha is required.
-- Moving a ref onto commits that change `.github/workflows` needs the workflow-write setting.
+- `ref`: `heads/<branch>`, `tags/<tag>` (a leading `refs/` is accepted) or a plain branch name.
+- Fast-forward only unless `force: true` (destructive; the old commit stays reachable by its sha). Not a fast-forward: `moving refs/<ref> from <old> to <new> is not a fast-forward; pass force: true to rewrite history`.
+- A missing ref: `refs/<ref> does not exist (pass create_if_missing: true to create it)`. `expected_sha`: the ref must exist and be exactly there, else nothing moves (`refs/<ref> is at <sha>, not <expected>; nothing changed`); with `expected_sha`, `create_if_missing` is ignored.
+- A full 40-character sha is required. The all-zero sha is refused (it would delete the ref; use `delete_branch`).
+- Atomic: if someone else moves the ref in between, nothing changes and the error says where it is now.
+- Moving a ref onto a commit whose `.github/workflows/` files differ from the ref's (and the default branch's) is refused while workflow files are off limits for the connection (owner: admin page -> workflows).
 
 ## Related
 

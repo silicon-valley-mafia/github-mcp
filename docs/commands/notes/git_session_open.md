@@ -17,12 +17,13 @@ Work the file tools can't do: real merges / rebases / cherry-picks / reverts, an
   "next": "git_session_write (edit files) -> git_run [\"add\",\"-A\"] / [\"commit\",\"-m\",\"...\"] -> git_push -> git_session_close" }
 ```
 
-With `extra_sources` also `sources` (read-only remotes `src1`, ...) and how to fetch them.
+With `extra_sources` also `sources` (read-only remotes `src1`, ...) and `sources_note` (how to fetch them).
 
 ## Limits and refusals
 
-- At most 4 sessions at a time per runner, 2000 MB each; deleted after 15 idle minutes; lost when the runner stops or hands over.
-- History and file contents load on demand (partial clone); `depth` makes it shallower.
+- At most 8 sessions at a time per runner (`GIT_MAX_SESSIONS`; `git_branch_transfer` uses a slot while it runs), 2000 MB each (`GIT_SESSION_MAX_MB`; a bigger session is deleted); deleted after 15 idle minutes (`GIT_SESSION_IDLE_MS`); lost when the runner stops or hands over. At the limit the error lists the open sessions and when they expire.
+- The owner (and every `extra_sources` owner) must be allowed. `extra_sources`: at most 5, no repeats. A missing repository is refused (`not found (or the token cannot see it)`).
+- History and file contents load on demand (partial clone); `depth` (1 to 100000) makes it shallower.
 - Opening, writing and running git only touch the temporary workspace (read class); the write permission and branch rules are checked at `git_push`.
 
 ## Related

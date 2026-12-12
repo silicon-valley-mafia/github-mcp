@@ -1,5 +1,9 @@
 # macOS (Apple Silicon and Intel)
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: install, connect and keep running the server on a Mac. All systems: [README.md](README.md).
+
 ## 1. Install
 
 With [Homebrew](https://brew.sh):
@@ -97,10 +101,14 @@ stop: `launchctl bootout gui/$(id -u)/local.github-mcp`.
 
 ## Tested on
 
-Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22. Last result PASS on 2026-12-08:
+Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22, weekly in `platform-e2e.yml`. Last
+result PASS on 2026-12-08:
 
-- macOS 15 and 26 on Apple Silicon (also on every change via `macos-latest`);
-- macOS 15 and 26 on Intel x64, weekly.
+- macOS 15 and 26 on Apple Silicon (`macos-15`, `macos-26`);
+- macOS 15 and 26 on Intel x64 (`macos-15-intel`, `macos-26-intel`).
+
+Also on every runner / Worker change: `local-mode.yml` on `macos-latest` (Apple Silicon; full test suite + local-mode
+tests and a start-up smoke test; not the end-to-end check).
 
 Also run from a folder path with spaces and Unicode characters. Not tested by CI: the launchd agent. See
 [the platform report](../research/PLATFORM-E2E-2026-12-08.md).
