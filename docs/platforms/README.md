@@ -72,5 +72,5 @@ The steps for those in each guide are guidance, not tested steps. The hosted mod
 Ubuntu runners only - by design: its runner is a GitHub-hosted job (`runner.yml`, `ubuntu-latest`), so your own
 computer's system never matters there, and macOS / Windows runners would cost 10x / 2x the Actions minutes. The
 runner's code itself (`runner/*.mjs`) is the same code the local mode runs, and that is tested on Windows, macOS and
-Ubuntu (Node 20 and 22) by "local mode" (`local-mode.yml`). The container images (`Dockerfile`, `FROM node:22-slim`, and `Dockerfile.ubi9`, `FROM ubi9/nodejs-22-minimal`) are
+Ubuntu (Node 20 and 22) by "dev: test - local mode (Linux / macOS / Windows)" (`local-mode.yml`). The container images (`Dockerfile`, `FROM node:22-slim`, and `Dockerfile.ubi9`, `FROM ubi9/nodejs-22-minimal`) are
 tested by "dev: test - container image" (`container.yml`, both images, same checks), not on these platforms.
