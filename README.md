@@ -27,6 +27,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 
 | You want to | Read |
 |---|---|
+| **clone, set up and run - pick a way (local / self-hosted / hosted) and a level (just run it / recommended / full customisation)** | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
 | run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
 | connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |
 | run it on your own computer (Claude Desktop, VS Code, Cursor ... over stdio; no Worker, no runner) | [docs/LOCAL.md](docs/LOCAL.md) |
