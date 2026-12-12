@@ -289,3 +289,13 @@ test("read_file_padded: bad offset / length / compression refused", async () => 
   await assert.rejects(t.read_file_padded({ ...a, length: 0 }), /length must be/);
   await assert.rejects(t.read_file_padded({ ...a, compression: "xz" }), /none or gzip/);
 });
+
+test("copy_path move: one source to two destinations is deleted once (bug hunt 2026-12-13)", async () => {
+  const gh = fakeGh({ "me/r": fakeRepo({ "a.txt": "A" }) });
+  const t = makeFileTools({ gh });
+  await t.copy_path({ owner: "me", repo: "r", branch: "main", message: "m", delete_source: true,
+    items: [{ from: "a.txt", to: "b.txt" }, { from: "a.txt", to: "c.txt" }] });
+  const tree = gh.posted.trees[0].tree;
+  assert.equal(tree.filter((e) => e.path === "a.txt").length, 1, "a.txt deleted once");
+  assert.deepEqual(tree.filter((e) => e.sha !== null).map((e) => e.path), ["b.txt", "c.txt"]);
+});
