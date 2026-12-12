@@ -254,7 +254,9 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
           if (want && got !== want) throw new Error(`joined SHA-256 is ${got}, not ${want}; nothing written`);
           info = { parts, bytes: bytes.length, sha256: got };
           const files = [{ path: a.target, bytes }];
-          if (a.delete_parts) for (const p of a.parts) if (p !== a.target) files.push({ path: p, delete: true });
+          // Bug hunt 2026-12-13: a part listed twice (allowed: its bytes are joined twice) was also deleted twice - two
+          // tree entries for one path, which commit_files refuses as "given twice". Each path is deleted once now.
+          if (a.delete_parts) for (const p of new Set(a.parts)) if (p !== a.target) files.push({ path: p, delete: true });
           return files;
         },
       });
