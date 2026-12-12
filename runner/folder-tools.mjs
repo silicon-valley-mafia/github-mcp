@@ -8,6 +8,7 @@
 // Every slice call of the same commit returns the same bytes (cached for 15 minutes; rebuilt identically otherwise).
 // Loaded by runner/server.mjs. Checks ALLOWED_OWNERS; save_to also follows the write-path rules.
 import zlib from "node:zlib";
+import { regexRunner } from "./safe-regex.mjs";
 import { checkRepo, checkReadPath, checkWritePath, commitChanges, pathKind, gitBlobSha, sha256, readCalls } from "./aggregator.mjs";
 import { BIG_REPO_BYTES, TREE_ROUTE, repoInfo, folderTree, blobBytes, mapLimit, mb } from "./big-repo.mjs";
 
@@ -91,12 +92,15 @@ export function globToRe(g) {
   }
   return new RegExp(`^${re}$`);
 }
-function globList(v, what) {
+// Bug hunt 2026-12-13: a glob such as "*a*a*a*a*a*a*a*a*a*a*a*a*b" becomes a regex that backtracks practically forever
+// on a long name of a's, and froze the whole runner (all connections). Each matcher now tests through a time-limited
+// regexRunner (safe-regex.mjs) shared by the call.
+function globList(v, what, rx) {
   if (v === undefined || v === null) return [];
   const arr = Array.isArray(v) ? v : String(v).split(",");
   const out = arr.map((x) => String(x).trim()).filter(Boolean);
   if (out.length > 50 || out.some((x) => x.length > 300)) throw new Error(`${what}: at most 50 patterns of up to 300 characters`);
-  return out.map(globToRe);
+  return out.map((g) => { const re = globToRe(g); return { test: (p) => rx.test(re, p) }; });
 }
 
 // ---------- zip (deterministic, no zip64: the folder limit keeps it far below 4 GB) ----------
@@ -220,7 +224,8 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const key = JSON.stringify([a.owner.toLowerCase(), a.repo.toLowerCase(), commit, folder, a.include || null, a.exclude || null]);
     const hit = cache.get(key);
     if (hit && now() - hit.at < CACHE_TTL_MS) { stats.cache_hits++; return hit.result; }
-    const inc = globList(a.include, "include"), exc = globList(a.exclude, "exclude");
+    const rx = regexRunner();
+    const inc = globList(a.include, "include", rx), exc = globList(a.exclude, "exclude", rx);
     const info = await repoInfo(gh, a.owner, a.repo);
     if (folder && info.bytes > BIG_REPO_BYTES) {
       const result = await collectByTree(a, commit, folder, inc, exc, info);
