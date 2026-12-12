@@ -16,6 +16,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
 import { checkRepo, checkWritePath, commitChanges, pathKind } from "./aggregator.mjs";
 
 export const LIMITS = {
@@ -36,6 +38,24 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 const MODES = ["save", "send", "save_and_send"];
 const ID_RE = /^[0-9a-f]{24}$/;
 export const PRIVATE_HOST_RE = /^(localhost|.*\.localhost|.*\.internal|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|169\.254\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\[.*\])$/i;
+// Bug hunt 2026-12-13: the name check alone let "localhost." (trailing dot), 0.x / 100.64/10 / IPv4-mapped IPv6 and
+// public names that RESOLVE to a private address through. isPrivateIp checks a resolved address; isPrivateHost the name.
+export function isPrivateIp(ip) {
+  let a = String(ip || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const m4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a);
+  if (m4) a = m4[1];
+  if (net.isIPv4(a)) {
+    const [x, y] = a.split(".").map(Number);
+    return x === 0 || x === 10 || x === 127 || (x === 169 && y === 254) || (x === 172 && y >= 16 && y <= 31) ||
+      (x === 192 && y === 168) || (x === 100 && y >= 64 && y <= 127) || x >= 224;
+  }
+  if (net.isIPv6(a)) return a === "::" || a === "::1" || /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || /^::ffff:/.test(a);
+  return false;
+}
+export function isPrivateHost(host) {
+  const h = String(host || "").toLowerCase().replace(/\.+$/, "");
+  return !h || PRIVATE_HOST_RE.test(h) || isPrivateIp(h);
+}
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
 
 const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
@@ -108,7 +128,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = fetch, commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 
@@ -126,7 +146,12 @@ export function makeUrlTools({ gh, fetchImpl = fetch, commit = commitChanges, ki
       let u;
       try { u = new URL(cur); } catch { throw new Error("bad url"); }
       if (u.protocol !== "https:") throw new Error("url (and every redirect) must be https://");
-      if (PRIVATE_HOST_RE.test(u.hostname)) throw new Error("url points to a local or private address");
+      if (isPrivateHost(u.hostname)) throw new Error("url points to a local or private address");
+      if (!net.isIP(u.hostname.replace(/^\[|\]$/g, ""))) {
+        let addrs = [];
+        try { addrs = await lookup(u.hostname.replace(/\.+$/, "")); } catch { addrs = []; } // unknown name: the download itself fails
+        if ((addrs || []).some((x) => isPrivateIp(x && x.address))) throw new Error("url points to a local or private address");
+      }
       res = await fetchImpl(cur, { redirect: "manual", signal, headers: { "user-agent": "custom-github-mcp" } });
       const loc = res.status >= 300 && res.status < 400 && res.headers.get("location");
       if (!loc) break;
@@ -189,6 +214,7 @@ export function makeUrlTools({ gh, fetchImpl = fetch, commit = commitChanges, ki
       job.step = plan.split ? `saving part ${i + 1} of ${plan.files.length}` : "saving";
       const bytes = readRange(job, f.offset, f.length);
       const files = [{ path: f.path, bytes }];
+      const lastFiles = last && plan.split && job.overwrite; // stale higher parts of an older, bigger download break `cat part??`
       if (last && plan.sha_file) files.push({ path: plan.sha_file, bytes: Buffer.from(`${job.sha256}  ${t.path.split("/").pop()}\n`) });
       const r = await commit(gh, {
         owner: t.owner, repo: t.repo, branch: t.branch,
@@ -199,10 +225,19 @@ export function makeUrlTools({ gh, fetchImpl = fetch, commit = commitChanges, ki
               if ((await kindOf(gh, t.owner, t.repo, x.path, head)) !== "none") throw new Error(`${x.path} already exists in ${t.owner}/${t.repo} (pass overwrite: true)`);
             }
           }
-          return files;
+          if (!lastFiles) return files;
+          const stale = [];
+          for (let k = plan.files.length + 1; k <= LIMITS.maxParts; k++) {
+            const sp = `${t.path}.part${String(k).padStart(2, "0")}`;
+            if ((await kindOf(gh, t.owner, t.repo, sp, head)) === "none") break;
+            stale.push({ path: sp, delete: true });
+          }
+          job.removed_stale_parts = stale.map((x) => x.path);
+          return [...files, ...stale];
         },
       });
       job.saved.commits.push(r.commit);
+      if (job.removed_stale_parts && job.removed_stale_parts.length) job.saved.removed_stale_parts = job.removed_stale_parts;
       for (const x of files) {
         const info = (r.files && r.files[x.path]) || {};
         job.saved.files.push({ path: x.path, bytes: x.bytes.length, git_blob_sha: info.blob_sha || null,
