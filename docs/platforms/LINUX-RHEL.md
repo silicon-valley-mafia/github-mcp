@@ -1,5 +1,9 @@
 # Linux: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: install, connect and keep running the server on RHEL-family Linux. All systems: [README.md](README.md).
+
 ## 1. Install
 
 ```sh
@@ -44,9 +48,11 @@ Start it and keep it running as in [LINUX-DEBIAN-UBUNTU.md](LINUX-DEBIAN-UBUNTU.
 
 ## Tested on
 
-In containers on an Ubuntu host (no real RHEL machine), weekly, with Node, git and jq installed from `dnf`. Last result
-PASS on 2026-12-08 for: RHEL 9 (UBI 9), RHEL 8 (UBI 8, Node 20 stream), Rocky Linux 9, AlmaLinux 9, Fedora (latest),
-CentOS Stream 9 and 10. Covered: the full test suite and local mode (stdio + HTTP).
+In containers on an Ubuntu 24.04 host (no real RHEL machine), weekly in `platform-e2e.yml`, with Node and git (and
+`jq` when the enabled repositories have it) installed from `dnf`. Node stream 22, except RHEL 8 (stream 20) and Fedora /
+CentOS Stream 10 (the distribution's default Node). Last result PASS on 2026-12-08 for: RHEL 9 (UBI 9), RHEL 8 (UBI 8),
+Rocky Linux 9, AlmaLinux 9, Fedora (latest), CentOS Stream 9 and 10. Covered: the full test suite and the local-mode
+end-to-end check (stdio + HTTP).
 
 Containers **don't** cover SELinux, firewalld or systemd, so treat those notes as guidance, not tested steps.
 

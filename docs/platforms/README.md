@@ -1,5 +1,9 @@
 # Platform guides
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this folder is for: one setup guide per operating system, plus what CI tests on each.
+
 Step-by-step setup for each operating system. Every guide covers: installing Node, getting this repository, connecting
 a desktop MCP client (local mode, [LOCAL.md](../LOCAL.md)), serving other machines (HTTP mode,
 [HOSTING.md](../HOSTING.md)), keeping it running, and the known quirks of that system.
@@ -38,10 +42,18 @@ It prints `PASS` / `FAIL` / `SKIP` per check and exits 1 if anything failed. It 
 
 ## Tested on
 
-Two workflows run the test suite (978 tests) and `scripts/e2e-local.mjs` (28 live checks, stdio + localhost HTTP):
+Two workflows test local mode:
 
-- [`local-mode.yml`](../../.github/workflows/local-mode.yml) on every change: Ubuntu, macOS (Apple Silicon) and Windows, x64, Node 20 and 22.
-- [`platform-e2e.yml`](../../.github/workflows/platform-e2e.yml) weekly (Monday 02:17 UTC) and on changes to the local-mode scripts:
+- [`local-mode.yml`](../../.github/workflows/local-mode.yml) ("dev: test - local mode (Linux / macOS / Windows)"): on
+  every pull request and push to `main` that touches `runner/`, `worker/`, `scripts/git-devnull-probe.mjs`,
+  `.gitattributes` or the workflow itself, and by hand. On `ubuntu-latest`, `macos-latest` (Apple Silicon) and
+  `windows-latest`, Node 20 and 22, it runs the local-mode tests, the git `/dev/null` probe, a start-up smoke test
+  (`server_info` over stdio, no real token) and the full test suite. It does **not** run `scripts/e2e-local.mjs`.
+- [`platform-e2e.yml`](../../.github/workflows/platform-e2e.yml) ("dev: test - platform e2e (#149)"; #149 = the
+  platform test TODO): weekly (Monday 02:17 UTC), on pull requests that touch the workflow, `scripts/e2e-local.mjs` or
+  `scripts/cf-vpc.sh`, and by hand. Every job runs the full test suite (978 tests on 2026-12-08) and
+  `scripts/e2e-local.mjs` (28 checks on 2026-12-08: stdio + localhost HTTP, live read-only calls with the job's own
+  token). Platforms:
 
 | Platform | Arch | Node | Last result |
 |---|---|---|---|
@@ -50,11 +62,12 @@ Two workflows run the test suite (978 tests) and `scripts/e2e-local.mjs` (28 liv
 | Windows 11 | arm64 | 20, 22 | PASS 2026-12-08 |
 | macOS 15, 26 | Apple Silicon | 20, 22 | PASS 2026-12-08 |
 | macOS 15, 26 | Intel x64 | 20, 22 | PASS 2026-12-08 |
-| RHEL 9 / 8 (UBI), Rocky 9, Alma 9, Fedora, CentOS Stream 9 / 10 | x64 container | from `dnf` | PASS 2026-12-08 |
+| RHEL 9 / 8 (UBI), Rocky 9, Alma 9, Fedora, CentOS Stream 9 / 10 | x64 container on Ubuntu 24.04 | from `dnf` (stream 22; 20 on RHEL 8; distribution default on Fedora and CentOS Stream 10) | PASS 2026-12-08 |
 
 Host jobs also re-run the local/path tests from a folder whose path has spaces and Unicode in it. Full report:
 [`docs/research/PLATFORM-E2E-2026-12-08.md`](../research/PLATFORM-E2E-2026-12-08.md).
 
 **Not tested by CI:** Task Scheduler / launchd / systemd units, SELinux and firewalld, and the MS Store build of a client.
 The steps for those in each guide are guidance, not tested steps. The hosted mode (Worker + Actions runner) is tested on
-Ubuntu runners only.
+Ubuntu runners only. The container image (`Dockerfile`, `FROM node:22-slim`) is tested by "dev: test - container image"
+(`container.yml`), not on these platforms.

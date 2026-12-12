@@ -1,5 +1,9 @@
 # Linux: Ubuntu, Debian and derivatives (x64 and ARM64)
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: install, connect and keep running the server on Ubuntu / Debian. All systems: [README.md](README.md).
+
 ## 1. Install
 
 ```sh
@@ -69,10 +73,14 @@ HTTPS in front: Caddy or nginx, [HOSTING.md](../HOSTING.md#put-https-in-front). 
 
 ## Tested on
 
-Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22. Last result PASS on 2026-12-08:
+Full test suite + local-mode end-to-end check (stdio + HTTP), Node 20 and 22, weekly in `platform-e2e.yml`. Last
+result PASS on 2026-12-08:
 
-- Ubuntu 24.04 x64 (also on every change via `ubuntu-latest`);
-- Ubuntu 24.04 ARM64, weekly.
+- Ubuntu 24.04 x64 (`ubuntu-24.04`);
+- Ubuntu 24.04 ARM64 (`ubuntu-24.04-arm`).
 
-The hosted mode (Worker + Actions runner) also runs on Ubuntu. Not tested by CI: the systemd user unit. See
+Also on every runner / Worker change: `local-mode.yml` on `ubuntu-latest` (full test suite + local-mode tests and a
+start-up smoke test; not the end-to-end check).
+
+The hosted mode (Worker + Actions runner) also runs on Ubuntu. Not tested by CI: the systemd unit. See
 [the platform report](../research/PLATFORM-E2E-2026-12-08.md).
