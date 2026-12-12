@@ -5,12 +5,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { makeUrlTools, URL_TOOLS, fileNameOf, splitPlan, PRIVATE_HOST_RE } from "../url-tools.mjs";
+import { makeUrlTools, URL_TOOLS, fileNameOf, splitPlan, PRIVATE_HOST_RE, isPrivateIp, isPrivateHost } from "../url-tools.mjs";
 
 process.env.ALLOWED_OWNERS = process.env.ALLOWED_OWNERS || "me";
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
-function setup({ body = Buffer.from("hello world"), headers = {}, redirects = [], status = 200, existing = new Set() } = {}) {
+function setup({ body = Buffer.from("hello world"), headers = {}, redirects = [], status = 200, existing = new Set(), dnsMap = {} } = {}) {
   const fetched = [];
   const fetchImpl = async (url) => {
     fetched.push(url);
@@ -22,7 +22,8 @@ function setup({ body = Buffer.from("hello world"), headers = {}, redirects = []
   const kindOf = async (gh, owner, repo, p) => (existing.has(p) ? "file" : "none");
   const gh = async () => ({ data: { default_branch: "main" } });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fu-"));
-  const t = makeUrlTools({ gh, fetchImpl, commit, kindOf, dir, env: { ALLOWED_OWNERS: "me", FETCH_URL_REPO: "arts" } });
+  const lookup = async (h) => [{ address: dnsMap[h] || "93.184.216.34", family: 4 }];
+  const t = makeUrlTools({ gh, fetchImpl, commit, kindOf, dir, lookup, env: { ALLOWED_OWNERS: "me", FETCH_URL_REPO: "arts" } });
   return { t, fetched, commits };
 }
 
@@ -128,4 +129,33 @@ test("slow download answers running, follow-up finishes", async () => {
   const r2 = await t.tools.fetch_url({ download_id: r1.download_id, wait_s: 5 });
   assert.equal(r2.status, "done");
   assert.equal(Buffer.from(r2.content_base64, "base64").toString(), "late");
+});
+
+test("bug hunt 2026-12-13: private addresses by trailing dot, CGNAT, mapped IPv6 and DNS are refused", async () => {
+  for (const h of ["localhost.", "127.0.0.1.", "0.1.2.3", "100.64.0.1", "[::ffff:127.0.0.1]", "[fd00::1]", "[fe80::1]", "224.0.0.1"]) assert.ok(isPrivateHost(h), h);
+  for (const h of ["github.com", "8.8.8.8", "100.128.0.1"]) assert.ok(!isPrivateHost(h), h);
+  assert.ok(isPrivateIp("::ffff:10.0.0.1"));
+  assert.ok(!isPrivateIp("::ffff:8.8.8.8"), "mapped public address is fine");
+  const { t, fetched } = setup({ dnsMap: { "evil.example": "127.0.0.1" } });
+  const r = await t.tools.fetch_url({ url: "https://evil.example/x", mode: "send" });
+  assert.equal(r.status, "failed");
+  assert.match(r.error, /local or private/);
+  assert.equal(fetched.length, 0, "never contacted");
+  const r2 = await setup({ redirects: ["https://localhost./x"] }).t.tools.fetch_url({ url: "https://ex.com/a", mode: "send" });
+  assert.match(r2.error, /local or private/, "redirect to localhost. refused");
+});
+
+test("bug hunt 2026-12-13: overwrite of a split download removes stale higher parts", async () => {
+  const body = crypto.randomBytes(2500000);
+  const existing = new Set(["x/big.bin.part01", "x/big.bin.part02", "x/big.bin.part03", "x/big.bin.part04", "x/big.bin.part05", "x/big.bin.parts.sha256"]);
+  const { t, commits } = setup({ body, existing });
+  const r = await t.tools.fetch_url({ url: "https://ex.com/big.bin", owner: "me", repo: "r", branch: "b", path: "x/big.bin", split_over: 2000000, part_bytes: 1000000, overwrite: true });
+  assert.equal(r.status, "done", r.error);
+  const last = commits[commits.length - 1].files;
+  assert.deepEqual(last.filter((f) => f.delete).map((f) => f.path), ["x/big.bin.part04", "x/big.bin.part05"]);
+  assert.deepEqual(r.saved.removed_stale_parts, ["x/big.bin.part04", "x/big.bin.part05"]);
+  assert.equal(commits.slice(0, -1).flatMap((c) => c.files).filter((f) => f.delete).length, 0, "only the last commit deletes");
+  const { t: t2, commits: c2 } = setup({ body, existing: new Set(["x/big.bin.part04"]) });
+  await t2.tools.fetch_url({ url: "https://ex.com/big.bin", owner: "me", repo: "r", branch: "b", path: "x/big.bin", split_over: 2000000, part_bytes: 1000000 });
+  assert.equal(c2.flatMap((c) => c.files).filter((f) => f.delete).length, 0, "without overwrite nothing is deleted");
 });
