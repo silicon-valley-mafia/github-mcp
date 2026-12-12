@@ -62,12 +62,15 @@ Reading and editing a repository's wiki - GitHub has no API for wikis, so this w
   "url": "https://github.com/your-name/your-repo/wiki/Getting-Started", "commit": "...", "branch": "master", "attempts": 1 }
 ```
 
-`list` -> `{ "count": 3, "pages": [ { "name", "file", "bytes", "url" } ], "head": "..." }`; `read` -> `{ "page", "file", "url", "bytes", "text" }`; `search` -> `{ "pages_searched", "total_matches", "returned", "matches": [...] }`. Writing the same text again: `"changed": false` with a note, nothing committed.
+`list` -> `{ "owner", "repo", "head", "count": 3, "pages": [ { "name", "file", "bytes", "url" } ] }`; `read` -> `{ "page", "file", "url", "head", "bytes", "text" }` (+ `truncated: true` and a note when cut); `search` -> `{ "query", "pages_searched", "total_matches", "returned", "more", "matches": [ { "page", "file", "line", "text" } ] }` (`line: 0` = the page name matches; `more` only when matches were left out); `delete` -> same shape as `write` with `"action": "delete"`. Writing the same text again: `"changed": false` with the note `the page already has exactly this text; nothing was committed`.
 
 ## Limits and refusals
 
 - The wiki must exist: GitHub creates it when its first page is saved on github.com (Wiki tab); on GitHub Free only public repositories have wikis.
-- `search` limit 1-500 (default 50); long pages are cut on `read`.
+- `search` (case-insensitive) `limit` 1-500 matching lines (default 50); each line is cut at 300 characters. `read` returns at most 200,000 characters of a page.
+- `page`: a page name (`Getting Started`) or file name (`Getting-Started.md`), 1-200 characters, no `/ \ : * ? " < > |`. `write` needs `text` (the full new text, up to 1 MB; new pages are Markdown). `message` 1-5000 characters (default `Update <page>` / `Delete <page>`).
+- A missing page: `no page "<page>" in the wiki (...)`. A repository that does not exist (or the token can't see) is named as such, not as "no wiki".
+- A write that loses a race with another push is retried (up to 3 tries).
 - Permission per action: list/read/search = read, write = write, delete = destructive.
 
 ## Related

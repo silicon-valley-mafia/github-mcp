@@ -22,7 +22,9 @@ Working with sub-issues by issue NUMBER (the official `sub_issue_write` needs in
 
 - Actions: `list`, `add`, `remove`, `reprioritize` (give `after_number` or `before_number`, a sibling sub-issue).
 - `replace_parent: true` moves an issue that already has another parent (`add` only).
-- `sub_owner` / `sub_repo` for a sub-issue in another repository.
+- `sub_owner` / `sub_repo` for a sub-issue in another repository (default: `owner` / `repo`); `after_number` / `before_number` are looked up in that same repository.
+- An issue can't be its own sub-issue (`issue #N can't be its own sub-issue; nothing changed`). `reprioritize` without a sibling: `reprioritize needs after_number or before_number`.
+- `list` shows up to 100 sub-issues. If GitHub answers 5xx on `add` / `remove`, the tool checks the list and sends once more only if the change did not land.
 
 ## Related
 

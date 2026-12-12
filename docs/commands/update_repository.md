@@ -65,9 +65,12 @@ Changing repository settings in one call: rename, description, homepage, visibil
 
 ## Limits and refusals
 
+- Same as `github_api` `PATCH /repos/{owner}/{repo}` (+ `PUT .../topics`); prefer that for new work.
 - Only the fields you pass change; none -> `nothing to change: pass at least one setting`.
 - Needs Administration write on the token.
-- Topics replace the whole list (lower-cased, max 20).
+- `name`: letters, digits, `.`, `_`, `-`, 1-100 characters (else `bad new name`). `default_branch` must be an existing branch.
+- Topics replace the whole list (max 20; upper case is lowered). Each topic: lowercase letters, digits and hyphens, starts with a letter or digit, at most 50 characters - a bad one is refused before anything changes (`bad topic(s) ...; nothing changed`).
+- Settings: `name`, `description`, `homepage`, `visibility` (public / private), `default_branch`, `has_issues`, `has_projects`, `has_wiki`, `has_discussions`, `is_template`, `archived`, `allow_squash_merge`, `allow_merge_commit`, `allow_rebase_merge`, `allow_auto_merge`, `delete_branch_on_merge`, `allow_update_branch`, `web_commit_signoff_required`, `topics`.
 
 ## Related
 
