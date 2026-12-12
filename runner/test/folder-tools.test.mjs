@@ -296,3 +296,18 @@ test("save_to: commits the zip, refuses overwrite, write-path rules", async () =
   await assert.rejects(t.download_folder({ owner: "me", repo: "r", path: "docs", save_to: { owner: "octocat", repo: "t", branch: "main", path: "x.zip" } }), /not allowed/);
   await assert.rejects(t.download_folder({ owner: "me", repo: "r", path: "docs", format: "files", save_to: { owner: "me", repo: "t", branch: "main", path: "x.zip" } }), /format zip/);
 });
+
+// Bug hunt 2026-12-13: a backtracking glob froze the whole runner; globs now test under a time limit (safe-regex.mjs).
+import { setRegexBudget } from "../safe-regex.mjs";
+test("download_folder: a runaway include glob fails fast instead of freezing the runner", async () => {
+  setRegexBudget(150);
+  try {
+    const name = "a".repeat(60);
+    const { tools } = makeFolderTools({ gh: fakeGh(tarball([[`docs/${name}`, "x"], ["docs/b.md", "y"]])) });
+    const t0 = Date.now();
+    await assert.rejects(tools.download_folder({ owner: "me", repo: "r", path: "docs", include: ["*a".repeat(12) + "*b"] }), /ran for more than/);
+    assert.ok(Date.now() - t0 < 5000);
+    const r = await tools.download_folder({ owner: "me", repo: "r", path: "docs", include: ["*.md"], format: "files" });
+    assert.deepEqual(r.files.map((f) => f.path), ["b.md"], "ordinary globs still work");
+  } finally { setRegexBudget(); }
+});
