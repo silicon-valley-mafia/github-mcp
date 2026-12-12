@@ -1,0 +1,35 @@
+# #149: the same self-hosted HTTP mode (docs/HOSTING.md) on Red Hat UBI 9 - for RHEL / OpenShift hosts that only allow
+# Red Hat based images. Same behaviour as ./Dockerfile (node:22-slim): no npm packages, no secrets in the image.
+#
+#   docker build -f Dockerfile.ubi9 -t github-mcp:ubi9 .
+#   docker run -d --name github-mcp --init -p 127.0.0.1:8080:8080 \
+#     -e MCP_GH_PAT=... -e MCP_KEY=... -e ALLOWED_OWNERS=you -v github-mcp-data:/data github-mcp:ubi9
+#
+# Runs as uid 1001 with group 0 (OpenShift's random-uid rule: /app and /data are group-writable).
+FROM registry.access.redhat.com/ubi9/nodejs-22-minimal
+
+USER 0
+# git: git sessions, git_branch_transfer and big-file pushes. (gh is not included; gh_run then says it is missing.)
+RUN microdnf install -y --nodocs git-core \
+ && microdnf clean all \
+ && mkdir -p /app /data \
+ && chown -R 1001:0 /app /data \
+ && chmod -R g=u /app /data
+
+WORKDIR /app
+COPY --chown=1001:0 worker/package.json worker/package.json
+COPY --chown=1001:0 worker/src worker/src
+COPY --chown=1001:0 runner runner
+
+# Listen on all interfaces INSIDE the container (publish the port to 127.0.0.1 / the proxy only).
+ENV NODE_ENV=production \
+    MCP_HTTP_HOST=0.0.0.0 \
+    MCP_HTTP_PORT=8080 \
+    MCP_DATA_DIR=/data
+VOLUME ["/data"]
+
+USER 1001
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.MCP_HTTP_PORT||8080)+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["node", "runner/local.mjs"]
