@@ -21,8 +21,10 @@ A failing git command is a normal reply with `ok: false` and git's message (e.g.
 ## Limits and refusals
 
 - `args` without the leading `git`; only the allowed sub-commands (status, diff, log, show, add, rm, mv, commit, merge, rebase, cherry-pick, revert, tag, reset, restore, checkout, switch, branch, fetch, stash, ls-files, ls-tree, rev-parse, rev-list, blame, describe, shortlog, grep, apply, update-index, cat-file, merge-base, lfs, clean, notes, show-ref, for-each-ref, count-objects).
-- No `-c` config overrides, no aliases, no hooks, no pushing here (that is `git_push`).
-- Output is capped; secrets are redacted.
+- `args`: 1 to 200 strings, each at most 4000 characters. `git lfs` only: track, untrack, ls-files, status, env, version, fetch.
+- Refused options: `--exec`, `--upload-pack`, `--receive-pack`, `--git-dir`, `--work-tree`, `--global`, `--system`, `--file`, `--ext-diff`, `--textconv` and similar; `rebase -x`, `grep -O`. Paths outside the work tree (absolute, `~`, `..`) and URLs are refused. Hooks never run. No pushing here (that is `git_push`).
+- One command runs at most 100 seconds; `stdout` / `stderr` are cut at 60,000 characters each; secrets are redacted.
+- A session that grows over 2000 MB is deleted.
 
 ## Related
 

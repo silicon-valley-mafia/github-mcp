@@ -62,14 +62,18 @@ REST call / gh CLI:
   "next": "get full argument schemas with github {schema:[...]}, then run github {tool, arguments}" }
 ```
 
-`schema`: `{ "tools": [ { "name", "description", "inputSchema", "annotations" } ] }` (up to 20 names per call).
+`find` shows up to `limit` tools (default 50, max 200; `note` says how many more); descriptions are cut at 300 characters.
+
+`schema`: `{ "tools": [ { "name", "description", "inputSchema", "annotations" } ] }` (up to 20 names per call); names that are not tools of this server, or not allowed for this connection, come back in `not_found`.
 
 ## Limits and refusals
 
 - Exactly one of `tool` / `api` / `gh` / `find` / `schema`; none or two -> refused, nothing runs.
-- `arguments` only together with `tool`.
+- `arguments` only together with `tool`; `limit` only together with `find`. `schema` must be a non-empty list.
+- `github`, `github_call` and `github_tools` can't be run through `{tool}` - call them directly.
+- A refusal reads `github: <reason>. Nothing was read or changed.`
 - The permission check, audit log and limits are those of the command it runs - wrapping never widens access.
-- `schema` takes at most 20 names.
+- `schema` takes at most 20 names; `find` and `schema` only show tools this connection may use.
 
 ## Related
 
