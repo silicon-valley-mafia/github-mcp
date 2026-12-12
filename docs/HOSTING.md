@@ -95,6 +95,10 @@ Then the client address is `https://<your host>/mcp` with header `Authorization:
   Publish the port only to the proxy (`127.0.0.1:8080`), or pass variables with `--env-file` (mode 600) so they stay
   out of your shell history. `gh` is not in the image (`gh_run` reports it missing); add it in your own layer if needed.
   The workflow "dev: test - container image" (`container.yml`) builds this image on every change and runs the smoke check below against it.
+  **Red Hat / OpenShift:** [`Dockerfile.ubi9`](../Dockerfile.ubi9) builds the same server on UBI 9
+  (`ubi9/nodejs-22-minimal` + git-core, uid 1001 / group 0, group-writable `/app` and `/data`):
+  `docker build -f Dockerfile.ubi9 -t github-mcp:ubi9 .` (or `podman build`); run it like above. The same workflow tests
+  both images.
 - **PaaS** (Render, Railway, Fly.io ...): start command `node runner/local.mjs`, variables in the dashboard,
   `MCP_HTTP_HOST=0.0.0.0`, `MCP_HTTP_PORT` = the port the platform gives (often `$PORT`). The platform's HTTPS is
   the front. Uploads and git sessions live on its disk until a restart.
