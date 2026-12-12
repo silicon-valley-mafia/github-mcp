@@ -170,6 +170,8 @@ jobs:
           USAGE_DIR: ${{ vars.USAGE_DIR }}
           # #172 (b): copy this runner's finished job logs to this repo (unset = off).
           LOG_KEEP_REPO: ${{ vars.LOG_KEEP_REPO }}
+          # fetch_url default target repo (name only, owner = first ALLOWED_OWNERS entry); unset = github-mcp-artifacts-1.
+          FETCH_URL_REPO: ${{ vars.FETCH_URL_REPO }}
           # #162 step 2: after a log repo rollover, the old audit repo(s), read-only, for the admin Usage page.
           AUDIT_LOG_REPOS_OLD: ${{ vars.AUDIT_LOG_REPOS_OLD }}
           LOG_KEEP_EVERY_MIN: ${{ vars.LOG_KEEP_EVERY_MIN }}
