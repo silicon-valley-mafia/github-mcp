@@ -757,7 +757,7 @@ Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. 
 - **How to call:** listed directly (core)
 - **Permission class:** write
 
-Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary or commit_files with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.
+Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary, commit_files or upload_release_asset with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.
 
 | argument | type | required | meaning |
 |---|---|---|---|
