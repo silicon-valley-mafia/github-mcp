@@ -42,14 +42,45 @@ Get repository tree. See "What it does". For calls this server can do better (ex
   "tool": "get_repository_tree",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "path_filter": "docs/platforms/",
+    "recursive": true
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+  "truncated": false,
+  "tree": [
+    {
+      "path": "docs/platforms/LINUX-DEBIAN-UBUNTU.md",
+      "type": "blob",
+      "size": 3355,
+      "mode": "100644",
+      "sha": "7278fc86c8fd921ccdad9fdce8f2103598f35895"
+    },
+    {
+      "path": "docs/platforms/LINUX-RHEL.md",
+      "type": "blob",
+      "size": 3337,
+      "mode": "100644",
+      "sha": "3985506b29404049fc304a27f512771fbf2bf414"
+    },
+    "... 3 more entries"
+  ],
+  "tree_sha": "main",
+  "owner": "your-name",
+  "repo": "your-repo",
+  "recursive": true,
+  "count": 5
+}
+```
 
 ## Limits and refusals
 

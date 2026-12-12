@@ -49,14 +49,44 @@ List commits. See "What it does". For calls this server can do better (exact byt
   "tool": "list_commits",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "perPage": 1,
+    "fields": [
+      "sha",
+      "html_url",
+      "commit"
+    ]
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+[
+  {
+    "commit": {
+      "author": {
+        "name": "your-app[bot]",
+        "email": "1000001+your-app[bot]@users.noreply.github.com",
+        "date": "2026-12-12T20:11:13Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-12T20:11:13Z"
+      },
+      "message": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image (#359)\n\n* #149: Dockerfile.ubi9 (Red Hat UBI 9 image of the self-hosted HTTP mode)\n..."
+    },
+    "html_url": "https://github.com/your-name/your-repo/commit/a0f6073f37f5d7b00039483aff6b99dfef80c188",
+    "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188"
+  }
+]
+```
+
+`fields` (added by this server) keeps only the named keys of each commit.
 
 ## Limits and refusals
 

@@ -43,14 +43,30 @@ List branches. See "What it does". For calls this server can do better (exact by
   "tool": "list_branches",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "perPage": 2
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+[
+  {
+    "name": "e2e-test",
+    "sha": "3a3dc610f8d24e3c1160092eefb7096464d1925e",
+    "protected": false
+  },
+  {
+    "name": "main",
+    "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+    "protected": false
+  }
+]
+```
 
 ## Limits and refusals
 

@@ -49,14 +49,37 @@ List pull requests. See "What it does". For calls this server can do better (exa
   "tool": "list_pull_requests",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "state": "closed",
+    "perPage": 1,
+    "fields": [
+      "number",
+      "title",
+      "state",
+      "merged",
+      "html_url",
+      "merged_at"
+    ]
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+[
+  {
+    "html_url": "https://github.com/your-name/your-repo/pull/359",
+    "merged": true,
+    "merged_at": "2026-12-12T20:11:13Z",
+    "number": 359,
+    "state": "closed",
+    "title": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image"
+  }
+]
+```
 
 ## Limits and refusals
 

@@ -50,14 +50,35 @@ List issues. See "What it does". For calls this server can do better (exact byte
   "tool": "list_issues",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "perPage": 1,
+    "fields": [
+      "number",
+      "title",
+      "state",
+      "labels",
+      "created_at"
+    ]
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "issues": [],
+  "pageInfo": {
+    "hasNextPage": false,
+    "hasPreviousPage": false
+  },
+  "totalCount": 0
+}
+```
+
+A repository with issues switched off or without issues answers with `totalCount: 0`.
 
 ## Limits and refusals
 

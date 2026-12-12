@@ -43,14 +43,21 @@ List tags. See "What it does". For calls this server can do better (exact bytes,
   "tool": "list_tags",
   "arguments": {
     "owner": "your-name",
-    "repo": "your-repo"
+    "repo": "your-repo",
+    "perPage": 2
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+[]
+```
+
+A repository without tags answers with an empty list.
 
 ## Limits and refusals
 

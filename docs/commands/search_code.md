@@ -44,14 +44,34 @@ Search code. See "What it does". For calls this server can do better (exact byte
 {
   "tool": "search_code",
   "arguments": {
-    "query": "search words"
+    "query": "NOTE_SECTIONS repo:your-name/your-repo",
+    "perPage": 1,
+    "fields": [
+      "name",
+      "path",
+      "sha"
+    ]
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "incomplete_results": false,
+  "items": [
+    {
+      "name": "gen-commands-doc.mjs",
+      "path": "scripts/gen-commands-doc.mjs",
+      "sha": "0ee788034732dd6e2da1f5285106ca32babeac34"
+    }
+  ],
+  "total_count": 2
+}
+```
 
 ## Limits and refusals
 

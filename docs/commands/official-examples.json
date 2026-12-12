@@ -1,0 +1,348 @@
+{
+  "_about": "Real replies captured 2026-12-13 by calling each tool through `github` on a public repository, then shortened (\"...\" marks a cut) and anonymised (owner -> your-name, repo -> your-repo, app -> your-app). Used by scripts/gen-commands-doc.mjs for the \"Example call\" / \"Example reply\" sections of official tools without a note.",
+  "captured": "2026-12-13",
+  "examples": {
+    "actions_list": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "method": "list_workflows",
+        "perPage": 2
+      },
+      "reply": {
+        "total_count": 27,
+        "workflows": [
+          {
+            "id": 445416786,
+            "node_id": "W_kwDOWADA_84ajIVS",
+            "name": "admin-browser",
+            "path": ".github/workflows/admin-browser.yml",
+            "state": "active",
+            "created_at": "2026-12-08T11:27:24Z",
+            "updated_at": "2026-12-08T11:29:13Z",
+            "html_url": "https://github.com/your-name/your-repo/blob/main/.github/workflows/admin-browser.yml"
+          },
+          "... 1 more workflow"
+        ]
+      }
+    },
+    "get_commit": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+        "detail": "stats"
+      },
+      "reply": {
+        "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+        "html_url": "https://github.com/your-name/your-repo/commit/a0f6073f37f5d7b00039483aff6b99dfef80c188",
+        "commit": {
+          "message": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image (#359)\n\n* #149: Dockerfile.ubi9 (Red Hat UBI 9 image of the self-hosted HTTP mode)\n...",
+          "author": {
+            "name": "your-app[bot]",
+            "email": "1000001+your-app[bot]@users.noreply.github.com",
+            "date": "2026-12-12T20:11:13Z"
+          },
+          "committer": {
+            "name": "GitHub",
+            "email": "noreply@github.com",
+            "date": "2026-12-12T20:11:13Z"
+          }
+        },
+        "author": {
+          "login": "your-app[bot]",
+          "id": 1000001,
+          "profile_url": "https://github.com/apps/your-app"
+        },
+        "committer": {
+          "login": "web-flow",
+          "id": 19864447,
+          "profile_url": "https://github.com/web-flow"
+        },
+        "stats": {
+          "additions": 54,
+          "deletions": 6,
+          "total": 60
+        },
+        "files": [
+          {
+            "filename": ".github/workflows/container.yml",
+            "status": "modified",
+            "additions": 12,
+            "deletions": 3,
+            "changes": 15
+          },
+          {
+            "filename": "Dockerfile.ubi9",
+            "status": "added",
+            "additions": 35,
+            "changes": 35
+          },
+          "... 3 more files"
+        ]
+      },
+      "note": "`detail: \"stats\"` gives per-file counts without patches; `\"full_patch\"` adds the diffs."
+    },
+    "get_file_contents": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "path": ".dockerignore"
+      },
+      "reply": [
+        {
+          "type": "text",
+          "text": "successfully downloaded text file (SHA: 98666ac231fbc0ba35e9d77b66d052dd142e8de2)"
+        },
+        {
+          "type": "resource",
+          "resource": {
+            "uri": "repo://your-name/your-repo/sha/a0f6073f37f5d7b00039483aff6b99dfef80c188/contents/.dockerignore",
+            "mimeType": "text/plain; charset=utf-8",
+            "text": "# Only runner/ and worker/src are needed in the image (see Dockerfile).\n.git\n.github\ndocs\n..."
+          }
+        }
+      ],
+      "note": "The reply is a list of MCP content items: a status line, then the file as a resource (text for text files, base64 `blob` for binary)."
+    },
+    "get_repository_tree": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "path_filter": "docs/platforms/",
+        "recursive": true
+      },
+      "reply": {
+        "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+        "truncated": false,
+        "tree": [
+          {
+            "path": "docs/platforms/LINUX-DEBIAN-UBUNTU.md",
+            "type": "blob",
+            "size": 3355,
+            "mode": "100644",
+            "sha": "7278fc86c8fd921ccdad9fdce8f2103598f35895"
+          },
+          {
+            "path": "docs/platforms/LINUX-RHEL.md",
+            "type": "blob",
+            "size": 3337,
+            "mode": "100644",
+            "sha": "3985506b29404049fc304a27f512771fbf2bf414"
+          },
+          "... 3 more entries"
+        ],
+        "tree_sha": "main",
+        "owner": "your-name",
+        "repo": "your-repo",
+        "recursive": true,
+        "count": 5
+      }
+    },
+    "list_branches": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "perPage": 2
+      },
+      "reply": [
+        {
+          "name": "e2e-test",
+          "sha": "3a3dc610f8d24e3c1160092eefb7096464d1925e",
+          "protected": false
+        },
+        {
+          "name": "main",
+          "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+          "protected": false
+        }
+      ]
+    },
+    "list_commits": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "perPage": 1,
+        "fields": [
+          "sha",
+          "html_url",
+          "commit"
+        ]
+      },
+      "reply": [
+        {
+          "commit": {
+            "author": {
+              "name": "your-app[bot]",
+              "email": "1000001+your-app[bot]@users.noreply.github.com",
+              "date": "2026-12-12T20:11:13Z"
+            },
+            "committer": {
+              "name": "GitHub",
+              "email": "noreply@github.com",
+              "date": "2026-12-12T20:11:13Z"
+            },
+            "message": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image (#359)\n\n* #149: Dockerfile.ubi9 (Red Hat UBI 9 image of the self-hosted HTTP mode)\n..."
+          },
+          "html_url": "https://github.com/your-name/your-repo/commit/a0f6073f37f5d7b00039483aff6b99dfef80c188",
+          "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188"
+        }
+      ],
+      "note": "`fields` (added by this server) keeps only the named keys of each commit."
+    },
+    "list_issues": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "perPage": 1,
+        "fields": [
+          "number",
+          "title",
+          "state",
+          "labels",
+          "created_at"
+        ]
+      },
+      "reply": {
+        "issues": [],
+        "pageInfo": {
+          "hasNextPage": false,
+          "hasPreviousPage": false
+        },
+        "totalCount": 0
+      },
+      "note": "A repository with issues switched off or without issues answers with `totalCount: 0`."
+    },
+    "list_pull_requests": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "state": "closed",
+        "perPage": 1,
+        "fields": [
+          "number",
+          "title",
+          "state",
+          "merged",
+          "html_url",
+          "merged_at"
+        ]
+      },
+      "reply": [
+        {
+          "html_url": "https://github.com/your-name/your-repo/pull/359",
+          "merged": true,
+          "merged_at": "2026-12-12T20:11:13Z",
+          "number": 359,
+          "state": "closed",
+          "title": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image"
+        }
+      ]
+    },
+    "list_tags": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "perPage": 2
+      },
+      "reply": [],
+      "note": "A repository without tags answers with an empty list."
+    },
+    "pull_request_read": {
+      "arguments": {
+        "owner": "your-name",
+        "repo": "your-repo",
+        "method": "get",
+        "pullNumber": 359
+      },
+      "reply": {
+        "number": 359,
+        "title": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image",
+        "body": "#149 rest ... (shortened)",
+        "state": "closed",
+        "draft": false,
+        "merged": true,
+        "mergeable_state": "unknown",
+        "html_url": "https://github.com/your-name/your-repo/pull/359",
+        "user": {
+          "login": "your-app[bot]",
+          "id": 1000001
+        },
+        "merged_by": "your-name",
+        "head": {
+          "ref": "feat/149-ubi9-image",
+          "sha": "5dddf4e6f0f343798a89f03434691cf042fe9760",
+          "repo": {
+            "full_name": "your-name/your-repo"
+          }
+        },
+        "base": {
+          "ref": "main",
+          "sha": "6d4cc085b4863d9d812d560d6c18f2e375eb0c75",
+          "repo": {
+            "full_name": "your-name/your-repo"
+          }
+        },
+        "additions": 54,
+        "deletions": 6,
+        "changed_files": 5,
+        "commits": 3,
+        "created_at": "2026-12-12T20:08:02Z",
+        "updated_at": "2026-12-12T20:11:16Z",
+        "closed_at": "2026-12-12T20:11:13Z",
+        "merged_at": "2026-12-12T20:11:13Z"
+      }
+    },
+    "search_code": {
+      "arguments": {
+        "query": "NOTE_SECTIONS repo:your-name/your-repo",
+        "perPage": 1,
+        "fields": [
+          "name",
+          "path",
+          "sha"
+        ]
+      },
+      "reply": {
+        "incomplete_results": false,
+        "items": [
+          {
+            "name": "gen-commands-doc.mjs",
+            "path": "scripts/gen-commands-doc.mjs",
+            "sha": "0ee788034732dd6e2da1f5285106ca32babeac34"
+          }
+        ],
+        "total_count": 2
+      }
+    },
+    "search_repositories": {
+      "arguments": {
+        "query": "your-repo user:your-name",
+        "perPage": 1
+      },
+      "reply": {
+        "total_count": 5,
+        "incomplete_results": false,
+        "items": [
+          {
+            "id": 1476444415,
+            "name": "your-repo",
+            "full_name": "your-name/your-repo",
+            "description": "On-demand MCP ",
+            "html_url": "https://github.com/your-name/your-repo",
+            "language": "JavaScript",
+            "stargazers_count": 0,
+            "forks_count": 0,
+            "open_issues_count": 0,
+            "updated_at": "2026-11-29T12:48:33Z",
+            "created_at": "2026-11-29T09:14:40Z",
+            "private": false,
+            "fork": false,
+            "archived": false,
+            "default_branch": "main"
+          }
+        ]
+      }
+    }
+  }
+}

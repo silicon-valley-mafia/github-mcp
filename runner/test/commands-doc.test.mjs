@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { renderAll, noteProblems, orphanPages, parseNote, allCommands, groupOf, exampleCall, CMD_DIR, NOTE_SECTIONS } from "../../scripts/gen-commands-doc.mjs";
+import { renderAll, noteProblems, orphanPages, parseNote, allCommands, groupOf, exampleCall, CMD_DIR, NOTE_SECTIONS, EXAMPLES_FILE, loadExamples, exampleProblems, realExample } from "../../scripts/gen-commands-doc.mjs";
 import { buildSnapshot, slimTool } from "../../scripts/snapshot-official-tools.mjs";
 
 // docs/commands/ is the per-command reference (TODO #151): one page per command, generated from the tool schemas, the
@@ -99,4 +99,57 @@ test("officialDrift: added = live official names not in the snapshot (own tools 
   for (const n of ["commit_files", "wake_runner", "github", "server_info"]) assert.ok(own.has(n), n);
   const snap = JSON.parse(fs.readFileSync(new URL("../../docs/commands/official-tools.json", import.meta.url), "utf8"));
   assert.equal(snap.tools.filter((t) => own.has(t.name)).length, 0, "snapshot holds no own tool");
+});
+
+// #151 rest: real (shortened, anonymised) example replies for official tools, from docs/commands/official-examples.json.
+test("official-examples.json: every example is valid and lands on its page", () => {
+  const ex = loadExamples();
+  assert.ok(Object.keys(ex).length >= 10, `only ${Object.keys(ex).length} examples`);
+  assert.deepEqual(exampleProblems(), []);
+  for (const [name, e] of Object.entries(ex)) {
+    const page = files[`${name}.md`];
+    assert.match(page, /A real reply \(shortened/, name);
+    assert.ok(page.includes(JSON.stringify(e.reply, null, 2)), `${name}: reply not on the page`);
+    assert.ok(page.includes(JSON.stringify({ tool: name, arguments: e.arguments }, null, 2)), `${name}: call not on the page`);
+  }
+  // official pages without an example keep the generic text
+  const other = allCommands().find((c) => c.source === "official" && !ex[c.name] && !fs.existsSync(path.join(CMD_DIR, "notes", `${c.name}.md`)));
+  assert.match(files[`${other.name}.md`], /The official server's reply, unchanged/);
+});
+
+test("official-examples.json is fork-safe (anonymised) and small", () => {
+  const text = fs.readFileSync(EXAMPLES_FILE, "utf8");
+  assert.doesNotMatch(text, /trycloudflare\.com|workers\.dev|ghp_[A-Za-z0-9]{10}|github_pat_|silicon-valley|deepesh|svm-|github-mcp/i);
+  assert.ok(text.length < 40000, `examples file is ${text.length} bytes - shorten the replies`);
+});
+
+test("exampleProblems: unknown tool, own tool, note clash, bad / unknown / missing arguments, no reply", () => {
+  const all = [
+    { name: "theirs", source: "official", inputSchema: { properties: { owner: {}, repo: {} }, required: ["owner"] }, wrappers: ["verbosity"] },
+    { name: "noted", source: "official", inputSchema: { properties: {} } },
+    { name: "mine", source: "server", inputSchema: { properties: {} } },
+  ];
+  const notes = new Map([["noted", "x"]]);
+  assert.deepEqual(exampleProblems(all, { theirs: { arguments: { owner: "a", verbosity: "lean", token: "auto" }, reply: [] } }, notes), []);
+  assert.deepEqual(exampleProblems(all, {
+    ghost: { arguments: {}, reply: 1 },
+    mine: { arguments: {}, reply: 1 },
+    noted: { arguments: {}, reply: 1 },
+    theirs: { arguments: { repo: "r", typo: 1 } },
+  }, notes).sort(), [
+    "examples/ghost: no such command",
+    "examples/mine: not an official tool (write a note instead)",
+    "examples/noted: has a note too - the note wins, remove the example",
+    "examples/theirs: no reply",
+    "examples/theirs: required argument \"owner\" missing",
+    "examples/theirs: unknown argument \"typo\"",
+  ]);
+  assert.deepEqual(exampleProblems(all, { theirs: { arguments: ["owner"], reply: 1 } }, notes), ["examples/theirs: arguments must be an object"]);
+});
+
+test("realExample renders the call through github and the reply with its note", () => {
+  const r = realExample({ name: "t" }, { arguments: { a: 1 }, reply: { ok: true }, note: "N." });
+  assert.equal(r.call, "```json\n// github\n{\n  \"tool\": \"t\",\n  \"arguments\": {\n    \"a\": 1\n  }\n}\n```");
+  assert.match(r.reply, /```json\n\{\n  "ok": true\n\}\n```\n\nN\.$/);
+  assert.doesNotMatch(realExample({ name: "t" }, { arguments: {}, reply: 1 }).reply, /\n\n[^`]*$/);
 });

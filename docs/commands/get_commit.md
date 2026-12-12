@@ -46,14 +46,68 @@ Get commit details. See "What it does". For calls this server can do better (exa
   "arguments": {
     "owner": "your-name",
     "repo": "your-repo",
-    "sha": "<commit sha>"
+    "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+    "detail": "stats"
   }
 }
 ```
 
 ## Example reply
 
-The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.
+A real reply (shortened: `...` marks a cut; names anonymised):
+
+```json
+{
+  "sha": "a0f6073f37f5d7b00039483aff6b99dfef80c188",
+  "html_url": "https://github.com/your-name/your-repo/commit/a0f6073f37f5d7b00039483aff6b99dfef80c188",
+  "commit": {
+    "message": "#149: UBI 9 container image (Dockerfile.ubi9) tested like the main image (#359)\n\n* #149: Dockerfile.ubi9 (Red Hat UBI 9 image of the self-hosted HTTP mode)\n...",
+    "author": {
+      "name": "your-app[bot]",
+      "email": "1000001+your-app[bot]@users.noreply.github.com",
+      "date": "2026-12-12T20:11:13Z"
+    },
+    "committer": {
+      "name": "GitHub",
+      "email": "noreply@github.com",
+      "date": "2026-12-12T20:11:13Z"
+    }
+  },
+  "author": {
+    "login": "your-app[bot]",
+    "id": 1000001,
+    "profile_url": "https://github.com/apps/your-app"
+  },
+  "committer": {
+    "login": "web-flow",
+    "id": 19864447,
+    "profile_url": "https://github.com/web-flow"
+  },
+  "stats": {
+    "additions": 54,
+    "deletions": 6,
+    "total": 60
+  },
+  "files": [
+    {
+      "filename": ".github/workflows/container.yml",
+      "status": "modified",
+      "additions": 12,
+      "deletions": 3,
+      "changes": 15
+    },
+    {
+      "filename": "Dockerfile.ubi9",
+      "status": "added",
+      "additions": 35,
+      "changes": 35
+    },
+    "... 3 more files"
+  ]
+}
+```
+
+`detail: "stats"` gives per-file counts without patches; `"full_patch"` adds the diffs.
 
 ## Limits and refusals
 
