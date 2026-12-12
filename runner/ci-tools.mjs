@@ -9,6 +9,7 @@
 // `next` = the exact arguments for the next call. Reads only; checks ALLOWED_OWNERS. Loaded by runner/server.mjs.
 import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
+import { regexRunner } from "./safe-regex.mjs";
 
 export const CI_LIMITS = {
   timeoutDefault: 45, timeoutMax: 90, pollDefault: 10, pollMin: 5, pollMax: 30,
@@ -180,12 +181,12 @@ export function searchLog(text, { pattern, ignore_case, context, max_matches, of
   const start = Math.min(numArg(offset, "offset", 1, Number.MAX_SAFE_INTEGER, 1), Math.max(1, lines.length)) - 1;
   const cut = (l) => (l.length > CI_LIMITS.lineMax ? l.slice(0, CI_LIMITS.lineMax) + " ..." : l);
   const hits = [];
-  let i = start, total = 0;
-  for (; i < lines.length; i++) {
-    if (!re.test(lines[i])) continue;
-    total++;
-    if (hits.length >= max) break;
-    hits.push(i);
+  // Bug hunt 2026-12-13: the caller's pattern runs under a time limit (safe-regex.mjs); a runaway regex such as
+  // (a+)+$ used to freeze the whole runner, every connection, while it ran.
+  let i = lines.length;
+  for (const f of regexRunner().lines(re, start ? lines.slice(start) : lines)) {
+    if (hits.length >= max) { i = f.i + start; break; }
+    hits.push(f.i + start);
   }
   // Context blocks: overlapping / touching ranges merge; ">" marks a matching line.
   const blocks = [];

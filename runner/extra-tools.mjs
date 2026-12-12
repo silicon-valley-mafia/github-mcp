@@ -4,6 +4,7 @@
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import { numArg } from "./num-arg.mjs";
+import { regexRunner } from "./safe-regex.mjs";
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
@@ -691,8 +692,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (prefix) checkReadPath(prefix);
       const re = a.regex ? new RegExp(a.pattern, a.ignore_case ? "i" : "") : null;
       const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
-      const hit = (line) => (re ? re.test(line) : (a.ignore_case ? line.toLowerCase() : line).includes(needle));
       const pathRe = a.path_regex ? new RegExp(a.path_regex) : null;
+      // caller regexes run under a time limit (safe-regex.mjs): a runaway pattern used to freeze the whole runner
+      const rx = regexRunner();
+      const pathOk = (p) => !pathRe || rx.test(pathRe, p);
       const ctx = numArg(a.context, "context", 0, 3, 0);
       const maxMatches = numArg(a.max_matches, "max_matches", 1, 2000, 200);
       const maxFile = numArg(a.max_file_bytes, "max_file_bytes", 1, Number.MAX_SAFE_INTEGER, 2000000);
@@ -702,21 +705,22 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // every argument is checked above, before the first GitHub call
       const info = await repoInfo(gh, a.owner, a.repo);
       const ref = a.ref || info.default_branch;
-      const matchAt = (line) => {
-        if (re) { const m = re.exec(line); return m ? m.index : 0; }
-        const i = (a.ignore_case ? line.toLowerCase() : line).indexOf(needle);
-        return i < 0 ? 0 : i;
+      // matching lines of one file: [{ i, at, len }] (line index, match start, match length)
+      const findHits = (lines) => {
+        if (re) return rx.lines(re, lines);
+        const out = [];
+        for (let i = 0; i < lines.length; i++) {
+          const at = (a.ignore_case ? lines[i].toLowerCase() : lines[i]).indexOf(needle);
+          if (at >= 0) out.push({ i, at, len: needle.length });
+        }
+        return out;
       };
-      const clip = (line, at = 0) => {
+      const clip = (line, at = 0, len = 0) => {
         if (line.length <= maxLine) return line;
-        let start = at + needleLen(line, at) > maxLine ? Math.max(0, at - Math.floor(maxLine / 3)) : 0;
+        let start = at + len > maxLine ? Math.max(0, at - Math.floor(maxLine / 3)) : 0;
         if (start + maxLine > line.length) start = line.length - maxLine;
         const end = start + maxLine;
         return (start > 0 ? "\u2026" : "") + line.slice(start, end) + (end < line.length ? "\u2026" : "") + ` [line is ${line.length} chars]`;
-      };
-      const needleLen = (line, at) => {
-        if (!re) return needle.length;
-        const m = re.exec(line.slice(at)); return m ? m[0].length : 0;
       };
       const matches = [];
       const files = new Set();
@@ -727,10 +731,10 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         if (data.includes(0)) { skippedBinary++; return true; }
         scanned++;
         const lines = data.toString("utf8").split(/\r?\n/);
-        for (let i = 0; i < lines.length; i++) {
-          if (!hit(lines[i])) continue;
+        for (const h of findHits(lines)) {
+          const i = h.i;
           if (matches.length >= maxMatches) { truncated = true; return false; }
-          const m = { path: rel, line: i + 1, text: clip(lines[i], matchAt(lines[i])) };
+          const m = { path: rel, line: i + 1, text: clip(lines[i], h.at, h.len) };
           if (ctx) {
             m.before = lines.slice(Math.max(0, i - ctx), i).map((l) => clip(l));
             m.after = lines.slice(i + 1, i + 1 + ctx).map((l) => clip(l));
@@ -777,7 +781,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         const list = tree
           .filter((e) => e.mode !== "120000")
           .map((e) => ({ ...e, rel: e.path ? `${prefix}/${e.path}` : prefix }))
-          .filter((e) => !pathRe || pathRe.test(e.rel));
+          .filter((e) => pathOk(e.rel));
         const want = list.filter((e) => e.size <= maxFile);
         skippedLarge += list.length - want.length;
         if (want.length > TREE_ROUTE.files) {
@@ -806,7 +810,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         // path_prefix is a folder or one file: before, a file path matched nothing (it only took "prefix/...")
         if (!rel || (prefix && rel !== prefix && !rel.startsWith(prefix + "/"))) continue;
         if (prefix) underPrefix++;
-        if (pathRe && !pathRe.test(rel)) continue;
+        if (!pathOk(rel)) continue;
         if (!scanFile(rel, f.data)) break;
       }
       return result({ archive_bytes: tgz.length });

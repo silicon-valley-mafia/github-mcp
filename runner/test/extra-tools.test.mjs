@@ -678,3 +678,41 @@ test("#275 update_ref names a commit that is not in the repository (GitHub only 
   assert.equal(gh.refs["heads/main"], A);
   assert.equal("heads/new" in gh.refs, false);
 });
+
+// Bug hunt 2026-12-13: caller regexes run with a time limit (safe-regex.mjs). A runaway pattern used to freeze the
+// whole runner - every connection - while it ran.
+import { regexRunner, setRegexBudget } from "../safe-regex.mjs";
+import { searchLog } from "../ci-tools.mjs";
+const RUNAWAY = "(a+)+$";
+const EVIL = "a".repeat(40) + "!";
+
+test("safe-regex: normal patterns answer as before; a runaway one is stopped with a clear message", () => {
+  const rx = regexRunner(5000);
+  assert.deepStrictEqual(rx.lines(/o+/, ["foo", "bar", "zoo"]), [{ i: 0, at: 1, len: 2 }, { i: 2, at: 1, len: 2 }]);
+  assert.equal(rx.test(/^a\//, "a/b"), true);
+  const g = /x/g;
+  assert.equal(rx.test(g, "x"), true, "a g flag does not carry lastIndex between calls");
+  assert.equal(rx.test(g, "x"), true);
+  assert.equal(rx.lines(g, ["x", "x", "y"]).length, 2, "nor between lines");
+  assert.equal(rx.replace(/(b)/, "abc", "[$1]"), "a[b]c");
+  const t0 = Date.now();
+  assert.throws(() => regexRunner(150).lines(new RegExp(RUNAWAY), [EVIL]), /ran for more than 0.15 s.*simplify the pattern/);
+  assert.ok(Date.now() - t0 < 3000, `stopped quickly (${Date.now() - t0} ms)`);
+  assert.deepStrictEqual(regexRunner(5000).lines(/a/, ["a"]), [{ i: 0, at: 0, len: 1 }], "works again afterwards");
+});
+
+test("grep_repo + search_job_log: a runaway pattern fails fast instead of freezing the runner", async () => {
+  setRegexBudget(150);
+  try {
+    const tgz = tarball([["me-r-abc/" + "a".repeat(40) + "!", EVIL + "\n"]]);
+    const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+    const t = makeExtraTools({ gh });
+    await assert.rejects(t.grep_repo({ owner: "me", repo: "r", pattern: RUNAWAY, regex: true }), /ran for more than/);
+    await assert.rejects(t.grep_repo({ owner: "me", repo: "r", pattern: "a", path_regex: RUNAWAY }), /ran for more than/);
+    assert.throws(() => searchLog("ok\n" + EVIL + "\n", { pattern: RUNAWAY }), /ran for more than/);
+    // and ordinary searches still work under the same short budget
+    assert.equal((await t.grep_repo({ owner: "me", repo: "r", pattern: "a+!", regex: true })).match_count, 1);
+    const r = searchLog("x\nerr 1\ny\nerr 2\n", { pattern: "^err", max_matches: 1, context: 0 });
+    assert.deepEqual([r.matches, r.next_offset], [1, 4], "max_matches still stops at the next hit");
+  } finally { setRegexBudget(); }
+});
