@@ -221,6 +221,19 @@ test("concat_parts joins in order, checks SHA-256, can delete the parts", async 
   assert.deepEqual(waits, [1500, 3000], "a missing part is re-read twice (read-after-write lag), then fails");
 });
 
+test("concat_parts: a part listed twice is joined twice but deleted once", async () => {
+  const p1 = Buffer.from("ab"), p2 = Buffer.from("c");
+  const gh = fakeGh({ "me/r": fakeRepo({ "x.001": p1, "x.002": p2 }) });
+  const t = makeFileTools({ gh, sleep: async () => {} });
+  const r = await t.concat_parts({ owner: "me", repo: "r", branch: "main", message: "m",
+    parts: ["x.001", "x.002", "x.001"], target: "x.bin", delete_parts: true });
+  assert.equal(r.bytes, 5);
+  assert.deepEqual(gh.posted.blobs.at(-1), Buffer.from("abcab"));
+  const tree = gh.posted.trees.at(-1).tree;
+  assert.equal(tree.filter((e) => e.path === "x.001").length, 1, "x.001 deleted once");
+  assert.equal(tree.filter((e) => e.path === "x.002").length, 1);
+});
+
 test("read_file_padded: base64 + checks, padded past min_output_bytes, by path or blob sha", async () => {
   const data = Buffer.from([137, 80, 78, 71, 0, 1]);
   const repos = { "me/r": fakeRepo({ "img/v.png": data }) };
