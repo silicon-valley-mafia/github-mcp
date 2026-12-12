@@ -54,26 +54,28 @@ export function outcomeOf(body) {
 // e.g. patch_text's "closest line"). Order matters: the first match wins.
 export const ERR_KINDS = [
   ["refused", /refused|off limits|not allowed|outside ALLOWED_OWNERS|read-only connection|needs approval|emergency stop|is the default branch/i],
-  ["stale_head", /stale plan|not the expected|branch (\S+ )?moved|moved while writing|expected_head_sha|expected_blob_sha|differs? from the plan/i],
+  ["stale_head", /stale plan|not the expected|do not hold the expected text|branch (\S+ )?moved|moved while writing|expected_head_sha|expected_blob_sha|differs? from the plan/i],
   ["ambiguous", /found \d+ time(s|\(s\))|matches \d+ time(s|\(s\))|must match exactly once|more than once/i],
-  ["no_match", /closest line|did not match|no match|anchor .*not found|target .*not found|not found in the file/i],
+  ["no_match", /closest line|did not match|no match|regex matched 0 time|anchor .*not found|target .*not found|not found in the file/i],
   ["rate_limit", /rate limit|\b429\b|secondary limit/i],
   // After rate_limit (secondary limits also come as 403). Official tools pass GitHub's own words on (2026-12-09 audit:
   // "403 Resource not accessible by integration", "Upgrade to GitHub Pro" were all "other").
   ["no_access", /\b403\b|resource not accessible|not accessible by|upgrade to github pro|must have admin|not supported for|are not supported|advanced security (is )?not enabled|does not have github advanced security/i],
   ["too_large", /too large|\b413\b|exceeds|over the limit|bytes, over \d|is over \d+ bytes|at most \d+ files/i],
-  ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward|no new commits|already up.to.date/i],
+  ["conflict", /\b409\b|conflict|already exists|not a fast[- ]forward|no new commits|already up.to.date|no commits between|is a folder on \S+; writing a file there/i],
+  // #177 (2026-12-12): GitHub has not published it yet (a job / run still in progress) - retry later, not a fault.
+  ["not_ready", /still in.progress|logs will be available when|publishes a job.s log only when/i],
   ["gone_session", /session .*(gone|expired|closed|earlier runner)|upload .*(gone|expired|not found)/i],
-  ["not_found", /not found|\b404\b|does not exist|no such|could not resolve to an? |could not find a/i],
+  ["not_found", /not found|\b404\b|does not exist|no such|could not resolve to an? |could not find a|no release with tag|has no log for it/i],
   // + 2026-12-09 bug hunt: unknown tool names, lines past the end of a file, an upload piece without upload_id were "other".
   // + 2026-12-10: "length -5: give 0 or more bytes", "unknown action", "create needs a title" were "other" too.
   // + 2026-12-10 (e2e audit): default-branch refusal, GHAS not enabled, "Could not resolve to an Organization",
   //   "Could not find a Copilot space", "no new commits", "not marked as a template" were "other".
   // + 2026-12-10 (ChatGPT patch_text / append_text): "found 2 time(s)", "these changes differ from the plan",
   //   "branch <name> moved while writing" were "other" (the patterns wanted "times", "differs", "branch moved").
-  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|not marked as a template|is backwards|lines start at 1 \(got|given twice|is written as a file and is also the folder|contains a repeat|can't block itself|can't be its own sub-issue|nothing to do \(give|rejected the session or pagination parameters|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w/i],
+  ["bad_args", /must be|is required|missing required|required parameter|unknown method|invalid method|invalid|unknown (field|argument)|bad (path|branch|repo|owner|id)|bad repository|is a file, not a folder|is a folder, not a file|give (exactly )?one|not a number|expected .* got|unknown tool|lines start at \d+ but|start a new upload with seq 0|give \d+ or more|unknown action|not marked as a template|is backwards|lines start at 1 \(got|given twice|is written as a file and is also the folder|contains a repeat|can't block itself|can't be its own sub-issue|nothing to do \(give|rejected the session or pagination parameters|\b(create|update|edit|delete|search|add|remove|get|list) needs an? \w|outside the file|start <= end|, not both|only with lines|are the same|not valid base64|cannot have content|text is empty|works only inside|works with REST paths only|bad topic|give owner and repo too/i],
   ["timeout", /timed? ?out|ETIMEDOUT|aborted|OUTCOME_UNKNOWN/i],
-  ["upstream", /GitHub API 5\d\d|\b50[234]\b|ECONNRESET|socket hang up/i],
+  ["upstream", /GitHub API 5\d\d|\b50[0234]\b|ECONNRESET|socket hang up|GitRPC::/i],
 ];
 // The error text of a JSON-RPC reply (null = not an error). A failed command tool (gh_run, git_run, run_command) answers
 // with a JSON object { command, exit_code, stderr, ... }: audit 2026-12-10 found 5 gh_run errors logged as kind "other"

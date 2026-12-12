@@ -33,6 +33,7 @@ export function usageView(d, names) {
     ambiguous: ["edit text found twice", "an edit's old text matched more than once; the caller must say which"],
     too_large: ["too large", "the file, folder or repository was over a size limit"],
     conflict: ["conflict", "it already existed, or GitHub refused the change as conflicting"],
+    not_ready: ["not ready yet", "GitHub has not published it yet (a run or job still in progress); retry later"],
     gone_session: ["session ended", "a git session or upload was on a runner that has since been replaced"],
     timeout: ["took too long", "the call was stopped before it finished"],
     upstream: ["GitHub trouble", "GitHub answered 5xx or the connection broke"],

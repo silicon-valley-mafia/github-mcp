@@ -271,6 +271,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   async function git(s, args, timeoutMs = cfg.commandMs, tok = null) {
     // #160: git talks to GitHub itself, so pool.fetch never sees it; count one request per network command as
     // "<source>/git" (the real number of HTTP round trips inside git is not visible here).
+    // #177 (audit 2026-12-11, TDrive): a session whose folder vanished (disk clean-up / earlier failure) made git fail
+    // with a bare "spawn git ENOENT" (Node reports a missing cwd that way). Say the session is gone instead.
+    if (s && !fs.existsSync(s.dir)) {
+      drop(s.id, "its folder on the runner was removed");
+      refuse(`git session ${s.id} is gone: its folder on the runner was removed; open a new one with git_session_open (unpushed changes in it are lost)`);
+    }
     if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf((s && s.tok) || tok || tokNow())) || "unknown"}/git`);
     const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs });
     return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
