@@ -48,7 +48,8 @@ Other id forms: `your-name/your-repo` (facts + README), `your-name/your-repo:doc
 
 ## Limits and refusals
 
-- Read-only; allowed owners only.
+- Read-only; allowed owners only. A missing or unreadable item: `... not found (or not readable with this token)`.
+- Issues and pull requests: the first 100 comments; pull requests also list the first 100 changed files.
 - `text` is cut at 60,000 characters (`metadata.truncated: true`); use [`read_file_any_size`](read_file_any_size.md) for big files.
 
 ## Related

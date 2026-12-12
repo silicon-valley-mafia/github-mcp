@@ -1,5 +1,9 @@
 # Local mode: run the server on your own computer
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: running the server on your own computer over stdio, with client set-up and settings.
+
 Local mode runs the same tools as the hosted runner, on your own Windows, macOS or Linux machine. It talks to your
 MCP client over **stdin / stdout** (the "stdio" transport), so it needs **no Cloudflare Worker, no GitHub Actions runner,
 no tunnel and no client key**. Use it with any client that can start a local MCP server: Claude Desktop (also on the
@@ -117,9 +121,12 @@ Check with `server_info`: the `run_command` section shows whether it is on, why 
 
 ## How it differs from the hosted server
 
-- **No Worker in front.** The Worker's per-connection profiles, read-only connections, write confirmations and
-  the `github` / `github_call` entry tools do not exist locally. The custom tools still check `ALLOWED_OWNERS`;
-  the official tools can do whatever the token allows.
+- **No Worker in front.** The Worker's per-connection profiles, read-only connections and its yes / no question
+  before destructive calls (asked only of clients that support MCP forms; [PROTOCOL.md](PROTOCOL.md)) do not exist
+  locally. The custom tools still check `ALLOWED_OWNERS`; the official tools can do whatever the token allows.
+- **Every tool is listed by its own name.** The Worker's short default listing and its `github` / `github_call` entry
+  tools are not used in local mode (the runner code that unwraps them only acts on calls the Worker forwards), so call
+  tools directly. Narrow a long list with `REMOTE_TOOLSETS`.
 - **No time limit.** The server runs until the client closes it; no hand-overs. Uploads and git sessions are kept
   until then (`server_info.lifecycle.mode` is `local`).
 - **Logs go to stderr.** Most clients show them in their MCP log view. stdout carries only MCP messages.

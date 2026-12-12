@@ -1,5 +1,10 @@
 # Setting up your own copy
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+**What this file is for:** the required steps to run your own copy (about 20 minutes, no command line). Optional
+extras come after, in [OWNER-SETUP.md](OWNER-SETUP.md).
+
 Everything deployment-specific comes from your own GitHub repository, secrets and Cloudflare account. Nothing in the
 code names a particular user, repository or Worker address, so a copy works unchanged.
 
@@ -33,6 +38,8 @@ Settings -> Secrets and variables -> Actions -> Variables:
 |---|---|
 | `ALLOWED_OWNERS` | the owner of this repository. Users / organizations (comma separated) whose repos the custom binary tools may write to. |
 
+All other optional variables and secrets are listed in [OWNER-SETUP.md](OWNER-SETUP.md) section 3.
+
 Optional secret (same environment `custom-github-mcp`): `WORKER_URL`, only if you put the Worker on your own
 domain; otherwise the address is looked up from Cloudflare. It is a secret, not a variable, so it never shows in
 the public run logs.
@@ -40,8 +47,9 @@ the public run logs.
 ## 4. Deploy
 
 Actions -> **"ops: test + deploy Worker"** -> Run workflow. It runs the tests, creates the KV
-namespace `custom-github-mcp-state`, deploys the Worker and uploads its secrets. It also runs by itself on every push to
-`worker/`, `runner/` or `scripts/`.
+namespace `custom-github-mcp-state`, deploys the Worker and uploads its secrets. It stops early and names any of the five
+secrets that is missing. It also runs by itself on every push to `main` that changes `worker/`, `runner/`, `scripts/`
+or the deploy workflow itself.
 
 ## 5. Your server address
 

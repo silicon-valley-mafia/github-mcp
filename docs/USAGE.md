@@ -1,5 +1,10 @@
 # Using the custom GitHub MCP
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+What this file is for: how to connect to the server and use its tools, what each setting and limit does, and which
+errors mean "try again". Versions in headings say when a feature arrived (live 2026-12-12: runner 0.59.0, Worker 0.42.0).
+
 For any MCP client (Copilot Studio agents, VS Code, Claude, scripts). Set up your own copy first: [SETUP.md](SETUP.md).
 Every tool's arguments: [TOOLS.md](TOOLS.md) (generated from the code); every command explained with examples: [commands/](commands/README.md). Rules to paste into an agent:
 [AGENT-INSTRUCTIONS.md](AGENT-INSTRUCTIONS.md). Something not working: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
@@ -42,18 +47,31 @@ same tool again with the same arguments."*
 2. **Every tool that exists only on GitHub's hosted MCP server** (`api.githubcopilot.com/mcp/`), e.g. Copilot Spaces
    and `github_support_docs_search`: bridged with the same token. Tools the hosted server shows only to some accounts
    (e.g. `create_pull_request_with_copilot`, which needs the Copilot coding agent) appear when your account has them.
-3. **Exact binary / large-file tools** (ours):
+3. **Our own tools** (43 on runner 0.59.0, 2026-12-12). Every argument: [TOOLS.md](TOOLS.md); examples per tool:
+   [commands/README.md](commands/README.md). The full list: `read_file_any_size`, `write_binary`, `upload_chunk`,
+   `delete_upload`, `commit_files`, `append_text`, `list_files`, `read_blob`, `delete_branch`, `delete_repository`,
+   `update_ref`, `update_repository`, `issue_dependencies`, `grep_repo`, `sub_issues`, `patch_text`, `actions_cleanup`,
+   `copy_path`, `concat_parts`, `read_file_padded`, `download_folder`, `fetch_url`, `wait_for_checks`,
+   `search_job_log`, `read_pull_requests`, `repo_overview`, `upload_release_asset`, `milestones`,
+   `read_issue_comments`, `create_repository_from_template`, `search`, `fetch`, `wiki`, `undo_commit`, `github_api`,
+   `git_session_open`, `git_session_write`, `git_run`, `git_push`, `git_session_close`, `git_branch_transfer`,
+   `gh_run`, `server_info`. The exact binary / large-file ones:
 
 | Tool | Use |
 |---|---|
-| `read_file_any_size` | any file up to 100 MB, exact bytes; always size, SHA-256, git blob sha; content inline when the slice is at most `max_inline_bytes` (default 30000, max 200000); `offset` / `length` for slices; `as`: auto / text / base64 / none |
+| `read_file_any_size` | any file up to 100 MB, exact bytes; always size, SHA-256, git blob sha; content inline when the slice is at most `max_inline_bytes` (default 30000, max 200000); `offset` / `length` for slices; `as`: auto / text / base64 / none / link (a resource link instead of the content) / image (PNG/JPEG/GIF/WebP up to 1 MiB as an MCP image item) |
 | `write_binary` | one file with exact bytes; source `content_base64`, `url` (https, the runner downloads it) or `upload_id`; `expected_sha256` refuses on mismatch; never forced |
 | `upload_chunk` | big files in small pieces (e.g. 3,600 base64 characters); start with `seq` 0 and no `upload_id`; pieces live only while the runner is up; store limits: see "Uploading more" |
-| `commit_files` | many files in one atomic commit (text, base64, upload_id, delete); retries if the branch moved, unless `expected_head_sha` is given; deleting a path that is not there is skipped and listed in `not_found` |
-| `append_text` | append on the server side (old content never passes through the client); safe with parallel writers |
+| `commit_files` | many files in one atomic commit (text, base64, upload_id, delete); retries if the branch moved, unless `expected_head_sha` is given; deleting a path that is not there is skipped and listed in `not_found`; `dry_run` / `plan` (see below) |
+| `append_text` | append on the server side (old content never passes through the client); safe with parallel writers; `dry_run` / `plan` |
 | `list_files` | files under a folder with size, blob sha, MIME type, over-1-MiB flag |
 
 4. **`wake_runner`** (Worker).
+
+**Preview first: `dry_run` and `plan`.** `commit_files`, `patch_text`, `append_text` and `undo_commit` take
+`dry_run: true`: nothing is written; the reply shows what would change (a diff per file, blob shas) and a `plan`
+token. The same call with `plan: <token>` then writes exactly that, or refuses if the branch moved meanwhile (run the
+dry run again).
 
 Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of your repository); writes refuse
 `.git/`, absolute paths, `..`, empty segments and backslashes, and `.github/workflows/` unless the connection's
@@ -112,12 +130,12 @@ Scratch folders (`git-sessions`, `gh-cli`, uploads) are deleted when the runner 
 
 ## Reserve token — more than 5,000 calls an hour (runner 0.18.0, TODO-6 #103)
 
-GitHub gives a personal token 5,000 REST calls per hour **per account**: every token of the same account shares that one bucket, so a second PAT of the same account adds nothing. A reserve only helps with its own bucket:
+(#103 = the TODO item "reserve token".) GitHub gives a personal token 5,000 REST calls per hour **per account**: every token of the same account shares that one bucket, so a second PAT of the same account adds nothing. A reserve only helps with its own bucket:
 
 | Reserve | Own bucket | Set up |
 |---|---|---|
 | **GitHub App** (recommended, works with one account) | at least 5,000/h per installation; +50/h per repo above 20 repos; at most 12,500/h | variable `GH_APP_ID`, secret `GH_APP_PRIVATE_KEY`, optional variable `GH_APP_INSTALLATION_ID` (OWNER-SETUP.md) |
-| PAT of **another** GitHub account | that account's 5,000/h | secret `MCP_GH_PAT_B` (checked at start: same account → not used, reason in `server_info`) |
+| PAT of **another** GitHub account | that account's 5,000/h | secret `MCP_GH_PAT_B`; `runner.yml` passes it to runner A as `RESERVE_PAT` (on runner B of the split layout the roles swap: `MCP_GH_PAT_B` is B's main token and `MCP_GH_PAT` its `RESERVE_PAT`). Checked at start: same account → not used, reason in `server_info` |
 
 How it works: the main token `MCP_GH_PAT` is used until it has `TOKEN_RESERVE_SWITCH_AT` (100) calls left this hour or GitHub answers "rate limit"; then the reserve with the most calls left takes over until the main token's hour resets. `off` = never use a reserve. Our own tools repeat a call GitHub refused for rate limit once with the reserve (GitHub did not carry it out). Official read tools (`get_*`, `list_*`, `search_*`) are repeated too; official write tools are not (one tool can make several GitHub calls) — the reply says the next call uses the reserve. `gh_run`, git sessions and the hosted MCP bridge take the current token per call.
 
@@ -151,7 +169,7 @@ fine-grained, repository-limited, expiring token; remove it on the admin page wh
 ## Choosing the GitHub identity per call — `token` (runner 0.49.0, #152)
 
 Every tool that talks to GitHub takes an optional `token` argument (not `server_info`, `upload_chunk`,
-`delete_upload`, `run_command`, `wake_runner`):
+`delete_upload`, `run_command` (local mode only, [LOCAL.md](LOCAL.md)), `wake_runner`):
 
 | `token` | Runs as | Hourly pool | Author shown on commits / PRs / comments |
 |---|---|---|---|
@@ -234,18 +252,18 @@ KV writes (free plan: 1,000 a day): no tool call, `tools/list` or `initialize` w
 
 ## Extra tools (runner 0.4.0, TODO #78)
 
-Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01. Per-caller permissions come later with #76; until then every caller with the key can use them. Prefer official tools when they can do the job.
+Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01 (#78 = the TODO item "extra tools"). Per-connection permissions (#76, since added) apply to them like to every tool: [PERMISSIONS.md](PERMISSIONS.md). Prefer official tools when they can do the job.
 
 | tool | use it for | arguments (required in bold) | guard |
 |---|---|---|---|
 | `read_blob` | exact bytes of a blob by SHA (e.g. old or deleted versions) | **owner, repo, blob_sha**, offset, length, max_inline_bytes, as, name_hint | verifies git blob SHA |
-| `grep_repo` | search a whole repo incl. private ones (official code search can't) | **owner, repo, pattern**, ref, regex, ignore_case, path_prefix, path_regex, context, max_matches, max_file_bytes | 1 tarball download; binary/large files skipped |
+| `grep_repo` | search a whole repo incl. private ones (official code search can't) | **owner, repo, pattern**, ref, regex, ignore_case, path_prefix, path_regex, context, max_matches, max_file_bytes, max_line_chars (default 300, 20–5000; a longer line shows the part around the match), fields | 1 tarball download; binary/large files skipped |
 | `patch_text` | edit big files without re-emitting them | **owner, repo, branch, message** + **path, edits** (one file) or **files** (`[{path, edits, expected_blob_sha}]`, up to 20 files / 200 edits, one commit), expected_blob_sha; each edit = **one** target + `new`: `old`, `regex` (+ `flags`), `after` / `before`, `between` (`[start, end]`, + `inclusive`), `lines` (`"7"`, `"120-140"`, 7 or `[120, 140]`; + `expect`), `at_line`; `count` (1 by default, 0 = all) or `nth` (1 = first, -1 = last); `ignore_whitespace` | any failing edit in any file -> nothing written; unknown edit fields refused; see [patch_text edit kinds](#patch_text-edit-kinds) |
 | `delete_branch` | delete a branch | **owner, repo, branch**, expected_sha | refuses the default branch; returns the SHA to restore it |
 | `update_ref` | move or rewind a branch or tag | **owner, repo, ref, sha**, force, expected_sha, create_if_missing | fast-forward only unless `force`; returns the old SHA to undo |
 | `update_repository` | settings: name, description, homepage, visibility, default_branch, has_*, is_template, archived, merge options, topics | **owner, repo** + only the fields to change | sends only the given fields; topics via their own endpoint |
 | `delete_repository` | delete a repo | **owner, repo, confirm** | `confirm` must equal `owner/repo` |
-| `issue_dependencies` | blocked-by / blocking links | **owner, repo, issue_number, action** (list_blocked_by, list_blocking, add, remove), blocking_issue_number, blocking_owner, blocking_repo | lean output |
+| `issue_dependencies` | blocked-by / blocking links | **owner, repo, issue_number, action** (list_blocked_by, list_blocking, add_blocked_by, remove_blocked_by), blocking_issue_number (the issue that blocks issue_number), blocking_owner, blocking_repo | lean output |
 | `sub_issues` | list / add / remove / reprioritize sub-issues | **owner, repo, issue_number, action**, sub_issue_number, sub_owner, sub_repo, replace_parent, after_number, before_number | lean output |
 
 PAT needs: Administration RW for `update_repository` / `delete_repository`; Issues RW for dependencies and sub-issues; Contents RW for the rest. `update_ref` moving a branch to commits that change `.github/workflows/` also needs Workflows RW. See [PERMISSIONS.md](PERMISSIONS.md).
@@ -351,6 +369,7 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | dry_run | **default true**: only reports what would go. Pass `false` to delete |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | `logs_artifacts` only: continue below this run id (returned by the previous batch) |
+| time_budget_ms | stop a batch after this long (default 70000, 5000–90000; runner 0.8.7, see below); the reply then says `done: false` |
 
 - Runs that are not completed (queued, in progress) are never touched.
 - Delete calls are spaced 0.6 s apart; on a GitHub rate limit the batch stops cleanly (`stopped`) and can be repeated later.
@@ -476,9 +495,11 @@ branch merges / compare, Actions variables, collaborators, milestones, commit st
 | `body` | JSON body for `POST` / `PUT` / `PATCH` / `DELETE` |
 | `accept` | Optional media type: `application/vnd.github.raw+json`, `application/vnd.github.diff`, ... |
 | `graphql` + `variables` | A GraphQL document instead of `method` + `path` |
-| `all_pages` + `max_items` | `GET` lists only: follows `page=1,2,...` in whole pages (at most 20), merges the list (also `{total_count, items}`-style replies); `_auto_paging.next_page` says where to continue |
+| `repo` (+ `owner`) | GraphQL only: the repository the query is about (`OWNER/REPO`, or `owner` + `repo` = name), so the call uses that repository's token (e.g. another account's repo via the connect App or an extra token). Default: taken from `variables` owner + name (or repo) when that owner is allowed |
+| `all_pages` + `max_items` | `GET` lists only: `max_items` default 1000, max 5000 (not the 200 / 1000 of the official tools' auto-paging); follows `page=1,2,...` in whole pages (at most 20), merges the list (also `{total_count, items}`-style replies); `_auto_paging.next_page` says where to continue |
 | `verbosity` | `full` / `lean` / `minimal`, as for the official tools |
 | `fields` | (runner 0.26.0) REST only: keep just these keys in every list item, or in the single object, e.g. `["number", "title", "head.sha"]`. Dotted paths go into objects and through arrays (`labels.name`); a missing key is left out; up to 50 names, also as comma text. The reply echoes `fields`. Applied after `verbosity`, so with `lean` a user is already its login (`"user"`, not `"user.login"`). |
+| `show_tokens` | REST only: `true` keeps the short-lived tokens GitHub puts in some replies (`temp_clone_token`, `?token=` on raw download links). By default they are hidden and the reply says `tokens_hidden` |
 
 Unknown arguments are refused with the list of valid ones (runner 0.26.0) - before that, a typo such as `feilds`
 or a `fields` on an older runner was silently ignored and the full reply came back.
@@ -516,7 +537,7 @@ several commits in one push, Git LFS. A session is a private clone on the runner
 | Tool | Does |
 |---|---|
 | `git_session_open` `{owner, repo, ref?, depth?}` | Clones (file contents load on demand) and returns `session_id` |
-| `git_session_write` `{session_id, files: [{path, text \| content_base64 \| delete, executable}]}` | Edits the work tree (not committed) |
+| `git_session_write` `{session_id, files: [{path, text \| content_base64 \| delete, executable, append}]}` | Edits the work tree (not committed); `append: true` adds the text / bytes to the end of the file instead of replacing it (creates it if missing), so a big file never has to be sent whole |
 | `git_run` `{session_id, args: [...]}` | One git command as an argument list without `git` |
 | `git_push` `{session_id, owner, repo, branch, tags?, force_with_lease?}` | Pushes HEAD to `branch` (+ tags); uploads LFS objects first |
 | `git_session_close` `{session_id}` | Deletes the clone (unpushed work is lost) |
@@ -600,20 +621,22 @@ the older commit statuses.
 
 - Give `ref` (commit SHA, branch or tag) **or** `pull_number` (its current head commit is used).
 - `timeout_s`: longest wait, 0–90 seconds, default 45 (fits ChatGPT's ~60 s and Copilot Studio's 120 s tool limits).
-  `0` = look once and answer at once. `poll_s`: seconds between looks, 5–30, default 10.
+  `0` = look once and answer at once. A larger value is capped at 90 and reported in `adjusted` (for a longer wait,
+  call again with `next`). `poll_s`: seconds between looks, 5–30, default 10.
 - `state` in the reply:
 
   | state | meaning |
   |---|---|
   | `success` | every check finished; none failed (skipped and neutral count as passed) |
-  | `failure` | every check finished; at least one failed, timed out, was cancelled or needs action |
+  | `failure` | every check finished; at least one failed, timed out or needs action |
+  | `cancelled` | every check finished; none failed, but some were cancelled (e.g. no runner picked the job up, or a newer push replaced the run) |
   | `failing` | at least one failed, others still running (returned at once while `fail_fast` is true, the default) |
   | `pending` | still running when `timeout_s` ran out |
   | `no_checks` | nothing reported yet (checks can take a few seconds to appear) or the repository has no CI |
 
 - When the state is not final, the reply has `next`: the exact arguments for the next call, pinned to the same commit
   SHA, so a push in between doesn't change what is watched. After `failing`, `next` has `fail_fast: false`.
-- `counts` (total / success / failure / pending / skipped) and `checks` (name, kind, status, conclusion, link).
+- `counts` (total / success / failure / cancelled / pending / skipped; a cancelled check never counts as a failure) and `checks` (name, kind, status, conclusion, link).
 - For failed **GitHub Actions** jobs, `failed` lists the failed step, the error lines (up to 20, the ones nearest the
   failure) and the `log_lines` lines just before the job stopped (default 40, max 200, `0` = don't download logs),
   with colours and timestamps removed. "Stopped" = the first `##[error]` line, so the later "Post job cleanup" output
@@ -625,7 +648,9 @@ the older commit statuses.
   `"test"` also matches `ubuntu-latest`.
 - `ignore` (runner 0.23.3): skip checks whose name is **exactly** one of these (not case-sensitive). Use it for jobs
   that never finish soon, e.g. a long-running service job that runs on the same commit (in this repository: the MCP
-  `runner` job, so `"ignore": ["runner"]`). Kept in `next`.
+  `runner` job, so `"ignore": ["runner"]`). `*` is a wildcard: `"*macos*"` skips every check with macos in its name
+  (a plain word still matches only that exact name). Kept in `next`. If `ignore` leaves out every check reported so
+  far, the reply's `filter_note` says so.
 - Token permissions: on **private** repositories a fine-grained token needs **Checks: read** (check runs, i.e.
   GitHub Actions jobs) and **Commit statuses: read**; public repositories need neither. If one kind is refused, the
   other is still used and `warnings` says which permission is missing; only when both are refused does the call fail.
@@ -700,8 +725,8 @@ does that part.
   repository. Up to 100 MB per call (GitHub itself allows 2 GiB per asset).
 - `name`: the asset file name (default: the `from_path` file name); plain name only, no `/`. Optional `label`.
   `content_type` is guessed from the name (`.zip` → `application/zip`, unknown → `application/octet-stream`).
-- An asset with the same name is **refused** (`uploaded: false`, `existing_asset_id`) unless `overwrite: true`, which
-  deletes the old asset first — so `overwrite: true` counts as a **destructive** call for connection permissions.
+- An asset with the same name is **refused** (`uploaded: false`, `existing_asset_id`) unless `overwrite: true`: the
+  new file is uploaded first and the old asset is deleted only after that worked — so `overwrite: true` counts as a **destructive** call for connection permissions.
 - `expected_sha256`: nothing is uploaded when the bytes differ. After the upload, GitHub's stored size is compared with
   the bytes sent; a difference is an error, not a success.
 - Reply: `asset` (id, name, label, size, content_type, state, download_url), `sha256`, `bytes`, `release` (id, tag,
@@ -717,7 +742,7 @@ Every admin-page save / reset (connections, presets, token page, connect-App app
 Owner ruling 2026-12-02: tools that only duplicate a generic channel are not listed. `tools/list` shows:
 
 - **mandatory:** `server_info`, `wake_runner`
-- **our tools with a real advantage:** `read_file_any_size`, `read_blob`, `list_files`, `grep_repo`, `write_binary`, `upload_chunk`, `commit_files`, `append_text`, `patch_text`, `copy_path`, `concat_parts`, `update_ref`, `delete_branch`
+- **our tools with a real advantage:** `read_file_any_size`, `read_blob`, `list_files`, `grep_repo`, `download_folder`, `write_binary`, `upload_chunk`, `commit_files`, `append_text`, `patch_text`, `copy_path`, `concat_parts`, `update_ref`, `delete_branch`, `fetch_url` (17 core tools with the two mandatory ones; `PREFIX_CORE` in `worker/src/listing.js`)
 - **`github`** — the single prefix command for everything generic. Give exactly one of:
 
 | form | goes to |
@@ -728,9 +753,9 @@ Owner ruling 2026-12-02: tools that only duplicate a generic channel are not lis
 | `github {find: "actions logs", limit?}` | search the reachable tools (answered by the Worker, no runner) |
 | `github {schema: ["get_job_logs"]}` | their full input schemas |
 
-The Worker unwraps `github` into a normal call of the inner tool **before** permissions, rate limits, the audit log, routing (#95) and forwarding: rules and results are exactly the inner tool's, and the audit log records the inner tool. Its description lists every reachable tool name. Nothing is removed: every tool is still callable by its own name, and `github_call` / `github_tools` keep working as aliases for older clients.
+The Worker unwraps `github` into a normal call of the inner tool **before** permissions, rate limits, the audit log, routing (#95, the runner layout below) and forwarding: rules and results are exactly the inner tool's, and the audit log records the inner tool. Its description lists every reachable tool name. Nothing is removed: every tool is still callable by its own name, and `github_call` / `github_tools` keep working as aliases for older clients.
 
-**Extra tools listed directly (`LISTED_TOOLS`, Worker 0.7.2):** by default the prefix listing also shows `delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded` as their own tools, so a client can ask for confirmation per tool. Value: `""` / unset = those six, `none` = none (only the 15 core tools + `github`), or a comma list of any tool names (official ones too, e.g. `get_job_logs`). Unlisted tools stay reachable through `github`. Applies to every connection; ignored in compact / full mode.
+**Extra tools listed directly (`LISTED_TOOLS`, Worker 0.7.2):** by default the prefix listing also shows `delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded` as their own tools, so a client can ask for confirmation per tool. Value: `""` / unset = those six, `none` = none (only the 17 core tools + `github`), or a comma list of any tool names (official ones too, e.g. `get_job_logs`; up to 40). Live value on 2026-12-12: `actions_cleanup,read_file_padded,search,fetch`. Unlisted tools stay reachable through `github`. Applies to every connection; ignored in compact / full mode.
 - **Admin page:** section "Tools listed directly" (ticks + other names, Save / Default / None). It applies at once AND writes the repo variable `LISTED_TOOLS` (deletes it for the default), so later settings runs keep it.
 - **An LLM (or you) via the MCP:** `github {gh: {owner: "<you>", repo: "github-mcp", args: ["variable", "set", "LISTED_TOOLS", "--body", "none"]}}` (or `["variable", "delete", "LISTED_TOOLS"]` for the default), then run the workflow `worker-settings.yml` (`github {tool: "actions_run_trigger", arguments: {method: "run_workflow", owner: "<you>", repo: "github-mcp", workflow_id: "worker-settings.yml", ref: "main"}}`). Clients re-read the list on their next refresh.
 
@@ -738,12 +763,12 @@ Modes (`TOOL_LISTING` variable / setting, or the per-connection `listing` column
 
 ## Compact tool listing — `github_tools` / `github_call` (Worker 0.5.8, TODO-6 #93)
 
-Some clients accept only so many tools (Copilot Studio: 128; this server has ~146) and every listed tool costs context. In **compact** mode `tools/list` shows a core set (at most 40) plus two dispatchers; nothing is removed:
+Some clients accept only so many tools (Copilot Studio: 128; this server has ~146, counted 2026-12) and every listed tool costs context. In **compact** mode `tools/list` shows a core set (at most 40) plus two dispatchers; nothing is removed:
 
 - `github_tools {query?, names?, limit?}` — search the tools that are not listed (`query: "actions logs"`), or get full input schemas (`names: ["get_job_logs"]`). Answered by the Worker from the cached list: no runner, nothing read from GitHub. Only shows tools this connection may use.
 - `github_call {name, arguments}` — run any tool by name. The Worker unwraps it into a normal call of the inner tool **before** permissions, rate limits, the audit log and forwarding, so the result and the rules are exactly those of the inner tool. Its description lists every tool that is not listed directly. Nesting (`github_call` → `github_call`) is refused.
 - Every tool also stays callable by its own name. Both dispatchers work in full mode too.
-- Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
+- Core set: server_info, wake_runner, read_file_any_size, list_files, grep_repo, write_binary, upload_chunk, commit_files, append_text, patch_text, copy_path, update_ref, delete_branch, github_api, git_session_open/write/close, git_run, git_push, git_branch_transfer, gh_run, get_file_contents, create_or_update_file, push_files, create_branch, list_branches, list_commits, get_commit, search_code, create_pull_request, pull_request_read, update_pull_request, merge_pull_request, issue_read, issue_write, list_issues, add_issue_comment (each only if the connection may see it).
 
 **Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "ops: apply Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
 
@@ -760,5 +785,5 @@ Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflo
 - Runner B is started only when one of its tools is called (workflow input `role=b`, its own concurrency group, so it never waits behind A) and stops after 15 idle minutes like A. `wake_runner` and `initialize` warm runner A only.
 - `github_call` is unwrapped first, so the inner tool decides the runner.
 - A tool always reaches the same runner, so each runner's idempotency keys and per-branch write queue still see every call of that tool. Writes by A and B to the same branch are kept safe by GitHub's own compare-and-swap ref updates (`expected_head_sha`, fetch-before-push), not by a shared lock.
-- Optional secret **`MCP_GH_PAT_B`**: a separate token for runner B (e.g. a fine-grained token with only the rights git / gh / raw API need). Unset = B uses `MCP_GH_PAT`.
+- Optional secret **`MCP_GH_PAT_B`**: a separate token for runner B (e.g. a fine-grained token with only the rights git / gh / raw API need). Unset = B uses `MCP_GH_PAT`. The same secret is runner A's reserve PAT (`RESERVE_PAT`, see [Reserve token](#reserve-token--more-than-5000-calls-an-hour-runner-0180-todo-6-103)); on runner B `MCP_GH_PAT` is the reserve.
 - `/health` (with a key) shows `layout`, `runner` and `runner_b` (up / starting / sleeping); `server_info.runner_role` says which runner answered.

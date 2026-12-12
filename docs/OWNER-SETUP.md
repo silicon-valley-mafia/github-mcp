@@ -1,5 +1,10 @@
 # Owner setup — steps only the owner can do
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+**What this file is for:** the optional extras after [SETUP.md](SETUP.md): admin page, private repos for the passcode
+and the audit log, every optional secret and variable, connection permissions, extra tokens and the runner tunnel.
+
 These steps set values that no agent should choose or ever see. Do them in your own copy (fork / template) of this
 repo. Nothing here contains real names, addresses or secrets.
 
@@ -18,17 +23,26 @@ so the Worker picks it up.
   ends (at most 1 hour) or you log out. (What DOES sign every app out: changing `RUNNER_KEY`; what cuts one agent
   off: removing its key from `MCP_KEY`.)
 
-## 2. Private repo for the passcode and the audit log — secret `AUDIT_LOG_REPO`
+## 2. Private repos for the passcode and the audit log — secrets `AUDIT_LOG_REPO` and `CONFIG_REPO`
 - Value: `owner/repo` of a **private** repository. The name is never written in any file or log, so you can switch
   repos by changing the secret.
-- Two uses:
+- Where it is read from: the environment secret first, else a variable of the same name (`scripts/resolve-pointers.sh`).
+  The workflow **"setup: private repo pointers (one-time)"** (`repo-pointers.yml`) can set both secrets for you; it
+  checks first that the repo is private and readable. Restart the runner after a change.
+- `AUDIT_LOG_REPO` has two uses:
   1. **"admin: turn admin page ON"** writes the one-time passcode to `admin/PASSCODE.md` there (this repo is public: run
      logs and summaries are readable by others, so the passcode is never shown in the run). **"admin: turn admin page OFF"**
-     deletes the file.
-  2. The **audit log**: one JSON line per tool call, appended every 30 s while the runner is up, to
-     `github-mcp-audit/<YYYY-MM>/<YYYY-MM-DD>.jsonl` (folder: variable `AUDIT_LOG_DIR`; branch: default branch, or
-     variable `AUDIT_LOG_BRANCH`).
-- **Same account as the server token:** `MCP_GH_PAT` needs **Contents: Read and write** on that repo. Nothing else to do.
+     deletes the file. **If `CONFIG_REPO` is set, the passcode goes there instead** (written with `CONFIG_TOKEN` when
+     that secret is set).
+  2. The **audit log**: one JSON line per tool call, appended every 30 s (variable `AUDIT_FLUSH_MS`) while the runner
+     is up, to `github-mcp-audit/<YYYY-MM>/<YYYY-MM-DD>.jsonl` (folder: variable `AUDIT_LOG_DIR`; branch: default
+     branch, or variable `AUDIT_LOG_BRANCH`).
+- Optional `CONFIG_REPO` (secret, private repo): also holds the profiles snapshots and backups (workflows
+  **"ops: profiles snapshot"** and **"ops: profiles backups"**; see USAGE.md). Optional secret **`CONFIG_TOKEN`**: a
+  narrow fine-grained token with Contents read + write on that repo only; without it `MCP_GH_PAT` is used.
+- **Same account as the server token:** `MCP_GH_PAT` needs **Contents: Read and write** on that repo. If you set up a
+  reserve GitHub App, give it the same access: audit writes are internal area `audit`, which switches to the reserve
+  when the main token runs low (admin page → internal actions, see ADMIN.md).
 - **Another account (or an organization):** also add the secret **`AUDIT_LOG_TOKEN`** — a fine-grained token created
   *by that account*, resource owner = that account, **Only select repositories → the log repo**, permission
   **Contents: Read and write** (nothing else). The passcode file and the audit log are then written with this token
@@ -38,12 +52,15 @@ so the Worker picks it up.
   write to another person's repo even if you are a collaborator there.
 
 ## 3. Optional variables
-**When a change takes effect.** After changing a Worker setting (`DEFAULT_TIER`, `PROFILES`, `AUDIT`,
-`MCP_ALLOWED_ORIGINS`, `TOOL_LISTING`, `RUNNER_LAYOUT`, `LISTED_TOOLS`, `MCP_MAX_BODY_MB`, `OAUTH`), run
-**"ops: apply Worker settings"** (Actions → Run workflow, ~20 s, no redeploy): the Worker uses the new values
-within about 30 seconds. Every deploy sends them too, so the two never disagree. Deleting a variable and running it
-again returns that setting to its default. `ADMIN_LOGIN_MODE` is sent by every **ENABLE** run, so re-running ENABLE
-is enough for it. The `AUDIT_*` runner variables apply to the next runner that starts.
+**When a change takes effect.**
+- **Worker settings** (`DEFAULT_TIER`, `PROFILES`, `AUDIT`, `MCP_ALLOWED_ORIGINS`, `TOOL_LISTING`, `RUNNER_LAYOUT`,
+  `LISTED_TOOLS`, `MCP_MAX_BODY_MB`, `OAUTH`, `RUNNER_STUCK_MIN`): run **"ops: apply Worker settings"** (Actions →
+  Run workflow, ~20 s, no redeploy). The Worker uses the new values within about 30 seconds. Deleting a variable and
+  running it again returns that setting to its default. Every deploy also re-sends `DEFAULT_TIER`, `PROFILES`, `AUDIT`
+  and `MCP_ALLOWED_ORIGINS`; for the others, run "ops: apply Worker settings" after a change.
+- **Deploy-time Worker variables** (`ADMIN_LOGIN_MODE`, `OWNER_ALIASES`): re-run **"ops: test + deploy Worker"**.
+  `ADMIN_LOGIN_MODE` is also sent by every **ENABLE** run, so re-running ENABLE is enough for it.
+- **Runner variables** (everything else in this table): the next runner that starts uses them.
 
 | Variable | Values | Effect |
 |---|---|---|
@@ -52,7 +69,15 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
 | `PROFILES` | `on` (default) / `off` | `off` = emergency switch: no per-connection limits at all (every key acts as full). |
 | `AUDIT` | `on` (default) / `off` | `off` = the Worker sends no audit events. |
 | `MCP_ALLOWED_ORIGINS` | origins, comma separated (default: none) / `*` | `/mcp` refuses (403) any request that carries a browser `Origin` header other than the Worker's own, before the key is checked (MCP rule against DNS rebinding / web pages). Server-side clients (Copilot Studio, ChatGPT and Claude connectors, SDKs) send no `Origin` and are not affected. List a browser-based client here, e.g. `http://localhost:6274` for the MCP Inspector; `*` turns the check off. |
-| `OAUTH` | `on` / `off` or unset (default off) | OAuth 2.1 sign-in for chat apps that only offer a sign-in button (Claude.ai, ChatGPT, Gemini app, grok.com, Perplexity). The Worker becomes its own authorization server for `/mcp`; approving an app needs `ADMIN_MASTER_PASSWORD`; every sign-in is a new **read-only** connection. The API-key header keeps working. Off = OAuth addresses answer 404 and existing sign-ins stop at once. Details: [AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1). Live check: workflow **"custom GitHub MCP - OAuth sign-in check"**. |
+| `OAUTH` | `on` / `off` or unset (default off) | OAuth 2.1 sign-in for chat apps that only offer a sign-in button (Claude.ai, ChatGPT, Gemini app, grok.com, Perplexity). The Worker becomes its own authorization server for `/mcp`; approving an app needs `ADMIN_MASTER_PASSWORD`; every sign-in is a new **read-only** connection. The API-key header keeps working. Off = OAuth addresses answer 404 and existing sign-ins stop at once. Details: [AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oauthon-todo-6-76-a1). Live check: workflow **"dev: test - OAuth sign-in"** (`e2e-oauth.yml`). |
+| `TOOL_LISTING` | `prefix` (default) / `compact` / `full` | How `tools/list` shows the tools: `prefix` = a small core plus the `github` tool that reaches every other tool; `compact` = a core of at most 40 tools + `github_tools` / `github_call`; `full` = every tool. The per-connection "listing" column on the admin page wins. Every tool stays callable by its own name in every mode. See "Prefix listing" in USAGE.md. |
+| `LISTED_TOOLS` | comma list of tool names / `none` / unset | `prefix` mode only: extra tools listed directly next to the core (`worker/src/listing.js`, at most 40). Unset = the built-in extras (`delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded`); `none` = no extras. Also on the admin page ("Tools listed directly"). For ChatGPT add `search,fetch`. |
+| `RUNNER_LAYOUT` | `single` (default) / `split` | `split` = two runners: runner A (official tools + our file tools) and runner B (`github_api`, git sessions, `gh_run`; started only when one of those is called). Runner B uses the secret `MCP_GH_PAT_B` if set (else `MCP_GH_PAT`). See "Runner layout" in USAGE.md. |
+| `RUNNER_STUCK_MIN` | `2`..`60` (10), or `off` | When no runner answers, a runner run still "in progress" for longer than this is treated as dead: the Worker cancels it and starts a new runner on the free slot (work item #194, runner recovery). `off` = no check. Also on the admin page → Runner settings. |
+| `OWNER_ALIASES` | `old=new` pairs, comma or space separated / unset | For an account that was **renamed**: calls that name the old owner are mapped to the new one before permissions, audit and forwarding (otherwise they are refused with `owner "old" is not allowed`). Deploy-time: re-run the deploy workflow. |
+| `STRICT_ARGS` | `all` (default) / `own` / `off` | Unknown tool arguments are refused (nothing done) with a message that lists the real ones. `all` = our tools and official tools; `own` = our tools only; `off` = no check. |
+| `QUEUE` | `on` / `off` (default) | Optional call queue on the runner (work item #77). A manual runner start can also set it for that run only. With `on`: `QUEUE_CONCURRENCY` (1..64, default 4) calls at once, `QUEUE_MAX_PENDING` (0..10000, default 100) may wait (more = `QUEUE_FULL`), `QUEUE_MAX_WAIT_MS` (100..105000, default 60000) longest wait (`QUEUE_TIMEOUT`). |
+| `BRANCH_LOCK` | on (default) / `off` | One writer per branch: writes to the same branch run one after the other (at most `QUEUE_MAX_WAIT_MS`). Reads, other branches and writes without a branch never wait. See USAGE.md. |
 | `OUTPUT_MAX_CHARS` | `10000` .. `2000000` (default `100000`), or `off` | Reply budget per tool call (runner 0.9.0). A bigger reply is trimmed honestly: the biggest list is shortened (JSON stays valid) or a long text/log keeps its head and tail, and a note says what was cut and how to page for the rest. Exact-bytes tools (`read_file_any_size`, `read_blob`, `read_file_padded`) are never trimmed. Takes effect on the next runner start. |
 | `AUTO_PAGING_MS` | `5000` .. `110000` (default `40000`) | Time budget for one `all_pages` call (runner 0.9.2): paging stops between pages when it runs out and the reply says where to continue. Keep it under your client's tool timeout (ChatGPT ~60 s, Copilot Studio 120 s). Takes effect on the next runner start. |
 | `DEFAULT_VERBOSITY` | `full` (default) / `lean` / `minimal` | Detail level for official / hosted tool replies when a call does not pass `verbosity` (runner 0.9.4; docs/USAGE.md). `lean` cut a pull request object by more than 70% in the tests (mostly link keys and repeated user / repository objects). Invalid = `full`. Takes effect on the next runner start. |
@@ -63,29 +88,41 @@ is enough for it. The `AUDIT_*` runner variables apply to the next runner that s
 | `GIT_MAX_SESSIONS` / `GIT_SESSION_IDLE_MS` / `GIT_SESSION_MAX_MB` | `1`..`20` (8) / `60000`..`21600000` (900000) / `50`..`10000` (2000) | Git session limits per runner: open sessions, idle time before a session is deleted, disk per session. Invalid = default. Next runner start. |
 | `UPLOAD_IDLE_MS` / `UPLOAD_MAX_OPEN` / `UPLOAD_MAX_TOTAL_MB` / `UPLOAD_MIN_FREE_MB` | `60000`..`604800000` (3600000) / `1`..`1000000` (50) / `50`..`10000000` (2000) / `0`..`1000000` (256); each also `off` = no limit | `upload_chunk` store (runner 0.16.1): an upload not written or read for this long is deleted (checked every 5 min); most uploads kept at once; MB of all uploads together; MB of runner disk that must stay free (`off`/`0` = none, the disk may fill). One pool for the whole runner. A piece over a limit is refused before it is stored. Change them on the **admin page → Runner settings**, here as repo variables, or by an LLM (`gh_run` → `gh variable set UPLOAD_MAX_OPEN --body 500`). Invalid = default, listed in `server_info` → `uploads.config_warnings` (the admin page refuses invalid values). Applied at the next runner start. See "Uploading more" in USAGE.md. |
 | `MEM_REFUSE_PCT` / `MEM_RESTART_PCT` | `30`..`99` (85) / `30`..`99` (92); each also `off` | Memory guard (runner 0.17.0): above the first, new tool calls are refused (retryable, nothing done); above the second with no call running, the runner server restarts itself (tunnel and uploads stay). Admin page → Runner settings, repo variable, or `gh variable set`. Next runner start. See "Memory guard" in USAGE.md. |
-| `MCP_MAX_BODY_MB` | `1`..`100` (2), or `off` | Largest MCP call the Worker accepts (Worker 0.8.0, #79 part 4); bigger calls get `REQUEST_TOO_LARGE` before they are read. A Worker setting: admin page → Runner settings (applies at once) or variable + workflow "Worker settings". Free plan: keep 2–4 (10 ms CPU per request). See "Request size limit" in USAGE.md. |
-| `MAX_MINUTES` / `HANDOVER_MINUTES` | `20`..`345` (345) / `3`..`120` (15), or `off` | Runner lifetime and hand-over (runner 0.19.0, #79): a busy runner starts its successor `HANDOVER_MINUTES` before `MAX_MINUTES` and stops once it took over. Admin page → Runner settings. See "Long sessions" in USAGE.md. |
-| `TOKEN_RESERVE_SWITCH_AT` | `0`..`4999` (100), or `off` | Reserve token (runner 0.18.0, #103): switch to the reserve when the main token has this many calls left this hour. Admin page → Runner settings. See "Reserve token" in USAGE.md and the GitHub App recipe below. |
-| `GH_APP_ID` / `GH_APP_INSTALLATION_ID` (variables), `GH_APP_PRIVATE_KEY` (secret) | app id / installation id (optional) / the whole `.pem` text | GitHub App reserve token — its own 5,000+ calls/hour. Recipe below. |
+| `MCP_MAX_BODY_MB` | `1`..`100` (2), or `off` | Largest MCP call the Worker accepts (Worker 0.8.0, work item #79 part 4: request size limit); bigger calls get `REQUEST_TOO_LARGE` before they are read. A Worker setting: admin page → Runner settings (applies at once) or variable + workflow "Worker settings". Free plan: keep 2–4 (10 ms CPU per request). See "Request size limit" in USAGE.md. |
+| `MAX_MINUTES` / `HANDOVER_MINUTES` | `20`..`345` (345) / `3`..`120` (15), or `off` | Runner lifetime and hand-over (runner 0.19.0, work item #79: long sessions): a busy runner starts its successor `HANDOVER_MINUTES` before `MAX_MINUTES` and stops once it took over. Admin page → Runner settings. See "Long sessions" in USAGE.md. |
+| `TOKEN_RESERVE_SWITCH_AT` | `0`..`4999` (100), or `off` | Reserve token (runner 0.18.0, work item #103: reserve token): switch to the reserve when the main token has this many calls left this hour. Admin page → Runner settings. See "Reserve token" in USAGE.md and the GitHub App recipe below. |
+| `GH_APP_ID` / `GH_APP_INSTALLATION_ID` (variables), `GH_APP_PRIVATE_KEY` (secret) | app id / installation id (optional) / the whole `.pem` text | GitHub App reserve token — its own pool of at least 5,000 calls/hour (more with many repositories, at most 12,500). `GH_APP_ID` may also be a secret. Recipe below the table. |
+| `MCP_GH_PAT_B` (secret) | fine-grained token of the same or another account | Two uses: the token of runner B in the `split` layout, and a reserve PAT next to (or instead of) the App (checked at start: a token of the same account is not used as reserve; `server_info` says why). See "Reserve token" in USAGE.md. |
+| `GH_CONNECT_APP_ID` (variable or secret), `GH_CONNECT_APP_PRIVATE_KEY` (secret) | app id / the whole `.pem` text | The optional connect App for other accounts' repositories. See "Connect App" below. |
+| `EXTRA_GH_PATS` (secret) | lines `name=token[,mine\|this]` | Extra PATs of other accounts. See "Extra GitHub tokens" below. |
+| `AUDIT_FLUSH_MS` | `5000` .. `3600000` (default `30000`) | How often the runner writes audit events (one commit per write while busy). E.g. `300000` = every 5 min = less history noise, but up to 5 min of events lost if the runner is killed. Invalid = default. |
+| `AUDIT_LOG_DIR` | folder (default `github-mcp-audit`) | Folder inside the log repo. Plain relative path only; invalid = default. |
+| `USAGE_ROLLUP` | `on` (default) / `off` | Usage summaries (work item #160): with every audit write, also update the day's usage summary `<USAGE_DIR>/<yyyy-mm>/<yyyy-mm-dd>.json` in the same commit (counts per hour, tool, connection and token source; per repo; 20 slowest calls - no paths or arguments; a few KB per day). Rebuild a day from its raw log with `node scripts/usage-rollup.mjs <day>.jsonl <out>.json`. |
+| `LOG_KEEP_REPO` | `owner/repo` / unset = off | Log keeper (work item #172 b): the runner copies the job logs of its own finished runs, byte-exact, to `runner-logs/<yyyy-mm>/run-<run_id>-job-<job_id>.txt` in this repository (first sweep 3 min after start, then every `LOG_KEEP_EVERY_MIN` = 5..720, default 30 min; newest `LOG_KEEP_RECENT` = 1..30, default 5 finished runs; at most 6 copies per sweep. The first-sweep delay and the per-sweep cap are fixed: `runner.yml` does not pass `LOG_KEEP_FIRST_MIN` / `LOG_KEEP_MAX_PER_SWEEP`). A file already there is not copied again, so two runners during a hand-over are harmless. Runs as internal area `logs` (default the reserve App, which needs Contents write on that repository and Actions read here). Keeps logs past GitHub's log retention for later bug hunting; `/status` and `server_info` show `log_keeper` counts. Use a private repository: job logs name repositories and tools. |
+| `STORAGE_WARN_MB` / `STORAGE_FULL_MB` | MB (defaults `800` / `1000`) | Storage watch (work item #162 step 1, log repo size): the runner checks the size of the repositories it writes on its own (`AUDIT_LOG_REPO`, `LOG_KEEP_REPO`) 2 min after start, then every `STORAGE_EVERY_MIN` (default 360) min (30..1440), as internal area `logs`. `/status` -> `storage`; the admin page warns from `STORAGE_WARN_MB` and again at `STORAGE_FULL_MB` (GitHub advises ~1 GB per repository). `STORAGE_WATCH=off` switches it off. Defaults need no workflow change. The rollover itself is step 2 (`AUDIT_LOG_REPOS_OLD`, next row). |
+| `AUDIT_LOG_REPOS_OLD` | `owner/repo` list (comma or space), newest first, max 5 / unset | Log repo rollover (work item #162 step 2), set **after a rollover.** The runner only READS these, and only for a day the current `AUDIT_LOG_REPO` does not have, so the admin **Usage** page keeps showing the days written before the switch. The audit token must still be able to read them; an old repo it can't read just shows no data for its days. Rollover: (1) create the new private log repo **with a README**, (2) give the audit token (or `AUDIT_LOG_TOKEN`) Contents read + write on it, (3) set this variable to the OLD repo, (4) change the secret `AUDIT_LOG_REPO` to the new repo - the next runner writes there. Old raw `.jsonl` files stay where they are. |
+| `USAGE_DIR` | folder (default `github-mcp-usage`) | Folder for the usage summaries, same rules as `AUDIT_LOG_DIR`. |
+| `AUDIT_LOG_BRANCH` | branch (default: the log repo's default branch) | Branch the audit log is written to. Invalid = default. |
+| `HEARTBEAT_MIN` | `1`..`60` (5), or `0` / `off` | Every this many minutes one "(internal)" heartbeat note in the audit log (uptime, memory, calls in flight, free disk), so the last heartbeat shows when a runner was last alive (work item #194, runner recovery). |
+| `LIVE_LOG_EVERY_MIN` / `LIVE_LOG_MAX_KB` | `5`..`720` (30), or `off` / `16`..`2048` (256) | Live log (work item #194): every this many minutes and when the server stops, the tail of the runner's own log (secrets scrubbed) is written to `LOG_KEEP_REPO` at `runner-logs/<yyyy-mm>/live/run-<run_id>.txt`, so a runner whose VM dies still leaves a log. Off unless `LOG_KEEP_REPO` is set. |
+| `HOUSEKEEPING_SCHEDULE` | lines `owner/repo [runs\|logs_artifacts] [keep_latest] [dry]` / unset | Targets of the weekly **"ops: Actions housekeeping"** run (Sunday 02:30 UTC; `housekeeping.yml`). Unset = the weekly run does nothing. See "Actions housekeeping" in USAGE.md. |
+| `HOUSEKEEPING_BACKUP_REPO` | `owner/repo` / unset | Where housekeeping commits the records of the runs it deletes. Unset = `LOG_KEEP_REPO`; both unset = no backup. |
+
+**Worker-only switches.** No workflow passes these; they are on unless set to `off` in `worker/wrangler.toml` under
+`[vars]` (a value typed in the Cloudflare dashboard is removed by the next deploy). `CONFIRM_DESTRUCTIVE` (ask a
+person before destructive calls), `TASKS` (long reads as tasks), `SKILLS` (Agent Skills), `FILES` (files extension):
+see [PROTOCOL.md](PROTOCOL.md). `ICONS`: tool and prompt icons in `tools/list`.
 
 ### GitHub App as reserve token (about 5 minutes, one account is enough)
 
 1. github.com → your picture → **Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. Name: anything unique (e.g. `svm-mcp-reserve`). Homepage URL: your profile URL. **Webhook: untick "Active".**
+2. Name: anything unique (e.g. `my-mcp-reserve`). Homepage URL: your profile URL. **Webhook: untick "Active".**
 3. Repository permissions (match what the MCP does): Contents RW, Pull requests RW, Issues RW, Actions RW, Workflows RW, Administration RW (only if you use update_repository / delete_repository), Metadata R (automatic), Variables RW, Secrets RW (only if gh_run sets secrets).
 4. "Where can this GitHub App be installed?" → **Only on this account** → Create.
 5. Note the **App ID** at the top. Scroll to **Private keys → Generate a private key**: a `.pem` file downloads.
 6. Left menu **Install App** → your account → All repositories (or the ones the MCP may touch) → Install.
 7. In this repo: Settings → Secrets and variables → Actions: variable `GH_APP_ID` = the App ID; secret `GH_APP_PRIVATE_KEY` = the whole `.pem` text (including the BEGIN/END lines). Optional variable `GH_APP_INSTALLATION_ID` (the number at the end of the installation page URL); without it the runner finds the installation on your account.
 8. Next runner start: `server_info` → `tokens` → source `app` shows `enabled: true`, your account and its calls left. Delete the downloaded `.pem` from your computer once stored.
-| `AUDIT_FLUSH_MS` | `5000` .. `3600000` (default `30000`) | How often the runner writes audit events (one commit per write while busy). E.g. `300000` = every 5 min = less history noise, but up to 5 min of events lost if the runner is killed. Invalid = default. |
-| `AUDIT_LOG_DIR` | folder (default `github-mcp-audit`) | Folder inside the log repo. Plain relative path only; invalid = default. |
-| `USAGE_ROLLUP` | `on` (default) / `off` | #160: with every audit write, also update the day's usage summary `<USAGE_DIR>/<yyyy-mm>/<yyyy-mm-dd>.json` in the same commit (counts per hour, tool, connection and token source; per repo; 20 slowest calls - no paths or arguments; a few KB per day). Rebuild a day from its raw log with `node scripts/usage-rollup.mjs <day>.jsonl <out>.json`. |
-| `LOG_KEEP_REPO` | `owner/repo` / unset = off | #172 (b): the runner copies the job logs of its own finished runs, byte-exact, to `runner-logs/<yyyy-mm>/run-<run_id>-job-<job_id>.txt` in this repository (first sweep `LOG_KEEP_FIRST_MIN`=3 min after start, then every `LOG_KEEP_EVERY_MIN`=30 min; newest `LOG_KEEP_RECENT`=5 finished runs, at most `LOG_KEEP_MAX_PER_SWEEP`=6 copies per sweep). A file already there is not copied again, so two runners during a hand-over are harmless. Runs as internal area `logs` (default the reserve App, which needs Contents write on that repository and Actions read here). Keeps logs past GitHub's log retention for later bug hunting; `/status` and `server_info` show `log_keeper` counts. Use a private repository: job logs name repositories and tools. |
-| `STORAGE_WARN_MB` / `STORAGE_FULL_MB` | MB (defaults `800` / `1000`) | #162 step 1: the runner checks the size of the repositories it writes on its own (`AUDIT_LOG_REPO`, `LOG_KEEP_REPO`) 2 min after start, then every `STORAGE_EVERY_MIN` (default 360) min, as internal area `logs`. `/status` -> `storage`; the admin page warns from `STORAGE_WARN_MB` and again at `STORAGE_FULL_MB` (GitHub advises ~1 GB per repository). `STORAGE_WATCH=off` switches it off. Defaults need no workflow change. The rollover itself is step 2. |
-| `AUDIT_LOG_REPOS_OLD` | `owner/repo` list (comma or space), newest first, max 5 / unset | #162 step 2: **after a log repo rollover.** The runner only READS these, and only for a day the current `AUDIT_LOG_REPO` does not have, so the admin **Usage** page keeps showing the days written before the switch. The audit token must still be able to read them; an old repo it can't read just shows no data for its days. Rollover: (1) create the new private log repo **with a README**, (2) give the audit token (or `AUDIT_LOG_TOKEN`) Contents read + write on it, (3) set this variable to the OLD repo, (4) change the secret `AUDIT_LOG_REPO` to the new repo - the next runner writes there. Old raw `.jsonl` files stay where they are. |
-| `USAGE_DIR` | folder (default `github-mcp-usage`) | Folder for the usage summaries, same rules as `AUDIT_LOG_DIR`. |
-| `AUDIT_LOG_BRANCH` | branch (default: the log repo's default branch) | Branch the audit log is written to. Invalid = default. |
 
 ## 3a. Repository variable or environment variable?
 
@@ -144,9 +181,10 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
 ## Extra GitHub tokens (optional, #131)
 
 To work in repositories of another account (a friend's joint project), add their PAT on the admin page → *Extra
-GitHub tokens*, or put lines `name=token[,mine|this]` in the repo secret `EXTRA_GH_PATS` and add
-`EXTRA_GH_PATS: ${{ secrets.EXTRA_GH_PATS }}` to the runner step's `env:` in `.github/workflows/runner.yml`. Details:
-USAGE.md → *Extra GitHub tokens*.
+GitHub tokens*, or put lines `name=token[,mine|this]` in the secret `EXTRA_GH_PATS` (`runner.yml` already passes
+it to the runner; restart the runner after a change). Details: USAGE.md → *Extra GitHub tokens*.
+Note: GitHub may limit a token of a new or flagged account to 60 calls/hour; `server_info` → `tokens` shows the real
+limit of each token.
 
 ## Connect App: other accounts' repositories without their PAT (optional, #187)
 
@@ -216,7 +254,7 @@ Switch with the repository variable **`RUNNER_TUNNEL`** (no redeploy needed; the
 One-time setup:
 1. Give the deploy token (`CLOUDFLARE_API_TOKEN`) these extra permissions (editing a token keeps its value):
    **Account > Cloudflare Tunnel: Edit** and **Account > Connectivity Directory: Admin** (includes Bind/Read).
-2. Run the workflow **"VPC probe"** (`vpc-probe.yml`). It creates two tunnels (`github-mcp-runner`,
+2. Run the workflow **"dev: probe - Workers VPC end to end"** (`vpc-probe.yml`). It creates two tunnels (`github-mcp-runner`,
    `github-mcp-runner-h`, one per hand-over slot) and one VPC Service each (http, `127.0.0.1:8090`), then proves the
    route end to end with a throw-away Worker that it deletes again. Safe to re-run; it only creates what is missing.
 3. Re-run **"ops: test + deploy Worker"** once: the deploy adds the bindings `RUNNER_VPC` /

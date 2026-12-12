@@ -45,13 +45,15 @@ Publishing a session's commits (and tags) to a branch on GitHub - all commits of
 
 ```json
 { "pushed": true, "owner": "your-name", "repo": "your-repo", "branch": "dev", "commit": "d4e5f6...", "tags": ["v1.2"],
-  "lfs_uploaded": 0, "forced": false, "report": "To github.com:your-name/your-repo.git\n   a1b2c3..d4e5f6  HEAD -> dev" }
+  "lfs_uploaded": false, "forced": false, "report": "To github.com:your-name/your-repo.git\n   a1b2c3..d4e5f6  HEAD -> dev" }
 ```
 
 ## Limits and refusals
 
 - `owner` / `repo` must be the session's repository; the branch rules of the connection apply.
-- Normal (fast-forward) pushes only; `force_with_lease` needs full access AND the server variable `GIT_FORCE_PUSH=on`.
+- `branch` defaults to the branch checked out in the session (refused on a detached HEAD; then pass `branch`). A missing branch is created.
+- `tags`: at most 50; each must exist in the session.
+- Normal (fast-forward) pushes only; a rejected push (the branch moved) says to `git_run` fetch + merge/rebase and push again; `force_with_lease` needs full access AND the server variable `GIT_FORCE_PUSH=on`.
 - Commits touching `.github/workflows` are refused unless the connection may write workflows.
 - Git LFS objects are uploaded first.
 - Nothing new to push (e.g. the commit wasn't made yet): `pushed: false`, `up_to_date: true` and a `note` - not an error. Always run `git_run commit` and `git_push` one after the other, never in the same parallel batch.

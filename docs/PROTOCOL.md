@@ -1,5 +1,10 @@
 # MCP protocol versions (dual-era)
 
+> Last reviewed: 2026-12-12 (full re-check against the live system).
+
+**What this file is for:** which MCP protocol versions and extensions the Worker (now 0.42.0) speaks, and exactly
+how it answers each kind of request. Client setup is in [CLIENTS.md](CLIENTS.md).
+
 The Worker (from 0.5.0) answers **both eras** of the MCP protocol on the same `/mcp` address. Nothing changes for
 clients that use the classic handshake.
 
@@ -16,8 +21,9 @@ A request is treated as modern when it is `server/discover`, carries the modern 
 - `server/discover` → supported versions (`2026-07-28`), capabilities (`tools`, `prompts`, `resources`, `completions`), instructions, server identity;
   cacheable for 5 minutes (`cacheScope: public`). Answered by the Worker itself, so it works while the runner sleeps
   (it also starts the runner in the background, like `initialize`).
-- `tools/list`, `resources/list`, `prompts/list` → `ttlMs: 60000`, `cacheScope: private` (the tool list depends on
-  the connection's permission profile, so shared caches must not keep it).
+- `tools/list`, `resources/list` → `ttlMs: 60000`, `cacheScope: private` (the tool list depends on the connection's
+  permission profile, so shared caches must not keep it).
+- `prompts/list`, `resources/templates/list` → `ttlMs: 300000`, `cacheScope: public` (the same for everyone).
 - `tools/call` → forwarded to the runner exactly as before (permission profiles, audit, queue and idempotency all
   apply). The runner's reply (JSON or a stream) comes back as **one JSON object**; progress notifications are not
   passed on.
@@ -29,7 +35,7 @@ Answered by the Worker; none of them grants anything a tool call would not.
 | Feature | Since | What it does | Clients that use it |
 |---|---|---|---|
 | Prompts (`prompts/list`, `prompts/get`) | Worker 0.12.0 | `review_pr`, `triage_ci`, `repo_tour`, `safe_edit`: a ready-made first message naming the right tools. No runner, nothing read. | Claude, VS Code, Cursor (slash commands). Copilot Studio / ChatGPT ignore them. |
-| Resources (`resources/templates/list`, `resources/read`) | Worker 0.13.0 | `github://{owner}/{repo}/{+path}?ref=&offset=&length=` read through `read_file_any_size` (same permissions, ≤ 200000 bytes per read). Tools hand these out as `resource_link` items for big files. `resources/list` is empty. | Clients that follow `resource_link`s. Clients that can't also get `read_calls` (exact tool calls) in the same reply. |
+| Resources (`resources/templates/list`, `resources/read`) | Worker 0.13.0 | `github://{owner}/{repo}/{+path}?ref=&offset=&length=` read through `read_file_any_size` (same permissions, ≤ 200000 bytes per read). Tools hand these out as `resource_link` items for big files. `resources/list` lists only the skill files (see Skills below; empty with `SKILLS=off`). | Clients that follow `resource_link`s. Clients that can't also get `read_calls` (exact tool calls) in the same reply. |
 | Completions (`completion/complete`) | Worker 0.14.0 | Suggests `owner` / `repo` values for the prompts and the resource template. Source: one `github_api` `GET /user/repos?affiliation=owner` call through the normal permission path, cached 10 min, then filtered per connection (only repos the connection may read). Other arguments, a refused or failed listing, or a runner that is still starting give an empty list, never an error. | Claude, VS Code, Cursor (argument autocomplete). |
 
 ## Errors (all with HTTP status as the spec requires)
@@ -69,8 +75,9 @@ Legacy clients and clients without elicitation see no change; the usual safeguar
 
 `server/discover` lists `capabilities.extensions["io.modelcontextprotocol/tasks"]`. A modern client that declares the
 same in `_meta` client capabilities (`extensions: { "io.modelcontextprotocol/tasks": {} }`) and calls one of
-`wait_for_checks`, `download_folder`, `search_job_log`, `get_job_logs`, `grep_repo` as a **read** (never a write, e.g.
-not `download_folder` with `save_to`) gets at once:
+`wait_for_checks`, `download_folder`, `search_job_log`, `get_job_logs`, `grep_repo`, `fetch_url` as a **read** (never
+a write, e.g. not `download_folder` with `save_to`; `fetch_url` only with `mode: "send"` or a `download_id`
+follow-up) gets at once:
 
 ```json
 { "resultType": "task", "taskId": "<uuid>", "status": "working", "createdAt": "...", "lastUpdatedAt": "...",
@@ -108,7 +115,7 @@ same for every connection):
   files (name + description from the frontmatter). `github://` reads keep going to the runner as before.
 - The server instructions name the four URIs, so clients without the extension can still read them.
 - Worker variable `SKILLS=off` removes the extension, both methods (method not found) and the resources.
-- Live check: `e2e-protocol` (declared, listed, every SKILL.md digest + size verified, unknown URI refused).
+- Live check: workflow **"dev: test - protocol"** (`e2e-protocol.yml`; declared, listed, every SKILL.md digest + size verified, unknown URI refused).
 
 ## Files without the model (files extension `io.modelcontextprotocol/files`, DRAFT, Worker 0.39.0)
 
@@ -123,9 +130,13 @@ Only modern clients that declare the extension in `_meta` `io.modelcontextprotoc
   2. PUT exactly `size` bytes there. The Worker streams them to the runner, which stores them as an upload (same disk limits as `upload_chunk`). Each target accepts one write: wrong size → 400, second write → 409.
   3. Repeat the same call with `requestState`. The Worker checks it (HMAC: connection, tool + arguments, expiry) and consumes it once (Durable Object), then runs the tool with `upload_id`. If the call is retried after that, or its arguments changed, the answer is -32602 and nothing is changed.
 - If `data` is missing and the client did not declare `upload`, the answer is -32021 with `requiredCapabilities`. A runner without caps `files` answers a tool error asking for inline data. An empty file (size 0) is refused.
-- **With F2 confirmation**: a destructive file call (e.g. `upload_release_asset` with `overwrite: true`) asks the person first. After the yes, the upload state remembers it, so the retry with the bytes is not asked again.
+- **With the person's confirmation** (section "A person confirms destructive calls" above): a destructive file call (e.g. `upload_release_asset` with `overwrite: true`) asks the person first. After the yes, the upload state remembers it, so the retry with the bytes is not asked again.
 - **Downloads**: `read_file_any_size` for a client that declared `download` adds `_meta["io.modelcontextprotocol/files"].downloads[0]`. It has the name, mimeType, size and sha-256 digest, plus a GET target `/files/d/<signed token>` (credentials `include`, 15 minutes). The target returns that exact git blob, streamed from the runner. Targets never appear in the content.
 - Uploads live on the runner's disk until they are used or idle out. A runner hand-over between the PUT and the retry loses the upload; the tool then says the upload_id is unknown, so start again.
+
+The off switches named above (`CONFIRM_DESTRUCTIVE`, `TASKS`, `SKILLS`, `FILES`) are Worker variables that no
+workflow passes: set them in `worker/wrangler.toml` under `[vars]` and redeploy
+([OWNER-SETUP.md](OWNER-SETUP.md), "Worker-only switches").
 
 Not implemented (not needed by our tools yet): `subscriptions/listen` (task notifications: poll instead),
 `Mcp-Param-*` headers.
