@@ -129,14 +129,16 @@ test("force-cancel refused (403, token without Actions write) -> still starts on
   assert.equal(JSON.parse(e.STATE.m.get("last_wake")).force_cancelled, undefined);
 });
 
-test("WAKE_RUN_CHECK=off -> no run list, old behaviour; RUNNER_STUCK_MS tunes the threshold", async () => {
+test("RUNNER_STUCK_MIN=off -> no run list, old behaviour; a number tunes the threshold; junk = default 10", async () => {
   _resetMemory();
   mock([run(40, "in_progress", 50)]);
-  assert.equal(await wake(env({ WAKE_RUN_CHECK: "off" })), "started");
+  assert.equal(await wake(env({ RUNNER_STUCK_MIN: "off" })), "started");
   assert.equal(calls.filter((c) => c.url.includes("/runs?")).length, 0);
   mock([run(41, "in_progress", 5)]);
-  const p = await wakePlan(env({ RUNNER_STUCK_MS: "180000" }), "o/github-mcp", "runner.yml", "a", NOW);
+  const p = await wakePlan(env({ RUNNER_STUCK_MIN: "3" }), "o/github-mcp", "runner.yml", "a", NOW);
   assert.equal(p.slot, "h", "5 min > 3 min threshold: stuck");
   const p2 = await wakePlan(env(), "o/github-mcp", "runner.yml", "a", NOW);
   assert.equal(p2.wait, true, "5 min < 10 min default: still starting");
+  const p3 = await wakePlan(env({ RUNNER_STUCK_MIN: "999" }), "o/github-mcp", "runner.yml", "a", NOW);
+  assert.equal(p3.wait, true, "out of range = default 10");
 });

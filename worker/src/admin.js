@@ -169,6 +169,7 @@ export const SETTING_RULES = {
   MCP_ALLOWED_ORIGINS: (x) => x.length <= 2000 && x.split(/[\s,]+/).filter(Boolean).every((o) => o === "*" || /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(o)),
   LISTED_TOOLS: (x) => !parseListed(x).error,
   MCP_MAX_BODY_MB: (x) => !canonicalRunnerSetting("MCP_MAX_BODY_MB", x).error,
+  RUNNER_STUCK_MIN: (x) => !canonicalRunnerSetting("RUNNER_STUCK_MIN", x).error, // #194
   OAUTH: (x) => ["", "on", "off"].includes(x), // #76 A1 sign-in for chat apps; "" = off
 };
 export async function applySettings(env, values, source, onSettings) {
