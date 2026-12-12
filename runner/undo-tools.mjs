@@ -42,7 +42,7 @@ async function treeMap(gh, owner, repo, treeSha) {
   const d = (await gh("GET", `/repos/${owner}/${repo}/git/trees/${treeSha}?recursive=1`)).data;
   if (!d || !Array.isArray(d.tree)) throw new Error("could not read the tree; nothing written");
   if (d.truncated) throw new Error("this repository's tree is too large for GitHub to list in one piece; use git sessions (git revert) instead; nothing written");
-  return new Map(d.tree.map((e) => [e.path, { sha: e.sha, mode: e.mode, type: e.type }]));
+  return new Map(d.tree.map((e) => [e.path, { sha: e.sha, mode: e.mode, type: e.type, ...(Number.isFinite(e.size) ? { size: e.size } : {}) }]));
 }
 const same = (a, b) => (!a && !b) || (!!a && !!b && a.sha === b.sha && a.mode === b.mode && a.type === b.type);
 const plain = (e) => !e || (e.type === "blob" && e.mode === "100644");
@@ -121,8 +121,18 @@ export function makeUndoTools({ gh }) {
       decision.restore = decision.restore.filter((r) => {
         try { checkWritePath(r.path); return true; } catch (e) { decision.skipped.push({ path: r.path, reason: e.message }); return false; }
       });
+      // Bug hunt 2026-12-13: UNDO_LIMITS.maxBytes was declared but never checked - undoing a commit that deleted many
+      // big files read them all into memory. Checked up front from the tree sizes, and while reading (sizes can be missing).
+      const tooBig = (n) => new Error(`the undo would put back ${n} bytes or more (limit ${UNDO_LIMITS.maxBytes}); pass paths to undo part of it, or use git sessions (git revert); nothing written`);
+      const known = decision.restore.reduce((n, r) => n + ((r.from && r.from.size) || 0), 0);
+      if (known > UNDO_LIMITS.maxBytes) throw tooBig(known);
+      let read = 0;
       for (const r of decision.restore) {
-        files.push(r.from ? { path: r.path, bytes: await rawBlob(gh, a.owner, a.repo, r.from.sha) } : { path: r.path, delete: true });
+        if (!r.from) { files.push({ path: r.path, delete: true }); continue; }
+        const bytes = await rawBlob(gh, a.owner, a.repo, r.from.sha);
+        read += bytes.length;
+        if (read > UNDO_LIMITS.maxBytes) throw tooBig(read);
+        files.push({ path: r.path, bytes });
       }
       if (!files.length) throw Object.assign(new Error("nothing to undo"), { nothingToUndo: true });
       return files;
