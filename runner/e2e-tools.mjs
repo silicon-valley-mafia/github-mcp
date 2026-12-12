@@ -637,12 +637,18 @@ async function main() {
   let logJob;
   await t("get_job_logs", async () => {
     // Ask for completed runs: right after a runner restart the newest runs are all still in progress.
-    const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 5, workflow_runs_filter: { status: "completed" } });
-    const done = arr(runs).find((x) => x.status === "completed");
-    ok(done, "no completed run");
-    const jobs = await call("actions_list", { method: "list_workflow_jobs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", resource_id: String(done.id) });
-    const job = (jobs.jobs?.jobs || jobs.jobs || [])[0];
-    ok(job, "no job");
+    const runs = await call("actions_list", { method: "list_workflow_runs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", perPage: 10, workflow_runs_filter: { status: "completed" } });
+    const done = arr(runs).filter((x) => x.status === "completed");
+    ok(done.length, "no completed run");
+    // A completed run can have NO jobs (a broken workflow file on any branch gives a "workflow file issue" run, 2026-12-12):
+    // take the newest completed run that has one.
+    let job;
+    for (const d of done.slice(0, 10)) {
+      const jobs = await call("actions_list", { method: "list_workflow_jobs", owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", resource_id: String(d.id) });
+      job = (jobs.jobs?.jobs || jobs.jobs || [])[0];
+      if (job) break;
+    }
+    ok(job, "no job in the newest completed runs");
     logJob = job.id;
     await call("get_job_logs", { owner: O, repo: process.env.GITHUB_REPOSITORY?.split("/")[1] || "github-mcp", job_id: job.id, return_content: false });
   });
@@ -709,6 +715,14 @@ async function main() {
     const r = await call("search_job_log", { owner: O, repo: own, job_id: logJob, pattern: ".", context: 0, max_matches: 1 });
     ok(r.log_lines_total > 0 && r.matches === 1, JSON.stringify(r).slice(0, 160));
     return `${r.log_lines_total} log lines`;
+  });
+  // fetch_url (PR #347) in send mode: downloads a 13-byte public file and returns it inline; nothing is written anywhere.
+  await t("fetch_url", async () => {
+    const r = await call("fetch_url", { url: "https://raw.githubusercontent.com/octocat/Hello-World/master/README", mode: "send" });
+    const buf = Buffer.from(r.content_base64 || "", "base64");
+    const h = crypto.createHash("sha256").update(buf).digest("hex");
+    ok(r.status === "done" && r.bytes === buf.length && buf.length > 0 && h === r.sha256 && r.next_offset == null, JSON.stringify(r).slice(0, 200));
+    return `send mode, ${r.bytes} bytes, sha256 ok (nothing written)`;
   });
   await t("github", async () => { const r = await call("github", { find: "gist", limit: 3 }); ok(JSON.stringify(r).includes("gist"), JSON.stringify(r).slice(0, 160)); return "find: gist"; });
   await t("get_gist", async () => { const g = await call("get_gist", { gist_id: "6cad326836d38bd3a7ae" }); ok(g.id === "6cad326836d38bd3a7ae", JSON.stringify(g).slice(0, 160)); return "octocat public gist"; });

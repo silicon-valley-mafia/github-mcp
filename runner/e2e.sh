@@ -32,7 +32,7 @@ rpcf() {
   ID=$((ID+1))
   jq -n --arg m "$1" --slurpfile p "$2" --argjson id "$ID" '{jsonrpc:"2.0", id:$id, method:$m, params:$p[0]}' > req.json
   curl -sS -X POST "$W/mcp" -H @auth.hdr -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' \
+    -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' -H 'x-mcp-test: 1' \
     --data-binary @req.json --max-time 150 -o resp.raw -w '%{http_code}' > resp.code 2>resp.err || true
   if grep -q '^data:' resp.raw 2>/dev/null; then sed -n 's/^data: //p' resp.raw | tail -1; else cat resp.raw; fi
 }
@@ -117,9 +117,10 @@ R[delete_absent]=$(echo "$out" | tool_text | jq -c '{written, not_found}' 2>/dev
 
 # 8. guards: workflows path refused, other owner refused.
 # The workflow probe goes to the THROWAWAY repo on a branch that is never created: e2e runs with the FIRST key of MCP_KEY,
-# and that connection may be allowed to write workflows in THIS repo (admin page -> workflows, include list) - then the old
-# probe really committed .github/workflows/x.yml to e2e-test (run 48913353491, 2026-12-12). A refusal proves the guard; if
-# the guard were off the write still fails (no such branch), so nothing is ever written.
+# and that connection may be allowed to write workflows (admin page -> workflows). This script did not send x-mcp-test: 1,
+# so the old probe really committed .github/workflows/x.yml to e2e-test (run 48913353491, 2026-12-12). Now every call
+# sends x-mcp-test: 1 (test calls never get workflow writes). A refusal proves the guard; if it were ever off the write
+# still fails (no such branch), so nothing is written.
 SB=${E2E_SANDBOX_REPO:-mcp-tool-sandbox}
 R[guard_workflows_repo]=$SB
 out=$(tool write_binary "$(jq -n --arg o $OWNER --arg r $SB '{owner:$o, repo:$r, branch:"e2e-guard-never-created", path:".github/workflows/x.yml", message:"x", content_base64:"AAAA"}')")
