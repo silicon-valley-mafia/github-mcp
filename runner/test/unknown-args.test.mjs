@@ -18,7 +18,7 @@ test("unknownArgs: declared args and wrapper args pass; anything else is named, 
   // an own tool that DECLARES one of them (github_api: verbosity / fields / all_pages) keeps it
   assert.equal(A.unknownArgs({ ...T, inputSchema: { ...T.inputSchema, properties: { ...T.inputSchema.properties, verbosity: {} } } }, { verbosity: "lean" }), null);
   assert.equal(A.unknownArgs(T, { owner: "o", grep: "x", Repo: "r" }),
-    "unknown argument(s) grep, Repo; zz_args takes owner, repo. Nothing was read or changed.");
+    "unknown argument(s) grep, Repo (did you mean repo for Repo?); zz_args takes owner, repo. Nothing was read or changed.");
   // schemas that allow extra properties (or have none) are not checked
   assert.equal(A.unknownArgs({ name: "x", inputSchema: { type: "object", properties: { a: {} } } }, { b: 1 }), null);
   assert.equal(A.unknownArgs({ name: "x", inputSchema: { type: "object", additionalProperties: false } }, { b: 1 }), null);

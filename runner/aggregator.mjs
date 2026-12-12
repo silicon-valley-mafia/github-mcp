@@ -18,6 +18,7 @@ import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, u
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planMismatch, previewChanges } from "./plan.mjs";
 import { nearPathsHint } from "./near-paths.mjs";
+import { argHint } from "./arg-hint.mjs";
 const REST_BLOB_PARALLEL = 4;
 
 export const VERSION = "0.2.1";
@@ -1291,7 +1292,7 @@ export function unknownArgs(tool, args, { official = false } = {}) {
   const pass = official ? OFFICIAL_PASS_ARGS : OWN_PASS_ARGS;
   const unknown = Object.keys(args).filter((k) => !known.includes(k) && !pass.includes(k));
   if (!unknown.length) return null;
-  return `unknown argument(s) ${unknown.join(", ")}; ${tool.name} takes ${known.length ? known.join(", ") : "no arguments"}. Nothing was read or changed.`;
+  return `unknown argument(s) ${unknown.join(", ")}${argHint(unknown, known)}; ${tool.name} takes ${known.length ? known.join(", ") : "no arguments"}. Nothing was read or changed.`;
 }
 // STRICT_ARGS (repo variable): all (default) = own + official tools | own = own tools only | off = no check.
 export function strictArgsMode(v) {
