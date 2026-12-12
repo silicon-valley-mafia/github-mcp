@@ -137,7 +137,7 @@ test("all_pages stops after 20 pages with next_page", async () => {
 // ---- fields + unknown arguments (runner 0.26.0) ----
 
 test("guard: unknown arguments are refused (an ignored argument looks like it worked)", () => {
-  assert.match(g({ path: "/repos/me/r", feilds: ["a"] }), /unknown argument\(s\) feilds; github_api takes .*fields/);
+  assert.match(g({ path: "/repos/me/r", feilds: ["a"] }), /unknown argument\(s\) feilds \(did you mean fields\?\); github_api takes .*fields/);
   assert.match(g({ path: "/repos/me/r", per_page: 5 }), /unknown argument\(s\) per_page/);
   assert.equal(g({ path: "/repos/me/r", idempotency_key: "k" }), null, "idempotency_key passes");
 });

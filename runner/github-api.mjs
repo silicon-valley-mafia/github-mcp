@@ -16,6 +16,7 @@ import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
+import { argHint } from "./arg-hint.mjs";
 
 export const GLOBAL_WRITES = ["/user/repos", "/gists", "/notifications", "/markdown"];
 const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
@@ -112,7 +113,11 @@ export function guard(call, args, env = process.env) {
   if (call.error) return call.error;
   const known = Object.keys(GITHUB_API_TOOL.inputSchema.properties);
   const unknown = Object.keys(args).filter((k) => !known.includes(k) && !PASS_THROUGH.includes(k));
-  if (unknown.length) return `unknown argument(s) ${unknown.join(", ")}; github_api takes ${known.join(", ")}`;
+  if (unknown.length) {
+    // REST parameters (per_page, state, ...) belong in query or the path, not next to it (audit 2026-12-12).
+    const hint = argHint(unknown, known) || ` (REST parameters go in query, e.g. query: {"${unknown[0]}": ...}, or in the path after ?)`;
+    return `unknown argument(s) ${unknown.join(", ")}${hint}; github_api takes ${known.join(", ")}`;
+  }
   if (args.fields !== undefined) {
     if (call.graphql) return "fields works with REST paths only; a GraphQL query already picks its fields";
     let err; try { parseApiFields(args.fields); } catch (e) { err = e.message; }
