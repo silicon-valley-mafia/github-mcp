@@ -231,6 +231,18 @@ Not everyone runs this on GitHub Actions + Cloudflare. Every place the server wr
 | `MCP_SCRATCH_DIR` | temporary work folders (git sessions, gh CLI, big-file pushes) | `RUNNER_TEMP`, else the OS temp folder (`/tmp` on Linux/macOS, `%TEMP%` on Windows) |
 | `UPLOAD_DIR` | `upload_chunk` pieces | `<MCP_SCRATCH_DIR>/custom-mcp-uploads` if set, else `<OS temp>/custom-mcp-uploads` |
 
+**Repos the hosted server writes to** (each one setting in the `custom-github-mcp` environment; change it and restart
+the runner - nothing is moved, the old repo stays readable):
+
+| Setting | What goes there | Default |
+|---|---|---|
+| `AUDIT_LOG_REPO` (secret) | audit log + daily usage summaries | none = no audit log |
+| `AUDIT_LOG_REPOS_OLD` (variable) | earlier audit repos, read-only, so the Usage page still shows their days | none |
+| `LOG_KEEP_REPO` (variable) | copies of the runner's job logs + live log tails | off |
+| `HOUSEKEEPING_BACKUP_REPO` (variable) | records of deleted workflow runs | = `LOG_KEEP_REPO` |
+| `FETCH_URL_REPO` (variable, repo name only) | `fetch_url` downloads when the call names no repo | `github-mcp-artifacts-1` |
+| `CONFIG_REPO` (secret) | admin settings copies | none |
+
 - File layout is the same as in the log repo: `<AUDIT_FILE_DIR>/<AUDIT_LOG_DIR>/<yyyy-mm>/<yyyy-mm-dd>.jsonl`. Events never contain argument values or tokens.
 - A wrong value never crashes the server and never writes somewhere unexpected: the log is switched **off** and `server_info.audit_log.warning` says why (e.g. `AUDIT_SINK=repo` without `AUDIT_LOG_REPO`).
 - `server_info` shows `audit_log.sink` (`repo` / `file` / `off`) and `storage` (the folders in use).
