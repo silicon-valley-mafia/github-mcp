@@ -6,6 +6,7 @@ name: "ops: apply Worker settings"
 # LISTED_TOOLS (which extra tools the prefix listing shows directly): "" = defaults, "none", or a comma list of tool
 # names. The admin page writes the same variable, so either way the variable stays the source of truth.
 # MCP_MAX_BODY_MB (largest MCP call the Worker accepts, #79 part 4): "" = 2, 1..100, or "off". Also on the admin page.
+# RUNNER_STUCK_MIN (#194): minutes before an unanswering runner run counts as stuck (force-cancel + free slot): "" = 10, 2..60, or "off".
 # OAUTH (#76 A1, sign-in for Claude / ChatGPT / Gemini / Grok / Perplexity): "on" or "" / "off" (default). docs/AUTH.md.
 on:
   workflow_dispatch:
@@ -47,9 +48,10 @@ jobs:
           LISTED_TOOLS: ${{ vars.LISTED_TOOLS }}
           MCP_MAX_BODY_MB: ${{ vars.MCP_MAX_BODY_MB }}
           OAUTH: ${{ vars.OAUTH }}
+          RUNNER_STUCK_MIN: ${{ vars.RUNNER_STUCK_MIN }}
         run: |
-          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" --arg l "$TOOL_LISTING" --arg r "$RUNNER_LAYOUT" --arg x "$LISTED_TOOLS" --arg b "$MCP_MAX_BODY_MB" --arg z "$OAUTH" \
-            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o, TOOL_LISTING: $l, RUNNER_LAYOUT: $r, LISTED_TOOLS: $x, MCP_MAX_BODY_MB: $b, OAUTH: $z}}' > set.json
+          jq -n --arg t "$DEFAULT_TIER" --arg p "$PROFILES" --arg a "$AUDIT" --arg o "$MCP_ALLOWED_ORIGINS" --arg l "$TOOL_LISTING" --arg r "$RUNNER_LAYOUT" --arg x "$LISTED_TOOLS" --arg b "$MCP_MAX_BODY_MB" --arg z "$OAUTH" --arg s "$RUNNER_STUCK_MIN" \
+            '{action: "settings", source: "worker-settings workflow", values: {DEFAULT_TIER: $t, PROFILES: $p, AUDIT: $a, MCP_ALLOWED_ORIGINS: $o, TOOL_LISTING: $l, RUNNER_LAYOUT: $r, LISTED_TOOLS: $x, MCP_MAX_BODY_MB: $b, OAUTH: $z, RUNNER_STUCK_MIN: $s}}' > set.json
           r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)
           rm -f set.json
           echo "$r" | jq '{ok, error, updated_at, applied: (.applied // {} | with_entries(if .key == "MCP_ALLOWED_ORIGINS" then .value |= (if . == "" then "" else "[set]" end) else . end))}'
