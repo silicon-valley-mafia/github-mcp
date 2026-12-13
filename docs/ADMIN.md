@@ -358,6 +358,12 @@ joint project).
 - Commits made with an extra token show **that** account as the author.
 - Ask for a fine-grained, repository-limited token with an expiry date.
 - Which connections may use extra tokens is set by the **extra tokens** field on each row.
+- **Add a GitHub App** (2026-12-13): name + App ID + private key (paste the `.pem` file or pick it with the file
+  button) + preference. The Worker signs in as the App once (`GET /app`) to check the pair, then stores the key
+  encrypted like a token. Every repository the App is installed on (any account) then works like an extra token under
+  that name: same preference, same per-connection list, same repository rules. Writes need the installation's
+  *contents: write*. The row shows the App's installations; commits show `<app>[bot]` as the author. App keys do not
+  expire; delete the key on GitHub and remove the row here when done.
 
 More: [USAGE.md → Extra GitHub tokens](USAGE.md).
 
