@@ -275,6 +275,28 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
     return { checks, warnings, dropped: reported - checks.length, ignoredAll: named > 0 && checks.length === 0 };
   }
 
+  // Agent review G19 (2026-12-13): "every check reported so far passed" is not "CI passed": a workflow run that is
+  // queued / requested / waiting (or a workflow_run follow-up just created) has no check runs yet. Before saying
+  // success, list the commit's workflow runs once and report each unfinished one as a pending check (same names /
+  // ignore filters, by workflow name). One extra call per success; a token without Actions access = no change.
+  async function unfinishedRuns(a, sha, names, ignore) {
+    let d;
+    try { d = (await gh("GET", `/repos/${a.owner}/${a.repo}/actions/runs?head_sha=${sha}&per_page=100`)).data || {}; }
+    catch { return []; }
+    const runs = Array.isArray(d.workflow_runs) ? d.workflow_runs : [];
+    // A re-run keeps one entry per workflow: only the newest run of each workflow counts.
+    const newest = new Map();
+    for (const r of runs) {
+      const k = r.workflow_id ?? r.name;
+      const o = newest.get(k);
+      if (!o || Number(r.id) > Number(o.id) || (Number(r.id) === Number(o.id) && Number(r.run_attempt || 1) > Number(o.run_attempt || 1))) newest.set(k, r);
+    }
+    return [...newest.values()].filter((r) => r && r.status && r.status !== "completed")
+      .map((r) => ({ name: String(r.name || r.display_title || "workflow run"), kind: "workflow_run", status: "in_progress", conclusion: null, url: r.html_url || null, run_status: r.status }))
+      .filter((c) => !names.length || names.some((n) => c.name.toLowerCase().includes(n)))
+      .filter((c) => !ignore.length || !ignoreMatch(ignore, c.name.toLowerCase()));
+  }
+
   async function failureLogs(a, failed, logLines, maxJobs) {
     const out = [];
     for (const c of failed.filter((x) => x.job_id).slice(0, maxJobs)) {
@@ -361,6 +383,10 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           ({ checks, warnings, dropped = 0, ignoredAll = false } = await look(a, target.sha, names, ignore));
           polls++;
           v = verdict(checks);
+          if (v.state === "success") { // G19
+            const more = await unfinishedRuns(a, target.sha, names, ignore);
+            if (more.length) { checks = checks.concat(more); v = verdict(checks); }
+          }
           // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
           // polling. Polling stays as it was (other checks may still appear after the ignored ones); the reply now says
           // how many checks the filters left out instead of suggesting the repository has no CI.
