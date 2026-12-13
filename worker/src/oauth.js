@@ -123,6 +123,26 @@ export function redirectMatches(registered, given) {
 async function clientSecretFor(env, clientId) { return mac(env, `gms.${clientId}`); }
 
 const cimdCache = new Map();
+const CIMD_CACHE_MAX = 200;
+export const BODY_MAX = 20000;
+// low list: read at most max bytes of a body (request or response) and stop; null = too large.
+export async function readCapped(body, max = BODY_MAX) {
+  if (!body) return "";
+  const rd = body.getReader();
+  const chunks = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) { try { await rd.cancel(); } catch {} return null; }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.byteLength; }
+  return new TextDecoder().decode(all);
+}
 async function cimdClient(url) {
   let x;
   try { x = new URL(url); } catch { return { error: "client_id is not a valid URL" }; }
@@ -138,8 +158,8 @@ async function cimdClient(url) {
     if (r.status >= 300 && r.status < 400) throw new Error(`redirect (HTTP ${r.status}) not followed`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     if (Number(r.headers.get("content-length") || 0) > 20000) throw new Error("document too large");
-    const text = await r.text();
-    if (text.length > 20000) throw new Error("document too large");
+    const text = await readCapped(r.body);
+    if (text === null) throw new Error("document too large");
     const d = JSON.parse(text);
     if (!d || d.client_id !== url) throw new Error("its client_id does not equal its URL");
     const uris = Array.isArray(d.redirect_uris) ? d.redirect_uris : [];
@@ -154,6 +174,7 @@ async function cimdClient(url) {
   } catch (e) {
     v = { error: `client metadata document ${url}: ${String(e.message || e).slice(0, 200)}` };
   }
+  if (cimdCache.size >= CIMD_CACHE_MAX) cimdCache.delete(cimdCache.keys().next().value);
   cimdCache.set(url, { at: Date.now(), v });
   return v;
 }
@@ -226,14 +247,14 @@ export const isOAuthKey = (k) => typeof k === "string" && k.startsWith("oauth:")
 // ---------- endpoints ----------
 async function readForm(request) {
   const ct = request.headers.get("content-type") || "";
-  const text = (await request.text()).slice(0, 20000);
+  const text = (await readCapped(request.body)) ?? "";
   if (/json/i.test(ct)) { try { const o = JSON.parse(text); return o && typeof o === "object" ? o : {}; } catch { return {}; } }
   return Object.fromEntries(new URLSearchParams(text));
 }
 
 async function register(request, env) {
   let b;
-  try { b = await request.json(); } catch { return oauthError("invalid_client_metadata", "send the registration as JSON"); }
+  try { const t = await readCapped(request.body); if (t === null) return oauthError("invalid_client_metadata", "registration too large", 413); b = JSON.parse(t); } catch { return oauthError("invalid_client_metadata", "send the registration as JSON"); }
   if (!b || typeof b !== "object") return oauthError("invalid_client_metadata", "send the registration as JSON");
   const uris = Array.isArray(b.redirect_uris) ? b.redirect_uris.map(String) : [];
   if (!uris.length || uris.length > 10 || uris.join("").length > 2000) return oauthError("invalid_redirect_uri", "redirect_uris: 1 to 10 addresses are required");
