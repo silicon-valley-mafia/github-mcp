@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { baseEffect, effectOf, normalizeProfile, toolVisible, checkCall } from "../src/profiles.js";
 
-test("git tools: local work is read, push is write, force_with_lease is destructive", () => {
-  for (const t of ["git_session_open", "git_session_write", "git_run", "git_session_close"]) assert.equal(baseEffect(t), "read", t);
+test("git tools: open/close are read, writing files is write (git_run: by command), push is write, force_with_lease is destructive", () => {
+  for (const t of ["git_session_open", "git_session_close"]) assert.equal(baseEffect(t), "read", t);
+  assert.equal(baseEffect("git_session_write"), "write");
+  assert.equal(effectOf("git_run", { args: ["status"] }), "read");
   assert.equal(effectOf("git_push", { branch: "main" }), "write");
   assert.equal(effectOf("git_push", { branch: "main", force_with_lease: true }), "destructive");
   const ro = normalizeProfile({ tier: "read-only" });

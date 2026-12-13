@@ -344,7 +344,7 @@ Push a session's current HEAD to a branch on GitHub (and optional tags). owner /
 ### `git_run`
 
 - **How to call:** through `github` {tool, arguments}
-- **Permission class:** read
+- **Permission class:** depends on the arguments (judged per call)
 
 Run ONE git command in a session, as an argument list without 'git', e.g. ["commit","-am","msg"], ["tag","-a","v1.2","-m","notes"], ["merge","--no-ff","origin/dev"], ["rebase","origin/main"], ["update-index","--chmod=+x","run.sh"], ["lfs","track","*.bin"], ["log","--oneline","-20"]. Allowed: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file merge-base lfs clean notes show-ref for-each-ref count-objects. Changes stay local until git_push.
 
@@ -382,7 +382,7 @@ Clone a repository into a private temporary git workspace on the server (history
 ### `git_session_write`
 
 - **How to call:** through `github` {tool, arguments}
-- **Permission class:** read
+- **Permission class:** write
 
 Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). executable:true makes a file executable (mode 100755), false makes it normal. append:true adds text / content_base64 to the END of the file instead of replacing it (creates it if missing; with text, a line break is added first if the file does not end with one) - so a big file never has to be sent whole.
 

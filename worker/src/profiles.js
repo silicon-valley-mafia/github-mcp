@@ -33,7 +33,9 @@ const EXPLICIT = {
   delete_branch: "destructive", delete_repository: "destructive",
   actions_cleanup: "destructive", // dry_run (the default) is downgraded to read by effectOf()
   // git sessions (runner/git-sessions.mjs): only git_push changes GitHub; the rest work in a private local clone.
-  git_session_open: "read", git_session_write: "read", git_run: "read", git_session_close: "read",
+  // Security review G1 (2026-12-13): writing files or running a changing git command in a session can set up git to
+  // run programs, so those are writes; git_run is a read only for the read-only commands in GIT_READ_CMDS (effectOf()).
+  git_session_open: "read", git_session_write: "write", git_run: "write", git_session_close: "read",
   git_push: "write", // force_with_lease:true is upgraded to destructive by effectOf()
   git_branch_transfer: "write", // delete_source:true (a move) is upgraded to destructive by effectOf()
   // official tools whose names don't follow the patterns below
@@ -63,15 +65,58 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki", "git_run"]);
+// git_run commands that only look (security review G1). Everything else changes the session (files, index, refs,
+// config through --output...) and needs a write level.
+export const GIT_READ_CMDS = new Set(["status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
+  "blame", "describe", "shortlog", "grep", "cat-file", "merge-base", "show-ref", "for-each-ref", "count-objects", "fetch"]);
+// git branch only lists with these options (no names): a read.
+const GIT_BRANCH_LIST_OPTS = new Set(["-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current"]);
+export function gitRunEffect(args) {
+  if (!Array.isArray(args) || !args.length) return "write";
+  const [sub, ...rest] = args;
+  if (GIT_READ_CMDS.has(sub)) return "read";
+  if (sub === "branch" && rest.every((a) => GIT_BRANCH_LIST_OPTS.has(a))) return "read";
+  return "write";
+}
 // Write tools with dry_run (runner/plan.mjs, #83 item 30): {dry_run: true} is a read. They stay unlisted for read-only
 // connections (tool lists unchanged), which can still preview through `github` {tool, arguments}.
 export const DRY_RUN_TOOLS = new Set(["commit_files", "patch_text", "append_text", "undo_commit"]);
 // True when a GraphQL document contains a mutation (or a subscription) operation. Strings and comments are removed
 // first; any remaining `mutation` keyword counts (a false positive only means the call needs write access).
+// Security review G2: one pass from left to right, so a quote inside a comment can't hide the text after it (the old
+// regexes paired quotes across comments). A comment ends at \n or \r; a plain string may not span lines; anything left
+// open (string, block string) counts as a write (fail closed).
 export function graphqlIsWrite(q) {
-  const s = String(q || "").replace(/"""[\s\S]*?"""/g, " ").replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/#[^\n]*/g, " ");
-  return /(^|[^A-Za-z0-9_])(mutation|subscription)([^A-Za-z0-9_]|$)/.test(s);
+  const src = String(q || "");
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "#") {
+      while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i++;
+      out += " ";
+    } else if (src.startsWith('"""', i)) {
+      i += 3;
+      for (;;) {
+        if (i >= src.length) return true;
+        if (src.startsWith('\\"""', i)) { i += 4; continue; }
+        if (src.startsWith('"""', i)) { i += 3; break; }
+        i++;
+      }
+      out += " ";
+    } else if (c === '"') {
+      i++;
+      for (;;) {
+        if (i >= src.length || src[i] === "\n" || src[i] === "\r") return true;
+        if (src[i] === "\\") { if (src[i + 1] === "\n" || src[i + 1] === "\r") return true; i += 2; continue; }
+        if (src[i] === '"') { i++; break; }
+        i++;
+      }
+      out += " ";
+    } else { out += c; i++; }
+  }
+  return /(^|[^A-Za-z0-9_])(mutation|subscription)([^A-Za-z0-9_]|$)/.test(out);
 }
 // Parse a github_api call. Returns { method, path, graphql, write, effect, owner, repo, scope } or { error }.
 export function parseApiCall(args = {}) {
@@ -133,6 +178,7 @@ export function effectOf(tool, args = {}) {
     const c = parseGhCall(args);
     return c.error ? "write" : c.effect;
   }
+  if (tool === "git_run") return gitRunEffect(args.args);
   const base = baseEffect(tool);
   // #83 item 30: a dry run writes nothing (runner/plan.mjs), so read-only connections may preview changes.
   if (DRY_RUN_TOOLS.has(tool) && args.dry_run === true) return "read";
@@ -356,16 +402,45 @@ export function glob(pattern, value) {
 const anyGlob = (patterns, v) => patterns.some((p) => glob(p, v));
 
 // Canonical form for matching: no leading "./" or "/", no "//", no trailing "/".
+// Security review G5: "." and ".." parts are resolved too ("a/../secret/x" is "secret/x"); a ".." above the top stays
+// in the result, so it can never look like a harmless path.
 export function canonPath(v) {
   let x = String(v).replace(/\\/g, "/");
   x = x.replace(/\/{2,}/g, "/");
   while (/^\.?\//.test(x)) x = x.replace(/^\.?\//, "");
-  return x.replace(/\/+$/, "");
+  const parts = [];
+  for (const s of x.replace(/\/+$/, "").split("/")) {
+    if (s === ".") continue;
+    if (s === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(s);
+  }
+  return parts.join("/");
 }
+// Security review G5: the same path with %xx decoded is checked as well (a tool or GitHub may decode it).
+function pathForms(v) {
+  const out = [canonPath(v)];
+  if (/%[0-9a-f]{2}/i.test(v)) {
+    let d = v;
+    for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(d); i++) { try { d = decodeURIComponent(d); } catch { break; } }
+    out.push(canonPath(d));
+  }
+  return out;
+}
+// The file path inside a github_api /repos/OWNER/REPO/contents/<path> call (null when it is not one).
+function apiContentsPath(args) {
+  const c = parseApiCall(args);
+  const m = !c.error && /^\/repos\/[^/]+\/[^/]+\/contents\/(.+)$/.exec(c.path);
+  return m ? m[1] : null;
+}
+// Write calls that change files they don't name (whole commits, merges, moved refs): with protected paths they are
+// refused, like git_push (security review G5).
+const UNCHECKABLE_PATH_WRITERS = new Set(["update_ref", "undo_commit", "merge_pull_request", "update_pull_request_branch",
+  "enable_pull_request_auto_merge"]);
+const API_UNCHECKABLE_PATH_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$)/;
 const PATH_KEYS = ["path", "dest_path", "source_path", "target_path", "target", "file_path", "filename"];
 export function pathsOf(args) {
   const out = [];
-  const add = (v) => { if (typeof v === "string" && v) out.push(canonPath(v)); };
+  const add = (v) => { if (typeof v === "string" && v) out.push(...pathForms(v)); };
   for (const k of PATH_KEYS) add(args[k]);
   if (Array.isArray(args.files)) for (const f of args.files) if (f && typeof f === "object") add(f.path);
   if (Array.isArray(args.parts)) for (const f of args.parts) add(f);
@@ -373,15 +448,49 @@ export function pathsOf(args) {
   return out;
 }
 
+const SCOPED_SEARCH_TOOLS = new Set(["search_code", "search_issues", "search_pull_requests", "search_commits"]);
+// Tools that span every repository of the account (unless given owner + repo): "*/*" for a repo-limited connection.
+const ACCOUNT_WIDE_TOOLS = new Set(["list_notifications", "get_notification_details", "dismiss_notification",
+  "mark_all_notifications_read", "manage_notification_subscription", "list_gists", "get_gist", "create_gist", "update_gist"]);
 // Every repository a call touches (reads included): owner/repo, a copy source, a new repository's name.
 export function reposOf(tool, args) {
   const out = [];
   const add = (o, r) => { if (o || r) out.push(`${o || "*"}/${r || "*"}`); };
+  // Security review G4: code / issue / commit searches name their repositories inside the query (repo:, user:, org:);
+  // without one they cover everything ("*/*"), so a repo-limited connection must name an allowed repository.
+  const searchRepos = (queries) => {
+    let any = false;
+    for (const q of queries) {
+      // A qualifier the scope reader can't see (e.g. "(repo:x/y OR ...)") counts as "everything".
+      const seen = (q.match(/(?:^|\s)-?(repo|user|org):/gi) || []).length;
+      if ((q.match(/(repo|user|org|owner):/gi) || []).length !== seen) { out.push("*/*"); any = true; }
+      const s = searchScopes(q);
+      for (const r of s.repos) { add(r.owner, r.repo); any = true; }
+      for (const o of s.owners) { add(o, "*"); any = true; }
+    }
+    if (!any) out.push("*/*");
+  };
   if (tool === "github_api") {
     const c = parseApiCall(args);
     if (!c.error && c.owner) add(c.owner, c.repo || "*");
+    if (!c.error && /^\/search\/(code|issues|commits)\/?$/i.test(c.path)) {
+      const qs = [];
+      const raw = String(args.path).split("?").slice(1).join("?");
+      for (const kv of raw.split("&")) {
+        const [k, ...v] = kv.split("=");
+        if (k === "q") { try { qs.push(decodeURIComponent(v.join("=").replace(/\+/g, " "))); } catch { qs.push(""); } }
+      }
+      if (args.query && typeof args.query === "object" && args.query.q !== undefined) qs.push(String(args.query.q));
+      searchRepos(qs);
+    }
     return out;
   }
+  if (SCOPED_SEARCH_TOOLS.has(tool)) {
+    if (args.owner || args.repo) add(args.owner, args.repo);
+    searchRepos([args.query, args.q].filter((x) => x !== undefined).map(String));
+    return out;
+  }
+  if (ACCOUNT_WIDE_TOOLS.has(tool) && (/gist/.test(tool) || !(args.owner && args.repo))) { out.push("*/*"); return out; }
   // the template is read and the new repository is created: both must be on the connection's repo list (no
   // "owner/*" entry: owner here is the NEW repository's owner, not a repo scope)
   // search / fetch: the repositories are inside the query (repo:/user:/org:) or the id. A search without a scope
@@ -482,6 +591,11 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
     if (p.repos.length && (api.graphql || (api.scope === "global" && api.write))) {
       return no("repo_not_allowed", "This connection is limited to listed repositories, and this github_api call cannot be tied to one of them (GraphQL or an account-wide write). Use a /repos/OWNER/REPO/... path (admin page → repos).");
     }
+    // Security review G4: /repositories/<id>/... reaches any repository by its number, and gists / notifications
+    // span every repository, so none of them can be checked against the repo list.
+    if (p.repos.length && /^\/(repositories|gists|notifications)(\/|$)/i.test(api.path)) {
+      return no("repo_not_allowed", "This connection is limited to listed repositories, and this github_api path (by repository id, gists or notifications) cannot be tied to one of them. Use a /repos/OWNER/REPO/... path (admin page → repos).");
+    }
     if (effect !== "read" && p.write_branches.length) {
       return no("branch_not_allowed", "This connection may write only to listed branches, and a github_api write cannot be tied to one branch (admin page → write branches).");
     }
@@ -511,7 +625,15 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
       const badB = names.find((b) => !anyGlob(p.write_branches, b));
       if (badB) return no("branch_not_allowed", `Writing to branch "${badB}" is not allowed for this connection (admin page → write branches).`);
     }
-    const bad = (tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path }) : pathsOf(args)).find((x) => anyGlob(p.deny_paths, x));
+    if (p.deny_paths.length) {
+      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path))
+        || (ghc && ghc.group === "pr" && ghc.sub === "merge");
+      if (uncheckable) return no("path_denied", `This connection has protected paths, and ${tool} changes files it does not name, so it can't be checked file by file; use the file tools (admin page → protected paths).`);
+    }
+    const apiPath = api ? apiContentsPath(args) : null;
+    const named = tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path })
+      : apiPath ? pathsOf({ path: apiPath }) : pathsOf(args);
+    const bad = named.find((x) => anyGlob(p.deny_paths, x));
     if (bad) return no("path_denied", `Path "${bad}" is protected for this connection (admin page → protected paths).`);
   }
   // A dry run is a read for the tier check, but the runner still checks the paths it would write (plan.mjs), so a
@@ -618,10 +740,26 @@ export function parseGhCall(input = {}) {
   if (!sub || !Object.prototype.hasOwnProperty.call(table, sub)) return { error: `"gh ${group} ${sub || ""}" is not allowed (allowed: ${Object.keys(table).join(", ")})` };
   let effect = table[sub];
   const full = `${owner}/${repo}`.toLowerCase();
+  // Security review G3: refused options are looked for in EVERY argument, text values included ("--body -R x" may be
+  // read by gh as -R), in all spellings: "-R", "-Rx", "--repo", "--repo=x". Fails closed: a body that is exactly such
+  // an option has to be sent another way (e.g. --body-file).
   for (let i = 2; i < args.length; i++) {
-    const a = args[i], prev = args[i - 1];
-    const prevText = prev.startsWith("-") && !prev.includes("=") && GH_TEXT_OPTS.has(ghOptName(prev));
+    const a = args[i];
+    if (!a.startsWith("-") || a === "-" || a === "--") continue;
+    const n = ghOptName(a);
+    if (GH_ALWAYS_REFUSED.has(n) || (!a.startsWith("--") && GH_ALWAYS_REFUSED.has(a.slice(0, 2)))) {
+      return { error: `option ${n} is not allowed (the repository is always owner/repo; no browser), also not as the text of another option` };
+    }
+  }
+  // An option that takes text uses up the NEXT argument (when not written as --opt=text); that argument is then only
+  // text, and the one after it is read normally again (the old check looked only at the previous argument).
+  let textNext = false;
+  for (let i = 2; i < args.length; i++) {
+    const a = args[i];
+    const prevText = textNext;
+    textNext = false;
     if (a.startsWith("-") && a !== "-" && !prevText) {
+      if (!a.includes("=") && GH_TEXT_OPTS.has(ghOptName(a))) textNext = true;
       // Short options must stand alone ("-y", "-t" "x"): a cluster such as "-yRother/repo" could hide -R.
       if (!a.startsWith("--") && a.length > 2) return { error: `"${a.slice(0, 40)}": write short options separately (-y -t "text") or use the long name` };
       const n = ghOptName(a);

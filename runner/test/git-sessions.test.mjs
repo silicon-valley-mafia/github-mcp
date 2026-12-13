@@ -52,7 +52,7 @@ test("checkRunArgs: refused commands and options", () => {
     [["rebase", "-x", "rm -rf ~", "HEAD~1"], /-x/], [["rebase", "-ix", "sh"], /-x/], [["rebase", "--exec=sh", "main"], /--exec/],
     [["grep", "-Ovim", "x"], /-O/], [["grep", "--open-files-in-pager=sh", "x"], /--open-files-in-pager/],
     [["fetch", "--upload-pack=sh", "origin"], /--upload-pack/], [["checkout", "--recurse-submodules", "main"], /recurse/],
-    [["diff", "--output=/etc/x"], /outside/], [["apply", "/tmp/p.patch"], /outside/], [["add", "../x"], /outside/],
+    [["diff", "--output=/etc/x"], /--output|outside/], [["apply", "/tmp/p.patch"], /outside/], [["add", "../x"], /outside/],
     [["add", "a/../../x"], /outside/], [["show", "~/x"], /outside/], [["fetch", "https://evil/x.git"], /URL/],
     [["fetch", "ext::sh -c x"], /URL/], [["fetch", "git@github.com:x/y"], /URL/], [[], /1-200/], [["status", 5], /string/],
     [["notes", "--ref=x", "add"], /--ref/], [["log", "--git-dir=/x"], /--git-dir/],
