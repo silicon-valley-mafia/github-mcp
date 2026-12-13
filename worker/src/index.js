@@ -35,6 +35,7 @@ import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from
 import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
+export { AuthGuard } from "./auth-guard.js"; // G9-G12 step 1
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

@@ -5,6 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
+import { guard, clientIp } from "./auth-guard.js"; // G9-G12 step 1
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
@@ -473,15 +474,15 @@ export async function handleAdmin(request, env, path, deps) {
   }
 
   if (path === "/admin/login" && request.method === "POST") {
-    const f = (await env.STATE.get("admin_fail", "json")) || { n: 0, since: Date.now() };
-    if (Date.now() - f.since > FAIL_WINDOW_MS) { f.n = 0; f.since = Date.now(); }
-    if (f.n >= FAIL_MAX) return j({ error: "too many failed logins; try again later", retry_after_s: Math.ceil((f.since + FAIL_WINDOW_MS - Date.now()) / 1000) }, 429);
+    // G11: per address (+ a high all-addresses limit), in the AuthGuard object: a stranger can't lock the owner out
+    const ip = clientIp(request);
+    const lock = await guard.check(env, "admin", ip);
+    if (lock.locked) return j({ error: "too many failed logins; try again later", retry_after_s: Math.max(1, Math.ceil(lock.retry_ms / 1000)) }, 429);
     const b = await readBody(request);
     const mode = loginMode(s, env);
     const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, mode);
     if (!c.ok) {
-      f.n += 1;
-      await env.STATE.put("admin_fail", JSON.stringify(f), { expirationTtl: 3600 });
+      await guard.fail(env, "admin", ip);
       logEvent(s, "login refused");
       await saveState(env, s);
       return j({ error: c.reason || (mode === "both" ? "passcode and master password are both required" : "wrong passcode / password") }, 401);
@@ -491,7 +492,7 @@ export async function handleAdmin(request, env, path, deps) {
     s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + SESSION_MS }].slice(-5);
     logEvent(s, `login ok (${[c.passOk && "passcode", c.pwOk && "master password"].filter(Boolean).join(" + ")})`);
     await saveState(env, s);
-    await env.STATE.delete("admin_fail");
+    await guard.clear(env, "admin", ip);
     return j({ ok: true }, 200, { "set-cookie": `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MS / 1000}` });
   }
 

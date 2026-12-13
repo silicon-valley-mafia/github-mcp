@@ -174,10 +174,11 @@ test("consent: wrong password re-shows the page; 5 failures lock; deny returns a
   }
   const locked = await approve(env, ctx, req, PW);
   assert.equal(locked.status, 429, "even the right password waits for the lock");
-  env.STATE.m.delete("oauth_fail");
+  // G11: counters live in the AuthGuard (KV "guard:" keys without the binding), per address
+  for (const k of [...env.STATE.m.keys()]) if (k.startsWith("guard:fail:oauth:")) env.STATE.m.delete(k);
   assert.equal((await approve(env, ctx, req, "wrong")).status, 401);
   assert.equal((await approve(env, ctx, req, PW)).status, 302);
-  assert.equal(env.STATE.m.has("oauth_fail"), false, "a right password clears earlier misses");
+  assert.equal([...env.STATE.m.keys()].some((k) => k.startsWith("guard:fail:oauth:ip:")), false, "a right password clears earlier misses");
   const deny = await approve(env, ctx, req, "", "deny");
   assert.equal(new URL(deny.headers.get("location")).searchParams.get("error"), "access_denied");
   const old = await sign(env, "gmq", { c: j.client_id, n: "x", ru: CB, ch: "c".repeat(43), st: "", exp: Date.now() - 1 });
@@ -246,9 +247,10 @@ test("refresh: rotates; old refresh token works only during the grace period; re
   assert.ok(r2.access_token, "old token accepted once more within the grace period (client retry)");
   const g = [...env.STATE.m.entries()].find(([k]) => k.startsWith("oauth_grant:"));
   const grant = JSON.parse(g[1]);
-  grant.prev_until = Date.now() - 1;
+  // G12: both answers of a doubled refresh stay valid (the app keeps whichever one it got - no sign-out)
+  assert.equal(grant.hashes.filter((e) => e.until === 0).length, 2, "r1 and r2 both current");
+  grant.hashes = grant.hashes.map((e) => (e.until ? { ...e, until: Date.now() - 1 } : e)); // tok's grace is over
   env.STATE.m.set(g[0], JSON.stringify(grant));
-  assert.equal((await (await refresh(r1.refresh_token)).json()).error, "invalid_grant", "r1 is now past its grace period");
   assert.equal((await (await refresh(tok.refresh_token.slice(0, -4) + "0000")).json()).error, "invalid_grant");
   const { j: other } = await register(env, ctx, { client_name: "Other" });
   assert.equal((await (await refresh(r2.refresh_token, other.client_id)).json()).error, "invalid_grant", "another app cannot use it");
@@ -473,4 +475,22 @@ test("sweep: old rows are left alone when KV cannot list; cron handler runs the 
   await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) });
   await Promise.all(waits);
   assert.ok(env.STATE.m.get("oauth_sweep_at"), "scheduled() ran the sweep");
+});
+
+test("G10-G12: a code is claimed once; a retired refresh token used again ends the sign-in (reuse detection)", async () => {
+  const { env, ctx } = setup();
+  const { client, tok } = await signIn(env, ctx);
+  const refresh = (rt) => call(env, ctx, "/oauth/token", form({ grant_type: "refresh_token", refresh_token: rt, client_id: client.client_id }));
+  const r1 = await (await refresh(tok.refresh_token)).json();
+  assert.ok(r1.refresh_token);
+  const key = [...env.STATE.m.keys()].find((k) => k.startsWith("oauth_grant:"));
+  const grant = JSON.parse(env.STATE.m.get(key));
+  grant.hashes = grant.hashes.map((e) => (e.until ? { ...e, until: Date.now() - 1 } : e));
+  env.STATE.m.set(key, JSON.stringify(grant));
+  const stolen = await (await refresh(tok.refresh_token)).json();
+  assert.equal(stolen.error, "invalid_grant");
+  assert.match(stolen.error_description, /already used/);
+  assert.equal(env.STATE.m.has(key), false, "the whole sign-in ended");
+  assert.equal((await (await refresh(r1.refresh_token)).json()).error, "invalid_grant", "the thief's sibling token is dead too");
+  assert.equal((await mcp(env, ctx, r1.access_token, "ping")).status, 401);
 });
