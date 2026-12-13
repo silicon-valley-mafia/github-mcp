@@ -153,6 +153,8 @@ function matchList(s, pattern, flags, i) {
       ctx, { timeout: limit });
   } catch (e) {
     if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      // G-F: a timeout spends the budget even when the clock saw a little less than the limit (busy machine)
+      if (budget && limit >= budget.left) budget.left = 0;
       if (limit < REGEX_TIME_MS) throw new Error(`edit ${i + 1}: this call ran out of its ${REGEX_TOTAL_MS / 1000} s of regex time; split the edits over several calls; nothing written`);
       throw new Error(`edit ${i + 1}: regex took longer than ${REGEX_TIME_MS / 1000} s (too complex for this file); nothing written`);
     }
@@ -203,7 +205,8 @@ export function expand(rep, g, off, s, named) {
     if (what === "&") return g[0];
     if (what === "`") return s.slice(0, off);
     if (what === "'") return s.slice(off + g[0].length);
-    if (name !== undefined) return named ? (named[name] ?? "") : all;
+    // low list: own groups only - "$<constructor>" gave "function Object() { [native code] }" (native: "")
+    if (name !== undefined) return named ? (Object.hasOwn(named, name) ? (named[name] ?? "") : "") : all;
     let n = Number(num);
     if (num.length === 2 && !(n >= 1 && n < g.length)) { n = Number(num[0]); if (n >= 1 && n < g.length) return (g[n] ?? "") + num[1]; return all; }
     return n >= 1 && n < g.length ? (g[n] ?? "") : all;

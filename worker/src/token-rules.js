@@ -38,7 +38,7 @@ const PATTERN_RE = /^[A-Za-z0-9_.*-]{1,100}\/[A-Za-z0-9_.*-]{1,100}$/;
 // "main" | "reserve" | an extra token name | null (invalid).
 export function normRuleToken(v) {
   const s = String(v ?? "").trim().toLowerCase();
-  if (ALIASES[s]) return ALIASES[s];
+  if (Object.hasOwn(ALIASES, s)) return ALIASES[s]; // low list: "constructor" was a valid token name
   return EXTRA_NAME_RE.test(s) || /^app:[a-z0-9][a-z0-9-]{0,38}$/.test(s) ? s : null; // #187 app:<account>
 }
 
@@ -99,13 +99,13 @@ export function parseInternalToken(raw) {
   };
   const s = String(raw ?? "").trim().toLowerCase();
   if (s === "" || s === "default") return { value: defaults(), canonical: "" };
-  if (CHOICES[s]) { const v = all(CHOICES[s]); return { value: v, canonical: canon(v) }; }
+  if (Object.hasOwn(CHOICES, s)) { const v = all(CHOICES[s]); return { value: v, canonical: canon(v) }; }
   let star = null;
   const set = {};
   for (const part of s.split(/[\s,;]+/).filter(Boolean)) {
     const m = /^([a-z*]+)=([a-z]+)$/.exec(part);
     if (!m) return { value: defaults(), canonical: "", error: `INTERNAL_TOKEN: "${part.slice(0, 30)}" is not area=choice (areas ${INTERNAL_AREAS.join(", ")}, *; choices auto, user, reserve)` };
-    const c = CHOICES[m[2]];
+    const c = Object.hasOwn(CHOICES, m[2]) ? CHOICES[m[2]] : null;
     if (!c) return { value: defaults(), canonical: "", error: `INTERNAL_TOKEN: "${m[2]}" is not auto, user or reserve` };
     if (m[1] === "*") star = c;
     else if (INTERNAL_AREAS.includes(m[1])) set[m[1]] = c;

@@ -59,7 +59,7 @@ const OFF_WORDS = /^(off|unlimited|none)$/i;
 
 // -> { value, source: "default" | "set" | "off", error? }. Empty / unset = default (no error).
 export function parseRunnerSetting(name, raw) {
-  const r = RUNNER_SETTINGS[name];
+  const r = Object.hasOwn(RUNNER_SETTINGS, name) ? RUNNER_SETTINGS[name] : null;
   if (!r) return { value: undefined, source: "default", error: `${name}: not a runner setting` };
   const s = raw === undefined || raw === null ? "" : String(raw).trim();
   if (s === "") return { value: r.def, source: "default" };
