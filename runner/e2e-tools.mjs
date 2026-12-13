@@ -181,6 +181,9 @@ async function main() {
     }, { soft: true, label: "read_file_padded (coach's real file, read-only)" });
   }
   await t("list_files", async () => { const r = await call("list_files", { owner: O, repo: R, ref: B, path: `x/${RUN}` }); ok(r.count >= 4, `count ${r.count}`); });
+  // G8 (2026-12-14): the server's own code folders are guarded like workflow files; a test call never gets workflow
+  // permission, so a DRY RUN on runner/ of this very repository must be refused (nothing is ever written).
+  await t("guard: server code (G8)", async () => { const SR = String(process.env.GITHUB_REPOSITORY || "").split("/")[1] || "github-mcp"; try { await call("commit_files", { owner: O, repo: SR, branch: "main", message: "x", dry_run: true, files: [{ path: "runner/e2e-g8-probe.mjs", text: "x" }] }); } catch (e) { ok(/guarded like workflow files/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: server code (G8)" });
   await t("guard: workflow path", async () => { try { await call("commit_files", { owner: O, repo: R, branch: B, message: "x", files: [{ path: ".github/workflows/x.yml", text: "on: push" }] }); } catch (e) { ok(/refused/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: workflow path" });
   await t("guard: owner", async () => { try { await call("read_file_any_size", { owner: "octocat", repo: "Hello-World", path: "README", as: "none" }); } catch (e) { ok(/not allowed/i.test(e.message), e.message); return "refused"; } throw new Error("NOT refused"); }, { label: "guard: owner" });
 
