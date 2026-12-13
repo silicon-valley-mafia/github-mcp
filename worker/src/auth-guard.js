@@ -115,7 +115,14 @@ export class AuthGuard {
     if (b.op === "refresh") {
       // KV is outside the object: hold every other request until this rotation is written
       let out = { ok: false };
-      await this.state.blockConcurrencyWhile(async () => { out = await refreshKV(this.env, b, now); });
+      await this.state.blockConcurrencyWhile(async () => { out = await refreshKV(this.env, b, now, this.store); });
+      return Response.json(out);
+    }
+    if (b.op === "revoke") {
+      // The object's own copy is the newest: KV read at the caller's edge can still show the grant from before the
+      // last refresh, so the newest refresh token would not match there (seen live 2026-12-14, e2e-oauth).
+      let out = { ok: false };
+      await this.state.blockConcurrencyWhile(async () => { out = await revokeKV(this.env, b, this.store); });
       return Response.json(out);
     }
     return Response.json({ error: "bad op" }, { status: 400 });
@@ -123,21 +130,46 @@ export class AuthGuard {
   async sweep(now) {
     const list = await this.state.storage.list({ prefix: "code:", limit: 200 });
     for (const [k, v] of list) if (!v || v.exp < now) await this.state.storage.delete(k);
+    const gl = await this.state.storage.list({ prefix: "grant:", limit: 200 });
+    for (const [k, v] of gl) if (String(k).startsWith("grant:") && (!v || (v.exp_at && v.exp_at < now))) await this.state.storage.delete(k);
   }
 }
 
 // The KV part of a refresh (inside the object, or directly without it). b = {gid, client, presented, next, ttl_s}.
-export async function refreshKV(env, b, now = Date.now()) {
+// store = the object's storage: it keeps its own copy of each grant it rotated ("grant:<gid>", {grant, exp_at}),
+// read before KV, because KV is eventually consistent and may still return an older grant.
+async function loadGrant(env, gid, store, now) {
+  if (store) {
+    const c = await store.get(`grant:${gid}`);
+    if (c && c.gone) return null;
+    if (c && c.grant && !(c.exp_at && c.exp_at < now)) return c.grant;
+  }
+  return env.STATE.get(`oauth_grant:${gid}`, "json");
+}
+async function dropGrant(env, gid, store, now) {
+  await env.STATE.delete(`oauth_grant:${gid}`);
+  if (store) await store.put(`grant:${gid}`, { gone: true, exp_at: now + 30 * 86400000 });
+}
+export async function refreshKV(env, b, now = Date.now(), store = null) {
   const key = `oauth_grant:${b.gid}`;
-  const grant = await env.STATE.get(key, "json");
+  const grant = await loadGrant(env, b.gid, store, now);
   if (!grant || grant.client_id !== b.client) return { ok: false };
   const r = rotate(grant, b.presented, b.next, now);
-  if (r.reuse) { await env.STATE.delete(key); return { ok: false, reuse: true }; }
+  if (r.reuse) { await dropGrant(env, b.gid, store, now); return { ok: false, reuse: true }; }
   if (!r.ok) return { ok: false };
   grant.last_used = new Date(now).toISOString();
   if (b.idle_days !== undefined) grant.idle_days = b.idle_days;
   await env.STATE.put(key, JSON.stringify(grant), b.ttl_s > 0 ? { expirationTtl: b.ttl_s } : {});
+  if (store) await store.put(`grant:${b.gid}`, { grant, exp_at: b.ttl_s > 0 ? now + b.ttl_s * 1000 : 0 });
   return { ok: true, grant };
+}
+
+// Revoke by refresh token: b = {gid, client, hash}. Checked against the newest copy, then removed everywhere.
+export async function revokeKV(env, b, store = null, now = Date.now()) {
+  const grant = await loadGrant(env, b.gid, store, now);
+  if (!grant || grant.client_id !== b.client || !hashValid(grant, b.hash, now)) return { ok: false };
+  await dropGrant(env, b.gid, store, now);
+  return { ok: true };
 }
 
 // ---- callers (fall back to KV when the binding is missing) ----
@@ -163,5 +195,6 @@ export const guard = {
   async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(kvStore(env), kind, ip); },
   async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },
   async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
+  async revoke(env, b) { return (await call(env, { op: "revoke", ...b })) || revokeKV(env, b); },
 };
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
