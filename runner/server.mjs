@@ -417,7 +417,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
-    audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures }) => ({ enabled, sink, buffered, written, failures }))(audit.stats()) : { enabled: false, sink: "off" }),
+    audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
     // #82 step 1: where this server keeps its files (MCP_SCRATCH_DIR / UPLOAD_DIR / AUDIT_FILE_DIR change them).
     storage: { scratch_dir: scratchRoot(), upload_dir: UPLOADS_ROOT, ...(auditSink().mode === "file" ? { audit_dir: auditSink().dir } : {}) },
