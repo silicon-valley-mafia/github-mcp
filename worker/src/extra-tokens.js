@@ -4,7 +4,11 @@
 // not reveal a token. The runner fetches the decrypted list from GET /runner/tokens with its runner key every 60 s and
 // picks a token per call (runner/extra-tokens.mjs). The admin page only ever sees name, account, hint, expiry.
 // KV shape: { version, prefer_default: "mine"|"this", tokens: [{ name, enc, iv, hint, prefer, account, expires, added_at }] }
+// 2026-12-13 (owner): a GitHub App can be added the same way (action add_app: name, App ID, private key). Same list,
+// kind "app": { name, kind, app_id, enc/iv = the sealed PEM key, hint "App <slug>", account "<slug>[bot]", app_owner,
+// installations [login], installs, expires "never", prefer, added_at }. The runner mints its installation tokens.
 import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
+import { normalizePem, validAppId, checkApp } from "./app-key.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
 export const EXTRA_PREFS = ["mine", "this"];
@@ -51,7 +55,8 @@ async function saveExtra(env, d) {
 export function publicView(d) {
   return { prefer_default: d.prefer_default, max: EXTRA_MAX,
     tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
-      expires: t.expires || null, added_at: t.added_at || null })),
+      expires: t.expires || null, added_at: t.added_at || null,
+      ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0 } : {}) })),
     repo_rules: d.repo_rules || [], repo_rules_text: rulesTextOf(d), internal_token: d.internal_token || "" };
 }
 // The text shown on the admin page: as typed (with its comments) when it still means exactly the saved rules, else
@@ -100,6 +105,28 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
   }
+  // An extra GitHub App: App ID (or Client ID) + private key (.pem). Checked once with GitHub (GET /app), then sealed.
+  if (action === "add_app") {
+    const appId = String((b && b.app_id) || "").trim();
+    if (!validExtraName(name)) return { status: 400, error: "name: 1-32 of a-z 0-9 _ - (not primary/app/main/mine)" };
+    if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token or App named "${name}" exists; remove it first to replace it` };
+    if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens and Apps together` };
+    if (!validAppId(appId)) return { status: 400, error: "App ID: the number on the App's settings page (or its Client ID, Iv...)" };
+    if (d.tokens.some((t) => t.kind === "app" && String(t.app_id) === appId)) return { status: 409, error: `App ${appId} is already on the list` };
+    const raw = String((b && b.private_key) || "");
+    if (raw.length > 10000) return { status: 400, error: "the private key is longer than 10,000 characters" };
+    const k = normalizePem(raw);
+    if (!k) return { status: 400, error: "private key: paste the whole .pem file (-----BEGIN RSA PRIVATE KEY----- ... END ...)" };
+    const p = pref(b.prefer);
+    if (!p) return { status: 400, error: "prefer: default, mine or this" };
+    const c = await checkApp(appId, k.pem, fetchImpl);
+    if (c.error) return { status: 400, error: c.error };
+    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    d.tokens.push({ name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
+      app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString() });
+    await saveExtra(env, d);
+    return { ok: true, added: { name, account: c.slug ? `${c.slug}[bot]` : null, expires: "never", installs: c.installs, installations: c.installations }, ...publicView(d) };
+  }
   if (action === "remove") {
     const n = d.tokens.length;
     d.tokens = d.tokens.filter((t) => t.name !== name);
@@ -145,7 +172,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
-  return { status: 400, error: "action: add, remove, prefer, default, rules or internal" };
+  return { status: 400, error: "action: add, add_app, remove, prefer, default, rules or internal" };
 }
 
 // POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
@@ -162,6 +189,7 @@ export async function saveRunnerStatus(env, b, now = () => new Date()) {
     // #176: GitHub's hourly limit for the token's account, and the runner's warning when it is below 5,000.
     limit: Number.isFinite(Number(t.limit)) && t.limit !== null ? Math.max(0, Math.round(Number(t.limit))) : null,
     warning: str(t.warning, 300),
+    ...(t.kind === "app" ? { kind: "app", installs: Number.isFinite(Number(t.installs)) ? Math.max(0, Math.round(Number(t.installs))) : 0 } : {}),
   }));
   const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => String(x).slice(0, 160));
   const d = { at: now().toISOString(), tokens, env_errors };
@@ -179,7 +207,10 @@ export async function runnerTokens(env) {
   const tokens = [];
   const errors = [];
   for (const t of d.tokens) {
-    try { tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" }); }
+    try {
+      if (t.kind === "app") tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" });
+      else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" });
+    }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
   return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token,
