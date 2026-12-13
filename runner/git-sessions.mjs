@@ -209,10 +209,14 @@ function dirMb(dir) {
 }
 
 // exec(args, {cwd, env, timeoutMs}) -> {code, stdout, stderr}; injectable for tests.
-export function spawnGit(args, { cwd, env, timeoutMs }) {
+// Bug hunt 2026-12-13: setEncoding keeps a UTF-8 character split across output chunks whole (git diff / show / log of
+// non-ASCII text came back with U+FFFD pairs at chunk edges). cmd is only changed by tests.
+export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git" }) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
-    const p = spawn("git", args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
     const t = setTimeout(() => { if (!done) { err += `\n[stopped after ${timeoutMs} ms]`; p.kill("SIGKILL"); } }, timeoutMs);
     p.stdout.on("data", (d) => { if (out.length < 4 * MAX_OUT) out += d; });
     p.stderr.on("data", (d) => { if (err.length < 4 * MAX_OUT) err += d; });
