@@ -152,7 +152,10 @@ test("worker: decline -> CANCELLED_BY_USER, runner never asked; tampered state -
   assert.equal(no.body.result.isError, true);
   assert.match(no.body.result.content[0].text, /^CANCELLED_BY_USER/);
   assert.equal(runs().length, 0);
-  const bad = await modernCall(env, { name: "delete_branch", arguments: DEL, requestState: rs.slice(0, -2) + "AA", inputResponses: { confirm: { action: "accept", content: { confirm: true } } } });
+  // flaky fix 2026-12-13 (macOS CI): "AA" was no change when the random state already ended in AA - always differ
+  const tampered = rs.slice(0, -2) + (rs.slice(-2) === "AA" ? "BB" : "AA");
+  assert.notEqual(tampered, rs);
+  const bad = await modernCall(env, { name: "delete_branch", arguments: DEL, requestState: tampered, inputResponses: { confirm: { action: "accept", content: { confirm: true } } } });
   assert.equal(bad.body.error.code, -32602);
   assert.equal(runs().length, 0);
 });
