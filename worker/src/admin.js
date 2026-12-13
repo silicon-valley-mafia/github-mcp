@@ -9,6 +9,7 @@ import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
+import { readCapped } from "./oauth.js"; // low list: capped bodies
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
@@ -354,7 +355,9 @@ async function checkCreds(env, s, passcode, password, safeEqual, mode) {
   return { ok: mode === "both" ? passOk && pwOk : passOk || pwOk, passOk, pwOk };
 }
 
-async function readBody(request) { try { return await request.json(); } catch { return {}; } }
+// low list: admin bodies are small JSON (restore files are read by the Worker itself); 2 MB is far above any of them
+export const ADMIN_BODY_MAX = 2000000;
+async function readBody(request) { try { const t = await readCapped(request.body, ADMIN_BODY_MAX); return t === null ? {} : JSON.parse(t); } catch { return {}; } }
 
 async function connectionsView(env, clientKeys) {
   const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -995,7 +998,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <script nonce="${nonce}">
 const VIEW=${JSON.stringify(view)};var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);
-const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}return{s:r.status,d}};
+const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1159,7 +1162,7 @@ if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){con
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
 const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>');return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
-$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){load();xLoad();bLoad()}else $("lmsg").textContent=d.error||("error "+s)};
+$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
 $("tclr").onclick=async()=>{await api("/admin/api/timer",{minutes:null});load()};

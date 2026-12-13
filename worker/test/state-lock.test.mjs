@@ -110,7 +110,7 @@ test("wiring: every profile/admin save path takes the lock", () => {
   const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
   const idx = src("index.js"), adm = src("admin.js"), oa = src("oauth.js");
   assert.match(idx, /const env = wrapState\(await withSettings\(rawEnv\)\)/);
-  assert.match(idx, /const env = wrapState\(rawEnv\);/);
+  assert.equal((idx.match(/const env = wrapState\(await withSettings\(rawEnv\)\)/g) || []).length, 2, "fetch and scheduled");
   assert.match(idx, /withStateLock\(env, \(e\) => oauthSweep\(e\)\)/);
   assert.match(adm, /request\.method !== "GET" && request\.method !== "HEAD"\) return withStateLock\(env, \(e\) => handleAdminLocked\(/);
   const forget = oa.slice(oa.indexOf("export async function forgetSignIn"), oa.indexOf("async function liveConns"));

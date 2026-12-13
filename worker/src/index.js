@@ -1088,9 +1088,17 @@ async function handleUnregister(request, env) {
 }
 export const _getRunner = (env) => getRunner(env);
 
+// low list: anonymous hits (uptime checks, run.sh) read 2-4 KV keys, and at most once per 10 s per Worker instance.
+export const HEALTH_MEMO_MS = 10000;
+let healthMemo = null;
+export function _resetHealthMemo() { healthMemo = null; }
 async function handleHealth(request, env) {
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
-  return json(await healthBody(env, detailed));
+  if (detailed) return json(await healthBody(env, true));
+  if (healthMemo && healthMemo.kv === env.STATE && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
+  const body = await healthBody(env, false);
+  healthMemo = { kv: env.STATE, at: Date.now(), body };
+  return json(body);
 }
 // The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
 export const healthDetail = (env) => healthBody(env, true);
@@ -1133,6 +1141,11 @@ export async function runnerUsage(env, period, tests = false) {
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
 }
 async function healthBody(env, detailed) {
+  if (!detailed) {
+    const [r, rb] = await Promise.all([env.STATE.get("runner", "json"), env.STATE.get("runner_b", "json")]);
+    const [w, wb] = await Promise.all([r ? null : env.STATE.get("waking", "json"), rb ? null : env.STATE.get("waking_b", "json")]);
+    return { ok: true, name: "custom-github-mcp", version: VERSION, runner: r ? "up" : (w ? "starting" : "sleeping"), runner_b: rb ? "up" : (wb ? "starting" : "sleeping") };
+  }
   const [r, w, t, st, rb, wb, blo] = await Promise.all([
     env.STATE.get("runner", "json"),
     env.STATE.get("waking", "json"),
@@ -1144,8 +1157,6 @@ async function healthBody(env, detailed) {
   ]);
   const state = r ? "up" : (w ? "starting" : "sleeping");
   const stateB = rb ? "up" : (wb ? "starting" : "sleeping");
-  // Anonymous callers (run.sh before it has a tunnel, uptime checks) get only the runner state.
-  if (!detailed) return { ok: true, name: "custom-github-mcp", version: VERSION, runner: state, runner_b: stateB };
   return {
     ok: true,
     name: "custom-github-mcp",
@@ -1259,13 +1270,16 @@ export default {
       }
       return json({ error: "not found" }, 404);
     } catch (e) {
+      // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
+      try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
+      if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);
       return json({ error: "internal error" }, 500);
     }
   },
   // Cron trigger (wrangler.toml [triggers]): turns the admin page off when its auto-off timer ran out even if nobody
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
   async scheduled(event, rawEnv, ctx) {
-    const env = wrapState(rawEnv);
+    const env = wrapState(await withSettings(rawEnv)); // low list: cron jobs see the runtime settings like fetch does
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
     ctx.waitUntil(snapshotTick(env).catch(() => {}));
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)

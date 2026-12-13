@@ -553,13 +553,17 @@ export function wideningChanges(a, b, tiers) {
   }
   const wa = L(a.workflow_writes).join(", ") || "off", wb = L(b.workflow_writes).join(", ") || "off";
   if (wb !== wa && wb !== "off") out.push(`workflow-file writes: ${wa} -> ${wb}`);
-  const ea = L(a.extra_tokens).join(", ") || "default", eb = L(b.extra_tokens).join(", ") || "default";
+  // The page sends token lists as typed text ("a, b"), the store keeps arrays: compare the normalised names.
+  const N = (v) => [...new Set((Array.isArray(v) ? v : String(v === null || v === undefined ? "" : v).split(/[\s,]+/)).map((s) => String(s).trim().toLowerCase()).filter(Boolean))];
+  const one = (v, d) => { const n = N(v); return !n.length ? d : n.length === 1 && ["default", "all", "none"].includes(n[0]) ? n[0] : n.length === 1 && ["*", "on", "yes"].includes(n[0]) ? "all" : n.length === 1 && ["-", "off", "no"].includes(n[0]) ? "none" : n.sort().join(", "); };
+  const ea = one(a.extra_tokens, "default"), eb = one(b.extra_tokens, "default");
   if (eb !== ea && eb !== "none" && !(eb === "default" && ea === "all")) out.push(`extra tokens: ${ea} -> ${eb}`);
   // #152: removing a pin lets callers choose again; reserve -> user reaches every repository the owner's PAT can.
   const tca = String(a.token_choice || "auto"), tcb = String(b.token_choice || "auto");
   if ((tcb === "auto" && tca !== "auto") || (tca === "reserve" && tcb === "user")) out.push(`GitHub identity: ${tca} -> ${tcb}`);
   // #155: a token allow-list removed (back to all) or a token added to it.
-  const taa = Array.isArray(a.token_access) ? a.token_access.map(String) : null, tab = Array.isArray(b.token_access) ? b.token_access.map(String) : null;
+  const TA = (v) => { const n = N(v); return !n.length || (n.length === 1 && ["default", "all", "*", "on"].includes(n[0])) ? null : n; };
+  const taa = TA(a.token_access), tab = TA(b.token_access);
   if (taa && !tab) out.push(`GitHub tokens: ${taa.join(", ")} -> all (default)`);
   else if (taa && tab) { const plus = tab.filter((x) => !taa.includes(x)); if (plus.length) out.push(`GitHub tokens added: ${plus.join(", ")}`); }
   const ca = Number(a.calls_per_minute) || 0, cb = Number(b.calls_per_minute) || 0;
