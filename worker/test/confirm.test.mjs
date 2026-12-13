@@ -152,8 +152,10 @@ test("worker: decline -> CANCELLED_BY_USER, runner never asked; tampered state -
   assert.equal(no.body.result.isError, true);
   assert.match(no.body.result.content[0].text, /^CANCELLED_BY_USER/);
   assert.equal(runs().length, 0);
-  // flaky fix 2026-12-13 (macOS CI): "AA" was no change when the random state already ended in AA - always differ
-  const tampered = rs.slice(0, -2) + (rs.slice(-2) === "AA" ? "BB" : "AA");
+  // flaky fix 2026-12-13 (macOS CI): the old "last two chars -> AA" was sometimes no change at all (state already
+  // ended in AA, or only base64 padding bits changed). Flip one character in the middle: always a real change.
+  const mid = Math.floor(rs.length / 2);
+  const tampered = rs.slice(0, mid) + (rs[mid] === "A" ? "B" : "A") + rs.slice(mid + 1);
   assert.notEqual(tampered, rs);
   const bad = await modernCall(env, { name: "delete_branch", arguments: DEL, requestState: tampered, inputResponses: { confirm: { action: "accept", content: { confirm: true } } } });
   assert.equal(bad.body.error.code, -32602);
