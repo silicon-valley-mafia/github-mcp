@@ -2,6 +2,8 @@
 // runner key (the Worker builds them; a client's own headers are never forwarded). Local mode builds its own headers
 // and never sets them, so there the defaults apply.
 //   x-mcp-workflows: 1  -> this connection may write .github/workflows/ for this call (admin page -> workflows).
+//   x-mcp-code-guard: owner/repo:dir,dir;... | off -> G8: server code folders guarded like workflow files (Worker
+//     admin page -> code guard; absent = env CODE_GUARD, else <GITHUB_REPOSITORY>:runner,scripts,worker).
 //   x-mcp-tokens: * | - | a,b -> extra GitHub tokens this connection may use (#131; absent = no Worker = local mode).
 //   x-mcp-token-choice: user | reserve -> set by runner/token-choice.mjs from the call's `token` argument (#152).
 //   x-mcp-token-pin: user | reserve | auto -> the owner's pin for this connection (#152, Worker).
@@ -32,7 +34,8 @@ export function contextFromHeaders(headers = {}) {
     tokens = v === "*" ? "*" : v === "-" || v === "" ? [] : v.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 50);
   }
   const c = String(headers[TOKEN_CHOICE_HEADER] || "").trim().toLowerCase();
-  return { workflows: String(headers["x-mcp-workflows"] || "") === "1", tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
+  const cg = headers[CODE_GUARD_HEADER];
+  return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]) };
 }
 
@@ -150,3 +153,58 @@ export function workflowsAllowed() {
 
 export const WORKFLOW_DIR_RE = /^\.github\/workflows\//i;
 export const WORKFLOWS_OFF_TEXT = "workflow files are off limits for this connection (owner: admin page -> workflows)";
+
+// ---- G8 (owner yes 2026-12-14): server code guarded like workflow files ----
+// runner.yml runs runner/run.sh and scripts/*.sh of the server's own repository with every secret, and the Worker is
+// deployed from worker/. So in the repositories named here, these top-level folders follow the SAME rule as
+// .github/workflows/: only a connection allowed to write workflows (admin page -> workflows) may change them, and the
+// admin page's one-click "Lock code" refuses them (and workflows) for EVERY connection. Spec: "owner/repo:dir,dir;..."
+// (top-level folder names, case-insensitive), "off" = nothing extra. The Worker sends its setting per call
+// (x-mcp-code-guard); without it the runner uses env CODE_GUARD, else <GITHUB_REPOSITORY>:runner,scripts,worker.
+export const CODE_GUARD_HEADER = "x-mcp-code-guard";
+export const DEFAULT_CODE_DIRS = ["runner", "scripts", "worker"];
+const CG_REPO_RE = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+const CG_DIR_RE = /^[A-Za-z0-9._-]{1,100}$/;
+// -> Map("owner/repo" lower-case -> Set(dirs lower-case)); bad entries are dropped (a typo must not unguard the rest).
+export function parseCodeGuard(spec) {
+  const out = new Map();
+  const t = String(spec ?? "").trim();
+  if (!t || /^(off|none|-)$/i.test(t)) return out;
+  for (const part of t.split(";").slice(0, 50)) {
+    const i = part.indexOf(":");
+    const repo = (i < 0 ? part : part.slice(0, i)).trim().toLowerCase();
+    if (!CG_REPO_RE.test(repo)) continue;
+    const dirs = (i < 0 ? DEFAULT_CODE_DIRS.join(",") : part.slice(i + 1)).split(",").map((d) => d.trim().replace(/\/+$/, "").toLowerCase())
+      .filter((d) => CG_DIR_RE.test(d) && d !== "." && d !== "..").slice(0, 50);
+    if (dirs.length) out.set(repo, new Set([...(out.get(repo) || []), ...dirs]));
+  }
+  return out;
+}
+export function defaultCodeGuardSpec(env = process.env) {
+  if (typeof env.CODE_GUARD === "string" && env.CODE_GUARD.trim()) return env.CODE_GUARD;
+  return env.GITHUB_REPOSITORY ? `${env.GITHUB_REPOSITORY}:${DEFAULT_CODE_DIRS.join(",")}` : "off";
+}
+let envGuard = null;
+export function _resetCodeGuard() { envGuard = null; }
+export function codeGuard() {
+  const s = als.getStore();
+  if (s && s.codeGuard instanceof Map) return s.codeGuard;
+  if (!envGuard) envGuard = parseCodeGuard(defaultCodeGuardSpec());
+  return envGuard;
+}
+// The guarded server-code folder `p` falls in for owner/repo, or null.
+export function guardedCodeDir(owner, repo, p) {
+  if (!owner || !repo || typeof p !== "string") return null;
+  const dirs = codeGuard().get(`${owner}/${repo}`.toLowerCase());
+  if (!dirs) return null;
+  const top = p.replace(/^\/+/, "").split("/")[0].toLowerCase();
+  return dirs.has(top) && p.includes("/") ? top : null;
+}
+// Workflow file OR guarded server code (G8): refused unless this call may write workflows.
+export function isGuardedPath(owner, repo, p) {
+  return WORKFLOW_DIR_RE.test(String(p || "")) || !!guardedCodeDir(owner, repo, p);
+}
+export function guardedText(owner, repo, p) {
+  const d = guardedCodeDir(owner, repo, p);
+  return d ? `${d}/ of ${owner}/${repo} is server code, guarded like workflow files (${WORKFLOWS_OFF_TEXT}; admin page -> code guard)` : WORKFLOWS_OFF_TEXT;
+}

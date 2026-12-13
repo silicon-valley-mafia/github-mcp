@@ -19,7 +19,7 @@ import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
-import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
+import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
@@ -101,12 +101,12 @@ async function connectionProfile(env, key) {
   // OAuth sign-ins (#76 A1) never get more than read-only when profiles are switched off (the rollback switch is for
   // the owner's own keys, not for apps that signed in).
   if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) {
-    return isOAuthKey(key) ? { id: await keyId(key), profile: normalizeProfile({ tier: "read-only" }) } : null;
+    return isOAuthKey(key) ? { id: await keyId(key), profile: normalizeProfile({ tier: "read-only" }), codeGuard: codeGuardOf(null, env) } : null;
   }
   let data = await loadProfilesForCall(env); // G17: parsed once per stored value, not on every call
   if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
-  return { id, profile: profileFor(data, id, env) };
+  return { id, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
 }
 
 // ---------- audit events (TODO #76 Part B) ----------
@@ -703,7 +703,10 @@ async function handleMcp(request, env, ctx) {
     ? traceIdOf(metaTrace(msg && msg.params), metaTrace(params), request.headers.get("traceparent")) : undefined;
   if (method === "tools/call" && conn) {
     const name = params && params.name;
-    const verdict = checkCall(conn.profile, String(name || ""), (params && params.arguments) || {});
+    // G8: server code is guarded like workflow files; "Lock code" (admin page) = nobody may write either, at once.
+    const cg = conn.codeGuard || codeGuardOf(null, env);
+    const prof = cg.lock ? { ...conn.profile, workflow_writes: "off" } : conn.profile;
+    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, Date.now(), { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (!auditOn(env)) return;
@@ -833,6 +836,8 @@ async function handleMcp(request, env, ctx) {
   // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
   // with the same unwrapPrefix / unwrapCall. Older runners still get the re-encoded inner call.
   if (workflowsOk) auditExtra = { ...auditExtra, "x-mcp-workflows": "1" };
+  // G8: the code guard in force, so the runner's own tools (file tools, git_push, merges, ref moves) follow it too
+  if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-code-guard": ((conn && conn.codeGuard) || codeGuardOf(null, env)).spec || "off" };
   // #131: which extra GitHub tokens (other accounts' PATs, admin page / EXTRA_GH_PATS) this call may use.
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-tokens": extraTokensHeader(conn ? conn.profile : null) };
   // #152: the owner's pin for this connection's GitHub identity (auto | user | reserve); the runner enforces it.

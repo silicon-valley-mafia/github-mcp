@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
-import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText } from "./call-context.mjs";
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
 const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
 const NET_LFS = new Set(["push", "fetch", "pull"]);
@@ -570,13 +570,25 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
       if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
       const wfOk = workflowsAllowed();
-      const bad = wfOk ? null : files.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
-      if (bad) refuse(`git_push: a commit to push changes ${bad}; ${WORKFLOWS_OFF_TEXT}`);
+      // G8 review (connected agent, PR #391): commits already on ANOTHER remote branch were not listed above, so a branch
+      // holding workflow / guarded-code changes could be pushed onto the target unchecked. The target's real change is
+      // the diff between its current tip and HEAD: check that too.
+      let landing = "";
+      if (!wfOk) {
+        const tip = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${branch}^{commit}`]);
+        if (tip.code === 0 && tip.stdout.trim()) {
+          const d = await git(s, ["diff", "--name-only", "--no-renames", tip.stdout.trim(), "HEAD"]);
+          if (d.code !== 0) refuse(`git_push: could not compare with ${branch} to check workflow / guarded files; nothing pushed`);
+          landing = d.stdout;
+        }
+      }
+      const bad = wfOk ? null : (files.stdout + "\n" + landing).split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p)); // + G8
+      if (bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner, s.repo, bad)}`);
       for (const t of tags) {
         const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
         if (tf.code !== 0) refuse(`git_push: tag ${t} not found in this session`);
-        const tb = wfOk ? null : tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
-        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; ${WORKFLOWS_OFF_TEXT}`);
+        const tb = wfOk ? null : tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p));
+        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; ${guardedText(s.owner, s.repo, tb)}`);
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
@@ -665,8 +677,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         const result = (extra) => ({ mode, source: { owner: so, repo: sr, branch: sb, commit: srcSha }, target: { owner: to, repo: tr, branch: tb, previous: prev, ...extra.target }, ...extra.rest });
         const wfCheck = (names, what) => {
           if (workflowsAllowed()) return;
-          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => WORKFLOW_DIR_RE.test(p));
-          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; ${WORKFLOWS_OFF_TEXT}`);
+          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(to, tr, p)); // + G8
+          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; ${guardedText(to, tr, bad)}`);
         };
         let newSha, commits;
         if (mode === "history") {
@@ -679,6 +691,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
             if (anc.code !== 0) throw fail("comparing the branches", anc);
           }
           wfCheck(await step(["log", "--format=", "--name-only", srcSha, "--not", "--remotes=origin"], "listing the commits to push"), "a commit to push");
+          // G8 review: commits already on another target branch are not listed above; the target's real change is prev..src
+          if (prev) wfCheck(await step(["diff", "--name-only", "--no-renames", prev, srcSha], "comparing with the target branch"), "the transfer");
           commits = Number(await step(["rev-list", "--count", srcSha, "--not", "--remotes=origin"], "counting the commits"));
           newSha = srcSha;
         } else {

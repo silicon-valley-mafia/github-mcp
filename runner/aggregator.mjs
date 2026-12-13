@@ -6,7 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -112,7 +112,7 @@ export function checkRepo(owner, repo) {
 }
 // Write paths: no absolute paths, no "..", no empty segments, nothing under .git/; .github/workflows/ only when the
 // Worker said this connection may write workflows for this call (admin page -> workflows, runner/call-context.mjs).
-export function checkWritePath(p) {
+export function checkWritePath(p, owner, repo) {
   // Bug hunt 2026-12-10: these said only `refused path "t/zz/"` - now the reason is given (prefixes unchanged).
   if (typeof p !== "string" || !p) throw new Error("bad path: give a file path such as docs/a.md");
   if (p.length > 1000) throw new Error(`bad path: ${p.length} characters, at most 1000`);
@@ -126,6 +126,9 @@ export function checkWritePath(p) {
   const low = p.toLowerCase();
   if (low.startsWith(".git/") || low === ".git") throw new Error(`refused path "${p}" (.git is off limits)`);
   if (low.startsWith(".github/workflows/") && !workflowsAllowed()) throw new Error(`refused path "${p}" (${WORKFLOWS_OFF_TEXT})`);
+  // G8: the server's own code folders (call-context.mjs) follow the workflow rule; every write tool reaches this with
+  // owner/repo through commitChanges / copy_path, so an early check without them is only a fast path.
+  if (owner && repo && !workflowsAllowed() && guardedCodeDir(owner, repo, p)) throw new Error(`refused path "${p}" (${guardedText(owner, repo, p)})`);
 }
 export function checkReadPath(p) {
   if (typeof p !== "string" || p.length > 1000 || p.split("/").some((s) => s === "..")) throw new Error("bad path");
@@ -478,7 +481,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     }
     if (dryRun) {
       const files = await build(head);
-      for (const f of files) checkWritePath(f.path);
+      for (const f of files) checkWritePath(f.path, owner, repo);
       // The same folder / file-inside-file check as the real write, so a dry run never promises what the write refuses.
       const { emptied } = await checkWriteTargets(gh, owner, repo, branch, files.filter((f) => !f.delete).map((f) => f.path), head, files.filter((f) => f.delete).map((f) => f.path));
       return previewChanges(gh, { owner, repo, branch, head, message, files, emptied });
@@ -518,7 +521,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
     }));
     if (fallback.length) await viaGit(fallback.map((f) => f.bytes));
     for (const f of files) {
-      checkWritePath(f.path);
+      checkWritePath(f.path, owner, repo);
       if (f.delete) {
         // GitHub answers 422 BadObjectState when a deleted path does not exist: skip and report those instead.
         const kind = await pathKind(gh, owner, repo, f.path, head);
@@ -1011,7 +1014,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     },
 
     async write_binary(a) {
-      checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      checkRepo(a.owner, a.repo); checkWritePath(a.path, a.owner, a.repo);
       const bytes = await sourceBytes(a, fetchImpl);
       const h = sha256(bytes);
       if (a.expected_sha256 && a.expected_sha256.toLowerCase() !== h) {
@@ -1107,7 +1110,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     },
 
     async append_text(a) {
-      checkRepo(a.owner, a.repo); checkWritePath(a.path);
+      checkRepo(a.owner, a.repo); checkWritePath(a.path, a.owner, a.repo);
       if (a.text === undefined || a.text === null || String(a.text) === "") throw new Error("text is empty; nothing written");
       let before = 0;
       const pa = planArgs(a);

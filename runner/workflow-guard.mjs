@@ -10,7 +10,7 @@
 //     otherwise refused.
 // The check fails CLOSED (it is a permission check): if GitHub can't answer, the call is refused with the reason,
 // except a 404 for the PR / commit itself, which is left to GitHub (it answers 404 too and nothing changes).
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh, codeGuard } from "./call-context.mjs";
 const G = (gh) => internalGh("guards", gh); // #157: these reads are the server's own safety checks
 
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
@@ -25,6 +25,9 @@ export async function workflowsSig(gh, owner, repo, rev) {
   const root = await gh("GET", `/repos/${owner}/${repo}/git/trees/${enc(rev)}`, undefined, { allow: [404, 422] });
   if (root.status === 404 || root.status === 422) throw new Gone(`commit ${rev} not found in ${owner}/${repo}`);
   const out = [];
+  // G8: in a guarded repository the server-code folders count too (merges / ref moves that change them are refused)
+  const code = codeGuard().get(`${owner}/${repo}`.toLowerCase());
+  if (code) for (const e of root.data.tree || []) if (code.has(String(e.path).toLowerCase())) out.push(`${e.path}:${e.type}:${e.sha}`);
   for (const g of (root.data.tree || []).filter((e) => e.type === "tree" && /^\.github$/i.test(e.path))) {
     const t = await gh("GET", `/repos/${owner}/${repo}/git/trees/${g.sha}`);
     for (const w of (t.data.tree || []).filter((e) => /^workflows$/i.test(e.path))) out.push(`${g.path}/${w.path}:${w.sha}`);
@@ -43,7 +46,7 @@ async function mergeBase(gh, owner, repo, base, head) {
 function refused(stats, what, detail) {
   stats.refused++;
   stats.last = { what, at: new Date().toISOString() };
-  return `${what} would change files under .github/workflows/ (${detail}); ${WORKFLOWS_OFF_TEXT}. Nothing was changed`;
+  return `${what} would change files under .github/workflows/ or guarded server code (${detail}); ${WORKFLOWS_OFF_TEXT}. Nothing was changed`;
 }
 
 async function run(stats, what, fn) {

@@ -157,8 +157,8 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       }
       const seen = new Set();
       for (const it of a.items) {
-        checkReadPath(it.from); checkWritePath(it.to);
-        if (a.delete_source) checkWritePath(it.from);
+        checkReadPath(it.from); checkWritePath(it.to, a.owner, a.repo);
+        if (a.delete_source) checkWritePath(it.from, a.owner, a.repo);
         if (!cross && !otherBranch && it.from === it.to) throw new Error(`from and to are the same (${it.to}); nothing written`);
         if (seen.has(it.to)) throw new Error(`destination ${it.to} given twice; nothing written`);
         seen.add(it.to);
@@ -259,10 +259,10 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
     },
 
     async concat_parts(a) {
-      checkRepo(a.owner, a.repo); checkWritePath(a.target);
+      checkRepo(a.owner, a.repo); checkWritePath(a.target, a.owner, a.repo);
       checkBranch(a.branch);
       if (!Array.isArray(a.parts) || !a.parts.length || a.parts.length > 1000) throw new Error("parts must have 1 to 1000 entries");
-      a.parts.forEach((p) => { checkReadPath(p); if (a.delete_parts) checkWritePath(p); });
+      a.parts.forEach((p) => { checkReadPath(p); if (a.delete_parts) checkWritePath(p, a.owner, a.repo); });
       if (a.parts.includes(a.target) && !a.delete_parts) throw new Error("target is one of the parts; nothing written");
       const want = a.expected_sha256 ? String(a.expected_sha256).toLowerCase() : null;
       if (want && !/^[0-9a-f]{64}$/.test(want)) throw new Error("expected_sha256 must be 64 hex characters");

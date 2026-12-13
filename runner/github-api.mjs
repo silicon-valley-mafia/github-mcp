@@ -14,7 +14,7 @@
 // worked). The reply budget (shaping.mjs) still applies.
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
-import { workflowsAllowed } from "./call-context.mjs";
+import { workflowsAllowed, guardedCodeDir, guardedText } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { argHint } from "./arg-hint.mjs";
 
@@ -156,6 +156,7 @@ export function guard(call, args, env = process.env) {
       const p = decodeURIComponent(m[1]).toLowerCase();
       if (p === ".git" || p.startsWith(".git/")) return "writes to .git are off limits";
       if (p.startsWith(".github/workflows/") && !workflowsAllowed()) return "writes to .github/workflows are refused: workflow files are off limits for this connection (owner: admin page -> workflows)";
+      if (!workflowsAllowed() && guardedCodeDir(call.owner, call.repo, p)) return `writes to ${p} are refused: ${guardedText(call.owner, call.repo, p)}`; // G8
     }
   }
   if (args.accept !== undefined && !(typeof args.accept === "string" && ACCEPT_RE.test(args.accept))) {
