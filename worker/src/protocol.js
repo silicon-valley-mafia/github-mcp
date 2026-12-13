@@ -15,6 +15,26 @@ export const META_CAPS = "io.modelcontextprotocol/clientCapabilities";
 export const META_SERVER = "io.modelcontextprotocol/serverInfo";
 export const ERR = { HEADER_MISMATCH: -32020, UNSUPPORTED_VERSION: -32022, INVALID_PARAMS: -32602, METHOD_NOT_FOUND: -32601 };
 // Methods this server answers in the modern era (ping, logging/setLevel, initialize are not modern methods).
+// Owner rule 2026-12-14 (Deepesh): "be prepared for all versions - older or newer, whatever version is thrown at us it
+// should work". No request is refused or downgraded only because of its protocol version string:
+// - a header version is "modern" only when it is a date >= the first modern version (an unknown OLDER version, or a
+//   non-date string, is served as legacy - it used to be treated as modern and refused for missing _meta);
+// - a modern request with any version is served (newer ones as the newest we know);
+// - initialize echoes the version the client asked for (see answerVersion), discover lists the caller's version too.
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+export function isModernVersion(v) {
+  return typeof v === "string" && DATE_RE.test(v) && v >= MODERN_PROTOCOLS[0];
+}
+const VERSION_RE = /^[\x21-\x7e]{1,64}$/;
+// initialize: the client's version if it is a sane string (known or not), else the newest legacy one.
+export function answerVersion(asked, legacyVersions) {
+  return typeof asked === "string" && VERSION_RE.test(asked) ? asked : legacyVersions[0];
+}
+// The version sent on to the runner: one it knows (it speaks the legacy protocol; any newer client is a superset).
+export function runnerVersion(v, legacyVersions) {
+  return typeof v === "string" && legacyVersions.includes(v) ? v : legacyVersions.includes("2025-06-18") ? "2025-06-18" : legacyVersions[0];
+}
+
 export const MODERN_METHODS = new Set(["server/discover", "tools/list", "tools/call", "prompts/list", "prompts/get", "resources/list", "resources/templates/list", "resources/read", "completion/complete",
   "tasks/get", "tasks/update", "tasks/cancel", "skills/list", "skills/get"]); // tools + prompts + resources + completions (discover says so) + Tasks extension (src/tasks.js) + Skills extension (src/skills.js)
 const NAMED = new Set(["tools/call", "resources/read", "prompts/get", "tasks/get", "tasks/update", "tasks/cancel"]);
@@ -30,7 +50,7 @@ export function eraOf(msg, headerVersion, legacyVersions) {
   if (method === "server/discover") return "modern";
   const meta = metaOf(msg);
   if (meta && meta[META_VERSION] !== undefined) return "modern";
-  if (headerVersion && !legacyVersions.includes(headerVersion)) return "modern";
+  if (headerVersion && !legacyVersions.includes(headerVersion) && isModernVersion(headerVersion)) return "modern";
   return "legacy";
 }
 
@@ -75,9 +95,7 @@ export function checkModern(msg, headers, legacyVersions) {
     if (hn === null) return fail(400, ERR.HEADER_MISMATCH, "Header mismatch: Mcp-Name header has a malformed base64 value.");
     if (hn !== want) return fail(400, ERR.HEADER_MISMATCH, `Header mismatch: Mcp-Name header '${String(hn).slice(0, 80)}' does not match body value '${String(want).slice(0, 80)}'.`);
   }
-  if (!MODERN_PROTOCOLS.includes(v)) {
-    return fail(400, ERR.UNSUPPORTED_VERSION, "Unsupported protocol version", { supported: [...MODERN_PROTOCOLS, ...legacyVersions], requested: v });
-  }
+  // owner rule 2026-12-14: an unknown version (older or newer) is served, never refused with UNSUPPORTED_VERSION
   return null;
 }
 
@@ -91,8 +109,10 @@ export function modernResult(result, serverInfo, cache) {
 }
 
 // extraCaps: e.g. { extensions: { "io.modelcontextprotocol/tasks": {} } } when tasks are on.
-export function discoverResult(serverInfo, instructions, extraCaps) {
-  return modernResult({ supportedVersions: [...MODERN_PROTOCOLS], capabilities: { tools: {}, prompts: {}, resources: {}, completions: {}, ...(extraCaps || {}) }, instructions }, serverInfo,
+export function discoverResult(serverInfo, instructions, extraCaps, requested) {
+  const versions = [...MODERN_PROTOCOLS];
+  if (typeof requested === "string" && VERSION_RE.test(requested) && !versions.includes(requested)) versions.push(requested); // owner rule 2026-12-14
+  return modernResult({ supportedVersions: versions, capabilities: { tools: {}, prompts: {}, resources: {}, completions: {}, ...(extraCaps || {}) }, instructions }, serverInfo,
     { ttlMs: 300000, cacheScope: "public" });
 }
 

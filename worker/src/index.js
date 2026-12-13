@@ -14,7 +14,7 @@
 export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { housekeepingTick } from "./housekeeping-backstop.js";
-import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
+import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
@@ -475,7 +475,7 @@ async function forward(env, runner, bodyText, protocol, extra = {}) {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "x-runner-key": env.RUNNER_KEY,
-      "mcp-protocol-version": protocol || "2025-06-18",
+      "mcp-protocol-version": runnerVersion(protocol, PROTOCOLS), // owner rule 2026-12-14: any client version works
       ...extra,
     },
     body: bodyText,
@@ -580,7 +580,8 @@ async function handleMcp(request, env, ctx) {
       if (tasksOn(env)) ext[TASKS_EXT] = {};
       if (filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
       if (skillsOn(env)) ext[SKILLS_EXT] = {}; // F4 (src/skills.js), no directoryRead
-      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), instructionsFor(env), Object.keys(ext).length ? { extensions: ext } : null));
+      const askedV = params && params._meta && params._meta[META_VERSION];
+      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), instructionsFor(env), Object.keys(ext).length ? { extensions: ext } : null, askedV));
     }
     // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
     if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
@@ -660,7 +661,7 @@ async function handleMcp(request, env, ctx) {
     // Warm the runner in the background so the first real tool call is fast.
     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
-      protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[1],
+      protocolVersion: answerVersion(asked, PROTOCOLS), // owner rule 2026-12-14: echo any version, older or newer
       capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {},
         ...(skillsOn(env) ? { extensions: { [SKILLS_EXT]: {} } } : {}) },
       serverInfo: serverInfoWithIcons(SERVER_INFO, origin, env),
