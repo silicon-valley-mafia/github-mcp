@@ -270,7 +270,8 @@ async function secretPlaces(env, name) {
   return { at, ...(envs.st && envs.st !== 200 ? { error: `environments: GitHub answered ${envs.st}` } : {}) };
 }
 // Can the main token write this repository? -> "" | reason
-async function repoWritable(env, full) {
+// G30 (agent review 2026-12-13): mustBePrivate - log / audit repositories hold call details; a public one is refused.
+export async function repoWritable(env, full, mustBePrivate = false) {
   if (!env.MCP_GH_PAT) return "MCP_GH_PAT not set";
   try {
     const r = await fetch(`https://api.github.com/repos/${full}`, { headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" }, signal: AbortSignal.timeout(10000) });
@@ -279,6 +280,7 @@ async function repoWritable(env, full) {
     const d = await r.json().catch(() => ({}));
     if (d && d.archived) return `${full} is archived`;
     if (d && d.permissions && d.permissions.push === false) return `${full}: the main token can only read it`;
+    if (mustBePrivate && d && d.private !== true) return `${full} is public: this setting keeps logs of every call, so it must be a private repository`;
     return "";
   } catch { return `${full}: no answer from GitHub`; }
 }
@@ -599,7 +601,7 @@ export async function handleAdmin(request, env, path, deps) {
     const c = canonicalRepoSetting(name, b && b.value);
     if (c.error) return j({ error: c.error }, 400);
     if (c.value && c.value !== "off" && !REPO_SETTINGS[name].list) {
-      const why = await repoWritable(env, c.value);
+      const why = await repoWritable(env, c.value, !!REPO_SETTINGS[name].private);
       if (why) return j({ error: why }, 400);
     }
     const vars = await getRepoVariables(env, [name, "AUDIT_LOG_REPOS_OLD"]);

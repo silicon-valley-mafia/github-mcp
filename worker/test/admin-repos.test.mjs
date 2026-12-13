@@ -105,8 +105,16 @@ test("POST AUDIT_LOG_REPO: the old repo (variable, or the one the runner uses fr
   const env = setup();
   env.__live = null;
   const cookie = await loggedIn(env);
-  repos = { "o/audit-2": { permissions: { push: true } }, "o/audit-3": { permissions: { push: true } } };
+  repos = { "o/audit-2": { permissions: { push: true }, private: true }, "o/audit-3": { permissions: { push: true }, private: true },
+    "o/public-logs": { permissions: { push: true }, private: false } };
   repoVars = { AUDIT_LOG_REPO: "o/audit-1", AUDIT_LOG_REPOS_OLD: "o/audit-0" }; secrets = {};
+  // G30 (agent review 2026-12-13): log / audit repositories must be private; nothing is written for a public one
+  for (const name of ["AUDIT_LOG_REPO", "LOG_KEEP_REPO", "HOUSEKEEPING_BACKUP_REPO"]) {
+    const pub = await call(env, "/admin/api/repos", { cookie, body: { name, value: "o/public-logs" } });
+    assert.equal(pub.r.status, 400, name);
+    assert.match(pub.d.error, /is public/, name);
+  }
+  assert.deepEqual(repoVars, { AUDIT_LOG_REPO: "o/audit-1", AUDIT_LOG_REPOS_OLD: "o/audit-0" }, "unchanged");
   let r = await call(env, "/admin/api/repos", { cookie, body: { name: "AUDIT_LOG_REPO", value: "o/audit-2" } });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
   assert.deepEqual(repoVars, { AUDIT_LOG_REPO: "o/audit-2", AUDIT_LOG_REPOS_OLD: "o/audit-1,o/audit-0" });
