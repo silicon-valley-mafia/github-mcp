@@ -20,6 +20,11 @@ const TEXT_KINDS = ["old", "regex", "after", "before", "between"];
 const WS_KINDS = ["old", "after", "before", "between"];
 export const EDIT_FIELDS = [...KINDS, "new", "count", "nth", "flags", "expect", "inclusive", "ignore_whitespace"];
 export const REGEX_TIME_MS = 2000;
+// Agent review G25 (2026-12-13): 200 edits x 2 s each could hold the runner for 400 s. All regex work of one
+// patch_text call (every edit, every file) now shares this budget; each regex still stops after REGEX_TIME_MS.
+export const REGEX_TOTAL_MS = 6000;
+export function regexBudget(ms = REGEX_TOTAL_MS) { return { left: ms }; }
+let budget = null; // set by applyEdits for the duration of one (synchronous) call
 const CTX = 2;
 const MAX_PLACES = 3;
 const clip = (l) => (l.length > 200 ? l.slice(0, 200) + "…" : l);
@@ -139,13 +144,20 @@ function place(s, from, to) {
 function matchList(s, pattern, flags, i) {
   try { new RegExp(pattern, flags); } catch (e) { throw new Error(`edit ${i + 1}: bad regex: ${e.message}`); }
   const ctx = vm.createContext({ s, pattern, flags, out: null });
+  const limit = Math.max(1, Math.min(REGEX_TIME_MS, budget ? budget.left : REGEX_TIME_MS));
+  if (budget && budget.left <= 0) throw new Error(`edit ${i + 1}: this call already used its ${REGEX_TOTAL_MS / 1000} s of regex time; split the edits over several calls; nothing written`);
+  const t0 = Date.now();
   try {
-    vm.runInContext(`out = JSON.stringify([...s.matchAll(new RegExp(pattern, flags + "g"))].slice(0, 100001).map((m) => [m.index, [...m], m.groups || null]))`,
-      ctx, { timeout: REGEX_TIME_MS });
+    // G25: stop after 100001 matches instead of building the full match list first
+    vm.runInContext(`{ const r = []; for (const m of s.matchAll(new RegExp(pattern, flags + "g"))) { r.push([m.index, [...m], m.groups || null]); if (r.length > 100000) break; } out = JSON.stringify(r); }`,
+      ctx, { timeout: limit });
   } catch (e) {
-    if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw new Error(`edit ${i + 1}: regex took longer than ${REGEX_TIME_MS / 1000} s (too complex for this file); nothing written`);
+    if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      if (limit < REGEX_TIME_MS) throw new Error(`edit ${i + 1}: this call ran out of its ${REGEX_TOTAL_MS / 1000} s of regex time; split the edits over several calls; nothing written`);
+      throw new Error(`edit ${i + 1}: regex took longer than ${REGEX_TIME_MS / 1000} s (too complex for this file); nothing written`);
+    }
     throw e;
-  }
+  } finally { if (budget) budget.left -= Date.now() - t0; }
   return JSON.parse(ctx.out);
 }
 
@@ -199,7 +211,12 @@ export function expand(rep, g, off, s, named) {
 }
 
 // text (string), edits (validated here), eol ("\n" | "\r\n") -> { text, report }
-export function applyEdits(text, edits, eol) {
+export function applyEdits(text, edits, eol, shared = null) {
+  const prev = budget;
+  budget = shared || regexBudget();
+  try { return applyEditsInner(text, edits, eol); } finally { budget = prev; }
+}
+function applyEditsInner(text, edits, eol) {
   const kinds = edits.map((e, i) => editKind(e, i));
   const conv = (x, raw) => (raw ? x : toEolLocal(x, eol));
   const report = new Array(edits.length);
