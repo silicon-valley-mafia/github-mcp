@@ -5,7 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
@@ -457,6 +457,11 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
 }
 
 export async function handleAdmin(request, env, path, deps) {
+  // G9-G12 step 2: every changing admin request (login, saves, restore, control) runs under the state lock
+  if (request.method !== "GET" && request.method !== "HEAD") return withStateLock(env, (e) => handleAdminLocked(request, e, path, deps));
+  return handleAdminLocked(request, env, path, deps);
+}
+async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
   if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);

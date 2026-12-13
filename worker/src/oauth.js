@@ -16,7 +16,7 @@
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
-import { guard, clientIp } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
 import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
@@ -414,14 +414,17 @@ async function token(request, env) {
     if (!(await guard.claim(env, k.g, k.exp))) return oauthError("invalid_grant", "code was already used");
     const conn = await keyId(`oauth:${k.g}`);
     // Label the new connection on the admin page; its permissions = the default tier (read-only unless changed).
-    const data = await loadProfiles(env);
-    if (!data.connections[conn]) {
-      data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `${OAUTH_LABEL}${k.n}`.slice(0, 120) });
-      // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
-      data.oauth = data.oauth && typeof data.oauth === "object" ? data.oauth : {};
-      data.oauth[conn] = { g: k.g, at: new Date().toISOString(), name: String(k.n || "").slice(0, 120), via: hostOf(k.ru) };
-      await saveProfiles(env, data);
-    }
+    const data = await withStateLock(env, async (env) => { // G9-G12 step 2: no lost admin-page save
+      const data = await loadProfiles(env);
+      if (!data.connections[conn]) {
+        data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `${OAUTH_LABEL}${k.n}`.slice(0, 120) });
+        // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
+        data.oauth = data.oauth && typeof data.oauth === "object" ? data.oauth : {};
+        data.oauth[conn] = { g: k.g, at: new Date().toISOString(), name: String(k.n || "").slice(0, 120), via: hostOf(k.ru) };
+        await saveProfiles(env, data);
+      }
+      return data;
+    });
     return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() }, data);
   }
 
@@ -575,10 +578,12 @@ export async function resetRow(env, data, conn) {
 
 export async function forgetSignIn(env, conn) {
   if (!env.STATE) return false;
-  const data = await loadProfiles(env);
-  const d = dropRow(data, conn, env);
-  if (d.changed) await saveProfiles(env, data);
-  return d.removed;
+  return withStateLock(env, async (env) => { // G9-G12 step 2
+    const data = await loadProfiles(env);
+    const d = dropRow(data, conn, env);
+    if (d.changed) await saveProfiles(env, data);
+    return d.removed;
+  });
 }
 
 async function liveConns(env) {

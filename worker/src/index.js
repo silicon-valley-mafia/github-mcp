@@ -36,6 +36,7 @@ import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
 export { AuthGuard } from "./auth-guard.js"; // G9-G12 step 1
+import { wrapState, withStateLock } from "./auth-guard.js"; // G9-G12 step 2
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -1199,7 +1200,7 @@ async function withSettings(env) {
 
 export default {
   async fetch(request, rawEnv, ctx) {
-    const env = await withSettings(rawEnv);
+    const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
@@ -1263,10 +1264,11 @@ export default {
   },
   // Cron trigger (wrangler.toml [triggers]): turns the admin page off when its auto-off timer ran out even if nobody
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
-  async scheduled(event, env, ctx) {
+  async scheduled(event, rawEnv, ctx) {
+    const env = wrapState(rawEnv);
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
     ctx.waitUntil(snapshotTick(env).catch(() => {}));
-    ctx.waitUntil(oauthSweep(env).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
+    ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
   },
 };
