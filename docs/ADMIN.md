@@ -546,12 +546,25 @@ GitHub instead:
 | `GET /admin/api/usage` | usage numbers: `?days=N` (1-400), `?days=all` or `?from=…&to=…` (see [Usage](#usage)) |
 | `POST /admin/api/listed` | `{value: ""}` (default) · `{value: "none"}` · `{value: "a,b"}` |
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
+| `GET/POST /admin/api/repos` | the server's own repositories (`settings`, `choices`, `audit_in_use`, `audit_secret`) · `{name, value, drop_secret?}` — see [Repos](#repos) |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
 
 Other routes: `GET /admin` and `GET /admin/usage` (the two pages), `POST /admin/login` `{passcode, password}` and
 `POST /admin/logout`. `POST /admin/control` is not for the browser: the admin ON/OFF, snapshot, backups and
 "ops: apply Worker settings" workflows call it with the runner key.
+
+## Repos
+
+The **🗂️ Repos** section lists the repositories the server writes on its own, all repo variables:
+`AUDIT_LOG_REPO` (audit log + usage rollups), `LOG_KEEP_REPO` (runner job logs, `off` = none), `FETCH_URL_REPO`
+(fetch_url's default), `HOUSEKEEPING_BACKUP_REPO` and `AUDIT_LOG_REPOS_OLD` (older audit logs, read only).
+
+To change one: pick a repository in its box (your repositories are offered) and press **Save** — 2 clicks, plus a
+confirm for the audit log. The page checks that the repository exists and the main token can write it. Switching the
+audit log adds the old one to `AUDIT_LOG_REPOS_OLD`, so the Usage page still reads its days. If `AUDIT_LOG_REPO` is
+also a **secret** (it wins over the variable), the page says where and offers "also delete the secret".
+A runner reads these at start: press **Hand over now** after a save to use the new repository at once.
 
 ## Limits and safety
 
