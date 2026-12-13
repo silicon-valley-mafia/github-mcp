@@ -24,7 +24,7 @@ Download a file from an https link on the server (like curl) and save it to a re
 | `owner` | string |  | Target owner (default: the server's first allowed owner) |
 | `repo` | string |  | Target repository (default: FETCH_URL_REPO, an artifacts repo) |
 | `branch` | string |  | Target branch (default: the repository's default branch) |
-| `path` | string |  | Target file path (default: downloads/<yyyy-mm-dd>/<file name from the link>) |
+| `path` | string |  | Target file path (default: downloads/<yyyy-mm-dd>/<file name from the link>); ending in / = that folder + the file name |
 | `message` | string |  | Commit message (optional) |
 | `overwrite` | boolean |  | Replace existing files at the target paths (default false: refuse) |
 | `split_over` | integer |  | Split files of this many bytes or more (default and max 100000000) |
@@ -32,8 +32,8 @@ Download a file from an https link on the server (like curl) and save it to a re
 | `max_bytes` | integer |  | Refuse downloads larger than this (default 1000000000, max 2000000000) |
 | `expected_sha256` | string |  | Refuse (nothing saved) if the download's SHA-256 differs |
 | `offset` | integer |  | send: start byte of the slice (default 0) |
-| `length` | integer |  | send: bytes in this slice (default max_inline_bytes) |
-| `max_inline_bytes` | integer |  | send: largest slice returned inline (default 30000, max 200000) |
+| `length` | integer |  | send: bytes in this slice (default max_inline_bytes, at least 1) |
+| `max_inline_bytes` | integer |  | send: largest slice returned inline (default 30000, 1..200000) |
 | `wait_s` | integer |  | Seconds this call waits for the job before answering "running" (default 50, max 80) |
 
 ## Sub-actions (`mode`)

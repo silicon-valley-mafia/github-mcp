@@ -83,7 +83,7 @@ export const URL_TOOLS = [
       owner: str("Target owner (default: the server's first allowed owner)"),
       repo: str("Target repository (default: FETCH_URL_REPO, an artifacts repo)"),
       branch: str("Target branch (default: the repository's default branch)"),
-      path: str("Target file path (default: downloads/<yyyy-mm-dd>/<file name from the link>)"),
+      path: str("Target file path (default: downloads/<yyyy-mm-dd>/<file name from the link>); ending in / = that folder + the file name"),
       message: str("Commit message (optional)"),
       overwrite: bool("Replace existing files at the target paths (default false: refuse)"),
       split_over: num("Split files of this many bytes or more (default and max 100000000)"),
@@ -91,8 +91,8 @@ export const URL_TOOLS = [
       max_bytes: num("Refuse downloads larger than this (default 1000000000, max 2000000000)"),
       expected_sha256: str("Refuse (nothing saved) if the download's SHA-256 differs"),
       offset: num("send: start byte of the slice (default 0)"),
-      length: num("send: bytes in this slice (default max_inline_bytes)"),
-      max_inline_bytes: num("send: largest slice returned inline (default 30000, max 200000)"),
+      length: num("send: bytes in this slice (default max_inline_bytes, at least 1)"),
+      max_inline_bytes: num("send: largest slice returned inline (default 30000, 1..200000)"),
       wait_s: num("Seconds this call waits for the job before answering \"running\" (default 50, max 80)"),
     }, []),
   },
@@ -199,7 +199,7 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
   async function save(job) {
     const t = job.target;
     if (!t.branch) t.branch = (await gh("GET", `/repos/${t.owner}/${t.repo}`)).data.default_branch;
-    if (!t.path) t.path = `downloads/${new Date(now()).toISOString().slice(0, 10)}/${job.name}`;
+    if (!t.path) t.path = (t.folder || `downloads/${new Date(now()).toISOString().slice(0, 10)}/`) + job.name;
     checkWritePath(t.path);
     const plan = splitPlan(t.path, job.size, job.splitOver, job.partBytes);
     const all = [...plan.files.map((f) => f.path), ...(plan.sha_file ? [plan.sha_file] : [])];
@@ -258,7 +258,12 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
       job.state = "done"; job.step = "done";
     } catch (e) {
       job.state = "failed"; job.error = String((e && e.message) || e).slice(0, 500); stats.failed++;
-    } finally { job.touched = now(); }
+    } finally {
+      job.touched = now();
+      // Bug hunt 2026-12-13: a saved or failed download kept its whole copy (up to 2 GB) on the runner disk for 60
+      // minutes - 20 kept jobs could fill the disk (and break git sessions). Only send modes read it later.
+      if (job.state === "failed" || job.mode === "save") { try { fs.rmSync(job.dir, { recursive: true, force: true }); } catch {} job.dropped = true; }
+    }
   }
 
   function answer(job, a) {
@@ -273,9 +278,9 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     Object.assign(out, { bytes: job.size, sha256: job.sha256 });
     if (job.saved) out.saved = job.saved;
     if (job.mode === "save") { out.how_to_use = job.saved.split ? `saved in ${job.saved.files.length - 1} parts; ${job.saved.rebuild}` : "saved"; return out; }
-    const maxInline = intArg(a.max_inline_bytes, DEFAULT_INLINE, 0, MAX_INLINE, "max_inline_bytes");
+    const maxInline = intArg(a.max_inline_bytes, DEFAULT_INLINE, 1, MAX_INLINE, "max_inline_bytes"); // 0: empty slices, next_offset never moved
     const off = intArg(a.offset, 0, 0, Number.MAX_SAFE_INTEGER, "offset");
-    const want = a.length === undefined ? maxInline : intArg(a.length, 0, 0, Number.MAX_SAFE_INTEGER, "length");
+    const want = a.length === undefined || a.length === null ? maxInline : intArg(a.length, 0, 1, Number.MAX_SAFE_INTEGER, "length");
     const start = Math.min(off, job.size);
     const n = Math.min(job.size - start, want);
     if (n > maxInline) {
@@ -323,6 +328,8 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     if (mode !== "send") {
       const allowed = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
       target = { owner: a.owner || allowed[0], repo: a.repo || env.FETCH_URL_REPO || "github-mcp-artifacts-1", branch: a.branch || null, path: a.path ? String(a.path).replace(/^\/+/, "") : null };
+      // "x/y/" = save into that folder under the download's own file name
+      if (target.path && target.path.endsWith("/")) { target.folder = target.path; target.path = null; checkWritePath(target.folder + "f"); }
       checkRepo(target.owner, target.repo);
       if (target.path) checkWritePath(target.path);
     } else if (a.owner || a.repo || a.path || a.branch) {
@@ -335,7 +342,7 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     const jdir = path.join(dir, id);
     fs.mkdirSync(jdir, { recursive: true });
     const job = { id, url: a.url, mode, target, message: a.message, overwrite: a.overwrite === true, splitOver, partBytes, maxBytes, expectedSha,
-      name: a.path ? String(a.path).split("/").pop() : null, dir: jdir, file: path.join(jdir, "data"), got: 0, state: "running", step: "starting", touched: now() };
+      name: a.path && !String(a.path).endsWith("/") ? String(a.path).split("/").pop() : null, dir: jdir, file: path.join(jdir, "data"), got: 0, state: "running", step: "starting", touched: now() };
     jobs.set(id, job);
     stats.jobs++;
     job.promise = runJob(job);
