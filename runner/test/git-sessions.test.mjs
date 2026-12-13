@@ -481,3 +481,21 @@ test("bug hunt 2026-12-13: spawnGit keeps a UTF-8 character split across output 
   assert.equal(r.stdout, "\u20ac");
   assert.equal(r.stderr, "\u20ac");
 });
+
+test("bug hunt 2026-12-13: a symlink to outside never gets a folder created through it; checks run before any write", async () => {
+  const root = tmp();
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root, exec: fakeExec([]) });
+  const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  const w = path.join(root, session_id, "w");
+  const outside = tmp();
+  fs.symlinkSync(outside, path.join(w, "link"));
+  await assert.rejects(g.tools.git_session_write({ session_id, files: [{ path: "link/new/deeper/x.txt", text: "x" }] }), /leaves the work tree/);
+  assert.deepEqual(fs.readdirSync(outside), [], "no folder was created outside the work tree");
+  // a bad file later in the list: the earlier good one is not written either
+  await assert.rejects(g.tools.git_session_write({ session_id, files: [{ path: "good.txt", text: "1" }, { path: "link/y.txt", text: "2" }] }), /leaves the work tree\. Nothing was changed/);
+  assert.equal(fs.existsSync(path.join(w, "good.txt")), false, "nothing written when one file is refused");
+  // file + folder of the same name in one call
+  await assert.rejects(g.tools.git_session_write({ session_id, files: [{ path: "d", text: "1" }, { path: "d/e.txt", text: "2" }] }), /both a file and the folder/);
+  assert.equal(fs.existsSync(path.join(w, "d")), false);
+  g.closeAll();
+});

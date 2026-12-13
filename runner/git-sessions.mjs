@@ -208,6 +208,32 @@ function dirMb(dir) {
   return bytes / 1048576;
 }
 
+/** Pure: paths of one git_session_write call where one is used as a file and another needs it as a folder. */
+export function writePathClash(paths) {
+  const set = new Set(paths.map(String));
+  for (const p of set) {
+    const parts = p.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      if (set.has(dir)) return `"${dir.slice(0, 80)}" is both a file and the folder of "${p.slice(0, 80)}" in this call`;
+    }
+  }
+  return null;
+}
+
+/** Does the deepest EXISTING folder on the way to `full` resolve (symlinks followed) inside root? Creates nothing. */
+export function insideTree(root, full) {
+  let d = path.dirname(full);
+  for (;;) {
+    let real = null;
+    try { real = fs.realpathSync(d); } catch { real = null; }
+    if (real !== null) return real === root || real.startsWith(root + path.sep);
+    const up = path.dirname(d);
+    if (up === d) return false;
+    d = up;
+  }
+}
+
 // exec(args, {cwd, env, timeoutMs}) -> {code, stdout, stderr}; injectable for tests.
 // Bug hunt 2026-12-13: setEncoding keeps a UTF-8 character split across output chunks whole (git diff / show / log of
 // non-ASCII text came back with U+FFFD pairs at chunk edges). cmd is only changed by tests.
@@ -413,15 +439,31 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       if (!kinds.length && f.executable === undefined) refuse(`git_session_write: ${f.path}: nothing to do (give text, content_base64, delete or executable)`);
       if (f.append && !(f.text !== undefined || f.content_base64 !== undefined)) refuse(`git_session_write: ${f.path}: append needs text or content_base64`);
     }
+    // Bug hunt 2026-12-13: "a" and "a/b" in one call failed half-way with a raw EEXIST / ENOTDIR error after the
+    // earlier files were already written (and the refusal said "Nothing was changed").
+    const clash = writePathClash(a.files.map((f) => f.path));
+    if (clash) refuse(`git_session_write: ${clash}`);
     return locked(s, async () => {
+      // Bug hunt 2026-12-13: every file is checked BEFORE anything is written. The symlink check used to run after
+      // mkdirSync(parent, {recursive}), so "link/new/x.txt" with link -> outside created the folder "new" OUTSIDE the
+      // work tree before refusing; and a refusal for file 3 came after files 1-2 were written.
+      const root = fs.realpathSync(s.dir);
+      for (const f of a.files) {
+        if (!insideTree(root, path.join(s.dir, f.path))) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        if (!f.append && !f.delete && (f.text !== undefined || f.content_base64 !== undefined)) {
+          const n = f.text !== undefined ? Buffer.byteLength(String(f.text), "utf8") : Buffer.from(String(f.content_base64), "base64").length;
+          if (n > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
+        }
+      }
       const done = [];
       for (const f of a.files) {
         const full = path.join(s.dir, f.path);
-        // Refuse writes through a symbolic link that leaves the work tree.
+        // Refuse writes through a symbolic link that leaves the work tree (checked again right before writing).
+        if (!insideTree(root, full)) refuse(`git_session_write: ${f.path} leaves the work tree`);
         const parent = path.dirname(full);
         fs.mkdirSync(parent, { recursive: true });
         const realParent = fs.realpathSync(parent);
-        if (!(realParent === fs.realpathSync(s.dir) || realParent.startsWith(fs.realpathSync(s.dir) + path.sep))) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        if (!(realParent === root || realParent.startsWith(root + path.sep))) refuse(`git_session_write: ${f.path} leaves the work tree`);
         try { if (fs.lstatSync(full).isSymbolicLink()) fs.unlinkSync(full); } catch {}
         if (f.delete) { fs.rmSync(full, { force: true }); done.push({ path: f.path, deleted: true }); continue; }
         if (f.text !== undefined || f.content_base64 !== undefined) {
