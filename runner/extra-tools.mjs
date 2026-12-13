@@ -8,7 +8,7 @@ import { regexRunner } from "./safe-regex.mjs";
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
-import { applyEdits, editKind } from "./text-edits.mjs";
+import { applyEdits, editKind, regexBudget } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
 import { BIG_REPO_BYTES, TREE_ROUTE, repoInfo, folderTree, blobBytes, mapLimit, mb } from "./big-repo.mjs";
 
@@ -896,6 +896,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           await checkWriteTargets(gh, a.owner, a.repo, a.branch, targets.map((t) => t.path), head);
           results = [];
           const out = [];
+          const rx = regexBudget(); // G25: one regex time budget for all files of this call
           for (const t of targets) {
             const at = multi ? `${t.path}: ` : "";
             let old;
@@ -909,7 +910,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
             if (!isUtf8Text(old)) throw new Error(`${t.path} is not UTF-8 text; use write_binary`);
             // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
             let r;
-            try { r = applyEdits(old.toString("utf8"), t.edits, eolOf(old)); } catch (e) { throw new Error(at + e.message); }
+            try { r = applyEdits(old.toString("utf8"), t.edits, eolOf(old), rx); } catch (e) { throw new Error(at + e.message); }
             const bytes = Buffer.from(r.text, "utf8");
             if (bytes.equals(old)) throw new Error(`${at}the edits change nothing; nothing written`);
             results.push({ path: t.path, edits: r.report, before: old.length });

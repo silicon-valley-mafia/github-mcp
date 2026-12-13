@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import dns from "node:dns";
+import { guardedFetch } from "./net-guard.mjs"; // G28: addresses checked again at connect time (no DNS rebinding window)
 import net from "node:net";
 import { checkRepo, checkWritePath, commitChanges, pathKind } from "./aggregator.mjs";
 
@@ -162,7 +163,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, fetchImpl = guardedFetch, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 

@@ -21,7 +21,8 @@ import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemo
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
-import { URL_TOOLS, makeUrlTools } from "./url-tools.mjs";
+import { URL_TOOLS, makeUrlTools, isPrivateHost } from "./url-tools.mjs";
+import { guardedFetch } from "./net-guard.mjs";
 import { CI_TOOLS, makeCiTools } from "./ci-tools.mjs";
 import { PR_TOOLS, makePrTools } from "./pr-tools.mjs";
 import { OV_TOOLS, makeOverviewTools } from "./overview-tools.mjs";
@@ -229,14 +230,16 @@ export function runnerKeyMatches(runnerKey) {
 // write_binary url downloads: every hop https and never a local / private address (redirects followed by hand, max 5),
 // 120 s timeout, body read with a hard 100 MB cap before anything else sees it.
 const PRIVATE_HOST_RE = /^(localhost|.*\.localhost|.*\.internal|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|169\.254\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\[.*\])$/i;
-export function makeSafeFetch(fetchImpl = fetch, maxBytes = 100 * 1024 * 1024) {
+// Agent review G27 (2026-12-13): the default is guardedFetch (net-guard.mjs: every address checked when connecting,
+// IPv6 / NAT64 / 6to4 / CGNAT ranges included), and the host check is fetch_url's isPrivateHost - was a regex only.
+export function makeSafeFetch(fetchImpl = guardedFetch, maxBytes = 100 * 1024 * 1024) {
   return async (url, init = {}) => {
     let cur = String(url), res;
     for (let hop = 0; ; hop++) {
       let u;
       try { u = new URL(cur); } catch { throw new Error("bad url"); }
       if (u.protocol !== "https:") throw new Error("url (and every redirect) must be https://");
-      if (PRIVATE_HOST_RE.test(u.hostname)) throw new Error("url points to a local or private address");
+      if (PRIVATE_HOST_RE.test(u.hostname) || isPrivateHost(u.hostname.replace(/^\[|\]$/g, ""))) throw new Error("url points to a local or private address");
       res = await fetchImpl(cur, { ...init, redirect: "manual", signal: AbortSignal.timeout(120000) });
       const loc = res.status >= 300 && res.status < 400 && res.headers.get("location");
       if (!loc) break;
