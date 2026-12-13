@@ -13,6 +13,7 @@ const MAX_PAD = 2 * 1024 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const REF_BAD = /[\s~^:?*[\\]|\.\.|^\/|\/$|\/\/|@\{|\.lock$|^-/;
 import { refWhy } from "./extra-tools.mjs";
+import { GIT_BLOB_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 import { gzipSync } from "node:zlib";
 // read_file_padded slices (2026-12-11, asked for by the VLSI coach): one call returns up to MAX_PADDED_SLICE bytes of
 // any file up to MAX_FILE, so a 100 MB file needs 6 calls instead of ~100 x 1 MiB parts. The live-tested ceiling is
@@ -162,6 +163,28 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
         if (seen.has(it.to)) throw new Error(`destination ${it.to} given twice; nothing written`);
         seen.add(it.to);
       }
+      // Agent review G26 (2026-12-13): across repositories the bytes went through the REST blob API only, which GitHub
+      // refuses near 30-48 MB ("too large") although this tool promises 100 MB. Now the same rule as commitChanges
+      // (big-blobs.mjs): files >= GIT_BLOB_MIN_BYTES are pushed with git to a throwaway ref (deleted at the end),
+      // smaller ones use REST and fall back to git on "too large". Each blob is uploaded once, also across retries.
+      const carriers = [], uploaded = new Set();
+      const putBlob = async (buf, want) => {
+        if (uploaded.has(want)) return want;
+        const p = bigBlobPusher();
+        let sha = null;
+        if (!(p && buf.length >= GIT_BLOB_MIN_BYTES)) {
+          try { sha = (await gh("POST", `/repos/${a.owner}/${a.repo}/git/blobs`, { content: buf.toString("base64"), encoding: "base64" })).data.sha; }
+          catch (e) { if (!isTooLarge(e) || !p) throw e; }
+        }
+        if (!sha) {
+          if (!p) throw new Error("file too large for GitHub's REST blob API and no git pusher is set up; nothing written");
+          carriers.push(await p({ owner: a.owner, repo: a.repo, blobs: [buf] }));
+          sha = want;
+        }
+        uploaded.add(sha);
+        return sha;
+      };
+      try {
       for (let attempt = 1; attempt <= 3; attempt++) {
         const dst = await headOf(gh, a.owner, a.repo, branch);
         if (a.expected_head_sha && a.expected_head_sha !== dst.head) throw new Error(`branch ${branch} is at ${dst.head}, not ${a.expected_head_sha}; nothing written`);
@@ -184,10 +207,10 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
           let sha = e.sha;
           if (cross) {
             if ((e.size || 0) > MAX_FILE) throw new Error(`${it.from} is over 100 MB; nothing written`);
-            const buf = await rawBlob(gh, sOwner, sRepo, e.sha);
-            const b = await gh("POST", `/repos/${a.owner}/${a.repo}/git/blobs`, { content: buf.toString("base64"), encoding: "base64" });
-            if (b.data.sha !== e.sha) throw new Error(`copied blob for ${it.from} has a different sha; nothing written`);
-            sha = b.data.sha;
+            const buf = uploaded.has(e.sha) ? null : await rawBlob(gh, sOwner, sRepo, e.sha);
+            const got = buf ? await putBlob(buf, gitBlobSha(buf)) : e.sha;
+            if (got !== e.sha) throw new Error(`copied blob for ${it.from} has a different sha; nothing written`);
+            sha = got;
           }
           tree.push({ path: it.to, mode: e.mode === "100755" ? "100755" : "100644", type: "blob", sha });
           // A source that is also a destination (swap a<->b, rotation) is overwritten, not deleted: GitHub applies tree
@@ -228,6 +251,9 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
         return done;
       }
       throw new Error(`branch ${branch} kept moving (3 tries); nothing written`);
+      } finally {
+        for (const c of carriers) await c.cleanup().catch(() => false); // G26: throwaway refs never stay behind
+      }
     },
 
     async concat_parts(a) {
