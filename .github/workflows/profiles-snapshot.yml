@@ -14,9 +14,13 @@ concurrency:
   # Many saves in a row: one running + at most one pending (GitHub keeps only the newest pending run of a group).
   group: profiles-snapshot
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   snapshot:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: custom-github-mcp
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

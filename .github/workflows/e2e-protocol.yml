@@ -8,6 +8,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-protocol-check
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   protocol:
     runs-on: ubuntu-latest

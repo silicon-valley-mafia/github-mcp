@@ -14,6 +14,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-write-safety
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   safety:
     runs-on: ubuntu-latest

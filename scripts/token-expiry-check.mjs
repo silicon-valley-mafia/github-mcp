@@ -32,20 +32,22 @@ export async function checkTokens({ env = process.env, fetchImpl = fetch, now = 
   for (const name of GITHUB_TOKEN_NAMES) {
     const tok = env[name];
     if (!tok) continue;
-    let at = null, note = "", refused = false;
+    let at = null, note = "", refused = false, unchecked = false;
     try {
       const r = await fetchImpl("https://api.github.com/user", {
         headers: { authorization: "Bearer " + tok, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp" },
       });
       if (r.status === 401) { refused = true; note = "GitHub refused this token (expired or revoked?)"; }
-      else { at = expiryFromReply(r.status, r.headers); if (r.status !== 200) note = "GitHub answered HTTP " + r.status; }
-    } catch (e) { note = "could not ask GitHub: " + String((e && e.message) || e).slice(0, 80); }
+      else { at = expiryFromReply(r.status, r.headers); if (r.status !== 200) { note = "GitHub answered HTTP " + r.status; unchecked = true; } }
+    } catch (e) { note = "could not ask GitHub: " + String((e && e.message) || e).slice(0, 80); unchecked = true; }
     const info = expiryInfo(at, now, warnDays);
-    tokens.push({ name, source: "GitHub", ...info, expiry_warning: info.expiry_warning || refused, note });
+    tokens.push({ name, source: "GitHub", ...info, expiry_warning: info.expiry_warning || refused, ...(unchecked ? { unchecked: true } : {}), note });
   }
   const manual = parseManualDates(env.TOKEN_EXPIRY_DATES);
   for (const m of manual.rows) tokens.push({ name: m.name, source: "TOKEN_EXPIRY_DATES", ...expiryInfo(m.at, now, warnDays), note: "" });
-  return { warn_days: warnDays, tokens, errors: manual.errors, warning: tokens.some((x) => x.expiry_warning) || manual.errors.length > 0 };
+  // low list: a token that could not be checked is not "all good" - the run fails so the gap is seen
+  const unchecked = tokens.filter((x) => x.unchecked).map((x) => x.name);
+  return { warn_days: warnDays, tokens, errors: manual.errors, unchecked, warning: tokens.some((x) => x.expiry_warning) || manual.errors.length > 0 || unchecked.length > 0 };
 }
 
 export function statusText(t) {
@@ -62,6 +64,7 @@ export function report(res) {
   }
   if (!res.tokens.length) lines.push("| (no tokens set) | | | | |");
   for (const e of res.errors) lines.push("", "- " + e);
+  if (res.unchecked && res.unchecked.length) lines.push("", `**Could not check:** ${res.unchecked.join(", ")} (GitHub did not answer normally; run again later).`);
   lines.push("", res.warning ? "**Action needed:** renew the token(s) marked ⚠️ and update the secret (or the date in TOKEN_EXPIRY_DATES)." : "All good.");
   return lines.join("\n");
 }

@@ -11,6 +11,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-e2e
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   e2e:
     runs-on: ubuntu-latest

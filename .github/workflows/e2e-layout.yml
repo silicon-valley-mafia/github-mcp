@@ -15,6 +15,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-layout-test
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   layout:
     runs-on: ubuntu-latest
@@ -46,6 +49,7 @@ jobs:
           prev=$(gh variable get RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" 2>/dev/null || true)
           echo "PREV_LAYOUT=$prev" >> "$GITHUB_ENV"
           echo "previous RUNNER_LAYOUT: ${prev:-(unset)}"
+          echo "LAYOUT_CHANGED=1" >> "$GITHUB_ENV"  # from here on the restore step must put the old value back
           gh variable set RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" --body split
           r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' \
             --data '{"action":"settings","source":"layout test","values":{"RUNNER_LAYOUT":"split"}}')
@@ -78,6 +82,9 @@ jobs:
           GH_TOKEN: ${{ secrets.MCP_GH_PAT }}
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
         run: |
+          # low list: if the switch never ran (an earlier step failed), nothing was changed - and an empty PREV_LAYOUT
+          # would otherwise DELETE a variable this run never touched
+          if [ "${LAYOUT_CHANGED:-}" != 1 ]; then echo "RUNNER_LAYOUT was not changed by this run: nothing to restore"; exit 0; fi
           if [ -n "$PREV_LAYOUT" ]; then gh variable set RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" --body "$PREV_LAYOUT"; else gh variable delete RUNNER_LAYOUT -R "$GITHUB_REPOSITORY" || true; fi
           jq -n --arg v "$PREV_LAYOUT" '{action: "settings", source: "layout test restore", values: {RUNNER_LAYOUT: $v}}' > set.json
           r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @set.json)

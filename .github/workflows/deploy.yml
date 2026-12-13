@@ -10,9 +10,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -34,8 +38,10 @@ jobs:
 
   deploy:
     needs: test
-    if: github.event_name != 'pull_request'
+    # low list: a manual run from another branch tests it but never deploys it
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: custom-github-mcp
     concurrency:
       group: custom-github-mcp-deploy
@@ -76,7 +82,7 @@ jobs:
           api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
           list=$(curl -sS "$api?per_page=100" --oauth2-bearer "$CLOUDFLARE_API_TOKEN")
           [ "$(echo "$list" | jq -r '.success')" = "true" ] || { echo "KV list failed: $(echo "$list" | jq -c '[.errors[]?.message]')"; exit 1; }
-          id=$(echo "$list" | jq -r '.result[] | select(.title=="custom-github-mcp-state") | .id' | head -1)
+          id=$(echo "$list" | jq -r '.result[] | select(.title=="custom-github-mcp-state") | .id' | head -1 || true)
           if [ -z "$id" ]; then
             made=$(curl -sS -X POST "$api" --oauth2-bearer "$CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data '{"title":"custom-github-mcp-state"}')
             id=$(echo "$made" | jq -r '.result.id // empty')
@@ -126,7 +132,7 @@ jobs:
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
           [ "$rc" = 0 ] || exit "$rc"
-          url=$(grep -o 'https://[a-z0-9.-]*\.workers\.dev' deploy.log | head -1)
+          url=$(grep -o 'https://[a-z0-9.-]*\.workers\.dev' deploy.log | head -1 || true)
           [ -n "$url" ] || url="$pre"
           [ -n "$url" ] || url=$(bash ../scripts/worker-url.sh)
           echo "::add-mask::$url"

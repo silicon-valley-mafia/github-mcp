@@ -25,6 +25,9 @@ permissions:
 concurrency:
   group: docs-regen-${{ inputs.branch }}
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   generate:
     runs-on: ubuntu-latest

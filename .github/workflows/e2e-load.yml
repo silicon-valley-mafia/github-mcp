@@ -30,6 +30,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-load
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   load:
     runs-on: ubuntu-latest

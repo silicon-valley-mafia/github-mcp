@@ -10,6 +10,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-oauth-check
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   oauth:
     runs-on: ubuntu-latest

@@ -26,9 +26,13 @@ permissions:
 concurrency:
   group: usage-rebuild
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   rebuild:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: custom-github-mcp
     env:
       MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
