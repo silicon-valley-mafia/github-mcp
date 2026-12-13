@@ -85,8 +85,7 @@ try {
     `status ${r.status}, isError ${c && c.isError}, ${c && c.content && String(c.content[0] && c.content[0].text).slice(0, 60)}`);
 
   r = await modern("tools/list", {}, undefined, "1900-01-01");
-  check("modern: unsupported version -> 400 / -32022", r.status === 400 && r.body && r.body.error && r.body.error.code === -32022 && r.body.error.data && r.body.error.data.requested === "1900-01-01",
-    `status ${r.status}, supported ${r.body && r.body.error && JSON.stringify(r.body.error.data && r.body.error.data.supported)}`);
+  check("modern: an unknown (old) version is still served (owner rule 2026-12-14)", r.status === 200 && r.body && r.body.result && Array.isArray(r.body.result.tools), `status ${r.status}`);
 
   r = await post("tools/list", { _meta: META }, { "mcp-protocol-version": V, "mcp-method": "tools/call" });
   check("modern: header mismatch -> 400 / -32020", r.status === 400 && r.body && r.body.error && r.body.error.code === -32020, `status ${r.status}`);

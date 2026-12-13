@@ -5,7 +5,11 @@ name: "dev: regenerate docs"
 # merge_files (optional): comma list of saved tool replies under scripts/snapshot-input/ (e.g. a `github {schema:[...]}`
 # reply) merged into docs/commands/official-tools.json first (scripts/snapshot-official-tools.mjs --merge); the input files
 # are deleted in the same commit. Pushes with MCP_GH_PAT so the PR's checks run again on the new commit (a GITHUB_TOKEN
-# push would not start them). Nothing secret is printed; the job only runs this repository's own scripts.
+# push would not start them).
+# G6 (agent review 2026-12-13, owner yes 2026-12-14): the branch's scripts are UNTRUSTED (anyone who can push a branch
+# can change them), so they run in job "generate" with NO secrets (read-only GITHUB_TOKEN, no environment) and only hand
+# over a patch. Job "commit" has MCP_GH_PAT but runs no branch code: it checks the patch touches only docs/ (plus
+# deleting the named merge inputs), that the branch did not move, applies it with git and pushes.
 on:
   workflow_dispatch:
     inputs:
@@ -22,15 +26,19 @@ concurrency:
   group: docs-regen-${{ inputs.branch }}
   cancel-in-progress: false
 jobs:
-  regen:
+  generate:
     runs-on: ubuntu-latest
-    environment: custom-github-mcp
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.gen.outputs.sha }}
+      changed: ${{ steps.gen.outputs.changed }}
     steps:
       - name: "Check the inputs"
         env:
           BRANCH: ${{ inputs.branch }}
           MERGE: ${{ inputs.merge_files }}
         run: |
+          set -euo pipefail
           case "$BRANCH" in ""|main|master) echo "::error::refusing to write to '$BRANCH' (feature branches only)"; exit 1;; esac
           printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$' || { echo "::error::bad branch name"; exit 1; }
           case "$BRANCH" in *..*) echo "::error::bad branch name"; exit 1;; esac
@@ -44,16 +52,17 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.branch }}
-          token: ${{ secrets.MCP_GH_PAT }}
+          persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
-      - name: "Merge snapshot inputs, regenerate, commit when changed"
+      - name: "Merge snapshot inputs, regenerate (no secrets in this job)"
+        id: gen
         env:
-          BRANCH: ${{ inputs.branch }}
           MERGE: ${{ inputs.merge_files }}
         run: |
           set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           used=()
           if [ -n "$MERGE" ]; then
             IFS=',' read -ra F <<< "$MERGE"
@@ -66,7 +75,53 @@ jobs:
           node scripts/gen-tools-doc.mjs --check
           node scripts/gen-commands-doc.mjs --check
           git add -A docs
-          if git diff --cached --quiet; then echo "### docs already up to date on $BRANCH" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          mkdir -p out
+          git diff --cached --binary > out/docs.patch
+          if [ -s out/docs.patch ]; then echo "changed=1" >> "$GITHUB_OUTPUT"; else echo "changed=0" >> "$GITHUB_OUTPUT"; echo "### docs already up to date" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.gen.outputs.changed == '1'
+        with:
+          name: docs-patch
+          path: out/docs.patch
+          retention-days: 1
+  commit:
+    needs: generate
+    if: needs.generate.outputs.changed == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: custom-github-mcp
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.MCP_GH_PAT }}
+      - name: "Check the patch, apply it, push (no branch code runs here)"
+        env:
+          BRANCH: ${{ inputs.branch }}
+          WANT: ${{ needs.generate.outputs.sha }}
+          MERGE: ${{ inputs.merge_files }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in ""|main|master) echo "::error::refusing to write to '$BRANCH'"; exit 1;; esac
+          [ "$(git rev-parse HEAD)" = "$WANT" ] || { echo "::error::$BRANCH moved since the docs were generated; run again"; exit 1; }
+          gh run download "$RUN_ID" -R "$REPO" -n docs-patch -D "$RUNNER_TEMP/p"
+          P="$RUNNER_TEMP/p/docs.patch"
+          allowed=",${MERGE// /},"
+          bad=0
+          while IFS=$'\t' read -r a d path; do
+            case "$path" in
+              docs/*) case "$path" in *..*) bad=1; echo "::error::bad path $path";; esac ;;
+              *) case "$allowed" in *",$path,"*) [ "$a" = "0" ] || { bad=1; echo "::error::merge input may only be deleted: $path"; } ;; *) bad=1; echo "::error::patch touches $path (only docs/ allowed)";; esac ;;
+            esac
+          done < <(git apply --numstat "$P")
+          [ "$bad" = 0 ] || exit 1
+          git apply --index --binary "$P"
           n=$(git diff --cached --name-only | wc -l)
           git -c user.name="github-actions[bot]" -c user.email="41898283+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "docs: regenerate (docs-regen workflow)"

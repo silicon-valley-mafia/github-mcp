@@ -67,8 +67,7 @@ test("checkModern: order and codes", () => {
   assert.equal(e.code, ERR.HEADER_MISMATCH, "Mcp-Name differs");
   const old = { method: "tools/list", params: { _meta: { ...META, "io.modelcontextprotocol/protocolVersion": "1900-01-01" } } };
   e = checkModern(old, hdrs({ "mcp-protocol-version": "1900-01-01", "mcp-method": "tools/list" }), LEGACY);
-  assert.deepEqual([e.status, e.code], [400, ERR.UNSUPPORTED_VERSION]);
-  assert.deepEqual(e.data, { supported: ["2026-07-28", ...LEGACY], requested: "1900-01-01" });
+  assert.equal(e, null, "owner rule 2026-12-14: an unknown (old) version is served, not refused");
 });
 
 test("Mcp-Name base64 sentinel is decoded before comparing", () => {
@@ -137,10 +136,8 @@ test("Worker: modern tools/list carries resultType + cache hints; legacy tools/l
 test("Worker: modern errors use HTTP 400 / 404 with the spec codes", async () => {
   const { env, ctx } = setup();
   let r = await worker.fetch(modernReq("tools/list", { _meta: { ...META, "io.modelcontextprotocol/protocolVersion": "1900-01-01" } }, H("tools/list", null, "1900-01-01")), env, ctx);
-  assert.equal(r.status, 400);
   let j = await r.json();
-  assert.equal(j.error.code, -32022);
-  assert.ok(j.error.data.supported.includes("2026-07-28"));
+  assert.ok(!(j.error && j.error.code === -32022), "owner rule 2026-12-14: no UNSUPPORTED_VERSION for an old version");
   r = await worker.fetch(modernReq("tools/list", { _meta: META }, H("tools/call")), env, ctx);
   assert.equal(r.status, 400);
   assert.equal((await r.json()).error.code, -32020);
@@ -191,4 +188,49 @@ test("Worker: modern wake_runner reply is a modern result", async () => {
   const j = await r.json();
   assert.equal(j.result.resultType, "complete");
   assert.match(j.result.content[0].text, /runner is up/);
+});
+
+// ---------- owner rule 2026-12-14: every protocol version works, older or newer ----------
+import { answerVersion, runnerVersion, isModernVersion } from "../src/protocol.js";
+test("all versions: initialize echoes any version; old header = legacy, future header = modern; runner gets a known one", async () => {
+  for (const v of ["2024-11-05", "2025-06-18", "2025-11-25", "2024-10-07", "2023-01-01", "2026-07-28", "2027-03-01", "2030-12-31", "draft"]) {
+    assert.equal(answerVersion(v, LEGACY), v, v);
+  }
+  assert.equal(answerVersion(undefined, LEGACY), "2025-11-25", "none asked: newest legacy");
+  assert.equal(answerVersion("x y", LEGACY), "2025-11-25", "garbage: newest legacy");
+  assert.equal(isModernVersion("2027-03-01"), true);
+  assert.equal(isModernVersion("2024-10-07"), false);
+  assert.equal(eraOf({ method: "tools/list" }, "2024-10-07", LEGACY), "legacy", "unknown OLD header: served as legacy");
+  assert.equal(eraOf({ method: "tools/list" }, "draft", LEGACY), "legacy");
+  assert.equal(eraOf({ method: "tools/list" }, "2027-03-01", LEGACY), "modern");
+  assert.equal(runnerVersion("2024-10-07", LEGACY), "2025-06-18");
+  assert.equal(runnerVersion("2025-03-26", LEGACY), "2025-03-26");
+  assert.equal(runnerVersion(null, LEGACY), "2025-06-18");
+  assert.deepEqual(discoverResult({ name: "s" }, "", null, "2027-03-01").supportedVersions, ["2026-07-28", "2027-03-01"]);
+  const fut = { method: "tools/list", params: { _meta: { ...META, "io.modelcontextprotocol/protocolVersion": "2027-03-01" } } };
+  assert.equal(checkModern(fut, hdrs({ "mcp-protocol-version": "2027-03-01", "mcp-method": "tools/list" }), LEGACY), null);
+
+  // through the Worker: initialize with past / future versions answers 200 and echoes; a legacy call with an unknown old
+  // header reaches the runner with a version it knows
+  for (const v of ["2023-01-01", "2031-01-01"]) {
+    const { env, ctx } = setup();
+    mockFetch(async () => new Response(null, { status: 204 }));
+    const r = await worker.fetch(new Request("https://github-mcp.example.workers.dev/mcp", { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v, capabilities: {}, clientInfo: { name: "t", version: "1" } } }) }), env, ctx);
+    assert.equal(r.status, 200, v);
+    assert.equal((await r.json()).result.protocolVersion, v);
+  }
+  const { env, ctx } = setup();
+  env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "1", at: Date.now() }));
+  mockFetch(async (url, init) => url === TUNNEL + "/mcp"
+    ? new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } }), { status: 200, headers: { "content-type": "application/json" } })
+    : new Response(null, { status: 204 }));
+  const r = await worker.fetch(new Request("https://github-mcp.example.workers.dev/mcp", { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2024-10-07" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_me", arguments: {} } }) }), env, ctx);
+  assert.equal(r.status, 200);
+  const fwd = calls.find((c) => c.url === TUNNEL + "/mcp");
+  assert.ok(fwd, "forwarded to the runner");
+  assert.equal(fwd.init.headers["mcp-protocol-version"], "2025-06-18");
 });
