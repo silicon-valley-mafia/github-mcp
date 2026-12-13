@@ -160,6 +160,7 @@ Where tokens come from:
 |---|---|---|
 | admin page → **Extra GitHub tokens** | name + token + preference; checked with GitHub (`/user`) before saving; stored AES-GCM encrypted in KV | within about a minute |
 | repo secret `EXTRA_GH_PATS` | one `name=token[,mine\|this]` per line | next runner start (runner.yml must pass it) |
+| admin page → **Add a GitHub App** | name + App ID + private key (.pem) + preference; checked with GitHub (`/app`) before saving; key stored AES-GCM encrypted in KV. The runner lists the App's installations, mints one installation token each (renewed before expiry) and treats their repositories as this name's | within about a minute |
 
 Per connection (admin page → Connections → *extra tokens*): `default` (all when the tier can write, none when
 read-only), `all`, `none`, or a list of names. `server_info.tokens.extra` shows each token's account, repository count,

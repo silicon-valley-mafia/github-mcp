@@ -1,0 +1,113 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { makeExtraTokens } from "../extra-tokens.mjs";
+
+// 2026-12-13 (owner): extra GitHub Apps from the admin page. Each installation gets its own token; its repositories
+// are chosen like an extra PAT's.
+const J = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+const KEYPEM = "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----\n";
+
+function fake({ installs, reach, primaryReach = {} }) {
+  const calls = [];
+  let n = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url).replace("https://api.github.com", "");
+    const auth = String((init.headers || {}).authorization || "").replace(/^Bearer /, "");
+    calls.push({ u, method: init.method || "GET", auth });
+    if (u === "/runner/tokens" || String(url).startsWith("https://w.example/runner/tokens")) {
+      if (init.method === "POST") return J(200, { ok: true });
+      return J(200, { version: 1, prefer_default: "mine", tokens: [{ name: "fapp", kind: "app", app_id: "77", key: KEYPEM, prefer: "default" }] });
+    }
+    if (u === "/app") return auth.startsWith("JWT:77") ? J(200, { slug: "fhelp" }) : J(401, {});
+    if (u.startsWith("/app/installations?")) return J(200, installs);
+    const m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(u);
+    if (m) { n++; return J(201, { token: `ghs_inst${m[1]}_${n}`, expires_at: new Date(Date.now() + 3600000).toISOString() }); }
+    if (u.startsWith("/installation/repositories")) {
+      const inst = /^ghs_inst(\d+)_/.exec(auth)[1];
+      return J(200, { repositories: (reach[inst] || []).map((full_name) => ({ full_name })) });
+    }
+    const r = /^\/repos\/([^/]+)\/([^/?]+)$/.exec(u);
+    if (r) { const k = `${r[1]}/${r[2]}`.toLowerCase(); return k in primaryReach ? J(200, { permissions: { pull: true, push: primaryReach[k] } }) : J(404, {}); }
+    return J(404, {});
+  };
+  return { fetchImpl, calls };
+}
+
+const make = (f) => makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: f.fetchImpl,
+  local: true, jwt: (id) => `JWT:${id}`, mask: null });
+
+test("an admin-page App: installations, repos, per-installation token; write needs contents:write", async () => {
+  const f = fake({ installs: [{ id: 11, account: { login: "Friend" }, permissions: { contents: "write" } },
+    { id: 12, account: { login: "ro-org" }, permissions: { contents: "read" } },
+    { id: 13, account: { login: "gone" }, permissions: { contents: "write" }, suspended_at: "2026-01-01" }],
+    reach: { 11: ["Friend/proj", "Friend/two"], 12: ["ro-org/lib"], 13: ["gone/x"] } });
+  const x = make(f);
+  await x.init();
+  const st = x.stats().tokens[0];
+  assert.equal(st.kind, "app"); assert.equal(st.account, "fhelp[bot]"); assert.equal(st.enabled, true); assert.equal(st.reason, null);
+  assert.equal(st.repos, 3); assert.deepEqual(st.installations, ["friend", "ro-org"]); assert.equal(st.token_expires_at, "never");
+  const w = await x.resolve({ owner: "friend", repo: "PROJ", write: true });
+  assert.equal(w.name, "fapp"); assert.match(w.token, /^ghs_inst11_/);
+  const r = await x.resolve({ owner: "ro-org", repo: "lib" });
+  assert.match(r.token, /^ghs_inst12_/);
+  assert.equal(await x.resolve({ owner: "ro-org", repo: "lib", write: true }), null, "read-only installation: no writes");
+  assert.equal(await x.resolve({ owner: "gone", repo: "x" }), null, "suspended installation unused");
+  assert.equal(x.nameOf(w.token), "fapp");
+  assert.ok(x.secrets().includes(w.token) && x.secrets().includes(KEYPEM));
+  assert.deepEqual(x.owners().sort(), ["friend", "ro-org"]);
+  // useNamed (repository rule) answers from the warm cache
+  assert.equal(x.useNamed({ name: "fapp", owner: "friend", repo: "two", write: true }).token, w.token);
+  assert.match(x.useNamed({ name: "fapp", owner: "ro-org", repo: "lib", write: true }).problem, /cannot write/);
+  // the runner check sent to the Worker carries kind + installs, never a token / key
+  const post = f.calls.filter((c) => c.method === "POST" && c.u.includes("/runner/tokens/status"));
+  assert.ok(post.length >= 1);
+});
+
+test("prefer mine: the main token is used where it can do the call; the App only elsewhere", async () => {
+  const f = fake({ installs: [{ id: 21, account: { login: "friend" }, permissions: { contents: "write" } }],
+    reach: { 21: ["friend/shared", "friend/private"] }, primaryReach: { "friend/shared": true } });
+  const x = make(f);
+  await x.init();
+  assert.equal(await x.resolve({ owner: "friend", repo: "shared", write: true }), null);
+  assert.match((await x.resolve({ owner: "friend", repo: "private", write: true })).token, /^ghs_inst21_/);
+});
+
+test("a 401 on an installation token only forces a re-mint; the App stays on", async () => {
+  const f = fake({ installs: [{ id: 31, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 31: ["friend/a"] } });
+  const x = make(f);
+  await x.init();
+  const t1 = (await x.resolve({ owner: "friend", repo: "a" })).token;
+  x.noteReply("fapp", 401, new Headers());
+  const t2 = (await x.resolve({ owner: "friend", repo: "a" })).token;
+  assert.notEqual(t1, t2);
+  assert.equal(x.stats().tokens[0].enabled, true);
+});
+
+test("wrong key / App removed: the App is shown off with a reason", async () => {
+  const f = fake({ installs: [], reach: {} });
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: f.fetchImpl, local: true, jwt: () => "JWT:bad", mask: null });
+  await x.init();
+  const st = x.stats().tokens[0];
+  assert.equal(st.enabled, false); assert.match(st.reason, /rejected the App ID/);
+});
+
+test("refresh renews installation tokens before they expire, so repository rules keep working", async () => {
+  let clock = 1_800_000_000_000;
+  const f = fake({ installs: [{ id: 41, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 41: ["friend/a"] } });
+  const base = f.fetchImpl;
+  // the fake's tokens expire one hour after the fake clock
+  const fetchImpl = async (url, init = {}) => {
+    const r = await base(url, init);
+    if (/\/access_tokens$/.test(String(url))) { const d = await r.json(); return J(201, { ...d, expires_at: new Date(clock + 3600000).toISOString() }); }
+    return r;
+  };
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl, local: true,
+    jwt: (id) => `JWT:${id}`, mask: null, now: () => clock });
+  await x.init();
+  const t1 = x.useNamed({ name: "fapp", owner: "friend", repo: "a" }).token;
+  assert.ok(t1);
+  clock += 55 * 60 * 1000; // 5 min left: inside the renew window
+  await x.refresh();
+  const t2 = x.useNamed({ name: "fapp", owner: "friend", repo: "a" });
+  assert.ok(t2.token && t2.token !== t1, JSON.stringify(t2));
+});

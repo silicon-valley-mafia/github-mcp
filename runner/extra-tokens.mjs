@@ -17,6 +17,13 @@
 // Tokens never leave this module except as the Authorization of a GitHub request; stats() shows names and numbers.
 import { allowedExtraTokens, noteExtraTokenUsed } from "./call-context.mjs";
 import { parseRepoRules, ruleFor as matchRule } from "../worker/src/token-rules.js";
+import { appJwt, maskInActions } from "./token-pool.mjs";
+
+// 2026-12-13 (owner): extra GitHub Apps added on the admin page (App ID + private key). One record per App; every
+// installation of it gets its own installation token (minted on demand, renewed when the 10-minute repository re-check finds under 10 min left) and
+// its repositories go into the record's repo map ({ push: contents write, inst: installation id }). From there it is
+// chosen exactly like an extra PAT (same prefer / allowed names / repository rules).
+const APP_RENEW_MS = 10 * 60 * 1000;
 
 const API = "https://api.github.com";
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -65,7 +72,7 @@ export function repoOfUrl(url) {
 }
 
 export function makeExtraTokens({ primary = "", envText = "", env = process.env, workerUrl = "", runnerKey = "",
-  fetchImpl = fetch, now = () => Date.now(), log = () => {}, local = false } = {}) {
+  fetchImpl = fetch, now = () => Date.now(), log = () => {}, local = false, jwt = appJwt, mask = maskInActions } = {}) {
   const list = new Map(); // name -> record
   const stats = { resolved: 0, used: {}, primary_preferred: 0, access_checks: 0, worker_pulls: 0, worker_errors: 0, last_worker_error: null };
   let preferDefault = normPref(env.EXTRA_TOKENS_PREFER, "mine");
@@ -78,21 +85,92 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const access = new Map(); // "o/r" -> { at, read, push }
   const hdrs = (tok) => ({ authorization: "Bearer " + tok, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" });
   const rec = (t) => ({ name: t.name, token: t.token, prefer: normPref(t.prefer), source: t.source, enabled: true, reason: "starting",
-    login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null });
+    login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null,
+    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map() } : {}) });
+  const sameEntry = (old, t) => (t.kind === "app" ? old.kind === "app" && old.appId === String(t.app_id) && old.key === t.key : !old.kind && old.token === t.token);
 
   function add(t) {
     const old = list.get(t.name);
-    if (old && old.token === t.token && old.source === t.source) { old.prefer = normPref(t.prefer); return old; }
+    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); return old; }
     if (old && old.source === "secret" && t.source === "admin") return old; // the secret keeps the name; that admin entry is ignored
     const r = rec(t);
     list.set(t.name, r);
     return r;
   }
 
+  // --- extra GitHub Apps ---
+  const jh = (r) => ({ authorization: "Bearer " + jwt(r.appId, r.key, Math.floor(now() / 1000)), accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" });
+  async function mintInst(r, x) {
+    if (x.token && x.expiresAt - now() > APP_RENEW_MS) return x.token;
+    const m = await fetchImpl(`${API}/app/installations/${x.id}/access_tokens`, { method: "POST", headers: jh(r) });
+    if (m.status !== 201) throw new Error(`minting a token for ${x.login}: HTTP ${m.status}`);
+    const d = await m.json();
+    x.token = String(d.token || ""); x.expiresAt = Date.parse(d.expires_at) || now() + 3600000;
+    if (mask) { try { mask(x.token); } catch {} }
+    return x.token;
+  }
+  async function discoverApp(r) {
+    const a = await fetchImpl(API + "/app", { headers: jh(r) });
+    if (a.status === 401) { r.enabled = false; r.reason = "GitHub rejected the App ID / private key (key deleted or App removed?)"; return; }
+    if (a.status !== 200) { r.reason = `GET /app: HTTP ${a.status}`; return; }
+    const ad = await a.json().catch(() => ({}));
+    r.login = ad && ad.slug ? `${ad.slug}[bot]` : `app-${r.appId}`;
+    const all = [];
+    for (let page = 1; page <= 10; page++) {
+      const x = await fetchImpl(`${API}/app/installations?per_page=100&page=${page}`, { headers: jh(r) });
+      if (x.status !== 200) throw new Error(`listing installations: HTTP ${x.status}`);
+      const arr = await x.json().catch(() => []);
+      if (!Array.isArray(arr)) break;
+      all.push(...arr);
+      if (arr.length < 100) break;
+    }
+    const insts = new Map(), repos = new Map();
+    const problems = [];
+    for (const i of all) {
+      if (!i || i.suspended_at) continue;
+      const id = String(i.id);
+      const old = r.insts.get(id);
+      const x = old || { id, token: null, expiresAt: 0 };
+      x.login = String((i.account && i.account.login) || "").toLowerCase();
+      x.push = !!(i.permissions && i.permissions.contents === "write");
+      insts.set(id, x);
+      try {
+        const tok = await mintInst(r, x);
+        for (let page = 1; page <= 20; page++) {
+          const y = await fetchImpl(`${API}/installation/repositories?per_page=100&page=${page}`, { headers: hdrs(tok) });
+          observe(r, y.headers);
+          if (y.status !== 200) throw new Error(`listing ${x.login}'s repositories: HTTP ${y.status}`);
+          const d = await y.json().catch(() => ({}));
+          const arr = Array.isArray(d && d.repositories) ? d.repositories : [];
+          for (const it of arr) if (it && it.full_name) repos.set(String(it.full_name).toLowerCase(), { push: x.push, inst: id });
+          if (arr.length < 100) break;
+        }
+      } catch (e) { problems.push(String((e && e.message) || e).slice(0, 100)); }
+    }
+    r.insts = insts; r.repos = repos; r.reposAt = now();
+    r.expiry = "never";
+    if (!insts.size) { r.enabled = true; r.reason = "the App is not installed anywhere yet"; return; }
+    r.enabled = true; r.reason = problems.length ? problems.join("; ").slice(0, 200) : null;
+  }
+  // The installation token for owner/repo (async: may mint), or null.
+  async function appTokenFor(r, k) {
+    const e = r.repos.get(k);
+    const x = e && r.insts.get(e.inst);
+    if (!x) return null;
+    try { return await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+  }
+  // Same, synchronous, from the warm cache (useNamed): null when no token with at least 1 minute left.
+  function appTokenNow(r, k) {
+    const e = r.repos.get(k);
+    const x = e && r.insts.get(e.inst);
+    return x && x.token && x.expiresAt - now() > 60000 ? x.token : null;
+  }
   async function discover(r) {
     if (r.checking) return r.checking;
     r.checking = (async () => {
       try {
+        if (r.kind === "app") { await discoverApp(r); return; }
         if (primary && r.token === primary) { r.enabled = false; r.reason = "this is the main token itself"; return; }
         const u = await fetchImpl(API + "/user", { headers: hdrs(r.token) });
         observe(r, u.headers);
@@ -185,9 +263,11 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       }
       pick = cands[0];
     }
+    const token = pick.kind === "app" ? await appTokenFor(pick, k) : pick.token;
+    if (!token) return null;
     stats.used[pick.name] = (stats.used[pick.name] || 0) + 1;
     noteExtraTokenUsed(pick.name);
-    return { name: pick.name, token: pick.token };
+    return { name: pick.name, token };
   }
 
   // A GitHub reply to a request made with an extra token: rate counts, rate limit, rejected token.
@@ -195,7 +275,8 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     const r = list.get(name);
     if (!r) return;
     observe(r, headers);
-    if (status === 401) { r.enabled = false; r.reason = "GitHub rejected this token (revoked or expired); fix or remove it"; log(`extra token ${name}: rejected by GitHub (401), disabled`); }
+    if (status === 401 && r.kind === "app") { for (const x of r.insts.values()) { x.token = null; x.expiresAt = 0; } } // re-mint next time
+    else if (status === 401) { r.enabled = false; r.reason = "GitHub rejected this token (revoked or expired); fix or remove it"; log(`extra token ${name}: rejected by GitHub (401), disabled`); }
     if ((status === 403 || status === 429) && headers && typeof headers.get === "function" && (headers.get("x-ratelimit-remaining") === "0" || headers.get("retry-after"))) {
       const ra = Number(headers.get("retry-after"));
       r.exhaustedUntil = Number.isFinite(ra) && ra > 0 ? now() + ra * 1000 : (r.resetAt > now() ? r.resetAt : now() + 60000);
@@ -216,9 +297,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       if (d && Array.isArray(d.repo_rules)) workerRules = parseRepoRules(d.repo_rules).rules;
       if (d && typeof d.internal_token === "string") workerInternal = d.internal_token;
       if (d && d.version === workerVersion) return;
-      const got = Array.isArray(d && d.tokens) ? d.tokens.filter((x) => x && validName(x.name) && typeof x.token === "string" && x.token) : [];
-      for (const [n, rr] of list) if (rr.source === "admin" && !got.some((x) => x.name === n && x.token === rr.token)) list.delete(n);
-      for (const x of got) { const rr = add({ name: x.name, token: x.token, prefer: x.prefer, source: "admin" }); if (!rr.login && rr.enabled) await discover(rr); else rr.prefer = normPref(x.prefer); }
+      const isApp = (x) => x.kind === "app" && typeof x.key === "string" && x.key && x.app_id;
+      const got = Array.isArray(d && d.tokens) ? d.tokens.filter((x) => x && validName(x.name) && (isApp(x) || (typeof x.token === "string" && x.token))) : [];
+      for (const [n, rr] of list) if (rr.source === "admin" && !got.some((x) => x.name === n && sameEntry(rr, x))) list.delete(n);
+      for (const x of got) {
+        const rr = add(isApp(x) ? { name: x.name, kind: "app", app_id: x.app_id, key: x.key, prefer: x.prefer, source: "admin" }
+          : { name: x.name, token: x.token, prefer: x.prefer, source: "admin" });
+        if (!rr.login && rr.enabled) await discover(rr); else rr.prefer = normPref(x.prefer);
+      }
       workerVersion = d ? d.version : null;
       stats.last_worker_error = null;
     } catch (e) { stats.worker_errors++; stats.last_worker_error = String(e && e.message || e).slice(0, 160); }
@@ -230,7 +316,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   function statusBody() {
     return [...list.values()].map((r) => ({ name: r.name, source: r.source, enabled: r.enabled, reason: r.reason, account: r.login,
       repos: r.repos.size, token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),
-      limit: r.limit, warning: lowLimitWarning(r) }));
+      limit: r.limit, warning: r.kind === "app" ? null : lowLimitWarning(r), ...(r.kind === "app" ? { kind: "app", installs: r.insts.size } : {}) }));
   }
   async function pushStatus() {
     if (!workerUrl || !runnerKey) return;
@@ -279,9 +365,11 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       if (r.exhaustedUntil > now()) return { problem: `extra token "${name}" has no calls left this hour` };
       if (!r.repos.has(k)) return { problem: `extra token "${name}" does not reach ${owner}/${repo}` };
       if (write && !r.repos.get(k).push) return { problem: `extra token "${name}" cannot write to ${owner}/${repo}` };
+      const token = r.kind === "app" ? appTokenNow(r, k) : r.token;
+      if (!token) return { problem: `extra App "${name}": installation token not ready yet (try again in a minute)` };
       stats.used[name] = (stats.used[name] || 0) + 1;
       noteExtraTokenUsed(name);
-      return { name, token: r.token };
+      return { name, token };
     },
     rules() { return workerRules || envRules.rules; },
     ruleFor(owner, repo) { return matchRule(workerRules || envRules.rules, owner, repo); },
@@ -289,8 +377,20 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     ruleErrors() { return workerRules ? [] : envRules.errors; },
     noteReply,
     names() { return [...list.keys()]; },
-    nameOf(tok) { for (const r of list.values()) if (r.token === tok) return r.name; return null; },
-    secrets() { return [...list.values()].map((r) => r.token).filter((x) => typeof x === "string" && x.length >= 4); },
+    nameOf(tok) {
+      for (const r of list.values()) {
+        if (r.kind === "app") { for (const x of r.insts.values()) if (x.token && x.token === tok) return r.name; continue; }
+        if (r.token === tok) return r.name;
+      }
+      return null;
+    },
+    secrets() {
+      const out = [];
+      for (const r of list.values()) {
+        if (r.kind === "app") { out.push(r.key); for (const x of r.insts.values()) out.push(x.token); } else out.push(r.token);
+      }
+      return out.filter((x) => typeof x === "string" && x.length >= 4);
+    },
     // Owners whose repositories some extra token reaches (added to ALLOWED_OWNERS by the server).
     owners() {
       const s = new Set();
@@ -309,7 +409,8 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
           remaining: r.remaining, limit: r.limit, exhausted_until: r.exhaustedUntil > t ? new Date(r.exhaustedUntil).toISOString() : null,
           token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),
           days_left: typeof r.expiry === "number" ? Math.floor((r.expiry - t) / 86400000) : null,
-          warning: lowLimitWarning(r),
+          warning: r.kind === "app" ? null : lowLimitWarning(r),
+          ...(r.kind === "app" ? { kind: "app", app_id: r.appId, installations: [...r.insts.values()].map((x) => x.login) } : {}),
         })),
       };
     },
