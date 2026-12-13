@@ -6,7 +6,7 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
-import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall } from "./profiles.js";
+import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { readCapped } from "./oauth.js"; // low list: capped bodies
@@ -379,7 +379,7 @@ async function connectionsView(env, clientKeys) {
     if (oauth) { try { idle = await idleInfo(env, data, id); } catch {} } // display only
     rows.push({ id, present: false, stored: true, profile, history: historyFor(data, id), ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
   }
-  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null,
+  return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null, code_guard: codeGuardOf(data, env),
     presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS, preset_notes: PRESET_NOTES };
 }
 
@@ -871,6 +871,7 @@ async function handleAdminLocked(request, env, path, deps) {
       alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, now }),
       last_handover: s.last_handover || null,
       paused: conns.paused || null,
+      code_guard: conns.code_guard ? { ...conns.code_guard, default_spec: defaultCodeGuardSpec(env) } : null, // G8
       at: new Date(now).toISOString(),
     });
   }
@@ -894,6 +895,37 @@ async function handleAdminLocked(request, env, path, deps) {
     logEvent(s, `hand-over started (new runner in slot ${slot || "default"}, replacing run ${health.runner_run_id || "?"})`);
     await saveState(env, s);
     return j({ ok: true, slot: slot || "default", note: "a new runner starts in about 60 s, registers, and the old one finishes its calls and stops" });
+  }
+
+  // G8 (owner 2026-12-14: "swift control over the access in an emergency"): one click locks workflow files AND the
+  // guarded server code for every connection (also those allowed to write workflows); one click unlocks. "set" changes
+  // which repositories / folders are guarded. Stored in the profiles store like the emergency stop (snapshot too);
+  // the Worker reads it per call (KV can take up to about 60 s to reach every location).
+  if (path === "/admin/api/codeguard" && request.method === "POST") {
+    const b = await readBody(request);
+    const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    const cur = data.code_guard && typeof data.code_guard === "object" ? { ...data.code_guard } : {};
+    let what;
+    if (b.action === "lock") {
+      if (cur.lock === true) return j({ error: `already locked since ${cur.since}` }, 409);
+      cur.lock = true; cur.since = new Date().toISOString(); what = "CODE LOCK: workflow files + guarded server code locked for every connection";
+    } else if (b.action === "unlock") {
+      if (cur.lock !== true) return j({ error: "not locked" }, 409);
+      delete cur.lock; delete cur.since; what = "code lock lifted";
+    } else if (b.action === "set") {
+      const reset = b.spec === null || b.spec === undefined;
+      const spec = reset ? null : normCodeGuardSpec(b.spec);
+      if (spec === undefined) return j({ error: "code guard: give owner/repo:folder,folder entries separated by ; (top-level folder names), or off" }, 400);
+      if (spec === "off" && b.confirm !== "off") return j({ error: "turning the code guard off: send confirm: \"off\"", code: "confirm_off" }, 409);
+      if (reset) delete cur.spec; else cur.spec = spec;
+      what = `code guard = ${reset ? "default (" + defaultCodeGuardSpec(env) + ")" : spec}`;
+    } else return j({ error: "action must be lock, unlock or set" }, 400);
+    if (Object.keys(cur).length) data.code_guard = cur; else delete data.code_guard;
+    logEvent(s, what);
+    await saveProfiles(env, data);
+    await saveState(env, s);
+    const snapshot = await requestSnapshot(env, "admin page: " + what);
+    return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies to the next call of each connection (within about 60 s everywhere)" });
   }
 
   // #135 emergency stop: switch every enabled connection off in ONE profile write, remember which ones, and "resume"
@@ -951,7 +983,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <nav class="tabs"><a href="/admin"${U ? "" : ' aria-current="page"'}>Settings</a><a href="/admin/usage"${U ? ' aria-current="page"' : ""}>Usage statistics</a></nav>
 <section class="vmain"${U ? " hidden" : ""}>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
-<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
+<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
+<details><summary>Code guard (server code treated like workflow files)</summary><p class="muted">One line per repository: owner/repo:folder,folder (top-level folders). Writing there needs workflow permission (admin page \u2192 workflows); <b>Lock code</b> above refuses it for everyone. <span id="cgnote"></span></p><textarea id="cgspec" rows="3" cols="60" spellcheck="false"></textarea><p><button id="cgsave">Save code guard</button> <button id="cgdef">Back to default</button> <span id="cgmsg"></span></p></details>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 </section>
@@ -1013,8 +1046,15 @@ $("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";i
 async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
-$("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop"}
+$("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop";cguard=d.code_guard;
+$("clock").textContent=cguard&&cguard.lock?"Unlock code (locked since "+String(cguard.since||"").slice(0,16)+")":"Lock code";
+$("cgspec").value=cguard?(cguard.spec==="off"?"off":cguard.spec.split(";").join("\\n")):"";$("cgnote").textContent=cguard?(cguard.custom?"set on this page":"default: "+cguard.default_spec)+(cguard.lock?" \u2014 LOCKED":""):""}
 $("sref").onclick=()=>sLoad();
+let cguard=null;
+$("clock").onclick=async()=>{const l=!!(cguard&&cguard.lock);if(!confirm(l?"Unlock: connections allowed to write workflows may change workflow files and server code again?":"LOCK CODE: refuse writes to workflow files and the guarded server code for EVERY connection now? (Unlock undoes it.)"))return;const {s,d}=await api("/admin/api/codeguard",{action:l?"unlock":"lock"});$("smsg").innerHTML=s===200?'<span class="ok">'+(l?"unlocked":"locked")+" \u2014 "+esc(d.note)+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";sLoad()};
+async function cgSet(spec,confirmOff){const {s,d}=await api("/admin/api/codeguard",{action:"set",spec,confirm:confirmOff?"off":undefined});if(s===409&&d.code==="confirm_off"){if(confirm("Turn the code guard OFF (server code no longer guarded like workflow files)?"))return cgSet(spec,true);return}$("cgmsg").innerHTML=s===200?'<span class="ok">saved \u2014 '+esc(d.note)+"</span>":'<span class="err">'+esc(d.error||("error "+s))+"</span>";sLoad()}
+$("cgsave").onclick=()=>cgSet($("cgspec").value.split("\\n").map((x)=>x.trim()).filter(Boolean).join(";")||"off");
+$("cgdef").onclick=()=>cgSet(null);
 let udata=null;
 const ubar=(n,max)=>max?"\\u2588".repeat(Math.max(n?1:0,Math.round(30*n/max))):"";
 const utab=(rows,cols,head)=>'<table><thead><tr>'+head.map((h)=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.map((r)=>'<tr>'+cols.map((c)=>'<td>'+esc(r[c]??"")+'</td>').join("")+'</tr>').join(""):'<tr><td colspan="'+cols.length+'" class="muted">nothing yet</td></tr>')+'</tbody></table>';

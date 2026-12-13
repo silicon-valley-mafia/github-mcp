@@ -119,7 +119,7 @@ export function makeUndoTools({ gh }) {
       const files = [];
       // paths this server never writes (.github/workflows, .git) are reported as skipped, the rest still undone
       decision.restore = decision.restore.filter((r) => {
-        try { checkWritePath(r.path); return true; } catch (e) { decision.skipped.push({ path: r.path, reason: e.message }); return false; }
+        try { checkWritePath(r.path, a.owner, a.repo); return true; } catch (e) { decision.skipped.push({ path: r.path, reason: e.message }); return false; }
       });
       // Bug hunt 2026-12-13: UNDO_LIMITS.maxBytes was declared but never checked - undoing a commit that deleted many
       // big files read them all into memory. Checked up front from the tree sizes, and while reading (sizes can be missing).

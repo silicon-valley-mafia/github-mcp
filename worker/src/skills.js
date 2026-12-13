@@ -29,6 +29,7 @@ const SKILL_DEFS = [
 ## Rules
 - Writes to the same branch from several agents are serialised by the server (branch lock); \`commit_files\` retries by itself when someone else pushed in between (it never force-pushes). Pass \`expected_head_sha\` / \`expected_blob_sha\` only when you must refuse instead.
 - Files under \`.github/workflows/\` are refused unless the owner allowed workflow writes for this connection.
+- The server's own code folders (by default \`runner/\`, \`scripts/\`, \`worker/\` of the server repository) follow the same rule, and the owner can lock both for every connection in one click (admin page -> Lock code).
 - A file can never silently replace a folder (and the other way round); restructure file <-> folder in ONE \`commit_files\` call.
 - After merging, report the merge commit sha; do not assume a deploy happened - check it (troubleshoot-github-mcp skill, \`server_info\`).
 `,

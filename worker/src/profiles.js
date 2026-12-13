@@ -517,7 +517,68 @@ export function reposOf(tool, args) {
 
 // Paths under .github/workflows/ that a write call names (github_api: its contents path; download_folder: save_to).
 // git_push / git_branch_transfer / update_ref / undo_commit carry whole commits: the runner checks those.
-export function workflowPathsOf(tool, args = {}) {
+// ---- G8 (owner yes 2026-12-14): the server's own code folders are guarded like workflow files ----
+// runner.yml runs runner/run.sh + scripts/*.sh of the server repository with every secret; the Worker deploys from
+// worker/. In the repositories of the code guard these top-level folders follow the workflow rule (admin page ->
+// workflows), and the admin page's one-click "Lock code" refuses them and workflow files for EVERY connection.
+// Spec "owner/repo:dir,dir;..." | "off"; stored in the profiles store (code_guard: {spec, lock}), else env CODE_GUARD,
+// else <GH_REPO>:runner,scripts,worker. The runner gets it per call (x-mcp-code-guard) and checks its own tools.
+export const DEFAULT_CODE_DIRS = ["runner", "scripts", "worker"];
+const CG_REPO_RE = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+const CG_DIR_RE = /^[A-Za-z0-9._-]{1,100}$/;
+// Strict (admin save): canonical spec, or undefined when any entry is bad.
+export function normCodeGuardSpec(v) {
+  const t = String(v ?? "").trim();
+  if (!t || /^(off|none|-)$/i.test(t)) return "off";
+  const parts = t.split(/[;\n]+/).map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 50) return undefined;
+  const out = [];
+  for (const part of parts) {
+    const i = part.indexOf(":");
+    const repo = (i < 0 ? part : part.slice(0, i)).trim();
+    if (!CG_REPO_RE.test(repo) || repo.includes("..")) return undefined;
+    const dirs = (i < 0 ? DEFAULT_CODE_DIRS.join(",") : part.slice(i + 1)).split(",").map((d) => d.trim().replace(/\/+$/, "")).filter(Boolean);
+    if (!dirs.length || dirs.length > 50 || dirs.some((d) => !CG_DIR_RE.test(d) || d === "." || d === "..")) return undefined;
+    out.push(`${repo}:${dirs.join(",")}`);
+  }
+  return out.join(";");
+}
+// Lenient (runtime): Map("owner/repo" lower -> Set(dirs lower)); bad entries dropped.
+export function parseCodeGuard(spec) {
+  const out = new Map();
+  const t = String(spec ?? "").trim();
+  if (!t || /^(off|none|-)$/i.test(t)) return out;
+  for (const part of t.split(/[;\n]+/).slice(0, 50)) {
+    const i = part.indexOf(":");
+    const repo = (i < 0 ? part : part.slice(0, i)).trim().toLowerCase();
+    if (!CG_REPO_RE.test(repo)) continue;
+    const dirs = (i < 0 ? DEFAULT_CODE_DIRS.join(",") : part.slice(i + 1)).split(",").map((d) => d.trim().replace(/\/+$/, "").toLowerCase())
+      .filter((d) => CG_DIR_RE.test(d) && d !== "." && d !== "..").slice(0, 50);
+    if (dirs.length) out.set(repo, new Set([...(out.get(repo) || []), ...dirs]));
+  }
+  return out;
+}
+export function defaultCodeGuardSpec(env) {
+  if (env && typeof env.CODE_GUARD === "string" && env.CODE_GUARD.trim()) return env.CODE_GUARD.trim();
+  return env && typeof env.GH_REPO === "string" && CG_REPO_RE.test(env.GH_REPO) ? `${env.GH_REPO}:${DEFAULT_CODE_DIRS.join(",")}` : "off";
+}
+// {spec, lock} in force: the admin page's setting wins over the deploy-time default.
+export function codeGuardOf(data, env) {
+  const g = data && data.code_guard && typeof data.code_guard === "object" ? data.code_guard : {};
+  return { spec: typeof g.spec === "string" ? g.spec : defaultCodeGuardSpec(env), lock: g.lock === true, since: g.since || null, custom: typeof g.spec === "string" };
+}
+function guardedCodeHits(tool, args, guard, paths) {
+  if (!(guard instanceof Map) || !guard.size) return [];
+  const repos = reposOf(tool, args).map((r) => r.toLowerCase()).filter((r) => guard.has(r));
+  if (tool === "download_folder" && args.save_to && typeof args.save_to === "object") {
+    const r = `${args.save_to.owner || ""}/${args.save_to.repo || ""}`.toLowerCase();
+    if (guard.has(r)) repos.push(r);
+  }
+  if (!repos.length) return [];
+  return paths.filter((x) => x.includes("/") && repos.some((r) => guard.get(r).has(x.split("/")[0].toLowerCase())));
+}
+
+export function workflowPathsOf(tool, args = {}, guard = null) {
   let paths;
   if (tool === "github_api") {
     const c = parseApiCall(args);
@@ -528,7 +589,8 @@ export function workflowPathsOf(tool, args = {}) {
   } else if (tool === "download_folder") {
     paths = pathsOf({ path: args.save_to && args.save_to.path });
   } else paths = pathsOf(args);
-  return paths.filter((x) => WORKFLOW_DIR_RE.test(x));
+  const code = guardedCodeHits(tool, args, guard, paths); // G8
+  return paths.filter((x) => WORKFLOW_DIR_RE.test(x) || code.includes(x));
 }
 // May this connection write workflow files in every repository this call touches?
 export function workflowsAllowedFor(profile, tool, args = {}) {
@@ -567,7 +629,7 @@ export function filterTools(profile, tools, now = Date.now()) {
 }
 
 // Decide one tools/call. Returns { ok:true, effect } or { ok:false, code, reason } — reason names the setting to change.
-export function checkCall(profile, tool, args = {}, now = Date.now()) {
+export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {}) {
   const p = profile;
   const no = (code, reason) => ({ ok: false, code, reason });
   if (!p.enabled) return no("connection_disabled", "This connection is switched off. An admin can switch it on (admin page → connection → enabled).");
@@ -642,12 +704,14 @@ export function checkCall(profile, tool, args = {}, now = Date.now()) {
   const preview = DRY_RUN_TOOLS.has(tool) && args.dry_run === true;
   const workflows = (effect !== "read" || preview) && workflowsAllowedFor(p, tool, args);
   if (effect !== "read" && !workflows) {
-    const wf = workflowPathsOf(tool, args)[0];
+    const wf = workflowPathsOf(tool, args, opts.codeGuard)[0];
     if (wf) {
       const l = workflowLists(p.workflow_writes);
       const what = !Array.isArray(p.workflow_writes) ? "off"
         : [l.include.length ? `only in ${l.include.join(", ")}` : "every repository", l.exclude.length ? `except ${l.exclude.join(", ")}` : ""].filter(Boolean).join(" ");
-      return no("workflow_not_allowed", `Writing "${wf}" is refused: workflow files are off limits for this connection (workflow writes: ${what}). An admin can allow it (admin page → workflows: on, or a list of owner/repo).`);
+      if (opts.codeLocked) return no("code_locked", `Writing "${wf}" is refused: workflow files and guarded server code are LOCKED for every connection (admin page → Status → Unlock code).`);
+      const code = !WORKFLOW_DIR_RE.test(wf) ? " It is server code, guarded like workflow files (admin page → code guard)." : "";
+      return no("workflow_not_allowed", `Writing "${wf}" is refused: workflow files are off limits for this connection (workflow writes: ${what}).${code} An admin can allow it (admin page → workflows: on, or a list of owner/repo).`);
     }
   }
   return { ok: true, effect, workflows };
