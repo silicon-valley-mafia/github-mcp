@@ -23,6 +23,10 @@ const DEFAULT_INLINE = 30000;
 const MAX_INLINE = 200000;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const CACHE_MAX = 3;
+// Agent review G20 (2026-12-13): cached results used to keep views into the whole unpacked archive (up to 1 GiB each,
+// 3 entries) and expired entries stayed until looked up again. Now each file is copied out of the archive (the archive
+// can be freed), expired entries are dropped on every call, and all cached file bytes together stay under this cap.
+export const CACHE_MAX_BYTES = 256 * 1048576;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
 const LFS_HEAD = "version https://git-lfs.github.com/spec/v1";
@@ -222,7 +226,16 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     return c.data.sha;
   }
 
+  function remember(key, result) {
+    const t = now();
+    for (const [k, v] of cache) if (t - v.at >= CACHE_TTL_MS) cache.delete(k);
+    if ((result.total || 0) > CACHE_MAX_BYTES) return; // too big to keep: the next slice reads it again
+    cache.set(key, { at: t, result });
+    const bytes = () => [...cache.values()].reduce((n, v) => n + (v.result.total || 0), 0);
+    while (cache.size > CACHE_MAX || (cache.size > 1 && bytes() > CACHE_MAX_BYTES)) cache.delete(cache.keys().next().value);
+  }
   async function collect(a, commit, folder) {
+    for (const [k, v] of cache) if (now() - v.at >= CACHE_TTL_MS) cache.delete(k); // G20
     const key = JSON.stringify([a.owner.toLowerCase(), a.repo.toLowerCase(), commit, folder, a.include || null, a.exclude || null]);
     const hit = cache.get(key);
     if (hit && now() - hit.at < CACHE_TTL_MS) { stats.cache_hits++; return hit.result; }
@@ -231,8 +244,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const info = await repoInfo(gh, a.owner, a.repo);
     if (folder && info.bytes > BIG_REPO_BYTES) {
       const result = await collectByTree(a, commit, folder, inc, exc, info);
-      cache.set(key, { at: now(), result });
-      while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+      remember(key, result);
       return result;
     }
     if (info.bytes > LIMITS.tarball) {
@@ -267,7 +279,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
       const exec = e.type === "file" && (e.mode & 0o111) !== 0;
       files.push({
         path: rel, type: e.type, bytes: e.data.length, mode: e.type === "symlink" ? "120000" : exec ? "100755" : "100644",
-        git_blob_sha: gitBlobSha(e.data), data: e.data,
+        git_blob_sha: gitBlobSha(e.data), data: Buffer.from(e.data), // G20: a copy, not a view into the whole archive
         lfs_pointer: e.type === "file" && e.data.length < 300 && e.data.subarray(0, LFS_HEAD.length).toString("utf8") === LFS_HEAD,
       });
     }
@@ -275,8 +287,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     if (!sawFolder) throw new Error(`folder ${folder} not found at ${commit}`);
     files.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
     const result = { files, total, seen };
-    cache.set(key, { at: now(), result });
-    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+    remember(key, result);
     return result;
   }
 

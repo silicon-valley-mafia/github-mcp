@@ -11,7 +11,8 @@
 // KV "profiles_backups": { saves: [{ name, at, connections }], versions: [{ sha, at, message }], catalog_at,
 //   pending: { op, arg, at }, last: { op, arg, ok, at, detail } }.
 import { loadProfiles, saveProfiles, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
-import { pushHistory, PRESETS_MAX } from "./admin-status.js";
+import { pushHistory, PRESETS_MAX, wideningChanges } from "./admin-status.js";
+import { TIERS } from "./profiles.js";
 import { loadExtra, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { CONNECT_KV } from "./connect.js";
 
@@ -131,10 +132,23 @@ export async function restoreState(env, b, deps) {
     else {
       const ids = Object.keys(pr.connections).filter((id) => /^[a-f0-9]{16}$/.test(id));
       const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadProfiles(env);
+      // Agent review G15 (2026-12-13): a restore during an emergency stop switched the restored connections back on.
+      // Now they stay off while the stop is active (and are added to its list, so "resume" switches them on), and every
+      // connection the restore WIDENS (tier up, limits removed, switched on ...) is listed in the answer.
+      const paused = data.paused && Array.isArray(data.paused.ids) ? data.paused : null;
+      const widened = {}, heldOff = [];
       for (const id of ids) {
         const before = profileFor(data, id, env);
         const was = !!data.connections[id];
-        data.connections[id] = normalizeProfile(pr.connections[id] || {}, before.tier);
+        let next = normalizeProfile(pr.connections[id] || {}, before.tier);
+        if (paused && next.enabled) {
+          next = normalizeProfile({ ...next, enabled: false }, next.tier);
+          if (!paused.ids.includes(id)) paused.ids.push(id);
+          heldOff.push(id);
+        }
+        data.connections[id] = next;
+        const w = wideningChanges(before, next, TIERS);
+        if (w.length) widened[id] = w;
         pushHistory(data, id, before, profileFor(data, id, env), { reason: `before restore (${from})`.slice(0, 80), stored: was });
       }
       let presets = null;
@@ -146,7 +160,11 @@ export async function restoreState(env, b, deps) {
       data.restored_at = at;
       await saveProfiles(env, data);
       const kept = Object.keys(data.connections).filter((id) => !ids.includes(id)).length;
-      done.profiles = { connections: ids.length, presets, kept_not_in_backup: kept };
+      done.profiles = { connections: ids.length, presets, kept_not_in_backup: kept,
+        ...(Object.keys(widened).length ? { widened } : {}),
+        ...(heldOff.length ? { held_off_by_emergency_stop: heldOff } : {}) };
+      if (Object.keys(widened).length) problems.push(`profiles: the restore WIDENED ${Object.keys(widened).length} connection(s) - check them on the admin page: ` +
+        Object.entries(widened).map(([id, w]) => `${id} (${w.join("; ")})`).join(", ").slice(0, 600));
     }
   }
 
