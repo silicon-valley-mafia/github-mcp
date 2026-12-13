@@ -136,6 +136,9 @@ export function makeRunCommand({ env = process.env, cwd = process.cwd(), platfor
         } catch { try { p.kill("SIGKILL"); } catch {} }
       };
       const timer = setTimeout(stop, timeoutMs);
+      // bug hunt 2026-12-13: keep UTF-8 characters split across chunks whole (fakes in tests may lack setEncoding)
+      if (p.stdout && p.stdout.setEncoding) p.stdout.setEncoding("utf8");
+      if (p.stderr && p.stderr.setEncoding) p.stderr.setEncoding("utf8");
       p.stdout.on("data", (c) => { if (out.length <= cfg.maxChars) out += c; });
       p.stderr.on("data", (c) => { if (err.length <= cfg.maxChars) err += c; });
       p.on("error", (e) => {

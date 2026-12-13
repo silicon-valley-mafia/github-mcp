@@ -470,3 +470,14 @@ test("#172: session ids carry the runner tag; gone sessions say why; closing a g
   assert.notEqual(s2.session_id.slice(0, 4), tag, "a planned restart is a different runner");
   g.closeAll?.(); r2.closeAll?.();
 });
+
+test("bug hunt 2026-12-13: spawnGit keeps a UTF-8 character split across output chunks", async () => {
+  const { spawnGit } = await import("../git-sessions.mjs");
+  const os = await import("node:os");
+  const js = "const b=Buffer.from('\\u20ac');for(const s of [process.stdout,process.stderr])s.write(b.subarray(0,1));" +
+    "setTimeout(()=>{for(const s of [process.stdout,process.stderr])s.write(b.subarray(1))},150)";
+  const r = await spawnGit(["-e", js], { cwd: os.tmpdir(), env: process.env, timeoutMs: 10000, cmd: process.execPath });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "\u20ac");
+  assert.equal(r.stderr, "\u20ac");
+});

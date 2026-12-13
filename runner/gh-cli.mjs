@@ -47,10 +47,32 @@ export function checkFileName(n) {
   return null;
 }
 
-export function spawnGh(args, { cwd, env, timeoutMs, input }) {
+/** Pure: names that can't all be written (same name twice, or a file where another needs a folder) -> text or null. */
+export function fileNameClash(names) {
+  const seen = new Set();
+  for (const n of names) {
+    const s = String(n || "");
+    if (seen.has(s)) return `file "${s.slice(0, 80)}" is given twice`;
+    seen.add(s);
+  }
+  for (const s of seen) {
+    const parts = s.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      if (seen.has(dir)) return `"${dir.slice(0, 80)}" is both a file and the folder of "${s.slice(0, 80)}"`;
+    }
+  }
+  return null;
+}
+
+// Bug hunt 2026-12-13: output was joined chunk by chunk as raw Buffers, so a UTF-8 character split across two chunks
+// (long non-ASCII release notes / PR bodies) came back as two U+FFFD. setEncoding keeps split characters whole.
+export function spawnGh(args, { cwd, env, timeoutMs, input, cmd = "gh" }) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
-    const p = spawn("gh", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    const p = spawn(cmd, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
     const t = setTimeout(() => { if (!done) { err += `\n[stopped after ${timeoutMs} ms]`; p.kill("SIGKILL"); } }, timeoutMs);
     p.stdout.on("data", (d) => { if (out.length < 4 * MAX_OUT) out += d; });
     p.stderr.on("data", (d) => { if (err.length < 4 * MAX_OUT) err += d; });
@@ -95,6 +117,10 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
     }
     const files = Array.isArray(a.files) ? a.files : [];
     if (files.length > 50) refuse("at most 50 files");
+    // Bug hunt 2026-12-13: the same name twice, or "a" next to "a/b", failed later with a raw EEXIST / ENOTDIR error
+    // naming the runner's temp folder. Refused up front with a clear message instead.
+    const clash = fileNameClash(files.map((f) => f && f.name));
+    if (clash) refuse(clash);
     const bufs = [];
     let total = 0;
     for (const f of files) {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { makeGhCli, spawnGh, checkFileName, GH_RUN_TOOL } from "../gh-cli.mjs";
+import { makeGhCli, spawnGh, checkFileName, fileNameClash, GH_RUN_TOOL } from "../gh-cli.mjs";
 
 const TOKEN = "ghp_testtoken_1234567890";
 function rig(reply = { code: 0, stdout: "ok", stderr: "" }) {
@@ -133,4 +133,25 @@ test("real gh binary runs with the fixed environment", { skip: !hasGh && "gh not
   const r = await spawnGh(["--version"], { cwd: d, env: { PATH: process.env.PATH, HOME: d, GH_CONFIG_DIR: d, GH_NO_UPDATE_NOTIFIER: "1" }, timeoutMs: 20000, input: "" });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /gh version/);
+});
+
+test("bug hunt 2026-12-13: duplicate / file-vs-folder names refused up front, nothing run", async () => {
+  assert.equal(fileNameClash(["a.txt", "b/c.txt"]), null);
+  assert.match(fileNameClash(["a.txt", "a.txt"]), /given twice/);
+  assert.match(fileNameClash(["dist", "dist/app.zip"]), /both a file and the folder/);
+  assert.match(fileNameClash(["x/y/z", "x/y"]), /both a file and the folder/);
+  const { c, calls } = rig();
+  await assert.rejects(run(c, { args: ["release", "create", "v1", "a"], files: [{ name: "a", text: "1" }, { name: "a", text: "2" }] }), /given twice\. Nothing was changed/);
+  await assert.rejects(run(c, { args: ["release", "create", "v1", "d"], files: [{ name: "d", text: "1" }, { name: "d/e", text: "2" }] }), /both a file and the folder/);
+  assert.equal(calls.length, 0);
+});
+
+test("bug hunt 2026-12-13: spawnGh keeps a UTF-8 character that is split across output chunks", async () => {
+  // writes the 3 bytes of the euro sign in two chunks with a pause, on stdout and stderr
+  const js = "const b=Buffer.from('\\u20ac');for(const s of [process.stdout,process.stderr])s.write(b.subarray(0,1));" +
+    "setTimeout(()=>{for(const s of [process.stdout,process.stderr])s.write(b.subarray(1))},150)";
+  const r = await spawnGh(["-e", js], { cwd: os.tmpdir(), env: process.env, timeoutMs: 10000, input: "", cmd: process.execPath });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "\u20ac");
+  assert.equal(r.stderr, "\u20ac");
 });
