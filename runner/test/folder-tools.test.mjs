@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
-import { gitBlobSha } from "../aggregator.mjs";
+import { gitBlobSha, pathKind } from "../aggregator.mjs";
 import { FOLDER_TOOLS, makeFolderTools, untarEntries, globToRe, buildZip, crc32, LIMITS } from "../folder-tools.mjs";
 
 process.env.ALLOWED_OWNERS = "me";
@@ -310,4 +310,28 @@ test("download_folder: a runaway include glob fails fast instead of freezing the
     const r = await tools.download_folder({ owner: "me", repo: "r", path: "docs", include: ["*.md"], format: "files" });
     assert.deepEqual(r.files.map((f) => f.path), ["b.md"], "ordinary globs still work");
   } finally { setRegexBudget(); }
+});
+
+// agent review 2026-12-13: (1) a zero-byte request must not hand back a next_offset that does not move (endless loop);
+// (2) with 1,000+ entries in the folder (GitHub's listing cap) the exact path decides, not a guess of "file".
+test("zip: length 0 / max_inline_bytes 0 never returns a next_offset that does not advance", async () => {
+  const gh = fakeGh(tarball(ENTRIES));
+  const { tools } = makeFolderTools({ gh });
+  for (const extra of [{ length: 0 }, { max_inline_bytes: 0 }]) {
+    const r = await tools.download_folder({ owner: "me", repo: "r", path: "docs", offset: 5, ...extra });
+    assert.ok(r.next_offset === null || r.next_offset > 5, JSON.stringify(extra));
+  }
+});
+
+test("pathKind: listing capped at 1,000 entries -> asks for the exact path (absent and present)", async () => {
+  const many = Array.from({ length: 1000 }, (_, i) => ({ name: `f${i}`, type: "file" }));
+  const gh = async (method, url) => {
+    if (/\/contents\/dl\?/.test(url)) return ok(many);
+    if (/\/contents\/dl\/there\.zip\?/.test(url)) return ok({ type: "file" });
+    if (/\/contents\/dl\/sub\?/.test(url)) return ok([]);
+    return { status: 404, data: {} };
+  };
+  assert.equal(await pathKind(gh, "me", "t", "dl/absent.zip", "main"), "none");
+  assert.equal(await pathKind(gh, "me", "t", "dl/there.zip", "main"), "file");
+  assert.equal(await pathKind(gh, "me", "t", "dl/sub", "main"), "dir");
 });

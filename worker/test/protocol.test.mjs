@@ -87,6 +87,10 @@ test("pickMessage: JSON and SSE (keeps the final reply for this id)", () => {
     'event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{"content":[]}}\n\n';
   assert.deepEqual(pickMessage(sse, "text/event-stream", 7).result, { content: [] });
   assert.equal(pickMessage(sse, "text/event-stream", 8), null);
+  // agent review 2026-12-13: the JSON path checks the request id and envelope too, like SSE
+  assert.equal(pickMessage('{"jsonrpc":"2.0","id":1,"result":{"a":1}}', "application/json", 7), null);
+  assert.equal(pickMessage('{"jsonrpc":"2.0","id":7}', "application/json", 7), null);
+  assert.equal(pickMessage('[1,2]', "application/json", 7), null);
 });
 
 test("discoverResult / modernResult shapes", () => {

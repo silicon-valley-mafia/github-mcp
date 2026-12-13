@@ -407,8 +407,11 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     if (off > 0 && off >= zip.length) out.offset_note = `offset ${off} is past the end of the zip (${zip.length} bytes); nothing returned - start at 0`;
     if (slice.length > maxInline) out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; ask for a smaller length`;
     else out.content_base64 = slice.toString("base64");
-    out.next_offset = !out.content_note && start + slice.length < zip.length ? start + slice.length : null;
-    out.how_to_use = out.next_offset === null
+    // agent review 2026-12-13: length 0 (or max_inline_bytes 0 without length) gave an empty slice with next_offset
+    // unchanged, so a client following next_offset looped forever. A continuation must always move forward.
+    out.next_offset = !out.content_note && slice.length > 0 && start + slice.length < zip.length ? start + slice.length : null;
+    if (!slice.length && start < zip.length) out.how_to_use = `no bytes asked for (length / max_inline_bytes 0); pass a length of at least 1 to read the zip from offset ${start}`;
+    else out.how_to_use = out.next_offset === null
       ? "last slice: base64-decode each slice, join the bytes in offset order, check zip.sha256"
       : `call again with offset ${out.next_offset}, ref ${commit} and expected_sha256 ${res.zipSha}`;
     return out;
