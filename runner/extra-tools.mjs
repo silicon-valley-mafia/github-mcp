@@ -6,7 +6,7 @@
 import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
 import zlib from "node:zlib";
-import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind, regexBudget } from "./text-edits.mjs";
 import { checkRefWorkflows } from "./workflow-guard.mjs";
@@ -416,7 +416,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       }
       const out = {
         blob_sha: sha, size: buf.length, sha256: sha256(buf), matches_sha: gitBlobSha(buf) === sha,
-        mime: a.name_hint ? mimeOf(a.name_hint) : null, is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))),
+        mime: a.name_hint ? mimeOf(a.name_hint) : null, is_text: isUtf8Prefix(buf),
         over_1mib: buf.length > 1048576,
       };
       return sliceOut(buf, a, out, { tool: "read_blob", args: { owner: a.owner, repo: a.repo, blob_sha: sha, ...(a.name_hint ? { name_hint: a.name_hint } : {}) } });
@@ -571,7 +571,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       // listed, so the tool reported done too early). Page until an empty page or total_count; de-duplicate by id.
       const byId = new Map();
       let total = Infinity;
+      let pageCapHit = false;
       for (let page = 1; page <= 60; page++) {
+        if (page === 60) pageCapHit = true;
         const r = await getPage(page);
         const batch = (r.data && r.data.workflow_runs) || [];
         if (r.data && Number.isFinite(Number(r.data.total_count))) total = Number(r.data.total_count);
@@ -579,6 +581,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         if (!batch.length || page * PER >= total) break;
       }
       const runs = [...byId.values()];
+      // low list: more runs than one call lists (60 pages of 50): never report done while some were not even seen
+      const unseen = pageCapHit && Number.isFinite(total) && total > runs.length ? total - runs.length : 0;
       runs.sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)) || y.id - x.id);
       const kept = runs.slice(0, keep);
       const older = runs.slice(keep);
@@ -591,7 +595,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       };
       if (dry) {
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
-        out.done = true;
+        out.done = !unseen;
+        if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }
         return out;
       }
       let used = 0;
@@ -630,7 +635,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       }
       const processed = last === null ? 0 : cand.findIndex((r) => r.id === last) + 1;
       out.remaining = cand.length - processed;
-      out.done = out.remaining === 0;
+      out.done = out.remaining === 0 && !unseen;
+      if (unseen) out.not_listed = unseen;
       if (stopped) out.stopped = stopped;
       if (mode === "logs_artifacts" && !out.done && last !== null) out.below_run_id = last;
       if (!out.done) out.next = mode === "runs" ? "call again with the same arguments" : `call again with below_run_id ${out.below_run_id ?? a.below_run_id}`;
@@ -681,8 +687,9 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         return await (async () => {
           const base = `/repos/${a.owner}/${a.repo}/issues/${n}/dependencies`;
           const list = async (kind) => ((await gh("GET", `${base}/${kind}?per_page=100`)).data || []).map(leanIssue);
-          if (a.action === "list_blocked_by") return { issue: n, blocked_by: await list("blocked_by") };
-          if (a.action === "list_blocking") return { issue: n, blocking: await list("blocking") };
+          const cut = (l) => (l.length >= 100 ? { truncated: true, note: "first 100 only (GitHub page limit)" } : {}); // low list
+          if (a.action === "list_blocked_by") { const l = await list("blocked_by"); return { issue: n, blocked_by: l, ...cut(l) }; }
+          if (a.action === "list_blocking") { const l = await list("blocking"); return { issue: n, blocking: l, ...cut(l) }; }
           if (a.action !== "add_blocked_by" && a.action !== "remove_blocked_by") throw new Error("unknown action");
           const id = await issueId(gh, a.blocking_owner || a.owner, a.blocking_repo || a.repo, a.blocking_issue_number);
           if (a.action === "add_blocked_by") await gh("POST", `${base}/blocked_by`, { issue_id: id });
@@ -831,7 +838,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         return await (async () => {
           const base = `/repos/${a.owner}/${a.repo}/issues/${n}`;
           const list = async () => ((await gh("GET", `${base}/sub_issues?per_page=100`)).data || []).map(leanIssue);
-          if (a.action === "list") return { parent: n, sub_issues: await list() };
+          if (a.action === "list") { const l = await list(); return { parent: n, sub_issues: l, ...(l.length >= 100 ? { truncated: true, note: "first 100 only (GitHub page limit)" } : {}) }; }
           const so = a.sub_owner || a.owner; const sr = a.sub_repo || a.repo;
           const id = await issueId(gh, so, sr, a.sub_issue_number);
           // GitHub sometimes answers 5xx on add/remove (seen right after a remove + re-add, e2e 47471004934), and
