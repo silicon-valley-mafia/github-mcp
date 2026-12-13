@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { ipKey, failCheck, failAdd, failClear, claimCode, rotate, hashValid, AuthGuard, FAIL_MAX, FAIL_MAX_ALL, REFRESH_GRACE_MS } from "../src/auth-guard.js";
+import { ipKey, failCheck, failAdd, failClear, claimCode, rotate, hashValid, revokeKV, AuthGuard, FAIL_MAX, FAIL_MAX_ALL, REFRESH_GRACE_MS } from "../src/auth-guard.js";
 
 const mem = () => { const m = new Map(); return { m, get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); } }; };
 
@@ -77,4 +77,39 @@ test("G11 wiring: admin login + OAuth approval use the per-address guard; the ob
   assert.match(src("wrangler.toml"), /name = "AUTH_GUARD"\nclass_name = "AuthGuard"/);
   assert.match(src("wrangler.toml"), /tag = "v4"\nnew_sqlite_classes = \["AuthGuard"\]/);
   assert.match(src("src/index.js"), /export \{ AuthGuard \} from "\.\/auth-guard\.js"/);
+});
+
+test("G12 revoke after a refresh: the object's newest copy is used, so a KV read that predates the refresh can't keep the sign-in alive", async () => {
+  const kv = new Map();
+  const old = { gid: "g2", client_id: "c", hashes: [{ h: "A", until: 0 }] };
+  kv.set("oauth_grant:g2", JSON.stringify(old));
+  let stale = false; // after the refresh, KV reads return the OLD grant (another location's cache)
+  const env = { STATE: {
+    get: async (k, t) => { const v = stale && k === "oauth_grant:g2" ? JSON.stringify(old) : kv.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; },
+    put: async (k, v) => { kv.set(k, v); },
+    delete: async (k) => { kv.delete(k); },
+  } };
+  const storage = new Map();
+  let chain = Promise.resolve();
+  const state = {
+    storage: { get: async (k) => storage.get(k), put: async (k, v) => { storage.set(k, v); }, delete: async (k) => { storage.delete(k); }, list: async () => storage },
+    blockConcurrencyWhile: (fn) => (chain = chain.then(fn)),
+  };
+  const dobj = new AuthGuard(state, env);
+  const call = async (body) => (await dobj.fetch(new Request("https://x/", { method: "POST", body: JSON.stringify(body) }))).json();
+  assert.equal((await call({ op: "refresh", gid: "g2", client: "c", presented: "A", next: "B", ttl_s: 3600 })).ok, true);
+  stale = true;
+  assert.equal((await revokeKV(env, { gid: "g2", client: "c", hash: "B" })).ok, false, "plain stale KV misses the newest token (the live bug)");
+  assert.equal((await call({ op: "revoke", gid: "g2", client: "c", hash: "X" })).ok, false, "a wrong token revokes nothing");
+  assert.equal((await call({ op: "revoke", gid: "g2", client: "d", hash: "B" })).ok, false, "another client can't revoke");
+  assert.equal((await call({ op: "revoke", gid: "g2", client: "c", hash: "B" })).ok, true, "the object knows token B");
+  assert.equal(kv.has("oauth_grant:g2"), false, "grant removed from KV");
+  assert.equal((await call({ op: "refresh", gid: "g2", client: "c", presented: "B", next: "C", ttl_s: 3600 })).ok, false, "a revoked grant can't be refreshed even while KV still shows it");
+});
+
+test("G12 revoke wiring: /oauth/revoke checks refresh tokens through guard.revoke", () => {
+  const src = fs.readFileSync(new URL("../src/oauth.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function revoke("), src.indexOf("// ---------- connection rows"));
+  assert.match(body, /guard\.revoke\(env,/);
+  assert.doesNotMatch(body, /hashValid\(g,/);
 });

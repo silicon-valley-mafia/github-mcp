@@ -16,7 +16,7 @@
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
-import { guard, clientIp, hashValid } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp } from "./auth-guard.js"; // G9-G12 step 1
 import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
@@ -458,8 +458,9 @@ async function revoke(request, env) {
   let gid = null;
   const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
   if (m) {
-    const g = await env.STATE.get(`oauth_grant:${m[1]}`, "json");
-    if (g && g.client_id === a.client.id.slice(0, 600) && hashValid(g, await sha256hex(t))) gid = m[1];
+    // checked in the AuthGuard object: it holds the newest grant (KV here may predate the last refresh)
+    const r = await guard.revoke(env, { gid: m[1], client: a.client.id.slice(0, 600), hash: await sha256hex(t) });
+    if (r && r.ok) gid = m[1];
   } else if (t.startsWith("gma.")) {
     const v = await verify(env, "gma", t);
     const g = v ? await env.STATE.get(`oauth_grant:${v.g}`, "json") : null;
