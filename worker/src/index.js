@@ -72,6 +72,11 @@ export async function safeEqual(a, b) {
   return d === 0;
 }
 
+// G7 / G31 (agent review 2026-12-13): a connection that is switched off (also by the emergency stop) or expired.
+export function connectionOff(profile, now = Date.now()) {
+  if (!profile) return false;
+  return !profile.enabled || !!(profile.expires_at && !(Date.parse(profile.expires_at) > now));
+}
 // MCP_KEY may hold several client keys separated by commas / whitespace (one per agent or platform).
 export async function clientKeyOk(request, env) {
   return (await clientKeyMatch(request, env)) !== null;
@@ -355,6 +360,12 @@ export async function wakePlan(env, repo, wf, role, now = Date.now()) {
       return { wait: true, why: `run ${q.id} is ${q.status} (waiting for a GitHub machine)`, run_id: q.id };
     }
   }
+  // Agent review G7 (2026-12-13): /wake and tools/list (no cached tool list) call wake() without first asking whether
+  // a runner answers, and a REGISTERED run is never "young" - so a healthy runner was force-cancelled (in-flight writes
+  // died). Before cancelling anything: if this role's registered runner answers /status, nothing is stuck.
+  let reg = null;
+  try { reg = await getRunner(env, true, role); } catch {}
+  if (reg && (await runnerAlive(env, reg))) return { wait: true, why: "the registered runner answers; nothing to replace", run_id: reg.run_id || null };
   // Every live run left is stuck (older than stuckMs, no runner answering). Free them; start on a slot without one.
   const stuck = [...slots[""].live, ...slots.h.live];
   const cancelled = [];
@@ -670,7 +681,7 @@ async function handleMcp(request, env, ctx) {
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    if (!cached) ctx.waitUntil(wake(env).catch(() => {}));
+    if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
     const visible = conn ? filterTools(conn.profile, tools) : tools;
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
@@ -967,6 +978,10 @@ async function handleFilesRoute(request, env, path) {
   const up = m[1] === "u";
   if (request.method !== (up ? "PUT" : "GET")) return new Response("Method Not Allowed", { status: 405, headers: { allow: up ? "PUT" : "GET" } });
   const principal = await keyId(clientKey);
+  // Agent review G31 (2026-12-13): a link issued before an emergency stop / switch-off / expiry kept working for its
+  // 15 minutes. The connection's CURRENT state decides (OAuth sign-ins included: connectionProfile covers both).
+  const fc = await connectionProfile(env, clientKey);
+  if (fc && connectionOff(fc.profile)) return json({ error: "this connection is switched off or expired; the link no longer works" }, 403);
   const runner = await getRunner(env, false, roleFor(env, up ? "write_binary" : "read_file_any_size"));
   if (!runner || !Array.isArray(runner.caps) || !runner.caps.includes("files")) {
     return json({ error: "the runner is starting or changing; try again in a minute" }, 503, { "retry-after": "30" });
@@ -1224,7 +1239,11 @@ export default {
         return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       if (path === "/wake" && request.method === "POST") {
-        if (!(await clientKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        const wk = await clientKeyMatch(request, env);
+        if (wk === null) return json({ error: "unauthorized" }, 401);
+        // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
+        const wc = await connectionProfile(env, wk);
+        if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, version: VERSION });

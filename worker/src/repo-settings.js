@@ -7,12 +7,12 @@
 // where one is and can delete it in the same save (its value is never shown or needed).
 export const REPO_SETTINGS = {
   AUDIT_LOG_REPO: {
-    label: "Audit log", rollover: "AUDIT_LOG_REPOS_OLD",
+    label: "Audit log", rollover: "AUDIT_LOG_REPOS_OLD", private: true,
     help: "Private repository for the audit log and the daily usage rollups. Switching keeps the old one readable for the Usage page (it is added to AUDIT_LOG_REPOS_OLD). Without CONFIG_REPO the admin passcode file lives here too.",
   },
-  LOG_KEEP_REPO: { label: "Runner job logs", off: true, help: "Copies of finished runner job logs and the live log tail (runner-logs/<yyyy-mm>/). off = no copies." },
+  LOG_KEEP_REPO: { label: "Runner job logs", off: true, private: true, help: "Copies of finished runner job logs and the live log tail (runner-logs/<yyyy-mm>/). off = no copies." },
   FETCH_URL_REPO: { label: "fetch_url default", help: "Where fetch_url saves a download when the call names no repository (downloads/<date>/)." },
-  HOUSEKEEPING_BACKUP_REPO: { label: "Housekeeping backups", help: "Records of workflow runs before housekeeping deletes them (empty = LOG_KEEP_REPO)." },
+  HOUSEKEEPING_BACKUP_REPO: { label: "Housekeeping backups", private: true, help: "Records of workflow runs before housekeeping deletes them (empty = LOG_KEEP_REPO)." },
   AUDIT_LOG_REPOS_OLD: { label: "Old audit logs", list: true, help: "Older audit log repositories, newest first, max 5: only read (Usage page). Filled by an audit log switch." },
 };
 export const REPO_SETTING_NAMES = Object.keys(REPO_SETTINGS);
