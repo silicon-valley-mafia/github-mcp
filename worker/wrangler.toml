@@ -42,6 +42,16 @@ class_name = "TaskStore"
 tag = "v3"
 new_sqlite_classes = ["TaskStore"]
 
+# G9-G12 step 1 (src/auth-guard.js): login lockouts per address, single-use OAuth codes, serialized refresh rotation.
+# One object ("auth"); a new class needs a new migration tag.
+[[durable_objects.bindings]]
+name = "AUTH_GUARD"
+class_name = "AuthGuard"
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["AuthGuard"]
+
 # Every 5 minutes: if the admin page's auto-off timer ran out, turn the page off and start "admin page - DISABLE"
 # (deletes the passcode file). Does nothing (no GitHub call) otherwise. Cron triggers are on the Workers free plan.
 [triggers]

@@ -1,0 +1,80 @@
+// G9-G12 step 1 (owner yes 2026-12-14): AuthGuard pure logic + the Durable Object's serialization.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { ipKey, failCheck, failAdd, failClear, claimCode, rotate, hashValid, AuthGuard, FAIL_MAX, FAIL_MAX_ALL, REFRESH_GRACE_MS } from "../src/auth-guard.js";
+
+const mem = () => { const m = new Map(); return { m, get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); } }; };
+
+test("G11 lockout: per address (IPv6 per /64); a stranger can't lock the owner out; the all-addresses limit still stops a wide attack", async () => {
+  assert.equal(ipKey("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+  assert.equal(ipKey("2001:db8:1:2:bbbb:cccc:dddd:eeee"), "2001:db8:1:2::/64");
+  assert.equal(ipKey("2001:db8::1"), "2001:db8:0:0::/64");
+  assert.equal(ipKey("203.0.113.9"), "203.0.113.9");
+  const s = mem(), t = 1e12;
+  for (let i = 0; i < FAIL_MAX; i++) await failAdd(s, "admin", "198.51.100.7", t);
+  assert.equal((await failCheck(s, "admin", "198.51.100.7", t)).locked, true, "the attacker is locked");
+  assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).locked, false, "the owner is not");
+  assert.equal((await failCheck(s, "oauth", "198.51.100.7", t)).locked, false, "kinds are separate");
+  assert.equal((await failCheck(s, "admin", "198.51.100.7", t + 15 * 60000 + 1)).locked, false, "window ends");
+  for (let i = 0; i < FAIL_MAX_ALL; i++) await failAdd(s, "admin", "10.0.0." + (i % 250), t);
+  assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).all, true);
+  await failClear(s, "admin", "203.0.113.9");
+  assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).locked, false, "the owner's right password clears the wide count");
+});
+
+test("G10: an authorization code is claimed once", async () => {
+  const s = mem();
+  assert.equal(await claimCode(s, "g1", Date.now() + 60000), true);
+  assert.equal(await claimCode(s, "g1", Date.now() + 60000), false);
+});
+
+test("G12 rotate: concurrent answers both valid, grace for the used token, retired reuse detected, old grants read", () => {
+  const now = 1e12;
+  const g = { refresh_hash: "A" };
+  assert.deepEqual(rotate(g, "A", "B", now), { ok: true });
+  assert.deepEqual(rotate(g, "A", "C", now + 1000), { ok: true }, "a retry with A within the grace period");
+  assert.ok(hashValid(g, "B", now + 10 * REFRESH_GRACE_MS) && hashValid(g, "C", now + 10 * REFRESH_GRACE_MS), "B and C stay valid");
+  assert.equal(hashValid(g, "A", now + REFRESH_GRACE_MS + 1), false, "A only during its grace");
+  assert.deepEqual(rotate(g, "A", "D", now + REFRESH_GRACE_MS + 5), { reuse: true }, "A after its grace = reuse");
+  assert.deepEqual(rotate(g, "zzz", "D", now), { ok: false });
+  const old = { refresh_hash: "N", prev_hash: "P", prev_until: now - 1 };
+  assert.deepEqual(rotate(old, "P", "Q", now), { reuse: true }, "pre-G12 grant: expired prev = retired");
+  const old2 = { refresh_hash: "N", prev_hash: "P", prev_until: now + 1000 };
+  assert.deepEqual(rotate(old2, "P", "Q", now), { ok: true });
+  assert.ok(hashValid(old2, "N", now) && hashValid(old2, "Q", now));
+});
+
+test("G12 AuthGuard object: refreshes run one at a time (blockConcurrencyWhile) and no rotation is lost", async () => {
+  const kv = new Map();
+  kv.set("oauth_grant:g1", JSON.stringify({ gid: "g1", client_id: "c", hashes: [{ h: "A", until: 0 }] }));
+  const env = { STATE: {
+    get: async (k, t) => { await new Promise((r) => setTimeout(r, 5)); const v = kv.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; },
+    put: async (k, v) => { await new Promise((r) => setTimeout(r, 5)); kv.set(k, v); },
+    delete: async (k) => { kv.delete(k); },
+  } };
+  let chain = Promise.resolve();
+  const storage = new Map();
+  const state = {
+    storage: { get: async (k) => storage.get(k), put: async (k, v) => { storage.set(k, v); }, delete: async (k) => { storage.delete(k); }, list: async () => storage },
+    blockConcurrencyWhile: (fn) => (chain = chain.then(fn)),
+  };
+  const dobj = new AuthGuard(state, env);
+  const req = (next) => new Request("https://x/", { method: "POST", body: JSON.stringify({ op: "refresh", gid: "g1", client: "c", presented: "A", next, ttl_s: 0 }) });
+  const [r1, r2] = await Promise.all([dobj.fetch(req("B")), dobj.fetch(req("C"))]);
+  assert.equal((await r1.json()).ok, true);
+  assert.equal((await r2.json()).ok, true);
+  const g = JSON.parse(kv.get("oauth_grant:g1"));
+  assert.ok(hashValid(g, "B") && hashValid(g, "C"), "both answers valid: nothing lost");
+});
+
+test("G11 wiring: admin login + OAuth approval use the per-address guard; the object is bound and exported", () => {
+  const src = (f) => fs.readFileSync(new URL("../" + f, import.meta.url), "utf8");
+  assert.match(src("src/admin.js"), /guard\.check\(env, "admin", ip\)/);
+  assert.match(src("src/admin.js"), /guard\.fail\(env, "admin", ip\)/);
+  assert.doesNotMatch(src("src/admin.js"), /STATE\.put\("admin_fail"/);
+  assert.match(src("src/oauth.js"), /guard\.check\(env, "oauth", ip\)/);
+  assert.match(src("wrangler.toml"), /name = "AUTH_GUARD"\nclass_name = "AuthGuard"/);
+  assert.match(src("wrangler.toml"), /tag = "v4"\nnew_sqlite_classes = \["AuthGuard"\]/);
+  assert.match(src("src/index.js"), /export \{ AuthGuard \} from "\.\/auth-guard\.js"/);
+});

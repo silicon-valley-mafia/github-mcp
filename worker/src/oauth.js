@@ -16,6 +16,7 @@
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
+import { guard, clientIp, hashValid } from "./auth-guard.js"; // G9-G12 step 1
 import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
@@ -304,19 +305,20 @@ async function authorizePost(request, env) {
   if (!env.ADMIN_MASTER_PASSWORD) {
     return htmlPage("Cannot connect", `<p class="err">Approving needs the owner's master password, and the secret ADMIN_MASTER_PASSWORD is not set (docs/OWNER-SETUP.md).</p>`, 503);
   }
-  const fail = (await env.STATE.get("oauth_fail", "json")) || { n: 0, since: Date.now() };
-  if (Date.now() - fail.since > FAIL_WINDOW_MS) { fail.n = 0; fail.since = Date.now(); }
-  if (fail.n >= FAIL_MAX) {
-    return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.ceil((fail.since + FAIL_WINDOW_MS - Date.now()) / 60000)} minutes.</p>`, 429);
+  // G11: lockout per address (+ a high all-addresses limit) in the AuthGuard object - a stranger's wrong passwords
+  // no longer lock the owner out
+  const ip = clientIp(request);
+  const lock = await guard.check(env, "oauth", ip);
+  if (lock.locked) {
+    return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.max(1, Math.ceil(lock.retry_ms / 60000))} minutes.</p>`, 429);
   }
   const pw = String(f.password || "");
   const ok = !!pw && hex(await crypto.subtle.digest("SHA-256", enc.encode(pw))) === hex(await crypto.subtle.digest("SHA-256", enc.encode(String(env.ADMIN_MASTER_PASSWORD))));
   if (!ok) {
-    fail.n += 1;
-    await env.STATE.put("oauth_fail", JSON.stringify(fail), { expirationTtl: 3600 });
-    return consentPage(q, f.req, o, `Wrong password (${FAIL_MAX - fail.n} tries left before a 15-minute lock).`);
+    const r = await guard.fail(env, "oauth", ip);
+    return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
   }
-  if (fail.n) await env.STATE.delete("oauth_fail"); // a right password clears earlier misses (as the admin login does)
+  if (lock.left < FAIL_MAX) await guard.clear(env, "oauth", ip); // a right password clears earlier misses
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   return redirectWith(q.ru, { code, state: q.st, iss: o });
 }
@@ -380,9 +382,8 @@ export async function idleInfo(env, data, conn) {
 
 async function issueTokens(env, o, grant, data = null) {
   const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
-  grant.prev_hash = grant.refresh_hash || null;
-  grant.prev_until = grant.refresh_hash ? Date.now() + REFRESH_GRACE_MS : 0;
   grant.refresh_hash = await sha256hex(refresh);
+  grant.hashes = [{ h: grant.refresh_hash, until: 0 }]; // G12: valid refresh hashes (auth-guard.js rotate)
   grant.last_used = new Date().toISOString();
   let days = OAUTH_IDLE_DAYS_DEFAULT;
   try { days = idleDaysOf(data || (await loadProfiles(env)), grant.conn, env); } catch {} // profiles unreadable: keep the default
@@ -409,6 +410,8 @@ async function token(request, env) {
       return oauthError("invalid_grant", "code_verifier does not match the code_challenge (PKCE)");
     }
     if (await env.STATE.get(`oauth_grant:${k.g}`)) return oauthError("invalid_grant", "code was already used");
+    // G10: two exchanges of the same code at once both passed the check above; the AuthGuard claim is atomic
+    if (!(await guard.claim(env, k.g, k.exp))) return oauthError("invalid_grant", "code was already used");
     const conn = await keyId(`oauth:${k.g}`);
     // Label the new connection on the admin page; its permissions = the default tier (read-only unless changed).
     const data = await loadProfiles(env);
@@ -427,10 +430,21 @@ async function token(request, env) {
     const grant = m ? await env.STATE.get(`oauth_grant:${m[1]}`, "json") : null;
     if (!grant || grant.client_id !== client.id.slice(0, 600)) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
     const h = await sha256hex(f.refresh_token);
-    if (!(h === grant.refresh_hash || (h === grant.prev_hash && Date.now() < grant.prev_until))) {
-      return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    // G12: the rotation runs serialized in the AuthGuard object (two refreshes at once no longer sign the app out);
+    // a refresh token that was already retired is a stolen copy -> the whole sign-in ends (reuse detection)
+    let days = OAUTH_IDLE_DAYS_DEFAULT;
+    try { days = idleDaysOf(await loadProfiles(env), grant.conn, env); } catch {}
+    const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
+    const r = await guard.refresh(env, { gid: m[1], client: client.id.slice(0, 600), presented: h, next: await sha256hex(refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
+    if (r.reuse) {
+      grantSeen.set(m[1], { ok: false, at: Date.now() });
+      try { await forgetSignIn(env, await keyId(`oauth:${m[1]}`)); } catch {}
+      return oauthError("invalid_grant", "refresh_token was already used; this sign-in has ended - connect again");
     }
-    return issueTokens(env, o, grant);
+    if (!r.ok) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    grantSeen.set(m[1], { ok: true, at: Date.now() });
+    const access = await sign(env, "gma", { g: m[1], aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
+    return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
   }
   return oauthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
 }
@@ -445,7 +459,7 @@ async function revoke(request, env) {
   const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
   if (m) {
     const g = await env.STATE.get(`oauth_grant:${m[1]}`, "json");
-    if (g && g.client_id === a.client.id.slice(0, 600) && (await sha256hex(t)) === g.refresh_hash) gid = m[1];
+    if (g && g.client_id === a.client.id.slice(0, 600) && hashValid(g, await sha256hex(t))) gid = m[1];
   } else if (t.startsWith("gma.")) {
     const v = await verify(env, "gma", t);
     const g = v ? await env.STATE.get(`oauth_grant:${v.g}`, "json") : null;

@@ -1,0 +1,167 @@
+// G9-G12 step 1 (agent review 2026-12-13, owner yes 2026-12-14): sign-in guards that must not lose a write.
+// Before: login lockout counters and OAuth grants were KV read-modify-write, so
+//  - 5 wrong logins from ANYONE locked the owner out for 15 minutes (one global counter);
+//  - one authorization code could be exchanged twice when both requests ran at once;
+//  - two refreshes at once could each rotate the token and the app kept the one that lost -> signed out.
+// Now one Durable Object ("AuthGuard", single instance) serializes all of it:
+//  - lockout per IP (IPv6 per /64): FAIL_MAX per window; plus a much higher limit for all addresses together;
+//  - authorization codes are claimed once (atomic in DO storage);
+//  - refresh rotation runs inside blockConcurrencyWhile, with a small set of valid refresh hashes (a retry that
+//    lost the race keeps working) and reuse detection: a refresh token that was retired is used again -> the whole
+//    sign-in ends (RFC 9700 2.2.2).
+// Without the AUTH_GUARD binding (local mode, old deploys) the same logic runs on KV as before (not serialized).
+
+export const FAIL_WINDOW_MS = 15 * 60000;
+export const FAIL_MAX = 5; // per address
+export const FAIL_MAX_ALL = 50; // all addresses together (a wide attack still stops, but needs 10x more tries)
+export const REFRESH_GRACE_MS = 2 * 60000;
+const MAX_VALID = 6;
+const MAX_RETIRED = 12;
+
+// IPv4 as is; IPv6 by its /64 (one home / phone usually gets a whole /64).
+export function ipKey(ip) {
+  const s = String(ip || "").trim().toLowerCase();
+  if (!s) return "unknown";
+  if (!s.includes(":")) return s.slice(0, 45);
+  const parts = s.split("::");
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length > 1 && parts[1] ? parts[1].split(":") : [];
+  const full = parts.length > 1 ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill("0"), ...tail] : head;
+  return full.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
+// ---- lockout (pure, on a tiny async store {get, put, delete}) ----
+async function counter(store, key, now) {
+  const c = (await store.get(key)) || { n: 0, since: now };
+  if (now - c.since > FAIL_WINDOW_MS) return { n: 0, since: now };
+  return c;
+}
+export async function failCheck(store, kind, ip, now = Date.now()) {
+  const a = await counter(store, `fail:${kind}:ip:${ipKey(ip)}`, now);
+  const all = await counter(store, `fail:${kind}:all`, now);
+  if (a.n >= FAIL_MAX) return { locked: true, retry_ms: a.since + FAIL_WINDOW_MS - now, left: 0 };
+  if (all.n >= FAIL_MAX_ALL) return { locked: true, retry_ms: all.since + FAIL_WINDOW_MS - now, left: 0, all: true };
+  return { locked: false, left: FAIL_MAX - a.n };
+}
+export async function failAdd(store, kind, ip, now = Date.now()) {
+  const k = `fail:${kind}:ip:${ipKey(ip)}`, ka = `fail:${kind}:all`;
+  const a = await counter(store, k, now), all = await counter(store, ka, now);
+  a.n += 1; all.n += 1;
+  await store.put(k, a); await store.put(ka, all);
+  return { left: Math.max(0, FAIL_MAX - a.n) };
+}
+// A right password: this address's misses are forgiven; the all-addresses count too (the owner is in).
+export async function failClear(store, kind, ip) {
+  await store.delete(`fail:${kind}:ip:${ipKey(ip)}`);
+  await store.delete(`fail:${kind}:all`);
+}
+
+// ---- single-use authorization codes ----
+export async function claimCode(store, g, exp, now = Date.now()) {
+  const k = `code:${g}`;
+  if (await store.get(k)) return false;
+  await store.put(k, { exp: Math.max(exp || 0, now + 60000) });
+  return true;
+}
+
+// ---- refresh rotation (pure; mutates grant) ----
+// grant.hashes = [{h, until}] (until 0 = valid while the sign-in lives), grant.retired = [h]. Old grants with
+// refresh_hash / prev_hash / prev_until are read too.
+export function rotate(grant, presented, next, now = Date.now()) {
+  let hs = Array.isArray(grant.hashes) ? grant.hashes.slice() : [];
+  if (!hs.length && grant.refresh_hash) {
+    hs.push({ h: grant.refresh_hash, until: 0 });
+    if (grant.prev_hash && grant.prev_until > now) hs.push({ h: grant.prev_hash, until: grant.prev_until });
+  }
+  let retired = Array.isArray(grant.retired) ? grant.retired.slice() : [];
+  if (grant.prev_hash && !(grant.prev_until > now) && !retired.includes(grant.prev_hash)) retired.push(grant.prev_hash);
+  for (const e of hs) if (e.until && e.until < now) retired.push(e.h);
+  hs = hs.filter((e) => !(e.until && e.until < now));
+  const done = () => { grant.hashes = hs; grant.retired = retired.slice(-MAX_RETIRED); grant.refresh_hash = next; delete grant.prev_hash; delete grant.prev_until; };
+  const e = hs.find((x) => x.h === presented);
+  if (!e) return retired.includes(presented) ? { reuse: true } : { ok: false };
+  if (e.until === 0) {
+    // the token in use: it and any other current one get the grace period, the new one becomes current
+    for (const x of hs) if (x.until === 0) x.until = now + REFRESH_GRACE_MS;
+  }
+  // else: a retry with a token still in its grace period - the current one(s) stay valid (the race loser keeps working)
+  hs.push({ h: next, until: 0 });
+  while (hs.length > MAX_VALID) retired.push(hs.shift().h);
+  done();
+  return { ok: true };
+}
+export function hashValid(grant, h, now = Date.now()) {
+  if (Array.isArray(grant.hashes) && grant.hashes.length) return grant.hashes.some((e) => e.h === h && (e.until === 0 || e.until >= now));
+  return h === grant.refresh_hash || (h === grant.prev_hash && now < grant.prev_until);
+}
+
+// ---- the Durable Object ----
+const memStore = (storage) => ({ get: (k) => storage.get(k), put: (k, v) => storage.put(k, v), delete: (k) => storage.delete(k) });
+export class AuthGuard {
+  constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); }
+  async fetch(request) {
+    let b = {};
+    try { b = await request.json(); } catch {}
+    const now = Date.now();
+    const kind = b.kind === "admin" ? "admin" : "oauth";
+    if (b.op === "fail_check") return Response.json(await failCheck(this.store, kind, b.ip, now));
+    if (b.op === "fail_add") return Response.json(await failAdd(this.store, kind, b.ip, now));
+    if (b.op === "fail_clear") { await failClear(this.store, kind, b.ip); return Response.json({ ok: true }); }
+    if (b.op === "claim_code") {
+      const ok = await claimCode(this.store, String(b.g || ""), Number(b.exp) || 0, now);
+      if (Math.random() < 0.05) await this.sweep(now);
+      return Response.json({ ok });
+    }
+    if (b.op === "refresh") {
+      // KV is outside the object: hold every other request until this rotation is written
+      let out = { ok: false };
+      await this.state.blockConcurrencyWhile(async () => { out = await refreshKV(this.env, b, now); });
+      return Response.json(out);
+    }
+    return Response.json({ error: "bad op" }, { status: 400 });
+  }
+  async sweep(now) {
+    const list = await this.state.storage.list({ prefix: "code:", limit: 200 });
+    for (const [k, v] of list) if (!v || v.exp < now) await this.state.storage.delete(k);
+  }
+}
+
+// The KV part of a refresh (inside the object, or directly without it). b = {gid, client, presented, next, ttl_s}.
+export async function refreshKV(env, b, now = Date.now()) {
+  const key = `oauth_grant:${b.gid}`;
+  const grant = await env.STATE.get(key, "json");
+  if (!grant || grant.client_id !== b.client) return { ok: false };
+  const r = rotate(grant, b.presented, b.next, now);
+  if (r.reuse) { await env.STATE.delete(key); return { ok: false, reuse: true }; }
+  if (!r.ok) return { ok: false };
+  grant.last_used = new Date(now).toISOString();
+  if (b.idle_days !== undefined) grant.idle_days = b.idle_days;
+  await env.STATE.put(key, JSON.stringify(grant), b.ttl_s > 0 ? { expirationTtl: b.ttl_s } : {});
+  return { ok: true, grant };
+}
+
+// ---- callers (fall back to KV when the binding is missing) ----
+function stub(env) {
+  try { return env.AUTH_GUARD ? env.AUTH_GUARD.get(env.AUTH_GUARD.idFromName("auth")) : null; } catch { return null; }
+}
+async function call(env, body) {
+  const s = stub(env);
+  if (!s) return null;
+  try {
+    const r = await s.fetch("https://auth-guard/", { method: "POST", body: JSON.stringify(body) });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+const kvStore = (env) => ({
+  get: (k) => env.STATE.get(`guard:${k}`, "json"),
+  put: (k, v) => env.STATE.put(`guard:${k}`, JSON.stringify(v), { expirationTtl: 3600 }),
+  delete: (k) => env.STATE.delete(`guard:${k}`),
+});
+export const guard = {
+  async check(env, kind, ip) { return (await call(env, { op: "fail_check", kind, ip })) || failCheck(kvStore(env), kind, ip); },
+  async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(kvStore(env), kind, ip); },
+  async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(kvStore(env), kind, ip); },
+  async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },
+  async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
+};
+export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
