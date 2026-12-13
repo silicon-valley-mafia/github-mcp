@@ -35,6 +35,9 @@ permissions:
 concurrency:
   group: custom-github-mcp-housekeeping
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   clean:
     runs-on: ubuntu-latest

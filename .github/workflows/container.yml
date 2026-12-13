@@ -19,6 +19,9 @@ concurrency:
   group: container-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   image:
     name: image (${{ matrix.name }})

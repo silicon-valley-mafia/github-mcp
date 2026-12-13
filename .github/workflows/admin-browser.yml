@@ -15,13 +15,18 @@ permissions:
 concurrency:
   group: admin-browser-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
       - name: Install esbuild + Playwright (Chromium)
@@ -50,7 +55,7 @@ jobs:
           grep -q "__name is not defined" /tmp/neg.log && echo "negative control failed as expected (__name is not defined)"
       - name: Screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: admin-browser-shots
           path: /tmp/shots

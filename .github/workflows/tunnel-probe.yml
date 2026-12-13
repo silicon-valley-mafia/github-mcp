@@ -14,6 +14,9 @@ on:
     paths: [".github/workflows/tunnel-probe.yml"]
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   probe:
     runs-on: ubuntu-latest

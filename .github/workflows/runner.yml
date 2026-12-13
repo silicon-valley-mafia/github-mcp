@@ -36,6 +36,9 @@ concurrency:
   # at once instead of queuing behind the runner it replaces.
   group: custom-github-mcp-runner${{ inputs.role == 'b' && '-b' || '' }}${{ inputs.slot == 'h' && '-h' || '' }}
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   runner:
     runs-on: ubuntu-latest

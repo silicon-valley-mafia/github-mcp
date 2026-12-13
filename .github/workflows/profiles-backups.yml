@@ -24,9 +24,13 @@ on:
         default: "profiles,settings,tokens,connect"
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
   backups:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: custom-github-mcp
     env:
       RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
