@@ -8,6 +8,7 @@
 // kind "app": { name, kind, app_id, enc/iv = the sealed PEM key, hint "App <slug>", account "<slug>[bot]", app_owner,
 // installations [login], installs, expires "never", prefer, added_at }. The runner mints its installation tokens.
 import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
+import { RESERVED_TOKEN_NAMES } from "./token-rules.js";
 import { normalizePem, validAppId, checkApp } from "./app-key.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
@@ -15,6 +16,10 @@ export const EXTRA_PREFS = ["mine", "this"];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED = new Set(["primary", "app", "reserve_pat", "main", "mine"]);
 export const validExtraName = (n) => NAME_RE.test(String(n || "")) && !RESERVED.has(String(n));
+// Agent review G16 (2026-12-13): a NEW name may not be a keyword of rules / connection lists either ("bot", "user",
+// "all", "none", ...). Tokens already stored under such a name keep working (validExtraName above).
+export const newExtraNameOk = (n) => validExtraName(n) && !RESERVED_TOKEN_NAMES.has(String(n));
+const NEW_NAME_ERR = "name: 1-32 of a-z 0-9 _ -, and not a keyword (" + [...RESERVED_TOKEN_NAMES].join(", ") + ")";
 
 const enc = new TextEncoder();
 const b64 = (u8) => btoa(String.fromCharCode(...new Uint8Array(u8)));
@@ -88,7 +93,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
   const pref = (v) => { const s = String(v || "default").trim().toLowerCase(); return s === "default" || EXTRA_PREFS.includes(s) ? s : null; };
   if (action === "add") {
     const token = String((b && b.token) || "").trim();
-    if (!validExtraName(name)) return { status: 400, error: "name: 1-32 of a-z 0-9 _ - (not primary/app/main/mine)" };
+    if (!newExtraNameOk(name)) return { status: 400, error: NEW_NAME_ERR };
     if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token named "${name}" exists; remove it first to replace it` };
     if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens` };
     if (!/^[A-Za-z0-9_]{20,255}$/.test(token)) return { status: 400, error: "that does not look like a GitHub token (ghp_..., github_pat_...)" };
@@ -108,7 +113,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
   // An extra GitHub App: App ID (or Client ID) + private key (.pem). Checked once with GitHub (GET /app), then sealed.
   if (action === "add_app") {
     const appId = String((b && b.app_id) || "").trim();
-    if (!validExtraName(name)) return { status: 400, error: "name: 1-32 of a-z 0-9 _ - (not primary/app/main/mine)" };
+    if (!newExtraNameOk(name)) return { status: 400, error: NEW_NAME_ERR };
     if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token or App named "${name}" exists; remove it first to replace it` };
     if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens and Apps together` };
     if (!validAppId(appId)) return { status: 400, error: "App ID: the number on the App's settings page (or its Client ID, Iv...)" };

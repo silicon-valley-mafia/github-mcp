@@ -54,13 +54,15 @@ export function* untarEntries(buf) {
     if (type === "K") { longLink = data.toString("utf8").replace(/\0+$/, ""); continue; }
     if (type === "x") {
       pax = {};
-      const s = data.toString("utf8");
+      // Agent review G21 (2026-12-13): LEN counts BYTES; slicing the decoded string by it gave long non-ASCII
+      // paths a trailing newline (and shifted every later record). Walk the bytes, decode each record.
       let i = 0;
-      while (i < s.length) { // records "LEN key=value\n"
-        const sp = s.indexOf(" ", i);
-        const len = parseInt(s.slice(i, sp), 10);
-        if (!(len > 0) || sp < 0) break;
-        const rec = s.slice(sp + 1, i + len - 1);
+      while (i < data.length) { // records "LEN key=value\n"
+        const sp = data.indexOf(0x20, i);
+        if (sp < 0) break;
+        const len = parseInt(data.subarray(i, sp).toString("latin1"), 10);
+        if (!(len > 0) || i + len > data.length) break;
+        const rec = data.subarray(sp + 1, i + len - 1).toString("utf8");
         const eq = rec.indexOf("=");
         if (eq > 0) pax[rec.slice(0, eq)] = rec.slice(eq + 1);
         i += len;

@@ -32,6 +32,7 @@ const DEFAULT_INLINE = 30000;
 const MAX_INLINE = 200000;
 const JOB_TTL_MS = 60 * 60 * 1000;
 const JOBS_MAX = 20;
+const FAILED_TTL_MS = 10 * 60 * 1000; // agent review G23
 const DEFAULT_WAIT_S = 50;
 const MAX_WAIT_S = 80;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
@@ -46,17 +47,50 @@ export function isPrivateIp(ip) {
   if (m4) a = m4[1];
   if (net.isIPv4(a)) {
     const [x, y] = a.split(".").map(Number);
+    const z = a.split(".").map(Number)[2];
     return x === 0 || x === 10 || x === 127 || (x === 169 && y === 254) || (x === 172 && y >= 16 && y <= 31) ||
-      (x === 192 && y === 168) || (x === 100 && y >= 64 && y <= 127) || x >= 224;
+      (x === 192 && y === 168) || (x === 100 && y >= 64 && y <= 127) || x >= 224 ||
+      // G28 (agent review 2026-12-13): benchmark 198.18/15, IETF 192.0.0/24, documentation nets
+      (x === 198 && (y === 18 || y === 19)) || (x === 192 && y === 0 && (z === 0 || z === 2)) ||
+      (x === 198 && y === 51 && z === 100) || (x === 203 && y === 0 && z === 113);
   }
-  if (net.isIPv6(a)) return a === "::" || a === "::1" || /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || /^::ffff:/.test(a);
+  if (net.isIPv6(a)) {
+    if (a === "::" || a === "::1" || /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || /^::ffff:/.test(a) || /^ff/.test(a) || /^2001:0?db8:/.test(a)) return true;
+    // G28: addresses that carry an IPv4 address (NAT64 64:ff9b::/96, 6to4 2002::/16) are judged by that address
+    const v4 = embeddedV4(a);
+    return v4 ? isPrivateIp(v4) : false;
+  }
   return false;
+}
+function embeddedV4(a) {
+  const full = expandV6(a);
+  if (!full) return null;
+  const hex = (i) => parseInt(full[i], 16);
+  const four = (hi, lo) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+  if (full[0] === "0064" && full[1] === "ff9b") return four(hex(6), hex(7)); // 64:ff9b::/96 (and /48 local use)
+  if (full[0] === "2002") return four(hex(1), hex(2)); // 6to4
+  return null;
+}
+function expandV6(a) {
+  let s = a;
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  if (dotted) { const p = dotted[1].split(".").map(Number); s = s.slice(0, -dotted[1].length) + ((p[0] << 8) | p[1]).toString(16) + ":" + ((p[2] << 8) | p[3]).toString(16); }
+  const [l, r] = s.split("::");
+  const L = l ? l.split(":") : [], R = r !== undefined && r !== "" ? r.split(":") : [];
+  if (s.includes("::")) { const fill = 8 - L.length - R.length; if (fill < 0) return null; return [...L, ...Array(fill).fill("0"), ...R].map((x) => x.padStart(4, "0")); }
+  return L.length === 8 ? L.map((x) => x.padStart(4, "0")) : null;
 }
 export function isPrivateHost(host) {
   const h = String(host || "").toLowerCase().replace(/\.+$/, "");
   return !h || PRIVATE_HOST_RE.test(h) || isPrivateIp(h);
 }
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");
+// Agent review G24 (2026-12-13): commit messages stay in git history forever - drop user:pass@, query and fragment
+// (presigned links carry their signature there).
+export function safeUrl(u) {
+  try { const x = new URL(u); x.username = ""; x.password = ""; const q = x.search ? "?…" : ""; x.search = ""; x.hash = ""; return x.href + q; }
+  catch { return "(link)"; }
+}
 
 const S = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 const str = (description) => ({ type: "string", description });
@@ -134,7 +168,8 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
 
   function sweep() {
     for (const [id, j] of jobs) {
-      if (j.state !== "running" && now() - j.touched > JOB_TTL_MS) { try { fs.rmSync(j.dir, { recursive: true, force: true }); } catch {} jobs.delete(id); }
+      const ttl = j.state === "failed" ? FAILED_TTL_MS : JOB_TTL_MS; // G23: failed jobs hold no file - keep them only briefly
+      if (j.state !== "running" && now() - j.touched > ttl) { try { fs.rmSync(j.dir, { recursive: true, force: true }); } catch {} jobs.delete(id); }
     }
   }
 
@@ -149,8 +184,10 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
       if (isPrivateHost(u.hostname)) throw new Error("url points to a local or private address");
       if (!net.isIP(u.hostname.replace(/^\[|\]$/g, ""))) {
         let addrs = [];
-        try { addrs = await lookup(u.hostname.replace(/\.+$/, "")); } catch { addrs = []; } // unknown name: the download itself fails
-        if ((addrs || []).some((x) => isPrivateIp(x && x.address))) throw new Error("url points to a local or private address");
+        // G28 (agent review 2026-12-13): fail CLOSED - a failed look-up used to go ahead and let the download resolve again
+        try { addrs = await lookup(u.hostname.replace(/\.+$/, "")); } catch { throw new Error(`could not resolve ${u.hostname}`); }
+        if (!addrs || !addrs.length) throw new Error(`could not resolve ${u.hostname}`);
+        if (addrs.some((x) => isPrivateIp(x && x.address))) throw new Error("url points to a local or private address");
       }
       res = await fetchImpl(cur, { redirect: "manual", signal, headers: { "user-agent": "custom-github-mcp" } });
       const loc = res.status >= 300 && res.status < 400 && res.headers.get("location");
@@ -206,7 +243,7 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     for (const p of all) checkWritePath(p);
     job.plan = plan;
     job.saved = { owner: t.owner, repo: t.repo, branch: t.branch, path: t.path, split: plan.split, files: [], commits: [] };
-    const base = job.message || `fetch_url ${job.final_url || job.url}`.slice(0, 300);
+    const base = job.message || `fetch_url ${safeUrl(job.final_url || job.url)}`.slice(0, 300); // G24: no secrets in git history
     // One commit per part keeps memory at one part (<= 99 MB) however big the download is.
     for (let i = 0; i < plan.files.length; i++) {
       const f = plan.files[i];
@@ -309,6 +346,11 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     stats.calls++;
     sweep();
     const waitS = intArg(a.wait_s, DEFAULT_WAIT_S, 0, MAX_WAIT_S, "wait_s");
+    // Agent review G22 (2026-12-13): a bad offset / length / max_inline_bytes used to fail only AFTER the download
+    // (and the commit) - check them first, the same way answer() does.
+    intArg(a.max_inline_bytes, DEFAULT_INLINE, 1, MAX_INLINE, "max_inline_bytes");
+    intArg(a.offset, 0, 0, Number.MAX_SAFE_INTEGER, "offset");
+    if (a.length !== undefined && a.length !== null) intArg(a.length, 0, 1, Number.MAX_SAFE_INTEGER, "length");
     if (a.download_id !== undefined && a.download_id !== null && a.download_id !== "") {
       if (a.url) throw new Error("give url (new download) or download_id (follow-up), not both");
       const job = ID_RE.test(String(a.download_id)) && jobs.get(String(a.download_id));
@@ -337,6 +379,10 @@ export function makeUrlTools({ gh, fetchImpl = fetch, lookup = (h) => dns.promis
     }
     const running = [...jobs.values()].filter((j) => j.state === "running").length;
     if (running >= 3) throw new Error("3 downloads are already running on this server; wait for one to finish");
+    if (jobs.size >= JOBS_MAX) { // G23: make room by dropping the oldest FAILED jobs first (they keep no bytes)
+      const failed = [...jobs.values()].filter((j) => j.state === "failed").sort((x, y) => x.touched - y.touched);
+      while (jobs.size >= JOBS_MAX && failed.length) jobs.delete(failed.shift().id);
+    }
     if (jobs.size >= JOBS_MAX) throw new Error(`${JOBS_MAX} downloads are kept on this server; try again later`);
     const id = crypto.randomBytes(12).toString("hex");
     const jdir = path.join(dir, id);
