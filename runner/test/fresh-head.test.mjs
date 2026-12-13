@@ -38,6 +38,16 @@ test("freshHead: our commit ahead of a lagging read -> ours; someone wrote after
   assert.equal(await freshHead(gh("ahead"), "me", "r", "other-branch", A), A, "other branch: no record");
 });
 
+// agent review 2026-12-13: "Feature" and "feature" are different branches; one must never lend its head to the other.
+test("freshHead: branch name case matters (owner / repo case does not)", async () => {
+  _resetRecentHeads();
+  noteHead("me", "r", "feature", B);
+  const g = gh("ahead");
+  assert.equal(await freshHead(g, "me", "r", "Feature", A), A, "other branch's head must not be used as the parent");
+  assert.equal(g.calls.length, 0);
+  assert.equal(await freshHead(g, "ME", "R", "feature", A), B, "same branch, owner / repo in other case -> ours");
+});
+
 test("freshHead: a record older than 60 s is ignored", async () => {
   _resetRecentHeads();
   noteHead("me", "r", "main", B, 1000);

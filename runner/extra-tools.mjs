@@ -387,7 +387,8 @@ export async function casRef(gh, { owner, repo, repoInfo, ref, before, after, fo
 // every repository while the REST ref API worked. After re-reading the ref (still where we expected), update_ref
 // retries once through REST - only where REST is just as safe: create-only (POST fails if the ref exists) and
 // fast-forward-only moves (PATCH force:false fails unless the new commit contains the current head, so a push in
-// between is never lost). Force moves never fall back (REST has no compare-and-swap).
+// between is never lost). Force moves never fall back (REST has no compare-and-swap); neither do moves with
+// expected_sha (agent review 2026-12-13: REST cannot refuse when the ref moved after our re-read).
 export const GQL_FLAKE = /something went wrong|timed? ?out|internal server error|\b50[0-4]\b/i;
 async function restRef(gh, { owner, repo, ref, after, create }) {
   try {
@@ -514,8 +515,14 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         if (now === sha) return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: !!a.force, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha }, ...(r.transport ? { note: "connection dropped; checked afterwards: moved" } : {}) };
         if (now !== old) throw new Error(`refs/${ref} moved to ${now === null ? "(deleted)" : now} while updating (someone else wrote); nothing changed. Check it, then retry with expected_sha ${now}`);
         if (await objectMissing(gh, a.owner, a.repo, sha)) throw new Error(missingObjectText(a.owner, a.repo, sha));
+        // agent review 2026-12-13: the REST PATCH has no "only if still at <old>" condition, so a push landing between
+        // the re-read above and the PATCH would be moved over (if it is a fast-forward) although the caller asked for
+        // expected_sha, and old_sha / undo would point at the wrong commit. With expected_sha: no fallback at all.
+        if (!a.force && expected && GQL_FLAKE.test(r.message || "")) {
+          throw new Error(`GitHub refused to move refs/${ref}: ${r.message}; nothing changed. The REST fallback was not used because it cannot guarantee expected_sha ${expected} atomically (REST has no compare-and-swap). The ref is still at ${old}; retry the same call in a moment`);
+        }
         if (!a.force && GQL_FLAKE.test(r.message || "") && await restRef(gh, { owner: a.owner, repo: a.repo, ref, after: sha, create: false })) {
-          return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: false, via: "rest", note: restNote("moved (fast-forward only)"), undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
+          return { updated: true, ref: `refs/${ref}`, old_sha: old, new_sha: sha, forced: false, via: "rest", note: `${restNote("moved (fast-forward only)")}. REST has no compare-and-swap: old_sha is the head read just before the move; if someone pushed in between, their commits are inside new_sha but undo would drop them - check the history before undoing`, undo: { tool: "update_ref", ref, sha: old, force: true, expected_sha: sha } };
         }
         throw new Error(`GitHub refused to move refs/${ref}: ${r.message || "unknown error"}; nothing changed`);
       }

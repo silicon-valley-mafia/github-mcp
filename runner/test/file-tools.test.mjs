@@ -68,9 +68,15 @@ function fakeGh(repos, { failPatchOnce = false, dropPatch = null, branches = ["m
     if (method === "POST" && rest === "/git/blobs") { const buf = Buffer.from(body.content, "base64"); posted.blobs.push(buf); return ok({ sha: gitBlobSha(buf) }); }
     if (method === "POST" && rest === "/git/trees") { posted.trees.push(body); return ok({ sha: "n".repeat(40) }); }
     if (method === "POST" && rest === "/git/commits") return ok({ sha: "c".repeat(40) });
+    if (method === "GET" && /^\/compare\//.test(rest)) {
+      // base...head: "ahead" when head contains base (only the "someone committed on top of ours" commit d does here).
+      const [b, h] = rest.slice("/compare/".length).split("...");
+      return ok({ status: b === h ? "identical" : h === "d".repeat(40) ? "ahead" : "behind" });
+    }
     if (method === "PATCH" && dropPatch) {
       // Transport failure (no HTTP status). "applied": GitHub moved the branch anyway; "lost": it did not.
       if (dropPatch === "applied") head = body.sha;
+      if (dropPatch === "applied-then-moved") head = "d".repeat(40); // ours landed, then someone committed on top
       throw new Error("fetch failed: socket hang up");
     }
     if (method === "PATCH") { if (patchFails-- > 0) return { status: 422, data: { message: "not a fast forward" } }; return ok({}); }
@@ -199,6 +205,16 @@ test("copy_path: after a dropped connection, reports what really happened and ne
   const g2 = fakeGh(mk(), { dropPatch: "lost" });
   await assert.rejects(makeFileTools({ gh: g2 }).copy_path(args), /not written.*Safe to retry/);
   assert.equal(g2.calls.filter((c) => c.method === "PATCH").length, 1, "no blind retry");
+});
+
+// agent review 2026-12-13: the copy landed, then someone committed on top before we re-read the branch. That is
+// "written", not "Safe to retry" (a retry with overwrite: true could undo their edit).
+test("copy_path: dropped connection, our commit already built upon -> written, not 'safe to retry'", async () => {
+  const g = fakeGh({ "me/r": fakeRepo({ "a.txt": "1" }) }, { dropPatch: "applied-then-moved" });
+  const r = await makeFileTools({ gh: g }).copy_path({ owner: "me", repo: "r", branch: "main", message: "m", overwrite: true, items: [{ from: "a.txt", to: "b.txt" }] });
+  assert.equal(r.written, true);
+  assert.match(r.note, /written \(the branch has moved on/);
+  assert.equal(g.calls.filter((c) => c.method === "PATCH").length, 1, "no retry");
 });
 
 test("concat_parts joins in order, checks SHA-256, can delete the parts", async () => {

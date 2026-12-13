@@ -210,6 +210,15 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
           // blindly, which could commit the copy twice).
           const now = await headOf(gh, a.owner, a.repo, branch);
           if (now.head === c.data.sha) return { ...done, note: "connection dropped; checked afterwards: written" };
+          // agent review 2026-12-13: someone may have committed on top of ours already; then the copy WAS written and
+          // a retry (with overwrite) could undo their edit. Our commit inside the branch history = written.
+          let rel = null;
+          try {
+            const cmp = await gh("GET", `/repos/${a.owner}/${a.repo}/compare/${c.data.sha}...${now.head}`, undefined, { allow: [404] });
+            rel = cmp && cmp.status === 200 && cmp.data ? cmp.data.status : null;
+          } catch {}
+          if (rel === "ahead" || rel === "identical") return { ...done, note: `connection dropped; checked afterwards: written (the branch has moved on to ${now.head}, which contains this commit)` };
+          if (rel === null) throw new Error(`connection dropped while moving ${branch}; could not check afterwards whether commit ${c.data.sha} is in the branch (now at ${now.head}). The copy MAY have been written: check the branch history before retrying`);
           throw new Error(`connection dropped while moving ${branch}; checked afterwards: not written (branch is at ${now.head}). Safe to retry`);
         }
         if (u.status === 409 || u.status === 422) {

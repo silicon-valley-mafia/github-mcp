@@ -399,8 +399,10 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
 // returns a different head, one compare call decides: our commit is AHEAD of what was read -> GitHub is lagging, use
 // ours; anything else (someone else wrote after us) -> keep what GitHub said.
 const RECENT_HEAD_MS = 60000;
-const recentHeads = new Map(); // "owner/repo#branch" (lower case) -> { sha, at }
-const headKey = (owner, repo, branch) => `${owner}/${repo}#${branch}`.toLowerCase();
+const recentHeads = new Map(); // "owner/repo" (lower case) + "#branch" (exact case) -> { sha, at }
+// agent review 2026-12-13: owner / repo names are case-insensitive on GitHub, branch names are not ("Feature" and
+// "feature" are two branches). Lower-casing the branch too let a write take its parent from the other branch.
+const headKey = (owner, repo, branch) => `${owner}/${repo}`.toLowerCase() + `#${branch}`;
 export const recentHeadStats = { lag_fixed: 0 };
 export function _resetRecentHeads() { recentHeads.clear(); recentHeadStats.lag_fixed = 0; }
 export function noteHead(owner, repo, branch, sha, now = Date.now()) {
@@ -561,7 +563,12 @@ export async function pathKind(gh, owner, repo, p, ref) {
   if (r.status === 404 || !Array.isArray(r.data)) return "none";
   const e = r.data.find((x) => x.name === name);
   if (e) return e.type === "dir" ? "dir" : "file";
-  return r.data.length >= 1000 ? "file" : "none"; // listing capped at 1,000 entries: let GitHub decide
+  if (r.data.length < 1000) return "none";
+  // Listing capped at 1,000 entries: ask for the path itself. agent review 2026-12-13: this used to answer "file"
+  // here, so download_folder save_to said "already exists" for a zip that was not there.
+  const x = await gh("GET", `/repos/${owner}/${repo}/contents/${encPath(p)}?ref=${encodeURIComponent(ref)}`, undefined, { allow: [404] });
+  if (x.status === 404 || !x.data) return "none";
+  return Array.isArray(x.data) ? "dir" : "file";
 }
 
 // GitHub answers a raw read of a FOLDER with 200 and the folder's JSON listing, not an error. Live 2026-12-09:

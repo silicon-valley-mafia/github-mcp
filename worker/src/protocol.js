@@ -99,8 +99,13 @@ export function discoverResult(serverInfo, instructions, extraCaps) {
 // The runner answers as a legacy server, as a JSON object or an SSE stream. For a modern client the Worker returns
 // one JSON object: the message with the request's id (progress notifications on the stream are dropped).
 export function pickMessage(text, contentType, id) {
+  // agent review 2026-12-13: the JSON path accepted any parseable value; it now checks the same envelope and request
+  // id as the SSE path, so a reply meant for another request is never passed on as this one's.
   if (!/text\/event-stream/i.test(contentType || "")) {
-    try { return JSON.parse(text); } catch { return null; }
+    try {
+      const m = JSON.parse(text);
+      return m && typeof m === "object" && m.id === id && ("result" in m || "error" in m) ? m : null;
+    } catch { return null; }
   }
   let found = null;
   for (const block of String(text).split(/\r?\n\r?\n/)) {

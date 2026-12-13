@@ -45,7 +45,9 @@ globalThis.fetch = async (url, init = {}) => {
   calls.push({ url: String(url), headers: init.headers || {}, body: init.body });
   if (String(url).endsWith("/audit")) return new Response("{}", { status: 200 });
   if (runnerMode === "task" && init.headers && init.headers["x-mcp-task"]) return new Response(JSON.stringify({ accepted: true }), { status: 202, headers: { "content-type": "application/json" } });
-  return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ran" }] } }), { headers: { "content-type": "application/json" } });
+  // agent review 2026-12-13: answer with the request's own id (the Worker now checks it on JSON replies too)
+  let id = 1; try { id = JSON.parse(init.body).id ?? 1; } catch {}
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "ran" }] } }), { headers: { "content-type": "application/json" } });
 };
 const waits = [];
 const ctx = { waitUntil(p) { waits.push(p); } };

@@ -6,7 +6,7 @@ process.env.ALLOWED_OWNERS = "me";
 const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40);
 
 // GraphQL updateRefs always fails with GitHub's generic server error; REST refs work (fast-forward rules via ancestors).
-function world(initial, { ancestors = {}, restDown = false } = {}) {
+function world(initial, { ancestors = {}, restDown = false, beforePatch = null } = {}) {
   const refs = { ...initial };
   const calls = [];
   const isFF = (from, to) => (ancestors[to] || []).includes(from);
@@ -33,6 +33,7 @@ function world(initial, { ancestors = {}, restDown = false } = {}) {
     }
     if (method === "PATCH" && /\/git\/refs\//.test(url)) {
       const name = decodeURIComponent(url.split("/git/refs/")[1]);
+      if (beforePatch) beforePatch(refs, name);
       if (!body.force && !isFF(refs[name], body.sha)) fail(422, "Update is not a fast forward");
       refs[name] = body.sha; return { status: 200, data: {} };
     }
@@ -61,14 +62,24 @@ test("create: GraphQL server error -> created through REST, create-only", async 
 
 test("move: GraphQL server error -> fast-forward through REST (force:false)", async () => {
   const w = world({ "heads/main": A }, { ancestors: { [B]: [A] } });
-  const out = await makeExtraTools({ gh: w.gh }).update_ref({ owner: "me", repo: "r", ref: "main", sha: B, expected_sha: A });
+  const out = await makeExtraTools({ gh: w.gh }).update_ref({ owner: "me", repo: "r", ref: "main", sha: B });
   assert.equal(out.updated, true);
   assert.equal(out.via, "rest");
+  assert.match(out.note, /no compare-and-swap/);
   assert.equal(out.old_sha, A);
   assert.equal(w.refs["heads/main"], B);
   const p = rest(w)[0];
   assert.equal(p.method, "PATCH");
   assert.equal(p.body.force, false);
+});
+
+// agent review 2026-12-13: someone pushes B between update_ref's re-read (A) and the REST PATCH; C builds on B, so a
+// fast-forward PATCH would succeed although the caller said expected_sha A. With expected_sha REST must not be used.
+test("move with expected_sha: GraphQL server error -> no REST fallback (no compare-and-swap); a push in between is kept", async () => {
+  const w = world({ "heads/main": A }, { ancestors: { [B]: [A], [C]: [A, B] }, beforePatch: (refs, n) => { refs[n] = B; } });
+  await assert.rejects(makeExtraTools({ gh: w.gh }).update_ref({ owner: "me", repo: "r", ref: "main", sha: C, expected_sha: A }), /REST fallback was not used.*expected_sha/);
+  assert.equal(rest(w).length, 0);
+  assert.equal(w.refs["heads/main"], A);
 });
 
 test("move: a non-fast-forward is still refused through REST; nothing changed", async () => {
