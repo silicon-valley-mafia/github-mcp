@@ -55,7 +55,13 @@ const badBranch = (b) => typeof b !== "string" || !b || b.length > 250 || /[\s~^
 // program, read config, follow submodule URLs or are otherwise not wanted.
 const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-pager", "--ext-diff", "--textconv",
   "--recurse-submodules", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--global",
-  "--system", "--file", "--remote", "--ref"];
+  "--system", "--file", "--remote", "--ref", "--output"];
+// Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
+// a long option that is the start of a refused one is refused too. These real options only look like such a start.
+const SAFE_PREFIX_OPTS = new Set(["--text"]);
+const badLong = (flag) => BAD_LONG.includes(flag) || (flag.length > 2 && !SAFE_PREFIX_OPTS.has(flag) && BAD_LONG.some((b) => b.startsWith(flag)));
+// A value that names the repository's own .git folder ("--output=.git/config", ".git/hooks/x", "./.GIT/config").
+const namesGitDir = (v) => /^(\.\/)*\.git(\/|$)/i.test(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, ""));
 // Dangerous short options per subcommand (also inside clusters such as -ix): rebase -x <cmd> runs a shell command,
 // grep -O<cmd> runs a pager program.
 const BAD_SHORT = { rebase: "x", grep: "O" };
@@ -177,12 +183,13 @@ export function checkRunArgs(args) {
     }
     if (!afterDashes && a.startsWith("--")) {
       const flag = a.split("=")[0];
-      if (BAD_LONG.includes(flag)) return `option ${flag} is not allowed`;
+      if (badLong(flag)) return `option ${flag} is not allowed`;
     } else if (!afterDashes && /^-[A-Za-z]/.test(a) && BAD_SHORT[sub] && a.slice(1).split("=")[0].includes(BAD_SHORT[sub])) {
       return `option -${BAD_SHORT[sub]} is not allowed for git ${sub}`;
     }
     const val = !afterDashes && a.startsWith("-") && a.includes("=") ? a.slice(a.indexOf("=") + 1) : a;
     if (/^[\/~]/.test(val) || /(^|\/)\.\.(\/|$)/.test(val)) return `"${a}" points outside the work tree`;
+    if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
   }
   return null;
@@ -228,6 +235,23 @@ export function insideTree(root, full) {
     let real = null;
     try { real = fs.realpathSync(d); } catch { real = null; }
     if (real !== null) return real === root || real.startsWith(root + path.sep);
+    const up = path.dirname(d);
+    if (up === d) return false;
+    d = up;
+  }
+}
+
+/** Security review G1: does `full` (symlinks on the way followed) land in root's own .git folder? Creates nothing. */
+export function insideGitDir(root, full) {
+  const gitDir = path.join(root, ".git").toLowerCase();
+  let d = full;
+  for (;;) {
+    let real = null;
+    try { real = fs.realpathSync(d); } catch { real = null; }
+    if (real !== null) {
+      const res = path.join(real, path.relative(d, full)).toLowerCase();
+      return res === gitDir || res.startsWith(gitDir + path.sep);
+    }
     const up = path.dirname(d);
     if (up === d) return false;
     d = up;
@@ -450,6 +474,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       const root = fs.realpathSync(s.dir);
       for (const f of a.files) {
         if (!insideTree(root, path.join(s.dir, f.path))) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        // A symlink in the repository (link -> .git) must not give a way into .git (security review G1).
+        if (insideGitDir(root, path.join(root, f.path))) refuse(`git_session_write: ${f.path} leads into .git, which is off limits`);
         if (!f.append && !f.delete && (f.text !== undefined || f.content_base64 !== undefined)) {
           const n = f.text !== undefined ? Buffer.byteLength(String(f.text), "utf8") : Buffer.from(String(f.content_base64), "base64").length;
           if (n > 100 * 1048576) refuse(`git_session_write: ${f.path} is over 100 MB`);
@@ -464,6 +490,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         fs.mkdirSync(parent, { recursive: true });
         const realParent = fs.realpathSync(parent);
         if (!(realParent === root || realParent.startsWith(root + path.sep))) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        if (insideGitDir(root, path.join(realParent, path.basename(full)))) refuse(`git_session_write: ${f.path} leads into .git, which is off limits`);
         try { if (fs.lstatSync(full).isSymbolicLink()) fs.unlinkSync(full); } catch {}
         if (f.delete) { fs.rmSync(full, { force: true }); done.push({ path: f.path, deleted: true }); continue; }
         if (f.text !== undefined || f.content_base64 !== undefined) {
@@ -507,6 +534,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (why) refuse(`git_run: ${why}`);
     stats.runs++;
     return locked(s, async () => {
+      // A path argument that reaches .git through a symlink in the work tree (security review G1).
+      const root = fs.realpathSync(s.dir);
+      for (const x of a.args.slice(1)) {
+        const v = x.startsWith("-") && x.includes("=") ? x.slice(x.indexOf("=") + 1) : x;
+        if (v && !v.startsWith("-") && insideGitDir(root, path.join(root, v))) refuse(`git_run: "${x}" leads into .git, which is off limits`);
+      }
       const r = await git(s, a.args);
       return { session_id: s.id, command: `git ${a.args.join(" ")}`, exit_code: r.code, ok: r.code === 0,
         stdout: cap(r.stdout), stderr: cap(r.stderr), size_mb: checkSize(s) };

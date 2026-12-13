@@ -68,10 +68,10 @@ Unknown argument names are refused on every command, so a typo never runs silent
 |---|---|---|---|
 | [`git_branch_transfer`](git_branch_transfer.md) | Copy or move a whole branch from one repository to another (or to another branch name) in ONE call. | write | this server |
 | [`git_push`](git_push.md) | Push a session's current HEAD to a branch on GitHub (and optional tags). | write | this server |
-| [`git_run`](git_run.md) | Run ONE git command in a session, as an argument list without 'git', e.g. | read | this server |
+| [`git_run`](git_run.md) | Run ONE git command in a session, as an argument list without 'git', e.g. | depends on the arguments (judged per call) | this server |
 | [`git_session_close`](git_session_close.md) | Delete a git session's workspace (unpushed work is lost). | read | this server |
 | [`git_session_open`](git_session_open.md) | Clone a repository into a private temporary git workspace on the server (history and file contents load on demand). | read | this server |
-| [`git_session_write`](git_session_write.md) | Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). | read | this server |
+| [`git_session_write`](git_session_write.md) | Create, change or delete files in a git session's work tree (not committed yet; then use git_run add / commit). | write | this server |
 
 ## Search
 
