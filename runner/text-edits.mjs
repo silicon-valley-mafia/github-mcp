@@ -238,12 +238,16 @@ function applyEditsInner(text, edits, eol) {
       const end = endAll - (brk ? brk[0].length : 0); // line b without its break
       if (e.expect !== undefined) {
         const want = conv(e.expect, /\r/.test(e.expect)).replace(/\r?\n$/, "");
-        const have = s.slice(start, end);
-        if (have !== want) throw new Error(`edit ${i + 1}: lines ${a}-${b} do not hold the expected text; they are now: ${JSON.stringify(clip(have.length > 600 ? have.slice(0, 600) + "…" : have))} (the file may have changed); nothing written`);
+        let have = s.slice(start, end);
+        // low list: a byte-order mark before line 1 is invisible; it neither fails expect nor gets lost by the edit
+        if (start === 0 && have.startsWith("\uFEFF") && !want.startsWith("\uFEFF")) have = have.slice(1);
+        const shown = (v) => JSON.stringify(clip(v.length > 600 ? v.slice(0, 600) + "…" : v)).replace(/[\uFEFF\u200B-\u200D\u2060\u00A0]/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
+        if (have !== want) throw new Error(`edit ${i + 1}: lines ${a}-${b} do not hold the expected text; they are now: ${shown(have)} (the file may have changed); nothing written`);
       }
       let rep = conv(e.new, /\r/.test(e.new));
-      if (rep === "") ops.push({ i, start, end: endAll, text: "", a, b });
-      else { rep = rep.replace(/\r?\n$/, ""); ops.push({ i, start, end, text: rep, a, b }); }
+      const st = start === 0 && s.startsWith("\uFEFF") && !String(e.new).startsWith("\uFEFF") ? 1 : start; // low list: keep the BOM
+      if (rep === "") ops.push({ i, start: st, end: endAll, text: "", a, b });
+      else { rep = rep.replace(/\r?\n$/, ""); ops.push({ i, start: st, end, text: rep, a, b }); }
     } else if (k === "at_line") {
       const n = Number(e.at_line);
       if (!Number.isInteger(n) || n < 1 || n > t.count + 1) throw new Error(`edit ${i + 1}: at_line must be 1..${t.count + 1} (file has ${t.count} lines); nothing written`);

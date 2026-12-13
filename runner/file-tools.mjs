@@ -6,7 +6,7 @@
 //                   results inline in the chat save it to disk instead; size + SHA-256 + git blob sha to verify
 // Loaded by runner/server.mjs. Per-caller permissions come later (TODO #76); every tool checks ALLOWED_OWNERS and
 // the write-path rules (.github/workflows/ and .git are refused).
-import { checkRepo, checkWritePath, checkReadPath, checkMessage, explain404, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw } from "./aggregator.mjs";
+import { checkRepo, checkWritePath, checkReadPath, checkMessage, explain404, commitChanges, explainBadTree, gitBlobSha, sha256, readRaw, refRefusal } from "./aggregator.mjs";
 
 const MAX_FILE = 100 * 1024 * 1024;
 const MAX_PAD = 2 * 1024 * 1024;
@@ -245,6 +245,8 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
           throw new Error(`connection dropped while moving ${branch}; checked afterwards: not written (branch is at ${now.head}). Safe to retry`);
         }
         if (u.status === 409 || u.status === 422) {
+          const refused = refRefusal(u, branch);
+          if (refused) throw refused;
           if (a.expected_head_sha) throw new Error(`branch ${branch} moved while committing; nothing written`);
           continue;
         }

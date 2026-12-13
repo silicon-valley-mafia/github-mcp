@@ -59,6 +59,24 @@ function isUtf8Text(buf) {
   if (buf.includes(0)) return false;
   try { new TextDecoder("utf-8", { fatal: true }).decode(buf); return true; } catch { return false; }
 }
+// low list (agent review 2026-12-13): is the START of buf text? A cut at n bytes may split one character (up to 3
+// bytes of it): drop that tail before checking, so a text file is not called binary because of where the cut fell.
+export function isUtf8Prefix(buf, n = 65536) {
+  if (buf.length <= n) return isUtf8Text(buf);
+  let end = n;
+  for (let k = 0; k < 3 && end > 0 && (buf[end] & 0xc0) === 0x80; k++) end--;
+  return isUtf8Text(buf.subarray(0, end));
+}
+// low list: a ref update refused with 422 is a moved branch only when GitHub says "not a fast forward"; anything else
+// (branch protection, repository rules, required PRs/checks) will refuse every retry - say so at once.
+export function refRefusal(u, branch) {
+  if (!u || u.status !== 422) return null;
+  const m = String((u.data && (u.data.message || "")) + " " + JSON.stringify((u.data && u.data.errors) || "")).trim();
+  if (/fast[ -]?forward/i.test(m)) return null;
+  // only a reason that names a rule is final; an unexplained 422 stays a "maybe moved" and is retried as before
+  if (!/protected branch|branch protection|repository rule|rule violation|pull request|status check|signed commit|signature|push declined|cannot (be )?(updated|pushed)/i.test(m)) return null;
+  return Object.assign(new Error(`GitHub refused to move ${branch} (HTTP 422: ${m.slice(0, 240) || "no reason given"}); branch protection or repository rules may block direct commits; nothing written`), { status: 422, final: true });
+}
 
 // Line endings (TODO #114, live 2026-12-05): append_text added a bare "\n" to a CRLF file (mixed endings) and
 // patch_text never matched an old string written with "\n" in a CRLF file. A file whose every line break is CRLF keeps
@@ -533,6 +551,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
         noteHead(owner, repo, branch, c.data.sha);
         return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
       }
+      const refused = refRefusal(u, branch);
+      if (refused) throw refused;
       lastErr = new Error(`branch ${branch} moved while writing (GitHub ${u.status})`);
       if (expectedHead) throw lastErr;
     } catch (e) {
@@ -939,7 +959,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const out = {
         path: a.path, ref: a.ref || "(default branch)", size: buf.length, sha256: sha256(buf), git_blob_sha: gitBlobSha(buf),
         github_blob_sha: ghSha, matches_github: ghSha ? ghSha === gitBlobSha(buf) : null,
-        mime: mimeOf(a.path), is_text: isUtf8Text(buf.subarray(0, Math.min(buf.length, 65536))), over_1mib: buf.length > 1048576,
+        mime: mimeOf(a.path), is_text: isUtf8Prefix(buf), over_1mib: buf.length > 1048576,
         slice: { offset: Math.min(offset, buf.length), length: slice.length, sha256: sha256(slice) },
         ...(lr ? { lines: { from: lr.from, to: lr.to, total: lr.total } } : {}),
       };
