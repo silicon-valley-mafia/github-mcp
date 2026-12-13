@@ -159,3 +159,35 @@ test("bug hunt 2026-12-13: overwrite of a split download removes stale higher pa
   await t2.tools.fetch_url({ url: "https://ex.com/big.bin", owner: "me", repo: "r", branch: "b", path: "x/big.bin", split_over: 2000000, part_bytes: 1000000 });
   assert.equal(c2.flatMap((c) => c.files).filter((f) => f.delete).length, 0, "without overwrite nothing is deleted");
 });
+
+test("bug hunt 2026-12-13: saved / failed downloads leave nothing on disk; send keeps its copy", async () => {
+  const { t } = setup();
+  const r = await t.tools.fetch_url({ url: "https://ex.com/a.txt" });
+  assert.equal(r.status, "done", r.error);
+  assert.equal(fs.existsSync(t._jobs.get(r.download_id).dir), false);
+  const f = await t.tools.fetch_url({ url: "https://ex.com/b.txt", expected_sha256: "0".repeat(64) });
+  assert.equal(f.status, "failed");
+  assert.equal(fs.existsSync(t._jobs.get(f.download_id).dir), false);
+  const s = await t.tools.fetch_url({ url: "https://ex.com/c.txt", mode: "send" });
+  assert.equal(Buffer.from(s.content_base64, "base64").toString(), "hello world");
+  const again = await t.tools.fetch_url({ download_id: s.download_id, offset: 6 });
+  assert.equal(Buffer.from(again.content_base64, "base64").toString(), "world");
+});
+
+test("bug hunt 2026-12-13: max_inline_bytes / length 0 refused (empty slices never advanced)", async () => {
+  const { t } = setup();
+  const s = await t.tools.fetch_url({ url: "https://ex.com/c.txt", mode: "send" });
+  await assert.rejects(t.tools.fetch_url({ download_id: s.download_id, max_inline_bytes: 0 }), /max_inline_bytes/);
+  await assert.rejects(t.tools.fetch_url({ download_id: s.download_id, length: 0 }), /length/);
+  const one = await t.tools.fetch_url({ download_id: s.download_id, length: 1 });
+  assert.equal(one.next_offset, 1);
+});
+
+test("bug hunt 2026-12-13: path ending in / = that folder + the file name", async () => {
+  const { t, commits } = setup();
+  const r = await t.tools.fetch_url({ url: "https://ex.com/f/hello.txt", path: "keep/here/" });
+  assert.equal(r.status, "done", r.error);
+  assert.equal(commits[0].files[0].path, "keep/here/hello.txt");
+  assert.equal(r.file_name, "hello.txt");
+  await assert.rejects(t.tools.fetch_url({ url: "https://ex.com/f/hello.txt", path: "a//" }), /refused path/);
+});
