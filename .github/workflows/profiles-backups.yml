@@ -4,6 +4,7 @@ name: "ops: profiles backups"
 #   op=save    arg=<name>   export the live state (/admin/control export_profiles) -> profiles/saves/<name>/
 #   op=delete  arg=<name>   remove profiles/saves/<name>/
 #   op=restore arg=latest | save:<name> | commit:<40-hex>  read that backup -> /admin/control restore_state
+#   op=preview arg=(as restore)  the same read, sent with dry_run: the Worker only stores the diff (G15b)
 #   op=catalog              only refresh the list the admin page shows
 # Every op ends by sending the list (named saves + recent snapshot commits) to the Worker (backups_catalog).
 # Public run: no profile data is printed and the config repo name is masked; the dispatch carries only op/arg/parts.
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       op:
-        description: "save | delete | restore | catalog"
+        description: "save | delete | preview | restore | catalog"
         required: true
         default: catalog
       arg:

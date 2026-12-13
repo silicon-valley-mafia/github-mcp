@@ -40,7 +40,7 @@ export function parseParts(v) {
 export async function loadBackups(env) {
   const d = env.STATE ? await env.STATE.get(BACKUPS_KV, "json").catch(() => null) : null;
   return { saves: Array.isArray(d && d.saves) ? d.saves : [], versions: Array.isArray(d && d.versions) ? d.versions : [],
-    catalog_at: (d && d.catalog_at) || null, pending: (d && d.pending) || null, last: (d && d.last) || null };
+    catalog_at: (d && d.catalog_at) || null, pending: (d && d.pending) || null, last: (d && d.last) || null, preview: (d && d.preview) || null };
 }
 async function saveBackups(env, d) { await env.STATE.put(BACKUPS_KV, JSON.stringify(d)); }
 export async function backupsView(env) {
@@ -65,17 +65,17 @@ export async function backupsAdmin(env, b, { dispatch, now = () => new Date() } 
     if (!validSaveName(name)) return { status: 400, error: "name: not a valid save name" };
     if (!d.saves.some((x) => x.name === name)) return { status: 404, error: `no save named "${name}" (refresh the list?)` };
     inputs = { op: "delete", arg: name, parts: PARTS.join(",") };
-  } else if (action === "restore") {
+  } else if (action === "restore" || action === "preview") { // G15b: preview = the same read, nothing written
     const from = parseFrom(b && b.from);
     if (!from) return { status: 400, error: "from: latest, save:<name> or commit:<40-hex sha>" };
     const p = parseParts(b && b.parts !== undefined ? b.parts : PARTS);
     if (p.bad.length) return { status: 400, error: `parts: unknown ${p.bad.join(", ")} (known: ${PARTS.join(", ")})` };
     if (!p.parts.length) return { status: 400, error: "parts: tick at least one of " + PARTS.join(", ") };
-    inputs = { op: "restore", arg: from, parts: p.parts.join(",") };
+    inputs = { op: action, arg: from, parts: p.parts.join(",") };
   } else if (action === "refresh") {
     inputs = { op: "catalog", arg: "", parts: PARTS.join(",") };
   } else {
-    return { status: 400, error: "action: save, delete, restore or refresh" };
+    return { status: 400, error: "action: save, delete, preview, restore or refresh" };
   }
   const st = await dispatch(inputs);
   if (st < 0) return { status: 503, error: "GH_REPO / MCP_GH_PAT not set: the workflow cannot be started" };
@@ -118,11 +118,86 @@ export async function storeCatalog(env, b, now = () => new Date()) {
 // tokens: default preference, internal choice, repository rules, per-token preference. Tokens themselves are never
 //   backed up: a name that is not on the page now is reported (paste it again, then restore once more).
 // connect: the approval list is replaced.
+// G15b (owner yes 2026-12-14): { dry_run: true } = preview. The same backup is read and compared with the live state,
+// connection by connection; NOTHING is written except the preview itself (KV profiles_backups.preview), which the admin
+// page shows before "Restore". Widening changes are marked like on a real restore.
+const short = (v) => { const t = v === undefined ? "(none)" : JSON.stringify(v); return t.length > 80 ? t.slice(0, 77) + "..." : t; };
+export function profileDiff(before, next) {
+  const keys = [...new Set([...Object.keys(before || {}), ...Object.keys(next || {})])].sort();
+  return keys.filter((k) => JSON.stringify((before || {})[k]) !== JSON.stringify((next || {})[k])).slice(0, 40)
+    .map((k) => `${k}: ${short((before || {})[k])} -> ${short((next || {})[k])}`);
+}
+export async function previewState(env, b, deps, from, parts) {
+  const diff = {}, problems = [];
+  if (parts.includes("profiles")) {
+    const pr = b.profiles;
+    if (!pr || typeof pr !== "object" || !pr.connections || typeof pr.connections !== "object") problems.push("profiles: not in this backup");
+    else {
+      const ids = Object.keys(pr.connections).filter((id) => /^[a-f0-9]{16}$/.test(id));
+      const data = await loadProfiles(env);
+      const paused = data.paused && Array.isArray(data.paused.ids);
+      const connections = {};
+      for (const id of ids) {
+        const before = profileFor(data, id, env);
+        let next = normalizeProfile(pr.connections[id] || {}, before.tier);
+        if (paused && next.enabled) next = normalizeProfile({ ...next, enabled: false }, next.tier);
+        const changes = profileDiff(before, next);
+        const widened = wideningChanges(before, next, TIERS);
+        if (changes.length || !data.connections[id]) connections[id] = { label: next.label || before.label || "", new: !data.connections[id], changes, ...(widened.length ? { widens: widened } : {}) };
+      }
+      const live = Object.keys(data.connections);
+      diff.profiles = { in_backup: ids.length, changed: Object.keys(connections).length, unchanged: ids.length - Object.keys(connections).length,
+        kept_not_in_backup: live.filter((id) => !ids.includes(id)).length, connections,
+        presets: pr.presets && typeof pr.presets === "object" ? { now: Object.keys(data.presets || {}).length, backup: Object.keys(pr.presets).length } : null,
+        ...(paused ? { note: "an emergency stop is active: restored connections would stay off" } : {}) };
+    }
+  }
+  if (parts.includes("settings")) {
+    const v = b.settings && typeof b.settings === "object" && !Array.isArray(b.settings) ? b.settings : null;
+    if (!v) problems.push("settings: not in this backup");
+    else {
+      const prevDoc = await env.STATE.get("settings", "json").catch(() => null);
+      const prev = prevDoc && prevDoc.values && typeof prevDoc.values === "object" ? prevDoc.values : {};
+      const changes = Object.keys(v).filter((k) => deps.settingRules && deps.settingRules[k]).filter((k) => String(prev[k] ?? "") !== String(v[k] ?? ""))
+        .map((k) => `${k}: ${k === "MCP_ALLOWED_ORIGINS" ? "[changed]" : short(prev[k] ?? "") + " -> " + short(v[k] ?? "")}`);
+      diff.settings = { changes };
+    }
+  }
+  if (parts.includes("tokens")) {
+    const t = b.tokens && typeof b.tokens === "object" && !Array.isArray(b.tokens) ? b.tokens : null;
+    if (!t) problems.push("tokens: not in this backup");
+    else {
+      const cur = await loadExtra(env);
+      const names = new Set(cur.tokens.map((x) => x.name));
+      const list = Array.isArray(t.tokens) ? t.tokens.filter((x) => x && x.name) : [];
+      diff.tokens = { default_preference: t.prefer_default || null, internal_token: t.internal_token ?? null, repository_rules: typeof t.repo_rules_text === "string",
+        preferences: list.filter((x) => names.has(x.name) && x.prefer).map((x) => `${x.name}: ${x.prefer}`),
+        missing: list.filter((x) => !names.has(x.name)).map((x) => String(x.name)) };
+    }
+  }
+  if (parts.includes("connect")) {
+    const c = b.connect && Array.isArray(b.connect.approved) ? b.connect.approved : null;
+    if (!c) problems.push("connect: not in this backup");
+    else {
+      const old = (await env.STATE.get(CONNECT_KV, "json").catch(() => null)) || {};
+      const now = Object.values(old.approved || {}).map((x) => String(x.account));
+      const next = c.filter((a) => a && /^\d{1,20}$/.test(String(a.id)) && a.account).map((a) => str(a.account, 100));
+      diff.connect = { added: next.filter((x) => !now.includes(x)), removed: now.filter((x) => !next.includes(x)) };
+    }
+  }
+  const d = await loadBackups(env);
+  d.preview = { from, parts, at: new Date().toISOString(), diff, problems };
+  if (d.pending && d.pending.op === "preview") d.pending = null;
+  await saveBackups(env, d);
+  return { ok: true, dry_run: true, from, parts, diff, problems };
+}
+
 export async function restoreState(env, b, deps) {
   const from = parseFrom(b && b.from);
   if (!from) return { status: 400, error: "from: latest, save:<name> or commit:<40-hex sha>" };
   const p = parseParts(b.parts !== undefined ? b.parts : PARTS);
   if (p.bad.length || !p.parts.length) return { status: 400, error: `parts: give some of ${PARTS.join(", ")}` };
+  if (b.dry_run === true) return previewState(env, b, deps, from, p.parts); // G15b
   const parts = p.parts, done = {}, problems = [];
   const at = new Date().toISOString();
 

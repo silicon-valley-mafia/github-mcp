@@ -10,14 +10,14 @@ name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$'
 op="${OP:-catalog}"; arg="${ARG:-}"; parts="${PARTS:-profiles,settings,tokens,connect}"
 case "$op" in
   save|delete) { [[ "$arg" =~ $name_re ]] && [[ "$arg" != *..* ]]; } || { echo "::error::bad name"; exit 1; } ;;
-  restore)
+  restore|preview)
     ok=0
     [ "$arg" = latest ] && ok=1
     if [[ "$arg" == save:* ]]; then n="${arg#save:}"; [[ "$n" =~ $name_re ]] && [[ "$n" != *..* ]] && ok=1; fi
     [[ "$arg" =~ ^commit:[a-f0-9]{40}$ ]] && ok=1
     [ "$ok" = 1 ] || { echo "::error::bad restore source"; exit 1; } ;;
   catalog) arg="" ;;
-  *) echo "::error::op must be save, delete, restore or catalog"; exit 1 ;;
+  *) echo "::error::op must be save, delete, preview, restore or catalog"; exit 1 ;;
 esac
 [[ "$parts" =~ ^[a-z,]{1,60}$ ]] || { echo "::error::bad parts"; exit 1; }
 
@@ -67,7 +67,7 @@ case "$op" in
       git rm -q -r "$d"; git commit -q -m "profiles: delete named save $arg"
       if push_retry; then result_detail="deleted $arg"; else result_ok=false; result_detail="delete $arg: push failed"; fi
     else result_detail="no save named $arg (already gone)"; fi ;;
-  restore)
+  restore|preview) # G15b: preview = the same read sent with dry_run: true (the Worker writes nothing but the preview)
     case "$arg" in
       latest) ref=HEAD; dir=profiles ;;
       save:*) ref=HEAD; dir="profiles/saves/${arg#save:}" ;;
@@ -80,16 +80,16 @@ case "$op" in
       for f in profiles settings tokens connect; do
         if git cat-file -e "$ref:$dir/$f.json" 2>/dev/null; then git show "$ref:$dir/$f.json" > "$work/$f.json"; else echo null > "$work/$f.json"; fi
       done
-      jq -n --arg from "$arg" --arg parts "$parts" --slurpfile p "$work/profiles.json" --slurpfile s "$work/settings.json" \
+      jq -n --arg from "$arg" --arg parts "$parts" --argjson dry "$([ "$op" = preview ] && echo true || echo false)" --slurpfile p "$work/profiles.json" --slurpfile s "$work/settings.json" \
         --slurpfile t "$work/tokens.json" --slurpfile c "$work/connect.json" \
-        '{action:"restore_state", from:$from, parts:$parts, profiles:$p[0], settings:$s[0], tokens:$t[0], connect:$c[0]}' > "$work/q.json"
+        '{action:"restore_state", from:$from, parts:$parts, dry_run:$dry, profiles:$p[0], settings:$s[0], tokens:$t[0], connect:$c[0]}' > "$work/q.json"
       rm -f "$work/profiles.json" "$work/settings.json" "$work/tokens.json" "$work/connect.json"
       code=$(post "$work/q.json"); rm -f "$work/q.json"
       if [ "$code" != 200 ] || [ "$(jq -r '.ok' "$work/post.out" 2>/dev/null)" != true ]; then
         result_ok=false; result_detail="restore $arg: the Worker answered HTTP $code $(jq -r '.error // empty' "$work/post.out" 2>/dev/null | head -c 200)"
       else
         np=$(jq '.problems | length' "$work/post.out")
-        echo "### Restore from $arg: parts $(jq -r '.parts | join(", ")' "$work/post.out"); $np problem(s) (details on the admin page)" >> "$GITHUB_STEP_SUMMARY"
+        echo "### ${op^} from $arg: parts $(jq -r '.parts | join(", ")' "$work/post.out"); $np problem(s) (details on the admin page)" >> "$GITHUB_STEP_SUMMARY"
         result_detail=""   # the Worker stored its own result (KV profiles_backups.last)
       fi
       rm -f "$work/post.out"

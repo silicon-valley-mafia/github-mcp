@@ -450,6 +450,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     const r = await restoreState(env, b, { applySettings: (e, v, src) => applySettings(e, v, src, onSettings), setRepoVariable,
       settingRules: SETTING_RULES, clientKeys });
     if (r.error) return j({ error: r.error }, r.status || 400);
+    if (r.dry_run) return j(r); // G15b preview: nothing changed, no snapshot
     const s = await env.STATE.get("admin", "json");
     if (s) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
     const snapshot = await requestSnapshot(env, `restore ${r.from}`);
@@ -726,7 +727,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = await readBody(request);
     const r = await backupsAdmin(env, b, { dispatch: (inputs) => dispatchWorkflow(env, BACKUP_WORKFLOW, inputs) });
     if (r.error) return j({ error: r.error, ...(r.exists ? { exists: true } : {}) }, r.status || 400);
-    logEvent(s, `backups: ${r.started.op}${r.started.arg ? " " + r.started.arg : ""}${r.started.op === "restore" ? " (" + r.started.parts + ")" : ""} started`);
+    logEvent(s, `backups: ${r.started.op}${r.started.arg ? " " + r.started.arg : ""}${r.started.op === "restore" || r.started.op === "preview" ? " (" + r.started.parts + ")" : ""} started`);
     await saveState(env, s);
     return j(r);
   }
@@ -1015,7 +1016,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <h2>Backups (private config repo)</h2><p class="muted">Every save on this page is already copied to the private config repo (<code>profiles/</code>: connections + presets, settings, token page, connect-App approvals; never a token) and its git history keeps every version. Here you can also keep <b>named saves</b> and <b>restore</b> any of them. Each button starts the workflow "ops: profiles backups" (about a minute). A restore replaces the ticked parts: each connection in the backup gets an undo entry, connections not in the backup stay as they are, settings are also written to their repo variables, and tokens themselves are never in a backup (paste them again).</p>
 <p>Save the current state as <input id="bname" class="s22" placeholder="e.g. before-cleanup"> <button id="bsave">Save</button> <button id="bref">Refresh list</button> <span id="bmsg"></span></p>
 <p>Restore these parts: <label><input type="checkbox" data-bp="profiles" checked> connections + presets</label> <label><input type="checkbox" data-bp="settings" checked> settings</label> <label><input type="checkbox" data-bp="tokens" checked> token page</label> <label><input type="checkbox" data-bp="connect" checked> connect-App approvals</label></p>
-<table><thead><tr><th>backup</th><th>time (UTC)</th><th>contents</th><th></th></tr></thead><tbody id="brows"></tbody></table><p class="muted" id="bstate"></p>
+<table><thead><tr><th>backup</th><th>time (UTC)</th><th>contents</th><th></th></tr></thead><tbody id="brows"></tbody></table><div id="bprev"></div><p class="muted" id="bstate"></p>
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
 <p id="lchecks"></p><p>Other tools: <input id="lextra" class="s28" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
 <h2>&#x1F5C2;&#xFE0F; Repos</h2><p class="muted">The repositories the server writes on its own (repo variables). Pick one in the box (your repositories are listed) and press <b>Save</b>; it must exist and be writable with the main token. A runner reads these when it starts: after a save press <b>Hand over now</b> (Status) to use it at once. Switching the audit log keeps the old one readable for the Usage page.</p>
@@ -1234,16 +1235,25 @@ $("crun").textContent=d.runner_at?"Runner report from "+d.runner_at+" (sent when
 $("crows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ca]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ca,n=tr.dataset.cn;if(!confirm(a==="approve"?"Approve "+n+"? The MCP may then read and write the repositories "+n+" gave the App.":"Revoke "+n+"? The MCP stops using this installation within a minute."))return;const {s,d}=await api("/admin/api/connect",{action:a,id:tr.dataset.c});rmsg("cmsg",s,d,s===200?(a==="approve"?"approved ":"revoked ")+n:"");cLoad()});
 cLoad();
 xLoad();
-async function bLoad(){const {s,d}=await api("/admin/api/backups");if(s!==200)return;const row=(k,label,at,what,del)=>'<tr data-b="'+esc(k)+'" data-bl="'+esc(label)+'"><td>'+(k.startsWith("save:")?'<code>'+esc(label)+'</code>':esc(label))+'</td><td class="muted">'+esc(at||"")+'</td><td>'+esc(what||"")+'</td><td><button data-ba="restore">Restore</button>'+(del?' <button data-ba="delete">Delete</button>':'')+'</td></tr>';
+async function bLoad(){const {s,d}=await api("/admin/api/backups");if(s!==200)return;const row=(k,label,at,what,del)=>'<tr data-b="'+esc(k)+'" data-bl="'+esc(label)+'"><td>'+(k.startsWith("save:")?'<code>'+esc(label)+'</code>':esc(label))+'</td><td class="muted">'+esc(at||"")+'</td><td>'+esc(what||"")+'</td><td><button data-ba="preview" title="G15b: show what a restore would change, connection by connection; nothing is changed">Preview</button> <button data-ba="restore">Restore</button>'+(del?' <button data-ba="delete">Delete</button>':'')+'</td></tr>';
 $("brows").innerHTML=[row("latest","latest snapshot","","the current copy in profiles/",false),...d.saves.map((x)=>row("save:"+x.name,x.name,x.at,(x.connections==null?"?":x.connections)+" connection(s)",true)),...d.versions.map((v)=>row("commit:"+v.sha,"version "+v.sha.slice(0,8),v.at,v.message,false))].join("");
-$("bstate").textContent=(d.pending?"Running: "+d.pending.op+(d.pending.arg?" "+d.pending.arg:"")+" (started "+d.pending.at+"). ":"")+(d.last?"Last result ("+d.last.at+"): "+(d.last.ok?"":"PROBLEM - ")+d.last.detail+". ":"")+(d.catalog_at?"List from "+d.catalog_at+".":"No list yet: press Refresh list.")}
+$("bstate").textContent=(d.pending?"Running: "+d.pending.op+(d.pending.arg?" "+d.pending.arg:"")+" (started "+d.pending.at+"). ":"")+(d.last?"Last result ("+d.last.at+"): "+(d.last.ok?"":"PROBLEM - ")+d.last.detail+". ":"")+(d.catalog_at?"List from "+d.catalog_at+".":"No list yet: press Refresh list.");bPrev(d.preview)}
+function bPrev(p){const box=$("bprev");if(!p){box.innerHTML="";return}const D=p.diff||{};let h='<h3>Preview of a restore from '+esc(p.from)+' ('+esc((p.parts||[]).join(", "))+') \u2014 '+esc(p.at)+'</h3><p class="muted">Nothing has been changed yet.</p>';
+if(D.profiles){const P=D.profiles;h+='<p><b>Connections:</b> '+P.changed+' would change, '+P.unchanged+' unchanged, '+P.kept_not_in_backup+' not in the backup stay as they are'+(P.note?" ("+esc(P.note)+")":"")+'.</p><ul>'+Object.entries(P.connections).map(([id,c])=>'<li><code>'+esc(id)+'</code> '+esc(c.label)+(c.new?" (new)":"")+(c.widens?' <span class="err">WIDENS: '+esc(c.widens.join("; "))+'</span>':"")+'<br><span class="muted">'+c.changes.map(esc).join("<br>")+'</span></li>').join("")+'</ul>'}
+if(D.settings)h+='<p><b>Settings:</b> '+(D.settings.changes.length?D.settings.changes.map(esc).join("; "):"no change")+'</p>';
+if(D.tokens)h+='<p><b>Token page:</b> '+esc([D.tokens.default_preference?"default "+D.tokens.default_preference:"",D.tokens.preferences.length?D.tokens.preferences.join(", "):"",D.tokens.missing.length?"not on the page now: "+D.tokens.missing.join(", "):""].filter(Boolean).join("; ")||"no change")+'</p>';
+if(D.connect)h+='<p><b>Connect approvals:</b> '+esc((D.connect.added.length?"+"+D.connect.added.join(", +"):"")+(D.connect.removed.length?" -"+D.connect.removed.join(", -"):"")||"no change")+'</p>';
+if(p.problems&&p.problems.length)h+='<p class="err">'+esc(p.problems.join("; "))+'</p>';
+h+='<p><button id="bprevgo" data-from="'+esc(p.from)+'" data-parts="'+esc((p.parts||[]).join(","))+'">Restore exactly this</button></p>';box.innerHTML=h;
+$("bprevgo").onclick=async()=>{const f=$("bprevgo").dataset.from,ps=$("bprevgo").dataset.parts.split(",");if(!confirm("Restore "+ps.join(", ")+" from "+f+" as previewed?"))return;await bPost({action:"restore",from:f,parts:ps},"restoring from "+f)}}
 let bTimer=null;const bLater=()=>{clearTimeout(bTimer);let n=0;const t=()=>{bLoad();if(++n<6)bTimer=setTimeout(t,20000)};bTimer=setTimeout(t,20000)};
 const bPost=async(body,ok)=>{let r;try{r=await api("/admin/api/backups",body)}catch(e){$("bmsg").innerHTML='<span class="err">'+esc(String((e&&e.message)||e))+'</span>';return null}rmsg("bmsg",r.s,r.d,ok);if(r.s===200){bLoad();bLater()}return r};
 $("bsave").onclick=async()=>{const n=$("bname").value.trim();if(!n)return;const r=await bPost({action:"save",name:n},"saving as "+n);if(r&&r.s===409&&confirm("A save named "+n+" exists. Replace it with the current state?"))await bPost({action:"save",name:n,overwrite:true},"replacing "+n)};
 $("bref").onclick=()=>bPost({action:"refresh"},"refreshing the list");
 $("brows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ba]");if(!b)return;const tr=b.closest("tr");const k=tr.dataset.b,l=tr.dataset.bl;if(b.dataset.ba==="delete"){if(!confirm("Delete the save "+l+"? (It stays in the config repo history.)"))return;await bPost({action:"delete",name:k.slice(5)},"deleting "+l);return}
 const parts=[...document.querySelectorAll("[data-bp]")].filter((x)=>x.checked).map((x)=>x.dataset.bp);if(!parts.length){$("bmsg").textContent="tick at least one part";return}
-if(!confirm("Restore "+parts.join(", ")+" from "+l+"? The live values are replaced (connections keep an undo entry)."))return;await bPost({action:"restore",from:k,parts},"restoring from "+l)});
+if(b.dataset.ba==="preview"){await bPost({action:"preview",from:k,parts},"preview of "+l+" (about a minute)");return}
+if(!confirm("Restore "+parts.join(", ")+" from "+l+"? The live values are replaced (connections keep an undo entry). Tip: Preview shows the changes first."))return;await bPost({action:"restore",from:k,parts},"restoring from "+l)});
 bLoad();
 $("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};
 load();
