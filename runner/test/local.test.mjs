@@ -198,6 +198,8 @@ test("local.mjs end to end over stdio: protocol, owner check, server_info, audit
   assert.equal(info.lifecycle.mode, "local");
   assert.deepEqual(info.allowed_owners, ["only-me"]);
   assert.equal(info.audit_log.sink, "file");
+  // 2026-12-13: why a write failed and how many events were lost were not shown (last_error has the repo name hidden)
+  assert.deepEqual([info.audit_log.dropped, info.audit_log.last_error], [0, null]);
   assert.equal(info.storage.scratch_dir, path.join(tmp, "scratch"));
   assert.equal(byId.get(4).result.isError, true);
   assert.match(byId.get(4).result.content[0].text, /not allowed/);
