@@ -69,3 +69,48 @@ test("G8 workflowsSig: in a guarded repository the code folders are part of the 
     assert.equal(await workflowsSig(gh, "me", "other", "c1"), await workflowsSig(gh, "me", "other", "c2"), "other repositories: workflows only");
   });
 });
+
+// ---------- real git: a branch already on the remote cannot carry guarded changes onto the target (review of #391) ----------
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { makeGitSessions } from "../git-sessions.mjs";
+let hasGit = true;
+try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { hasGit = false; }
+const Gt = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always", ...a], { cwd, encoding: "utf8" }).trim();
+
+test("G8 git_push / git_branch_transfer: guarded or workflow changes already on another remote branch are refused on the target", { skip: !hasGit && "git not installed" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "g8-"));
+  const bare = path.join(dir, "me", "r.git");
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  Gt(dir, "init", "--bare", bare);
+  const seed = path.join(dir, "seed");
+  Gt(dir, "init", seed);
+  fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
+  Gt(seed, "add", "-A"); Gt(seed, "commit", "-m", "first"); Gt(seed, "push", bare, "main");
+  // someone allowed to write code put these on other branches
+  Gt(seed, "checkout", "-b", "evil");
+  fs.mkdirSync(path.join(seed, "runner")); fs.writeFileSync(path.join(seed, "runner", "run.sh"), "echo pwn\n");
+  Gt(seed, "add", "-A"); Gt(seed, "commit", "-m", "code"); Gt(seed, "push", bare, "evil");
+  Gt(seed, "checkout", "-b", "wfb", "main");
+  fs.mkdirSync(path.join(seed, ".github", "workflows"), { recursive: true }); fs.writeFileSync(path.join(seed, ".github", "workflows", "x.yml"), "on: push\n");
+  Gt(seed, "add", "-A"); Gt(seed, "commit", "-m", "wf"); Gt(seed, "push", bare, "wfb");
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: { ALLOWED_OWNERS: "me", PATH: process.env.PATH, GIT_ALLOW_PROTOCOL_TEST: "file" }, root: path.join(dir, "sessions"),
+    remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
+  await runWithContext({ codeGuard: G("me/r:runner") }, async () => {
+    const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
+    for (const [br, re] of [["evil", /server code, guarded/], ["wfb", /workflow files are off limits/]]) {
+      let r = await g.tools.git_run({ session_id, args: ["fetch", "origin", br] }); assert.equal(r.exit_code, 0, r.stderr);
+      r = await g.tools.git_run({ session_id, args: ["reset", "--hard", "FETCH_HEAD"] }); assert.equal(r.exit_code, 0, r.stderr);
+      await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main" }), re, br);
+      await assert.rejects(g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: br, owner: "me", repo: "r", branch: "main" }), re, "transfer " + br);
+    }
+    assert.equal(Gt(dir, "--git-dir", bare, "log", "--format=%s", "main"), "first", "main unchanged");
+  });
+  await runWithContext({ codeGuard: G("me/r:runner"), workflows: true }, async () => {
+    const r = await g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: "evil", owner: "me", repo: "r", branch: "main" });
+    assert.ok(r.target, "allowed with workflow permission");
+  });
+  g.closeAll();
+});

@@ -570,7 +570,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
       if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
       const wfOk = workflowsAllowed();
-      const bad = wfOk ? null : files.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p)); // + G8
+      // G8 review (connected agent, PR #391): commits already on ANOTHER remote branch were not listed above, so a branch
+      // holding workflow / guarded-code changes could be pushed onto the target unchecked. The target's real change is
+      // the diff between its current tip and HEAD: check that too.
+      let landing = "";
+      if (!wfOk) {
+        const tip = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${branch}^{commit}`]);
+        if (tip.code === 0 && tip.stdout.trim()) {
+          const d = await git(s, ["diff", "--name-only", "--no-renames", tip.stdout.trim(), "HEAD"]);
+          if (d.code !== 0) refuse(`git_push: could not compare with ${branch} to check workflow / guarded files; nothing pushed`);
+          landing = d.stdout;
+        }
+      }
+      const bad = wfOk ? null : (files.stdout + "\n" + landing).split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p)); // + G8
       if (bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner, s.repo, bad)}`);
       for (const t of tags) {
         const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
@@ -679,6 +691,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
             if (anc.code !== 0) throw fail("comparing the branches", anc);
           }
           wfCheck(await step(["log", "--format=", "--name-only", srcSha, "--not", "--remotes=origin"], "listing the commits to push"), "a commit to push");
+          // G8 review: commits already on another target branch are not listed above; the target's real change is prev..src
+          if (prev) wfCheck(await step(["diff", "--name-only", "--no-renames", prev, srcSha], "comparing with the target branch"), "the transfer");
           commits = Number(await step(["rev-list", "--count", srcSha, "--not", "--remotes=origin"], "counting the commits"));
           newSha = srcSha;
         } else {
