@@ -115,11 +115,19 @@ const okReply = (body) => { try { const m = JSON.parse(body); return !!(m && m.r
 function capture(res) {
   const parts = [];
   let status = 200;
+  let ended = false;
   let headers = { "content-type": "application/json", "cache-control": "no-store" };
   const fake = {
     writeHead(s, h) { status = s; if (h) headers = h; return fake; },
     setHeader() {}, write(c) { if (c) parts.push(Buffer.from(c)); return true; },
-    end(c) { if (c && typeof c !== "function") parts.push(Buffer.from(c)); },
+    end(c) { if (c && typeof c !== "function") parts.push(Buffer.from(c)); ended = true; },
+    // low list: the queue's "caller hung up" check listens on the REAL response (a keyed call waiting for a slot is
+    // dropped when the Worker gives up, like an unkeyed one)
+    on(ev, f) { if (res && typeof res.on === "function") res.on(ev, f); return fake; },
+    off(ev, f) { if (res && typeof res.off === "function") res.off(ev, f); return fake; },
+    get writableFinished() { return ended; },
+    get writableEnded() { return ended || !!(res && res.writableEnded); },
+    get destroyed() { return !!(res && res.destroyed); },
   };
   return { fake, result: () => ({ status, headers, body: Buffer.concat(parts).toString("utf8") }) };
 }
@@ -159,6 +167,8 @@ export function withIdempotency(httpHandler, store) {
     }
 
     const key = String(args[ARG]);
+    // low list: per connection (x-mcp-conn from the Worker), so two connections never share a key
+    const scope = String(req.headers && req.headers["x-mcp-conn"] || "").slice(0, 100);
     const id = msg.id;
     const toolErr = (text) => send(res, 200, { "content-type": "application/json", "cache-control": "no-store" },
       JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } }));
@@ -166,7 +176,7 @@ export function withIdempotency(httpHandler, store) {
 
     const { [ARG]: _drop, ...rest } = args;
     const name = String(msg.params.name || "");
-    const b = store.begin(key, argsHash(name, rest));
+    const b = store.begin(scope + "\n" + key, argsHash(name, rest));
     if (b.kind === "conflict") {
       return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
     }
@@ -186,6 +196,8 @@ export function withIdempotency(httpHandler, store) {
       await httpHandler(replay(body), cap.fake);
     } catch (e) { b.finish("", false, true); throw e; }
     const out = cap.result();
+    // dropped in the queue because the caller hung up: nothing ran, so the key stays free (not "outcome unknown")
+    if (out.body === "" && (res.destroyed || res.writableEnded)) { b.finish("", false, false); return; }
     const ok = out.status === 200 && okReply(out.body);
     b.finish(out.body, ok, !ok && unclearReply(out.body));
     return send(res, out.status, out.headers, out.body);

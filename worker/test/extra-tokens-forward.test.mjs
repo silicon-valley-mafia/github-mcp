@@ -79,3 +79,10 @@ test("GET /runner/tokens: runner key only; returns the decrypted list", async ()
   const d = await r.json();
   assert.deepEqual(d.tokens, [{ name: "friend", token: TOK, prefer: "default" }]);
 });
+
+test("G-F (agent review low list): x-mcp-conn = the connection id (idempotency keys per connection); the client cannot set it", async () => {
+  const env = await setup({ tier: "read-write" }); forwarded = [];
+  await call(env, { "x-mcp-conn": "someone-else" });
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].headers["x-mcp-conn"], await keyId(MCP_KEY));
+});

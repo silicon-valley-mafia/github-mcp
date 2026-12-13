@@ -553,7 +553,7 @@ export async function handleAdmin(request, env, path, deps) {
     if (!names.length) return j({ error: "values: give at least one runner setting" }, 400);
     const canon = {};
     for (const name of names) {
-      if (!RUNNER_SETTINGS[name]) return j({ error: `${name}: not a runner setting (known: ${RUNNER_SETTING_NAMES.join(", ")})` }, 400);
+      if (!Object.hasOwn(RUNNER_SETTINGS, name)) return j({ error: `${name}: not a runner setting (known: ${RUNNER_SETTING_NAMES.join(", ")})` }, 400);
       const c = canonicalRunnerSetting(name, given[name]);
       if (c.error) return j({ error: c.error }, 400);
       canon[name] = c.value;

@@ -836,6 +836,8 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-token-pin": tokenPinHeader(conn ? conn.profile : null) };
   // #155: which of the server's own tokens (main / reserve) this connection may use; extra ones are in x-mcp-tokens.
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-token-access": tokenAccessHeader(conn ? conn.profile : null) };
+  // low list: idempotency keys are kept per connection on the runner (same key from two connections = two writes)
+  if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-conn": conn ? String(conn.id) : await keyId(clientKey) };
   if (unwrapped) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
     else bodyOut = JSON.stringify({ ...msg, params });

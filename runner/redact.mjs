@@ -23,7 +23,9 @@ export const EXACT_TOOLS = new Set(["read_file_any_size", "read_blob", "read_fil
 // G2 audit 2026-12-10: redaction only ever rewrites REPLIES (withRedaction wraps res.end); request arguments - the
 // content a tool writes - are handed on byte for byte, so a scrubbed value can't be persisted by the server itself.
 const SECRET_ENV = ["MCP_GH_PAT", "RESERVE_PAT", "MCP_GH_PAT_B", "RUNNER_KEY", "AUDIT_LOG_TOKEN", "CONFIG_TOKEN",
-  "CLOUDFLARE_API_TOKEN", "GH_APP_PRIVATE_KEY", "MCP_KEY", "GITHUB_TOKEN", "GH_TOKEN"];
+  "CLOUDFLARE_API_TOKEN", "GH_APP_PRIVATE_KEY", "MCP_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+  // agent review 2026-12-13 (low list): the connect App key (#187) was missing
+  "GH_CONNECT_APP_PRIVATE_KEY"];
 
 // Shapes. Each regex must match only characters that need no JSON escaping, except the PEM block, whose escaped
 // newlines (\n) sit wholly inside the match.
