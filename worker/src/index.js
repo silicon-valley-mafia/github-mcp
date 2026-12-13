@@ -13,6 +13,7 @@
 
 export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
+import { housekeepingTick } from "./housekeeping-backstop.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
@@ -1243,5 +1244,6 @@ export default {
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
     ctx.waitUntil(snapshotTick(env).catch(() => {}));
     ctx.waitUntil(oauthSweep(env).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
+    ctx.waitUntil(housekeepingTick(env).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
   },
 };

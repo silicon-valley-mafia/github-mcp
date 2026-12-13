@@ -403,6 +403,12 @@ your-name/busy-repo logs_artifacts 10   # keep run records, drop logs
 No variable = the weekly run does nothing. An invalid line is reported and skipped; the other lines still run,
 and the run is marked failed so you notice. Weekly deletion needs the full tier, like a manual `dry_run: false`.
 
+**Backstop:** GitHub does not always start a scheduled workflow (for example when the workflow file was last
+changed by a bot or App, or under load). From Sunday 03:30 UTC the Worker's cron therefore checks, at most once an
+hour, whether this week's housekeeping run exists. If not, and `HOUSEKEEPING_SCHEDULE` lists a target, it starts
+the workflow once (empty repo = run the schedule) with `MCP_GH_PAT`. Turn it off with the Worker variable
+`HOUSEKEEPING_BACKSTOP=off`; another workflow file name goes in `HOUSEKEEPING_WORKFLOW`.
+
 ## Changes in runner 0.8.3 – 0.8.5
 
 - `update_ref` and `delete_branch` are **atomic**: GitHub itself checks that the ref is still at the commit that was
