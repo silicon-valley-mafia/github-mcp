@@ -45,10 +45,11 @@ function checkPath(x) {
 // Scope qualifiers inside a search query: repo:o/r, user:o, org:o (any case, optionally quoted).
 export function searchScopes(query) {
   const repos = [], owners = [];
-  const re = /(?:^|\s)-?(repo|user|org):"?([^\s"]+)"?/gi;
+  // Agent review G29 (2026-12-13): also right after "(" - "repo:ok/x OR (repo:victim/private)" hid the 2nd scope.
+  const re = /(?:^|[\s(])-?(repo|user|org):"?([^\s")]+)"?/gi;
   let m;
   while ((m = re.exec(String(query ?? "")))) {
-    if (m[0].trim().startsWith("-")) continue; // an exclusion narrows the search, it is not a scope
+    if (m[0].replace(/^[\s(]+/, "").startsWith("-")) continue; // an exclusion narrows the search, it is not a scope
     const kind = m[1].toLowerCase(), v = m[2];
     if (kind === "repo") { const [o, r] = v.split("/"); repos.push({ owner: o || "", repo: r || "" }); }
     else owners.push(v);

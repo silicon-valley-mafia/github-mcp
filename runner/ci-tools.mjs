@@ -162,10 +162,21 @@ export function triageLog(text, tailLines = CI_LIMITS.logLinesDefault) {
 
 // search_job_log core: whole log -> matching lines with context, paged by line number. Pure (tested directly).
 // ignore entries are lower-cased; "*" = any run of characters, everything else is literal.
+// Agent review G18 (2026-12-13): the old version built a regex ".*a.*b.*..." - each "*" multiplied the backtracking
+// (3.3 s at six stars), blocking the event loop for every connection. Linear-time glob match, no regex.
+export function globMatch(p, s) {
+  let pi = 0, si = 0, star = -1, mark = 0;
+  while (si < s.length) {
+    if (pi < p.length && p[pi] !== "*" && p[pi] === s[si]) { pi++; si++; }
+    else if (pi < p.length && p[pi] === "*") { star = pi++; mark = si; }
+    else if (star >= 0) { pi = star + 1; si = ++mark; }
+    else return false;
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
+}
 export function ignoreMatch(ignore, name) {
-  return ignore.some((p) => p.includes("*")
-    ? new RegExp("^" + p.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$").test(name)
-    : p === name);
+  return ignore.some((p) => p.includes("*") ? globMatch(p, name) : p === name);
 }
 
 export function searchLog(text, { pattern, ignore_case, context, max_matches, offset } = {}) {

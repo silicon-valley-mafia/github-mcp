@@ -29,6 +29,10 @@ export const SOFT_INTERNAL_AREAS = new Set(["polling"]);
 const ALIASES = { main: "main", mine: "main", me: "main", pat: "main", user: "main", primary: "main",
   reserve: "reserve", app: "reserve", bot: "reserve" };
 const EXTRA_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+// Agent review G16 (2026-12-13): words with a meaning of their own in rules / connection lists can't be extra-token
+// names - "bot" or "user" typed in a rule meant the reserve App / main token, not a token of that name.
+export const RESERVED_TOKEN_NAMES = new Set(["primary", "app", "reserve_pat", "main", "mine", "me", "pat", "user", "reserve", "bot",
+  "auto", "default", "all", "none", "on", "off", "yes", "no"]);
 const PATTERN_RE = /^[A-Za-z0-9_.*-]{1,100}\/[A-Za-z0-9_.*-]{1,100}$/;
 
 // "main" | "reserve" | an extra token name | null (invalid).
