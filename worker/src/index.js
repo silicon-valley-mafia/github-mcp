@@ -19,7 +19,7 @@ import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
-import { keyId, loadProfiles, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
+import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
@@ -101,7 +101,7 @@ async function connectionProfile(env, key) {
   if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) {
     return isOAuthKey(key) ? { id: await keyId(key), profile: normalizeProfile({ tier: "read-only" }) } : null;
   }
-  let data = await loadProfiles(env);
+  let data = await loadProfilesForCall(env); // G17: parsed once per stored value, not on every call
   if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
   return { id, profile: profileFor(data, id, env) };

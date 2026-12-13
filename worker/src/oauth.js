@@ -543,6 +543,21 @@ export function dismissRestore(data, conn) {
   return { dismissed: true };
 }
 
+// Agent review G13 (2026-12-13): "Reset" on the admin page used to DELETE the row. For an OAuth sign-in whose grant
+// is still alive that left a working connection (default tier) that was no longer listed and that an emergency stop
+// (which switches off the listed rows) did not reach. Now: a sign-in that is still alive keeps its row - label and
+// index kept, permissions back to the default tier. Ended sign-ins (grant gone) are deleted as before.
+// -> the row to store, or null = delete it (not an OAuth row, or its sign-in has ended).
+export async function resetRow(env, data, conn) {
+  const row = data.connections && data.connections[conn];
+  const label = row ? String(row.label || "") : "";
+  const idx = data.oauth && data.oauth[conn];
+  if (!label.startsWith(OAUTH_LABEL) && !(idx && idx.g)) return null;
+  if (idx && idx.g && env.STATE && !(await env.STATE.get(`oauth_grant:${idx.g}`))) return null;
+  const fallback = profileFor({ connections: {} }, conn, env).tier;
+  return normalizeProfile({ tier: fallback, label: label || `${OAUTH_LABEL}${(idx && idx.name) || "sign-in"}`.slice(0, 120) }, fallback);
+}
+
 export async function forgetSignIn(env, conn) {
   if (!env.STATE) return false;
   const data = await loadProfiles(env);

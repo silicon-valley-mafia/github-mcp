@@ -664,6 +664,27 @@ export async function loadProfiles(env) {
   const raw = env.STATE ? await env.STATE.get("profiles", "json") : null;
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
+// Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
+// JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
+// when the text differs from the last one this isolate parsed (the KV read stays, so a change - emergency stop,
+// switch-off - still applies on the very next call). The memo keeps the parse WITHOUT history (never needed there).
+// Read-only: callers that change and save profiles keep using loadProfiles (a fresh copy every time).
+let profilesMemo = null;
+export const _profilesMemo = () => profilesMemo;
+export function _resetProfilesMemo() { profilesMemo = null; }
+export async function loadProfilesForCall(env) {
+  const empty = { version: 1, connections: {} };
+  if (!env.STATE) return empty;
+  const text = await env.STATE.get("profiles", "text");
+  if (typeof text !== "string") return text && text.connections ? text : empty; // test doubles that hand back objects
+  if (profilesMemo && profilesMemo.kv === env.STATE && profilesMemo.text === text) return profilesMemo.data;
+  let raw = null;
+  try { raw = JSON.parse(text); } catch { raw = null; }
+  let data = raw && raw.connections ? raw : empty;
+  if (data !== empty && data.history) { data = { ...data }; delete data.history; }
+  profilesMemo = { kv: env.STATE, text, data };
+  return data;
+}
 export async function saveProfiles(env, data) {
   data.updated_at = new Date().toISOString();
   await env.STATE.put("profiles", JSON.stringify(data));

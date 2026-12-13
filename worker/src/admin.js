@@ -9,7 +9,7 @@ import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor,
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
-import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
+import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
@@ -664,7 +664,11 @@ export async function handleAdmin(request, env, path, deps) {
         return j({ error: "this connection was changed since you opened it (another tab, emergency stop, deploy or restore); reload it and make your change again", code: "stale", current: profileFor(data, b.id, env) }, 409);
       }
     }
-    if (b.reset) { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
+    if (b.reset) {
+      const keep = await resetRow(env, data, b.id); // G13: a live OAuth sign-in stays listed (and reachable by the stop)
+      if (keep) { data.connections[b.id] = keep; logEvent(s, `connection ${b.id} reset to default permissions (${keep.tier}); its sign-in is still live, so the row stays`); }
+      else { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
+    }
     else {
       const p = b.profile || {};
       if (p.tier !== undefined && !TIERS.includes(p.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
@@ -687,7 +691,7 @@ export async function handleAdmin(request, env, path, deps) {
     try { idle = await applyIdleLimit(env, data, b.id); } catch {}
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, b.reset ? "admin page: connection reset" : "admin page: connection saved");
-    return j({ ok: true, profile: b.reset ? null : data.connections[b.id], snapshot, ...(idle ? { oauth_idle_days_applied: idle.days } : {}) });
+    return j({ ok: true, profile: b.reset ? (data.connections[b.id] || null) : data.connections[b.id], snapshot, ...(idle ? { oauth_idle_days_applied: idle.days } : {}) });
   }
 
   // #131 extra GitHub tokens (other accounts' PATs). The page never receives a token back.
