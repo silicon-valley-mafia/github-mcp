@@ -97,8 +97,43 @@ export function hashValid(grant, h, now = Date.now()) {
 
 // ---- the Durable Object ----
 const memStore = (storage) => ({ get: (k) => storage.get(k), put: (k, v) => storage.put(k, v), delete: (k) => storage.delete(k) });
+// G9-G12 step 2: one named lock at a time per holder, waiters served in order, a holder that never releases loses the
+// lock after ttl_ms (the next waiter gets it). In memory: the object lives while it is used; a lost lock = free.
+export class Locks {
+  constructor() { this.m = new Map(); }
+  acquire(name, ttl = LOCK_TTL_MS, wait = LOCK_WAIT_MS) {
+    const l = this.m.get(name);
+    if (!l) return Promise.resolve(this.grant(name, { q: [] }, ttl));
+    return new Promise((res) => {
+      const w = { res, ttl };
+      w.t = setTimeout(() => { l.q = l.q.filter((x) => x !== w); res({ token: null, timeout: true }); }, wait);
+      l.q.push(w);
+    });
+  }
+  grant(name, l, ttl) {
+    l.token = crypto.randomUUID();
+    clearTimeout(l.timer);
+    l.timer = setTimeout(() => this.release(name, l.token), ttl);
+    this.m.set(name, l);
+    return { token: l.token };
+  }
+  release(name, token) {
+    const l = this.m.get(name);
+    if (!l || l.token !== token) return false;
+    clearTimeout(l.timer);
+    const next = l.q.shift();
+    if (next) { clearTimeout(next.t); next.res(this.grant(name, l, next.ttl)); } else this.m.delete(name);
+    return true;
+  }
+}
+export const LOCK_TTL_MS = 15000; // a save sequence (a few KV reads + writes) takes well under a second
+export const LOCK_WAIT_MS = 12000;
+export const DOC_KEYS = ["profiles", "admin"]; // KV keys that are loaded, changed and saved again
+export const DOC_FRESH_MS = 120000; // KV is consistent everywhere after ~60 s; the object's copy is only used before that
+const DOC_MAX = 1500000; // SQLite object values may be 2 MB
+
 export class AuthGuard {
-  constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); }
+  constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); this.locks = new Locks(); }
   async fetch(request) {
     let b = {};
     try { b = await request.json(); } catch {}
@@ -124,6 +159,18 @@ export class AuthGuard {
       let out = { ok: false };
       await this.state.blockConcurrencyWhile(async () => { out = await revokeKV(this.env, b, this.store); });
       return Response.json(out);
+    }
+    if (b.op === "lock") return Response.json(await this.locks.acquire(String(b.name || ""), Math.min(Number(b.ttl_ms) || LOCK_TTL_MS, 60000), Math.min(Number(b.wait_ms) || LOCK_WAIT_MS, 25000)));
+    if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
+    if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
+      const d = await this.state.storage.get(`doc:${b.name}`);
+      return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
+    }
+    if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
+      if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
+      else if (typeof b.text === "string" && b.text.length <= DOC_MAX) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+      else await this.state.storage.delete(`doc:${b.name}`); // too big / unknown: KV only
+      return Response.json({ ok: true });
     }
     return Response.json({ error: "bad op" }, { status: 400 });
   }
@@ -197,4 +244,56 @@ export const guard = {
   async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
   async revoke(env, b) { return (await call(env, { op: "revoke", ...b })) || revokeKV(env, b); },
 };
+
+// ---- G9-G12 step 2: the state lock ----
+// Every write of "profiles" / "admin" also goes to the object (wrapState, set up once per request in index.js), and
+// inside withStateLock reads of those keys come from the object's copy while it is fresher than KV can be. So two saves
+// never interleave, and a save can't be undone by a later save that started from an older KV copy.
+function view(env, raw, locked) {
+  const typed = (text, o) => {
+    if (text === null || text === undefined) return null;
+    const t = typeof o === "string" ? o : o && o.type;
+    return t === "json" ? JSON.parse(text) : text;
+  };
+  return new Proxy(raw, {
+    get(t, p) {
+      if (p === "get") return async (k, o) => {
+        if (locked && DOC_KEYS.includes(k)) {
+          const d = await call(env, { op: "doc_get", name: k });
+          if (d && d.has) return d.gone ? null : typed(d.text, o);
+        }
+        return t.get(k, o);
+      };
+      if (p === "put") return async (k, v, o) => {
+        await t.put(k, v, o);
+        if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
+      };
+      if (p === "delete") return async (k) => {
+        await t.delete(k);
+        if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
+      };
+      const v = t[p];
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+}
+function derive(env, raw, locked) {
+  const e = Object.create(env); // bindings, secrets and settings stay on the prototype
+  e.STATE = view(env, raw, locked);
+  e.__rawState = raw;
+  e.__stateLocked = locked;
+  return e;
+}
+export function wrapState(env) {
+  if (!env || !env.STATE || !env.AUTH_GUARD || env.__rawState) return env;
+  return derive(env, env.STATE, false);
+}
+export async function withStateLock(env, fn) {
+  if (!env || !env.STATE || !env.AUTH_GUARD || env.__stateLocked) return fn(env); // no object, or already held
+  const raw = env.__rawState || env.STATE;
+  const got = await call(env, { op: "lock", name: "state" });
+  const token = got && got.token;
+  try { return await fn(derive(env, raw, true)); } // a timed-out wait runs anyway (as before step 2), reads still fresh
+  finally { if (token) await call(env, { op: "unlock", name: "state", token }); }
+}
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
