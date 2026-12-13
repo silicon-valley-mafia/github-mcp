@@ -11,6 +11,7 @@ import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
+import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
@@ -247,6 +248,39 @@ export async function getRepoVariables(env, names) {
     if (vars.length < 100) break;
   }
   return { values };
+}
+
+// 2026-12-13 (🗂️ Repos): where a SECRET of this name lives (repository level and/or environments). Names only - a
+// secret's value can't be read. -> { at: ["repository", "environment custom-github-mcp", ...], error? }
+async function secretPlaces(env, name) {
+  const repo = env.GH_REPO;
+  if (!repo || !env.MCP_GH_PAT) return { at: [], error: "GH_REPO / MCP_GH_PAT not set" };
+  const h = { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" };
+  const get = async (u) => { try { const r = await fetch(u, { headers: h, signal: AbortSignal.timeout(10000) }); const d = r.status === 200 ? await r.json().catch(() => null) : (await r.body?.cancel().catch(() => {}), null); return { st: r.status, d }; } catch { return { st: 0, d: null }; } };
+  const at = [];
+  const top = await get(`https://api.github.com/repos/${repo}/actions/secrets/${name}`);
+  if (top.st === 200) at.push({ where: "repository", url: `https://api.github.com/repos/${repo}/actions/secrets/${name}` });
+  const envs = await get(`https://api.github.com/repos/${repo}/environments?per_page=100`);
+  for (const e of (envs.d && envs.d.environments) || []) {
+    const n = String(e && e.name || "");
+    if (!n) continue;
+    const u = `https://api.github.com/repos/${repo}/environments/${encodeURIComponent(n)}/secrets/${name}`;
+    if ((await get(u)).st === 200) at.push({ where: `environment ${n}`, url: u });
+  }
+  return { at, ...(envs.st && envs.st !== 200 ? { error: `environments: GitHub answered ${envs.st}` } : {}) };
+}
+// Can the main token write this repository? -> "" | reason
+async function repoWritable(env, full) {
+  if (!env.MCP_GH_PAT) return "MCP_GH_PAT not set";
+  try {
+    const r = await fetch(`https://api.github.com/repos/${full}`, { headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" }, signal: AbortSignal.timeout(10000) });
+    if (r.status === 404 || r.status === 403) { try { await r.body?.cancel(); } catch {} return `${full}: not found or no access with the main token (create it first, or check the name)`; }
+    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return `${full}: GitHub answered ${r.status}`; }
+    const d = await r.json().catch(() => ({}));
+    if (d && d.archived) return `${full} is archived`;
+    if (d && d.permissions && d.permissions.push === false) return `${full}: the main token can only read it`;
+    return "";
+  } catch { return `${full}: no answer from GitHub`; }
 }
 
 let repoCache = null; // { at, repos, error }
@@ -538,6 +572,67 @@ export async function handleAdmin(request, env, path, deps) {
     return j({ ok: failed.length === 0, values: canon, variables: results,
       applied_now: appliedNow,
       note: "runner settings: the runner reads these when it starts (a running runner keeps its old values until it stops or is restarted); Worker settings (scope worker) apply at once",
+      ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
+  }
+
+  if (path === "/admin/api/repos" && request.method === "GET") {
+    // 2026-12-13 (owner: "changing of repos 1-3 clicks away"): the repositories the server writes on its own.
+    const [vars, rc, sec, live] = await Promise.all([
+      getRepoVariables(env, REPO_SETTING_NAMES), listRepos(env), secretPlaces(env, "AUDIT_LOG_REPO"),
+      deps.runnerLive ? deps.runnerLive(env).catch(() => null) : null,
+    ]);
+    const auditNow = (((live && live.storage && live.storage.repos) || []).find((r) => (r.roles || []).includes("audit")) || {}).repo || "";
+    const used = REPO_SETTING_NAMES.map((n) => vars.values[n]).filter(Boolean);
+    return j({
+      settings: REPO_SETTING_NAMES.map((name) => ({ name, value: vars.values[name] ?? "", label: REPO_SETTINGS[name].label, help: REPO_SETTINGS[name].help,
+        list: !!REPO_SETTINGS[name].list, off: !!REPO_SETTINGS[name].off })),
+      audit_in_use: auditNow, audit_secret: sec.at.map((x) => x.where),
+      choices: repoOptions(rc.repos.filter((r) => !r.endsWith("/*")), used), choices_error: rc.error || null,
+      ...(vars.error ? { error: `could not read the repo variables: ${vars.error}` } : {}),
+    });
+  }
+  if (path === "/admin/api/repos" && request.method === "POST") {
+    // Body: { name, value, drop_secret?: true }. One setting per save. A repository must exist and be writable with the
+    // main token. AUDIT_LOG_REPO: the one used until now moves to AUDIT_LOG_REPOS_OLD (still read by the Usage page).
+    const b = await readBody(request);
+    const name = String((b && b.name) || "");
+    const c = canonicalRepoSetting(name, b && b.value);
+    if (c.error) return j({ error: c.error }, 400);
+    if (c.value && c.value !== "off" && !REPO_SETTINGS[name].list) {
+      const why = await repoWritable(env, c.value);
+      if (why) return j({ error: why }, 400);
+    }
+    const vars = await getRepoVariables(env, [name, "AUDIT_LOG_REPOS_OLD"]);
+    if (vars.error) return j({ error: `could not read the repo variables: ${vars.error}` }, 502);
+    const results = {};
+    if (name === "AUDIT_LOG_REPO" && c.value) {
+      const live = deps.runnerLive ? await deps.runnerLive(env).catch(() => null) : null;
+      const inUse = (((live && live.storage && live.storage.repos) || []).find((r) => (r.roles || []).includes("audit")) || {}).repo || "";
+      const prev = vars.values.AUDIT_LOG_REPO || inUse;
+      if (prev && prev !== c.value) {
+        const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value);
+        if (o.error) return j({ error: o.error }, 400);
+        results.AUDIT_LOG_REPOS_OLD = await setRepoVariable(env, "AUDIT_LOG_REPOS_OLD", o.value);
+      }
+    }
+    results[name] = await setRepoVariable(env, name, c.value);
+    let dropped = [];
+    if (name === "AUDIT_LOG_REPO" && b && b.drop_secret === true && !results[name].startsWith("error")) {
+      const sec = await secretPlaces(env, "AUDIT_LOG_REPO");
+      for (const x of sec.at) {
+        try {
+          const r = await fetch(x.url, { method: "DELETE", headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" }, signal: AbortSignal.timeout(10000) });
+          try { await r.body?.cancel(); } catch {}
+          dropped.push(`${x.where}: ${r.status === 204 ? "deleted" : `GitHub answered ${r.status}`}`);
+        } catch { dropped.push(`${x.where}: no answer`); }
+      }
+    }
+    const failed = Object.keys(results).filter((k) => results[k].startsWith("error"));
+    const s2 = (await env.STATE.get("admin", "json")) || s;
+    logEvent(s2, `repos: ${Object.entries(results).map(([k, v]) => `${k}=${k === name ? (c.value || "default") : "rollover"} (${v})`).join(", ")}${dropped.length ? `; secret ${dropped.join(", ")}` : ""}`);
+    await saveState(env, s2);
+    return j({ ok: failed.length === 0, value: c.value, variables: results, ...(dropped.length ? { secret: dropped } : {}),
+      note: "the runner reads these when it starts: press Hand over now (Status) to use the new repository at once",
       ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
   }
 
@@ -873,6 +968,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <table><thead><tr><th>backup</th><th>time (UTC)</th><th>contents</th><th></th></tr></thead><tbody id="brows"></tbody></table><p class="muted" id="bstate"></p>
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
 <p id="lchecks"></p><p>Other tools: <input id="lextra" class="s28" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
+<h2>&#x1F5C2;&#xFE0F; Repos</h2><p class="muted">The repositories the server writes on its own (repo variables). Pick one in the box (your repositories are listed) and press <b>Save</b>; it must exist and be writable with the main token. A runner reads these when it starts: after a save press <b>Hand over now</b> (Status) to use it at once. Switching the audit log keeps the old one readable for the Usage page.</p>
+<table><thead><tr><th>what</th><th>variable</th><th>now</th><th>new value</th><th></th></tr></thead><tbody id="rprows"></tbody></table><datalist id="rpchoices"></datalist><p id="rpmsg"></p>
 <h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
 <table><thead><tr><th>variable</th><th>value</th><th>default</th><th>allowed</th><th>meaning</th></tr></thead><tbody id="rsrows"></tbody></table>
 <p><button id="rssave">Save runner settings</button> <span id="rsmsg"></span></p>
@@ -998,8 +1095,21 @@ $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
-$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad()}}
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad()}}
 let rsLoaded=false;
+async function rpLoad(){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
+$("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
+$("rprows").innerHTML=d.settings.map((x)=>{const now=x.value||(x.name==="AUDIT_LOG_REPO"&&d.audit_in_use?d.audit_in_use+" (from the secret)":"");
+const sec=x.name==="AUDIT_LOG_REPO"&&d.audit_secret.length?'<br><label class="muted"><input type="checkbox" data-rpsec> also delete the AUDIT_LOG_REPO secret ('+esc(d.audit_secret.join(", "))+') - it wins over the variable</label>':"";
+return '<tr><td>'+esc(x.label)+'</td><td><code>'+esc(x.name)+'</code></td><td>'+(now?esc(now):'<span class="muted">not set</span>')+'</td><td><input data-rp="'+esc(x.name)+'" list="rpchoices" class="s22" placeholder="'+(x.list?"owner/repo, owner/repo2":"owner/repo"+(x.off?" or off":""))+'" value="'+esc(x.list?x.value:"")+'">'+sec+'<div class="muted">'+esc(x.help)+'</div></td><td><button data-rpsave="'+esc(x.name)+'">Save</button></td></tr>'}).join("");
+$("rpmsg").innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':d.choices_error?'<span class="muted">repository list: '+esc(d.choices_error)+'</span>':""}
+$("rprows").addEventListener("click",async(ev)=>{const b=ev.target.closest("button[data-rpsave]");if(!b)return;const name=b.dataset.rpsave;const tr=b.closest("tr");
+const value=tr.querySelector("[data-rp]").value.trim();const sec=tr.querySelector("[data-rpsec]");
+if(name==="AUDIT_LOG_REPO"&&value&&!confirm("Switch the audit log to "+value+"? New audit lines go there after the next runner start; the old repository stays readable for the Usage page."))return;
+if(!value&&!confirm("Remove "+name+" (back to the default)?"))return;
+b.disabled=true;const {s,d}=await api("/admin/api/repos",{name,value,drop_secret:!!(sec&&sec.checked)});b.disabled=false;
+$("rpmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+(d.secret?" - secret "+esc(d.secret.join(", ")):"")+" — "+esc(d.note)+'</span> <button id="rphand">Hand over now</button>':'<span class="err">'+esc(d.error||d.warning)+"</span>";
+const hb=$("rphand");if(hb)hb.onclick=()=>$("hand").click();rpLoad();load()});
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
 $("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+', off</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");

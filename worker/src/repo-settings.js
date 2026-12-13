@@ -1,0 +1,59 @@
+// Owner 2026-12-13: "changing of repos (if ever needed) be 1-3 clicks away". The repositories the server writes on its
+// own are repo variables; the admin page's 🗂️ Repos section shows them, offers your repositories in a list and saves
+// one with a click. Pure rules here (tested in worker/test/admin-repos.test.mjs); I/O lives in admin.js.
+//
+// A runner reads these when it STARTS: a saved change applies after the next hand-over (the page offers one).
+// AUDIT_LOG_REPO can also be a secret (environment or repository); a secret wins over the variable, so the page says
+// where one is and can delete it in the same save (its value is never shown or needed).
+export const REPO_SETTINGS = {
+  AUDIT_LOG_REPO: {
+    label: "Audit log", rollover: "AUDIT_LOG_REPOS_OLD",
+    help: "Private repository for the audit log and the daily usage rollups. Switching keeps the old one readable for the Usage page (it is added to AUDIT_LOG_REPOS_OLD). Without CONFIG_REPO the admin passcode file lives here too.",
+  },
+  LOG_KEEP_REPO: { label: "Runner job logs", off: true, help: "Copies of finished runner job logs and the live log tail (runner-logs/<yyyy-mm>/). off = no copies." },
+  FETCH_URL_REPO: { label: "fetch_url default", help: "Where fetch_url saves a download when the call names no repository (downloads/<date>/)." },
+  HOUSEKEEPING_BACKUP_REPO: { label: "Housekeeping backups", help: "Records of workflow runs before housekeeping deletes them (empty = LOG_KEEP_REPO)." },
+  AUDIT_LOG_REPOS_OLD: { label: "Old audit logs", list: true, help: "Older audit log repositories, newest first, max 5: only read (Usage page). Filled by an audit log switch." },
+};
+export const REPO_SETTING_NAMES = Object.keys(REPO_SETTINGS);
+const REPO_RE = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+
+/** Pure: owner/repo list from "a/b, c/d" or an array (no repeats, valid names only). -> {list} | {error} */
+export function parseRepoList(raw) {
+  const parts = Array.isArray(raw) ? raw : String(raw ?? "").split(/[\s,]+/);
+  const out = [];
+  for (const p of parts) {
+    const t = String(p || "").trim();
+    if (!t) continue;
+    if (!REPO_RE.test(t)) return { error: `"${t.slice(0, 80)}" is not owner/repo` };
+    if (!out.includes(t)) out.push(t);
+  }
+  return out.length > 5 ? { error: "at most 5 repositories" } : { list: out };
+}
+
+/** Pure: the text to store for a setting: "" (= delete the variable), "off" where allowed, owner/repo or a list. */
+export function canonicalRepoSetting(name, raw) {
+  const r = REPO_SETTINGS[name];
+  if (!r) return { error: `${name}: not a repo setting (known: ${REPO_SETTING_NAMES.join(", ")})` };
+  const s = String(raw ?? "").trim();
+  if (!s) return { value: "" };
+  if (r.list) { const l = parseRepoList(s); return l.error ? { error: `${name}: ${l.error}` } : { value: l.list.join(",") }; }
+  if (r.off && /^off$/i.test(s)) return { value: "off" };
+  if (!REPO_RE.test(s)) return { error: `${name}: "${s.slice(0, 80)}" is not owner/repo${r.off ? " (or off)" : ""}` };
+  return { value: s };
+}
+
+/** Pure: after switching from `prev` to `next`, the old-list: prev first, next taken out, max 5. -> {value} | {error} */
+export function rolledOver(oldRaw, prev, next) {
+  const l = parseRepoList(oldRaw || "");
+  const base = l.error ? [] : l.list;
+  const all = [prev, ...base].filter((x, i, a) => x && REPO_RE.test(x) && x !== next && a.indexOf(x) === i);
+  if (all.length > 5) return { error: `AUDIT_LOG_REPOS_OLD would hold ${all.length} repositories (max 5): remove one there first` };
+  return { value: all.join(",") };
+}
+
+/** Pure: the repositories offered in the list: writable ones you own or collaborate on, newest push first. */
+export function repoOptions(names, used) {
+  const u = new Set((used || []).filter(Boolean));
+  return (names || []).filter((n) => typeof n === "string" && REPO_RE.test(n) && !u.has(n));
+}

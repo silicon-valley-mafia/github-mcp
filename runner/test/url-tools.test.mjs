@@ -122,7 +122,9 @@ test("slow download answers running, follow-up finishes", async () => {
   const gate = new Promise((r) => { release = r; });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fu-"));
   const fetchImpl = async () => { await gate; return new Response(Buffer.from("late"), { status: 200 }); };
-  const t = makeUrlTools({ gh: async () => ({ data: {} }), fetchImpl, dir, env: {} });
+  // no real DNS: a slow resolver on the CI machine made this test flaky (still "running" after 5 s, 2026-12-13)
+  const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  const t = makeUrlTools({ gh: async () => ({ data: {} }), fetchImpl, dir, lookup, env: {} });
   const r1 = await t.tools.fetch_url({ url: "https://ex.com/s", mode: "send", wait_s: 0 });
   assert.equal(r1.status, "running");
   release();
