@@ -380,6 +380,32 @@ joint project).
 
 More: [USAGE.md → Extra GitHub tokens](USAGE.md).
 
+### Token classes, "only for" and groups (owner 2026-12-15)
+
+Every extra token and extra App has a **class**. It decides what a connection whose "GitHub tokens it may use" is
+`default` gets:
+
+| class (page) | value | default connection gets | default for |
+|---|---|---|---|
+| all · full | `full` | read and write (the old behaviour) | PATs |
+| all · read | `read` | reads only; an App then mints an installation token GitHub itself limits to reading | - |
+| only listed | `off` | nothing; only connections that name it | Apps (added by hand or with the one-click button) |
+
+- **Naming a token in a connection's list always allows it** (read + write), whatever its class.
+- **only for**: owner or owner/repo patterns, e.g. `friend friend2/proj` or `friend/p*`. Empty = everywhere the token
+  reaches. It applies everywhere, also to connections that name the token. `*` stays inside one part (`fr*` = owners
+  starting with fr; `friend` alone = `friend/*`).
+- **Token groups** (box under the table, one per line): `friends = de-zone, full-app:di-kun`. A connection's list can
+  then say `@friends`. No groups inside groups.
+- **One installation of an App**: `<App name>:<account>`, e.g. `full-app:di-kun` (only that account's installation),
+  `full-app:*` = every approved installation (same as `full-app`). The pickers suggest groups and approved installations.
+- **Read-only connections** (tier read-only): the Worker sends `x-mcp-read-only: 1` (a client cannot set it). On
+  `default` they get no extra tokens at all (unchanged). Tokens they name are used for reads only, and Apps mint a
+  read-only installation token (every permission at read; `workflows` / `profile`, which have no read level, dropped).
+- A PAT can't be limited by GitHub, so "read" for a PAT is enforced by the runner; for an App GitHub enforces it too.
+- Every change is in Recent admin events and in the backup snapshot (names, classes, scopes, groups; never a token).
+- `server_info` -> `extra_tokens.tokens[]` shows `use` and `scope` per token.
+
 ### Token rules per repository (Worker 0.26.0 / runner 0.51.0, TODO #156 "token per repository")
 
 Optional, server-wide: for chosen repositories, which token their calls should use. One rule per line; the first

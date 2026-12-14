@@ -15,7 +15,7 @@
 //      the call (read / push access, checked once per repository and cached 10 min), else the extra token with the
 //      most calls left.
 // Tokens never leave this module except as the Authorization of a GitHub request; stats() shows names and numbers.
-import { allowedExtraTokens, noteExtraTokenUsed } from "./call-context.mjs";
+import { allowedExtraTokens, noteExtraTokenUsed, readOnlyNow } from "./call-context.mjs";
 import { parseRepoRules, ruleFor as matchRule } from "../worker/src/token-rules.js";
 import { appJwt, maskInActions } from "./token-pool.mjs";
 
@@ -37,6 +37,25 @@ const APP_TTL_MS = 60 * 1000;
 const approvedSet = (arr) => new Set((Array.isArray(arr) ? arr : []).filter((a) => a && /^\d{1,20}$/.test(String(a.id)) && a.account)
   .map((a) => `${a.id}:${String(a.account).toLowerCase()}`));
 const setKey = (set) => [...set].sort().join(",");
+// 2026-12-15 (owner): token classes. use = how a connection on "default" gets the token: "full" (read + write, the
+// old behaviour), "read" (reads only) or "off" (only connections that name it). scope = owner/repo globs the token may
+// be used for (empty = everywhere it reaches). Named groups (@name) expand in a connection's token list.
+const USES = ["full", "read", "off"];
+const normUse = (v) => (USES.includes(v) ? v : "full");
+const normScope = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string" && /^[A-Za-z0-9_.*-]+(\/[A-Za-z0-9_.*-]+)?$/.test(x)).slice(0, 50).map((x) => x.toLowerCase()) : []);
+const globRe = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "$");
+export function inScope(scope, k) {
+  if (!scope || !scope.length) return true;
+  return scope.some((g) => globRe(g.includes("/") ? g : `${g}/*`).test(k));
+}
+// Permissions GitHub offers only as write (no read level): left out of a read-only installation token.
+const WRITE_ONLY = new Set(["workflows", "profile"]);
+export function readPermissions(perms) {
+  const out = {};
+  for (const [k, v] of Object.entries(perms || {})) if (!WRITE_ONLY.has(k) && (v === "read" || v === "write" || v === "admin")) out[k] = "read";
+  if (!out.metadata) out.metadata = "read";
+  return out;
+}
 const MAX_REPO_PAGES = 10;
 
 export const PREFS = ["mine", "this"];
@@ -78,6 +97,15 @@ export function repoOfUrl(url) {
   return m ? { owner: decodeURIComponent(m[1]), repo: decodeURIComponent(m[2]) } : null;
 }
 
+export function cleanGroups(g) {
+  const out = {};
+  for (const [n, items] of Object.entries(g || {}).slice(0, 30)) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(n) || !Array.isArray(items)) continue;
+    out[n] = items.filter((x) => typeof x === "string" && !x.startsWith("@")).map((x) => x.toLowerCase()).slice(0, 30);
+  }
+  return out;
+}
+
 export function makeExtraTokens({ primary = "", envText = "", env = process.env, workerUrl = "", runnerKey = "",
   fetchImpl = fetch, now = () => Date.now(), log = () => {}, local = false, jwt = appJwt, mask = maskInActions } = {}) {
   const list = new Map(); // name -> record
@@ -91,14 +119,16 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   let primaryLogin = null; // the main token's account (init), to refuse an "extra" token of the same account
   const access = new Map(); // "o/r" -> { at, read, push }
   const hdrs = (tok) => ({ authorization: "Bearer " + tok, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" });
+  let groups = {}; // name -> [items] (admin page "token groups")
   const rec = (t) => ({ name: t.name, token: t.token, prefer: normPref(t.prefer), source: t.source, enabled: true, reason: "starting",
+    use: normUse(t.use), scope: normScope(t.scope),
     login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null,
     ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved) } : {}) });
   const sameEntry = (old, t) => (t.kind === "app" ? old.kind === "app" && old.appId === String(t.app_id) && old.key === t.key : !old.kind && old.token === t.token);
 
   function add(t) {
     const old = list.get(t.name);
-    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); return old; }
+    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); return old; }
     if (old && old.source === "secret" && t.source === "admin") return old; // the secret keeps the name; that admin entry is ignored
     const r = rec(t);
     list.set(t.name, r);
@@ -108,14 +138,18 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   // --- extra GitHub Apps ---
   const jh = (r) => ({ authorization: "Bearer " + jwt(r.appId, r.key, Math.floor(now() / 1000)), accept: "application/vnd.github+json",
     "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" });
-  async function mintInst(r, x) {
-    if (x.token && x.expiresAt - now() > APP_RENEW_MS) return x.token;
-    const m = await fetchImpl(`${API}/app/installations/${x.id}/access_tokens`, { method: "POST", headers: jh(r) });
-    if (m.status !== 201) throw new Error(`minting a token for ${x.login}: HTTP ${m.status}`);
+  // read: a token GitHub itself limits to read access (every permission of the installation downgraded to read).
+  async function mintInst(r, x, read = false) {
+    const tk = read ? "rtoken" : "token", ek = read ? "rexpiresAt" : "expiresAt";
+    if (x[tk] && x[ek] - now() > APP_RENEW_MS) return x[tk];
+    const init = { method: "POST", headers: jh(r) };
+    if (read) { init.headers = { ...init.headers, "content-type": "application/json" }; init.body = JSON.stringify({ permissions: readPermissions(x.perms) }); }
+    const m = await fetchImpl(`${API}/app/installations/${x.id}/access_tokens`, init);
+    if (m.status !== 201) throw new Error(`minting a ${read ? "read-only " : ""}token for ${x.login}: HTTP ${m.status}`);
     const d = await m.json();
-    x.token = String(d.token || ""); x.expiresAt = Date.parse(d.expires_at) || now() + 3600000;
-    if (mask) { try { mask(x.token); } catch {} }
-    return x.token;
+    x[tk] = String(d.token || ""); x[ek] = Date.parse(d.expires_at) || now() + 3600000;
+    if (mask) { try { mask(x[tk]); } catch {} }
+    return x[tk];
   }
   // 2026-12-15 (owner): only installations approved on the admin page (id AND account) get tokens; the others are only
   // reported (r.seen) so the page can offer Approve. Nothing is minted for a pending installation.
@@ -151,6 +185,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const x = old || { id, token: null, expiresAt: 0 };
       x.login = login;
       x.push = !!(i.permissions && i.permissions.contents === "write");
+      x.perms = i.permissions && typeof i.permissions === "object" ? { ...i.permissions } : {};
       insts.set(id, x);
       try {
         const tok = await mintInst(r, x);
@@ -167,7 +202,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     }
     // baOC02 review (PR #406): approvals may have changed while this ran - keep only what is approved NOW.
     const nowOk = r.approved || new Set();
-    for (const [id, x] of insts) if (!nowOk.has(`${id}:${x.login}`)) { insts.delete(id); x.token = null; }
+    for (const [id, x] of insts) if (!nowOk.has(`${id}:${x.login}`)) { insts.delete(id); x.token = null; x.rtoken = null; }
     for (const [k, e] of repos) if (!insts.has(e.inst)) repos.delete(k);
     for (const row of seen) row.approved = nowOk.has(`${row.id}:${row.account}`);
     r.insts = insts; r.repos = repos; r.reposAt = now(); r.seen = seen.slice(0, 200);
@@ -179,21 +214,23 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   }
   // The installation token for owner/repo (async: may mint), or null.
   const stillApproved = (r, x) => !!x && !!r.approved && r.approved.has(`${x.id}:${x.login}`);
-  async function appTokenFor(r, k) {
+  async function appTokenFor(r, k, read = false) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
     if (!x || !stillApproved(r, x)) return null;
     let tok;
-    try { tok = await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+    try { tok = await mintInst(r, x, read); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
     // baOC02 review round 2: a revoke may have arrived while the token was being minted
     return stillApproved(r, x) && r.insts.get(x.id) === x ? tok : null;
   }
   // Same, synchronous, from the warm cache (useNamed): null when no token with at least 1 minute left.
-  function appTokenNow(r, k) {
+  function appTokenNow(r, k, read = false) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
-    return x && stillApproved(r, x) && x.token && x.expiresAt - now() > 60000 ? x.token : null;
+    const tk = read ? "rtoken" : "token", ek = read ? "rexpiresAt" : "expiresAt";
+    return x && stillApproved(r, x) && x[tk] && x[ek] - now() > 60000 ? x[tk] : null;
   }
+  const instLogin = (r, k) => { const e = r.kind === "app" && r.repos.get(k); const x = e && r.insts.get(e.inst); return x ? x.login : null; };
   async function discover(r) {
     if (r.checking) return r.checking;
     r.checking = (async () => {
@@ -267,6 +304,26 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     return a;
   }
   const allowedName = (a, n) => a === "*" || (Array.isArray(a) && a.includes(n));
+  // @group items expand (one level; unknown groups give nothing).
+  const expand = (a) => (Array.isArray(a) ? [...new Set(a.flatMap((x) => (x.startsWith("@") ? (groups[x.slice(1)] || []) : [x])))] : a);
+  // May this call use extra token r on k, and at which level? { level: "full"|"read" } or { problem }.
+  function accessOf(r, k, write) {
+    const a = expand(allowedNow());
+    let level;
+    if (a === "*") {
+      if (r.use === "off") return { problem: `extra token "${r.name}" is only for connections that name it (its class is "only listed")` };
+      level = r.use === "read" ? "read" : "full";
+    } else {
+      const l = Array.isArray(a) ? a : [];
+      const login = instLogin(r, k);
+      if (!l.includes(r.name) && !l.includes(`${r.name}:*`) && !(login && l.includes(`${r.name}:${login}`))) return { problem: `this connection may not use the extra token "${r.name}"` };
+      level = "full";
+    }
+    if (readOnlyNow()) level = "read";
+    if (!inScope(r.scope, k)) return { problem: `extra token "${r.name}" is limited to ${r.scope.join(", ")}` };
+    if (write && level === "read") return { problem: `extra token "${r.name}" is read-only for this connection` };
+    return { level };
+  }
 
   // Which extra token (if any) a call on owner/repo should use. Returns { name, token } or null (= main token).
   // noPrimary (#155): the connection may not use the main token, so an extra token that reaches the repo is used even
@@ -277,8 +334,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     const a = allowedNow();
     if (a !== "*" && (!Array.isArray(a) || !a.length)) return null;
     const t = now();
-    const cands = [...list.values()].filter((r) => r.enabled && r.login && allowedName(a, r.name) && r.exhaustedUntil <= t
-      && r.repos.has(k) && (!write || r.repos.get(k).push));
+    const lv = new Map();
+    const cands = [...list.values()].filter((r) => {
+      if (!(r.enabled && r.login && r.exhaustedUntil <= t && r.repos.has(k) && (!write || r.repos.get(k).push))) return false;
+      const ac = accessOf(r, k, write);
+      if (ac.problem) return false;
+      lv.set(r.name, ac.level);
+      return true;
+    });
     if (!cands.length) return null;
     stats.resolved++;
     cands.sort((x, y) => (y.remaining ?? 5000) - (x.remaining ?? 5000));
@@ -291,7 +354,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       }
       pick = cands[0];
     }
-    const token = pick.kind === "app" ? await appTokenFor(pick, k) : pick.token;
+    const token = pick.kind === "app" ? await appTokenFor(pick, k, lv.get(pick.name) === "read") : pick.token;
     if (!token) return null;
     stats.used[pick.name] = (stats.used[pick.name] || 0) + 1;
     noteExtraTokenUsed(pick.name);
@@ -303,7 +366,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     const r = list.get(name);
     if (!r) return;
     observe(r, headers);
-    if (status === 401 && r.kind === "app") { for (const x of r.insts.values()) { x.token = null; x.expiresAt = 0; } } // re-mint next time
+    if (status === 401 && r.kind === "app") { for (const x of r.insts.values()) { x.token = null; x.expiresAt = 0; x.rtoken = null; x.rexpiresAt = 0; } } // re-mint next time
     else if (status === 401) { r.enabled = false; r.reason = "GitHub rejected this token (revoked or expired); fix or remove it"; log(`extra token ${name}: rejected by GitHub (401), disabled`); }
     if ((status === 403 || status === 429) && headers && typeof headers.get === "function" && (headers.get("x-ratelimit-remaining") === "0" || headers.get("retry-after"))) {
       const ra = Number(headers.get("retry-after"));
@@ -332,25 +395,26 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       // #156 / #157: rules and the internal choice come with the list (an older Worker sends neither: keep env ones).
       if (d && Array.isArray(d.repo_rules)) workerRules = parseRepoRules(d.repo_rules).rules;
       if (d && typeof d.internal_token === "string") workerInternal = d.internal_token;
+      if (d && d.groups && typeof d.groups === "object") groups = cleanGroups(d.groups);
       if (d && d.version === workerVersion) return;
       const isApp = (x) => x.kind === "app" && typeof x.key === "string" && x.key && x.app_id;
       const got = Array.isArray(d && d.tokens) ? d.tokens.filter((x) => x && validName(x.name) && (isApp(x) || (typeof x.token === "string" && x.token))) : [];
       for (const [n, rr] of list) if (rr.source === "admin" && !got.some((x) => x.name === n && sameEntry(rr, x))) list.delete(n);
       for (const x of got) {
-        const rr = add(isApp(x) ? { name: x.name, kind: "app", app_id: x.app_id, key: x.key, prefer: x.prefer, source: "admin", approved: x.approved }
-          : { name: x.name, token: x.token, prefer: x.prefer, source: "admin" });
+        const rr = add(isApp(x) ? { name: x.name, kind: "app", app_id: x.app_id, key: x.key, prefer: x.prefer, source: "admin", approved: x.approved, use: x.use, scope: x.scope }
+          : { name: x.name, token: x.token, prefer: x.prefer, source: "admin", use: x.use, scope: x.scope });
         let reread = false;
         if (rr.kind === "app") {
           const nx = approvedSet(x.approved);
           if (setKey(nx) !== setKey(rr.approved || new Set())) {
             rr.approved = nx;
-            for (const [id, it] of rr.insts) if (![...nx].some((k) => k.startsWith(`${id}:`))) { rr.insts.delete(id); it.token = null; } // revoked: forget its token now
+            for (const [id, it] of rr.insts) if (![...nx].some((k) => k.startsWith(`${id}:`))) { rr.insts.delete(id); it.token = null; it.rtoken = null; } // revoked: forget its tokens now
             for (const [k, e] of rr.repos) if (!rr.insts.has(e.inst)) rr.repos.delete(k);
             reread = true;
           }
         }
         if (reread && rr.checking) await rr.checking.catch(() => {}); // an in-flight discovery used the old approvals
-        if ((!rr.login && rr.enabled) || reread) await discover(rr); else rr.prefer = normPref(x.prefer);
+        if ((!rr.login && rr.enabled) || reread) await discover(rr); else { rr.prefer = normPref(x.prefer); rr.use = normUse(x.use); rr.scope = normScope(x.scope); }
       }
       workerVersion = d ? d.version : null;
       stats.last_worker_error = null;
@@ -407,12 +471,13 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const r = list.get(name);
       const k = `${owner}/${repo}`.toLowerCase();
       if (!r) return { problem: `extra token "${name}" is not on this server` };
-      if (!allowedName(allowedNow(), name)) return { problem: `this connection may not use the extra token "${name}"` };
       if (!r.enabled || !r.login) return { problem: `extra token "${name}" is not working (${r.reason || "not checked yet"})` };
       if (r.exhaustedUntil > now()) return { problem: `extra token "${name}" has no calls left this hour` };
       if (!r.repos.has(k)) return { problem: `extra token "${name}" does not reach ${owner}/${repo}` };
+      const ac = accessOf(r, k, write);
+      if (ac.problem) return { problem: ac.problem };
       if (write && !r.repos.get(k).push) return { problem: `extra token "${name}" cannot write to ${owner}/${repo}` };
-      const token = r.kind === "app" ? appTokenNow(r, k) : r.token;
+      const token = r.kind === "app" ? appTokenNow(r, k, ac.level === "read") : r.token;
       if (!token) return { problem: `extra App "${name}": installation token not ready yet (try again in a minute)` };
       stats.used[name] = (stats.used[name] || 0) + 1;
       noteExtraTokenUsed(name);
@@ -426,7 +491,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     names() { return [...list.keys()]; },
     nameOf(tok) {
       for (const r of list.values()) {
-        if (r.kind === "app") { for (const x of r.insts.values()) if (x.token && x.token === tok) return r.name; continue; }
+        if (r.kind === "app") { for (const x of r.insts.values()) if ((x.token && x.token === tok) || (x.rtoken && x.rtoken === tok)) return r.name; continue; }
         if (r.token === tok) return r.name;
       }
       return null;
@@ -434,14 +499,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     secrets() {
       const out = [];
       for (const r of list.values()) {
-        if (r.kind === "app") { out.push(r.key); for (const x of r.insts.values()) out.push(x.token); } else out.push(r.token);
+        if (r.kind === "app") { out.push(r.key); for (const x of r.insts.values()) out.push(x.token, x.rtoken); } else out.push(r.token);
       }
       return out.filter((x) => typeof x === "string" && x.length >= 4);
     },
     // Owners whose repositories some extra token reaches (added to ALLOWED_OWNERS by the server).
     owners() {
       const s = new Set();
-      for (const r of list.values()) if (r.enabled && r.login) for (const k of r.repos.keys()) s.add(k.split("/")[0]);
+      for (const r of list.values()) if (r.enabled && r.login) for (const k of r.repos.keys()) if (inScope(r.scope, k)) s.add(k.split("/")[0]);
       return [...s];
     },
     preferDefault() { return preferDefault; },
@@ -451,7 +516,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
         prefer_default: preferDefault, ...stats, used: { ...stats.used }, env_errors: [...envErrors],
         tokens: [...list.values()].map((r) => ({
           name: r.name, source: r.source, enabled: r.enabled, reason: r.reason, account: r.login,
-          prefer: r.prefer === "default" ? `default (${preferDefault})` : r.prefer,
+          prefer: r.prefer === "default" ? `default (${preferDefault})` : r.prefer, use: r.use, ...(r.scope.length ? { scope: r.scope } : {}),
           repos: r.repos.size, owners: [...new Set([...r.repos.keys()].map((k) => k.split("/")[0]))].slice(0, 20),
           remaining: r.remaining, limit: r.limit, exhausted_until: r.exhaustedUntil > t ? new Date(r.exhaustedUntil).toISOString() : null,
           token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),

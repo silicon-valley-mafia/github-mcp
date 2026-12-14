@@ -77,7 +77,7 @@ export async function manifestStart(env, b, { origin, now = () => Date.now() } =
   if (cp.error) return { status: 400, error: cp.error };
   if (!/^https:\/\/[^/]+$/.test(String(origin || ""))) return { status: 400, error: "the admin page must be opened over https" };
   const state = rand();
-  await env.STATE.put(MANIFEST_STATE_KV, JSON.stringify({ state, until: now() + MANIFEST_TTL_MS, token_name: String(b.name || ""), prefer: b.prefer || "default" }));
+  await env.STATE.put(MANIFEST_STATE_KV, JSON.stringify({ state, until: now() + MANIFEST_TTL_MS, token_name: String(b.name || ""), prefer: b.prefer || "default", use: b.use || "off" }));
   const manifest = buildManifest({ name, origin, permissions: cp.perms });
   const post_url = `https://github.com/${org ? `organizations/${org}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
   return { ok: true, state, post_url, manifest, permissions: Object.keys(cp.perms).length };

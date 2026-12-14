@@ -77,7 +77,7 @@ test("GET /runner/tokens: runner key only; returns the decrypted list", async ()
   const r = await get({ "x-runner-key": RUNNER_KEY });
   assert.equal(r.status, 200);
   const d = await r.json();
-  assert.deepEqual(d.tokens, [{ name: "friend", token: TOK, prefer: "default" }]);
+  assert.deepEqual(d.tokens, [{ name: "friend", token: TOK, prefer: "default", use: "full", scope: [] }]);
 });
 
 test("G-F (agent review low list): x-mcp-conn = the connection id (idempotency keys per connection); the client cannot set it", async () => {
