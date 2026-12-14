@@ -434,3 +434,20 @@ test("admin pages load only their own data (gaAA01 #18); /admin/all loads everyt
   for (const [fn, pages] of [["xLoad", '"tokens","apps"'], ["cLoad", '"apps"'], ["bLoad", '"maintenance"'], ["faLoad", '"overview","commands"']])
     assert.ok(src.includes(`async function ${fn}(){if(!onPage(${pages}))return;`), fn);
 });
+
+test("fields from the REST description: schema lists query / body fields; dry-run hints", async () => {
+  const { fieldsOf, fieldHints, schemaOf, toRequest: tr } = await import("../src/full-app.js");
+  const ci = catalog().get("create-an-issue");
+  const f = fieldsOf(ci);
+  assert.ok(f.body.some((x) => x.name === "title" && x.required));
+  assert.equal(f.body_required, true);
+  assert.ok(schemaOf(ci).fields.body.length > 3);
+  const li = catalog().get("list-repository-issues");
+  assert.deepEqual(fieldsOf(li).query.find((x) => x.name === "state").enum, ["open", "closed", "all"]);
+  assert.deepEqual(fieldHints(ci, tr(ci, { params: { owner: "o", repo: "r" }, body: { titel: "x" } })), { unknown_body_fields: ["titel"], missing_required_body_fields: ["title"] });
+  assert.deepEqual(fieldHints(ci, tr(ci, { params: { owner: "o", repo: "r", title: "x" } })), {});
+  assert.deepEqual(fieldHints(li, tr(li, { params: { owner: "o", repo: "r" }, query: { stat: "open" } })), { unknown_query_fields: ["stat"] });
+  // every command with fields is a catalog command
+  const { FULL_APP_FIELDS } = await import("../src/full-app-fields.js");
+  for (const k of Object.keys(FULL_APP_FIELDS)) assert.ok(catalog().has(k), k);
+});

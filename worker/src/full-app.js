@@ -12,6 +12,7 @@
 // repos, write branches, protected paths, workflow files and the code guard), so nothing the connection could not do
 // through github_api becomes possible here except reaching owners only the full App reaches.
 import { FULL_APP_ROWS, FULL_APP_PERMISSIONS, FULL_APP_SOURCE } from "./full-app-catalog.js";
+import { FULL_APP_FIELDS } from "./full-app-fields.js";
 
 export const FULL_APP_TOOL_NAME = "full_app";
 export const RISK_TEXT = { 1: "harmless read", 2: "sensitive read", 3: "normal write", 4: "destructive / security write", 5: "critical / account-wide" };
@@ -264,8 +265,30 @@ export function row(c, policy = null) {
   if (policy !== null) { const why = policyProblem(policy, c); if (why) r.allowed = false; }
   return r;
 }
+// query / body fields of a command (full-app-fields.js, from GitHub's REST description): [{name, type, required, enum?}]
+const FT = { s: "string", i: "integer", n: "number", b: "boolean", a: "array", o: "object" };
+export function fieldsOf(c) {
+  const f = (c && FULL_APP_FIELDS[c.name]) || {};
+  const m = (l) => (l || []).map(([name, t, r, e]) => ({ name, type: FT[t] || "string", required: r === 1, ...(e ? { enum: e } : {}) }));
+  return { query: m(f.q), body: m(f.b), ...(f.bt ? { body_type: FT[f.bt] || f.bt } : {}), body_required: f.br === 1 };
+}
+// dry-run hints: fields GitHub's description does not list, and required body fields not given (never a refusal:
+// the description can lag behind GitHub)
+export function fieldHints(c, req) {
+  const f = fieldsOf(c);
+  const out = {};
+  const qn = new Set(f.query.map((x) => x.name)), bn = new Set(f.body.map((x) => x.name));
+  const uq = req.query ? Object.keys(req.query).filter((k) => !qn.has(k)) : [];
+  const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : null;
+  const ub = b && f.body.length ? Object.keys(b).filter((k) => !bn.has(k)) : [];
+  const miss = f.body.filter((x) => x.required && !(b && b[x.name] !== undefined)).map((x) => x.name);
+  if (uq.length) out.unknown_query_fields = uq;
+  if (ub.length) out.unknown_body_fields = ub;
+  if (miss.length && (b || f.body_required)) out.missing_required_body_fields = miss;
+  return out;
+}
 export function schemaOf(c) {
-  return { command: c.name, method: c.method, path: c.path, path_params: c.params, risk: c.risk, risk_text: RISK_TEXT[c.risk], effect: c.effect,
+  return { command: c.name, fields: fieldsOf(c), method: c.method, path: c.path, path_params: c.params, risk: c.risk, risk_text: RISK_TEXT[c.risk], effect: c.effect,
     permissions: c.perms.map((p) => `${p.perm}:${p.access}`), kinds: c.kinds.split("").map((k) => KIND_TEXT[k]),
     works_with_installation_token: c.installation, ...(c.jwt ? { signed_with: "the App's key (JWT); no account needed" } : {}), docs: docsUrl(c),
     how: `full_app {command: "${c.name}", params: {${c.params.map((p) => `${p}: ...`).join(", ")}}${c.method === "GET" ? "" : ", body: {...}"}} - other params go to the ${c.method === "GET" || c.method === "HEAD" ? "query string" : c.method === "DELETE" ? "JSON body if any (none: query string; query: {...} forces the query string)" : "JSON body (query: {...} for the query string)"}` };

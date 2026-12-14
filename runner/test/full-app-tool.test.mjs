@@ -313,3 +313,12 @@ test("risk by arguments on the runner: a description edit runs at risk 3, a rena
   });
   assert.equal(g.calls.length, 1);
 });
+
+test("dry run names unknown / missing fields from the REST description", async () => {
+  const { run } = mk();
+  await as(hdr(ALL), async () => {
+    const d = await run({ command: "create-an-issue", params: { owner: "friend", repo: "proj" }, body: { titel: "x" }, dry_run: true });
+    assert.deepEqual(d.unknown_body_fields, ["titel"]);
+    assert.deepEqual(d.missing_required_body_fields, ["title"]);
+  });
+});

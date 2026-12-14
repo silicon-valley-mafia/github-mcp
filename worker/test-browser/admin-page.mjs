@@ -352,6 +352,12 @@ try {
     await page.locator("#fapol [data-fcnt]").first().innerText());
   await page.locator("#fapol [data-fx='-delete-*']").first().click();
   step("App commands: x removes the chip from the text", await until(async () => (await fp.inputValue()) === "3"));
+  // field form from GitHub's REST description (second pass)
+  await page.fill("#fawords", "create an issue");
+  await page.click("#fafind");
+  await page.waitForSelector("#farows button[data-fu='create-an-issue']", { timeout: 10000 });
+  await page.click("#farows button[data-fu='create-an-issue']");
+  step("App commands: Use builds a form with the body fields (title required)", await until(async () => (await page.locator("#farparams [data-fbf='title']").count()) === 1 && /title \*/.test(await page.locator("#farparams").innerText())));
 
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design

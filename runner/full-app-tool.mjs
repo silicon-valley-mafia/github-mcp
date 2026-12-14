@@ -7,7 +7,7 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand } from "../worker/src/full-app.js";
+import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite } from "../worker/src/profiles.js";
 import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -213,7 +213,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       const inst = acc ? accs.find((x) => x.account === String(acc).toLowerCase()) : null;
       const miss = inst ? missingPerms(c, inst.permissions) : [];
       return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account: acc,
-        permissions_needed: c.perms.map((p) => `${p.perm}:${p.access}`), ...(miss.length ? { installation_lacks: miss } : {}),
+        permissions_needed: c.perms.map((p) => `${p.perm}:${p.access}`), ...(miss.length ? { installation_lacks: miss } : {}), ...fieldHints(c, req),
         request: { method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}), ...(req.body !== undefined ? { body: req.body } : {}) } };
     }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");

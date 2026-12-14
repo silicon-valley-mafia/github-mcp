@@ -56,6 +56,10 @@ then run.
   token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
   read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
   GraphQL call can't be tied to one repository), read-only connections may only query.
+- **Fields**: `{action: "schema", command}` also lists the command's query and body fields (name, type, required,
+  allowed values) from GitHub's REST description (`scripts/gen-full-app-fields.mjs`); a dry run names
+  `unknown_query_fields`, `unknown_body_fields` and `missing_required_body_fields` (hints only - the description can
+  lag behind GitHub, so nothing is refused for it).
 - **App-level commands** (kind `A`, 10 commands): the App itself, signed with its key - get the App, list / get
   installations and installation requests, suspend (risk 5) / unsuspend (risk 4) / delete (risk 5) an installation,
   webhook configuration and deliveries. No account needed; refused for repo-limited connections; `kind:A` patterns
