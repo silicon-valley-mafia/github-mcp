@@ -58,7 +58,9 @@ const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-
   "--recurse-submodules", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--global",
   "--system", "--file", "--remote", "--ref", "--output",
   // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
-  "--no-index"];
+  "--no-index",
+  // round 4: git apply --unsafe-paths writes patch paths outside the work tree
+  "--unsafe-paths"];
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);

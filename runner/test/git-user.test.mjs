@@ -25,6 +25,8 @@ test("git-env-exec.mjs: runs git with exactly the env from stdin, passes output 
 test("review baOC02: --no-index refused (also abbreviated); linksOutside", () => {
   for (const a of [["grep", "--no-index", "x"], ["diff", "--no-index", "a", "b"], ["grep", "--no-inde", "x"]]) assert.match(String(checkRunArgs(a)), /--no-ind.* is not allowed/, a.join(" "));
   assert.equal(checkRunArgs(["diff", "--no-indent-heuristic"]), null, "a real option that only looks similar");
+  for (const f of ["--unsafe-paths", "--unsafe"]) assert.match(String(checkRunArgs(["apply", f, "p.diff"])), /is not allowed/, f);
+  assert.equal(checkRunArgs(["diff", "--unified=5"]), null);
   assert.deepEqual(shortValues("-aFx"), ["Fx", "x"]);
   assert.deepEqual(shortValues("--file=x"), []);
   assert.deepEqual(shortValues("plain"), []);
