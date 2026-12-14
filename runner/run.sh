@@ -381,12 +381,29 @@ drain() {
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
 STOP_RC=0
 LOOP=0
+# >>> status-check (TODO 376b O1, gaOA01 review): one missed /status poll is not fatal. supervise.mjs restarts the
+# server child on purpose (memory guard); a poll in that gap used to end the whole job. Now the job stops only after
+# STATUS_MISSES checks in a row (default 3 = about 60 s). Sets IDLE; returns 0 ok, 1 missed (try again), 2 give up.
+STATUS_MISSES=${STATUS_MISSES:-3}
+case "$STATUS_MISSES" in ''|*[!0-9]*) STATUS_MISSES=3 ;; esac
+[ "$STATUS_MISSES" -ge 1 ] || STATUS_MISSES=1
+MISSED=0
+status_check() {
+  IDLE=$(curl -s -m 10 -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty' 2>/dev/null)
+  if [ -n "$IDLE" ]; then MISSED=0; return 0; fi
+  MISSED=$(( MISSED + 1 ))
+  [ "$MISSED" -ge "$STATUS_MISSES" ] && return 2
+  return 1
+}
+# <<< status-check
 while true; do
   nap 20
   LOOP=$(( LOOP + 1 ))
   if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
-  idle=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty')
-  [ -n "$idle" ] || { log "ERROR: runner server not answering"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; }
+  status_check; SC=$?
+  if [ "$SC" = 2 ]; then log "ERROR: runner server not answering ($MISSED status checks in a row)"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; fi
+  if [ "$SC" = 1 ]; then log "runner server missed a status check ($MISSED of $STATUS_MISSES; a planned restart takes a few seconds); checking again in 20 s"; continue; fi
+  idle=$IDLE
   if [ "$idle" -ge $(( IDLE_MINUTES * 60 )) ]; then log "idle ${idle}s, stopping"; break; fi
   if [ "$HANDOVER_AT" -gt 0 ] && [ "$HANDED" = 0 ] && [ $(( $(date +%s) - T0 )) -ge "$HANDOVER_AT" ]; then
     if handover_dispatch; then HANDED=1; else HANDED=2; fi
