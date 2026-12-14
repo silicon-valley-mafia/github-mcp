@@ -12,6 +12,19 @@ export const STALE_SIGNIN_DAYS = 14;
 // status endpoint passes the latest run of each scheduled workflow; these conclusions raise a warning until the next
 // run passes. "cancelled" is left out on purpose: it is mostly GitHub having no free macOS runner, not our code.
 export const SCHEDULED_BAD = ["failure", "timed_out", "startup_failure"];
+// Jobs of one run (GET .../runs/{id}/jobs) -> number of jobs that never got a runner, when THAT is the only reason the
+// run is not green (every non-success, non-skipped job was cancelled before any step ran); 0 otherwise. GitHub marks such
+// a run "failure" (2026-12-14: platform-e2e 49265596337, two macOS legs had no free runner), which is not our code.
+export function noRunnerOnly(jobs) {
+  if (!Array.isArray(jobs) || !jobs.length) return 0;
+  let n = 0;
+  for (const j of jobs) {
+    if (!j || j.conclusion === "success" || j.conclusion === "skipped" || j.conclusion === "neutral") continue;
+    if (j.conclusion === "cancelled" && !(Array.isArray(j.steps) && j.steps.length) && !j.runner_name) { n++; continue; }
+    return 0;
+  }
+  return n;
+}
 
 // Alerts for the top of the page: [{ level: "warn" | "info", text }]. warn first, then info.
 export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, scheduled = [], now = Date.now() } = {}) {
@@ -73,6 +86,10 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
   for (const c of Array.isArray(scheduled) ? scheduled : []) {
     const r = c && c.last;
     if (!r || r.error || r.status !== "completed" || !SCHEDULED_BAD.includes(r.conclusion)) continue;
+    if (r.no_runner > 0) {
+      add("info", `scheduled check ${c.file}: last run (${r.created_at || "?"}) had ${r.no_runner} job(s) that never got a GitHub runner (GitHub capacity, not a test failure) - use "Re-run failed jobs" on ${r.url || "Actions"}`);
+      continue;
+    }
     add("warn", `scheduled check ${c.file}: last run ${r.conclusion} (${r.created_at || "?"}${r.sha ? ` on ${r.sha}` : ""}${r.event ? `, ${r.event}` : ""}) - open ${r.url || "Actions"}, fix or re-run it; this warning goes when a run passes`);
   }
   if (admin && admin.paused) add("warn", `EMERGENCY STOP active since ${admin.paused.at}: ${(admin.paused.ids || []).length} connection(s) switched off; "Resume" switches exactly those back on`);
@@ -122,7 +139,7 @@ export const TEST_GAP_MS = 10 * 60 * 1000;
 // One run from GET .../actions/workflows/{file}/runs -> what the page shows (no logs, no secrets).
 export function runView(run) {
   if (!run) return null;
-  return { status: run.status || null, conclusion: run.conclusion || null, url: run.html_url || null,
+  return { id: run.id || null, status: run.status || null, conclusion: run.conclusion || null, url: run.html_url || null,
     created_at: run.created_at || null, sha: run.head_sha ? String(run.head_sha).slice(0, 8) : null, event: run.event || null };
 }
 

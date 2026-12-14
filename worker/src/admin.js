@@ -14,7 +14,7 @@ import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
+import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
@@ -126,7 +126,22 @@ async function latestRun(env, file) {
 export const SCHEDULED_ALERT_FILES = [...new Set([...BACKSTOPS.map((b) => b.file), "housekeeping.yml"])];
 async function scheduledRuns(env) {
   if (String(env.SCHEDULED_ALERTS || "on").toLowerCase() === "off") return [];
-  return Promise.all(SCHEDULED_ALERT_FILES.map(async (file) => ({ file, last: await latestRun(env, file) })));
+  return Promise.all(SCHEDULED_ALERT_FILES.map(async (file) => {
+    const last = await latestRun(env, file);
+    // Only for a failed run (rare): one more read to tell "no runner" apart from a real failure. Errors -> plain warning.
+    if (last && !last.error && last.id && last.status === "completed" && last.conclusion === "failure") {
+      try {
+        const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/runs/${encodeURIComponent(last.id)}/jobs?filter=latest&per_page=100`, {
+          headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (r.status === 200) { const d = await r.json(); last.no_runner = noRunnerOnly(d && d.jobs); }
+        else { try { await r.body?.cancel(); } catch {} }
+      } catch {}
+    }
+    return { file, last };
+  }));
 }
 
 export async function requestSnapshot(env, reason) {
