@@ -104,6 +104,34 @@ export function policyWidening(oldP, newP) {
   if (n.tokens && !o.tokens) out.push("credentials in replies allowed (tokens)");
   return out;
 }
+// Second pass (gaAA01 #1): which of a command's permissions an installation does NOT have (its granted permissions
+// object from GitHub; null / empty = unknown -> []). Levels: read < write < admin.
+const LEVEL = { read: 1, write: 2, admin: 3 };
+// github/docs permission names that differ from the names GitHub uses on installations / in App manifests
+export const PERM_ALIAS = { emails: "email_addresses", keys: "git_ssh_keys" };
+const grantedOf = (granted, perm) => granted[perm] || granted[PERM_ALIAS[perm]];
+export function missingPerms(c, granted) {
+  if (!granted || typeof granted !== "object" || !Object.keys(granted).length) return [];
+  return c.perms.filter((p) => (LEVEL[grantedOf(granted, p.perm)] || 0) < (LEVEL[p.access] || 1)).map((p) => `${p.perm}:${p.access}`);
+}
+// every catalog permission at the highest level any command needs, minus what the installation has
+export function missingForApp(granted) {
+  if (!granted || typeof granted !== "object" || !Object.keys(granted).length) return null;
+  const need = new Map();
+  for (const c of catalog().values()) for (const p of c.perms) if ((LEVEL[p.access] || 1) > (LEVEL[need.get(p.perm)] || 0)) need.set(p.perm, p.access);
+  return [...need].filter(([k, v]) => (LEVEL[grantedOf(granted, k)] || 0) < LEVEL[v]).map(([k, v]) => `${k}:${v}${grantedOf(granted, k) ? ` (has ${grantedOf(granted, k)})` : ""}`).sort();
+}
+// Every permission for an App manifest: the verified list (app-manifest.js) plus every catalog permission at the
+// highest level a command needs (names mapped to GitHub's installation names). Opt-in on the admin page: GitHub's
+// published manifest schema lags behind its web form, so the extra names are not guaranteed to be accepted.
+export function allCatalogPermissions(base = {}) {
+  const out = { ...base };
+  for (const c of catalog().values()) for (const p of c.perms) {
+    const k = PERM_ALIAS[p.perm] || p.perm;
+    if ((LEVEL[p.access] || 1) > (LEVEL[out[k]] || 0)) out[k] = p.access;
+  }
+  return out;
+}
 // null = allowed, else the reason (names the setting to change).
 export function policyProblem(policy, c) {
   if (!policy || policy === "off") return `full_app is off for this connection (admin page -> App commands -> per connection)`;
@@ -117,10 +145,19 @@ export function policyProblem(policy, c) {
 // ---------- arguments -> request ----------
 // baOC02 review round 2 (PR #408): the Worker and the runner must read the action identically; an action the runner
 // does not know is "invalid" (refused by both), never a read that the runner then runs as a command.
-export const ACTIONS = ["run", "find", "schema", "permissions", "accounts"];
+export const ACTIONS = ["run", "find", "schema", "permissions", "accounts", "graphql"];
+// Second pass (gaAA01 #2): GraphQL with the App's token (Discussions, Projects, merge queues... have little or no
+// REST). Judged as two pseudo-commands so risk levels and patterns apply: graphql-query (risk 2, read) and
+// graphql-mutation (risk 4, write); "-graphql-*" in a policy denies both.
+export function graphqlCommand(isWrite) {
+  return isWrite
+    ? { name: "graphql-mutation", method: "GRAPHQL", path: "/graphql", risk: 4, effect: "write", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] }
+    : { name: "graphql-query", method: "GRAPHQL", path: "/graphql", risk: 2, effect: "read", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] };
+}
 export function actionOf(args) {
   if (args && args.action !== undefined) return typeof args.action === "string" && ACTIONS.includes(args.action) ? args.action : "invalid";
   if (args && args.command) return "run";
+  if (args && typeof args.graphql === "string") return "graphql";
   return "find";
 }
 const SEG_RE = /^[^\x00-\x1f]{1,1000}$/;

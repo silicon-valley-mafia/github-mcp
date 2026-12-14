@@ -52,6 +52,13 @@ then run.
   `check-license-compliance-for-packages`) stay reads. Publishing CI results (check runs, commit statuses) is risk 4.
 - A deny pattern also matches the short name of category-qualified commands (`-delete-*` catches
   `orgs/delete-attestations-by-id`); an allow pattern matches the full name only.
+- **GraphQL**: `{action: "graphql", graphql, variables?, account?}` (or just `graphql`) runs GraphQL with the App's
+  token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
+  read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
+  GraphQL call can't be tied to one repository), read-only connections may only query.
+- **Missing permissions**: `{action: "accounts"}` lists, per approved installation, the catalog permissions it does
+  not have; a dry run shows `permissions_needed` and `installation_lacks`; when GitHub answers 403 / 404 the error
+  names the permission the installation lacks.
 - Path parameters with a hyphen (`{enterprise-team}`) are given as `params: {"enterprise-team": ...}`; `branch`,
   `ref`, `path`, `basehead` and `file_path` keep their slashes.
 - About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):

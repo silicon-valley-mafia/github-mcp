@@ -3,7 +3,7 @@
 // itself. A profile can only NARROW what the server's GitHub token allows; it never widens it.
 // Pure functions + a tiny KV store wrapper, so the Worker and the tests share the same logic.
 import { parseResearchId, searchScopes } from "./research-ids.js";
-import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem } from "./full-app.js";
+import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem, graphqlCommand as fullAppGraphql } from "./full-app.js";
 
 export const TIERS = ["read-only", "read-write", "full"];
 export const DEFAULT_TIER = "read-only";
@@ -172,6 +172,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "full_app") {
     const act = fullAppAction(args);
     if (act === "invalid") return "write";
+    if (act === "graphql") return typeof args.graphql === "string" && !graphqlIsWrite(args.graphql) ? "read" : "write";
     if (act !== "run") return "read";
     const c = fullAppCatalog().get(String(args.command || ""));
     return c ? c.effect : "write";
@@ -767,7 +768,17 @@ function checkFullApp(p, args, now, opts) {
   if (!cfg || !cfg.on) return no("full_app_off", "full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.");
   if (!p.full_app || p.full_app === "off") return no("full_app_not_allowed", "full_app is off for this connection (admin page -> connection -> App commands: a risk level 1-5). Nothing was read or changed.");
   const act = fullAppAction(args);
-  if (act === "invalid") return no("bad_arguments", "full_app: action must be run, find, schema, permissions or accounts. Nothing was read or changed.");
+  if (act === "invalid") return no("bad_arguments", "full_app: action must be run, find, schema, permissions, accounts or graphql. Nothing was read or changed.");
+  if (act === "graphql") {
+    if (typeof args.graphql !== "string" || !args.graphql.trim()) return no("bad_arguments", "full_app graphql: give graphql (the document) and optional variables. Nothing was read or changed.");
+    const gc = fullAppGraphql(graphqlIsWrite(args.graphql));
+    const gwhy = fullAppPolicyProblem(p.full_app, gc);
+    if (gwhy) return no("full_app_policy", gwhy + ". Nothing was read or changed.");
+    if (!TIER_ALLOWS[p.tier].has(gc.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app ${gc.name} is a ${gc.effect} action.`);
+    // the github_api rules for the same GraphQL call (repo-limited connections refused, API rules, ...)
+    const gv = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", { graphql: args.graphql, variables: args.variables }, now, opts);
+    return gv.ok ? { ...gv, effect: gc.effect, command: gc.name } : gv;
+  }
   if (act !== "run") return { ok: true, effect: "read", workflows: false };
   const c = fullAppCatalog().get(String(args.command || ""));
   if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);

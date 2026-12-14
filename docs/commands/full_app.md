@@ -12,13 +12,15 @@
 
 ## What it does
 
-Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on. Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
+Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on (and the permissions each lacks), {action: "graphql", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
 
 ## Arguments
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" |  | default: run when command is given, else find |
+| `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" \| "graphql" |  | default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token |
+| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 4) |
+| `variables` | object |  | action graphql: GraphQL variables |
 | `command` | string |  | command name from find, e.g. create-an-issue |
 | `params` | object |  | path parameters (owner, repo, issue_number, ...) and other fields |
 | `query` | object |  | query string values |
@@ -40,6 +42,7 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 - `schema`
 - `permissions`
 - `accounts`
+- `graphql`
 
 See the argument's meaning above for what each one needs.
 
@@ -104,6 +107,13 @@ then run.
   `check-license-compliance-for-packages`) stay reads. Publishing CI results (check runs, commit statuses) is risk 4.
 - A deny pattern also matches the short name of category-qualified commands (`-delete-*` catches
   `orgs/delete-attestations-by-id`); an allow pattern matches the full name only.
+- **GraphQL**: `{action: "graphql", graphql, variables?, account?}` (or just `graphql`) runs GraphQL with the App's
+  token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
+  read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
+  GraphQL call can't be tied to one repository), read-only connections may only query.
+- **Missing permissions**: `{action: "accounts"}` lists, per approved installation, the catalog permissions it does
+  not have; a dry run shows `permissions_needed` and `installation_lacks`; when GitHub answers 403 / 404 the error
+  names the permission the installation lacks.
 - Path parameters with a hyphen (`{enterprise-team}`) are given as `params: {"enterprise-team": ...}`; `branch`,
   `ref`, `path`, `basehead` and `file_path` keep their slashes.
 - About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):

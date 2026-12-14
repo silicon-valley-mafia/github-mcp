@@ -295,11 +295,13 @@ Download a file from an https link on the server (like curl) and save it to a re
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** depends on the arguments (judged per call)
 
-Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on. Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
+Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on (and the permissions each lacks), {action: "graphql", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" |  | default: run when command is given, else find |
+| `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" \| "graphql" |  | default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token |
+| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 4) |
+| `variables` | object |  | action graphql: GraphQL variables |
 | `command` | string |  | command name from find, e.g. create-an-issue |
 | `params` | object |  | path parameters (owner, repo, issue_number, ...) and other fields |
 | `query` | object |  | query string values |

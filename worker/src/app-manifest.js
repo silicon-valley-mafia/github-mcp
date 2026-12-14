@@ -48,7 +48,7 @@ export function cleanPermissions(p) {
   if (p === undefined || p === null) return { perms: { ...FULL_PERMISSIONS } };
   if (typeof p !== "object" || Array.isArray(p)) return { error: "permissions must be an object { name: read|write|admin }" };
   const out = {};
-  for (const [k, v] of Object.entries(p).slice(0, 120)) {
+  for (const [k, v] of Object.entries(p).slice(0, 250)) {
     if (!PERM_KEY.test(k) || !LEVELS.has(v)) return { error: `permission "${String(k).slice(0, 40)}": name a-z_ and level read, write or admin` };
     out[k] = v;
   }

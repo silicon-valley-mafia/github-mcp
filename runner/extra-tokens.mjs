@@ -475,7 +475,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     fullAppAccounts(name) {
       const r = list.get(name);
       if (!r || r.kind !== "app") return null;
-      return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id }));
+      return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id, permissions: x.perms ? { ...x.perms } : null }));
     },
     async fullAppToken({ name, account = null, read = false } = {}) {
       const r = list.get(name);
@@ -490,7 +490,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       try { tok = await mintInst(r, x, read); } catch (e) { return { problem: String((e && e.message) || e).slice(0, 160) }; }
       if (!(stillApproved(r, x) && r.insts.get(x.id) === x)) return { problem: `the installation on ${x.login} was revoked just now` };
       stats.used[name] = (stats.used[name] || 0) + 1;
-      return { token: tok, account: x.login, installation: x.id, type: x.type || null };
+      return { token: tok, account: x.login, installation: x.id, type: x.type || null, perms: x.perms ? { ...x.perms } : null };
     },
     useNamed({ name, owner, repo, write = false } = {}) {
       const r = list.get(name);

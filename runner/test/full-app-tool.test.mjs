@@ -228,3 +228,49 @@ test("second pass: secret-scanning secrets hidden, object pages merged + truncat
     await assert.rejects(run({ command: "render-a-markdown-document", body: { text: "x" } }), (e) => !/friend/.test(e.message));
   });
 });
+
+test("batch 2: accounts list missing permissions; a GitHub 403 names the missing permission; dry run shows it", async () => {
+  const perms = { me: { issues: "read", metadata: "read", contents: "write" } };
+  const tok = {
+    fullAppAccounts: () => [{ account: "me", type: "User", installation: "1", permissions: perms.me }, { account: "friend", type: "User", installation: "2", permissions: null }],
+    async fullAppToken({ account }) { return { token: "ghs_x", account, installation: "1", perms: perms[account] || null }; },
+  };
+  const fetchImpl = async () => J(403, { message: "Resource not accessible by integration" });
+  const run = makeFullAppTool({ appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    const a = await run({ action: "accounts" });
+    const me = a.accounts.find((x) => x.account === "me");
+    assert.ok(me.missing_permissions > 50 && me.missing.includes("issues:write (has read)"));
+    assert.equal(a.accounts.find((x) => x.account === "friend").missing_permissions, undefined);
+    assert.equal(me.permissions, undefined, "raw permission objects are not echoed");
+    await assert.rejects(run({ command: "create-an-issue", params: { owner: "me", repo: "r", title: "t" } }), /lacks issues:write/);
+    const d = await run({ command: "create-an-issue", params: { owner: "me", repo: "r", title: "t" }, dry_run: true });
+    assert.deepEqual(d.installation_lacks, ["issues:write"]);
+    assert.ok(d.permissions_needed.includes("issues:write"));
+  });
+});
+
+test("batch 2: graphql action with the App token - query risk 2, mutation risk 4, read-only refuses mutations", async () => {
+  const sent = [];
+  const fetchImpl = async (url, init) => { sent.push({ url: String(url), body: JSON.parse(init.body), auth: init.headers.authorization }); return J(200, { data: { viewer: { login: "bot" } } }); };
+  const run = makeFullAppTool({ appTokens: fakeTokens(), fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    const q = await run({ action: "graphql", graphql: "query { viewer { login } }", account: "me" });
+    assert.equal(q.command, "graphql-query"); assert.equal(q.risk, 2); assert.equal(q.data.data.viewer.login, "bot");
+    assert.equal(sent[0].url, "https://api.github.com/graphql"); assert.equal(sent[0].auth, "Bearer ghs_rw_me");
+    const m = await run({ graphql: "mutation($id:ID!){ addDiscussionComment(input:{discussionId:$id, body:\"x\"}){ clientMutationId } }", variables: { id: "D_1" }, account: "me" });
+    assert.equal(m.command, "graphql-mutation"); assert.equal(m.risk, 4);
+    assert.deepEqual(sent[1].body.variables, { id: "D_1" });
+  });
+  await as(hdr({ max_risk: 3, allow: [], deny: [] }), async () => {
+    await assert.rejects(run({ action: "graphql", graphql: "mutation { x }", account: "me" }), /risk 4/);
+    assert.equal((await run({ action: "graphql", graphql: "{ viewer { login } }", account: "me" })).risk, 2);
+  });
+  await as(hdr({ max_risk: 5, allow: [], deny: ["graphql-*"] }), async () => {
+    await assert.rejects(run({ action: "graphql", graphql: "{ viewer { login } }", account: "me" }), /deny/);
+  });
+  await as(hdr(ALL, true), async () => {
+    await assert.rejects(run({ action: "graphql", graphql: "mutation { x }", account: "me" }), /read-only/);
+  });
+  assert.equal(sent.length, 3);
+});

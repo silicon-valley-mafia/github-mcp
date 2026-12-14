@@ -7,8 +7,8 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible } from "../worker/src/full-app.js";
-import { parseApiCall } from "../worker/src/profiles.js";
+import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand } from "../worker/src/full-app.js";
+import { parseApiCall, graphqlIsWrite } from "../worker/src/profiles.js";
 import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
@@ -54,14 +54,16 @@ export const FULL_APP_TOOL = {
     "Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, " +
     "organization, user and enterprise permissions), with that App's installation token. Find first: " +
     "{find: \"words\"} (optional permission, kind R/O/U/E, max_risk), {action: \"schema\", command} for its path " +
-    "parameters and docs link, {action: \"accounts\"} for the accounts it is installed on. Run: {command, params: " +
+    "parameters and docs link, {action: \"accounts\"} for the accounts it is installed on (and the permissions each lacks), {action: \"graphql\", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: " +
     "{owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other " +
     "params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per " +
     "connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).",
   inputSchema: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["run", "find", "schema", "permissions", "accounts"], description: "default: run when command is given, else find" },
+      action: { type: "string", enum: ["run", "find", "schema", "permissions", "accounts", "graphql"], description: "default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token" },
+      graphql: { type: "string", description: "action graphql: the GraphQL document (query = risk 2, mutation = risk 4)" },
+      variables: { type: "object", description: "action graphql: GraphQL variables" },
       command: { type: "string", description: "command name from find, e.g. create-an-issue" },
       params: { type: "object", description: "path parameters (owner, repo, issue_number, ...) and other fields" },
       query: { type: "object", description: "query string values" },
@@ -113,6 +115,35 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     return null;
   };
+  // GraphQL with the App's installation token (second pass, gaAA01 #2): graphql-query risk 2 / graphql-mutation risk 4
+  async function graphql(ctx, args) {
+    if (typeof args.graphql !== "string" || !args.graphql.trim()) fail("graphql: give graphql (the document) and optional variables");
+    if (args.graphql.length > 100000) fail("graphql: the document is longer than 100,000 characters");
+    if (args.variables !== undefined && (args.variables === null || typeof args.variables !== "object" || Array.isArray(args.variables))) fail("variables must be an object");
+    const write = graphqlIsWrite(args.graphql);
+    const c = graphqlCommand(write);
+    const why = policyProblem(ctx.policy, c);
+    if (why) fail(why);
+    if (ctx.readOnly && write) fail("a GraphQL mutation is a write and this connection is read-only");
+    if (write) { const w = uncheckableWriteRefusal("full_app graphql-mutation"); if (w) fail(w); }
+    const account = args.account ? String(args.account) : null;
+    if (account && !accountVisible(ctx.owners, account)) fail(`account "${account.slice(0, 80)}" is not one of this connection's repository owners`);
+    if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account, request: { method: "POST", path: "/graphql", body: { query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) } } }; }
+    if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
+    const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
+    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
+    if (!accountVisible(ctx.owners, t.account)) fail("the App's installation is not on one of this connection's repository owners");
+    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
+    const r = await fetchImpl(API + "/graphql", { method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
+      body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
+    const text = (await r.text()).slice(0, MAX_TEXT);
+    let data = text; try { data = JSON.parse(text); } catch {}
+    if (r.status >= 400) throw new Error(`full_app: GitHub answered ${r.status} for ${c.name} on ${t.account}: ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    const hidden = { n: 0 };
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    const out = showTokens ? data : hideCreds(hideTokens(data, hidden), hidden);
+    return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status: r.status, data: out, ...(hidden.n ? { note: `${hidden.n} token value(s) hidden` } : {}) };
+  }
   async function full_app(args = {}) {
     stats.calls++;
     const ctx = context();
@@ -130,9 +161,15 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       const a = appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) : null;
       if (!a) fail(`the App "${ctx.app || "(none chosen)"}" is not on this server (owner: admin page -> App commands -> App)`);
       // gaOA01 #8: a repo-limited connection sees only the accounts of its own repositories
-      return { app: ctx.app, accounts: a.filter((x) => accountVisible(ctx.owners, x.account)), ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
+      // gaAA01 #1: what each installation is missing compared with the catalog (null = GitHub did not say)
+      const accounts = a.filter((x) => accountVisible(ctx.owners, x.account)).map(({ permissions, ...x }) => {
+        const miss = missingForApp(permissions);
+        return { ...x, ...(miss ? { missing_permissions: miss.length, missing: miss.slice(0, 200) } : {}) };
+      });
+      return { app: ctx.app, accounts, ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
     }
-    if (action !== "run") fail("action must be run, find, schema, permissions or accounts"); // baOC02 round 2
+    if (action === "graphql") return graphql(ctx, args);
+    if (action !== "run") fail("action must be run, find, schema, permissions, accounts or graphql"); // baOC02 round 2
     const c = catalog().get(String(args.command || ""));
     if (!c) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
     const why = policyProblem(ctx.policy, c);
@@ -150,8 +187,12 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const account = accountOf(c, args);
     if (args.dry_run === true) {
       stats.dry_runs++;
-      const accs = appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) : null;
-      return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account: account || (accs && accs.length === 1 ? accs[0].account : null),
+      const accs = (appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) || [] : []).filter((x) => accountVisible(ctx.owners, x.account));
+      const acc = account || (accs.length === 1 ? accs[0].account : null);
+      const inst = acc ? accs.find((x) => x.account === String(acc).toLowerCase()) : null;
+      const miss = inst ? missingPerms(c, inst.permissions) : [];
+      return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account: acc,
+        permissions_needed: c.perms.map((p) => `${p.perm}:${p.access}`), ...(miss.length ? { installation_lacks: miss } : {}),
         request: { method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}), ...(req.body !== undefined ? { body: req.body } : {}) } };
     }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
@@ -209,7 +250,9 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const hide = (d) => (showTokens ? d : hideCreds(hideTokens(d, hidden), hidden));
     const errMsg = () => (last && typeof last === "object" && last.message ? last.message : String(last && typeof last === "object" ? JSON.stringify(last) : last || "").slice(0, 300));
     if (status >= 400 && !pages.length) {
-      throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${errMsg()}`);
+      const miss = (status === 403 || status === 404) ? missingPerms(c, t.perms) : [];
+      throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${errMsg()}` +
+        (miss.length ? ` - the App's installation on ${t.account} lacks ${miss.join(", ")} (App settings -> Permissions, then the installation accepts the new permissions)` : ""));
     }
     if (binary) return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, binary };
     // gaAA01 #6: object pages ({total_count, workflow_runs: [...]}) are merged on their list field too

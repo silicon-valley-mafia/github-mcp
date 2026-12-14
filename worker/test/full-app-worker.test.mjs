@@ -287,6 +287,15 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.ok(st.log.some((e) => /App commands \(full_app\) ON for the server, App full/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands 4 \+perm:issues/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands GUI: dry run create-an-issue/.test(e.what)));
+    // batch 2: GraphQL and installation check from the page go through the runner, logged
+    forwarded = [];
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "graphql", graphql: "mutation { x }", account: "me", dry_run: true } }));
+    assert.equal(r.status, 200); assert.equal(forwarded[0].body.params.arguments.action, "graphql");
+    ({ r } = await a("/admin/api/fullapp", { body: { action: "graphql", graphql: "" } }));
+    assert.equal(r.status, 400);
+    ({ r } = await a("/admin/api/fullapp", { body: { action: "accounts" } }));
+    assert.equal(r.status, 200); assert.equal(forwarded[1].body.params.arguments.action, "accounts");
+    assert.ok((await a("/admin/api/state", { method: "GET" })).d.log.some((e) => /GraphQL mutation \(risk 4\)/.test(e.what)));
     // narrowing saves without a question
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "2 +perm:issues" } }));
     assert.equal(r.status, 200);
@@ -325,4 +334,50 @@ test("second pass: the App chosen for App commands needs a confirmation for clas
   r = await extraAdmin(env, { action: "class", name: "full", use: "full", confirm: true });
   assert.equal(r.ok, true);
   assert.equal(JSON.parse(m.get("extra_tokens")).tokens[0].use, "full");
+});
+
+test("second pass batch 2: missing permissions per command / installation, every-permission manifest list, page script scope", async () => {
+  const { missingPerms, missingForApp, allCatalogPermissions, PERM_ALIAS } = await import("../src/full-app.js");
+  const { FULL_PERMISSIONS, cleanPermissions } = await import("../src/app-manifest.js");
+  const cat = catalog();
+  const ci = cat.get("create-an-issue");
+  assert.deepEqual(missingPerms(ci, { issues: "read", metadata: "read" }), ["issues:write"]);
+  assert.deepEqual(missingPerms(ci, { issues: "write" }), []);
+  assert.deepEqual(missingPerms(ci, null), [], "unknown = nothing claimed");
+  const all = allCatalogPermissions(FULL_PERMISSIONS);
+  // every manifest key: GitHub names (aliases mapped), a known level, a superset of the verified list
+  for (const [k, v] of Object.entries(FULL_PERMISSIONS)) assert.ok(all[k], k);
+  for (const k of Object.keys(PERM_ALIAS)) assert.equal(all[k], undefined, "docs name " + k + " is mapped");
+  assert.ok(Object.keys(all).length > 100);
+  assert.ok(!cleanPermissions(all).error, "the long list passes the manifest check");
+  assert.deepEqual(missingForApp(all), [], "an App with everything misses nothing");
+  const m = missingForApp({ contents: "write" });
+  assert.ok(m.includes("issues:write") && m.some((x) => x.startsWith("email_addresses") === false && x.startsWith("emails")));
+  assert.equal(missingForApp({}), null);
+  // aliases: an installation with email_addresses has the docs permission "emails"
+  const em = [...cat.values()].find((c) => c.perms.some((p) => p.perm === "emails"));
+  assert.deepEqual(missingPerms(em, { email_addresses: "write" }), []);
+  // browser CI found "fapT is not defined": helpers used by the side panel live at the top of the page script
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
+  assert.match(src, /\nfunction fapT\(v\)\{/);
+  assert.ok(!/const fapT=/.test(src));
+});
+
+test("batch 2: full_app graphql is judged on the Worker (risk, deny, level, repo-limited, API rules)", async () => {
+  const { checkCall, normalizeProfile, effectOf } = await import("../src/profiles.js");
+  const ONx = { fullApp: { on: true, app: "full" } };
+  const P = (x) => normalizeProfile({ tier: "full", full_app: "5", ...x });
+  const g = (p, q) => checkCall(p, "full_app", { action: "graphql", graphql: q }, Date.now(), ONx);
+  assert.equal(g(P(), "{ viewer { login } }").ok, true);
+  assert.equal(g(P(), "mutation { x }").ok, true);
+  assert.equal(g(P({ full_app: "3" }), "mutation { x }").code, "full_app_policy");
+  assert.equal(g(P({ full_app: "3" }), "{ viewer { login } }").ok, true);
+  assert.equal(g(P({ full_app: "5 -graphql-*" }), "{ a }").code, "full_app_policy");
+  assert.equal(g(P({ tier: "read-only" }), "mutation { x }").code, "tier_too_low");
+  assert.equal(g(P({ repos: ["me/app"] }), "{ a }").code, "repo_not_allowed");
+  assert.equal(checkCall(P(), "full_app", { action: "graphql" }, Date.now(), ONx).code, "bad_arguments");
+  assert.equal(checkCall(P(), "full_app", { graphql: "{ a }" }, Date.now(), { fullApp: { on: false } }).code, "full_app_off");
+  assert.equal(effectOf("full_app", { graphql: "{ a }" }), "read");
+  assert.equal(effectOf("full_app", { graphql: "mutation { a }" }), "write");
 });
