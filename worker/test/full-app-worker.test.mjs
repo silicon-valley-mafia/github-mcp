@@ -89,6 +89,13 @@ test("checkCall: server switch, connection policy, tier, then every github_api r
   assert.equal(run(prof({ repos: ["me/other"] }), ...issue).code, "repo_not_allowed");
   assert.equal(run(prof({ repos: ["me/*"] }), "list-organization-members", { org: "acme" }).code, "repo_not_allowed");
   assert.equal(run(prof({ write_branches: ["dev"] }), ...issue).code, "branch_not_allowed");
+  // baOC02 round 4: repo-limited connections run repository commands only (enterprise / org / user reads refused)
+  const ent = [...catalog().values()].find((x) => x.path.startsWith("/enterprises/{enterprise}") && x.effect === "read" && x.params.length === 1);
+  assert.equal(run(prof({ repos: ["me/app"] }), ent.name, { enterprise: "acme" }).code, "repo_not_allowed", ent.name);
+  assert.equal(run(prof({ repos: ["me/*"] }), "list-organization-members", { org: "me" }).code, "repo_not_allowed");
+  assert.equal(run(prof({ repos: ["me/app"] }), "render-a-markdown-document", {}, ON, { account: "me", body: { text: "x" } }).code, "repo_not_allowed");
+  assert.equal(run(prof({ repos: ["me/app"] }), "get-a-repository", { owner: "me", repo: "app" }).ok, true);
+  assert.equal(run(prof(), ent.name, { enterprise: "acme" }).ok, true, "no repo list: allowed");
   // baOC02 (PR #408): template copies / forks create another repository - it must be on the list too (github_api too)
   const lim = prof({ repos: ["org/template", "org/ok"] });
   assert.equal(run(lim, "create-a-repository-using-a-template", { template_owner: "org", template_repo: "template" }, ON, { body: { owner: "org", name: "leak" } }).code, "repo_not_allowed");

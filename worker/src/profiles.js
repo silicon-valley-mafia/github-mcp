@@ -776,6 +776,12 @@ function checkFullApp(p, args, now, opts) {
   if (!TIER_ALLOWS[p.tier].has(c.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" is a ${c.effect} action. An admin can raise the level (admin page -> level).`);
   const req = fullAppRequest(c, args);
   if (req.error) return no("bad_arguments", `full_app: ${req.error}. Nothing was read or changed.`);
+  // baOC02 review round 4 (PR #408): a repo-limited connection may run only repository commands; organization,
+  // enterprise, user and app-level commands can't be tied to its repositories (reads included: they reach an
+  // installation's account-wide data).
+  if (p.repos.length && !/^\/repos\/[^/]+\/[^/]+(\/|$)/.test(req.path)) {
+    return no("repo_not_allowed", `This connection is limited to listed repositories, and full_app "${c.name}" (${c.method} ${c.path}) is not a repository command. Nothing was read or changed (admin page -> repos).`);
+  }
   const v = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", req, now, opts);
   if (!v.ok) return v;
   const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
