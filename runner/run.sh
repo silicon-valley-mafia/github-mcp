@@ -156,6 +156,10 @@ else
   start_gms "" || { tail -c 400 gms.log; die "official server did not start"; }
 fi
 log "official server toolsets: $GITHUB_TOOLSETS"
+# TODO 376b step 2: git sessions as a separate unprivileged user (runner/git-user.sh; GIT_SEPARATE_USER=off = off).
+# shellcheck source=runner/git-user.sh
+. runner/git-user.sh
+setup_git_user || true
 # supervise.mjs runs server.mjs and starts it again at once after a planned memory restart (#79 part 6).
 RUNNER_LOG_FILES="$CONSOLE_LOG,$PWD/agg.log" GMS_URL="http://127.0.0.1:$GMS_PORT/" PORT=$AGG_PORT node runner/supervise.mjs > agg.log 2>&1 &
 AGG_PID=$!

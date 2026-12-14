@@ -127,6 +127,7 @@ import { makeVerbosity } from "./verbosity.mjs";
 import { withModePreserve } from "./filemode.mjs";
 import { GITHUB_API_TOOL, makeGithubApi } from "./github-api.mjs";
 import { GIT_TOOLS, makeGitSessions } from "./git-sessions.mjs";
+import { gitRunAs } from "./git-user.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
@@ -401,7 +402,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
-  const wikiRoot = path.join(scratchRoot(), "wiki-sessions");
+  // TODO 376b step 2: with git as a separate user its sessions live in the shared folder (git-user.mjs)
+  const gitUser = gitRunAs();
+  const wikiRoot = path.join(gitUser ? gitUser.root : scratchRoot(), "wiki-sessions");
   const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
     remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot, gh });
