@@ -196,7 +196,9 @@ async function getRunner(env, fresh = false, role = "a") {
 export function sameRunner(a, b) {
   if (!a || !b) return false;
   if (a.gen && b.gen) return a.gen === b.gen;
-  return a.url === b.url;
+  // PR #402 review: without gen on both sides the url alone is not enough (a new run could reuse a name): the run id
+  // must match too when both have one.
+  return a.url === b.url && (!a.run_id || !b.run_id || String(a.run_id) === String(b.run_id));
 }
 
 async function forgetRunner(env, dead, role = "a") {
@@ -219,15 +221,36 @@ async function forgetRunner(env, dead, role = "a") {
     await env.STATE.delete(KEYS[role].runner);
     // M4: KV has no compare-and-delete. A runner that registered between the read above and this delete lost its
     // KV record; registration writes the lock FIRST, so the lock still has it: put it back.
-    const c = dead.gen ? await lockCall(env, "current", 0, role) : null;
+    // (PR #402 review: also when the dead record is from before M4 and has no gen.)
+    const c = await lockCall(env, "current", 0, role);
     if (c && c.runner && !sameRunner(c.runner, dead)) await restoreRunner(env, c.runner, role);
   }
 }
 
+// Make KV + the cache show `runner`, then check the lock once more (PR #402 review): if that runner signed off in the
+// meantime it is taken out again (never left advertised), if yet another one registered that one is shown.
 async function restoreRunner(env, runner, role) {
   const r = await env.STATE.get(KEYS[role].runner, "json");
   if (!r || !sameRunner(r, runner)) await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
   mems[role] = { runner, at: Date.now() };
+  const c = await lockCall(env, "current", 0, role);
+  if (!c || (c.runner && sameRunner(c.runner, runner))) return;
+  if (c.runner) {
+    await env.STATE.put(KEYS[role].runner, JSON.stringify(c.runner));
+    mems[role] = { runner: c.runner, at: Date.now() };
+    return;
+  }
+  const k = await env.STATE.get(KEYS[role].runner, "json");
+  if (k && sameRunner(k, runner)) await env.STATE.delete(KEYS[role].runner);
+  mems[role] = { runner: null, at: Date.now() };
+}
+
+// After a KV write/delete of the runner record: a registration the lock has (newer, serialized there) that KV lost
+// or overwrote is put back. Only ever ADDS what the lock knows; an empty lock (no binding, or a runner registered
+// before M4) changes nothing.
+async function settleFromLock(env, role, mine) {
+  const c = await lockCall(env, "current", 0, role);
+  if (c && c.runner && !sameRunner(c.runner, mine)) await restoreRunner(env, c.runner, role);
 }
 
 // Durable Object lock: the only place where "has a wake already been sent?" is answered atomically for every
@@ -1099,6 +1122,14 @@ async function handleRegister(request, env) {
     ...(vpc ? { transport: "vpc", slot } : {}) };
   await lockCall(env, "reg", runner, role); // M4: the lock first (see forgetRunner), then KV
   await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
+  // PR #402 review: two registrations overlapping - the older one's KV write may land last. The lock knows the order.
+  if (runner.gen && env.WAKE_LOCK) {
+    const c = await lockCall(env, "current", 0, role);
+    if (c && c.runner && !sameRunner(c.runner, runner)) {
+      await restoreRunner(env, c.runner, role);
+      return json({ ok: true, role, replaced: true, note: "a newer runner registered at the same time; it is the current one" });
+    }
+  }
   if (runId) { try { await env.STATE.put(role === "b" ? "last_reg_b" : "last_reg", runId, { expirationTtl: 86400 }); } catch {} }
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
@@ -1145,8 +1176,18 @@ async function handleUnregister(request, env) {
   // although the current one was up and serving.
   const r = await env.STATE.get(KEYS[role].runner, "json");
   if (r && (!b.run_id || String(b.run_id) === String(r.run_id))) {
-    if (r.gen) await lockCall(env, "forget", r.gen, role); // M4: only drops the lock's record when it is still this one
+    if (r.gen) {
+      // M4: only drops the lock's record when it is still this one. PR #402 review: a newer runner registered while
+      // we were here -> it stays (KV + cache), this one is gone anyway.
+      const f = await lockCall(env, "forget", r.gen, role);
+      if (f && f.forgot === false && f.runner && !sameRunner(f.runner, r)) {
+        await lockCall(env, "release", Number(r.at) || 0, role);
+        await restoreRunner(env, f.runner, role);
+        return json({ ok: true, unregistered: true, replaced: true });
+      }
+    }
     await env.STATE.delete(KEYS[role].runner);
+    await settleFromLock(env, role, r); // a registration that landed between the read and the delete
     mems[role] = { runner: null, at: Date.now() };
     // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
     await lockCall(env, "release", Number(r.at) || 0, role);
