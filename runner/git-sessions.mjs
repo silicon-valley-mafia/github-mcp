@@ -56,7 +56,9 @@ const badBranch = (b) => typeof b !== "string" || !b || b.length > 250 || /[\s~^
 // program, read config, follow submodule URLs or are otherwise not wanted.
 const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-pager", "--ext-diff", "--textconv",
   "--recurse-submodules", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--global",
-  "--system", "--file", "--remote", "--ref", "--output"];
+  "--system", "--file", "--remote", "--ref", "--output",
+  // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
+  "--no-index"];
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);
@@ -240,6 +242,13 @@ export function insideTree(root, full) {
     if (up === d) return false;
     d = up;
   }
+}
+
+/** TODO 376b step 2 review: does root/rel exist and resolve (symlinks followed) outside root? Creates nothing. */
+export function linksOutside(root, rel) {
+  let real;
+  try { real = fs.realpathSync(path.join(root, rel)); } catch { return false; } // missing / not a path: git can't read it
+  return !(real === root || real.startsWith(root + path.sep));
 }
 
 /** Security review G1: does `full` (symlinks on the way followed) land in root's own .git folder? Creates nothing. */
@@ -555,6 +564,13 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       for (const x of a.args.slice(1)) {
         const v = x.startsWith("-") && x.includes("=") ? x.slice(x.indexOf("=") + 1) : x;
         if (v && !v.startsWith("-") && insideGitDir(root, path.join(root, v))) refuse(`git_run: "${x}" leads into .git, which is off limits`);
+        // TODO 376b step 2 review (baOC02): an argument that is (or ends in) a symlink to something OUTSIDE the work
+        // tree could make git read that file (-F / --file= / -t, --pathspec-from-file, grep -f, apply, blame
+        // --contents), e.g. /proc/self/environ with the session token. Checked for the plain value, the value after
+        // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
+        for (const c of new Set([x, v, /^-[A-Za-z]./.test(x) ? x.slice(2) : ""])) {
+          if (c && !c.startsWith("-") && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
+        }
       }
       const r = await git(s, a.args);
       return { session_id: s.id, command: `git ${a.args.join(" ")}`, exit_code: r.code, ok: r.code === 0,

@@ -101,7 +101,10 @@ export function sweepUploads(root, { env = process.env, now = Date.now() } = {})
 
 export function freeMb(root, statfs = fs.statfsSync) {
   try {
-    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    // TODO 376b step 2 review (baOC02): uploads may sit in a shared temp folder (/tmp); only the runner user may read
+    // them (the git user, and anyone else on the machine, may not).
+    try { if (process.platform !== "win32" && (fs.statSync(root).mode & 0o077)) fs.chmodSync(root, 0o700); } catch {}
     const s = statfs(root);
     return Math.floor((Number(s.bavail) * Number(s.bsize)) / MB);
   } catch { return null; }

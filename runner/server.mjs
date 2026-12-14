@@ -151,6 +151,8 @@ export function shutdownMs(env = {}) {
 const STARTED_AT = new Date().toISOString();
 // Same folder the upload tools use (aggregator.mjs UPLOAD_DIR).
 const UPLOADS_ROOT = uploadDir(); // #82 step 1: UPLOAD_DIR, else <MCP_SCRATCH_DIR or OS temp>/custom-mcp-uploads
+// TODO 376b step 2 review (baOC02): the upload folder (often under /tmp) is readable by the runner user only.
+try { fs.mkdirSync(UPLOADS_ROOT, { recursive: true, mode: 0o700 }); if (process.platform !== "win32") fs.chmodSync(UPLOADS_ROOT, 0o700); } catch {}
 
 // #79 part 3: when this runner stops or hands over. run.sh exports RUNNER_T0 (job start, seconds) and uses the same
 // MAX_MINUTES / HANDOVER_MINUTES rules (runner/print-setting.mjs).

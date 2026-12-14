@@ -5,7 +5,58 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitRunAs, gitIsolation, gitCommand, dirMode } from "../git-user.mjs";
-import { makeGitSessions } from "../git-sessions.mjs";
+import { makeGitSessions, checkRunArgs, linksOutside } from "../git-sessions.mjs";
+import { execFileSync } from "node:child_process";
+
+test("review baOC02: --no-index refused (also abbreviated); linksOutside", () => {
+  for (const a of [["grep", "--no-index", "x"], ["diff", "--no-index", "a", "b"], ["grep", "--no-inde", "x"]]) assert.match(String(checkRunArgs(a)), /--no-ind.* is not allowed/, a.join(" "));
+  assert.equal(checkRunArgs(["diff", "--no-indent-heuristic"]), null, "a real option that only looks similar");
+  if (process.platform === "win32") return;
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lo-")));
+  fs.writeFileSync(path.join(root, "in.txt"), "x");
+  fs.symlinkSync("/proc/self/environ", path.join(root, "env"));
+  fs.symlinkSync("in.txt", path.join(root, "ok"));
+  fs.mkdirSync(path.join(root, "d"));
+  fs.symlinkSync(os.tmpdir(), path.join(root, "d", "up"));
+  assert.equal(linksOutside(root, "env"), true);
+  assert.equal(linksOutside(root, "d/up/whatever-missing"), false, "missing target: nothing to read");
+  assert.equal(linksOutside(root, "d/up"), true);
+  assert.equal(linksOutside(root, "ok"), false);
+  assert.equal(linksOutside(root, "in.txt"), false);
+  assert.equal(linksOutside(root, "HEAD:in.txt"), false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("review baOC02: git_run refuses reading through a symlink to outside the work tree (-F, --file=, -Fx, pathspec-from-file, apply)", async (t) => {
+  if (process.platform === "win32") return t.skip("symlinks");
+  try { execFileSync("git", ["--version"]); } catch { return t.skip("git not installed"); }
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gr-")));
+  const G = (cwd, ...a) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=ci", "-c", "user.email=ci@x", ...a], { cwd, encoding: "utf8" }).trim();
+  const bare = path.join(dir, "me", "r.git");
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  G(dir, "init", "--bare", bare);
+  const seed = path.join(dir, "seed");
+  G(dir, "init", seed);
+  fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
+  fs.symlinkSync("/proc/self/environ", path.join(seed, "env"));
+  G(seed, "add", "-A"); G(seed, "commit", "-m", "first"); G(seed, "push", bare, "main");
+  const g = makeGitSessions({ token: "t0k3n-0000000", runAs: null, env: { ALLOWED_OWNERS: "me", PATH: process.env.PATH, GIT_ALLOW_PROTOCOL_TEST: "file" },
+    root: path.join(dir, "sessions"), remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
+  const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  for (const args of [["commit", "--allow-empty", "-F", "env"], ["commit", "--allow-empty", "-Fenv"], ["checkout", "--pathspec-from-file=env"],
+    ["apply", "env"], ["grep", "-f", "env", "x"], ["blame", "--contents", "env", "a.txt"]]) {
+    await assert.rejects(g.tools.git_run({ session_id, args }), /symlink to something outside the work tree/, args.join(" "));
+  }
+  await assert.rejects(g.tools.git_run({ session_id, args: ["log", "--oneline", "--", "env"] }), /symlink/, "simple rule: any argument naming such a link");
+  const ok = await g.tools.git_run({ session_id, args: ["log", "--oneline"] });
+  assert.equal(ok.ok, true, "the session itself keeps working");
+  // a symlink inside the tree is still fine
+  fs.writeFileSync(path.join(dir, "sessions", session_id, "w", "msg.txt"), "from file\n");
+  const c = await g.tools.git_run({ session_id, args: ["commit", "--allow-empty", "-F", "msg.txt"] });
+  assert.equal(c.ok, true, c.stderr);
+  await g.tools.git_session_close({ session_id });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test("gitRunAs: only on Linux with a valid user and an absolute root; never root", () => {
   const env = { GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/mcp-git" };
