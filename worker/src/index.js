@@ -930,6 +930,19 @@ async function handleMcp(request, env, ctx) {
     }
     await forgetRunner(env, runner, role);
     const w = await wake(env, role);
+    // TODO 376b M2c (gaOA01 review): a dropped connection (no response) or a 502/503 from the tunnel can come AFTER the
+    // runner received the call. For a write, "nothing was read or changed, call again" could make the caller repeat a
+    // write that already landed. 521/522/523/530 mean the tunnel never reached the runner: those keep RUNNER_STARTING.
+    const maybeArrived = !res || res.status === 502 || res.status === 503;
+    if (maybeArrived && method === "tools/call" && params) {
+      const name = String(params.name || "");
+      let effect = "read";
+      try { effect = effectOf(name, params.arguments || {}); } catch { effect = "write"; }
+      if (effect !== "read") {
+        const start = w.startsWith("error") ? `A new runner could not be started (${w}).` : "A new runner is starting (about 60 s; wake_runner waits for it).";
+        return tt(`OUTCOME_UNKNOWN (verify before retrying): ${name} lost its reply and the runner stopped answering; the change MAY OR MAY NOT have been made. ${start} Then check the current state first (e.g. read the file / branch head). To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`, true);
+      }
+    }
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }

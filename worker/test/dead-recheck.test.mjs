@@ -14,11 +14,12 @@ function kv() {
 let dispatches = 0;
 let statusCode = 200;
 let mcpStatus = 502;
+let mcpThrow = false;
 globalThis.fetch = async (url) => {
   const u = String(url);
   if (u.includes("/dispatches")) { dispatches++; return new Response(null, { status: 204 }); }
   if (u === `${TUNNEL}/status`) return new Response(JSON.stringify({ ok: true }), { status: statusCode });
-  if (u === `${TUNNEL}/mcp`) return new Response("bad gateway", { status: mcpStatus });
+  if (u === `${TUNNEL}/mcp`) { if (mcpThrow) throw new Error("Network connection lost"); return new Response("bad gateway", { status: mcpStatus }); }
   return new Response(null, { status: 204 });
 };
 async function setup() {
@@ -56,4 +57,31 @@ test("a 502 and /status also failing: runner dropped and a new one started (as b
   assert.match(r.result.content[0].text, /RUNNER_STARTING/);
   assert.equal(dispatches, 1);
   assert.equal(env.STATE.m.get("runner"), undefined, "registration removed");
+});
+
+// TODO 376b M2c (gaOA01): a write whose reply was lost while the runner died must not be told "nothing changed".
+const write = { owner: "o", repo: "r", branch: "main", message: "m", files: [{ path: "a", text: "x" }] };
+test("runner dead after a write: 502 or a dropped connection = OUTCOME_UNKNOWN (a new runner still starts); 530 = RUNNER_STARTING", async () => {
+  for (const [st, thr] of [[502, false], [503, false], [200, true]]) {
+    const env = await setup();
+    statusCode = 530; mcpStatus = st; mcpThrow = thr;
+    try {
+      const w = await (await call(env, "commit_files", write)).json();
+      assert.equal(w.result.isError, true);
+      assert.match(w.result.content[0].text, /^OUTCOME_UNKNOWN \(verify before retrying\): commit_files lost its reply.*A new runner is starting/, `${st}/${thr}`);
+      assert.doesNotMatch(w.result.content[0].text, /nothing was read or changed/i);
+      assert.equal(dispatches, 1, "replacement still started");
+      assert.equal(env.STATE.m.get("runner"), undefined);
+    } finally { mcpThrow = false; }
+  }
+  const env = await setup();
+  statusCode = 530; mcpStatus = 530;
+  const w = await (await call(env, "commit_files", write)).json();
+  assert.match(w.result.content[0].text, /RUNNER_STARTING/, "530: the tunnel never reached the runner");
+  const env2 = await setup();
+  statusCode = 530; mcpThrow = true;
+  try {
+    const r = await (await call(env2, "list_files", { owner: "o", repo: "r" })).json();
+    assert.match(r.result.content[0].text, /RUNNER_STARTING/, "reads keep the old text");
+  } finally { mcpThrow = false; }
 });
