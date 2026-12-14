@@ -477,6 +477,36 @@ organisation), **installation** id, **repositories** (`all` or `selected`, and h
   own account.
 - Approve / Revoke start a profiles snapshot: the private config repo gets `profiles/connect.json`.
 
+## App commands (full_app)
+
+Owner 2026-12-15. Page **App commands** (`/admin/commands`). One tool, `full_app`, runs any of about 1240 GitHub REST
+commands (112 repository, organization, user and enterprise permissions) with the installation token of the
+full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, `CREATE-FULL-APP-BY-HAND.md`).
+
+- **On / off for the server** + **which App**: off = the tool is hidden and refused for EVERY connection from the next
+  call, whatever a connection may do. **Switch off now** is also on the Overview page.
+- **Per connection** (table on the page, or the side panel field "App commands"): `off` (default) or the highest risk
+  1-5, then optional `+pattern` (allow only these) and `-pattern` (never these). Patterns: command names with `*`,
+  `perm:issues`, `kind:R|O|U|E`, `cat:repos`. Example: `3 +perm:issues +perm:pull_requests -delete-*`.
+- Risk: 1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical /
+  account-wide. Rules: `scripts/full-app-risk.json` (catalog: `scripts/gen-full-app-catalog.mjs` from GitHub's own
+  permission list).
+- Every call is ALSO judged like the equivalent `github_api` request: level, repository list, write branches,
+  protected paths, workflow files, code guard, API rules. Read-only connections get a read-only App token.
+- **Find and run a command**: search by words / permission / kind / risk, **Use** fills a form (path parameters,
+  account, query, body), **Dry run** shows the request, **Run** runs it as you (risk 4 and 5 ask first). Every GUI run
+  is in Recent admin events.
+- Not covered: about 100 account commands that need a user token (marked), and endpoints that need no permission at
+  all (use `github_api`).
+
+## Pages
+
+The admin page is split into pages (same login): Overview (`/admin`), Connections, Tokens & routing, GitHub Apps,
+App commands, Server settings, Backups & security, Usage - each at `/admin/<page>`. The **GitHub Apps** page shows
+every App's steps (created, installed, approved, used by App commands) with Install / Settings links, the add form
+(class chosen at once; new Apps default to "only listed"), the one-click full-permission App and the installation
+approvals.
+
 ## Backups and restore
 
 Every save on the page is already copied to the private config repo by "ops: profiles snapshot" (see

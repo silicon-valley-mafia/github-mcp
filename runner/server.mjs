@@ -22,6 +22,7 @@ import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
 import { URL_TOOLS, makeUrlTools, isPrivateHost } from "./url-tools.mjs";
+import { FULL_APP_TOOLS, makeFullAppTool } from "./full-app-tool.mjs";
 import { guardedFetch } from "./net-guard.mjs";
 import { CI_TOOLS, makeCiTools } from "./ci-tools.mjs";
 import { PR_TOOLS, makePrTools } from "./pr-tools.mjs";
@@ -199,7 +200,7 @@ export const INFO_TOOL = {
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
 export function addExtraTools() {
-  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...URL_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, ...WIKI_TOOLS, ...UNDO_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
+  for (const t of [...EXTRA_TOOLS, ...FILE_TOOLS, ...FOLDER_TOOLS, ...URL_TOOLS, ...CI_TOOLS, ...PR_TOOLS, ...OV_TOOLS, ...RELEASE_TOOLS, ...ISSUE_TOOLS, ...RESEARCH_TOOLS, ...WIKI_TOOLS, ...UNDO_TOOLS, GITHUB_API_TOOL, ...GIT_TOOLS, GH_RUN_TOOL, INFO_TOOL, ...FULL_APP_TOOLS]) if (!CUSTOM_TOOLS.some((c) => c.name === t.name)) CUSTOM_TOOLS.push(t);
   useListFilesV2(CUSTOM_TOOLS); // list_files v2: offset paging + nested folders (list-files.mjs)
   addFieldSchemas(CUSTOM_TOOLS); // `fields` projection on list_files / grep_repo (fields.mjs)
   return CUSTOM_TOOLS.map((t) => t.name);
@@ -354,7 +355,7 @@ export const tokenChoiceStats = { user: 0, reserve: 0, refused: 0 };
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null }) {
+  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null, appTokens = null }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
   // #83 item 33: _meta.ifc labels on our own tools' results (official tools are labelled by the official server).
   const ifcL = makeLabeler({ gh });
@@ -373,6 +374,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // fetch_url (owner 2026-12-12): download an https link -> save to a repo (split into < 100 MB parts) / send back / both.
   const urlT = makeUrlTools({ gh });
   Object.assign(tools, urlT.tools);
+  // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
+  const faT = makeFullAppTool({ appTokens });
+  Object.assign(tools, faT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
   const ciT = makeCiTools({ gh: internalGh("polling", gh) });
@@ -439,6 +443,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     gh_cli: ghC.stats(),
     download_folder: folderT.stats(),
     fetch_url: urlT.stats(),
+    full_app: faT.stats(),
     wait_for_checks: ciT.stats(),
     read_pull_requests: prT.stats(),
     repo_overview: ovT.stats(),
@@ -566,7 +571,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),
     commit: ({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
   liveLog.start();
-  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog });
+  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0 });
   auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go

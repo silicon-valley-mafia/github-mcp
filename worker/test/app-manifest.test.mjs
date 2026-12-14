@@ -44,7 +44,7 @@ test("FULL_PERMISSIONS: every key valid, highest level, metadata read; cleanPerm
   assert.match(cleanPermissions({ issues: "write" }).error, /contents/);
   assert.match(cleanPermissions([1]).error, /object/);
   const m = buildManifest({ name: "x", origin: ORIGIN, permissions: { contents: "write" } });
-  assert.equal(m.public, true); assert.equal(m.redirect_url, `${ORIGIN}/admin`); assert.equal(m.hook_attributes.active, false); assert.deepEqual(m.default_events, []);
+  assert.equal(m.public, true); assert.equal(m.redirect_url, `${ORIGIN}/admin/apps`); assert.equal(m.hook_attributes.active, false); assert.deepEqual(m.default_events, []);
 });
 
 test("manifest_start -> from_manifest: one-time state, key sealed (never shown, secrets dropped), no installation approved", async () => {

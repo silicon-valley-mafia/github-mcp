@@ -1,0 +1,173 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { makeFullAppTool } from "../full-app-tool.mjs";
+import { runWithContext, contextFromHeaders } from "../call-context.mjs";
+import { fullAppHeader, catalog } from "../../worker/src/full-app.js";
+
+// 2026-12-15 (owner): full_app runs any catalog command with the full App's installation token (runner side).
+const J = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
+function fakeTokens() {
+  const minted = [];
+  return {
+    minted,
+    fullAppAccounts: (name) => (name === "full" ? [{ account: "me", type: "User", installation: "1" }, { account: "friend", type: "User", installation: "2" }] : null),
+    async fullAppToken({ name, account, read }) {
+      if (name !== "full") return { problem: `no extra GitHub App named "${name}"` };
+      if (!account) return { problem: "say which account (argument account): approved installations: me, friend" };
+      if (!["me", "friend"].includes(account)) return { problem: `no approved installation on "${account}"` };
+      minted.push({ account, read });
+      return { token: `ghs_${read ? "ro" : "rw"}_${account}`, account, installation: account === "me" ? "1" : "2" };
+    },
+  };
+}
+function fakeGitHub() {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method, auth: init.headers.authorization, body: init.body });
+    const u = new URL(String(url).toLowerCase().replace("registration-token", "registration-token"));
+    if (u.pathname === "/repos/friend/proj/issues" && init.method === "POST") return J(201, { number: 7, title: JSON.parse(init.body).title });
+    if (u.pathname === "/repos/friend/proj/issues" && init.method === "GET") {
+      const page = Number(u.searchParams.get("page") || 1);
+      return J(200, [{ n: page }], page < 3 ? { link: `<https://api.github.com/repos/friend/proj/issues?page=${page + 1}>; rel="next"` } : {});
+    }
+    if (u.pathname === "/repos/friend/proj/actions/runners/registration-token") return J(201, { token: "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO", expires_at: "x" });
+    if (u.pathname === "/repos/friend/gone") return J(404, { message: "Not Found" });
+    return J(200, { ok: true, path: u.pathname, q: u.search });
+  };
+  return { calls, fetchImpl };
+}
+const hdr = (policy, ro = false, app = "full") => ({ "x-mcp-full-app": fullAppHeader({ on: true, app }, policy, ro) });
+const ALL = { max_risk: 5, allow: [], deny: [] };
+const mk = (env = { WORKER_URL: "https://w" }) => { const t = fakeTokens(), g = fakeGitHub(); const x = makeFullAppTool({ appTokens: t, fetchImpl: g.fetchImpl, env, ghFor: () => async () => ({ status: 200, data: {} }) }); return { t, g, run: x.tools.full_app, x }; };
+const as = (h, fn) => runWithContext(contextFromHeaders(h), fn);
+
+test("no header from the Worker = refused (switched off), even with every argument right", async () => {
+  const { run, g } = mk();
+  await as({}, async () => {
+    await assert.rejects(run({ command: "create-an-issue", params: { owner: "friend", repo: "proj", title: "x" } }), /switched off/);
+    await assert.rejects(run({ find: "issue" }), /switched off/);
+  });
+  assert.equal(g.calls.length, 0);
+});
+
+test("run: path params fill the path, other params go to the body; the account's installation token is used", async () => {
+  const { run, g, t } = mk();
+  await as(hdr(ALL), async () => {
+    const r = await run({ command: "create-an-issue", params: { owner: "Friend", repo: "proj", title: "hello" } });
+    assert.equal(r.status, 201); assert.equal(r.account, "friend"); assert.equal(r.data.title, "hello");
+  });
+  assert.equal(g.calls[0].url, "https://api.github.com/repos/Friend/proj/issues".replace("Friend", "Friend"));
+  assert.equal(g.calls[0].auth, "Bearer ghs_rw_friend");
+  assert.deepEqual(JSON.parse(g.calls[0].body), { title: "hello" });
+  assert.deepEqual(t.minted, [{ account: "friend", read: false }]);
+});
+
+test("policy enforced again on the runner: risk, deny, allow; read-only connection = read token, no writes", async () => {
+  const { run, g, t } = mk();
+  await as(hdr({ max_risk: 2, allow: [], deny: [] }), async () => {
+    await assert.rejects(run({ command: "create-an-issue", params: { owner: "friend", repo: "proj" } }), /risk 3.*up to risk 2/);
+    await assert.rejects(run({ command: "delete-a-repository", params: { owner: "friend", repo: "proj" } }), /risk 5/);
+  });
+  await as(hdr({ max_risk: 5, allow: [], deny: ["delete-*"] }), async () => {
+    await assert.rejects(run({ command: "delete-a-repository", params: { owner: "friend", repo: "proj" } }), /deny pattern "delete-\*"/);
+  });
+  await as(hdr({ max_risk: 5, allow: ["perm:issues"], deny: [] }), async () => {
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "friend", repo: "proj" } }), /not in this connection's full_app allow/);
+  });
+  await as(hdr(ALL, true), async () => {
+    await assert.rejects(run({ command: "create-an-issue", params: { owner: "friend", repo: "proj" } }), /read-only/);
+    const r = await run({ command: "list-repository-issues", params: { owner: "friend", repo: "proj" } });
+    assert.equal(r.status, 200);
+  });
+  assert.equal(g.calls.length, 1, "only the allowed read reached GitHub");
+  assert.deepEqual(t.minted, [{ account: "friend", read: true }]);
+});
+
+test("workflow files, .git and server code are refused for writes (like github_api)", async () => {
+  const { run, g } = mk();
+  await as(hdr(ALL), async () => {
+    await assert.rejects(run({ command: "create-or-update-file-contents", params: { owner: "friend", repo: "proj", path: ".github/workflows/x.yml", message: "m", content: "eA==" } }), /workflow files are off limits/);
+    await assert.rejects(run({ command: "create-or-update-file-contents", params: { owner: "friend", repo: "proj", path: ".git/config", message: "m", content: "eA==" } }), /\.git/);
+  });
+  await as({ ...hdr(ALL), "x-mcp-workflows": "1" }, async () => {
+    const r = await run({ command: "create-or-update-file-contents", params: { owner: "friend", repo: "proj", path: ".github/workflows/x.yml", message: "m", content: "eA==" } });
+    assert.equal(r.status, 200);
+    assert.equal(new URL(g.calls[0].url).pathname, "/repos/friend/proj/contents/.github/workflows/x.yml", "slashes kept in {path}");
+  });
+});
+
+test("bad values: traversal in a path param, missing param, unknown command, user-token-only command", async () => {
+  const { run, g } = mk();
+  const userOnly = [...catalog().values()].find((c) => !c.installation);
+  await as(hdr(ALL), async () => {
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "..", repo: "x" } }), /not a valid value/);
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "a" } }), /needs params.repo/);
+    await assert.rejects(run({ command: "no-such-thing" }), /unknown command/);
+    if (userOnly) await assert.rejects(run({ command: userOnly.name, params: Object.fromEntries(userOnly.params.map((p) => [p, "x"])) }), /user access token/);
+  });
+  assert.equal(g.calls.length, 0);
+});
+
+test("account: from owner / org, else argument, else the only installation; unknown account refused", async () => {
+  const { run, g } = mk();
+  await as(hdr(ALL), async () => {
+    await assert.rejects(run({ command: "get-the-authenticated-app" }), /say which account|user access token|unknown command/);
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "stranger", repo: "x" } }), /no approved installation on "stranger"/);
+    const r = await run({ command: "get-a-repository", params: { owner: "me", repo: "x" } });
+    assert.equal(r.account, "me");
+  });
+  assert.equal(g.calls.length, 1);
+});
+
+test("dry run: the request, nothing sent, no token minted", async () => {
+  const { run, g, t } = mk();
+  await as(hdr(ALL), async () => {
+    const r = await run({ command: "create-an-issue", params: { owner: "friend", repo: "proj", title: "t" }, dry_run: true });
+    assert.deepEqual(r.request, { method: "POST", path: "/repos/friend/proj/issues", body: { title: "t" } });
+    assert.equal(r.account, "friend"); assert.equal(r.risk, 3);
+  });
+  assert.equal(g.calls.length, 0); assert.equal(t.minted.length, 0);
+});
+
+test("all_pages follows GitHub's next links (same host only); tokens in replies hidden unless show_tokens", async () => {
+  const { run } = mk();
+  await as(hdr(ALL), async () => {
+    const r = await run({ command: "list-repository-issues", params: { owner: "friend", repo: "proj" }, all_pages: true });
+    assert.equal(r.pages, 3); assert.deepEqual(r.data.map((x) => x.n), [1, 2, 3]);
+    const t1 = await run({ command: "create-a-registration-token-for-a-repository", params: { owner: "friend", repo: "proj" } });
+    assert.notEqual(t1.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO");
+    const t2 = await run({ command: "create-a-registration-token-for-a-repository", params: { owner: "friend", repo: "proj" }, show_tokens: true });
+    assert.equal(t2.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO");
+  });
+});
+
+test("GitHub errors come back as tool errors naming command and account", async () => {
+  const { run } = mk();
+  await as(hdr(ALL), async () => {
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "friend", repo: "gone" } }), /404 for get-a-repository .* on friend: Not Found/);
+  });
+});
+
+test("find / schema / accounts / permissions", async () => {
+  const { run } = mk();
+  await as(hdr({ max_risk: 3, allow: [], deny: [] }), async () => {
+    const f = await run({ find: "branch protection" });
+    assert.ok(f.total > 3 && f.commands.every((c) => /protect/.test(c.command + c.path)));
+    assert.ok(f.commands.some((c) => c.allowed === false), "commands above this connection's level are marked");
+    const s = await run({ action: "schema", command: "delete-a-repository" });
+    assert.deepEqual(s.path_params, ["owner", "repo"]); assert.equal(s.allowed_for_this_connection, false);
+    assert.match(s.docs, /^https:\/\/docs\.github\.com\/en\/rest\/repos\/repos#delete-a-repository$/);
+    assert.deepEqual((await run({ action: "accounts" })).accounts.map((a) => a.account), ["me", "friend"]);
+    assert.ok((await run({ action: "permissions" })).permissions.length >= 100);
+  });
+});
+
+test("local mode without a Worker: FULL_APP_TOOL=on + FULL_APP_NAME; with WORKER_URL the env switch is ignored", async () => {
+  const a = mk({ FULL_APP_TOOL: "on", FULL_APP_NAME: "full", FULL_APP_MAX_RISK: "1" });
+  await as({}, async () => {
+    assert.equal((await a.run({ command: "get-a-repository", params: { owner: "me", repo: "x" } })).status, 200);
+    await assert.rejects(a.run({ command: "create-an-issue", params: { owner: "me", repo: "x" } }), /up to risk 1/);
+  });
+  const b = mk({ WORKER_URL: "https://w", FULL_APP_TOOL: "on", FULL_APP_NAME: "full" });
+  await as({}, async () => { await assert.rejects(b.run({ command: "get-a-repository", params: { owner: "me", repo: "x" } }), /switched off/); });
+});

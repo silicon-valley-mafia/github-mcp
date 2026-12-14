@@ -175,15 +175,17 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     for (const i of all) {
       if (!i) continue;
       const id = String(i.id);
-      const login = String((i.account && i.account.login) || "").toLowerCase();
+      // enterprise installations name the enterprise by slug (no login)
+      const login = String((i.account && (i.account.login || i.account.slug)) || "").toLowerCase();
       const approved = ok.has(`${id}:${login}`);
-      const row = { id, account: login, type: i.account && i.account.type === "Organization" ? "Organization" : "User",
+      const row = { id, account: login, type: i.target_type === "Enterprise" ? "Enterprise" : i.account && i.account.type === "Organization" ? "Organization" : "User",
         repository_selection: i.repository_selection === "all" ? "all" : "selected", repos: null, approved, suspended: !!i.suspended_at };
       seen.push(row);
       if (!approved || i.suspended_at) continue;
       const old = r.insts.get(id);
       const x = old || { id, token: null, expiresAt: 0 };
       x.login = login;
+      x.type = row.type;
       x.push = !!(i.permissions && i.permissions.contents === "write");
       x.perms = i.permissions && typeof i.permissions === "object" ? { ...i.permissions } : {};
       insts.set(id, x);
@@ -467,6 +469,29 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     resolve,
     // #156: the named extra token for owner/repo if it may and can do the call now ({ name, token }), else
     // { problem } (why not). Same checks as resolve(), minus the preference logic.
+    // 2026-12-15 full_app (the full-permission App's command tool): the App's approved installations, and a token for
+    // one account's installation (read = GitHub-limited read-only token). Only approved installations, re-checked
+    // after the mint like appTokenFor.
+    fullAppAccounts(name) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return null;
+      return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id }));
+    },
+    async fullAppToken({ name, account = null, read = false } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
+      const xs = [...r.insts.values()].filter((x) => stillApproved(r, x));
+      if (!xs.length) return { problem: `App "${name}" has no approved installation yet (install it, then admin page -> GitHub Apps -> Approve)` };
+      const acc = account ? String(account).toLowerCase() : null;
+      const x = acc ? xs.find((y) => y.login === acc) : xs.length === 1 ? xs[0] : null;
+      if (!x) return { problem: acc ? `App "${name}" has no approved installation on "${acc}" (approved: ${xs.map((y) => y.login).join(", ")})` : `say which account (argument account): approved installations: ${xs.map((y) => y.login).join(", ")}` };
+      let tok;
+      try { tok = await mintInst(r, x, read); } catch (e) { return { problem: String((e && e.message) || e).slice(0, 160) }; }
+      if (!(stillApproved(r, x) && r.insts.get(x.id) === x)) return { problem: `the installation on ${x.login} was revoked just now` };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { token: tok, account: x.login, installation: x.id, type: x.type || null };
+    },
     useNamed({ name, owner, repo, write = false } = {}) {
       const r = list.get(name);
       const k = `${owner}/${repo}`.toLowerCase();

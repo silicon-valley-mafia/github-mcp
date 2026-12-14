@@ -1,0 +1,55 @@
+## When to use
+
+Anything the full-permission GitHub App (all repository, organization, account and enterprise permissions; owner
+guide `FULL-PERMISSION-APP.md` in the config repo) can do that no other tool covers: org members and roles, custom
+repository roles, rulesets, runners, secrets and variables at every level, Copilot settings, enterprise teams /
+SCIM / billing, code-security configurations, private registries, campaigns ... about 1240 REST commands over 112
+permissions, generated from GitHub's own permission list (`scripts/gen-full-app-catalog.mjs`). Each command has a
+risk level 1-5 (1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical /
+account-wide; rules in `scripts/full-app-risk.json`). It runs with the App's installation token for the account the
+command is about (owner / org / enterprise in the path, or `account`).
+
+It is OFF until the owner switches it on (admin page -> App commands) AND gives the connection a level. Find first,
+then run.
+
+## Example call
+
+```json
+// find
+{ "find": "custom repository role", "max_risk": 3 }
+// run (path params fill the path; other params go to the query for GET / DELETE, else to the JSON body)
+{ "command": "create-an-issue", "params": { "owner": "friend", "repo": "proj", "title": "Bug", "labels": ["bug"] } }
+// a user- or app-level path: name the installation
+{ "command": "render-a-markdown-document", "account": "friend", "body": { "text": "**hi**" } }
+// see the request first
+{ "command": "delete-a-repository", "params": { "owner": "friend", "repo": "old" }, "dry_run": true }
+```
+
+`{"action": "schema", "command": "..."}` gives the path parameters, risk, permissions and the GitHub docs link
+(request fields); `{"action": "accounts"}` the approved installations.
+
+## Example reply
+
+```json
+{ "command": "create-an-issue", "risk": 3, "app": "full-app", "account": "friend", "status": 201,
+  "data": { "number": 42, "title": "Bug", "html_url": "https://github.com/friend/proj/issues/42" } }
+```
+
+## Limits and refusals
+
+- Switched off for the server (admin page -> App commands) = hidden and refused for every connection, at once.
+- Per connection (admin page): `off` (default), or the highest risk 1-5 plus optional `+pattern` (allow only
+  these) / `-pattern` (never these): command names with `*`, `perm:<permission>`, `kind:R|O|U|E`, `cat:<category>`.
+- Every call is also judged exactly like the equivalent `github_api` request: level (read-only / read-write /
+  full), repository list, write branches, protected paths, workflow files and the code guard, API rules.
+- Read-only connections get a token GitHub itself limits to reading.
+- Only installations approved on the admin page are used; an account without one is refused with the list.
+- About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):
+  listed with `needs`, refused for now. Endpoints that need no permission at all (e.g. `GET /orgs/{org}`) are not
+  in GitHub's permission list: use `github_api` for those.
+- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden unless
+  `show_tokens: true`. `all_pages` follows at most 20 pages.
+
+## Related
+
+[`github_api`](github_api.md), [`gh_run`](gh_run.md), [`server_info`](server_info.md)

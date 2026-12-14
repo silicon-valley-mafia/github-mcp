@@ -49,7 +49,7 @@ export const GROUPS = [
   ["Projects", /^projects_/],
   ["Gists", /gist/],
   ["Users, teams and organizations", /^get_me$|team|orgs|users/],
-  ["REST, GraphQL and gh CLI", /^github_api$|^gh_run$/],
+  ["REST, GraphQL and gh CLI", /^github_api$|^gh_run$|^full_app$/],
   ["Wiki", /^wiki$/],
 ];
 export function groupOf(name) {

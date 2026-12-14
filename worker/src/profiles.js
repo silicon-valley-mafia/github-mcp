@@ -3,6 +3,7 @@
 // itself. A profile can only NARROW what the server's GitHub token allows; it never widens it.
 // Pure functions + a tiny KV store wrapper, so the Worker and the tests share the same logic.
 import { parseResearchId, searchScopes } from "./research-ids.js";
+import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem } from "./full-app.js";
 
 export const TIERS = ["read-only", "read-write", "full"];
 export const DEFAULT_TIER = "read-only";
@@ -65,7 +66,7 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki", "git_run"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki", "git_run", "full_app"]);
 // git_run commands that only look (security review G1). Everything else changes the session (files, index, refs,
 // config through --output...) and needs a write level.
 export const GIT_READ_CMDS = new Set(["status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
@@ -167,6 +168,12 @@ export function riskyRepoSettings(b, current = "") {
 
 // Arguments can make a call more dangerous than its name.
 export function effectOf(tool, args = {}) {
+  // full_app (owner 2026-12-15): the catalog command's own effect; find / schema / list / accounts only read.
+  if (tool === "full_app") {
+    if (fullAppAction(args) !== "run") return "read";
+    const c = fullAppCatalog().get(String(args.command || ""));
+    return c ? c.effect : "write";
+  }
   if (tool === "github_api") {
     const c = parseApiCall(args);
     if (c.error) return "write";
@@ -309,6 +316,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // #155 which of the server's GitHub tokens this connection may use: "default" (all, as before: the main token,
     // the reserve app, extra tokens per extra_tokens) | ["main" | "reserve" | extra token names]; invalid = default.
     token_access: parseTokenAccess(p.token_access) ?? "default",
+    // 2026-12-15 full_app (the full-permission App's command tool): "off" (default) | { max_risk 1-5, allow, deny }.
+    full_app: parseFullAppPolicy(p.full_app) ?? "off",
   };
 }
 
@@ -652,6 +661,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
   if (p.expires_at && !(Date.parse(p.expires_at) > now)) return no("connection_expired", `This connection expired at ${p.expires_at}. An admin can extend it (admin page → expires).`);
   if (anyGlob(p.deny_tools, tool)) return no("tool_denied", `Tool "${tool}" is in this connection's deny list (admin page → deny tools).`);
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return no("tool_not_allowed", `Tool "${tool}" is not in this connection's allow list (admin page → allow tools).`);
+  if (tool === "full_app") return checkFullApp(p, args, now, opts);
   const api = tool === "github_api" ? parseApiCall(args) : null;
   if (api && api.error) return no("bad_arguments", `github_api: ${api.error}. Nothing was read or changed.`);
   const ghc = tool === "gh_run" ? parseGhCall(args) : null;
@@ -734,6 +744,30 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
   }
   return { ok: true, effect, workflows };
+}
+
+// full_app (owner 2026-12-15): the server-wide switch (opts.fullApp = { on, app }), the connection's full_app policy
+// (risk level, allow / deny patterns), the tier against the command's own effect, then EVERY github_api rule on the
+// equivalent request (repos, write branches, protected paths, workflow files, code guard, API rules).
+const EFFECT_RANK = { read: 0, write: 1, destructive: 2 };
+function checkFullApp(p, args, now, opts) {
+  const no = (code, reason) => ({ ok: false, code, reason });
+  const cfg = opts && opts.fullApp;
+  if (!cfg || !cfg.on) return no("full_app_off", "full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.");
+  if (!p.full_app || p.full_app === "off") return no("full_app_not_allowed", "full_app is off for this connection (admin page -> connection -> App commands: a risk level 1-5). Nothing was read or changed.");
+  if (fullAppAction(args) !== "run") return { ok: true, effect: "read", workflows: false };
+  const c = fullAppCatalog().get(String(args.command || ""));
+  if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);
+  const why = fullAppPolicyProblem(p.full_app, c);
+  if (why) return no("full_app_policy", why + ". Nothing was read or changed.");
+  if (!TIER_ALLOWS[p.tier].has(c.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" is a ${c.effect} action. An admin can raise the level (admin page -> level).`);
+  const req = fullAppRequest(c, args);
+  if (req.error) return no("bad_arguments", `full_app: ${req.error}. Nothing was read or changed.`);
+  const v = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", req, now, opts);
+  if (!v.ok) return v;
+  const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
+  if (!TIER_ALLOWS[p.tier].has(effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" with these arguments is a ${effect} action.`);
+  return { ...v, effect, command: c.name };
 }
 
 // ---------- connection id ----------

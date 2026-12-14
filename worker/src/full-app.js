@@ -1,0 +1,197 @@
+// full_app (owner 2026-12-15): one tool that runs ANY GitHub REST command a GitHub App with every permission can call
+// (the "full App", e.g. svm-mcp-full), chosen by name from a generated catalog (full-app-catalog.js: 1242 commands,
+// 112 permissions, each with a risk level 1-5). Shared by the Worker (judges each call) and the runner (runs it).
+//
+// Control (admin page -> App commands):
+//   * global switch (KV "full_app_cfg" { on, app }): off = the tool is hidden and refused for EVERY connection, even
+//     those allowed to use it; app = which extra App's installation tokens it uses;
+//   * per connection (profile field full_app): "off" (default) | { max_risk 1-5, allow [patterns], deny [patterns] }.
+//     Patterns: command globs (delete-*), perm:<permission> (perm:issues), kind:R|O|U|E, cat:<docs category>.
+//     A deny always wins; with an allow list a command must match one entry.
+// Every call is turned into the equivalent github_api request and judged by the same rules as github_api (tier,
+// repos, write branches, protected paths, workflow files and the code guard), so nothing the connection could not do
+// through github_api becomes possible here except reaching owners only the full App reaches.
+import { FULL_APP_ROWS, FULL_APP_PERMISSIONS, FULL_APP_SOURCE } from "./full-app-catalog.js";
+
+export const FULL_APP_TOOL_NAME = "full_app";
+export const RISK_TEXT = { 1: "harmless read", 2: "sensitive read", 3: "normal write", 4: "destructive / security write", 5: "critical / account-wide" };
+export const KIND_TEXT = { R: "repository", O: "organization", U: "user account", E: "enterprise" };
+export const FULL_APP_CFG_KEY = "full_app_cfg";
+
+let byName = null;
+export function catalog() {
+  if (byName) return byName;
+  byName = new Map();
+  for (const r of FULL_APP_ROWS) {
+    const perms = r[6].split("|").map((x) => { const i = x.lastIndexOf(":"); return { perm: x.slice(0, i), access: x.slice(i + 1) }; });
+    byName.set(r[0], { name: r[0], method: r[1], path: r[2], risk: r[3], effect: r[4] === "r" ? "read" : r[4] === "d" ? "destructive" : "write",
+      installation: r[5] === 1, perms: [...new Map(perms.map((p) => [`${p.perm}:${p.access}`, p])).values()], kinds: r[7], category: r[8], sub: r[9],
+      params: [...r[2].matchAll(/\{([a-z_]+)\}/g)].map((m) => m[1]) });
+  }
+  return byName;
+}
+export const commandCount = () => catalog().size;
+export const permissionsList = () => Object.entries(FULL_APP_PERMISSIONS).map(([key, [kind, title]]) => ({ key, kind, title }));
+export const docsUrl = (c) => `https://docs.github.com/en/rest/${c.category}/${c.sub}#${c.name.split("/").pop()}`;
+export { FULL_APP_SOURCE };
+
+// ---------- policy ----------
+const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUE]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
+// input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
+// "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow).
+export function parseFullAppPolicy(v) {
+  if (v === null || v === undefined || v === "" || v === false) return "off";
+  if (typeof v === "object" && !Array.isArray(v)) {
+    const r = Number(v.max_risk);
+    if (!Number.isInteger(r) || r < 1 || r > 5) return undefined;
+    const allow = listOf(v.allow), deny = listOf(v.deny);
+    if (allow === undefined || deny === undefined) return undefined;
+    return { max_risk: r, allow, deny };
+  }
+  const items = String(v).trim().split(/[\s,]+/).filter(Boolean);
+  if (!items.length || (items.length === 1 && /^(off|no|none|-)$/i.test(items[0]))) return "off";
+  let max = null; const allow = [], deny = [];
+  for (const raw of items) {
+    if (/^(on|yes|all)$/i.test(raw) && max === null) { max = 5; continue; }
+    if (/^[1-5]$/.test(raw) && max === null) { max = Number(raw); continue; }
+    if (/^risk[:=]?[1-5]$/i.test(raw) && max === null) { max = Number(raw.slice(-1)); continue; }
+    if (/^\d+$/.test(raw)) return undefined; // a level other than 1-5, or a second level
+    const neg = raw.startsWith("-") || raw.startsWith("!");
+    const p = raw.replace(/^[-+!]/, "");
+    const q = p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase();
+    if (!PAT_RE.test(q)) return undefined;
+    (neg ? deny : allow).push(q);
+  }
+  if (max === null) max = 1; // only patterns: reads of harmless data unless a level is given
+  if (allow.length > 100 || deny.length > 100) return undefined;
+  return { max_risk: max, allow: [...new Set(allow)], deny: [...new Set(deny)] };
+}
+function listOf(v) {
+  if (v === undefined || v === null) return [];
+  const arr = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean)
+    .map((p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase()));
+  if (arr.length > 100 || arr.some((p) => !PAT_RE.test(p))) return undefined;
+  return [...new Set(arr)];
+}
+export function policyText(p) {
+  if (!p || p === "off") return "off";
+  return [String(p.max_risk), ...p.allow.map((x) => "+" + x), ...p.deny.map((x) => "-" + x)].join(" ");
+}
+const globRe = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$");
+export function patternMatches(pat, c) {
+  if (pat.startsWith("perm:")) return c.perms.some((p) => p.perm === pat.slice(5));
+  if (pat.startsWith("kind:")) return c.kinds.includes(pat.slice(5));
+  if (pat.startsWith("cat:")) return c.category === pat.slice(4);
+  return globRe(pat).test(c.name);
+}
+// null = allowed, else the reason (names the setting to change).
+export function policyProblem(policy, c) {
+  if (!policy || policy === "off") return `full_app is off for this connection (admin page -> App commands -> per connection)`;
+  if (c.risk > policy.max_risk) return `"${c.name}" is risk ${c.risk} (${RISK_TEXT[c.risk]}); this connection may use full_app commands up to risk ${policy.max_risk} (admin page -> App commands)`;
+  const d = policy.deny.find((p) => patternMatches(p, c));
+  if (d) return `"${c.name}" matches this connection's full_app deny pattern "${d}" (admin page -> App commands)`;
+  if (policy.allow.length && !policy.allow.some((p) => patternMatches(p, c))) return `"${c.name}" is not in this connection's full_app allow patterns (${policy.allow.join(" ")})`;
+  return null;
+}
+
+// ---------- arguments -> request ----------
+const ACTIONS = ["run", "find", "list", "schema", "permissions", "accounts"];
+export function actionOf(args) {
+  if (args && typeof args.action === "string" && ACTIONS.includes(args.action)) return args.action;
+  if (args && args.command) return "run";
+  if (args && args.find !== undefined) return "find";
+  return "find";
+}
+const SEG_RE = /^[^\x00-\x1f]{1,1000}$/;
+// { method, path, query, body } for github_api, or { error }.
+export function toRequest(c, args = {}) {
+  const params = args.params && typeof args.params === "object" && !Array.isArray(args.params) ? { ...args.params } : {};
+  let path = c.path;
+  for (const name of c.params) {
+    const v = params[name];
+    if (v === undefined || v === null || v === "") return { error: `"${c.name}" needs params.${name} (path ${c.path})` };
+    const s = String(v);
+    if (!SEG_RE.test(s) || s.split("/").some((x) => x === ".." || x === ".")) return { error: `params.${name}: not a valid value` };
+    // {path} (file paths) and {ref}-like values may contain "/"; everything else is one path segment
+    const enc = name === "path" || name === "ref" || name === "basehead" || name === "file_path"
+      ? s.split("/").map(encodeURIComponent).join("/") : encodeURIComponent(s);
+    path = path.replace(`{${name}}`, enc);
+    delete params[name];
+  }
+  const out = { method: c.method, path };
+  const q = args.query && typeof args.query === "object" && !Array.isArray(args.query) ? { ...args.query } : null;
+  const b = args.body !== undefined ? args.body : null;
+  const rest = Object.keys(params).length ? params : null;
+  if (c.method === "GET" || c.method === "HEAD" || c.method === "DELETE" && b === null && !rest) {
+    if (q || rest) out.query = { ...(rest || {}), ...(q || {}) };
+    if (b !== null) out.body = b;
+  } else {
+    if (q) out.query = q;
+    if (b !== null) out.body = b;
+    else if (rest) out.body = rest;
+  }
+  if (args.accept !== undefined) out.accept = args.accept;
+  if (args.all_pages !== undefined) out.all_pages = args.all_pages;
+  if (args.max_items !== undefined) out.max_items = args.max_items;
+  return out;
+}
+// The account whose installation of the full App runs the command: the path's owner / org / enterprise / username,
+// else args.account (user-level and app-level commands), lower-cased; null = not known (the runner picks the only one).
+export function accountOf(c, args = {}) {
+  const p = args.params && typeof args.params === "object" ? args.params : {};
+  for (const k of ["owner", "org", "enterprise"]) if (c.params.includes(k) && p[k]) return String(p[k]).toLowerCase();
+  if (args.account) return String(args.account).toLowerCase();
+  if (c.params.includes("username") && p.username) return String(p.username).toLowerCase();
+  return null;
+}
+
+// ---------- discovery ----------
+export function findCommands(args = {}, policy = null) {
+  const words = String(args.find || args.words || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
+  const perm = args.permission ? String(args.permission).toLowerCase() : null;
+  const kind = args.kind ? String(args.kind).toUpperCase() : null;
+  const maxRisk = Number(args.max_risk) || 5;
+  const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 300);
+  const out = [];
+  let total = 0;
+  for (const c of catalog().values()) {
+    if (perm && !c.perms.some((p) => p.perm === perm)) continue;
+    if (kind && !c.kinds.includes(kind)) continue;
+    if (c.risk > maxRisk) continue;
+    const hay = `${c.name} ${c.method} ${c.path} ${c.category} ${c.sub} ${c.perms.map((p) => p.perm).join(" ")}`.toLowerCase();
+    if (words.some((w) => !hay.includes(w))) continue;
+    total++;
+    if (out.length < limit) out.push(row(c, policy));
+  }
+  return { total, shown: out.length, commands: out };
+}
+export function row(c, policy = null) {
+  const r = { command: c.name, method: c.method, path: c.path, risk: c.risk, effect: c.effect, permissions: c.perms.map((p) => `${p.perm}:${p.access}`) };
+  if (!c.installation) r.needs = "user token (not available yet)";
+  if (policy !== null) { const why = policyProblem(policy, c); if (why) r.allowed = false; }
+  return r;
+}
+export function schemaOf(c) {
+  return { command: c.name, method: c.method, path: c.path, path_params: c.params, risk: c.risk, risk_text: RISK_TEXT[c.risk], effect: c.effect,
+    permissions: c.perms.map((p) => `${p.perm}:${p.access}`), kinds: c.kinds.split("").map((k) => KIND_TEXT[k]),
+    works_with_installation_token: c.installation, docs: docsUrl(c),
+    how: `full_app {command: "${c.name}", params: {${c.params.map((p) => `${p}: ...`).join(", ")}}${c.method === "GET" ? "" : ", body: {...}"}} - other params go to the ${c.method === "GET" || c.method === "DELETE" ? "query string" : "JSON body"}` };
+}
+
+// ---------- the Worker -> runner header ----------
+export function fullAppHeader(cfg, policy, readOnly = false) {
+  if (!cfg || !cfg.on || !policy || policy === "off") return "";
+  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0 }));
+}
+export function parseFullAppHeader(h) {
+  if (typeof h !== "string" || !h) return null;
+  try {
+    const j = JSON.parse(decodeURIComponent(h));
+    const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d });
+    if (!p || p === "off") return null;
+    return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1 };
+  } catch { return null; }
+}
+export function normFullAppCfg(v) {
+  return { on: !!(v && v.on === true), app: v && typeof v.app === "string" ? v.app : "", at: (v && v.at) || null };
+}

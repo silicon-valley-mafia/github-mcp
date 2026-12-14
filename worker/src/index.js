@@ -22,6 +22,10 @@ import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader } from "./profiles.js";
+import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader } from "./full-app.js";
+// 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
+export async function loadFullAppCfg(env) { return normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null); }
+const FULL_ALL = { max_risk: 5, allow: [], deny: [] }; // profiles off = owner-only server
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
@@ -768,7 +772,12 @@ async function handleMcp(request, env, ctx) {
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
-    const visible = conn ? filterTools(conn.profile, tools) : tools;
+    let visible = conn ? filterTools(conn.profile, tools) : tools;
+    // full_app: hidden while switched off for the server or for this connection
+    if (visible.some((t) => t.name === "full_app")) {
+      const fa = await loadFullAppCfg(env);
+      if (!fa.on || (conn && (!conn.profile.full_app || conn.profile.full_app === "off"))) visible = visible.filter((t) => t.name !== "full_app");
+    }
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
@@ -776,7 +785,10 @@ async function handleMcp(request, env, ctx) {
     }
     const mode = listingMode(env, conn && conn.profile);
     // F3: a modern client that declares the files extension sees a `file` argument (x-mcp-file) on the file tools.
-    const listed = listFor(mode, visible, env);
+    const listed0 = listFor(mode, visible, env);
+    // 2026-12-15 full_app: listed directly whenever it is visible (on for the server and this connection)
+    const fat = visible.find((t) => t.name === "full_app");
+    const listed = fat && !listed0.some((t) => t.name === "full_app") ? [...listed0, fat] : listed0;
     const outerList = (msg && msg.params) || {};
     return reply({ tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) }, LIST_CACHE);
   }
@@ -789,7 +801,8 @@ async function handleMcp(request, env, ctx) {
     // G8: server code is guarded like workflow files; "Lock code" (admin page) = nobody may write either, at once.
     const cg = conn.codeGuard || codeGuardOf(null, env);
     const prof = cg.lock ? { ...conn.profile, workflow_writes: "off" } : conn.profile;
-    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, Date.now(), { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock });
+    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, Date.now(), { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
+      fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (!auditOn(env)) return;
@@ -934,6 +947,13 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") {
     const dp = denyPathsHeader(conn ? conn.profile : null);
     if (dp) auditExtra = { ...auditExtra, "x-mcp-deny-paths": dp };
+  }
+  // 2026-12-15 full_app: the switch, App and this connection's policy for the runner's own second check (no header =
+  // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
+  if (method === "tools/call" && params && params.name === "full_app") {
+    const fa = await loadFullAppCfg(env);
+    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"));
+    if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
   }
   // low list: idempotency keys are kept per connection on the runner (same key from two connections = two writes)
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-conn": conn ? String(conn.id) : await keyId(clientKey) };
@@ -1263,6 +1283,23 @@ export function usageQuery(period) {
   if (String(p.days).toLowerCase() === "all") return { q: "days=all" };
   return { q: `days=${Math.min(USAGE_DAYS_LIMIT, Math.max(1, Math.round(Number(p.days)) || 1))}` };
 }
+// 2026-12-15 App commands page: run one full_app command on the runner as the owner (risk up to 5, no connection
+// limits: the admin page is the owner). The audit log names the connection "admin".
+export async function runnerFullApp(env, args, cfg) {
+  const runner = await getRunner(env);
+  if (!runner) { await wake(env).catch(() => {}); return { error: "runner asleep: started it, try again in about a minute" }; }
+  const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [] }, false);
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "full_app", arguments: args } });
+  try {
+    const r = await forward(env, runner, body, "2025-06-18", { "x-mcp-full-app": h, "x-mcp-conn": "admin", "x-mcp-tokens": "-", "x-mcp-token-access": "-" });
+    const t = await r.text();
+    const line = t.trim().startsWith("{") ? t : (t.split("\n").find((l) => l.startsWith("data:")) || "").slice(5);
+    const m = JSON.parse(line || "{}");
+    if (m.error) return { error: String(m.error.message || "runner error").slice(0, 300) };
+    const res = m.result || {};
+    return { isError: !!res.isError, text: (res.content || []).map((c) => c.text || "").join("\n").slice(0, 200000) };
+  } catch (e) { return { error: String((e && e.message) || e).slice(0, 200) }; }
+}
 export async function runnerUsage(env, period, tests = false) {
   const uq = usageQuery(period);
   if (uq.error) return { error: uq.error };
@@ -1398,7 +1435,7 @@ export default {
         if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, version: VERSION });
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, version: VERSION });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before

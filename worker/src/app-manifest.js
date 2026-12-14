@@ -61,7 +61,7 @@ export function buildManifest({ name, origin, permissions }) {
     name, url: origin, public: true,
     description: "custom GitHub MCP - full-permission App; each installation is used only after the owner approves it on the admin page",
     hook_attributes: { url: `${origin}/github-app-hook-unused`, active: false },
-    redirect_url: `${origin}/admin`,
+    redirect_url: `${origin}/admin/apps`, // 2026-12-15: the GitHub Apps page
     default_permissions: permissions, default_events: [],
   };
 }

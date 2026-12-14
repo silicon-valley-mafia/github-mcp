@@ -1,0 +1,224 @@
+// 2026-12-15 (owner): full_app - catalog, per-connection policy, server switch, Worker checks, admin page API.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { catalog, parseFullAppPolicy, policyText, policyProblem, toRequest, accountOf, findCommands, parseFullAppHeader, fullAppHeader, FULL_APP_CFG_KEY } from "../src/full-app.js";
+import { FULL_APP_ROWS } from "../src/full-app-catalog.js";
+import { normalizeProfile, checkCall, keyId, effectOf } from "../src/profiles.js";
+import worker, { _resetMemory, _resetSettings } from "../src/index.js";
+import { sha256hex } from "../src/admin.js";
+
+test("catalog: every command well formed; well-known commands have the expected risk", () => {
+  const c = catalog();
+  assert.ok(c.size > 1200, "about 1240 commands");
+  for (const r of FULL_APP_ROWS) {
+    assert.ok(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(r[1]), r[0]);
+    assert.ok(r[2].startsWith("/") && !r[2].includes(".."), r[0]);
+    assert.ok(r[3] >= 1 && r[3] <= 5, r[0]);
+  }
+  const risk = (n) => c.get(n).risk;
+  assert.equal(risk("get-a-repository"), 1);
+  assert.equal(risk("create-an-issue"), 3);
+  assert.equal(risk("create-or-update-file-contents"), 3, "the workflows permission alone does not raise normal file writes");
+  assert.equal(risk("merge-a-pull-request"), 4);
+  assert.equal(risk("delete-a-repository"), 5);
+  assert.equal(risk("transfer-a-repository"), 5);
+  assert.equal(c.get("delete-a-repository").effect, "destructive");
+  assert.equal(c.get("render-a-markdown-document").effect, "read", "POST that only reads");
+  assert.ok(c.has("actions/create-or-update-an-organization-secret") && c.has("dependabot/create-or-update-an-organization-secret"), "same slug in two categories");
+});
+
+test("policy text: off / on / level + patterns; junk refused; round trip", () => {
+  assert.equal(parseFullAppPolicy(undefined), "off");
+  assert.equal(parseFullAppPolicy("off"), "off");
+  assert.deepEqual(parseFullAppPolicy("on"), { max_risk: 5, allow: [], deny: [] });
+  const p = parseFullAppPolicy("3 +perm:issues +kind:r -delete-* !cat:orgs");
+  assert.deepEqual(p, { max_risk: 3, allow: ["perm:issues", "kind:R"], deny: ["delete-*", "cat:orgs"] });
+  assert.deepEqual(parseFullAppPolicy(policyText(p)), p);
+  assert.equal(parseFullAppPolicy("9"), undefined);
+  assert.equal(parseFullAppPolicy("3 +bad pattern!"), undefined);
+  assert.equal(parseFullAppPolicy({ max_risk: 0 }), undefined);
+  assert.deepEqual(parseFullAppPolicy("+perm:issues"), { max_risk: 1, allow: ["perm:issues"], deny: [] }, "patterns alone = risk 1");
+  const c = catalog().get("create-an-issue");
+  assert.equal(policyProblem(parseFullAppPolicy("3 +perm:issues"), c), null);
+  assert.match(policyProblem(parseFullAppPolicy("2"), c), /risk 3/);
+  assert.match(policyProblem(parseFullAppPolicy("5 -create-*"), c), /deny/);
+  assert.match(policyProblem(parseFullAppPolicy("5 +perm:pull_requests"), c), /allow/);
+  assert.match(policyProblem("off", c), /off/);
+});
+
+test("toRequest / accountOf: path params encoded, {path} keeps slashes, the rest to query or body", () => {
+  const g = catalog().get("get-repository-content");
+  assert.deepEqual(toRequest(g, { params: { owner: "o", repo: "r", path: "a b/c.md", ref: "main" } }), { method: "GET", path: "/repos/o/r/contents/a%20b/c.md", query: { ref: "main" } });
+  const i = catalog().get("create-an-issue");
+  assert.deepEqual(toRequest(i, { params: { owner: "o", repo: "r", title: "t" } }), { method: "POST", path: "/repos/o/r/issues", body: { title: "t" } });
+  assert.deepEqual(toRequest(i, { params: { owner: "o", repo: "r" }, body: { title: "b" } }), { method: "POST", path: "/repos/o/r/issues", body: { title: "b" } });
+  assert.match(toRequest(i, { params: { owner: "o/x", repo: "r" } }).path, /^\/repos\/o%2Fx\/r\/issues$/, "one segment");
+  assert.match(toRequest(i, { params: { owner: "o" } }).error, /params.repo/);
+  assert.equal(accountOf(i, { params: { owner: "Me", repo: "r" } }), "me");
+  assert.equal(accountOf(catalog().get("list-organization-members"), { params: { org: "Acme" } }), "acme");
+  assert.equal(accountOf(catalog().get("render-a-markdown-document"), { account: "Friend" }), "friend");
+});
+
+test("Worker header round trip; off / no policy = no header", () => {
+  const p = parseFullAppPolicy("4 +perm:issues -delete-*");
+  assert.deepEqual(parseFullAppHeader(fullAppHeader({ on: true, app: "full" }, p, true)), { app: "full", policy: p, readOnly: true });
+  assert.equal(fullAppHeader({ on: false, app: "full" }, p), "");
+  assert.equal(fullAppHeader({ on: true, app: "full" }, "off"), "");
+  assert.equal(parseFullAppHeader("garbage%"), null);
+});
+
+const ON = { fullApp: { on: true, app: "full" } };
+const prof = (x) => normalizeProfile({ tier: "full", full_app: "5", ...x });
+test("checkCall: server switch, connection policy, tier, then every github_api rule on the equivalent request", () => {
+  const run = (p, cmd, params, opts = ON, extra = {}) => checkCall(p, "full_app", { command: cmd, params, ...extra }, Date.now(), opts);
+  const issue = ["create-an-issue", { owner: "me", repo: "app", title: "t" }];
+  assert.equal(run(prof(), ...issue).ok, true);
+  assert.equal(run(prof(), ...issue, {}).code, "full_app_off", "server switch off (no cfg)");
+  assert.equal(run(prof(), ...issue, { fullApp: { on: false, app: "full" } }).code, "full_app_off");
+  assert.equal(run(prof({ full_app: "off" }), ...issue).code, "full_app_not_allowed");
+  assert.equal(run(prof({ full_app: "2" }), ...issue).code, "full_app_policy");
+  assert.equal(run(prof({ tier: "read-only" }), ...issue).code, "tier_too_low");
+  assert.equal(run(prof({ tier: "read-write" }), "delete-a-repository", { owner: "me", repo: "app" }).code, "tier_too_low");
+  assert.equal(run(prof({ tier: "read-only" }), "get-a-repository", { owner: "me", repo: "app" }).ok, true);
+  // github_api rules: repos, write branches, protected paths, workflow files
+  assert.equal(run(prof({ repos: ["me/other"] }), ...issue).code, "repo_not_allowed");
+  assert.equal(run(prof({ repos: ["me/*"] }), "list-organization-members", { org: "acme" }).code, "repo_not_allowed");
+  assert.equal(run(prof({ write_branches: ["dev"] }), ...issue).code, "branch_not_allowed");
+  assert.equal(run(prof({ deny_paths: ["secrets/*"] }), "create-or-update-file-contents", { owner: "me", repo: "app", path: "secrets/k", message: "m", content: "x" }).code, "path_denied");
+  assert.equal(run(prof(), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).code, "workflow_not_allowed");
+  assert.equal(run(prof({ workflow_writes: "on" }), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).ok, true);
+  assert.equal(run(prof({ deny_tools: ["full_app"] }), ...issue).code, "tool_denied");
+  assert.equal(run(prof({ allow_tools: ["read_*"] }), ...issue).code, "tool_not_allowed");
+  assert.equal(run(prof({ allow_tools: ["full_app"] }), ...issue).ok, true, "github_api need not be in the allow list");
+  // discovery is a read
+  assert.equal(checkCall(prof({ tier: "read-only" }), "full_app", { find: "issue" }, Date.now(), ON).ok, true);
+  assert.equal(checkCall(prof({ full_app: "off" }), "full_app", { find: "issue" }, Date.now(), ON).code, "full_app_not_allowed");
+  assert.equal(run(prof(), "nope", {}).code, "bad_arguments");
+  assert.equal(effectOf("full_app", { command: "delete-a-repository" }), "destructive");
+  assert.equal(effectOf("full_app", { find: "x" }), "read");
+});
+
+test("findCommands: words, permission, kind, max risk, marks commands above the policy", () => {
+  const f = findCommands({ find: "secret", permission: "secrets", max_risk: 2 });
+  assert.ok(f.total > 0 && f.commands.every((c) => c.risk <= 2 && c.permissions.some((p) => p.startsWith("secrets:"))));
+  const e = findCommands({ kind: "E", limit: 5 });
+  assert.equal(e.commands.length, 5);
+  assert.ok(findCommands({ find: "delete-a-repository" }, parseFullAppPolicy("3")).commands.some((c) => c.allowed === false));
+});
+
+// ---------- Worker: listing, header, admin page ----------
+const MCP_KEY = "client-key-fafafafafafafafafa";
+const TUNNEL = "https://fa-test-tunnel.trycloudflare.com";
+const RUNNER_KEY = "runner-key-zzzzzzzzzzzzzzzz";
+const PASSCODE = "one-time-passcode-123456", SALT = "00112233445566778899aabbccddeeff", MASTER = "master-password-long-enough";
+function kv() { const m = new Map(); return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } }; }
+let forwarded = [];
+const realFetch = globalThis.fetch;
+async function setup(profile, cfg) {
+  _resetMemory(); _resetSettings();
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url) === `${TUNNEL}/mcp`) {
+      const m = JSON.parse(init.body);
+      forwarded.push({ headers: init.headers, body: m });
+      if (m.method === "tools/list") return new Response(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [] } }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "ran " + m.params.name }], isError: false } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(null, { status: 204 });
+  };
+  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", AUDIT: "off", ADMIN_MASTER_PASSWORD: MASTER, PROFILE_SNAPSHOTS: "off" };
+  env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now(), caps: ["unwrap"] }));
+  env.STATE.m.set("tools", JSON.stringify({ tools: [{ name: "full_app", description: "d", inputSchema: { type: "object" } }, { name: "read_file_any_size", description: "d", inputSchema: { type: "object" } }] }));
+  env.STATE.m.set("profiles", JSON.stringify({ version: 1, seeded: "x", connections: { [await keyId(MCP_KEY)]: profile } }));
+  if (cfg) env.STATE.m.set(FULL_APP_CFG_KEY, JSON.stringify(cfg));
+  return env;
+}
+const rpc = (env, method, params, headers = {}) => worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+  method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18", ...headers },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method, params }),
+}), env, { waitUntil() {} });
+const listed = async (env) => (await (await rpc(env, "tools/list", {})).json()).result.tools.map((t) => t.name);
+
+test("Worker: tools/list shows full_app only when on for the server AND the connection", async () => {
+  try {
+    assert.ok(!(await listed(await setup({ tier: "full", full_app: "3" }, null))).includes("full_app"), "no cfg = off");
+    assert.ok(!(await listed(await setup({ tier: "full", full_app: "3" }, { on: false, app: "full" }))).includes("full_app"));
+    assert.ok(!(await listed(await setup({ tier: "full" }, { on: true, app: "full" }))).includes("full_app"), "connection off by default");
+    assert.ok((await listed(await setup({ tier: "full", full_app: "3" }, { on: true, app: "full" }))).includes("full_app"));
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("Worker: full_app call -> x-mcp-full-app with this connection's policy; off -> refused before the runner; client header never forwarded", async () => {
+  try {
+    let env = await setup({ tier: "full", full_app: "3 -delete-*" }, { on: true, app: "full" }); forwarded = [];
+    let j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "create-an-issue", params: { owner: "me", repo: "app", title: "t" } } }, { "x-mcp-full-app": "%7B%7D" })).json();
+    assert.equal(j.result.content[0].text, "ran full_app");
+    const h = parseFullAppHeader(forwarded[0].headers["x-mcp-full-app"]);
+    assert.deepEqual(h, { app: "full", policy: { max_risk: 3, allow: [], deny: ["delete-*"] }, readOnly: false });
+    j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "delete-a-repository", params: { owner: "me", repo: "app" } } })).json();
+    assert.match(j.result.content[0].text, /PERMISSION_DENIED/);
+    assert.equal(forwarded.length, 1, "refused in the Worker");
+    env = await setup({ tier: "full", full_app: "3" }, { on: false, app: "full" }); forwarded = [];
+    j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { find: "issue" } })).json();
+    assert.match(j.result.content[0].text, /switched OFF for the whole server/);
+    assert.equal(forwarded.length, 0);
+    env = await setup({ tier: "full" }, { on: true, app: "full" }); forwarded = [];
+    await rpc(env, "tools/call", { name: "read_file_any_size", arguments: { owner: "me", repo: "app", path: "a" } }, { "x-mcp-full-app": fullAppHeader({ on: true, app: "full" }, parseFullAppPolicy("5")) });
+    assert.equal(forwarded[0].headers["x-mcp-full-app"], undefined, "other tools never carry it, client copies dropped");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+async function admin(env) {
+  const call = async (path, { method = "POST", body, headers = {}, cookie } = {}) => {
+    const h = { ...headers };
+    if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
+    if (cookie) h.cookie = cookie;
+    const r = await worker.fetch(new Request("https://x.workers.dev" + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }), env, { waitUntil() {} });
+    let d = null; try { d = await r.clone().json(); } catch {}
+    return { r, d };
+  };
+  await call("/admin/control", { body: { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }, headers: { "x-runner-key": RUNNER_KEY } });
+  const lg = await call("/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  const cookie = (lg.r.headers.get("set-cookie") || "").split(";")[0];
+  return (path, o = {}) => call(path, { ...o, cookie });
+}
+
+test("admin API: switch + App (must exist), per-connection policy (logged, validated), find / schema, GUI run through the runner", async () => {
+  try {
+    const env = await setup({ tier: "full" }, null);
+    env.STATE.m.set("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", enc: "E", iv: "I", prefer: "default" }] }));
+    const a = await admin(env);
+    let { r, d } = await a("/admin/api/fullapp", { method: "GET" });
+    assert.equal(r.status, 200); assert.deepEqual(d.apps, ["full"]); assert.equal(d.cfg.on, false); assert.ok(d.count > 1200);
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "set", on: true, app: "" } }));
+    assert.equal(r.status, 400, "on needs an App");
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "set", on: true, app: "nope" } }));
+    assert.equal(r.status, 400);
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "set", on: true, app: "full" } }));
+    assert.equal(r.status, 200); assert.equal(JSON.parse(env.STATE.m.get(FULL_APP_CFG_KEY)).on, true);
+    const id = await keyId(MCP_KEY);
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "4 +perm:issues" } }));
+    assert.equal(r.status, 200); assert.equal(d.full_app, "4 +perm:issues");
+    const stored = JSON.parse(env.STATE.m.get("profiles")).connections[id];
+    assert.deepEqual(stored.full_app, { max_risk: 4, allow: ["perm:issues"], deny: [] });
+    assert.equal(stored.tier, "full", "the rest of the profile is kept");
+    ({ r } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "9" } }));
+    assert.equal(r.status, 400);
+    ({ r, d } = await a("/admin/api/connection", { body: { id, profile: { ...stored, full_app: "bad pattern!" } } }));
+    assert.equal(r.status, 400, "the side panel save validates it too");
+    ({ d } = await a("/admin/api/fullapp", { body: { action: "find", find: "issue comment", limit: 5 } }));
+    assert.equal(d.commands.length, 5);
+    ({ d } = await a("/admin/api/fullapp", { body: { action: "schema", command: "create-an-issue" } }));
+    assert.deepEqual(d.path_params, ["owner", "repo"]);
+    forwarded = [];
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "run", command: "create-an-issue", params: { owner: "me", repo: "app" }, body: { title: "x" }, dry_run: true } }));
+    assert.equal(r.status, 200); assert.equal(d.text, "ran full_app");
+    assert.equal(forwarded[0].body.params.arguments.dry_run, true);
+    assert.deepEqual(parseFullAppHeader(forwarded[0].headers["x-mcp-full-app"]).policy.max_risk, 5, "the owner's GUI may run any risk");
+    const st = (await a("/admin/api/state", { method: "GET" })).d;
+    assert.ok(st.log.some((e) => /App commands \(full_app\) ON for the server, App full/.test(e.what)));
+    assert.ok(st.log.some((e) => /App commands 4 \+perm:issues/.test(e.what)));
+    assert.ok(st.log.some((e) => /App commands GUI: dry run create-an-issue/.test(e.what)));
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "set", on: false } }));
+    assert.equal(d.cfg.on, false); assert.equal(d.cfg.app, "full", "off keeps the App choice");
+  } finally { globalThis.fetch = realFetch; }
+});
