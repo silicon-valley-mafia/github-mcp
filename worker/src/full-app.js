@@ -261,7 +261,7 @@ export function findCommands(args = {}, policy = null) {
 export function row(c, policy = null) {
   const r = { command: c.name, method: c.method, path: c.path, risk: c.risk, effect: c.effect, permissions: c.perms.map((p) => `${p.perm}:${p.access}`) };
   if (c.jwt) r.signed_with = "the App's key";
-  else if (!c.installation) r.needs = "user token (not available yet)";
+  else if (!c.installation) r.needs = "a signed-in user (admin page -> GitHub Apps -> Sign in a user)";
   if (policy !== null) { const why = policyProblem(policy, c); if (why) r.allowed = false; }
   return r;
 }

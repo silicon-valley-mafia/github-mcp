@@ -103,7 +103,7 @@ test("bad values: traversal in a path param, missing param, unknown command, use
     await assert.rejects(run({ command: "get-a-repository", params: { owner: "..", repo: "x" } }), /not a valid value/);
     await assert.rejects(run({ command: "get-a-repository", params: { owner: "a" } }), /needs params.repo/);
     await assert.rejects(run({ command: "no-such-thing" }), /unknown command/);
-    if (userOnly) await assert.rejects(run({ command: userOnly.name, params: Object.fromEntries(userOnly.params.map((p) => [p, "x"])) }), /user access token/);
+    if (userOnly) await assert.rejects(run({ command: userOnly.name, params: Object.fromEntries(userOnly.params.map((p) => [p, "x"])) }), /user sign-ins|signed in/);
   });
   assert.equal(g.calls.length, 0);
 });
@@ -321,4 +321,31 @@ test("dry run names unknown / missing fields from the REST description", async (
     assert.deepEqual(d.unknown_body_fields, ["titel"]);
     assert.deepEqual(d.missing_required_body_fields, ["title"]);
   });
+});
+
+test("user-token commands run with the signed-in user's token; never for repo-limited; expired sign-in refused", async () => {
+  const userOnly = [...catalog().values()].find((c) => !c.installation && !c.jwt && c.method === "GET" && c.params.length === 0);
+  assert.ok(userOnly, "a user-token GET without path params exists");
+  const calls = [];
+  const tok = { ...fakeTokens(),
+    fullAppUsers: () => [{ login: "me", expires: null }],
+    fullAppUserToken({ login }) {
+      if (login && login !== "me") return { problem: `user "${login}" is not signed in` };
+      return { token: "ghu_me", account: "me" };
+    } };
+  const fetchImpl = async (url, init) => { calls.push({ url: String(url), auth: init.headers.authorization }); return J(200, [{ email: "x" }]); };
+  const run = makeFullAppTool({ appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    const r = await run({ command: userOnly.name });
+    assert.equal(r.account, "me");
+    assert.equal(calls[0].auth, "Bearer ghu_me");
+    await assert.rejects(run({ command: userOnly.name, account: "friend" }), /not signed in/);
+    const a = await run({ action: "accounts" });
+    assert.deepEqual(a.signed_in_users, [{ login: "me", expires: null }]);
+  });
+  await as({ "x-mcp-full-app": fullAppHeader({ on: true, app: "full" }, ALL, false, ["me"]) }, async () => {
+    await assert.rejects(run({ command: userOnly.name }), /signed-in user, and this connection is limited/);
+    assert.equal((await run({ action: "accounts" })).signed_in_users, undefined);
+  });
+  assert.equal(calls.length, 1);
 });

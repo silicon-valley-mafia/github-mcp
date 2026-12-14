@@ -123,12 +123,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const rec = (t) => ({ name: t.name, token: t.token, prefer: normPref(t.prefer), source: t.source, enabled: true, reason: "starting",
     use: normUse(t.use), scope: normScope(t.scope),
     login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null,
-    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved) } : {}) });
+    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved), users: usersOf(t.users) } : {}) });
+  // full_app user sign-ins (worker/src/app-device.js): login -> { token, expires }
+  const usersOf = (u) => { const m = new Map(); for (const [k, v] of Object.entries(u && typeof u === "object" ? u : {})) if (v && typeof v.token === "string" && v.token) m.set(String(k).toLowerCase(), { token: v.token, expires: v.expires || null }); return m; };
   const sameEntry = (old, t) => (t.kind === "app" ? old.kind === "app" && old.appId === String(t.app_id) && old.key === t.key : !old.kind && old.token === t.token);
 
   function add(t) {
     const old = list.get(t.name);
-    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); return old; }
+    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); if (old.kind === "app") old.users = usersOf(t.users); return old; }
     if (old && old.source === "secret" && t.source === "admin") return old; // the secret keeps the name; that admin entry is ignored
     const r = rec(t);
     list.set(t.name, r);
@@ -476,6 +478,23 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const r = list.get(name);
       if (!r || r.kind !== "app") return null;
       return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id, permissions: x.perms ? { ...x.perms } : null }));
+    },
+    // full_app commands that need a USER token: the signed-in user's token (admin page -> GitHub Apps -> Sign in a user)
+    fullAppUsers(name) {
+      const r = list.get(name);
+      return r && r.kind === "app" && r.users ? [...r.users].map(([login, u]) => ({ login, expires: u.expires })) : [];
+    },
+    fullAppUserToken({ name, login = null } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      const us = r.users ? [...r.users] : [];
+      if (!us.length) return { problem: `no user is signed in to App "${name}" (admin page -> GitHub Apps -> Sign in a user)` };
+      const want = login ? String(login).toLowerCase() : null;
+      const hit = want ? us.find(([l]) => l === want) : us.length === 1 ? us[0] : null;
+      if (!hit) return { problem: want ? `user "${want}" is not signed in to App "${name}" (signed in: ${us.map(([l]) => l).join(", ")})` : `say which user (argument account): signed in: ${us.map(([l]) => l).join(", ")}` };
+      if (hit[1].expires && Date.parse(hit[1].expires) <= now()) return { problem: `the sign-in of ${hit[0]} expired; sign in again on the admin page (or add the App's client secret so it renews itself)` };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { token: hit[1].token, account: hit[0] };
     },
     // full_app App-level commands (/app/...): signed with the App's own key. Only /app paths.
     async fullAppJwtFetch({ name, method = "GET", path = "/app", body } = {}) {

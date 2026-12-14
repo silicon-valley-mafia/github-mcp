@@ -111,6 +111,11 @@ then run.
   token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
   read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
   GraphQL call can't be tied to one repository), read-only connections may only query.
+- **Commands that act as a user** (about 100: your emails, SSH / GPG keys, followers, starring, user codespaces ...):
+  GitHub refuses an installation token there. They run with the token of a user signed in to the App (admin page ->
+  GitHub Apps -> Signed-in users -> Sign in a user; GitHub's device flow, needs "Enable Device Flow" on the App).
+  `account` picks the user when several are signed in; `{action: "accounts"}` lists `signed_in_users`. Never for
+  repo-limited connections; read-only connections may only read.
 - **Fields**: `{action: "schema", command}` also lists the command's query and body fields (name, type, required,
   allowed values) from GitHub's REST description (`scripts/gen-full-app-fields.mjs`); a dry run names
   `unknown_query_fields`, `unknown_body_fields` and `missing_required_body_fields` (hints only - the description can

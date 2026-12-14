@@ -11,6 +11,7 @@ import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
 import { RESERVED_TOKEN_NAMES } from "./token-rules.js";
 import { normalizePem, validAppId, checkApp } from "./app-key.js";
 import { manifestStart, takeManifestState, convertManifest } from "./app-manifest.js";
+import { deviceStart, devicePoll, refreshUserTokens, userTokensView, userTokensForRunner } from "./app-device.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
 export const EXTRA_PREFS = ["mine", "this"];
@@ -106,7 +107,7 @@ export function publicView(d) {
       use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [],
       expires: t.expires || null, added_at: t.added_at || null,
       ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0,
-        approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}) } : {}) })),
+        approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}), users: userTokensView(t), client_secret: !!t.client_secret } : {}) })),
     repo_rules: d.repo_rules || [], repo_rules_text: rulesTextOf(d), internal_token: d.internal_token || "" };
 }
 // The text shown on the admin page: as typed (with its comments) when it still means exactly the saved rules, else
@@ -265,6 +266,32 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
+  // full_app user sign-in (app-device.js): start / poll the device flow, forget a user, set the client secret
+  if (["device_start", "device_poll", "user_remove", "app_secret"].includes(action)) {
+    const t = d.tokens.find((x) => x.name === name && x.kind === "app");
+    if (!t) return { status: 404, error: `no App named "${name}"` };
+    const o = { fetchImpl, now: () => now().getTime() };
+    if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(env, d); return r; }
+    if (action === "device_poll") {
+      let r;
+      try { r = await devicePoll(env, d, t, o); } catch (e) { return { status: 400, error: String((e && e.message) || e).slice(0, 200) }; }
+      if (r.ok) { await saveExtra(env, d); return { ...r, ...publicView(d) }; }
+      return r;
+    }
+    if (action === "user_remove") {
+      const login = String((b && b.login) || "").toLowerCase();
+      if (!t.user_tokens || !t.user_tokens[login]) return { status: 404, error: `no signed-in user "${login}" on App "${name}"` };
+      delete t.user_tokens[login];
+      await saveExtra(env, d);
+      return { ok: true, removed: login, ...publicView(d) };
+    }
+    const sec = String((b && b.client_secret) || "").trim();
+    if (!sec) { delete t.client_secret; await saveExtra(env, d); return { ok: true, ...publicView(d) }; }
+    if (!/^[0-9a-f]{40}$/i.test(sec)) return { status: 400, error: "client secret: the 40-character value from the App's settings -> Client secrets -> Generate" };
+    t.client_secret = await sealToken(env.RUNNER_KEY, sec);
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
   if (action === "remove") {
     const n = d.tokens.length;
     d.tokens = d.tokens.filter((t) => t.name !== name);
@@ -352,15 +379,20 @@ export async function runnerTokens(env) {
   const d = await loadExtra(env);
   const tokens = [];
   const errors = [];
+  let refreshed = false;
   for (const t of d.tokens) {
     try {
       const cls = { use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [] };
-      if (t.kind === "app") tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
-        approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls });
+      if (t.kind === "app") {
+        if (t.user_tokens && (await refreshUserTokens(env, t).catch(() => false))) refreshed = true;
+        tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
+          approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls, ...(t.user_tokens ? { users: await userTokensForRunner(env, t) } : {}) });
+      }
       else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default", ...cls });
     }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
+  if (refreshed) await saveExtra(env, d).catch(() => {});
   return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token, groups: d.groups || {},
     ...(errors.length ? { errors } : {}) };
 }

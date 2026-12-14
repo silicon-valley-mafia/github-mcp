@@ -185,7 +185,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
         const miss = missingForApp(permissions);
         return { ...x, ...(miss ? { missing_permissions: miss.length, missing: miss.slice(0, 200) } : {}) };
       });
-      return { app: ctx.app, accounts, ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
+      const users = !ctx.owners && appTokens.fullAppUsers ? appTokens.fullAppUsers(ctx.app) : [];
+      return { app: ctx.app, accounts, ...(users.length ? { signed_in_users: users } : {}), ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
     }
     if (action === "graphql") return graphql(ctx, args);
     if (action !== "run") fail("action must be run, find, schema, permissions, accounts or graphql"); // baOC02 round 2
@@ -196,7 +197,6 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (why) fail(why);
     if (ctx.readOnly && c.effect !== "read") fail(`"${c.name}" is a ${c.effect} command and this connection is read-only`);
     if (c.jwt) return appLevel(ctx, c, args);
-    if (!c.installation) fail(`"${c.name}" works only with a user access token (GitHub does not accept an installation token for it); not available yet`);
     const req = toRequest(c, args);
     if (req.error) fail(req.error);
     if (req.accept !== undefined && !(typeof req.accept === "string" && ACCEPT_RE.test(req.accept))) fail("accept must be a GitHub media type");
@@ -218,7 +218,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
     if (account && !accountVisible(ctx.owners, account)) fail(`account "${String(account).slice(0, 80)}" is not one of this connection's repository owners`);
-    const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
+    // commands GitHub accepts only with a user token: the signed-in user's token of the App (app-device.js); never
+    // for repo-limited connections (they are about a user account, not a repository)
+    if (!c.installation && ctx.owners) fail(`"${c.name}" acts as a signed-in user, and this connection is limited to listed repositories`);
+    const t = c.installation ? await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly })
+      : appTokens.fullAppUserToken ? appTokens.fullAppUserToken({ name: ctx.app, login: account }) : { problem: "user sign-ins are not supported by this runner" };
     // gaOA01 #8: never name other approved accounts to a repo-limited connection
     if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
     if (!accountVisible(ctx.owners, t.account)) fail(`the App's installation is not on one of this connection's repository owners`);
