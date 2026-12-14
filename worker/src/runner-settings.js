@@ -51,10 +51,16 @@ export const RUNNER_SETTINGS = {
     def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",
   },
+  HEALTH_CHECK_DAYS: {
+    def: 7, lo: 1, hi: 30, off: 0, unit: "days", scope: "workflow",
+    help: "Scheduled health check (e2e.yml): every this many days the full end-to-end test runs against the live server; a failure e-mails you like any failed run (1 .. 30; off = no scheduled run, the Run button still works). Read by the workflow at each run: no restart needed.",
+  },
 };
 export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
 // Rows with scope "worker" are read by the Worker (KV settings, applied at once), not by the runner at its start.
 export const WORKER_SCOPED_SETTINGS = RUNNER_SETTING_NAMES.filter((n) => RUNNER_SETTINGS[n].scope === "worker");
+// Rows with scope "workflow" are read by a scheduled workflow at each run (not by the runner, not by the Worker).
+export const WORKFLOW_SCOPED_SETTINGS = RUNNER_SETTING_NAMES.filter((n) => RUNNER_SETTINGS[n].scope === "workflow");
 const OFF_WORDS = /^(off|unlimited|none)$/i;
 
 // -> { value, source: "default" | "set" | "off", error? }. Empty / unset = default (no error).

@@ -2,10 +2,15 @@ name: "dev: test - end-to-end"
 # Acts as an MCP client against this deployment's Worker (wakes the runner, binary write/read, chunks, append,
 # commit_files, guards, hosted-only tools). Writes only to branch e2e-test; the result (no secrets, no file contents)
 # goes to the run summary and to e2e/result.json on branch e2e-test (never main).
+# Scheduled health check (2026-12-14): the daily schedule only runs the test every HEALTH_CHECK_DAYS days (repo
+# variable, admin page > Runner settings; default 7, off = no scheduled run). A failed run e-mails the owner like any
+# failed workflow. Manual and dispatched runs are unchanged: they always run.
 on:
   workflow_dispatch:
   repository_dispatch:
     types: [e2e]
+  schedule:
+    - cron: "15 2 * * *"  # 07:45 IST; the gate decides whether today is a check day
 permissions:
   contents: write
 concurrency:
@@ -15,7 +20,24 @@ defaults:
   run:
     shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.d.outputs.run }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: "Scheduled health check: today?"
+        id: d
+        env:
+          EVENT: ${{ github.event_name }}
+          HEALTH_CHECK_DAYS: ${{ vars.HEALTH_CHECK_DAYS }}
+        run: node scripts/health-check-gate.mjs
   e2e:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: custom-github-mcp
