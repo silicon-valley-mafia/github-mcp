@@ -497,14 +497,27 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   protected paths, workflow files, code guard, API rules. Read-only connections get a read-only App token.
 - **Find and run a command**: search by words / permission / kind / risk, **Use** fills a form (path parameters,
   account, query, body), **Dry run** shows the request, **Run** runs it as you (risk 4 and 5 ask first). Every GUI run
-  is in Recent admin events.
+  is in Recent admin events with its result. Risk 5 needs the command name typed. GUI runs work even while the server
+  switch is off (the switch is for connections), and never write workflow files.
+- **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
+  widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
+  warning. Narrowing saves without a question.
+- **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page.
+- The App chosen here should keep class **only listed**: choosing an App with another class shows a warning, and
+  changing its class to "all" asks first (it would give every default connection its token for ordinary tools).
+- A connection's "GitHub tokens it may use" list does not limit App commands: an App commands level is its own
+  permission. A connection limited to listed repositories runs repository commands only.
+- The switch and the chosen App are backed up as `profiles/full-app.json` (per-connection levels are in
+  `profiles.json`). The tool list of a client follows a change within 60 s; calls follow at once.
 - Not covered: about 100 account commands that need a user token (marked), and endpoints that need no permission at
   all (use `github_api`).
 
 ## Pages
 
 The admin page is split into pages (same login): Overview (`/admin`), Connections, Tokens & routing, GitHub Apps,
-App commands, Server settings, Backups & security, Usage - each at `/admin/<page>`. The **GitHub Apps** page shows
+App commands, Server settings, Backups & security, Usage - each at `/admin/<page>`; **All** (`/admin/all`) shows
+every section except Usage on one long page, as before the split. Errors of the page itself show in a bar under the
+page tabs on every page. The **GitHub Apps** page shows
 every App's steps (created, installed, approved, used by App commands) with Install / Settings links, the add form
 (class chosen at once; new Apps default to "only listed"), the one-click full-permission App and the installation
 approvals.

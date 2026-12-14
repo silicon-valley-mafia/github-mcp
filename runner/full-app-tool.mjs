@@ -7,18 +7,20 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT } from "../worker/src/full-app.js";
+import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible } from "../worker/src/full-app.js";
 import { parseApiCall } from "../worker/src/profiles.js";
 import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
-// credentials some commands return (runner registration tokens, scoped / installation tokens): hidden by default too
+// credentials some commands return (runner registration tokens, scoped / installation tokens, the leaked value in a
+// secret-scanning alert - gaOA01 #1 -, App client secrets / keys): hidden by default too
+const CRED_KEYS = new Set(["token", "encoded_jit_config", "secret", "client_secret", "private_key", "pem", "webhook_secret"]);
 function hideCreds(v, c, depth = 0) {
   if (v === null || typeof v !== "object" || depth > 40) return v;
   if (Array.isArray(v)) return v.map((x) => hideCreds(x, c, depth + 1));
   const o = {};
   for (const [k, x] of Object.entries(v)) {
-    if ((k === "token" || k === "encoded_jit_config") && typeof x === "string" && x) { o[k] = TOKEN_HIDDEN; c.n++; }
+    if (CRED_KEYS.has(k) && typeof x === "string" && x && !/^\*+$/.test(x)) { o[k] = TOKEN_HIDDEN; c.n++; }
     else o[k] = hideCreds(x, c, depth + 1);
   }
   return o;
@@ -27,6 +29,22 @@ import { makeGh } from "./aggregator.mjs";
 
 const API = "https://api.github.com";
 const MAX_PAGES = 20;
+const MAX_TEXT = 8_000_000;
+// the list in a reply: the array itself, or the one array field of an object page ({total_count, items: [...]})
+function listKey(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const ks = Object.keys(d).filter((k) => Array.isArray(d[k]));
+  return ks.length === 1 ? ks[0] : null;
+}
+function listOf(d) { if (Array.isArray(d)) return d; const k = listKey(d); return k ? d[k] : []; }
+function setList(d, l) { if (Array.isArray(d)) return l; const k = listKey(d); return k ? { ...d, [k]: l } : d; }
+export function mergePages(pages) {
+  if (pages.length <= 1) return pages[0];
+  if (pages.every(Array.isArray)) return pages.flat();
+  const k = listKey(pages[0]);
+  if (k && pages.every((p) => listKey(p) === k)) return { ...pages[0], [k]: pages.flatMap((p) => p[k]) };
+  return pages[0];
+}
 const UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
 const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
 
@@ -38,7 +56,7 @@ export const FULL_APP_TOOL = {
     "{find: \"words\"} (optional permission, kind R/O/U/E, max_risk), {action: \"schema\", command} for its path " +
     "parameters and docs link, {action: \"accounts\"} for the accounts it is installed on. Run: {command, params: " +
     "{owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other " +
-    "params go to the query (GET / DELETE) or the JSON body. Each command has a risk 1-5; the owner sets per " +
+    "params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per " +
     "connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).",
   inputSchema: {
     type: "object",
@@ -111,7 +129,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (action === "accounts") {
       const a = appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) : null;
       if (!a) fail(`the App "${ctx.app || "(none chosen)"}" is not on this server (owner: admin page -> App commands -> App)`);
-      return { app: ctx.app, accounts: a };
+      // gaOA01 #8: a repo-limited connection sees only the accounts of its own repositories
+      return { app: ctx.app, accounts: a.filter((x) => accountVisible(ctx.owners, x.account)), ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
     }
     if (action !== "run") fail("action must be run, find, schema, permissions or accounts"); // baOC02 round 2
     const c = catalog().get(String(args.command || ""));
@@ -136,8 +155,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
         request: { method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}), ...(req.body !== undefined ? { body: req.body } : {}) } };
     }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
+    if (account && !accountVisible(ctx.owners, account)) fail(`account "${String(account).slice(0, 80)}" is not one of this connection's repository owners`);
     const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
-    if (t.problem) fail(t.problem);
+    // gaOA01 #8: never name other approved accounts to a repo-limited connection
+    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
+    if (!accountVisible(ctx.owners, t.account)) fail(`the App's installation is not on one of this connection's repository owners`);
     // #126 merges / ref moves that bring in workflow changes, with the App's own token
     if (c.effect !== "read") {
       const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, req.body);
@@ -151,35 +173,53 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
     let url = API + req.path + qs;
     const pages = [];
-    let status = 0, last = null, items = 0;
+    let status = 0, last = null, items = 0, more = null, binary = null;
     const maxItems = Number(req.max_items) > 0 ? Number(req.max_items) : Infinity;
-    for (let n = 0; n < (req.all_pages === true && req.method === "GET" ? MAX_PAGES : 1); n++) {
+    const paging = req.all_pages === true && req.method === "GET";
+    for (let n = 0; n < (paging ? MAX_PAGES : 1); n++) {
       const r = await fetchImpl(url, { method: req.method, headers, ...(req.body !== undefined ? { body: JSON.stringify(req.body) } : {}) });
       status = r.status;
-      const text = await r.text();
+      const hget = (k) => (r.headers && r.headers.get && r.headers.get(k)) || "";
+      // gaAA01 #7: archives, artifacts, logs and other binary replies are not text - report size and type only
+      const ctype = hget("content-type");
+      if (status < 400 && ctype && !/json|^text\/|xml|diff|patch/i.test(ctype)) {
+        const buf = r.arrayBuffer ? Buffer.from(await r.arrayBuffer()) : Buffer.from(await r.text());
+        binary = { content_type: ctype, bytes: buf.length, note: "binary reply not returned as text; save it with fetch_url (link from the redirect) or a github_api download" };
+        break;
+      }
+      let text = await r.text();
+      let cut = false;
+      if (text.length > MAX_TEXT) { text = text.slice(0, MAX_TEXT); cut = true; }
       let data = text;
       try { data = text ? JSON.parse(text) : null; } catch {}
+      if (cut) data = { truncated_text: text, note: `reply cut at ${MAX_TEXT} characters` };
       last = data;
       if (status >= 400) break;
       pages.push(data);
-      if (Array.isArray(data)) items += data.length;
-      const link = (r.headers && r.headers.get && r.headers.get("link")) || "";
-      const next = /<([^>]+)>;\s*rel="next"/.exec(link);
-      if (!next || items >= maxItems || !next[1].startsWith(API + "/")) break;
-      url = next[1];
+      items += listOf(data).length;
+      const next = /<([^>]+)>;\s*rel="next"/.exec(hget("link"));
+      more = next && next[1].startsWith(API + "/") ? next[1] : null;
+      if (!more || items >= maxItems) break;
+      url = more;
     }
     const hidden = { n: 0 };
     // baOC02 review (PR #408): credentials only when the OWNER allowed it for this connection (policy word "tokens")
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
     if (args.show_tokens === true && !showTokens) hidden.refused = true;
     const hide = (d) => (showTokens ? d : hideCreds(hideTokens(d, hidden), hidden));
-    if (status >= 400) {
-      const msg = last && typeof last === "object" && last.message ? last.message : String(last || "").slice(0, 300);
-      throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${msg}`);
+    const errMsg = () => (last && typeof last === "object" && last.message ? last.message : String(last && typeof last === "object" ? JSON.stringify(last) : last || "").slice(0, 300));
+    if (status >= 400 && !pages.length) {
+      throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${errMsg()}`);
     }
-    let data = pages.length > 1 && pages.every(Array.isArray) ? pages.flat() : pages[0];
-    if (Array.isArray(data) && data.length > maxItems) data = data.slice(0, maxItems);
-    return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, ...(pages.length > 1 ? { pages: pages.length } : {}),
+    if (binary) return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, binary };
+    // gaAA01 #6: object pages ({total_count, workflow_runs: [...]}) are merged on their list field too
+    let data = mergePages(pages);
+    const list = listOf(data);
+    let cutItems = false;
+    if (list.length > maxItems) { cutItems = true; data = setList(data, list.slice(0, maxItems)); }
+    const paging_info = paging ? { pages: pages.length, ...(status >= 400 ? { stopped_by_error: `${status}: ${errMsg()}` } : {}),
+      ...(more && !cutItems && items < maxItems ? { truncated: true, next: more.slice(API.length), note: `stopped after ${MAX_PAGES} pages` } : {}) } : {};
+    return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, ...paging_info,
       data: hide(data), ...(hidden.n ? { note: hidden.refused ? `${hidden.n} token value(s) hidden; this connection may not see credentials (owner: admin page -> App commands, add the word "tokens")` : `${hidden.n} token value(s) hidden; show_tokens: true shows them` } : {}) };
   }
   return { tools: { full_app }, stats: () => ({ ...stats, commands: catalog().size }) };

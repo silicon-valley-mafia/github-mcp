@@ -22,7 +22,7 @@ import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader } from "./profiles.js";
-import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader } from "./full-app.js";
+import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos } from "./full-app.js";
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) { return normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null); }
 const FULL_ALL = { max_risk: 5, allow: [], deny: [], tokens: true }; // profiles off = owner-only server
@@ -774,9 +774,10 @@ async function handleMcp(request, env, ctx) {
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
     let visible = conn ? filterTools(conn.profile, tools) : tools;
     // full_app: hidden while switched off for the server or for this connection
+    // (gaOA01 #11: the connection's own "off" is checked first, so connections without App commands never read KV)
     if (visible.some((t) => t.name === "full_app")) {
-      const fa = await loadFullAppCfg(env);
-      if (!fa.on || (conn && (!conn.profile.full_app || conn.profile.full_app === "off"))) visible = visible.filter((t) => t.name !== "full_app");
+      const connOff = !!(conn && (!conn.profile.full_app || conn.profile.full_app === "off"));
+      if (connOff || !(await loadFullAppCfg(env)).on) visible = visible.filter((t) => t.name !== "full_app");
     }
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
@@ -952,7 +953,7 @@ async function handleMcp(request, env, ctx) {
   // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
   if (method === "tools/call" && params && params.name === "full_app") {
     const fa = await loadFullAppCfg(env);
-    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"));
+    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null);
     if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
   }
   // low list: idempotency keys are kept per connection on the runner (same key from two connections = two writes)

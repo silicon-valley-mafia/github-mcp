@@ -555,6 +555,11 @@ export function riskyChanges(a, b, tiers) {
     if (wider("write_branches")) out.push("can write to ANY branch, including main (write branches empty)");
     if (L(a.api_rules).length && !L(b.api_rules).length) out.push("raw REST / GraphQL calls no longer limited (API rules emptied)");
   }
+  // 2026-12-15 second pass: App commands up to risk 5 (critical / account-wide), or credentials shown
+  const fr = (v) => (v && typeof v === "object" ? Number(v.max_risk) || 0 : /(^|\s)(5|on|yes|all|risk[:=]?5)(\s|$)/i.test(String(v || "")) ? 5 : 0);
+  const ft = (v) => (v && typeof v === "object" ? v.tokens === true : /(^|\s)tokens(\s|$)/i.test(String(v || "")));
+  if (fr(b.full_app) === 5 && fr(a.full_app) !== 5) out.push("App commands up to risk 5: it can run critical, account-wide commands of the full-permission App (delete repositories, change organization / enterprise settings)");
+  if (ft(b.full_app) && !ft(a.full_app)) out.push("App commands may return credentials (tokens) in replies");
   return out;
 }
 
@@ -599,5 +604,30 @@ export function wideningChanges(a, b, tiers) {
   else if (xa !== null && xb !== null && xb > xa) out.push(`expiry extended to ${b.expires_at}`);
   const ia = a.oauth_idle_days, ib = b.oauth_idle_days;
   if (ia !== 0 && (ib === 0 || ib === "off")) out.push("sign-in idle limit switched off");
+  // 2026-12-15 second pass (gaAA01 #9): App commands (full_app) widened - text ("3 +perm:x -delete-* tokens") or object
+  const FA = (v) => {
+    if (!v || v === "off") return null;
+    if (typeof v === "object") return { r: Number(v.max_risk) || 1, a: (v.allow || []).map(String), d: (v.deny || []).map(String), t: v.tokens === true };
+    const it = String(v).trim().split(/[\s,]+/).filter(Boolean);
+    if (!it.length || (it.length === 1 && /^(off|no|none|-)$/i.test(it[0]))) return null;
+    let r = null, t = false; const al = [], dl = [];
+    for (const x of it) {
+      if (/^tokens$/i.test(x)) { t = true; continue; }
+      if (/^(on|yes|all)$/i.test(x) && r === null) { r = 5; continue; }
+      const m = /^(?:risk[:=]?)?([1-5])$/i.exec(x);
+      if (m && r === null) { r = Number(m[1]); continue; }
+      (x[0] === "-" || x[0] === "!" ? dl : al).push(x.replace(/^[-+!]/, "").toLowerCase());
+    }
+    return { r: r === null ? 1 : r, a: al, d: dl, t };
+  };
+  const fa = FA(a.full_app), fb = FA(b.full_app);
+  if (fb && !fa) out.push(`App commands (full-permission App) switched on, up to risk ${fb.r}`);
+  else if (fb && fa) {
+    if (fb.r > fa.r) out.push(`App commands risk ${fa.r} -> ${fb.r}`);
+    const gone = fa.d.filter((x) => !fb.d.includes(x));
+    if (gone.length) out.push(`App commands deny removed: ${gone.join(" ")}`);
+    if (fa.a.length && (!fb.a.length || fb.a.some((x) => !fa.a.includes(x)))) out.push("App commands allow list widened");
+    if (fb.t && !fa.t) out.push("App commands may show credentials (tokens)");
+  }
   return out;
 }

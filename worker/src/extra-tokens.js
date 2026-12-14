@@ -247,6 +247,12 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!USES.includes(u)) return { status: 400, error: "class: full (every default connection, read + write), read (every default connection, reads only) or off (only connections that name it)" };
     const sc = parseScope(b.scope);
     if (sc.error) return { status: 400, error: sc.error };
+    // second-pass review (gaAA01 #13): the App chosen for App commands has every permission; giving it to every
+    // "default" connection's ordinary tools needs an explicit confirmation
+    if (u !== "off" && t.kind === "app" && b.confirm !== true) {
+      const fa = env.STATE ? await env.STATE.get("full_app_cfg", "json").catch(() => null) : null;
+      if (fa && fa.app === t.name) return { status: 409, confirm: true, error: `"${t.name}" is the App chosen for App commands (every permission). Class "${u}" gives EVERY connection on "default" its ${u === "read" ? "read" : "read + write"} token for ordinary tools too. Confirm to do it anyway.` };
+    }
     t.use = u; t.scope = sc.scope;
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };

@@ -17,12 +17,13 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
-import { parseFullAppPolicy, policyText, FULL_APP_CFG_KEY, normFullAppCfg, findCommands, schemaOf, catalog as faCatalog, permissionsList, commandCount, RISK_TEXT } from "./full-app.js";
+import { parseFullAppPolicy, policyText, policyWidening, FULL_APP_CFG_KEY, normFullAppCfg, findCommands, schemaOf, catalog as faCatalog, permissionsList, commandCount, RISK_TEXT } from "./full-app.js";
 // 2026-12-15 (owner): the admin page split into pages (one HTML, sections hidden by page: every element id the page
 // script uses stays in the document, so nothing breaks; class A agent gaAA01 checked the dependencies).
 export const ADMIN_VIEWS = [["overview", "Overview"], ["connections", "Connections"], ["tokens", "Tokens & routing"], ["apps", "GitHub Apps"],
   ["commands", "App commands"], ["server", "Server settings"], ["maintenance", "Backups & security"], ["usage", "Usage"]];
-const VIEW_NAMES = ADMIN_VIEWS.map((v) => v[0]);
+// "all" (second pass): every section except Usage on one page, as before the split (/admin/all; browser check uses it)
+const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
@@ -187,7 +188,9 @@ async function exportState(env) {
     tokens: v.tokens.map(({ hint, ...t }) => t) };
   const ap = await loadApprovals(env);
   const connect = { approved: Object.entries(ap.approved || {}).map(([id, a]) => ({ id, account: a.account, at: a.at || null })) };
-  return { profiles, settings: settings && settings.values ? settings.values : {}, tokens, connect };
+  // 2026-12-15 second pass (gaAA01 #16): the App commands switch + chosen App (per-connection levels are in profiles)
+  const fa = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
+  return { profiles, settings: settings && settings.values ? settings.values : {}, tokens, connect, full_app: { on: fa.on, app: fa.app } };
 }
 
 // ---------- runtime settings (KV "settings") ----------
@@ -756,13 +759,22 @@ async function handleAdminLocked(request, env, path, deps) {
       const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
       const on = b.on === undefined ? cfg.on : b.on === true;
       const app = b.app === undefined ? cfg.app : String(b.app || "");
-      if (app) { const ex = await loadExtra(env); if (!ex.tokens.some((t) => t.kind === "app" && t.name === app)) return j({ error: `no extra GitHub App named "${app}" (GitHub Apps page)` }, 400); }
-      if (on && !app) return j({ error: "choose the App first (the full-permission App from the GitHub Apps page)" }, 400);
+      // gaOA01 #2: switching OFF never depends on the App list (a removed App must not block the emergency switch)
+      let warning = null;
+      if (on || b.app !== undefined) {
+        if (app) {
+          const ex = await loadExtra(env);
+          const t = ex.tokens.find((x) => x.kind === "app" && x.name === app);
+          if (!t) return j({ error: `no extra GitHub App named "${app}" (GitHub Apps page)` }, 400);
+          if (t && t.use && t.use !== "off") warning = `"${app}" has class "${t.use}": every connection on "default" also gets its token for ordinary tools. Set its class to "only listed" on the GitHub Apps page.`;
+        }
+        if (on && !app) return j({ error: "choose the App first (the full-permission App from the GitHub Apps page)" }, 400);
+      }
       const next = { on, app, at: new Date().toISOString() };
       await env.STATE.put(FULL_APP_CFG_KEY, JSON.stringify(next));
       logEvent(s, `App commands (full_app) ${on ? "ON" : "OFF"} for the server${app ? `, App ${app}` : ""}`);
       await saveState(env, s);
-      return j({ ok: true, cfg: next, note: on ? "applies to the next call" : "refused for every connection from the next call" });
+      return j({ ok: true, cfg: next, note: on ? "applies to the next call (the tool list follows within 60 s)" : "refused for every connection from the next call (the tool list follows within 60 s)", ...(warning ? { warning } : {}) });
     }
     if (b.action === "policy") {
       if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
@@ -770,6 +782,8 @@ async function handleAdminLocked(request, env, path, deps) {
       if (pol === undefined) return j({ error: "App commands: off, or a risk level 1-5 then optional +pattern / -pattern, e.g. \"3 +perm:issues -delete-*\"" }, 400);
       const data = (await seedExistingKeys(env, clientKeys(env))).data;
       const before = profileFor(data, b.id, env);
+      const wider = policyWidening(before.full_app, pol);
+      if (wider.length && b.confirm !== true) return j({ error: `This WIDENS what connection ${b.id} may do with the full-permission App: ${wider.join("; ")}. Confirm to save.`, confirm: true, widening: wider }, 409);
       const wasStored = !!data.connections[b.id];
       data.connections[b.id] = normalizeProfile({ ...before, full_app: pol }, before.tier);
       pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before App commands change", stored: wasStored });
@@ -787,9 +801,11 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!c) return j({ error: "unknown command" }, 404);
       const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
-      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} ${c.name} (risk ${c.risk})`);
+      const out = deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" };
+      // the owner's own runs work even while the server switch is off (it switches the TOOL off for connections)
+      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} ${c.name} (risk ${c.risk}) -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
       await saveState(env, s);
-      return j(deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" });
+      return j(out);
     }
     return j({ error: "action: set, policy, find, schema or run" }, 400);
   }
@@ -799,7 +815,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/tokens" && request.method === "POST") {
     const b = await readBody(request);
     const r = await extraAdmin(env, b, { origin: new URL(request.url).origin });
-    if (r.error) return j({ error: r.error }, r.status || 400);
+    if (r.error) return j({ error: r.error, ...(r.confirm ? { confirm: true } : {}) }, r.status || 400);
     const what = b.action === "add" ? `added "${r.added.name}" (${r.added.account || "?"}, expires ${r.added.expires})`
       : b.action === "add_app" ? `added GitHub App "${r.added.name}" (${r.added.account || "?"}, ${r.added.installs} installation(s))`
       : b.action === "manifest_start" ? `started creating GitHub App "${String(b.app_name).slice(0, 40)}" (${r.permissions} permissions)`
@@ -1067,7 +1083,7 @@ async function handleAdminLocked(request, env, path, deps) {
 function page(mode, view = "overview") {
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const U = V === "usage";
-  const hid = (x) => (V === x ? "" : " hidden");
+  const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
   const nonce = randomHex(16);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">
@@ -1080,7 +1096,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
-<nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="/admin${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}</nav>
+<nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="/admin${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}<a href="/admin/all"${V === "all" ? ' aria-current="page"' : ""} title="every section on one long page">All</a></nav>
+<p id="gmsg" role="alert" hidden></p>
 <section data-v="overview"${hid("overview")}>
 <p id="faov" class="muted"></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
@@ -1164,7 +1181,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 const VIEW=${JSON.stringify(view)};var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);
 const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
-const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}};
+const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
@@ -1254,7 +1271,7 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +F("deny paths","Paths it may never write, e.g. .github/**, secrets/**.",t("deny_paths",p.deny_paths.join(", ")))
 +F("workflows","Writes under .github/workflows/: off (default), on, owner/repo to include, !owner/repo to exclude. Workflows run with the repository secrets.",t("workflow_writes",Array.isArray(p.workflow_writes)?p.workflow_writes.join(", "):(p.workflow_writes||"off"))+' <button data-a="wfon" title="any repository this connection may write (add !owner/repo to exclude some)">on</button> <button data-a="wfoff" title="no workflow writes (default)">off</button>')
 +F("extra tokens","Other accounts' tokens it may use: default (= all when it can write, none when read-only), all, none, or token names.",t("extra_tokens",Array.isArray(p.extra_tokens)?p.extra_tokens.join(", "):(p.extra_tokens||"default")))
-+F("GitHub tokens it may use","Which GitHub tokens its calls may run with: default = all (your token, the reserve app, extra tokens as set above), or a list: main (your own token), reserve (the reserve GitHub App), extra token names. Tokens not listed are never used; a call none of them can do is refused before GitHub is asked.",t("token_access",Array.isArray(p.token_access)?p.token_access.join(", "):(p.token_access||"default")))
++F("GitHub tokens it may use","Which GitHub tokens its calls may run with: default = all (your token, the reserve app, extra tokens as set above), or a list: main (your own token), reserve (the reserve GitHub App), extra token names. Tokens not listed are never used; a call none of them can do is refused before GitHub is asked. (App commands use the App chosen on the App commands page whenever this connection has an App commands level: that level is its own permission.)",t("token_access",Array.isArray(p.token_access)?p.token_access.join(", "):(p.token_access||"default")))
 +F("GitHub identity","Which GitHub identity its calls use: auto (default: the caller may pass token user / reserve, else your token with the reserve app as fallback), user (always your token, commits show you), reserve (always the reserve GitHub App, commits show the app; calls that only work as you are refused).",'<select data-k="token_choice">'+["auto","user","reserve"].map((x)=>'<option value="'+x+'"'+(x===(p.token_choice||"auto")?" selected":"")+'>'+x+'</option>').join("")+'</select>')
 +F("App commands (full_app)","The full-permission App's command tool: off (default), or the highest risk allowed 1-5 (1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical / account-wide), then optional +pattern (allow only these) and -pattern (never these). Patterns: command names with *, perm:issues, kind:R / O / U / E, cat:repos. Example: 3 +perm:issues +perm:pull_requests -delete-*. The server-wide switch on the App commands page beats this.",t("full_app",fapT(p.full_app)))
 +'</fieldset><fieldset><legend>Limits</legend>'
@@ -1336,12 +1353,12 @@ if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){con
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
 const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>');return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
-$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad()}else $("lmsg").textContent=d.error||("error "+s)};
+$("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const {s,d}=await api("/admin/api/timer",{minutes:Number($("mins").value)});$("tmsg").textContent=s===200?"":d.error;load()};
 $("tclr").onclick=async()=>{await api("/admin/api/timer",{minutes:null});load()};
 const xmsg=(s,d,ok)=>{$("xmsg").innerHTML=s===200?'<span class="ok">'+esc(ok)+' — '+esc(d.note||"")+'</span>':'<span class="err">'+esc(d.error||("error "+s))+'</span>'};
-const rmsg=(id,s,d,ok)=>{$(id).innerHTML=s===200?'<span class="ok">'+esc(ok)+' — '+esc(d.note||"")+'</span>':'<span class="err">'+esc(d.error||("error "+s))+'</span>'};
+const rmsg=(id,s,d,ok)=>{$(id).innerHTML=s===200?'<span class="ok">'+esc(ok)+' — '+esc(d.note||"")+'</span>'+(d.warning?' <span class="err">'+esc(d.warning)+'</span>':''):'<span class="err">'+esc(d.error||("error "+s))+'</span>'};
 let rLoaded=false,xNames=[];
 const itParse=(v)=>{const o={audit:"auto",labels:"auto",guards:"auto",polling:"reserve",logs:"reserve"};const t=String(v||"").trim();if(!t)return o;if(!t.includes("=")){for(const k in o)o[k]=t;return o}for(const p of t.split(",")){const [k,c]=p.split("=");if(k==="*"){for(const x in o)o[x]=c}else if(k in o)o[k]=c}return o};
 function rFill(d){xNames=[...d.tokens.map((t)=>t.name),...(((d.runner&&d.runner.tokens)||[]).filter((r)=>r.source==="secret").map((r)=>r.name))];
@@ -1367,7 +1384,7 @@ $("aadd").onclick=async()=>{const id=$("aid").value.trim(),key=$("akey").value;i
 $("fmake").onclick=async()=>{let perms;try{perms=JSON.parse($("fperms").value)}catch(e){rmsg("fmsg",400,{error:"the permission list is not valid JSON"},"");return}const {s,d}=await api("/admin/api/tokens",{action:"manifest_start",name:$("fname").value.trim(),app_name:$("fapp").value.trim(),org:$("forg").value.trim(),prefer:$("fpref").value,permissions:perms});if(s!==200){rmsg("fmsg",s,d,"");return}if(String(d.post_url).indexOf("https://github.com/")!==0){rmsg("fmsg",400,{error:"unexpected GitHub address"},"");return}$("fform").action=d.post_url;$("fman").value=JSON.stringify(d.manifest);$("fform").submit()};
 $("irows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ib]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ib,n=tr.dataset.in;if(!confirm(a==="approve_install"?"Approve "+n+" for App "+tr.dataset.ia+"? The MCP may then use every permission "+n+" granted this App on the repositories they chose.":"Revoke "+n+"? The MCP stops using this installation within about a minute."))return;const {s,d}=await api("/admin/api/tokens",{action:a,name:tr.dataset.ia,id:tr.dataset.ii});rmsg("imsg2",s,d,s===200?(a==="approve_install"?"approved ":"revoked ")+n:"");xLoad()});
 $("xdset").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"default",prefer:$("xdef").value});xmsg(s,d,"default preference "+$("xdef").value);xLoad()};
-const xClass=async(tr)=>{const n=tr.dataset.x;const {s,d}=await api("/admin/api/tokens",{action:"class",name:n,use:tr.querySelector("[data-xu]").value,scope:tr.querySelector("[data-xs]").value});xmsg(s,d,n+": class "+tr.querySelector("[data-xu]").value+(tr.querySelector("[data-xs]").value.trim()?", only for "+tr.querySelector("[data-xs]").value.trim():""));xLoad()};
+const xClass=async(tr)=>{const n=tr.dataset.x;const q={action:"class",name:n,use:tr.querySelector("[data-xu]").value,scope:tr.querySelector("[data-xs]").value};let {s,d}=await api("/admin/api/tokens",q);if(s===409&&d.confirm&&confirm(d.error)){q.confirm=true;({s,d}=await api("/admin/api/tokens",q))}xmsg(s,d,n+": class "+tr.querySelector("[data-xu]").value+(tr.querySelector("[data-xs]").value.trim()?", only for "+tr.querySelector("[data-xs]").value.trim():""));xLoad()};
 $("xrows").addEventListener("change",(e)=>{const tr=e.target.closest("tr[data-x]");if(tr&&e.target.matches("[data-xu]"))xClass(tr)});
 $("xrows").addEventListener("click",(e)=>{const b=e.target.closest("button[data-xc]");if(b)xClass(b.closest("tr"))});
 $("xgsave").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"groups",groups:$("xgroups").value});rmsg("xgmsg",s,d,s===200?"groups saved":"");xLoad()};
@@ -1409,8 +1426,8 @@ $("faov").innerHTML='App commands (full_app): '+(d.cfg.on?'<b class="warn">ON</b
 if($("faov_off"))$("faov_off").onclick=()=>faSet(false)}
 async function faSet(on){const {s,d}=await api("/admin/api/fullapp",on===false?{action:"set",on:false}:{action:"set",on:$("faon").checked,app:$("faapp").value});rmsg("famsg",s,d,s===200?("App commands "+(d.cfg.on?"ON":"OFF")+(d.cfg.app?" \u00b7 App "+d.cfg.app:"")):"");faLoad();xLoad()}
 $("fasave").onclick=()=>faSet();$("faoff").onclick=()=>faSet(false);
-$("fapol").addEventListener("change",(e)=>{const q=e.target.closest("[data-fq]");if(!q||!q.value)return;const i=q.closest("tr").querySelector("[data-fp]");const rest=i.value.trim().split(" ").filter((x)=>x[0]==="+"||x[0]==="-");i.value=q.value==="off"?"off":[q.value].concat(rest).join(" ");q.value=""});
-$("fapol").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-fs]");if(!b)return;const tr=b.closest("tr");const {s,d}=await api("/admin/api/fullapp",{action:"policy",id:tr.dataset.fc,full_app:tr.querySelector("[data-fp]").value});rmsg("fpmsg",s,d,s===200?(tr.dataset.fc+": App commands "+d.full_app):"");faLoad();load()});
+$("fapol").addEventListener("change",(e)=>{const q=e.target.closest("[data-fq]");if(!q||!q.value)return;const i=q.closest("tr").querySelector("[data-fp]");const rest=i.value.split(",").join(" ").split(" ").filter((x)=>x&&!(x.length===1&&"12345".indexOf(x)>=0)&&["off","on","yes","all","no","none","-"].indexOf(x.toLowerCase())<0&&x.toLowerCase().indexOf("risk")!==0);i.value=q.value==="off"?"off":[q.value].concat(rest).join(" ");q.value=""});
+$("fapol").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-fs]");if(!b)return;const tr=b.closest("tr");const q={action:"policy",id:tr.dataset.fc,full_app:tr.querySelector("[data-fp]").value};let {s,d}=await api("/admin/api/fullapp",q);if(s===409&&d.confirm&&confirm(d.error)){q.confirm=true;({s,d}=await api("/admin/api/fullapp",q))}rmsg("fpmsg",s,d,s===200?(tr.dataset.fc+": App commands "+d.full_app):"");faLoad();load()});
 $("fafind").onclick=async()=>{const {s,d}=await api("/admin/api/fullapp",{action:"find",find:$("fawords").value,permission:$("faperm").value,kind:$("fakind").value,max_risk:$("farisk").value,limit:150});if(s!==200){rmsg("fafmsg",s,d,"");return}$("fafmsg").textContent=d.total+" found"+(d.total>d.shown?", first "+d.shown+" shown":"");
 $("farows").innerHTML=d.commands.map((c)=>'<tr><td><code>'+esc(c.command)+'</code>'+(c.needs?' <span class="warn">'+esc(c.needs)+'</span>':'')+'</td><td>'+esc(c.method)+'</td><td><code>'+esc(c.path)+'</code></td><td>'+c.risk+'</td><td class="muted">'+esc(c.permissions.join(" "))+'</td><td><button data-fu="'+esc(c.command)+'">Use</button></td></tr>').join("")};
 $("fawords").addEventListener("keydown",(e)=>{if(e.key==="Enter")$("fafind").click()});
@@ -1419,7 +1436,7 @@ $("farows").addEventListener("click",async(e)=>{const b=e.target.closest("button
 $("fardoc").innerHTML='permissions: '+esc(d.permissions.join(", "))+' \u00b7 <a href="'+esc(d.docs)+'" target="_blank" rel="noopener">GitHub docs (parameters)</a>'+(d.works_with_installation_token?'':' \u00b7 <span class="warn">needs a user token: not available yet</span>');
 $("farparams").innerHTML=d.path_params.map((p)=>'<p><label>'+esc(p)+' <input data-pp="'+esc(p)+'" class="s22"></label></p>').join("");$("farq").value="";$("farb").value="";$("farout").textContent="";$("farun").scrollIntoView()});
 const faArgs=(dry)=>{const params={};for(const i of document.querySelectorAll("[data-pp]"))if(i.value.trim())params[i.dataset.pp]=i.value.trim();let query,body;try{query=$("farq").value.trim()?JSON.parse($("farq").value):undefined;body=$("farb").value.trim()?JSON.parse($("farb").value):undefined}catch(e){return {error:"query / body: not valid JSON ("+e.message+")"}}return {action:"run",command:faCmd&&faCmd.command,params,query,body,account:$("faracc").value.trim()||undefined,dry_run:dry}};
-const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk>=4&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=s===200?(d.isError?"refused / failed":"done"):"error "+s;$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
+const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk===4&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;if(!dry&&faCmd&&faCmd.risk>=5&&(prompt("Risk 5 ("+faCmd.risk_text+"). Type the command name to run it for real:")||"").trim()!==faCmd.command){$("farmsg").textContent="not run (name not typed)";return}$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=s===200?(d.isError?"refused / failed":"done"):"error "+s;$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};

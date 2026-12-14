@@ -12,7 +12,7 @@
 
 ## What it does
 
-Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on. Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query (GET / DELETE) or the JSON body. Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
+Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on. Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
 
 ## Arguments
 
@@ -96,12 +96,27 @@ then run.
   full), repository list, write branches, protected paths, workflow files and the code guard, API rules.
 - Read-only connections get a token GitHub itself limits to reading.
 - Only installations approved on the admin page are used; an account without one is refused with the list.
+- A connection limited to listed repositories may run repository commands only (organization, enterprise, user
+  and App-level commands are refused, reads too), and `accounts` shows only the installations on its own
+  repository owners.
+- The effect follows the HTTP method: every POST / PUT / PATCH / DELETE is a write (risk 3 or more), even when GitHub
+  lists it under a "read" permission; only pure computations (`render-a-markdown-document`,
+  `check-license-compliance-for-packages`) stay reads. Publishing CI results (check runs, commit statuses) is risk 4.
+- A deny pattern also matches the short name of category-qualified commands (`-delete-*` catches
+  `orgs/delete-attestations-by-id`); an allow pattern matches the full name only.
+- Path parameters with a hyphen (`{enterprise-team}`) are given as `params: {"enterprise-team": ...}`; `branch`,
+  `ref`, `path`, `basehead` and `file_path` keep their slashes.
 - About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):
   listed with `needs`, refused for now. Endpoints that need no permission at all (e.g. `GET /orgs/{org}`) are not
   in GitHub's permission list: use `github_api` for those.
-- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden; `show_tokens: true`
-  shows them only if the owner added the word `tokens` to this connection's App commands setting. `all_pages`
-  follows at most 20 pages.
+- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs, the leaked `secret` of a
+  secret-scanning alert, `client_secret`, `pem`, `private_key`, `webhook_secret`) are hidden; `show_tokens: true`
+  shows them only if the owner added the word `tokens` to this connection's App commands setting.
+- `all_pages` follows at most 20 pages and also merges lists wrapped in an object (`{total_count, workflow_runs}`);
+  when more pages are left the reply says `truncated: true` and `next`; an error on a later page keeps the pages
+  already read (`stopped_by_error`).
+- Binary replies (archives, artifacts, logs) are not returned as text: the reply gives `binary: {content_type,
+  bytes}`. Text replies are cut at 8,000,000 characters.
 
 ## Related
 

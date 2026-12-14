@@ -26,7 +26,8 @@ export function catalog() {
     const perms = r[6].split("|").map((x) => { const i = x.lastIndexOf(":"); return { perm: x.slice(0, i), access: x.slice(i + 1) }; });
     byName.set(r[0], { name: r[0], method: r[1], path: r[2], risk: r[3], effect: r[4] === "r" ? "read" : r[4] === "d" ? "destructive" : "write",
       installation: r[5] === 1, perms: [...new Map(perms.map((p) => [`${p.perm}:${p.access}`, p])).values()], kinds: r[7], category: r[8], sub: r[9],
-      params: [...r[2].matchAll(/\{([a-z_]+)\}/g)].map((m) => m[1]) });
+      // second-pass review (gaAA01 #4): {enterprise-team} has a hyphen - take any name between the braces
+      params: [...r[2].matchAll(/\{([^}]+)\}/g)].map((m) => m[1]) });
   }
   return byName;
 }
@@ -80,17 +81,34 @@ export function policyText(p) {
   return [String(p.max_risk), ...p.allow.map((x) => "+" + x), ...p.deny.map((x) => "-" + x), ...(p.tokens ? ["tokens"] : [])].join(" ");
 }
 const globRe = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$");
-export function patternMatches(pat, c) {
+// A deny glob also matches the command's short name (gaOA01 #5: "delete-*" must catch "orgs/delete-attestations-by-id");
+// allow globs keep matching the full name only (never silently widened).
+export function patternMatches(pat, c, deny = false) {
   if (pat.startsWith("perm:")) return c.perms.some((p) => p.perm === pat.slice(5));
   if (pat.startsWith("kind:")) return c.kinds.includes(pat.slice(5));
   if (pat.startsWith("cat:")) return c.category === pat.slice(4);
-  return globRe(pat).test(c.name);
+  const re = globRe(pat);
+  return re.test(c.name) || (deny && re.test(c.name.split("/").pop()));
+}
+// Second-pass review (gaAA01 #9): what makes a new policy WIDER than the old one (empty = not wider). The admin page
+// asks for confirmation (big red warning) before saving a wider policy.
+export function policyWidening(oldP, newP) {
+  const o = !oldP || oldP === "off" ? null : oldP, n = !newP || newP === "off" ? null : newP;
+  if (!n) return [];
+  if (!o) return [`App commands switched on for this connection (up to risk ${n.max_risk}: ${RISK_TEXT[n.max_risk]})`];
+  const out = [];
+  if (n.max_risk > o.max_risk) out.push(`risk raised from ${o.max_risk} to ${n.max_risk} (${RISK_TEXT[n.max_risk]})`);
+  const gone = o.deny.filter((d) => !n.deny.includes(d));
+  if (gone.length) out.push(`deny pattern(s) removed: ${gone.join(" ")}`);
+  if (o.allow.length && (!n.allow.length || n.allow.some((a) => !o.allow.includes(a)))) out.push(n.allow.length ? `allow pattern(s) added: ${n.allow.filter((a) => !o.allow.includes(a)).join(" ")}` : "allow list removed (every command up to the risk level)");
+  if (n.tokens && !o.tokens) out.push("credentials in replies allowed (tokens)");
+  return out;
 }
 // null = allowed, else the reason (names the setting to change).
 export function policyProblem(policy, c) {
   if (!policy || policy === "off") return `full_app is off for this connection (admin page -> App commands -> per connection)`;
   if (c.risk > policy.max_risk) return `"${c.name}" is risk ${c.risk} (${RISK_TEXT[c.risk]}); this connection may use full_app commands up to risk ${policy.max_risk} (admin page -> App commands)`;
-  const d = policy.deny.find((p) => patternMatches(p, c));
+  const d = policy.deny.find((p) => patternMatches(p, c, true));
   if (d) return `"${c.name}" matches this connection's full_app deny pattern "${d}" (admin page -> App commands)`;
   if (policy.allow.length && !policy.allow.some((p) => patternMatches(p, c))) return `"${c.name}" is not in this connection's full_app allow patterns (${policy.allow.join(" ")})`;
   return null;
@@ -116,7 +134,7 @@ export function toRequest(c, args = {}) {
     const s = String(v);
     if (!SEG_RE.test(s) || s.split("/").some((x) => x === ".." || x === ".")) return { error: `params.${name}: not a valid value` };
     // {path} (file paths) and {ref}-like values may contain "/"; everything else is one path segment
-    const enc = name === "path" || name === "ref" || name === "basehead" || name === "file_path"
+    const enc = name === "path" || name === "ref" || name === "basehead" || name === "file_path" || name === "branch"
       ? s.split("/").map(encodeURIComponent).join("/") : encodeURIComponent(s);
     path = path.replace(`{${name}}`, enc);
     delete params[name];
@@ -178,13 +196,23 @@ export function schemaOf(c) {
   return { command: c.name, method: c.method, path: c.path, path_params: c.params, risk: c.risk, risk_text: RISK_TEXT[c.risk], effect: c.effect,
     permissions: c.perms.map((p) => `${p.perm}:${p.access}`), kinds: c.kinds.split("").map((k) => KIND_TEXT[k]),
     works_with_installation_token: c.installation, docs: docsUrl(c),
-    how: `full_app {command: "${c.name}", params: {${c.params.map((p) => `${p}: ...`).join(", ")}}${c.method === "GET" ? "" : ", body: {...}"}} - other params go to the ${c.method === "GET" || c.method === "DELETE" ? "query string" : "JSON body"}` };
+    how: `full_app {command: "${c.name}", params: {${c.params.map((p) => `${p}: ...`).join(", ")}}${c.method === "GET" ? "" : ", body: {...}"}} - other params go to the ${c.method === "GET" || c.method === "HEAD" ? "query string" : c.method === "DELETE" ? "JSON body if any (none: query string; query: {...} forces the query string)" : "JSON body (query: {...} for the query string)"}` };
 }
 
 // ---------- the Worker -> runner header ----------
-export function fullAppHeader(cfg, policy, readOnly = false) {
+// owners (gaOA01 #8): for a repo-limited connection, the owner part of each repo pattern; the runner then lists /
+// names only installations on those accounts (null = no limit).
+export function ownersOfRepos(repos) {
+  if (!Array.isArray(repos) || !repos.length) return null;
+  return [...new Set(repos.map((r) => String(r).split("/")[0].toLowerCase()).filter(Boolean))].slice(0, 200);
+}
+export function fullAppHeader(cfg, policy, readOnly = false, owners = null) {
   if (!cfg || !cfg.on || !policy || policy === "off") return "";
-  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0 }));
+  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0, ...(owners ? { o: owners } : {}) }));
+}
+const ownerGlob = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$", "i");
+export function accountVisible(owners, login) {
+  return !owners || owners.some((o) => ownerGlob(o).test(String(login || "")));
 }
 export function parseFullAppHeader(h) {
   if (typeof h !== "string" || !h) return null;
@@ -192,7 +220,8 @@ export function parseFullAppHeader(h) {
     const j = JSON.parse(decodeURIComponent(h));
     const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d, tokens: j.t === 1 });
     if (!p || p === "off") return null;
-    return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1 };
+    const owners = Array.isArray(j.o) ? j.o.filter((x) => typeof x === "string" && x).slice(0, 200) : null;
+    return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1, owners };
   } catch { return null; }
 }
 export function normFullAppCfg(v) {

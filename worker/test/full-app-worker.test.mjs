@@ -1,7 +1,37 @@
 // 2026-12-15 (owner): full_app - catalog, per-connection policy, server switch, Worker checks, admin page API.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { catalog, parseFullAppPolicy, policyText, policyProblem, toRequest, accountOf, findCommands, parseFullAppHeader, fullAppHeader, FULL_APP_CFG_KEY } from "../src/full-app.js";
+import { catalog, parseFullAppPolicy, policyText, policyProblem, toRequest, accountOf, findCommands, parseFullAppHeader, fullAppHeader, FULL_APP_CFG_KEY, ownersOfRepos, accountVisible } from "../src/full-app.js";
+
+test("second pass (gaAA01 / gaOA01): hyphen params, effect by method, risk floors, deny short names", () => {
+  const cat = catalog();
+  // every path placeholder is a known parameter (no "{" left after filling)
+  for (const c of cat.values()) {
+    const params = Object.fromEntries(c.params.map((p) => [p, "x"]));
+    const r = toRequest(c, { params });
+    assert.ok(!r.error && !r.path.includes("{"), c.name + " " + r.path);
+  }
+  assert.ok([...cat.values()].some((c) => c.params.includes("enterprise-team")));
+  // a POST / PATCH / PUT / DELETE is never a read, and never below risk 3 (except pure computations)
+  for (const c of cat.values()) {
+    if (c.method === "GET" || c.method === "HEAD") continue;
+    if (c.name === "render-a-markdown-document" || c.name === "check-license-compliance-for-packages") { assert.equal(c.effect, "read"); continue; }
+    assert.notEqual(c.effect, "read", c.name);
+    assert.ok(c.risk >= 3, c.name);
+  }
+  assert.equal(cat.get("create-a-commit-comment").effect, "write");
+  for (const n of ["create-a-check-run", "update-a-check-run", "create-a-commit-status"]) assert.equal(cat.get(n).risk, 4, n);
+  const bulk = cat.get("orgs/delete-attestations-in-bulk");
+  assert.equal(bulk.effect, "destructive");
+  assert.ok(bulk.risk >= cat.get("orgs/delete-attestations-by-id").risk);
+  // deny globs catch category-qualified names; allow globs do not widen
+  const pol = parseFullAppPolicy("5 -delete-*");
+  assert.match(policyProblem(pol, cat.get("orgs/delete-attestations-by-id")), /deny/);
+  assert.match(policyProblem(parseFullAppPolicy("5 +delete-*"), cat.get("orgs/delete-attestations-by-id")), /not in this connection's full_app allow/);
+  // branch names keep their slash
+  const gb = cat.get("get-a-branch");
+  assert.equal(toRequest(gb, { params: { owner: "o", repo: "r", branch: "feature/x" } }).path, "/repos/o/r/branches/feature/x");
+});
 import { FULL_APP_ROWS } from "../src/full-app-catalog.js";
 import { normalizeProfile, checkCall, keyId, effectOf } from "../src/profiles.js";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
@@ -61,7 +91,13 @@ test("toRequest / accountOf: path params encoded, {path} keeps slashes, the rest
 
 test("Worker header round trip; off / no policy = no header", () => {
   const p = parseFullAppPolicy("4 +perm:issues -delete-*");
-  assert.deepEqual(parseFullAppHeader(fullAppHeader({ on: true, app: "full" }, p, true)), { app: "full", policy: p, readOnly: true });
+  assert.deepEqual(parseFullAppHeader(fullAppHeader({ on: true, app: "full" }, p, true)), { app: "full", policy: p, readOnly: true, owners: null });
+  // gaOA01 #8: owners of a repo-limited connection travel to the runner
+  assert.deepEqual(parseFullAppHeader(fullAppHeader({ on: true, app: "full" }, p, false, ownersOfRepos(["Me/app", "me/x", "fr*/y"]))).owners, ["me", "fr*"]);
+  assert.equal(ownersOfRepos([]), null);
+  assert.equal(accountVisible(["me", "fr*"], "friend"), true);
+  assert.equal(accountVisible(["me"], "other"), false);
+  assert.equal(accountVisible(null, "other"), true);
   assert.equal(fullAppHeader({ on: false, app: "full" }, p), "");
   assert.equal(fullAppHeader({ on: true, app: "full" }, "off"), "");
   assert.equal(parseFullAppHeader("garbage%"), null);
@@ -183,7 +219,7 @@ test("Worker: full_app call -> x-mcp-full-app with this connection's policy; off
     let j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "create-an-issue", params: { owner: "me", repo: "app", title: "t" } } }, { "x-mcp-full-app": "%7B%7D" })).json();
     assert.equal(j.result.content[0].text, "ran full_app");
     const h = parseFullAppHeader(forwarded[0].headers["x-mcp-full-app"]);
-    assert.deepEqual(h, { app: "full", policy: { max_risk: 3, allow: [], deny: ["delete-*"] }, readOnly: false });
+    assert.deepEqual(h, { app: "full", policy: { max_risk: 3, allow: [], deny: ["delete-*"] }, readOnly: false, owners: null });
     j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "delete-a-repository", params: { owner: "me", repo: "app" } } })).json();
     assert.match(j.result.content[0].text, /PERMISSION_DENIED/);
     assert.equal(forwarded.length, 1, "refused in the Worker");
@@ -227,6 +263,9 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.equal(r.status, 200); assert.equal(JSON.parse(env.STATE.m.get(FULL_APP_CFG_KEY)).on, true);
     const id = await keyId(MCP_KEY);
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "4 +perm:issues" } }));
+    assert.equal(r.status, 409, "widening (off -> 4) needs a confirmation"); assert.equal(d.confirm, true); assert.match(d.error, /WIDENS/);
+    assert.equal(JSON.parse(env.STATE.m.get("profiles") || "{}").connections?.[id]?.full_app ?? "off", "off", "nothing saved without it");
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "4 +perm:issues", confirm: true } }));
     assert.equal(r.status, 200); assert.equal(d.full_app, "4 +perm:issues");
     const stored = JSON.parse(env.STATE.m.get("profiles")).connections[id];
     assert.deepEqual(stored.full_app, { max_risk: 4, allow: ["perm:issues"], deny: [] });
@@ -248,7 +287,42 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.ok(st.log.some((e) => /App commands \(full_app\) ON for the server, App full/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands 4 \+perm:issues/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands GUI: dry run create-an-issue/.test(e.what)));
+    // narrowing saves without a question
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "2 +perm:issues" } }));
+    assert.equal(r.status, 200);
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "2 +perm:issues tokens" } }));
+    assert.equal(r.status, 409, "credentials = widening");
+    assert.ok(st.log.some((e) => /App commands GUI: dry run create-an-issue \(risk 3\) -> done/.test(e.what)), "result logged");
+    // gaOA01 #2: Switch off works even when the chosen App was removed from the list
+    env.STATE.m.set("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [] }));
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "set", on: false } }));
+    assert.equal(r.status, 200);
     assert.equal(d.cfg.on, false); assert.equal(d.cfg.app, "full", "off keeps the App choice");
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("second pass: connection-save warnings cover App commands (gaAA01 #9)", async () => {
+  const { wideningChanges, riskyChanges } = await import("../src/admin-status.js");
+  const T = ["read-only", "read-write", "full"];
+  const base = { tier: "full" };
+  assert.match(wideningChanges({ ...base, full_app: "off" }, { ...base, full_app: "3" }, T).join(" "), /App commands .*switched on, up to risk 3/);
+  assert.match(wideningChanges({ ...base, full_app: { max_risk: 2, allow: [], deny: ["delete-*"] } }, { ...base, full_app: "4" }, T).join(" | "), /risk 2 -> 4.*deny removed: delete-\*/);
+  assert.match(wideningChanges({ ...base, full_app: "3 +perm:issues" }, { ...base, full_app: "3" }, T).join(" "), /allow list widened/);
+  assert.deepEqual(wideningChanges({ ...base, full_app: "4" }, { ...base, full_app: "2 -delete-*" }, T), [], "narrowing: no question");
+  assert.match(riskyChanges({ ...base, full_app: "3" }, { ...base, full_app: "5" }, T).join(" "), /risk 5/);
+  assert.match(riskyChanges({ ...base, full_app: "3" }, { ...base, full_app: "3 tokens" }, T).join(" "), /credentials/);
+  assert.deepEqual(riskyChanges({ ...base, full_app: "5" }, { ...base, full_app: "5" }, T), []);
+});
+
+test("second pass: the App chosen for App commands needs a confirmation for class all (gaAA01 #13)", async () => {
+  const { extraAdmin } = await import("../src/extra-tokens.js");
+  const m = new Map([["extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", enc: "E", iv: "I", prefer: "default", use: "off" }] })],
+    [FULL_APP_CFG_KEY, JSON.stringify({ on: true, app: "full" })]]);
+  const env = { STATE: { get: async (k, t) => (m.has(k) ? (t === "json" ? JSON.parse(m.get(k)) : m.get(k)) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); } } };
+  let r = await extraAdmin(env, { action: "class", name: "full", use: "full" });
+  assert.equal(r.status, 409); assert.equal(r.confirm, true);
+  assert.equal(JSON.parse(m.get("extra_tokens")).tokens[0].use, "off");
+  r = await extraAdmin(env, { action: "class", name: "full", use: "full", confirm: true });
+  assert.equal(r.ok, true);
+  assert.equal(JSON.parse(m.get("extra_tokens")).tokens[0].use, "full");
 });

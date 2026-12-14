@@ -185,3 +185,46 @@ test("local mode without a Worker: FULL_APP_TOOL=on + FULL_APP_NAME; with WORKER
   const b = mk({ WORKER_URL: "https://w", FULL_APP_TOOL: "on", FULL_APP_NAME: "full" });
   await as({}, async () => { await assert.rejects(b.run({ command: "get-a-repository", params: { owner: "me", repo: "x" } }), /switched off/); });
 });
+
+test("second pass: secret-scanning secrets hidden, object pages merged + truncation flag, binary replies, owner-limited accounts", async () => {
+  const pages = [];
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.pathname.endsWith("/secret-scanning/alerts/1")) return J(200, { number: 1, secret: "s3cr3t-value", secret_type: "x" });
+    if (u.pathname.endsWith("/actions/runs")) {
+      const page = Number(u.searchParams.get("page") || 1); pages.push(page);
+      return J(200, { total_count: 99, workflow_runs: [{ id: page }] }, { link: `<https://api.github.com${u.pathname}?page=${page + 1}>; rel="next"` });
+    }
+    if (u.pathname.endsWith("/zipball/main")) return new Response(new Uint8Array([80, 75, 3, 4, 0, 1]), { status: 200, headers: { "content-type": "application/zip" } });
+    if (u.pathname.endsWith("/issues/5")) return J(500, { message: "boom" });
+    return J(200, {});
+  };
+  const t = fakeTokens();
+  const run = makeFullAppTool({ appTokens: t, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    const a = await run({ command: "get-a-secret-scanning-alert", params: { owner: "me", repo: "r", alert_number: 1 } });
+    assert.notEqual(a.data.secret, "s3cr3t-value");
+    assert.equal(a.data.secret_type, "x");
+    const l = await run({ command: "list-workflow-runs-for-a-repository", params: { owner: "me", repo: "r" }, all_pages: true });
+    assert.equal(l.data.workflow_runs.length, 20);
+    assert.equal(l.data.total_count, 99);
+    assert.equal(l.truncated, true);
+    assert.match(l.next, /page=21/);
+    const z = await run({ command: "download-a-repository-archive-zip", params: { owner: "me", repo: "r", ref: "main" } });
+    assert.equal(z.binary.bytes, 6);
+    assert.equal(z.binary.content_type, "application/zip");
+  });
+  // tokens word lets the owner-approved connection see the secret
+  await as(hdr({ ...ALL, tokens: true }), async () => {
+    const a = await run({ command: "get-a-secret-scanning-alert", params: { owner: "me", repo: "r", alert_number: 1 }, show_tokens: true });
+    assert.equal(a.data.secret, "s3cr3t-value");
+  });
+  // repo-limited connection: only the installations of its owners are listed / usable
+  const h = { "x-mcp-full-app": fullAppHeader({ on: true, app: "full" }, ALL, false, ["me"]) };
+  await as(h, async () => {
+    const acc = await run({ action: "accounts" });
+    assert.deepEqual(acc.accounts.map((x) => x.account), ["me"]);
+    await assert.rejects(run({ command: "get-a-repository", params: { owner: "friend", repo: "x" } }), /not one of this connection/);
+    await assert.rejects(run({ command: "render-a-markdown-document", body: { text: "x" } }), (e) => !/friend/.test(e.message));
+  });
+});

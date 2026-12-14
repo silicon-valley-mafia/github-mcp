@@ -111,7 +111,7 @@ const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false
 const P = (sel) => page.locator("#cpb " + sel);
 
 try {
-  await page.goto(base + "/admin");
+  await page.goto(base + "/admin/all"); // every section (the page split hides the others)
   await page.fill("#pc", PASSCODE);
   await page.fill("#pw", MASTER);
   loggedIn = true;
@@ -263,7 +263,7 @@ try {
     const oldShape = { allow_tools: [], calls_per_minute: null, deny_paths: [], deny_tools: [], enabled: true, expires_at: null, label: "old-shape row", repos: [], tier: "full", write_branches: [] };
     const p0 = stored(); p0.connections = { ...(p0.connections || {}), [id]: oldShape }; m.set("profiles", JSON.stringify(p0));
     for (const variant of ["on", "repo"]) {
-      await page.goto(base + "/admin");
+      await page.goto(base + "/admin/all"); // every section (the page split hides the others)
       await page.waitForSelector(`#rows tr[data-id="${id}"]`, { timeout: 10000 });
       await page.click(`#rows tr[data-id="${id}"]`);
       await page.waitForSelector("#cp", { state: "visible" });
@@ -282,7 +282,7 @@ try {
       await shot(`06b-save-${variant}`);
       const p1 = stored(); p1.connections[id] = { ...p1.connections[id], workflow_writes: "off" }; m.set("profiles", JSON.stringify(p1));
     }
-    await page.goto(base + "/admin");
+    await page.goto(base + "/admin/all"); // every section (the page split hides the others)
     await page.waitForSelector("#rows tr", { timeout: 10000 });
   }
 
@@ -334,8 +334,16 @@ try {
   await page.locator("#uout").screenshot({ path: `${SHOTS}/09-usage-phone.png` });
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.unroute("**/admin/api/usage**");
-  await page.click("nav.tabs a[href='/admin']");
-  step("tab back to settings", await until(async () => /\/admin$/.test(page.url()) && await page.locator("#rows").isVisible()));
+  await page.click("nav.tabs a[href='/admin/connections']");
+  step("tab back to the connections page", await until(async () => /\/admin\/connections$/.test(page.url()) && await page.locator("#rows").isVisible()));
+  // 2026-12-15 page split (second pass, gaAA01 #3): every page loads with the same login, shows only its own sections
+  for (const [v, el] of [["", "#smsg"], ["tokens", "#xmsg"], ["apps", "#acls"], ["commands", "#faon"], ["server", "#rsmsg"], ["maintenance", "#bmsg"]]) {
+    await page.goto(base + "/admin" + (v ? "/" + v : ""));
+    const okp = await until(async () => await page.locator("#app").isVisible() && await page.locator(el).first().evaluate((x) => !x.closest("section[hidden]")) && !(await page.locator("#rows").isVisible()));
+    step(`page /admin${v ? "/" + v : ""} shows its own sections only`, okp);
+  }
+  await page.goto(base + "/admin/commands");
+  step("App commands page fills after load (switch + finder)", await until(async () => (await page.locator("#faapp option").count()) >= 1));
 
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design

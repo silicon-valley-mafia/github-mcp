@@ -5,6 +5,7 @@ name: "ops: profiles snapshot"
 # named by CONFIG_REPO: profiles/profiles.json + profiles/settings.json, only when they changed (git history = versions).
 # Since 2026-12-11 also profiles/tokens.json (token page: names, accounts, preferences, repository rules text, internal
 # choice - never a token or hint) and profiles/connect.json (connect-App approvals: installation id + account).
+# Since 2026-12-15 also profiles/full-app.json (App commands switch + chosen App name).
 # Public run: nothing of the profiles is printed; the dispatch carries no data.
 on:
   workflow_dispatch:
@@ -69,11 +70,12 @@ jobs:
           jq -S '.settings' export.json > settings.json
           jq -S '.tokens // {}' export.json > tokens.json
           jq -S '.connect // {}' export.json > connect.json
+          jq -S '.full_app // {}' export.json > full-app.json
           rm -f export.json
           when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           n=$(jq '.connections | length' profiles.json)
           changed=0
-          for f in profiles.json settings.json tokens.json connect.json; do
+          for f in profiles.json settings.json tokens.json connect.json full-app.json; do
             api="https://api.github.com/repos/$repo/contents/profiles/$f"
             curl -sS "${gh_h[@]}" "$api" > cur.json || true
             sha=$(jq -r '.sha // empty' cur.json)
@@ -89,5 +91,5 @@ jobs:
             rm -f put.out
             echo "profiles/$f written"; changed=$((changed+1))
           done
-          rm -f profiles.json settings.json tokens.json connect.json
+          rm -f profiles.json settings.json tokens.json connect.json full-app.json
           echo "### Profiles snapshot: $changed file(s) written ($n connection(s)); config repo not shown" >> "$GITHUB_STEP_SUMMARY"

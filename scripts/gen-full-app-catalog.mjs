@@ -13,6 +13,7 @@ const [src, label = "github/docs ghec-2022-11-28 server-to-server-permissions.js
 if (!src) { console.error("usage: gen-full-app-catalog.mjs <server-to-server-permissions.json>"); process.exit(2); }
 const data = JSON.parse(fs.readFileSync(src, "utf8"));
 const rules = JSON.parse(fs.readFileSync(path.join(here, "full-app-risk.json"), "utf8"));
+const pure_post = new Set(rules.pure_post || []);
 const overrides = rules.slug_overrides.map((o) => ({ re: new RegExp(o.pattern), risk: o.risk }));
 
 const KIND = { Repository: "R", Organization: "O", User: "U", Enterprise: "E" };
@@ -53,8 +54,14 @@ for (const e of byKey.values()) {
   if (names.has(name)) throw new Error("duplicate command name " + name);
   names.add(name);
   const o = overrides.find((x) => x.re.test(e.slug));
-  const risk = o ? o.risk : (e.risk || e.wfRisk || 1);
-  const effect = e.read || e.method === "GET" || e.method === "HEAD" ? "r" : (e.method === "DELETE" || risk >= 5 ? "d" : "w");
+  let risk = o ? o.risk : (e.risk || e.wfRisk || 1);
+  // second-pass review (gaAA01 #5): the effect follows the METHOD, not the permission's access word - a POST/DELETE
+  // listed under a "read" permission (commit comments, dismissal requests...) still changes something, so it is a
+  // write with risk 3 or more; only the listed pure computations (pure_post) stay reads
+  const get = e.method === "GET" || e.method === "HEAD";
+  const pure = !get && pure_post.has(e.slug);
+  if (!get && !pure) risk = Math.max(risk, 3);
+  const effect = get || pure ? "r" : (e.method === "DELETE" || risk >= 5 || /^delete-/.test(e.slug) ? "d" : "w");
   out.push([name, e.method, e.path, risk, effect, e.s2s ? 1 : 0, e.perms.join("|"), [...e.kinds].sort().join(""), e.category, e.sub]);
 }
 out.sort((a, b) => (a[0] < b[0] ? -1 : 1));

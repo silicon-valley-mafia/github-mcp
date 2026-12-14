@@ -89,7 +89,10 @@
 "git_signing_ssh_public_keys":{"get":2,"write":5,"delete":5},
 "starring":{"get":1,"write":3,"delete":3}
 },
+"pure_post": ["render-a-markdown-document", "check-license-compliance-for-packages"],
 "slug_overrides": [
+{"pattern":"^(create-a-check-run|update-a-check-run|create-a-commit-status)$","risk":4},
+{"pattern":"^delete-attestations-in-bulk$","risk":4},
 {"pattern":"^delete-a-repository$","risk":5},
 {"pattern":"^transfer-a-repository$","risk":5},
 {"pattern":"^update-a-repository$","risk":5},
