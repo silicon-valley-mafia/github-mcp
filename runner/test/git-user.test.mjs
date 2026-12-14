@@ -28,6 +28,8 @@ test("review baOC02: --no-index refused (also abbreviated); linksOutside", () =>
   assert.deepEqual(shortValues("-aFx"), ["Fx", "x"]);
   assert.deepEqual(shortValues("--file=x"), []);
   assert.deepEqual(shortValues("plain"), []);
+  const long = "-" + "a".repeat(3000) + "F/proc/self/environ";
+  assert.match(String(checkRunArgs(["commit", long])), /points outside the work tree/, "a long cluster can't hide a value");
   for (const a of [["commit", "-aF/proc/self/environ"], ["commit", "-avt../x"], ["commit", "-aF.git/config"], ["commit", "-F/proc/self/environ"], ["commit", "-t../x"], ["commit", "-F~/x"], ["grep", "-f/etc/passwd", "x"], ["commit", "-F.git/config"]]) {
     assert.match(String(checkRunArgs(a)), /points (outside the work tree|into \.git)/, a.join(" "));
   }

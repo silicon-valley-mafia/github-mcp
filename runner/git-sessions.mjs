@@ -170,7 +170,7 @@ export const RUN_HINTS = {
 export function shortValues(a) {
   if (typeof a !== "string" || !/^-[A-Za-z]./.test(a) || a.startsWith("--")) return [];
   const out = [];
-  for (let i = 2; i < a.length && out.length < 200; i++) out.push(a.slice(i));
+  for (let i = 2; i < a.length; i++) out.push(a.slice(i)); // no cap: args are at most 4000 characters (checkRunArgs)
   return out;
 }
 
