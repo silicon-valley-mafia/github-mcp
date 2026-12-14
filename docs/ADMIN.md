@@ -487,7 +487,9 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   call, whatever a connection may do. **Switch off now** is also on the Overview page.
 - **Per connection** (table on the page, or the side panel field "App commands"): `off` (default) or the highest risk
   1-5, then optional `+pattern` (allow only these) and `-pattern` (never these). Patterns: command names with `*`,
-  `perm:issues`, `kind:R|O|U|E`, `cat:repos`. Example: `3 +perm:issues +perm:pull_requests -delete-*`.
+  `perm:issues`, `kind:R|O|U|E`, `cat:repos`. Example: `3 +perm:issues +perm:pull_requests -delete-*`. Add the word
+  `tokens` to let that connection see credentials some commands return (runner registration tokens ...); without it
+  they are always hidden.
 - Risk: 1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical /
   account-wide. Rules: `scripts/full-app-risk.json` (catalog: `scripts/gen-full-app-catalog.mjs` from GitHub's own
   permission list).

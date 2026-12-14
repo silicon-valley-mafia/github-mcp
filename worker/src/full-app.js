@@ -38,7 +38,8 @@ export { FULL_APP_SOURCE };
 // ---------- policy ----------
 const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUE]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
 // input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
-// "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow).
+// "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow). The word "tokens"
+// lets the connection see credentials in replies (show_tokens; baOC02 review: never the caller's own choice).
 export function parseFullAppPolicy(v) {
   if (v === null || v === undefined || v === "" || v === false) return "off";
   if (typeof v === "object" && !Array.isArray(v)) {
@@ -46,12 +47,13 @@ export function parseFullAppPolicy(v) {
     if (!Number.isInteger(r) || r < 1 || r > 5) return undefined;
     const allow = listOf(v.allow), deny = listOf(v.deny);
     if (allow === undefined || deny === undefined) return undefined;
-    return { max_risk: r, allow, deny };
+    return { max_risk: r, allow, deny, ...(v.tokens === true ? { tokens: true } : {}) };
   }
   const items = String(v).trim().split(/[\s,]+/).filter(Boolean);
   if (!items.length || (items.length === 1 && /^(off|no|none|-)$/i.test(items[0]))) return "off";
-  let max = null; const allow = [], deny = [];
+  let max = null, tokens = false; const allow = [], deny = [];
   for (const raw of items) {
+    if (/^tokens$/i.test(raw)) { tokens = true; continue; }
     if (/^(on|yes|all)$/i.test(raw) && max === null) { max = 5; continue; }
     if (/^[1-5]$/.test(raw) && max === null) { max = Number(raw); continue; }
     if (/^risk[:=]?[1-5]$/i.test(raw) && max === null) { max = Number(raw.slice(-1)); continue; }
@@ -64,7 +66,7 @@ export function parseFullAppPolicy(v) {
   }
   if (max === null) max = 1; // only patterns: reads of harmless data unless a level is given
   if (allow.length > 100 || deny.length > 100) return undefined;
-  return { max_risk: max, allow: [...new Set(allow)], deny: [...new Set(deny)] };
+  return { max_risk: max, allow: [...new Set(allow)], deny: [...new Set(deny)], ...(tokens ? { tokens: true } : {}) };
 }
 function listOf(v) {
   if (v === undefined || v === null) return [];
@@ -75,7 +77,7 @@ function listOf(v) {
 }
 export function policyText(p) {
   if (!p || p === "off") return "off";
-  return [String(p.max_risk), ...p.allow.map((x) => "+" + x), ...p.deny.map((x) => "-" + x)].join(" ");
+  return [String(p.max_risk), ...p.allow.map((x) => "+" + x), ...p.deny.map((x) => "-" + x), ...(p.tokens ? ["tokens"] : [])].join(" ");
 }
 const globRe = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$");
 export function patternMatches(pat, c) {
@@ -181,13 +183,13 @@ export function schemaOf(c) {
 // ---------- the Worker -> runner header ----------
 export function fullAppHeader(cfg, policy, readOnly = false) {
   if (!cfg || !cfg.on || !policy || policy === "off") return "";
-  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0 }));
+  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0 }));
 }
 export function parseFullAppHeader(h) {
   if (typeof h !== "string" || !h) return null;
   try {
     const j = JSON.parse(decodeURIComponent(h));
-    const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d });
+    const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d, tokens: j.t === 1 });
     if (!p || p === "off") return null;
     return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1 };
   } catch { return null; }

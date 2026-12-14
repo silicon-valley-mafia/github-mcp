@@ -25,7 +25,7 @@ import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys,
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader } from "./full-app.js";
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) { return normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null); }
-const FULL_ALL = { max_risk: 5, allow: [], deny: [] }; // profiles off = owner-only server
+const FULL_ALL = { max_risk: 5, allow: [], deny: [], tokens: true }; // profiles off = owner-only server
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
@@ -1288,7 +1288,7 @@ export function usageQuery(period) {
 export async function runnerFullApp(env, args, cfg) {
   const runner = await getRunner(env);
   if (!runner) { await wake(env).catch(() => {}); return { error: "runner asleep: started it, try again in about a minute" }; }
-  const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [] }, false);
+  const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [], tokens: true }, false);
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "full_app", arguments: args } });
   try {
     const r = await forward(env, runner, body, "2025-06-18", { "x-mcp-full-app": h, "x-mcp-conn": "admin", "x-mcp-tokens": "-", "x-mcp-token-access": "-" });

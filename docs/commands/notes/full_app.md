@@ -47,8 +47,9 @@ then run.
 - About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):
   listed with `needs`, refused for now. Endpoints that need no permission at all (e.g. `GET /orgs/{org}`) are not
   in GitHub's permission list: use `github_api` for those.
-- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden unless
-  `show_tokens: true`. `all_pages` follows at most 20 pages.
+- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden; `show_tokens: true`
+  shows them only if the owner added the word `tokens` to this connection's App commands setting. `all_pages`
+  follows at most 20 pages.
 
 ## Related
 

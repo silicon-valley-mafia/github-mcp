@@ -137,7 +137,12 @@ test("all_pages follows GitHub's next links (same host only); tokens in replies 
     const t1 = await run({ command: "create-a-registration-token-for-a-repository", params: { owner: "friend", repo: "proj" } });
     assert.notEqual(t1.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO");
     const t2 = await run({ command: "create-a-registration-token-for-a-repository", params: { owner: "friend", repo: "proj" }, show_tokens: true });
-    assert.equal(t2.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO");
+    assert.notEqual(t2.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO", "baOC02: the caller alone can't reveal credentials");
+    assert.match(t2.note, /may not see credentials/);
+  });
+  await as(hdr({ ...ALL, tokens: true }), async () => {
+    const t3 = await run({ command: "create-a-registration-token-for-a-repository", params: { owner: "friend", repo: "proj" }, show_tokens: true });
+    assert.equal(t3.data.token, "AABBCCDDEEFFGGHHIIJJKKLLMMNNOO", "owner allowed credentials for this connection");
   });
 });
 

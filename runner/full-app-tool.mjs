@@ -53,7 +53,7 @@ export const FULL_APP_TOOL = {
       all_pages: { type: "boolean", description: "GET lists: follow pages (max 20)" },
       max_items: { type: "integer", description: "with all_pages: stop after this many items" },
       accept: { type: "string", description: "GitHub media type, e.g. application/vnd.github.raw+json" },
-      show_tokens: { type: "boolean", description: "show token values in the reply (hidden by default)" },
+      show_tokens: { type: "boolean", description: "show token values in the reply (hidden by default; only if the owner allowed credentials for this connection)" },
       find: { type: "string", description: "words to look for in command names, paths, categories and permissions" },
       permission: { type: "string", description: "find: only this permission, e.g. issues" },
       kind: { type: "string", description: "find: R repository, O organization, U user, E enterprise" },
@@ -169,7 +169,10 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       url = next[1];
     }
     const hidden = { n: 0 };
-    const hide = (d) => (args.show_tokens === true ? d : hideCreds(hideTokens(d, hidden), hidden));
+    // baOC02 review (PR #408): credentials only when the OWNER allowed it for this connection (policy word "tokens")
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    if (args.show_tokens === true && !showTokens) hidden.refused = true;
+    const hide = (d) => (showTokens ? d : hideCreds(hideTokens(d, hidden), hidden));
     if (status >= 400) {
       const msg = last && typeof last === "object" && last.message ? last.message : String(last || "").slice(0, 300);
       throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${msg}`);
@@ -177,7 +180,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     let data = pages.length > 1 && pages.every(Array.isArray) ? pages.flat() : pages[0];
     if (Array.isArray(data) && data.length > maxItems) data = data.slice(0, maxItems);
     return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, ...(pages.length > 1 ? { pages: pages.length } : {}),
-      data: hide(data), ...(hidden.n ? { note: `${hidden.n} token value(s) hidden; show_tokens: true shows them` } : {}) };
+      data: hide(data), ...(hidden.n ? { note: hidden.refused ? `${hidden.n} token value(s) hidden; this connection may not see credentials (owner: admin page -> App commands, add the word "tokens")` : `${hidden.n} token value(s) hidden; show_tokens: true shows them` } : {}) };
   }
   return { tools: { full_app }, stats: () => ({ ...stats, commands: catalog().size }) };
 }

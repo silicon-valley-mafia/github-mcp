@@ -65,6 +65,11 @@ test("Worker header round trip; off / no policy = no header", () => {
   assert.equal(fullAppHeader({ on: false, app: "full" }, p), "");
   assert.equal(fullAppHeader({ on: true, app: "full" }, "off"), "");
   assert.equal(parseFullAppHeader("garbage%"), null);
+  const t = parseFullAppPolicy("4 tokens");
+  assert.deepEqual(t, { max_risk: 4, allow: [], deny: [], tokens: true });
+  assert.equal(policyText(t), "4 tokens");
+  assert.equal(parseFullAppHeader(fullAppHeader({ on: true, app: "f" }, t)).policy.tokens, true);
+  assert.equal(parseFullAppHeader(fullAppHeader({ on: true, app: "f" }, p)).policy.tokens, undefined);
 });
 
 const ON = { fullApp: { on: true, app: "full" } };

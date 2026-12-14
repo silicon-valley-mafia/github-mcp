@@ -26,7 +26,7 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 | `account` | string |  | which installation (account login / enterprise slug) when the path has no owner / org / enterprise |
 | `dry_run` | boolean |  | only show the request that would be sent |
 | `accept` | string |  | GitHub media type, e.g. application/vnd.github.raw+json |
-| `show_tokens` | boolean |  | show token values in the reply (hidden by default) |
+| `show_tokens` | boolean |  | show token values in the reply (hidden by default; only if the owner allowed credentials for this connection) |
 | `find` | string |  | words to look for in command names, paths, categories and permissions |
 | `permission` | string |  | find: only this permission, e.g. issues |
 | `kind` | string |  | find: R repository, O organization, U user, E enterprise |
@@ -99,8 +99,9 @@ then run.
 - About 100 account-level commands work only with a user access token (GitHub refuses installation tokens there):
   listed with `needs`, refused for now. Endpoints that need no permission at all (e.g. `GET /orgs/{org}`) are not
   in GitHub's permission list: use `github_api` for those.
-- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden unless
-  `show_tokens: true`. `all_pages` follows at most 20 pages.
+- Tokens and credentials in replies (`token`, `temp_clone_token`, JIT runner configs) are hidden; `show_tokens: true`
+  shows them only if the owner added the word `tokens` to this connection's App commands setting. `all_pages`
+  follows at most 20 pages.
 
 ## Related
 

@@ -309,7 +309,7 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 | `all_pages` | boolean |  | GET lists: follow pages (max 20) |
 | `max_items` | integer |  | with all_pages: stop after this many items |
 | `accept` | string |  | GitHub media type, e.g. application/vnd.github.raw+json |
-| `show_tokens` | boolean |  | show token values in the reply (hidden by default) |
+| `show_tokens` | boolean |  | show token values in the reply (hidden by default; only if the owner allowed credentials for this connection) |
 | `find` | string |  | words to look for in command names, paths, categories and permissions |
 | `permission` | string |  | find: only this permission, e.g. issues |
 | `kind` | string |  | find: R repository, O organization, U user, E enterprise |
