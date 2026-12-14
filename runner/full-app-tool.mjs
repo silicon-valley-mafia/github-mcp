@@ -113,7 +113,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       if (!a) fail(`the App "${ctx.app || "(none chosen)"}" is not on this server (owner: admin page -> App commands -> App)`);
       return { app: ctx.app, accounts: a };
     }
-    // run
+    if (action !== "run") fail("action must be run, find, schema, permissions or accounts"); // baOC02 round 2
     const c = catalog().get(String(args.command || ""));
     if (!c) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
     const why = policyProblem(ctx.policy, c);

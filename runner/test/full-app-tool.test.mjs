@@ -119,6 +119,15 @@ test("account: from owner / org, else argument, else the only installation; unkn
   assert.equal(g.calls.length, 1);
 });
 
+test("baOC02 round 2: an unknown action never runs the command", async () => {
+  const { run, g } = mk();
+  await as(hdr(ALL), async () => {
+    for (const action of ["list", "LIST", "", "exec"]) await assert.rejects(run({ action, command: "create-an-issue", params: { owner: "friend", repo: "proj", title: "x" } }), /action must be/, action);
+    assert.ok((await run({ action: "find", command: "create-an-issue", find: "issue" })).total > 0, "find with a command still only finds");
+  });
+  assert.equal(g.calls.length, 0);
+});
+
 test("dry run: the request, nothing sent, no token minted", async () => {
   const { run, g, t } = mk();
   await as(hdr(ALL), async () => {

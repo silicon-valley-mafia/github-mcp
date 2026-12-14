@@ -99,6 +99,10 @@ test("checkCall: server switch, connection policy, tier, then every github_api r
   assert.equal(checkCall(prof({ tier: "read-only" }), "full_app", { find: "issue" }, Date.now(), ON).ok, true);
   assert.equal(checkCall(prof({ full_app: "off" }), "full_app", { find: "issue" }, Date.now(), ON).code, "full_app_not_allowed");
   assert.equal(run(prof(), "nope", {}).code, "bad_arguments");
+  // baOC02 round 2: "list" (or any unknown action) is not a read that skips the checks
+  for (const action of ["list", "exec", ""]) assert.equal(checkCall(prof({ repos: ["me/other"] }), "full_app", { action, command: "create-an-issue", params: { owner: "me", repo: "app" } }, Date.now(), ON).code, "bad_arguments", action);
+  assert.equal(effectOf("full_app", { action: "list", command: "create-an-issue" }), "write");
+  assert.equal(checkCall(prof({ tier: "read-only" }), "full_app", { action: "schema", command: "delete-a-repository" }, Date.now(), ON).ok, true);
   assert.equal(effectOf("full_app", { command: "delete-a-repository" }), "destructive");
   assert.equal(effectOf("full_app", { find: "x" }), "read");
 });

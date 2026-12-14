@@ -170,7 +170,9 @@ export function riskyRepoSettings(b, current = "") {
 export function effectOf(tool, args = {}) {
   // full_app (owner 2026-12-15): the catalog command's own effect; find / schema / list / accounts only read.
   if (tool === "full_app") {
-    if (fullAppAction(args) !== "run") return "read";
+    const act = fullAppAction(args);
+    if (act === "invalid") return "write";
+    if (act !== "run") return "read";
     const c = fullAppCatalog().get(String(args.command || ""));
     return c ? c.effect : "write";
   }
@@ -755,7 +757,9 @@ function checkFullApp(p, args, now, opts) {
   const cfg = opts && opts.fullApp;
   if (!cfg || !cfg.on) return no("full_app_off", "full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.");
   if (!p.full_app || p.full_app === "off") return no("full_app_not_allowed", "full_app is off for this connection (admin page -> connection -> App commands: a risk level 1-5). Nothing was read or changed.");
-  if (fullAppAction(args) !== "run") return { ok: true, effect: "read", workflows: false };
+  const act = fullAppAction(args);
+  if (act === "invalid") return no("bad_arguments", "full_app: action must be run, find, schema, permissions or accounts. Nothing was read or changed.");
+  if (act !== "run") return { ok: true, effect: "read", workflows: false };
   const c = fullAppCatalog().get(String(args.command || ""));
   if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);
   const why = fullAppPolicyProblem(p.full_app, c);

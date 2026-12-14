@@ -97,11 +97,12 @@ export function policyProblem(policy, c) {
 }
 
 // ---------- arguments -> request ----------
-const ACTIONS = ["run", "find", "list", "schema", "permissions", "accounts"];
+// baOC02 review round 2 (PR #408): the Worker and the runner must read the action identically; an action the runner
+// does not know is "invalid" (refused by both), never a read that the runner then runs as a command.
+export const ACTIONS = ["run", "find", "schema", "permissions", "accounts"];
 export function actionOf(args) {
-  if (args && typeof args.action === "string" && ACTIONS.includes(args.action)) return args.action;
+  if (args && args.action !== undefined) return typeof args.action === "string" && ACTIONS.includes(args.action) ? args.action : "invalid";
   if (args && args.command) return "run";
-  if (args && args.find !== undefined) return "find";
   return "find";
 }
 const SEG_RE = /^[^\x00-\x1f]{1,1000}$/;
