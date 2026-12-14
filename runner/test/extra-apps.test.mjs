@@ -206,3 +206,31 @@ test("extra App: revoke while a token is being minted - the fresh token is not h
   await pull;
   assert.equal(await pending, null, "the token minted for a revoked installation is not returned");
 });
+
+// baOC02 review round 3 (PR #406): two pulls at once - the older answer must not land after the newer revoke.
+test("extra App: overlapping pulls run in order; a slow older answer cannot restore a revoked approval", async () => {
+  let ok = [{ id: "61", account: "friend" }];
+  let hold = null;
+  const f = fake({ installs: [{ id: 61, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 61: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (String(url).startsWith("https://w.example/runner/tokens") && (init.method || "GET") === "GET" && hold) {
+      const h = hold; hold = null;
+      const r = await f.fetchImpl(url, init); // answer computed NOW (still approved) ...
+      await h; // ... but delivered late
+      return r;
+    }
+    return f.fetchImpl(url, init);
+  };
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null });
+  await x.init();
+  let release;
+  hold = new Promise((res) => { release = res; });
+  const first = x.refresh(); // its answer still lists the approval, delivered late
+  await new Promise((r) => setTimeout(r, 10));
+  ok = [];
+  const second = x.refresh(); // asked after the revoke
+  setTimeout(() => release(), 20);
+  await Promise.all([first, second]);
+  assert.equal(await x.resolve({ owner: "friend", repo: "r" }), null, "the newer (revoked) state wins");
+  assert.deepEqual(x.owners(), []);
+});

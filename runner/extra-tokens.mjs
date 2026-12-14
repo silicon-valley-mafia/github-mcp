@@ -312,7 +312,15 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   }
 
   // A: tokens from the Worker (admin page). Replaces every admin-sourced token by the Worker's list.
-  async function pullWorker() {
+  // baOC02 review round 3 (PR #406): pulls run one after another, so an older answer (e.g. approvals before a revoke)
+  // can never be applied after a newer one. A pull asked for while one runs waits for it and then reads afresh.
+  let pullChain = Promise.resolve();
+  function pullWorker() {
+    const next = pullChain.then(() => pullWorkerOnce(), () => pullWorkerOnce());
+    pullChain = next.catch(() => {});
+    return next;
+  }
+  async function pullWorkerOnce() {
     if (!workerUrl || !runnerKey) return;
     stats.worker_pulls++;
     try {
