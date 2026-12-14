@@ -500,6 +500,15 @@ export function reposOf(tool, args) {
   if (tool === "github_api") {
     const c = parseApiCall(args);
     if (!c.error && c.owner) add(c.owner, c.repo || "*");
+    // baOC02 review (PR #408): a template copy or a fork creates ANOTHER repository - it must be on the list too
+    // (no name given = a name the caller can't control here: counts as owner/*; no owner = the caller's account: */*)
+    if (!c.error && c.write && /^\/repos\/[^/]+\/[^/]+\/(generate|forks)\/?$/i.test(c.path)) {
+      const b = args.body && typeof args.body === "object" ? args.body : {};
+      const isGen = /\/generate\/?$/i.test(c.path);
+      const o = isGen ? b.owner : b.organization;
+      if (!o) out.push(isGen ? "*/*" : `*/${typeof b.name === "string" && b.name ? b.name : c.repo}`);
+      else add(String(o), typeof b.name === "string" && b.name ? b.name : isGen ? "*" : c.repo);
+    }
     if (!c.error && /^\/search\/(code|issues|commits)\/?$/i.test(c.path)) {
       const qs = [];
       const raw = String(args.path).split("?").slice(1).join("?");

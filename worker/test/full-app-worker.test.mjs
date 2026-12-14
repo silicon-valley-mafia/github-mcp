@@ -89,6 +89,20 @@ test("checkCall: server switch, connection policy, tier, then every github_api r
   assert.equal(run(prof({ repos: ["me/other"] }), ...issue).code, "repo_not_allowed");
   assert.equal(run(prof({ repos: ["me/*"] }), "list-organization-members", { org: "acme" }).code, "repo_not_allowed");
   assert.equal(run(prof({ write_branches: ["dev"] }), ...issue).code, "branch_not_allowed");
+  // baOC02 (PR #408): template copies / forks create another repository - it must be on the list too (github_api too)
+  const lim = prof({ repos: ["org/template", "org/ok"] });
+  assert.equal(run(lim, "create-a-repository-using-a-template", { template_owner: "org", template_repo: "template" }, ON, { body: { owner: "org", name: "leak" } }).code, "repo_not_allowed");
+  assert.equal(run(lim, "create-a-repository-using-a-template", { template_owner: "org", template_repo: "template" }, ON, { body: { owner: "org", name: "ok" } }).ok, true);
+  assert.equal(run(lim, "create-a-fork", { owner: "org", repo: "template", organization: "elsewhere" }).code, "repo_not_allowed", "body built from params is checked too");
+  const gen = (body) => checkCall(lim, "github_api", { method: "POST", path: "/repos/org/template/generate", body }, Date.now(), ON);
+  assert.equal(gen({ owner: "org", name: "leak" }).code, "repo_not_allowed");
+  assert.equal(gen({ owner: "other", name: "ok" }).code, "repo_not_allowed");
+  assert.equal(gen({ name: "ok" }).code, "repo_not_allowed", "no owner = the caller's account, can't be checked");
+  assert.equal(gen({ owner: "org", name: "ok" }).ok, true);
+  const fork = (body) => checkCall(lim, "github_api", { method: "POST", path: "/repos/org/template/forks", body }, Date.now(), ON);
+  assert.equal(fork({ organization: "elsewhere" }).code, "repo_not_allowed");
+  assert.equal(fork({}).code, "repo_not_allowed");
+  assert.equal(checkCall(prof(), "github_api", { method: "POST", path: "/repos/org/template/generate", body: { owner: "x", name: "y" } }, Date.now(), ON).ok, true, "no repo list: unchanged");
   assert.equal(run(prof({ deny_paths: ["secrets/*"] }), "create-or-update-file-contents", { owner: "me", repo: "app", path: "secrets/k", message: "m", content: "x" }).code, "path_denied");
   assert.equal(run(prof(), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).code, "workflow_not_allowed");
   assert.equal(run(prof({ workflow_writes: "on" }), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).ok, true);

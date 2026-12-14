@@ -142,7 +142,7 @@ export function toRequest(c, args = {}) {
 // else args.account (user-level and app-level commands), lower-cased; null = not known (the runner picks the only one).
 export function accountOf(c, args = {}) {
   const p = args.params && typeof args.params === "object" ? args.params : {};
-  for (const k of ["owner", "org", "enterprise"]) if (c.params.includes(k) && p[k]) return String(p[k]).toLowerCase();
+  for (const k of ["owner", "org", "enterprise", "template_owner"]) if (c.params.includes(k) && p[k]) return String(p[k]).toLowerCase();
   if (args.account) return String(args.account).toLowerCase();
   if (c.params.includes("username") && p.username) return String(p.username).toLowerCase();
   return null;
