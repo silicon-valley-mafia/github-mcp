@@ -182,3 +182,27 @@ test("extra App: revoke during a running discovery - nothing of the revoked inst
   assert.equal(x.useNamed({ name: "fapp", owner: "friend", repo: "r" }).token, undefined);
   assert.deepEqual(x.owners(), []);
 });
+
+// baOC02 review round 2 (PR #406): a revoke that lands while a token is being minted wins.
+test("extra App: revoke while a token is being minted - the fresh token is not handed out", async () => {
+  let ok = [{ id: "51", account: "friend" }];
+  let gate = null;
+  const f = fake({ installs: [{ id: 51, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 51: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (gate && String(url).includes("/access_tokens")) { const g = gate; gate = null; await g; }
+    return f.fetchImpl(url, init);
+  };
+  let clock = Date.now(); // the fake GitHub dates tokens from the real clock
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null, now: () => clock });
+  await x.init();
+  clock += 2 * 3600 * 1000; // the cached installation token expired: the next call mints a new one
+  let release;
+  gate = new Promise((res) => { release = res; });
+  const pending = x.resolve({ owner: "friend", repo: "r" });
+  await new Promise((r) => setTimeout(r, 10));
+  ok = [];
+  const pull = x.refresh();
+  setTimeout(() => release(), 20);
+  await pull;
+  assert.equal(await pending, null, "the token minted for a revoked installation is not returned");
+});

@@ -183,7 +183,10 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
     if (!x || !stillApproved(r, x)) return null;
-    try { return await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+    let tok;
+    try { tok = await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+    // baOC02 review round 2: a revoke may have arrived while the token was being minted
+    return stillApproved(r, x) && r.insts.get(x.id) === x ? tok : null;
   }
   // Same, synchronous, from the warm cache (useNamed): null when no token with at least 1 minute left.
   function appTokenNow(r, k) {
