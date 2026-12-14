@@ -158,6 +158,35 @@ test("review: a pre-M4 record (no gen) never matches a new run on the same url",
   assert.equal(sameRunner({ url: T1, run_id: "1" }, { url: T1, run_id: 1 }), true, "same run = same runner");
 });
 
+test("review 2: a live runner whose KV record was lost anyway is found through the lock (and KV repaired)", async () => {
+  const env = setup();
+  await register(env, T1, 1);
+  const cur = kvRunner(env);
+  env.STATE.m.delete("runner"); // lost by a delete that raced its registration
+  _resetMemory();
+  assert.equal((await _getRunner(env)).gen, cur.gen);
+  assert.equal(kvRunner(env).gen, cur.gen, "KV put back");
+  await _forgetRunner(env, cur, "a"); // dead after all -> gone from lock + KV, no endless comeback
+  _resetMemory();
+  assert.equal(await _getRunner(env), null);
+  const noLock = setup(false);
+  assert.equal(await _getRunner(noLock), null, "no lock binding: unchanged");
+});
+
+test("review 2: an older registration finishing late does not take the cache from a newer one", async () => {
+  const env = setup();
+  let b = null;
+  // B registers completely while A is between its lock check and the end of its handler (tools cache read)
+  const realGet = env.STATE.get;
+  let armed = false;
+  env.STATE.get = async (k, t) => { if (armed && k === "tools") { armed = false; await register(env, T2, 2); b = kvRunner(env); } return realGet(k, t); };
+  env.STATE.beforePut = async () => { armed = true; };
+  await worker.fetch(new Request("https://x.workers.dev/runner/register", { method: "POST", body: JSON.stringify({ url: T1, run_id: 1, tools: [{ name: "x" }] }),
+    headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY } }), env, { waitUntil() {} });
+  assert.ok(b, "race staged");
+  assert.equal((await _getRunner(env)).gen, b.gen, "cache keeps B");
+});
+
 test("M4: an old run signing off does not drop the lock's record of the new one", async () => {
   const env = setup();
   await register(env, T1, 1);
