@@ -19,6 +19,7 @@
 // ALLOWED_OWNERS. Limits: GIT_MAX_SESSIONS (default 8), GIT_SESSION_IDLE_MS (default 900000 = 15 min, then deleted),
 // GIT_SESSION_MAX_MB (default 2000 per session), 100 s per command, output capped.
 import { spawn } from "node:child_process";
+import { gitRunAs, gitCommand, gitIsolation, dirMode } from "./git-user.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -55,7 +56,11 @@ const badBranch = (b) => typeof b !== "string" || !b || b.length > 250 || /[\s~^
 // program, read config, follow submodule URLs or are otherwise not wanted.
 const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-pager", "--ext-diff", "--textconv",
   "--recurse-submodules", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--global",
-  "--system", "--file", "--remote", "--ref", "--output"];
+  "--system", "--file", "--remote", "--ref", "--output",
+  // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
+  "--no-index",
+  // round 4: git apply --unsafe-paths writes patch paths outside the work tree
+  "--unsafe-paths"];
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);
@@ -162,6 +167,15 @@ export const RUN_HINTS = {
   gc: "not needed: sessions are temporary clones", prune: "not needed: sessions are temporary clones", fsck: "not needed: sessions are temporary clones",
 };
 
+// TODO 376b step 2 review: every possible value glued inside a short-option cluster: "-aFx" -> ["Fx", "x"]
+// (the first letter is always an option). Long options and plain arguments -> [].
+export function shortValues(a) {
+  if (typeof a !== "string" || !/^-[A-Za-z]./.test(a) || a.startsWith("--")) return [];
+  const out = [];
+  for (let i = 2; i < a.length; i++) out.push(a.slice(i)); // no cap: args are at most 4000 characters (checkRunArgs)
+  return out;
+}
+
 // git_run argument check. Returns an error message or null.
 export function checkRunArgs(args) {
   if (!Array.isArray(args) || !args.length || args.length > 200) return "args must be a list of 1-200 strings";
@@ -189,6 +203,13 @@ export function checkRunArgs(args) {
     }
     const val = !afterDashes && a.startsWith("-") && a.includes("=") ? a.slice(a.indexOf("=") + 1) : a;
     if (/^[\/~]/.test(val) || /(^|\/)\.\.(\/|$)/.test(val)) return `"${a}" points outside the work tree`;
+    // TODO 376b step 2 review (baOC02): a value glued to a short option (-F/proc/self/environ, -t../x) gets the same
+    // check as a separate argument (which "/..." already fails above).
+    // Round 2: short options can be clustered (-aF/x, -aFenv), so EVERY place a value could start is checked.
+    for (const glued of afterDashes ? [] : shortValues(a)) {
+      if (/^[\/~]/.test(glued) || /(^|\/)\.\.(\/|$)/.test(glued)) return `"${a}" points outside the work tree`;
+      if (namesGitDir(glued)) return `"${a}" points into .git, which is off limits`;
+    }
     if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
   }
@@ -241,6 +262,13 @@ export function insideTree(root, full) {
   }
 }
 
+/** TODO 376b step 2 review: does root/rel exist and resolve (symlinks followed) outside root? Creates nothing. */
+export function linksOutside(root, rel) {
+  let real;
+  try { real = fs.realpathSync(path.join(root, rel)); } catch { return false; } // missing / not a path: git can't read it
+  return !(real === root || real.startsWith(root + path.sep));
+}
+
 /** Security review G1: does `full` (symlinks on the way followed) land in root's own .git folder? Creates nothing. */
 export function insideGitDir(root, full) {
   const gitDir = path.join(root, ".git").toLowerCase();
@@ -261,10 +289,14 @@ export function insideGitDir(root, full) {
 // exec(args, {cwd, env, timeoutMs}) -> {code, stdout, stderr}; injectable for tests.
 // Bug hunt 2026-12-13: setEncoding keeps a UTF-8 character split across output chunks whole (git diff / show / log of
 // non-ASCII text came back with U+FFFD pairs at chunk edges). cmd is only changed by tests.
-export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git" }) {
+// TODO 376b step 2: runAs (git-user.mjs) runs git as that user through sudo + git-env-exec.mjs (environment on stdin);
+// the helper's own timeout kills a stuck git, the outer timer (5 s later) is only a fallback.
+export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null }) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
-    const p = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const c = runAs && cmd === "git" ? gitCommand(args, { runAs, env, cwd, timeoutMs }) : { cmd, args, env };
+    const p = spawn(c.cmd, c.args, { cwd, env: c.env, stdio: [c.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"] });
+    if (c.input !== undefined) { p.stdin.on("error", () => {}); p.stdin.end(c.input); timeoutMs += 5000; }
     p.stdout.setEncoding("utf8");
     p.stderr.setEncoding("utf8");
     const t = setTimeout(() => { if (!done) { err += `\n[stopped after ${timeoutMs} ms]`; p.kill("SIGKILL"); } }, timeoutMs);
@@ -275,9 +307,11 @@ export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git" }) {
   });
 }
 
-export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, root = path.join(scratchRoot(env), "git-sessions"),
+export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, runAs = gitRunAs(env),
+  root = path.join(runAs ? runAs.root : scratchRoot(env), "git-sessions"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null,
   sourceOf = null } = {}) {
+  const DIR_MODE = dirMode(runAs); // TODO 376b step 2 (git-user.mjs)
   // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
   const sessions = new Map();
   const gone = new Map(); // #172: id -> why it was dropped
@@ -293,7 +327,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     return scrubber([...all, ...all.map(basicOf)])(s);
   };
   let identity = null;
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(root, { recursive: true, mode: DIR_MODE });
 
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was changed.`); e.refused = true; throw e; };
@@ -316,7 +350,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   let lfsPre = null;
   async function lfsArgs() {
     if (lfsPre === null) {
-      const v = await exec(["lfs", "version"], { cwd: root, env: { ...childEnvBase(env), HOME: root }, timeoutMs: 10000 }).catch(() => ({ code: 1 }));
+      const v = await exec(["lfs", "version"], { cwd: root, env: { ...childEnvBase(env), HOME: root }, timeoutMs: 10000, runAs }).catch(() => ({ code: 1 }));
       lfsPre = v.code === 0 ? ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.smudge=git-lfs smudge -- %f",
         "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"] : [];
     }
@@ -332,7 +366,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       refuse(`git session ${s.id} is gone: its folder on the runner was removed; open a new one with git_session_open (unpushed changes in it are lost)`);
     }
     if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf((s && s.tok) || tok || tokNow())) || "unknown"}/git`);
-    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs });
+    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs, runAs });
     return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
   }
   async function ensureIdentity() {
@@ -426,7 +460,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
     // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
     s.tok = tokenFor ? await tokenFor(owner, repo, true).catch(() => null) : null;
-    fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
     const r = await locked(s, () => git(null, args, 110000, s.tok));
@@ -512,7 +546,16 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         } else if (!fs.existsSync(full)) refuse(`git_session_write: ${f.path} does not exist (executable alone needs an existing file)`);
         let indexed = false;
         if (f.executable !== undefined) {
-          fs.chmodSync(full, f.executable ? 0o755 : 0o644);
+          const mode = f.executable ? 0o755 : 0o644;
+          try { fs.chmodSync(full, mode); } catch (e) {
+            // TODO 376b step 2: a file git checked out belongs to the git user, and only a file's owner may chmod it.
+            // Replace it with our own copy (same bytes; the folder is shared, so unlink + create is allowed).
+            if (!runAs || e.code !== "EPERM") throw e;
+            const data = fs.readFileSync(full);
+            fs.unlinkSync(full);
+            fs.writeFileSync(full, data, { mode });
+            fs.chmodSync(full, mode);
+          }
           // Windows (local mode #82): the file system has no exec bit, so chmod is ignored and `git add` would record
           // 100644. Then record the mode in git's index instead (stages this file; a later `add -A` keeps the mode).
           if (!!(fs.statSync(full).mode & 0o100) !== !!f.executable) {
@@ -539,6 +582,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       for (const x of a.args.slice(1)) {
         const v = x.startsWith("-") && x.includes("=") ? x.slice(x.indexOf("=") + 1) : x;
         if (v && !v.startsWith("-") && insideGitDir(root, path.join(root, v))) refuse(`git_run: "${x}" leads into .git, which is off limits`);
+        // TODO 376b step 2 review (baOC02): an argument that is (or ends in) a symlink to something OUTSIDE the work
+        // tree could make git read that file (-F / --file= / -t, --pathspec-from-file, grep -f, apply, blame
+        // --contents), e.g. /proc/self/environ with the session token. Checked for the plain value, the value after
+        // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
+        for (const c of new Set([x, v, ...shortValues(x)])) {
+          // round 6: no "-" exception - a file name may start with "-" (-F-env reads the file "-env")
+          if (c && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
+        }
       }
       const r = await git(s, a.args);
       return { session_id: s.id, command: `git ${a.args.join(" ")}`, exit_code: r.code, ok: r.code === 0,
@@ -650,7 +701,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
     s.tok = tokenFor ? await tokenFor(to, tr, true).catch(() => null) : null; // #131: the target's token (pushes there)
-    fs.mkdirSync(s.home, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     stats.transfers = (stats.transfers || 0) + 1;
     const fail = (what, r) => new Error(`git_branch_transfer: ${what} failed, nothing was changed on GitHub: ${cap(`${r.stderr}\n${r.stdout}`.trim()).slice(0, 1500)}`);
@@ -770,7 +821,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   if (timer.unref) timer.unref();
   return {
     tools: { git_session_open, git_session_write, git_run, git_push, git_session_close, git_branch_transfer },
-    stats: () => ({ transfers: 0, ...stats, open: sessions.size, max_sessions: cfg.maxSessions, idle_minutes: cfg.idleMs / 60000, max_mb: cfg.maxMb, force_push: cfg.forcePush }),
+    stats: () => ({ transfers: 0, ...stats, open: sessions.size, max_sessions: cfg.maxSessions, idle_minutes: cfg.idleMs / 60000, max_mb: cfg.maxMb, force_push: cfg.forcePush,
+      isolation: runAs ? `user ${runAs.user} (sessions in ${root})` : gitIsolation(env) }),
     closeAll() { clearInterval(timer); for (const id of [...sessions.keys()]) drop(id); },
   };
 }
