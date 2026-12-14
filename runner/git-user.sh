@@ -7,7 +7,7 @@ setup_git_user() {
   u="${GIT_USER_NAME:-mcpgit}"
   root="${GIT_USER_ROOT:-/srv/mcp-git}"
   me=$(id -un)
-  unset GIT_RUN_AS GIT_RUN_ROOT
+  unset GIT_RUN_AS GIT_RUN_ROOT GIT_RUN_NODE GIT_RUN_EXEC
   if [ "$want" = "off" ]; then export GIT_ISOLATION="off (variable GIT_SEPARATE_USER=off)"; log "git sessions: separate user OFF (GIT_SEPARATE_USER=off)"; return 0; fi
   [ "$(uname -s)" = "Linux" ] || { export GIT_ISOLATION="off (not Linux)"; return 0; }
   sudo -n true 2>/dev/null || why="no passwordless sudo"
@@ -22,15 +22,23 @@ setup_git_user() {
     { sudo -n mkdir -p "$root" && sudo -n chown "$u:$u" "$root" && sudo -n chmod 0770 "$root" &&
       sudo -n setfacl -m "u:$me:rwx,d:u:$me:rwx,d:u:$u:rwx,m::rwx,d:m::rwx" "$root"; } 2>/dev/null || why="session folder $root setup failed"
   fi
-  # The runner's home (workspace, RUNNER_TEMP, uploads) closed to other users.
-  [ -z "$why" ] && { chmod o-rwx "$HOME" 2>/dev/null || why="could not close $HOME to other users"; }
-  # Proofs: git runs as the user and sudo -E keeps our variables; the user can't read this job's environment or home;
-  # both users can create, read and delete in the shared folder.
+  # The helper git runs through (environment on stdin), root-owned so the git user can't change it.
+  local wrap=/usr/local/lib/mcp-git/git-env-exec.mjs nodebin
+  nodebin=$(command -v node 2>/dev/null || true)
+  [ -z "$why" ] && [ -z "$nodebin" ] && why="node not found"
   if [ -z "$why" ]; then
-    sudo -n -u "$u" -- git --version >/dev/null 2>&1 || why="git does not run as $u"
+    sudo -n install -D -m 0755 -o root -g root runner/git-env-exec.mjs "$wrap" 2>/dev/null || why="could not install $wrap"
   fi
+  # The runner's home (workspace, RUNNER_TEMP) closed to other users.
+  [ -z "$why" ] && { chmod o-rwx "$HOME" 2>/dev/null || why="could not close $HOME to other users"; }
+  # Proofs: git runs as the user through the helper and gets exactly the environment we send (the same
+  # GIT_CONFIG_* route that carries the auth header); the user can't read this job's environment or home; both users
+  # can create, read and delete in the shared folder.
   if [ -z "$why" ]; then
-    ISO_PROBE=ok sudo -n -E -u "$u" -- sh -c 'test "$ISO_PROBE" = ok' 2>/dev/null || why="sudo -E does not keep the command's variables"
+    local got
+    got=$(printf '%s' '{"args":["config","--get","probe.value"],"cwd":"/","timeoutMs":20000,"env":{"PATH":"/usr/bin:/bin","HOME":"/nonexistent","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"probe.value","GIT_CONFIG_VALUE_0":"env-ok"}}' |
+      sudo -n -u "$u" -- "$nodebin" "$wrap" 2>/dev/null || true)
+    [ "$got" = "env-ok" ] || why="git as $u did not get its environment through $wrap (node $nodebin)"
   fi
   if [ -z "$why" ]; then
     if sudo -n -u "$u" -- cat "/proc/$$/environ" >/dev/null 2>&1; then why="$u can read the job environment"; fi
@@ -49,6 +57,6 @@ setup_git_user() {
     ann warning "git sessions not isolated" "$why; git runs as the runner user (GIT_SEPARATE_USER=off silences this)"
     return 0
   fi
-  export GIT_RUN_AS="$u" GIT_RUN_ROOT="$root" GIT_ISOLATION="user $u"
+  export GIT_RUN_AS="$u" GIT_RUN_ROOT="$root" GIT_RUN_NODE="$nodebin" GIT_RUN_EXEC="$wrap" GIT_ISOLATION="user $u"
   log "git sessions: run as user $u in $root (proofs passed: no access to the job environment or $HOME)"
 }

@@ -271,14 +271,14 @@ export function insideGitDir(root, full) {
 // exec(args, {cwd, env, timeoutMs}) -> {code, stdout, stderr}; injectable for tests.
 // Bug hunt 2026-12-13: setEncoding keeps a UTF-8 character split across output chunks whole (git diff / show / log of
 // non-ASCII text came back with U+FFFD pairs at chunk edges). cmd is only changed by tests.
-// TODO 376b step 2: runAs ({user, root}, git-user.mjs) runs git as that user through sudo; the inner `timeout` kills a
-// stuck git, the outer timer (5 s later) stops sudo itself.
+// TODO 376b step 2: runAs (git-user.mjs) runs git as that user through sudo + git-env-exec.mjs (environment on stdin);
+// the helper's own timeout kills a stuck git, the outer timer (5 s later) is only a fallback.
 export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null }) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
-    const c = runAs && cmd === "git" ? gitCommand(args, { runAs, home: env && env.HOME, timeoutMs }) : { cmd, args };
-    const p = spawn(c.cmd, c.args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    if (c.cmd === "sudo") timeoutMs += 5000;
+    const c = runAs && cmd === "git" ? gitCommand(args, { runAs, env, cwd, timeoutMs }) : { cmd, args, env };
+    const p = spawn(c.cmd, c.args, { cwd, env: c.env, stdio: [c.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"] });
+    if (c.input !== undefined) { p.stdin.on("error", () => {}); p.stdin.end(c.input); timeoutMs += 5000; }
     p.stdout.setEncoding("utf8");
     p.stderr.setEncoding("utf8");
     const t = setTimeout(() => { if (!done) { err += `\n[stopped after ${timeoutMs} ms]`; p.kill("SIGKILL"); } }, timeoutMs);

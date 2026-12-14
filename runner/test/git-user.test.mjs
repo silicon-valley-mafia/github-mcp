@@ -6,7 +6,21 @@ import os from "node:os";
 import path from "node:path";
 import { gitRunAs, gitIsolation, gitCommand, dirMode } from "../git-user.mjs";
 import { makeGitSessions, checkRunArgs, linksOutside } from "../git-sessions.mjs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+test("git-env-exec.mjs: runs git with exactly the env from stdin, passes output + exit code, refuses bad input", async (t) => {
+  try { execFileSync("git", ["--version"]); } catch { return t.skip("git not installed"); }
+  const helper = fileURLToPath(new URL("../git-env-exec.mjs", import.meta.url));
+  const run = (input) => spawnSync(process.execPath, [helper], { input, encoding: "utf8", env: { PATH: process.env.PATH, LEAK: "parent-only" } });
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "probe.v", GIT_CONFIG_VALUE_0: "env-ok" };
+  const ok = run(JSON.stringify({ args: ["config", "--get", "probe.v"], env, cwd: "/", timeoutMs: 20000 }));
+  assert.equal(ok.status, 0, ok.stderr); assert.equal(ok.stdout.trim(), "env-ok");
+  const miss = run(JSON.stringify({ args: ["config", "--get", "no.such"], env, cwd: "/", timeoutMs: 20000 }));
+  assert.equal(miss.status, 1, "git's own exit code");
+  assert.equal(run("not json").status, 126);
+  assert.equal(run(JSON.stringify({ args: "status" })).status, 126);
+});
 
 test("review baOC02: --no-index refused (also abbreviated); linksOutside", () => {
   for (const a of [["grep", "--no-index", "x"], ["diff", "--no-index", "a", "b"], ["grep", "--no-inde", "x"]]) assert.match(String(checkRunArgs(a)), /--no-ind.* is not allowed/, a.join(" "));
@@ -59,29 +73,35 @@ test("review baOC02: git_run refuses reading through a symlink to outside the wo
 });
 
 test("gitRunAs: only on Linux with a valid user and an absolute root; never root", () => {
-  const env = { GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/mcp-git" };
-  assert.deepEqual(gitRunAs(env, "linux"), { user: "mcpgit", root: "/srv/mcp-git" });
+  const X = { GIT_RUN_NODE: "/usr/local/bin/node", GIT_RUN_EXEC: "/usr/local/lib/mcp-git/git-env-exec.mjs" };
+  const env = { GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/mcp-git", ...X };
+  assert.deepEqual(gitRunAs(env, "linux"), { user: "mcpgit", root: "/srv/mcp-git", node: X.GIT_RUN_NODE, exec: X.GIT_RUN_EXEC });
   assert.equal(gitRunAs(env, "darwin"), null);
   assert.equal(gitRunAs(env, "win32"), null);
   for (const bad of [{}, { GIT_RUN_AS: "mcpgit" }, { GIT_RUN_AS: "root", GIT_RUN_ROOT: "/srv" }, { GIT_RUN_AS: "a b", GIT_RUN_ROOT: "/srv" },
     { GIT_RUN_AS: "-u", GIT_RUN_ROOT: "/srv" }, { GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "srv" }, { GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/../etc" }]) {
-    assert.equal(gitRunAs(bad, "linux"), null, JSON.stringify(bad));
+    assert.equal(gitRunAs({ ...X, ...bad }, "linux"), null, JSON.stringify(bad));
   }
+  assert.equal(gitRunAs({ ...env, GIT_RUN_NODE: "node" }, "linux"), null, "node must be an absolute path");
+  assert.equal(gitRunAs({ ...env, GIT_RUN_EXEC: "" }, "linux"), null, "helper required");
 });
 
 test("gitIsolation explains the state (server_info)", () => {
-  assert.match(gitIsolation({ GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/mcp-git" }, "linux"), /^user mcpgit/);
+  assert.match(gitIsolation({ GIT_RUN_AS: "mcpgit", GIT_RUN_ROOT: "/srv/mcp-git", GIT_RUN_NODE: "/n", GIT_RUN_EXEC: "/e" }, "linux"), /^user mcpgit/);
   assert.equal(gitIsolation({ GIT_ISOLATION: "off (variable GIT_SEPARATE_USER=off)" }, "linux"), "off (variable GIT_SEPARATE_USER=off)");
   assert.match(gitIsolation({}, "linux"), /not set up/);
   assert.match(gitIsolation({}, "win32"), /off \(win32\)/);
 });
 
-test("gitCommand: sudo -n -E -u user -- timeout ... env HOME=... git args; token never on the command line", () => {
-  assert.deepEqual(gitCommand(["status"]), { cmd: "git", args: ["status"] });
-  const c = gitCommand(["-c", "core.hooksPath=/dev/null", "push"], { runAs: { user: "mcpgit", root: "/srv/mcp-git" }, home: "/srv/mcp-git/x/h", timeoutMs: 100000 });
+test("gitCommand: sudo -n -u user -- node helper; git's args + env (token) only on stdin, never on the command line", () => {
+  assert.deepEqual(gitCommand(["status"], { env: { A: "1" } }), { cmd: "git", args: ["status"], env: { A: "1" } });
+  const runAs = { user: "mcpgit", root: "/srv/mcp-git", node: "/usr/local/bin/node", exec: "/usr/local/lib/mcp-git/git-env-exec.mjs" };
+  const env = { HOME: "/srv/mcp-git/x/h", GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic c2VjcmV0LXRva2Vu" };
+  const c = gitCommand(["-c", "core.hooksPath=/dev/null", "push"], { runAs, env, cwd: "/srv/mcp-git/x/w", timeoutMs: 100000 });
   assert.equal(c.cmd, "sudo");
-  assert.deepEqual(c.args, ["-n", "-E", "-u", "mcpgit", "--", "timeout", "-s", "KILL", "100", "env", "HOME=/srv/mcp-git/x/h", "git", "-c", "core.hooksPath=/dev/null", "push"]);
-  assert.equal(gitCommand(["x"], { runAs: { user: "u", root: "/r" }, timeoutMs: 1 }).args[8], "1", "at least 1 s");
+  assert.deepEqual(c.args, ["-n", "-u", "mcpgit", "--", runAs.node, runAs.exec]);
+  assert.ok(!JSON.stringify(c.args).includes("c2VjcmV0") && !JSON.stringify(c.env).includes("c2VjcmV0"), "token not on the command line nor in sudo's env");
+  assert.deepEqual(JSON.parse(c.input), { args: ["-c", "core.hooksPath=/dev/null", "push"], env, cwd: "/srv/mcp-git/x/w", timeoutMs: 100000 });
   assert.equal(dirMode(null), 0o700);
   assert.equal(dirMode({ user: "u", root: "/r" }), 0o770, "group bits = ACL mask, keeps the git user's access");
 });
@@ -90,7 +110,7 @@ test("makeGitSessions: with runAs every git command gets it, sessions live in th
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gu-"));
   const seen = [];
   const exec = async (args, o) => { seen.push(o); return { code: 0, stdout: "", stderr: "" }; };
-  const runAs = { user: "mcpgit", root };
+  const runAs = { user: "mcpgit", root, node: "/n", exec: "/e" };
   const g = makeGitSessions({ token: "t", env: { ALLOWED_OWNERS: "me" }, runAs, exec });
   assert.match(g.stats().isolation, /^user mcpgit \(sessions in .*git-sessions\)$/);
   assert.ok(fs.existsSync(path.join(root, "git-sessions")));
@@ -104,8 +124,9 @@ test("makeGitSessions: with runAs every git command gets it, sessions live in th
 
 test("git-user.sh: proofs before turning on, off switch, never stops the runner; run.sh sources it before the server", () => {
   const sh = fs.readFileSync(new URL("../git-user.sh", import.meta.url), "utf8");
-  for (const must of ["GIT_SEPARATE_USER", "/proc/$$/environ", "ls \"$HOME\"", "chmod o-rwx \"$HOME\"", "ISO_PROBE=ok sudo -n -E", "setfacl", "--shell /usr/sbin/nologin",
-    "export GIT_RUN_AS=\"$u\" GIT_RUN_ROOT=\"$root\"", "return 0"]) assert.ok(sh.includes(must), must);
+  for (const must of ["GIT_SEPARATE_USER", "/proc/$$/environ", "ls \"$HOME\"", "chmod o-rwx \"$HOME\"", "\"env-ok\"", "install -D -m 0755 -o root -g root runner/git-env-exec.mjs",
+    "setfacl", "--shell /usr/sbin/nologin", "export GIT_RUN_AS=\"$u\" GIT_RUN_ROOT=\"$root\" GIT_RUN_NODE=\"$nodebin\" GIT_RUN_EXEC=\"$wrap\"", "return 0"]) assert.ok(sh.includes(must), must);
+  assert.ok(!sh.includes("sudo -n -E"), "no sudo -E (GitHub's runners drop the variables)");
   assert.ok(!/\bexit\b|\bdie\b/.test(sh), "a failed setup never stops the runner");
   const run = fs.readFileSync(new URL("../run.sh", import.meta.url), "utf8");
   const at = run.indexOf(". runner/git-user.sh"), srv = run.indexOf("node runner/supervise.mjs");
