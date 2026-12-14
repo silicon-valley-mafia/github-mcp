@@ -8,9 +8,13 @@ export const TOKEN_SOON_DAYS = 14;
 export const CONNECTION_SOON_DAYS = 7;
 export const HANDOVER_GAP_MS = 10 * 60 * 1000;
 export const STALE_SIGNIN_DAYS = 14;
+// Scheduled checks (2026-12-14): a backstop-started platform-e2e run failed and nothing on this page said so. The
+// status endpoint passes the latest run of each scheduled workflow; these conclusions raise a warning until the next
+// run passes. "cancelled" is left out on purpose: it is mostly GitHub having no free macOS runner, not our code.
+export const SCHEDULED_BAD = ["failure", "timed_out", "startup_failure"];
 
 // Alerts for the top of the page: [{ level: "warn" | "info", text }]. warn first, then info.
-export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, now = Date.now() } = {}) {
+export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, scheduled = [], now = Date.now() } = {}) {
   const out = [];
   const add = (level, text) => out.push({ level, text });
   const left = (ms) => Math.max(1, Math.ceil(ms / DAY_MS));
@@ -65,6 +69,11 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
       const d = Math.floor((now - Date.parse(r.idle.last_used)) / DAY_MS);
       if (d >= STALE_SIGNIN_DAYS) add("info", `connection ${who}: OAuth sign-in not used for ${d} days (last ${r.idle.last_used}); switch it off if the app is gone`);
     }
+  }
+  for (const c of Array.isArray(scheduled) ? scheduled : []) {
+    const r = c && c.last;
+    if (!r || r.error || r.status !== "completed" || !SCHEDULED_BAD.includes(r.conclusion)) continue;
+    add("warn", `scheduled check ${c.file}: last run ${r.conclusion} (${r.created_at || "?"}${r.sha ? ` on ${r.sha}` : ""}${r.event ? `, ${r.event}` : ""}) - open ${r.url || "Actions"}, fix or re-run it; this warning goes when a run passes`);
   }
   if (admin && admin.paused) add("warn", `EMERGENCY STOP active since ${admin.paused.at}: ${(admin.paused.ids || []).length} connection(s) switched off; "Resume" switches exactly those back on`);
   if (admin && !admin.expires_at) add("info", "auto-off timer not set: this page stays on until the workflow admin-disable runs");

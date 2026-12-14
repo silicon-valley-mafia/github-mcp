@@ -16,6 +16,7 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
+import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -119,6 +120,13 @@ async function latestRun(env, file) {
     const d = await r.json();
     return runView(d && Array.isArray(d.workflow_runs) ? d.workflow_runs[0] : null);
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+}
+// Scheduled checks shown as alerts (2026-12-14): every workflow the schedule backstop covers + housekeeping.yml (it has
+// its own backstop). Read-only, one GitHub call each. Off: Worker variable SCHEDULED_ALERTS=off.
+export const SCHEDULED_ALERT_FILES = [...new Set([...BACKSTOPS.map((b) => b.file), "housekeeping.yml"])];
+async function scheduledRuns(env) {
+  if (String(env.SCHEDULED_ALERTS || "on").toLowerCase() === "off") return [];
+  return Promise.all(SCHEDULED_ALERT_FILES.map(async (file) => ({ file, last: await latestRun(env, file) })));
 }
 
 export async function requestSnapshot(env, reason) {
@@ -860,16 +868,17 @@ async function handleAdminLocked(request, env, path, deps) {
   // registered; never wakes one), extra-token state and the connection list.
   if (path === "/admin/api/status" && request.method === "GET") {
     const now = Date.now();
-    const [health, live, extra, tokenStatus, conns] = await Promise.all([
+    const [health, live, extra, tokenStatus, conns, scheduled] = await Promise.all([
       deps.health ? deps.health(env).catch(() => null) : null,
       deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: String(e && e.message || e).slice(0, 120) })) : null,
       loadExtra(env).then(publicView).catch(() => null),
       loadRunnerStatus(env).catch(() => null),
       connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
+      scheduledRuns(env).catch(() => []),
     ]);
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
-      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, now }),
+      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, now }),
       last_handover: s.last_handover || null,
       paused: conns.paused || null,
       code_guard: conns.code_guard ? { ...conns.code_guard, default_spec: defaultCodeGuardSpec(env) } : null, // G8
