@@ -63,8 +63,10 @@ test("official push_files / create_or_update_file / delete_file: protected path 
     assert.equal(await g("delete_file", { owner: "me", repo: "app", branch: "main", message: "m", path: "docs/c" }), null);
     assert.match(await g("merge_pull_request", { owner: "me", repo: "app", pullNumber: 3 }), /merge_pull_request is refused: this connection has protected paths/);
     assert.match(await g("update_pull_request_branch", { owner: "me", repo: "app", pullNumber: 3 }), /protected paths/);
+    assert.match(await g("fork_repository", { owner: "me", repo: "app" }), /protected paths/);
+    assert.match(await g("create_repository_from_template", { template_owner: "me", template_repo: "tpl", name: "n" }), /protected paths/);
   });
-  assert.equal(stats.refused, 5);
+  assert.equal(stats.refused, 7);
   assert.equal(calls.length, 0, "refused before any GitHub call");
   assert.equal(await g("delete_file", { owner: "me", repo: "app", branch: "main", path: "secrets/c" }), null, "no list: delete_file not guarded");
 });
@@ -98,6 +100,12 @@ test("github_api: contents write to a protected path and unnamed-file writes ref
     assert.match(String(g({ method: "POST", path: "/repos/me/app/merge-upstream", body: { branch: "main" } })), /protected paths/);
     assert.equal(g({ method: "PUT", path: "/repos/me/app/contents/docs/a.md", body: {} }), null);
     assert.equal(g({ method: "GET", path: "/repos/me/app/contents/secrets/k" }), null, "reads are not affected");
+    // review baOC02: GraphQL mutations (createCommitOnBranch) and template / fork copies are refused
+    const gq = (graphql) => guard(parseApiCall({ graphql }), { graphql }, { ...env, API_GRAPHQL_WRITES: "on" });
+    assert.match(String(gq("mutation { createCommitOnBranch(input: {}) { commit { oid } } }")), /GraphQL mutation is refused/);
+    assert.equal(gq("query { viewer { login } }"), null, "GraphQL reads pass");
+    assert.match(String(g({ method: "POST", path: "/repos/me/tpl/generate", body: { owner: "me", name: "n" } })), /protected paths/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/forks", body: {} })), /protected paths/);
   });
   assert.equal(g({ method: "PUT", path: "/repos/me/app/contents/secrets/k", body: {} }), null, "no list: unchanged");
 });

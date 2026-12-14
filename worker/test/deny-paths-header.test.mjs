@@ -24,6 +24,20 @@ test("gh repo sync is refused for a connection with protected paths (it changes 
   assert.equal(checkCall(open, "gh_run", { owner: "me", repo: "app", args: ["repo", "sync", "me/app"] }).ok, true, "no protected paths: unchanged");
 });
 
+test("review baOC02: GraphQL mutations, forks and template copies are refused with protected paths", () => {
+  const p = normalizeProfile({ tier: "full", deny_paths: ["secrets/*"] });
+  const open = normalizeProfile({ tier: "full" });
+  const mut = { graphql: "mutation { createCommitOnBranch(input: {}) { commit { oid } } }" };
+  assert.equal(checkCall(p, "github_api", mut).code, "path_denied");
+  assert.equal(checkCall(open, "github_api", mut).ok, true);
+  assert.equal(checkCall(p, "github_api", { graphql: "query { viewer { login } }" }).ok, true, "reads pass");
+  for (const [tool, args] of [["fork_repository", { owner: "me", repo: "app" }], ["create_repository_from_template", { template_owner: "me", template_repo: "tpl", name: "n" }],
+    ["github_api", { method: "POST", path: "/repos/me/tpl/generate", body: { name: "n" } }], ["github_api", { method: "POST", path: "/repos/me/app/forks", body: {} }]]) {
+    assert.equal(checkCall(p, tool, args).code, "path_denied", tool + " " + (args.path || ""));
+    assert.equal(checkCall(open, tool, args).ok, true, tool + " without protected paths");
+  }
+});
+
 // ---------- Worker -> runner ----------
 const MCP_KEY = "client-key-dpdpdpdpdpdpdpdp";
 const TUNNEL = "https://dp-test-tunnel.trycloudflare.com";

@@ -370,7 +370,8 @@ export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
 // TODO 376b: official tools checked against the connection's protected paths on the runner too.
 export const OFFICIAL_PATH_WRITERS = new Set(["push_files", "create_or_update_file", "delete_file"]);
-export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch"]);
+export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch",
+  "fork_repository", "create_repository_from_template"]); // review baOC02: whole trees of files
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {

@@ -16,7 +16,7 @@ import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 // TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
-const API_UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$)/;
+const API_UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { argHint } from "./arg-hint.mjs";
 
@@ -136,6 +136,8 @@ export function guard(call, args, env = process.env) {
     if (!allowed.includes(m[1].toLowerCase())) return `owner "${m[1]}" is not allowed (ALLOWED_OWNERS: ${allowed.join(", ")})`;
   }
   if (call.graphql) {
+    // TODO 376b review (baOC02): mutations name their files in variables (createCommitOnBranch) - not checkable
+    if (call.write) { const why = uncheckableWriteRefusal("a GraphQL mutation"); if (why) return why; }
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
     }

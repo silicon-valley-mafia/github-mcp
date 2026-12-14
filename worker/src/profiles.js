@@ -442,8 +442,10 @@ function apiContentsPath(args) {
 // Write calls that change files they don't name (whole commits, merges, moved refs): with protected paths they are
 // refused, like git_push (security review G5).
 const UNCHECKABLE_PATH_WRITERS = new Set(["update_ref", "undo_commit", "merge_pull_request", "update_pull_request_branch",
-  "enable_pull_request_auto_merge"]);
-const API_UNCHECKABLE_PATH_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$)/;
+  "enable_pull_request_auto_merge",
+  // TODO 376b review (baOC02 2026-12-14): a fork / a repository made from a template gets a whole tree of files
+  "fork_repository", "create_repository_from_template"]);
+const API_UNCHECKABLE_PATH_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
 const PATH_KEYS = ["path", "dest_path", "source_path", "target_path", "target", "file_path", "filename"];
 export function pathsOf(args) {
   const out = [];
@@ -695,7 +697,8 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
       if (badB) return no("branch_not_allowed", `Writing to branch "${badB}" is not allowed for this connection (admin page → write branches).`);
     }
     if (p.deny_paths.length) {
-      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path))
+      // TODO 376b review: a GraphQL mutation (e.g. createCommitOnBranch) names its files in variables we don't read
+      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path)) || (api && api.graphql)
         || (ghc && ghc.group === "pr" && ghc.sub === "merge")
         // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
         || (ghc && ghc.group === "repo" && ghc.sub === "sync");
