@@ -192,6 +192,11 @@ export function checkRunArgs(args) {
     }
     const val = !afterDashes && a.startsWith("-") && a.includes("=") ? a.slice(a.indexOf("=") + 1) : a;
     if (/^[\/~]/.test(val) || /(^|\/)\.\.(\/|$)/.test(val)) return `"${a}" points outside the work tree`;
+    // TODO 376b step 2 review (baOC02): a value glued to a short option (-F/proc/self/environ, -t../x) gets the same
+    // check as a separate argument (which "/..." already fails above).
+    const glued = !afterDashes && /^-[A-Za-z]./.test(a) && !a.startsWith("--") ? a.slice(2) : null;
+    if (glued !== null && (/^[\/~]/.test(glued) || /(^|\/)\.\.(\/|$)/.test(glued))) return `"${a}" points outside the work tree`;
+    if (glued !== null && namesGitDir(glued)) return `"${a}" points into .git, which is off limits`;
     if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
   }

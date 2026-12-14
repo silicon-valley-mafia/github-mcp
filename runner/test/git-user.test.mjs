@@ -25,6 +25,10 @@ test("git-env-exec.mjs: runs git with exactly the env from stdin, passes output 
 test("review baOC02: --no-index refused (also abbreviated); linksOutside", () => {
   for (const a of [["grep", "--no-index", "x"], ["diff", "--no-index", "a", "b"], ["grep", "--no-inde", "x"]]) assert.match(String(checkRunArgs(a)), /--no-ind.* is not allowed/, a.join(" "));
   assert.equal(checkRunArgs(["diff", "--no-indent-heuristic"]), null, "a real option that only looks similar");
+  for (const a of [["commit", "-F/proc/self/environ"], ["commit", "-t../x"], ["commit", "-F~/x"], ["grep", "-f/etc/passwd", "x"], ["commit", "-F.git/config"]]) {
+    assert.match(String(checkRunArgs(a)), /points (outside the work tree|into \.git)/, a.join(" "));
+  }
+  for (const a of [["commit", "-am", "/not/a/path message"], ["log", "-n5"], ["commit", "-Fmsg.txt"]]) assert.equal(checkRunArgs(a), null, a.join(" "));
   if (process.platform === "win32") return;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lo-")));
   fs.writeFileSync(path.join(root, "in.txt"), "x");
