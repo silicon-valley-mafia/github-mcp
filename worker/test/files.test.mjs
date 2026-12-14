@@ -94,7 +94,12 @@ test("requestState: other principal, changed arguments, expired, forged -> -3260
   assert.equal((await chk({ principal: "q" })).rpcError.code, -32602);
   assert.equal((await chk({ args: { ...args, path: "b.bin" } })).rpcError.code, -32602);
   assert.equal((await chk({ now: 1000 + 31 * 60000 })).rpcError.code, -32602);
-  assert.equal((await chk({ outer: { requestState: st.slice(0, -2) + "AA" } })).rpcError.code, -32602);
+  // Forge by changing a character in the MIDDLE of the signature: a middle base64url character carries 6 full bits, so the
+  // bytes always change. (Changing the LAST characters to "AA" kept the same bytes about 1 run in 1,024 - its 2 spare bits
+  // are ignored - and the "forged" token was really the valid one: platform-e2e run 49255888945, AlmaLinux 9.)
+  const i = st.length - 10;
+  const forged = st.slice(0, i) + (st[i] === "A" ? "B" : "A") + st.slice(i + 1);
+  assert.equal((await chk({ outer: { requestState: forged } })).rpcError.code, -32602);
   assert.equal((await chk({ env: env({ RUNNER_KEY: "other" }) })).rpcError.code, -32602);
   assert.ok((await chk({})).args);
   assert.equal((await fileGate({ env: env(), name: "write_binary", args: { ...base, file: file({ data: "dGVzdA==" }) }, outer: { requestState: st }, caps: caps(), principal: "p" })).rpcError.code, -32602);

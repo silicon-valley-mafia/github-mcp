@@ -157,7 +157,10 @@ const write = (branch) => ({ owner: "me", repo: "app", branch, message: "m", fil
 test("Worker: the second write to a branch reaches the NEW runner only after the old runner's write finished", async () => {
   const env = await setup(); log = []; delay = 80;
   const first = call(env, "commit_files", write("main"));
-  await sleep(20); // first is running on the old runner; the hand-over registers the new one
+  // Wait until the first write has really started on the old runner (a fixed 20 ms was too short on slow macOS Intel
+  // runners: platform-e2e run 49255888945), then the hand-over registers the new one.
+  for (let t = 0; !log.includes("start old main") && t < 500; t++) await sleep(5);
+  assert.ok(log.includes("start old main"), "the first write started on the old runner");
   env.STATE.m.set("runner", JSON.stringify({ url: NEW, run_id: "8", at: Date.now(), caps: ["unwrap"] }));
   _resetMemory();
   const second = call(env, "commit_files", write("main"));
