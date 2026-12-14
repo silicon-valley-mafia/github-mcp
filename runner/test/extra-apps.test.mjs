@@ -7,7 +7,10 @@ import { makeExtraTokens } from "../extra-tokens.mjs";
 const J = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status });
 const KEYPEM = "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----\n";
 
-function fake({ installs, reach, primaryReach = {} }) {
+// approved: the admin page's approvals sent by the Worker (default: every installation, as the older tests assume).
+function fake({ installs, reach, primaryReach = {}, approved }) {
+  const appr = () => (approved ? approved() : installs.map((i) => ({ id: String(i.id), account: String(i.account.login).toLowerCase() })));
+  let version = 1;
   const calls = [];
   let n = 0;
   const fetchImpl = async (url, init = {}) => {
@@ -16,7 +19,7 @@ function fake({ installs, reach, primaryReach = {} }) {
     calls.push({ u, method: init.method || "GET", auth });
     if (u === "/runner/tokens" || String(url).startsWith("https://w.example/runner/tokens")) {
       if (init.method === "POST") return J(200, { ok: true });
-      return J(200, { version: 1, prefer_default: "mine", tokens: [{ name: "fapp", kind: "app", app_id: "77", key: KEYPEM, prefer: "default" }] });
+      return J(200, { version: approved ? version++ : 1, prefer_default: "mine", tokens: [{ name: "fapp", kind: "app", app_id: "77", key: KEYPEM, prefer: "default", approved: appr() }] });
     }
     if (u === "/app") return auth.startsWith("JWT:77") ? J(200, { slug: "fhelp" }) : J(401, {});
     if (u.startsWith("/app/installations?")) return J(200, installs);
@@ -110,4 +113,124 @@ test("refresh renews installation tokens before they expire, so repository rules
   await x.refresh();
   const t2 = x.useNamed({ name: "fapp", owner: "friend", repo: "a" });
   assert.ok(t2.token && t2.token !== t1, JSON.stringify(t2));
+});
+
+// 2026-12-15 (owner): an installation is used only after the admin page approved exactly that id for that account.
+test("extra App: pending installations get no token and are only reported; approve / revoke take effect at the next pull", async () => {
+  let ok = [];
+  const f = fake({ installs: [{ id: 21, account: { login: "Friend" }, permissions: { contents: "write" }, repository_selection: "all" },
+    { id: 22, account: { login: "Stranger", type: "Organization" }, permissions: { contents: "write" } }],
+    reach: { 21: ["Friend/proj"], 22: ["Stranger/x"] }, approved: () => ok });
+  const x = make(f);
+  await x.init();
+  assert.equal(await x.resolve({ owner: "friend", repo: "proj" }), null, "nothing approved: unused");
+  assert.equal(f.calls.filter((c) => c.u.includes("/access_tokens")).length, 0, "no token minted for a pending installation");
+  const st = x.stats().tokens[0];
+  assert.match(st.reason, /2 installation\(s\) waiting for approval/);
+  assert.deepEqual(x.owners(), []);
+  // the status sent to the Worker lists both, with their state
+  const post = f.calls.filter((c) => c.method === "POST" && c.u.includes("/runner/tokens/status"));
+  assert.ok(post.length >= 1);
+  // approve Friend (right id + account) and a wrong pair for Stranger (id of Friend with another account = not approved)
+  ok = [{ id: "21", account: "friend" }, { id: "21", account: "stranger" }];
+  await x.refresh();
+  const w = await x.resolve({ owner: "friend", repo: "proj", write: true });
+  assert.match(w.token, /^ghs_inst21_/);
+  assert.equal(await x.resolve({ owner: "stranger", repo: "x" }), null, "account must match the approved id");
+  assert.deepEqual(x.owners(), ["friend"]);
+  // revoke: forgotten at the next pull, no new token
+  ok = [];
+  await x.refresh();
+  assert.equal(await x.resolve({ owner: "friend", repo: "proj" }), null, "revoked");
+  assert.equal(x.useNamed({ name: "fapp", owner: "friend", repo: "proj" }).token, undefined);
+});
+
+test("extra App: an approval for an id that now belongs to another account is not used", async () => {
+  const f = fake({ installs: [{ id: 31, account: { login: "newowner" }, permissions: { contents: "write" } }], reach: { 31: ["newowner/r"] },
+    approved: () => [{ id: "31", account: "oldowner" }] });
+  const x = make(f);
+  await x.init();
+  assert.equal(await x.resolve({ owner: "newowner", repo: "r" }), null);
+});
+
+// baOC02 review (PR #406): a revoke that arrives while a discovery is running must not leave the token usable.
+test("extra App: revoke during a running discovery - nothing of the revoked installation survives", async () => {
+  let ok = [{ id: "41", account: "friend" }];
+  let gate = null;
+  const f = fake({ installs: [{ id: 41, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 41: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (gate && String(url).includes("/installation/repositories")) { const g = gate; gate = null; await g; }
+    return f.fetchImpl(url, init);
+  };
+  let clock = 1_000_000;
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null, now: () => clock });
+  await x.init();
+  assert.ok((await x.resolve({ owner: "friend", repo: "r" })).token);
+  // a periodic discovery (TTL passed) starts with the old approvals and stalls while listing repositories ...
+  let release;
+  gate = new Promise((res) => { release = res; });
+  clock += 61_000;
+  const stalled = x.refresh();
+  await new Promise((r) => setTimeout(r, 10));
+  // ... the owner revokes; the next pull applies it while the stalled discovery is still running
+  ok = [];
+  const pull = x.refresh();
+  setTimeout(() => release(), 20);
+  await pull;
+  await stalled;
+  assert.equal(await x.resolve({ owner: "friend", repo: "r" }), null);
+  assert.equal(x.useNamed({ name: "fapp", owner: "friend", repo: "r" }).token, undefined);
+  assert.deepEqual(x.owners(), []);
+});
+
+// baOC02 review round 2 (PR #406): a revoke that lands while a token is being minted wins.
+test("extra App: revoke while a token is being minted - the fresh token is not handed out", async () => {
+  let ok = [{ id: "51", account: "friend" }];
+  let gate = null;
+  const f = fake({ installs: [{ id: 51, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 51: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (gate && String(url).includes("/access_tokens")) { const g = gate; gate = null; await g; }
+    return f.fetchImpl(url, init);
+  };
+  let clock = Date.now(); // the fake GitHub dates tokens from the real clock
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null, now: () => clock });
+  await x.init();
+  clock += 2 * 3600 * 1000; // the cached installation token expired: the next call mints a new one
+  let release;
+  gate = new Promise((res) => { release = res; });
+  const pending = x.resolve({ owner: "friend", repo: "r" });
+  await new Promise((r) => setTimeout(r, 10));
+  ok = [];
+  const pull = x.refresh();
+  setTimeout(() => release(), 20);
+  await pull;
+  assert.equal(await pending, null, "the token minted for a revoked installation is not returned");
+});
+
+// baOC02 review round 3 (PR #406): two pulls at once - the older answer must not land after the newer revoke.
+test("extra App: overlapping pulls run in order; a slow older answer cannot restore a revoked approval", async () => {
+  let ok = [{ id: "61", account: "friend" }];
+  let hold = null;
+  const f = fake({ installs: [{ id: 61, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 61: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (String(url).startsWith("https://w.example/runner/tokens") && (init.method || "GET") === "GET" && hold) {
+      const h = hold; hold = null;
+      const r = await f.fetchImpl(url, init); // answer computed NOW (still approved) ...
+      await h; // ... but delivered late
+      return r;
+    }
+    return f.fetchImpl(url, init);
+  };
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null });
+  await x.init();
+  let release;
+  hold = new Promise((res) => { release = res; });
+  const first = x.refresh(); // its answer still lists the approval, delivered late
+  await new Promise((r) => setTimeout(r, 10));
+  ok = [];
+  const second = x.refresh(); // asked after the revoke
+  setTimeout(() => release(), 20);
+  await Promise.all([first, second]);
+  assert.equal(await x.resolve({ owner: "friend", repo: "r" }), null, "the newer (revoked) state wins");
+  assert.deepEqual(x.owners(), []);
 });

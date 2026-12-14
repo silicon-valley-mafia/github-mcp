@@ -364,6 +364,19 @@ joint project).
   that name: same preference, same per-connection list, same repository rules. Writes need the installation's
   *contents: write*. The row shows the App's installations; commits show `<app>[bot]` as the author. App keys do not
   expire; delete the key on GitHub and remove the row here when done.
+- **Each installation must be approved** (2026-12-15): anyone can install a public App, so an installation is used only
+  after you approve exactly that installation id for that account in **Installations of extra Apps** (Approve /
+  Revoke). Until then the runner mints no token for it. The runner re-reads the installations every minute; a
+  re-install gets a new id and needs a new approval. Revoke stops use at the runner's next pull (about a minute).
+- **Make a new GitHub App with every permission** (2026-12-15): name here + App name on GitHub (must be unused,
+  34 characters max) + optional organization, then **Create on GitHub**. The page sends GitHub an *App manifest*
+  (public App, every permission at its highest level, no webhooks); you confirm on GitHub with **Create GitHub App**;
+  GitHub sends you back here and the Worker swaps the one-time code for the App's ID + private key and stores it like
+  *Add a GitHub App* (key encrypted, never shown; the App's client and webhook secrets are not kept). The page then
+  shows the App's install link: install it on your account or send it to a friend, then approve the installation.
+  The permission list can be edited before creating (e.g. remove one GitHub refuses); permissions GitHub adds later
+  can be ticked on the App's settings page. The creation link works once, for 1 hour, and only from a logged-in
+  admin page.
 
 More: [USAGE.md → Extra GitHub tokens](USAGE.md).
 

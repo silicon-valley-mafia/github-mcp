@@ -30,6 +30,13 @@ const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED = new Set(["primary", "app", "reserve_pat", "main", "mine"]);
 const ACCESS_TTL_MS = 10 * 60 * 1000;
 const REPOS_TTL_MS = 10 * 60 * 1000;
+// 2026-12-15: an extra App's installation list is re-read every minute, so a new install shows up for approval quickly
+// (one App-JWT call + one per approved installation).
+const APP_TTL_MS = 60 * 1000;
+// Approved installations from the Worker: [{ id, account }] -> "id:account" set (account lower case).
+const approvedSet = (arr) => new Set((Array.isArray(arr) ? arr : []).filter((a) => a && /^\d{1,20}$/.test(String(a.id)) && a.account)
+  .map((a) => `${a.id}:${String(a.account).toLowerCase()}`));
+const setKey = (set) => [...set].sort().join(",");
 const MAX_REPO_PAGES = 10;
 
 export const PREFS = ["mine", "this"];
@@ -86,7 +93,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const hdrs = (tok) => ({ authorization: "Bearer " + tok, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" });
   const rec = (t) => ({ name: t.name, token: t.token, prefer: normPref(t.prefer), source: t.source, enabled: true, reason: "starting",
     login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null,
-    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map() } : {}) });
+    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved) } : {}) });
   const sameEntry = (old, t) => (t.kind === "app" ? old.kind === "app" && old.appId === String(t.app_id) && old.key === t.key : !old.kind && old.token === t.token);
 
   function add(t) {
@@ -110,6 +117,8 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     if (mask) { try { mask(x.token); } catch {} }
     return x.token;
   }
+  // 2026-12-15 (owner): only installations approved on the admin page (id AND account) get tokens; the others are only
+  // reported (r.seen) so the page can offer Approve. Nothing is minted for a pending installation.
   async function discoverApp(r) {
     const a = await fetchImpl(API + "/app", { headers: jh(r) });
     if (a.status === 401) { r.enabled = false; r.reason = "GitHub rejected the App ID / private key (key deleted or App removed?)"; return; }
@@ -127,12 +136,20 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     }
     const insts = new Map(), repos = new Map();
     const problems = [];
+    const seen = [];
+    const ok = r.approved || new Set();
     for (const i of all) {
-      if (!i || i.suspended_at) continue;
+      if (!i) continue;
       const id = String(i.id);
+      const login = String((i.account && i.account.login) || "").toLowerCase();
+      const approved = ok.has(`${id}:${login}`);
+      const row = { id, account: login, type: i.account && i.account.type === "Organization" ? "Organization" : "User",
+        repository_selection: i.repository_selection === "all" ? "all" : "selected", repos: null, approved, suspended: !!i.suspended_at };
+      seen.push(row);
+      if (!approved || i.suspended_at) continue;
       const old = r.insts.get(id);
       const x = old || { id, token: null, expiresAt: 0 };
-      x.login = String((i.account && i.account.login) || "").toLowerCase();
+      x.login = login;
       x.push = !!(i.permissions && i.permissions.contents === "write");
       insts.set(id, x);
       try {
@@ -143,28 +160,39 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
           if (y.status !== 200) throw new Error(`listing ${x.login}'s repositories: HTTP ${y.status}`);
           const d = await y.json().catch(() => ({}));
           const arr = Array.isArray(d && d.repositories) ? d.repositories : [];
-          for (const it of arr) if (it && it.full_name) repos.set(String(it.full_name).toLowerCase(), { push: x.push, inst: id });
+          for (const it of arr) if (it && it.full_name) { repos.set(String(it.full_name).toLowerCase(), { push: x.push, inst: id }); row.repos = (row.repos || 0) + 1; }
           if (arr.length < 100) break;
         }
       } catch (e) { problems.push(String((e && e.message) || e).slice(0, 100)); }
     }
-    r.insts = insts; r.repos = repos; r.reposAt = now();
+    // baOC02 review (PR #406): approvals may have changed while this ran - keep only what is approved NOW.
+    const nowOk = r.approved || new Set();
+    for (const [id, x] of insts) if (!nowOk.has(`${id}:${x.login}`)) { insts.delete(id); x.token = null; }
+    for (const [k, e] of repos) if (!insts.has(e.inst)) repos.delete(k);
+    for (const row of seen) row.approved = nowOk.has(`${row.id}:${row.account}`);
+    r.insts = insts; r.repos = repos; r.reposAt = now(); r.seen = seen.slice(0, 200);
     r.expiry = "never";
-    if (!insts.size) { r.enabled = true; r.reason = "the App is not installed anywhere yet"; return; }
+    const waiting = seen.filter((x) => !x.approved).length;
+    if (!all.length) { r.enabled = true; r.reason = "the App is not installed anywhere yet"; return; }
+    if (!insts.size) { r.enabled = true; r.reason = `${waiting} installation(s) waiting for approval on the admin page; none approved yet`; return; }
     r.enabled = true; r.reason = problems.length ? problems.join("; ").slice(0, 200) : null;
   }
   // The installation token for owner/repo (async: may mint), or null.
+  const stillApproved = (r, x) => !!x && !!r.approved && r.approved.has(`${x.id}:${x.login}`);
   async function appTokenFor(r, k) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
-    if (!x) return null;
-    try { return await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+    if (!x || !stillApproved(r, x)) return null;
+    let tok;
+    try { tok = await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
+    // baOC02 review round 2: a revoke may have arrived while the token was being minted
+    return stillApproved(r, x) && r.insts.get(x.id) === x ? tok : null;
   }
   // Same, synchronous, from the warm cache (useNamed): null when no token with at least 1 minute left.
   function appTokenNow(r, k) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
-    return x && x.token && x.expiresAt - now() > 60000 ? x.token : null;
+    return x && stillApproved(r, x) && x.token && x.expiresAt - now() > 60000 ? x.token : null;
   }
   async function discover(r) {
     if (r.checking) return r.checking;
@@ -284,7 +312,15 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   }
 
   // A: tokens from the Worker (admin page). Replaces every admin-sourced token by the Worker's list.
-  async function pullWorker() {
+  // baOC02 review round 3 (PR #406): pulls run one after another, so an older answer (e.g. approvals before a revoke)
+  // can never be applied after a newer one. A pull asked for while one runs waits for it and then reads afresh.
+  let pullChain = Promise.resolve();
+  function pullWorker() {
+    const next = pullChain.then(() => pullWorkerOnce(), () => pullWorkerOnce());
+    pullChain = next.catch(() => {});
+    return next;
+  }
+  async function pullWorkerOnce() {
     if (!workerUrl || !runnerKey) return;
     stats.worker_pulls++;
     try {
@@ -301,9 +337,20 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const got = Array.isArray(d && d.tokens) ? d.tokens.filter((x) => x && validName(x.name) && (isApp(x) || (typeof x.token === "string" && x.token))) : [];
       for (const [n, rr] of list) if (rr.source === "admin" && !got.some((x) => x.name === n && sameEntry(rr, x))) list.delete(n);
       for (const x of got) {
-        const rr = add(isApp(x) ? { name: x.name, kind: "app", app_id: x.app_id, key: x.key, prefer: x.prefer, source: "admin" }
+        const rr = add(isApp(x) ? { name: x.name, kind: "app", app_id: x.app_id, key: x.key, prefer: x.prefer, source: "admin", approved: x.approved }
           : { name: x.name, token: x.token, prefer: x.prefer, source: "admin" });
-        if (!rr.login && rr.enabled) await discover(rr); else rr.prefer = normPref(x.prefer);
+        let reread = false;
+        if (rr.kind === "app") {
+          const nx = approvedSet(x.approved);
+          if (setKey(nx) !== setKey(rr.approved || new Set())) {
+            rr.approved = nx;
+            for (const [id, it] of rr.insts) if (![...nx].some((k) => k.startsWith(`${id}:`))) { rr.insts.delete(id); it.token = null; } // revoked: forget its token now
+            for (const [k, e] of rr.repos) if (!rr.insts.has(e.inst)) rr.repos.delete(k);
+            reread = true;
+          }
+        }
+        if (reread && rr.checking) await rr.checking.catch(() => {}); // an in-flight discovery used the old approvals
+        if ((!rr.login && rr.enabled) || reread) await discover(rr); else rr.prefer = normPref(x.prefer);
       }
       workerVersion = d ? d.version : null;
       stats.last_worker_error = null;
@@ -316,7 +363,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   function statusBody() {
     return [...list.values()].map((r) => ({ name: r.name, source: r.source, enabled: r.enabled, reason: r.reason, account: r.login,
       repos: r.repos.size, token_expires_at: r.expiry === "never" ? "never" : (typeof r.expiry === "number" ? new Date(r.expiry).toISOString() : null),
-      limit: r.limit, warning: r.kind === "app" ? null : lowLimitWarning(r), ...(r.kind === "app" ? { kind: "app", installs: r.insts.size } : {}) }));
+      limit: r.limit, warning: r.kind === "app" ? null : lowLimitWarning(r), ...(r.kind === "app" ? { kind: "app", installs: r.insts.size, installations: r.seen || [] } : {}) }));
   }
   async function pushStatus() {
     if (!workerUrl || !runnerKey) return;
@@ -349,7 +396,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       await pullWorker();
       for (const r of list.values()) {
         if (r.enabled === false) continue; // rejected / same account: fixed by replacing the token
-        if (!r.login || now() - r.reposAt > REPOS_TTL_MS) await discover(r);
+        if (!r.login || now() - r.reposAt > (r.kind === "app" ? APP_TTL_MS : REPOS_TTL_MS)) await discover(r);
       }
       await pushStatus();
     },

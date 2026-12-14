@@ -10,6 +10,7 @@
 import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
 import { RESERVED_TOKEN_NAMES } from "./token-rules.js";
 import { normalizePem, validAppId, checkApp } from "./app-key.js";
+import { manifestStart, takeManifestState, convertManifest } from "./app-manifest.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
 export const EXTRA_PREFS = ["mine", "this"];
@@ -56,12 +57,18 @@ async function saveExtra(env, d) {
   await env.STATE.put(EXTRA_KV, JSON.stringify(d));
   return d;
 }
+// 2026-12-15 (owner): every installation of an extra GitHub App is used only after the owner approves exactly that
+// installation id for that account on the admin page (anyone can install a public App). t.approved = { id: { account, at } }.
+const INST_RE = /^\d{1,20}$/;
+const approvedList = (t) => Object.entries((t && t.approved && typeof t.approved === "object") ? t.approved : {})
+  .filter(([id, a]) => INST_RE.test(id) && a && a.account).map(([id, a]) => ({ id, account: String(a.account).toLowerCase(), at: a.at || null }));
 // What the admin page sees: never the token.
 export function publicView(d) {
   return { prefer_default: d.prefer_default, max: EXTRA_MAX,
     tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
       expires: t.expires || null, added_at: t.added_at || null,
-      ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0 } : {}) })),
+      ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0,
+        approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}) } : {}) })),
     repo_rules: d.repo_rules || [], repo_rules_text: rulesTextOf(d), internal_token: d.internal_token || "" };
 }
 // The text shown on the admin page: as typed (with its comments) when it still means exactly the saved rules, else
@@ -86,7 +93,7 @@ async function checkWithGitHub(token, fetchImpl) {
 }
 
 // Admin API body { action: add | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
-export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, now = () => new Date() } = {}) {
+export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, now = () => new Date(), origin = "" } = {}) {
   const d = await loadExtra(env);
   const action = String((b && b.action) || "");
   const name = String((b && b.name) || "").trim().toLowerCase();
@@ -128,9 +135,60 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (c.error) return { status: 400, error: c.error };
     const s = await sealToken(env.RUNNER_KEY, k.pem);
     d.tokens.push({ name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
-      app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString() });
+      app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {} });
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.slug ? `${c.slug}[bot]` : null, expires: "never", installs: c.installs, installations: c.installations }, ...publicView(d) };
+  }
+  // 2026-12-15: create a full-permission App on GitHub from here (app-manifest.js). Start = remember a one-time state.
+  if (action === "manifest_start") {
+    if (!newExtraNameOk(name)) return { status: 400, error: NEW_NAME_ERR };
+    if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token or App named "${name}" exists; pick another name` };
+    if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens and Apps together` };
+    const p = pref(b.prefer);
+    if (!p) return { status: 400, error: "prefer: default, mine or this" };
+    return manifestStart(env, { ...b, name, prefer: p }, { origin, now: () => now().getTime() });
+  }
+  // ... back from GitHub: swap the one-time code for the App's ID + key, store it like add_app (no installation approved).
+  if (action === "from_manifest") {
+    const st = await takeManifestState(env, b && b.state, () => now().getTime());
+    if (!st) return { status: 400, error: "this App creation was not started from this admin page, was used already, or is older than 1 hour" };
+    const tname = String(st.token_name || "").toLowerCase();
+    if (!newExtraNameOk(tname) || d.tokens.some((t) => t.name === tname)) return { status: 409, error: `the name "${tname}" is taken now; the App exists on GitHub - add it with App ID + key` };
+    const cv = await convertManifest(b && b.code, fetchImpl);
+    if (cv.error) return { status: 400, error: cv.error };
+    const k = normalizePem(cv.pem);
+    if (!k) return { status: 400, error: "GitHub's private key could not be read; generate a key on the App's page and use Add a GitHub App" };
+    const c = await checkApp(cv.id, k.pem, fetchImpl);
+    if (c.error) return { status: 400, error: c.error };
+    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    const slug = c.slug || cv.slug;
+    d.tokens.push({ name: tname, kind: "app", app_id: cv.id, ...s, hint: `App ${slug || cv.id}`, prefer: st.prefer || "default", account: slug ? `${slug}[bot]` : null,
+      app_owner: c.owner || cv.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {}, made_here: true });
+    await saveExtra(env, d);
+    return { ok: true, added: { name: tname, account: slug ? `${slug}[bot]` : null, app_id: cv.id, slug, install_url: slug ? `https://github.com/apps/${slug}/installations/new` : null,
+      installs: c.installs, installations: c.installations }, ...publicView(d) };
+  }
+  // Approve / revoke one installation of an App on the list (approve: the runner must have reported it).
+  if (action === "approve_install" || action === "revoke_install") {
+    const t = d.tokens.find((x) => x.name === name && x.kind === "app");
+    if (!t) return { status: 404, error: `no App named "${name}"` };
+    const id = String((b && b.id) || "");
+    if (!INST_RE.test(id)) return { status: 400, error: "id must be an installation id (digits)" };
+    t.approved = t.approved && typeof t.approved === "object" ? t.approved : {};
+    if (action === "revoke_install") {
+      if (!t.approved[id]) return { status: 404, error: "that installation is not approved" };
+      const acc = t.approved[id].account;
+      delete t.approved[id];
+      await saveExtra(env, d);
+      return { ok: true, revoked: { name, id, account: acc }, ...publicView(d) };
+    }
+    const rs = await loadRunnerStatus(env);
+    const row = rs && rs.tokens.find((x) => x.name === name);
+    const inst = row && Array.isArray(row.installations) ? row.installations.find((x) => x.id === id) : null;
+    if (!inst) return { status: 404, error: "the runner has not reported this installation yet (wait a minute and reload), or it was uninstalled" };
+    t.approved[id] = { account: inst.account, at: now().toISOString() };
+    await saveExtra(env, d);
+    return { ok: true, approved: { name, id, account: inst.account }, ...publicView(d) };
   }
   if (action === "remove") {
     const n = d.tokens.length;
@@ -177,13 +235,14 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
-  return { status: 400, error: "action: add, add_app, remove, prefer, default, rules or internal" };
+  return { status: 400, error: "action: add, add_app, manifest_start, from_manifest, approve_install, revoke_install, remove, prefer, default, rules or internal" };
 }
 
 // POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
 // secret ones) - enabled / reason / account / repo count / expiry. Never a token: only known short fields are kept.
 export const STATUS_KV = "extra_tokens_status";
 const str = (v, n) => (v === null || v === undefined ? null : String(v).slice(0, n));
+const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 export async function saveRunnerStatus(env, b, now = () => new Date()) {
   const arr = Array.isArray(b && b.tokens) ? b.tokens.slice(0, 50) : null;
   if (!arr) return { status: 400, error: "tokens must be a list" };
@@ -194,7 +253,14 @@ export async function saveRunnerStatus(env, b, now = () => new Date()) {
     // #176: GitHub's hourly limit for the token's account, and the runner's warning when it is below 5,000.
     limit: Number.isFinite(Number(t.limit)) && t.limit !== null ? Math.max(0, Math.round(Number(t.limit))) : null,
     warning: str(t.warning, 300),
-    ...(t.kind === "app" ? { kind: "app", installs: Number.isFinite(Number(t.installs)) ? Math.max(0, Math.round(Number(t.installs))) : 0 } : {}),
+    ...(t.kind === "app" ? { kind: "app", installs: Number.isFinite(Number(t.installs)) ? Math.max(0, Math.round(Number(t.installs))) : 0,
+      // 2026-12-15: every installation the runner sees (approved or not) - no tokens, for Approve / Revoke
+      installations: (Array.isArray(t.installations) ? t.installations : []).slice(0, 200)
+        .filter((x) => x && INST_RE.test(String(x.id)) && LOGIN_RE.test(String(x.account || "")))
+        .map((x) => ({ id: String(x.id), account: String(x.account).toLowerCase(), type: x.type === "Organization" ? "Organization" : "User",
+          repository_selection: x.repository_selection === "all" ? "all" : "selected",
+          repos: Number.isFinite(Number(x.repos)) && x.repos !== null ? Math.max(0, Math.round(Number(x.repos))) : null,
+          approved: !!x.approved, suspended: !!x.suspended })) } : {}),
   }));
   const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => String(x).slice(0, 160));
   const d = { at: now().toISOString(), tokens, env_errors };
@@ -213,7 +279,8 @@ export async function runnerTokens(env) {
   const errors = [];
   for (const t of d.tokens) {
     try {
-      if (t.kind === "app") tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" });
+      if (t.kind === "app") tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
+        approved: approvedList(t).map(({ id, account }) => ({ id, account })) });
       else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" });
     }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
