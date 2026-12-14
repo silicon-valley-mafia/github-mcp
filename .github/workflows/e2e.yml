@@ -7,6 +7,11 @@ name: "dev: test - end-to-end"
 # failed workflow. Manual and dispatched runs are unchanged: they always run.
 on:
   workflow_dispatch:
+    inputs:
+      as_schedule:
+        description: "true = treat this run as the scheduled health check (HEALTH_CHECK_DAYS decides). Set by the Worker's schedule backstop."
+        required: false
+        default: "false"
   repository_dispatch:
     types: [e2e]
   schedule:
@@ -32,7 +37,7 @@ jobs:
       - name: "Scheduled health check: today?"
         id: d
         env:
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ inputs.as_schedule == 'true' && 'schedule' || github.event_name }}
           HEALTH_CHECK_DAYS: ${{ vars.HEALTH_CHECK_DAYS }}
         run: node scripts/health-check-gate.mjs
   e2e:
