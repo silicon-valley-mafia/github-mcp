@@ -186,7 +186,17 @@ const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text"
 async function getRunner(env, fresh = false, role = "a") {
   const m = mems[role];
   if (!fresh && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
-  const r = await env.STATE.get(KEYS[role].runner, "json");
+  let r = await env.STATE.get(KEYS[role].runner, "json");
+  // M4 (PR #402 review 2): KV has no compare-and-delete, so a delete racing a registration can still lose a live
+  // runner's KV record. The lock (atomic, written first on register) is the backstop: no runner in KV -> ask it once
+  // and put the record back. A runner it still holds but that is dead fails its first call and is forgotten (by gen).
+  if (!r && env.WAKE_LOCK) {
+    const c = await lockCall(env, "current", 0, role);
+    if (c && c.runner && c.runner.gen) {
+      r = c.runner;
+      try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
+    }
+  }
   mems[role] = { runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
@@ -1148,7 +1158,9 @@ async function handleRegister(request, env) {
   // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
   await lockCall(env, "served", runner.at, role);
   wakeMem[role] = 0;
-  mems[role] = { runner, at: Date.now() };
+  // PR #402 review 2: a newer runner that registered on this instance meanwhile keeps the cache.
+  const held = mems[role] && mems[role].runner;
+  if (!held || !held.gen || sameRunner(held, runner) || Number(held.at) <= Number(runner.at)) mems[role] = { runner, at: Date.now() };
   return json({ ok: true, role, tools_saved: toolsSaved, transport: vpc ? "vpc" : "quick" });
 }
 
