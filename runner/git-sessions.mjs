@@ -165,6 +165,15 @@ export const RUN_HINTS = {
   gc: "not needed: sessions are temporary clones", prune: "not needed: sessions are temporary clones", fsck: "not needed: sessions are temporary clones",
 };
 
+// TODO 376b step 2 review: every possible value glued inside a short-option cluster: "-aFx" -> ["Fx", "x"]
+// (the first letter is always an option). Long options and plain arguments -> [].
+export function shortValues(a) {
+  if (typeof a !== "string" || !/^-[A-Za-z]./.test(a) || a.startsWith("--")) return [];
+  const out = [];
+  for (let i = 2; i < a.length && out.length < 200; i++) out.push(a.slice(i));
+  return out;
+}
+
 // git_run argument check. Returns an error message or null.
 export function checkRunArgs(args) {
   if (!Array.isArray(args) || !args.length || args.length > 200) return "args must be a list of 1-200 strings";
@@ -194,9 +203,11 @@ export function checkRunArgs(args) {
     if (/^[\/~]/.test(val) || /(^|\/)\.\.(\/|$)/.test(val)) return `"${a}" points outside the work tree`;
     // TODO 376b step 2 review (baOC02): a value glued to a short option (-F/proc/self/environ, -t../x) gets the same
     // check as a separate argument (which "/..." already fails above).
-    const glued = !afterDashes && /^-[A-Za-z]./.test(a) && !a.startsWith("--") ? a.slice(2) : null;
-    if (glued !== null && (/^[\/~]/.test(glued) || /(^|\/)\.\.(\/|$)/.test(glued))) return `"${a}" points outside the work tree`;
-    if (glued !== null && namesGitDir(glued)) return `"${a}" points into .git, which is off limits`;
+    // Round 2: short options can be clustered (-aF/x, -aFenv), so EVERY place a value could start is checked.
+    for (const glued of afterDashes ? [] : shortValues(a)) {
+      if (/^[\/~]/.test(glued) || /(^|\/)\.\.(\/|$)/.test(glued)) return `"${a}" points outside the work tree`;
+      if (namesGitDir(glued)) return `"${a}" points into .git, which is off limits`;
+    }
     if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
   }
@@ -573,7 +584,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         // tree could make git read that file (-F / --file= / -t, --pathspec-from-file, grep -f, apply, blame
         // --contents), e.g. /proc/self/environ with the session token. Checked for the plain value, the value after
         // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
-        for (const c of new Set([x, v, /^-[A-Za-z]./.test(x) ? x.slice(2) : ""])) {
+        for (const c of new Set([x, v, ...shortValues(x)])) {
           if (c && !c.startsWith("-") && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
         }
       }

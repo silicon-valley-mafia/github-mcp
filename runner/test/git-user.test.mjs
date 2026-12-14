@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitRunAs, gitIsolation, gitCommand, dirMode } from "../git-user.mjs";
-import { makeGitSessions, checkRunArgs, linksOutside } from "../git-sessions.mjs";
+import { makeGitSessions, checkRunArgs, linksOutside, shortValues } from "../git-sessions.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -25,7 +25,10 @@ test("git-env-exec.mjs: runs git with exactly the env from stdin, passes output 
 test("review baOC02: --no-index refused (also abbreviated); linksOutside", () => {
   for (const a of [["grep", "--no-index", "x"], ["diff", "--no-index", "a", "b"], ["grep", "--no-inde", "x"]]) assert.match(String(checkRunArgs(a)), /--no-ind.* is not allowed/, a.join(" "));
   assert.equal(checkRunArgs(["diff", "--no-indent-heuristic"]), null, "a real option that only looks similar");
-  for (const a of [["commit", "-F/proc/self/environ"], ["commit", "-t../x"], ["commit", "-F~/x"], ["grep", "-f/etc/passwd", "x"], ["commit", "-F.git/config"]]) {
+  assert.deepEqual(shortValues("-aFx"), ["Fx", "x"]);
+  assert.deepEqual(shortValues("--file=x"), []);
+  assert.deepEqual(shortValues("plain"), []);
+  for (const a of [["commit", "-aF/proc/self/environ"], ["commit", "-avt../x"], ["commit", "-aF.git/config"], ["commit", "-F/proc/self/environ"], ["commit", "-t../x"], ["commit", "-F~/x"], ["grep", "-f/etc/passwd", "x"], ["commit", "-F.git/config"]]) {
     assert.match(String(checkRunArgs(a)), /points (outside the work tree|into \.git)/, a.join(" "));
   }
   for (const a of [["commit", "-am", "/not/a/path message"], ["log", "-n5"], ["commit", "-Fmsg.txt"]]) assert.equal(checkRunArgs(a), null, a.join(" "));
@@ -61,7 +64,7 @@ test("review baOC02: git_run refuses reading through a symlink to outside the wo
   const g = makeGitSessions({ token: "t0k3n-0000000", runAs: null, env: { ALLOWED_OWNERS: "me", PATH: process.env.PATH, GIT_ALLOW_PROTOCOL_TEST: "file" },
     root: path.join(dir, "sessions"), remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
   const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
-  for (const args of [["commit", "--allow-empty", "-F", "env"], ["commit", "--allow-empty", "-Fenv"], ["checkout", "--pathspec-from-file=env"],
+  for (const args of [["commit", "--allow-empty", "-F", "env"], ["commit", "--allow-empty", "-Fenv"], ["commit", "--allow-empty", "-aFenv"], ["checkout", "--pathspec-from-file=env"],
     ["apply", "env"], ["grep", "-f", "env", "x"], ["blame", "--contents", "env", "a.txt"]]) {
     await assert.rejects(g.tools.git_run({ session_id, args }), /symlink to something outside the work tree/, args.join(" "));
   }
