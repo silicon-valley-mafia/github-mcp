@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
+import { noRunnerOnly } from "../src/admin-status.js";
 import { adminAlerts, wideningChanges, riskyChanges, handoverSlot, statusView, applyPreset, presetFields, PRESET_FIELDS, BUILTIN_PRESETS, PRESETS_MAX, pushHistory, historyFor, HISTORY_MAX, HISTORY_IDS_MAX, HISTORY_TOTAL_MAX } from "../src/admin-status.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
@@ -253,6 +254,28 @@ test("alerts: scheduled checks - failure / timed_out / startup_failure warn; suc
   assert.match(t, /token-expiry\.yml: last run startup_failure/);
   assert.doesNotMatch(t, /ok\.yml|mac\.yml|busy\.yml|err\.yml|never\.yml/);
   assert.deepEqual(adminAlerts({ scheduled: "not a list" }).filter((x) => /scheduled/.test(x.text)), []);
+});
+
+test("noRunnerOnly: counts jobs cancelled before any step ran, only when nothing else went wrong", () => {
+  const ok = { conclusion: "success", steps: [{}] }, skip = { conclusion: "skipped", steps: [] };
+  const nr = { conclusion: "cancelled", steps: [], runner_name: "" };
+  assert.equal(noRunnerOnly([ok, nr, skip, { ...nr }]), 2);
+  assert.equal(noRunnerOnly([ok, nr, { conclusion: "failure", steps: [{}] }]), 0, "a real failure wins");
+  assert.equal(noRunnerOnly([ok, { conclusion: "cancelled", steps: [{}], runner_name: "GitHub Actions 7" }]), 0, "cancelled while running");
+  assert.equal(noRunnerOnly([ok, { conclusion: "cancelled", steps: [], runner_name: "r1" }]), 0, "had a runner");
+  assert.equal(noRunnerOnly([ok, { conclusion: "timed_out", steps: [] }]), 0);
+  assert.equal(noRunnerOnly([ok]), 0);
+  assert.equal(noRunnerOnly([]), 0);
+  assert.equal(noRunnerOnly(null), 0);
+});
+
+test("alerts: a scheduled failure caused only by jobs with no runner is info, not warn", () => {
+  const last = { id: 5, status: "completed", conclusion: "failure", created_at: "2026-12-14T10:30:16Z", url: "https://github.com/o/r/actions/runs/5" };
+  const al = adminAlerts({ scheduled: [{ file: "platform-e2e.yml", last: { ...last, no_runner: 2 } }, { file: "e2e.yml", last: { ...last, no_runner: 0 } }] });
+  const t = al.map((x) => x.level + " " + x.text).join("\n");
+  assert.match(t, /info scheduled check platform-e2e\.yml: last run \(2026-12-14T10:30:16Z\) had 2 job\(s\) that never got a GitHub runner .* "Re-run failed jobs" on https:\/\/github\.com\/o\/r\/actions\/runs\/5/);
+  assert.match(t, /warn scheduled check e2e\.yml: last run failure/);
+  assert.doesNotMatch(t, /warn scheduled check platform-e2e/);
 });
 
 test("alerts: tidy-up hints for removed keys, ended and unused OAuth sign-ins", () => {
