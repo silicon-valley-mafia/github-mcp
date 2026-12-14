@@ -1159,8 +1159,12 @@ async function handleRegister(request, env) {
   await lockCall(env, "served", runner.at, role);
   wakeMem[role] = 0;
   // PR #402 review 2: a newer runner that registered on this instance meanwhile keeps the cache.
+  // (Timestamps can tie within a millisecond: the lock's serialized order decides.)
   const held = mems[role] && mems[role].runner;
-  if (!held || !held.gen || sameRunner(held, runner) || Number(held.at) <= Number(runner.at)) mems[role] = { runner, at: Date.now() };
+  if (held && held.gen && !sameRunner(held, runner)) {
+    const c = await lockCall(env, "current", 0, role);
+    mems[role] = { runner: (c && c.runner) || runner, at: Date.now() };
+  } else mems[role] = { runner, at: Date.now() };
   return json({ ok: true, role, tools_saved: toolsSaved, transport: vpc ? "vpc" : "quick" });
 }
 
