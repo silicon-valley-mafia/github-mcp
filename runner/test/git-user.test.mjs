@@ -39,7 +39,10 @@ test("review baOC02: --no-index refused (also abbreviated); linksOutside", () =>
   if (process.platform === "win32") return;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lo-")));
   fs.writeFileSync(path.join(root, "in.txt"), "x");
-  fs.symlinkSync("/proc/self/environ", path.join(root, "env"));
+  // a real file outside the tree (macOS has no /proc; a link to nothing can't be read, so it is not "outside")
+  const secret = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lo-out-"))), "secret.txt");
+  fs.writeFileSync(secret, "TOKEN");
+  fs.symlinkSync(secret, path.join(root, "env"));
   fs.symlinkSync("in.txt", path.join(root, "ok"));
   fs.mkdirSync(path.join(root, "d"));
   fs.symlinkSync(os.tmpdir(), path.join(root, "d", "up"));
@@ -63,8 +66,10 @@ test("review baOC02: git_run refuses reading through a symlink to outside the wo
   const seed = path.join(dir, "seed");
   G(dir, "init", seed);
   fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
-  fs.symlinkSync("/proc/self/environ", path.join(seed, "env"));
-  fs.symlinkSync("/proc/self/environ", path.join(seed, "-env"));
+  const secret = path.join(dir, "secret.txt"); // outside every session work tree (stands in for /proc/self/environ)
+  fs.writeFileSync(secret, "TOKEN=x\n");
+  fs.symlinkSync(secret, path.join(seed, "env"));
+  fs.symlinkSync(secret, path.join(seed, "-env"));
   G(seed, "add", "-A"); G(seed, "commit", "-m", "first"); G(seed, "push", bare, "main");
   const g = makeGitSessions({ token: "t0k3n-0000000", runAs: null, env: { ALLOWED_OWNERS: "me", PATH: process.env.PATH, GIT_ALLOW_PROTOCOL_TEST: "file" },
     root: path.join(dir, "sessions"), remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
