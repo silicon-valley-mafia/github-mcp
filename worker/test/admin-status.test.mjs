@@ -232,6 +232,29 @@ test("alerts: tokens, connections, branch lock, enforcement", () => {
   assert.ok(al.slice(firstInfo).every((x) => x.level !== "warn"), "warnings first");
 });
 
+test("alerts: scheduled checks - failure / timed_out / startup_failure warn; success, cancelled, running, errors stay quiet", () => {
+  const run = (conclusion, x = {}) => ({ status: "completed", conclusion, created_at: "2026-12-14T09:36:02Z", sha: "11266cf3", event: "workflow_dispatch", url: "https://github.com/o/r/actions/runs/1", ...x });
+  const al = adminAlerts({ now: Date.parse("2026-12-14T10:00:00Z"), scheduled: [
+    { file: "platform-e2e.yml", last: run("failure") },
+    { file: "e2e.yml", last: run("timed_out", { sha: null, event: null, url: null }) },
+    { file: "token-expiry.yml", last: run("startup_failure") },
+    { file: "ok.yml", last: run("success") },
+    { file: "mac.yml", last: run("cancelled") },
+    { file: "busy.yml", last: run(null, { status: "in_progress" }) },
+    { file: "err.yml", last: { error: "GitHub answered 500" } },
+    { file: "never.yml", last: null },
+    null,
+  ] });
+  const t = al.map((x) => x.level + " " + x.text).join("\n");
+  assert.equal(al.length, 3, t);
+  assert.ok(al.every((x) => x.level === "warn"));
+  assert.match(t, /warn scheduled check platform-e2e\.yml: last run failure \(2026-12-14T09:36:02Z on 11266cf3, workflow_dispatch\) - open https:\/\/github\.com\/o\/r\/actions\/runs\/1, fix or re-run it/);
+  assert.match(t, /warn scheduled check e2e\.yml: last run timed_out \(2026-12-14T09:36:02Z\) - open Actions/);
+  assert.match(t, /token-expiry\.yml: last run startup_failure/);
+  assert.doesNotMatch(t, /ok\.yml|mac\.yml|busy\.yml|err\.yml|never\.yml/);
+  assert.deepEqual(adminAlerts({ scheduled: "not a list" }).filter((x) => /scheduled/.test(x.text)), []);
+});
+
 test("alerts: tidy-up hints for removed keys, ended and unused OAuth sign-ins", () => {
   const now = Date.parse("2026-12-06T00:00:00Z");
   const t = adminAlerts({ now, rows: [
