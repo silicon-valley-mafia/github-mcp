@@ -33,6 +33,9 @@ jobs:
         run: |
           mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null
           npm i --no-audit --no-fund esbuild@0.25 playwright@1
+          # 2026-12-14: packages.microsoft.com answered 403 to GitHub runners and broke --with-deps (apt update failed).
+          # Nothing here needs Microsoft's apt repo: if the update fails, switch off only that source and try again.
+          sudo apt-get update -qq >/dev/null 2>&1 || { echo "::warning::apt update failed - switching off the packages.microsoft.com source and retrying"; sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f; sudo apt-get update -qq; }
           npx playwright install --with-deps chromium
       - name: Bundle the Worker like wrangler (keepNames)
         run: |
