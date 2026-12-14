@@ -1187,8 +1187,8 @@ async function handleUnregister(request, env) {
       }
     }
     await env.STATE.delete(KEYS[role].runner);
-    await settleFromLock(env, role, r); // a registration that landed between the read and the delete
     mems[role] = { runner: null, at: Date.now() };
+    await settleFromLock(env, role, r); // a registration that landed between the read and the delete
     // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
     await lockCall(env, "release", Number(r.at) || 0, role);
     return json({ ok: true, unregistered: true });
