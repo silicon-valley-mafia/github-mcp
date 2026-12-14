@@ -17,8 +17,9 @@ function kv() {
       if (s.beforeGet && k === "runner") { const h = s.beforeGet; s.beforeGet = null; await h(); }
       return v === undefined ? null : (t === "json" ? JSON.parse(v) : v);
     },
-    async put(k, v) { m.set(k, v); },
-    async delete(k) { m.delete(k); },
+    beforePut: null, beforeDelete: null,
+    async put(k, v) { if (s.beforePut && k === "runner") { const h = s.beforePut; s.beforePut = null; await h(); } m.set(k, v); },
+    async delete(k) { if (s.beforeDelete && k === "runner") { const h = s.beforeDelete; s.beforeDelete = null; await h(); } m.delete(k); },
   };
   return s;
 }
@@ -110,6 +111,51 @@ test("M4: records from before M4 (no gen) and no lock binding keep the old url r
   assert.equal(sameRunner({ url: T1 }, { url: T1 }), true);
   assert.equal(sameRunner({ url: T1, gen: "x" }, { url: T1 }), true, "one side without gen -> url rule");
   assert.equal(sameRunner(null, { url: T1 }), false);
+});
+
+// ---- PR #402 review (connected agent baOC02, 2026-12-14) ----
+const unregister = (env, run_id) => worker.fetch(new Request("https://x.workers.dev/runner/unregister", { method: "POST",
+  body: JSON.stringify({ run_id }), headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY } }), env, { waitUntil() {} });
+
+test("review: overlapping registrations - the older one's KV write landing last does not win", async () => {
+  const env = setup();
+  env.STATE.beforePut = () => register(env, T2, 2); // A is in the lock; B registers completely before A's KV write
+  const ra = await (await register(env, T1, 1)).json();
+  assert.equal(ra.replaced, true, "A is told a newer runner is current");
+  assert.equal(kvRunner(env).url, T2, "KV shows B");
+  assert.equal((await _getRunner(env)).url, T2, "cache shows B");
+  assert.equal(env.WAKE_LOCK.store.get("reg").url, T2);
+});
+
+test("review: unregister racing a new registration does not erase it", async () => {
+  const env = setup();
+  await register(env, T1, 1);
+  env.STATE.beforeDelete = () => register(env, T2, 2); // B registers between unregister's lock call and its KV delete
+  await unregister(env, 1);
+  assert.equal(kvRunner(env) && kvRunner(env).url, T2, "B put back from the lock");
+  assert.equal((await _getRunner(env)).url, T2);
+});
+
+test("review: a runner that signs off while being restored is not left advertised", async () => {
+  const env = setup();
+  await register(env, T1, 1);
+  const a = kvRunner(env);
+  await register(env, T2, 2);
+  env.STATE.beforeGet = () => unregister(env, 2); // B signs off during A's clean-up (which restores B)
+  await _forgetRunner(env, a, "a");
+  assert.equal(kvRunner(env), null, "KV empty");
+  assert.equal(await _getRunner(env), null, "cache empty (was B before the fix)");
+});
+
+test("review: a pre-M4 record (no gen) never matches a new run on the same url", async () => {
+  const env = setup();
+  const pre = { url: T1, run_id: "1", at: 1 };
+  await register(env, T1, 2);
+  const cur = kvRunner(env);
+  await _forgetRunner(env, pre, "a");
+  assert.equal(kvRunner(env).gen, cur.gen, "kept");
+  assert.equal(sameRunner(cur, pre), false);
+  assert.equal(sameRunner({ url: T1, run_id: "1" }, { url: T1, run_id: 1 }), true, "same run = same runner");
 });
 
 test("M4: an old run signing off does not drop the lock's record of the new one", async () => {
