@@ -139,7 +139,7 @@ export const TEST_GAP_MS = 10 * 60 * 1000;
 // One run from GET .../actions/workflows/{file}/runs -> what the page shows (no logs, no secrets).
 export function runView(run) {
   if (!run) return null;
-  return { id: run.id || null, status: run.status || null, conclusion: run.conclusion || null, url: run.html_url || null,
+  return { ...(run.id ? { id: run.id } : {}), status: run.status || null, conclusion: run.conclusion || null, url: run.html_url || null,
     created_at: run.created_at || null, sha: run.head_sha ? String(run.head_sha).slice(0, 8) : null, event: run.event || null };
 }
 
