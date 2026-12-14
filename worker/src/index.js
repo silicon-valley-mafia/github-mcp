@@ -21,7 +21,7 @@ import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
-import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard } from "./profiles.js";
+import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader } from "./profiles.js";
 import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
@@ -927,6 +927,12 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-token-pin": tokenPinHeader(conn ? conn.profile : null) };
   // #155: which of the server's own tokens (main / reserve) this connection may use; extra ones are in x-mcp-tokens.
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-token-access": tokenAccessHeader(conn ? conn.profile : null) };
+  // TODO 376b: the connection's protected paths, so the runner checks the paths its tools really write (second check).
+  // From the profile only; a client's own x-mcp-* headers are never forwarded.
+  if (method === "tools/call") {
+    const dp = denyPathsHeader(conn ? conn.profile : null);
+    if (dp) auditExtra = { ...auditExtra, "x-mcp-deny-paths": dp };
+  }
   // low list: idempotency keys are kept per connection on the runner (same key from two connections = two writes)
   if (method === "tools/call") auditExtra = { ...auditExtra, "x-mcp-conn": conn ? String(conn.id) : await keyId(clientKey) };
   if (unwrapped) {

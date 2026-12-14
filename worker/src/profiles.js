@@ -395,6 +395,13 @@ export function extraTokensHeader(profile) {
   return profile.tier === "read-only" ? "-" : "*";
 }
 
+// TODO 376b: header x-mcp-deny-paths for the runner (runner/deny-paths.mjs parses it): encodeURIComponent of the JSON
+// list, "" when the connection has no protected paths (then no header is sent).
+export function denyPathsHeader(profile) {
+  const l = profile && Array.isArray(profile.deny_paths) ? profile.deny_paths.filter((x) => typeof x === "string" && x) : [];
+  return l.length ? encodeURIComponent(JSON.stringify(l)) : "";
+}
+
 export function glob(pattern, value) {
   const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is");
   return re.test(String(value));
@@ -689,7 +696,9 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     if (p.deny_paths.length) {
       const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path))
-        || (ghc && ghc.group === "pr" && ghc.sub === "merge");
+        || (ghc && ghc.group === "pr" && ghc.sub === "merge")
+        // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
+        || (ghc && ghc.group === "repo" && ghc.sub === "sync");
       if (uncheckable) return no("path_denied", `This connection has protected paths, and ${tool} changes files it does not name, so it can't be checked file by file; use the file tools (admin page → protected paths).`);
     }
     const apiPath = api ? apiContentsPath(args) : null;

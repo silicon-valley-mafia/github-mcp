@@ -10,7 +10,9 @@
 //   x-mcp-token-access: * | - | main,reserve -> which of the server's own tokens this connection may use (#155,
 //     Worker; extra tokens are named in x-mcp-tokens). Absent = all (local mode, older Workers).
 // Read through AsyncLocalStorage, so deep guards (checkWritePath, git_push) need no extra arguments.
+//   x-mcp-deny-paths: <encodeURIComponent(JSON array)> -> the connection's protected paths (TODO 376b, deny-paths.mjs).
 import { AsyncLocalStorage } from "node:async_hooks";
+import { DENY_PATHS_HEADER, parseDenyPaths, deniedBy, deniedText } from "./deny-paths.mjs";
 
 const als = new AsyncLocalStorage();
 export const TOKEN_CHOICE_HEADER = "x-mcp-token-choice";
@@ -36,7 +38,7 @@ export function contextFromHeaders(headers = {}) {
   const c = String(headers[TOKEN_CHOICE_HEADER] || "").trim().toLowerCase();
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
-    access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]) };
+    access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]) };
 }
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
@@ -207,4 +209,25 @@ export function isGuardedPath(owner, repo, p) {
 export function guardedText(owner, repo, p) {
   const d = guardedCodeDir(owner, repo, p);
   return d ? `${d}/ of ${owner}/${repo} is server code, guarded like workflow files (${WORKFLOWS_OFF_TEXT}; admin page -> code guard)` : WORKFLOWS_OFF_TEXT;
+}
+
+// TODO 376b: this call's protected paths (from the Worker; [] outside a call / local mode).
+export function denyPaths() {
+  const s = als.getStore();
+  return s && Array.isArray(s.denyPaths) ? s.denyPaths : [];
+}
+export function hasDenyPaths() { return denyPaths().length > 0; }
+// Refusal text when p is protected for this call, else null.
+export function deniedPathOf(p) {
+  const by = deniedBy(denyPaths(), p);
+  return by ? deniedText(p, by) : null;
+}
+// Throws when p is protected for this call.
+export function checkDenyPath(p) {
+  const by = deniedBy(denyPaths(), p);
+  if (by) throw new Error(deniedText(p, by));
+}
+// Refusal text for a write that changes files it does not name (git push, ref moves, merges); null when allowed.
+export function uncheckableWriteRefusal(what) {
+  return hasDenyPaths() ? `${what} is refused: this connection has protected paths, and it changes files it does not name, so they can't be checked file by file; use the file tools (admin page -> protected paths). Nothing was changed` : null;
 }

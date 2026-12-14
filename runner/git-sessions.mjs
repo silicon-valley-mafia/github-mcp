@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
-import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
 const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
 const NET_LFS = new Set(["push", "fetch", "pull"]);
@@ -547,6 +547,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_push(a = {}) {
+    const denied = uncheckableWriteRefusal("git_push"); // TODO 376b: like the Worker (protected paths)
+    if (denied) refuse(denied);
     const s = get(a.session_id);
     // owner / repo stay required: the Worker checks repository-scoped access from them before the call arrives.
     if (!a.owner || !a.repo) refuse(`git_push: give owner and repo too (this session is owner "${s.owner}", repo "${s.repo}")`);
@@ -619,6 +621,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
 
   // TODO-6 #100: a whole branch to another repository (or branch name) in one call, in a private throwaway session.
   async function git_branch_transfer(a = {}) {
+    const deniedT = uncheckableWriteRefusal("git_branch_transfer"); // TODO 376b
+    if (deniedT) refuse(deniedT);
     const so = String(a.source_owner || a.owner || ""), sr = String(a.source_repo || ""), sb = String(a.source_branch || "");
     const to = String(a.owner || ""), tr = String(a.repo || ""), tb = String(a.branch || sb);
     const mode = a.mode === undefined ? "history" : a.mode;

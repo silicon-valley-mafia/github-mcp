@@ -14,7 +14,9 @@
 // worked). The reply budget (shaping.mjs) still applies.
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
-import { workflowsAllowed, guardedCodeDir, guardedText } from "./call-context.mjs";
+import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+// TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
+const API_UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$)/;
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { argHint } from "./arg-hint.mjs";
 
@@ -157,6 +159,12 @@ export function guard(call, args, env = process.env) {
       if (p === ".git" || p.startsWith(".git/")) return "writes to .git are off limits";
       if (p.startsWith(".github/workflows/") && !workflowsAllowed()) return "writes to .github/workflows are refused: workflow files are off limits for this connection (owner: admin page -> workflows)";
       if (!workflowsAllowed() && guardedCodeDir(call.owner, call.repo, p)) return `writes to ${p} are refused: ${guardedText(call.owner, call.repo, p)}`; // G8
+      const denied = deniedPathOf(m[1]); // TODO 376b (the raw path: deny-paths.mjs decodes %xx itself)
+      if (denied) return denied;
+    }
+    if (API_UNCHECKABLE_RE.test(call.path)) {
+      const why = uncheckableWriteRefusal(`github_api ${call.method} ${call.path}`);
+      if (why) return why;
     }
   }
   if (args.accept !== undefined && !(typeof args.accept === "string" && ACCEPT_RE.test(args.accept))) {
