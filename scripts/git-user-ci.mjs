@@ -13,10 +13,12 @@ if (!runAs) fail(`git user not set up (GIT_ISOLATION=${process.env.GIT_ISOLATION
 
 const dir = path.join(runAs.root, `ci-${process.pid}`);
 fs.mkdirSync(dir, { mode: 0o770 });
-const G = (cwd, ...a) => execFileSync("git", ["-c", "init.defaultBranch=main", "-c", "user.name=ci", "-c", "user.email=ci@x", ...a], { cwd, encoding: "utf8" }).trim();
+// The stand-in for GitHub is a local bare repository, so it must belong to the git user (git refuses a repository of
+// another user: "dubious ownership"); the runner-side checks below may read it (safe.directory=*, test only).
+const G = (cwd, ...a) => execFileSync("git", ["-c", "safe.directory=*", "-c", "init.defaultBranch=main", "-c", "user.name=ci", "-c", "user.email=ci@x", ...a], { cwd, encoding: "utf8" }).trim();
 const bare = path.join(dir, "me", "r.git");
 fs.mkdirSync(path.dirname(bare), { recursive: true, mode: 0o770 });
-G(dir, "init", "--bare", bare);
+execFileSync("sudo", ["-n", "-u", runAs.user, "--", "git", "-c", "init.defaultBranch=main", "init", "-q", "--bare", bare], { cwd: dir });
 const seed = path.join(dir, "seed");
 G(dir, "init", seed);
 fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
