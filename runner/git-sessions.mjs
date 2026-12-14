@@ -710,8 +710,10 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       return await locked(s, async () => {
         // The SOURCE branch is fetched first and in full (every object local, so Git LFS can scan it), then the
         // target's branches blob-less (only commits + trees are needed to compare / verify; nothing is checked out).
-        fs.mkdirSync(s.dir, { recursive: true });
-        await step(["init", "-q"], "preparing the workspace");
+        // TODO 376b step 2 (live e2e 2026-12-14): git itself creates the work folder, so with a separate git user
+        // (git-user.mjs) it belongs to that user; a folder made here belonged to the runner -> "dubious ownership".
+        const ini = await git(null, ["init", "-q", s.dir]);
+        if (ini.code !== 0) throw fail("preparing the workspace", ini);
         await step(["remote", "add", "origin", remoteUrl(to, tr)], "adding the target");
         const remote = same ? "origin" : "src";
         if (!same) await step(["remote", "add", "src", remoteUrl(so, sr)], "adding the source");

@@ -55,5 +55,14 @@ const home = spawnSync("sudo", ["-n", "-u", runAs.user, "--", "ls", process.env.
 if (home.status === 0) fail("the git user can list $HOME");
 await g.tools.git_session_close({ session_id });
 if (fs.existsSync(path.join(dir, "sessions", session_id))) fail("session folder not deleted by the runner user");
+// git_branch_transfer builds its own throwaway session (live e2e 2026-12-14: its work folder was made by the runner
+// user -> "dubious ownership"); both modes into a second bare repository of the git user.
+const bare2 = path.join(dir, "me", "r2.git");
+execFileSync("sudo", ["-n", "-u", runAs.user, "--", "git", "-c", "init.defaultBranch=main", "init", "-q", "--bare", bare2], { cwd: dir });
+const t1 = await g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: "main", owner: "me", repo: "r2", branch: "copy" });
+if (!t1.transferred || G(dir, "--git-dir", bare2, "rev-parse", "copy") !== G(dir, "--git-dir", bare, "rev-parse", "main")) fail(`transfer history: ${JSON.stringify(t1)}`);
+const t2 = await g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: "main", owner: "me", repo: "r2", branch: "snap", mode: "snapshot" });
+if (!t2.transferred || G(dir, "--git-dir", bare2, "show", "snap:b.txt") !== "two") fail(`transfer snapshot: ${JSON.stringify(t2)}`);
+if (fs.readdirSync(path.join(dir, "sessions")).length) fail("transfer left a session folder behind");
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`ok: git ran as ${runAs.user} (uid ${uid}); open/write/commit/push/close work; environment and $HOME closed to it`);

@@ -326,6 +326,25 @@ test("git_branch_transfer: refusals before any git command", async () => {
   g.closeAll(); g2.closeAll();
 });
 
+test("git_branch_transfer: git creates the work folder itself (separate git user owns it; live e2e 2026-12-14)", async () => {
+  const seen = [];
+  const exec = async (args, opts) => {
+    const i = args.indexOf("init");
+    if (i >= 0) { const d = args[args.length - 1]; seen.push({ dir: d, existed: fs.existsSync(d), cwd: opts.cwd }); fs.mkdirSync(d, { recursive: true }); return { code: 0, stdout: "", stderr: "" }; }
+    if (args.includes("lfs") && args.includes("version")) return { code: 1, stdout: "", stderr: "" };
+    if (args.includes("remote")) return { code: 1, stdout: "", stderr: "stop here" };
+    return { code: 0, stdout: "abc123\n", stderr: "" };
+  };
+  const root = tmp();
+  const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root, exec });
+  await assert.rejects(g.tools.git_branch_transfer({ source_repo: "s", source_branch: "feat", owner: "me", repo: "t" }), /adding the target failed.*stop here/s);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].existed, false, "the work folder must not be made by the runner before git init");
+  assert.equal(path.basename(seen[0].dir), "w");
+  assert.equal(fs.readdirSync(root).length, 0, "throwaway session removed");
+  g.closeAll();
+});
+
 test("git_session_open extra_sources: checks + read-only remotes src1..", async () => {
   const log = [];
   const g = makeGitSessions({ token: "t0k3n-0000000", env: ENV, root: tmp(), exec: fakeExec(log) });
