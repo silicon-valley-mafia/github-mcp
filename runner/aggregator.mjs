@@ -6,7 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -129,6 +129,7 @@ export function checkWritePath(p, owner, repo) {
   // G8: the server's own code folders (call-context.mjs) follow the workflow rule; every write tool reaches this with
   // owner/repo through commitChanges / copy_path, so an early check without them is only a fast path.
   if (owner && repo && !workflowsAllowed() && guardedCodeDir(owner, repo, p)) throw new Error(`refused path "${p}" (${guardedText(owner, repo, p)})`);
+  checkDenyPath(p); // TODO 376b: the connection's protected paths, checked again on the runner (deny-paths.mjs)
 }
 export function checkReadPath(p) {
   if (typeof p !== "string" || p.length > 1000 || p.split("/").some((s) => s === "..")) throw new Error("bad path");
@@ -367,9 +368,26 @@ export function fileFolderClash(paths) {
 // enable_pull_request_auto_merge (official main 2026-12-01, not yet released; args pull_number): a merge GitHub makes later.
 export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_file", "merge_pull_request", "enable_pull_request_auto_merge"]);
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
+// TODO 376b: official tools checked against the connection's protected paths on the runner too.
+export const OFFICIAL_PATH_WRITERS = new Set(["push_files", "create_or_update_file", "delete_file"]);
+export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch",
+  "fork_repository", "create_repository_from_template"]); // review baOC02: whole trees of files
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {
+    // TODO 376b: protected paths, checked again here for the official file writers and merges (the Worker checks
+    // their arguments first). Unnamed-file writers (merges) are refused like the Worker does.
+    if (args && typeof args === "object" && OFFICIAL_PATH_WRITERS.has(name)) {
+      const named = name === "push_files" ? (Array.isArray(args.files) ? args.files.map((f) => f && f.path) : []) : [args.path];
+      for (const p of named) {
+        const why = typeof p === "string" && p ? deniedPathOf(p) : null;
+        if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return `${why}; nothing written`; }
+      }
+    }
+    if (args && typeof args === "object" && OFFICIAL_UNCHECKABLE.has(name)) {
+      const why = uncheckableWriteRefusal(name);
+      if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return why; }
+    }
     if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;
     // same rule as checkMessage (own tools): a message of only spaces is refused before GitHub sees it
     if ((name === "push_files" || name === "create_or_update_file") && typeof args.message === "string" && args.message && !args.message.trim()) {
@@ -1425,7 +1443,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       }
     }
     // #113: an official write that would replace a folder with a file (or put a file inside a file) is refused first.
-    if (method === "tools/call" && params && officialWriteGuard && GUARDED_OFFICIAL_WRITES.has(params.name)) {
+    if (method === "tools/call" && params && officialWriteGuard && (GUARDED_OFFICIAL_WRITES.has(params.name)
+      || OFFICIAL_PATH_WRITERS.has(params.name) || OFFICIAL_UNCHECKABLE.has(params.name))) {
       const bad = await officialWriteGuard(params.name, params.arguments || {});
       if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
     }

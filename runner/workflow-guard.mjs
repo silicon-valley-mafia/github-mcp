@@ -10,7 +10,7 @@
 //     otherwise refused.
 // The check fails CLOSED (it is a permission check): if GitHub can't answer, the call is refused with the reason,
 // except a 404 for the PR / commit itself, which is left to GitHub (it answers 404 too and nothing changes).
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh, codeGuard } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh, codeGuard, uncheckableWriteRefusal } from "./call-context.mjs";
 const G = (gh) => internalGh("guards", gh); // #157: these reads are the server's own safety checks
 
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
@@ -50,6 +50,10 @@ function refused(stats, what, detail) {
 }
 
 async function run(stats, what, fn) {
+  // TODO 376b: every merge / ref move / fork sync comes through here; with protected paths they are refused like the
+  // Worker does (they change files they don't name), whatever the workflow setting.
+  const denied = uncheckableWriteRefusal(what);
+  if (denied) { stats.checked++; stats.refused++; stats.last = { what, at: new Date().toISOString() }; return denied; }
   if (workflowsAllowed()) return null;
   stats.checked++;
   try { return await fn(); } catch (e) {
