@@ -116,7 +116,8 @@ test("export_profiles includes tokens (no token / sealed blob / hint) and connec
   await env.STATE.put("connect_app", JSON.stringify({ approved: { "191451492": { account: "account-xt", at: "2026-12-10T22:40:00Z" } } }));
   const x = (await control(env, { action: "export_profiles" })).d;
   assert.equal(x.ok, true);
-  assert.deepEqual(x.tokens.tokens, [{ name: "friend", account: "pal", prefer: "this", expires: "never", added_at: "2026-12-01T00:00:00Z" }]);
+  assert.deepEqual(x.tokens.tokens, [{ name: "friend", account: "pal", prefer: "this", expires: "never", added_at: "2026-12-01T00:00:00Z", use: "full", scope: [] }]);
+  assert.equal(x.tokens.groups_text, "");
   assert.equal(x.tokens.repo_rules_text, "# note\nme/app = reserve");
   assert.equal(x.tokens.prefer_default, "mine");
   assert.deepEqual(x.connect.approved, [{ id: "191451492", account: "account-xt", at: "2026-12-10T22:40:00Z" }]);

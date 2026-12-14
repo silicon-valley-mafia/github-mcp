@@ -40,7 +40,7 @@ test("extraAdmin add / prefer / default / remove; the token never comes back", a
   assert.equal((await extraAdmin(env, { action: "default", prefer: "this" })).prefer_default, "this");
   assert.equal((await extraAdmin(env, { action: "default", prefer: "x" })).status, 400);
   const rt = await runnerTokens(env);
-  assert.deepEqual(rt.tokens, [{ name: "friend", token: TOK, prefer: "this" }]);
+  assert.deepEqual(rt.tokens, [{ name: "friend", token: TOK, prefer: "this", use: "full", scope: [] }]);
   assert.equal(rt.prefer_default, "this");
   const v1 = rt.version;
   assert.equal((await extraAdmin(env, { action: "remove", name: "friend" })).tokens.length, 0);
@@ -79,5 +79,5 @@ test("publicView never includes enc/iv", async () => {
   const env = { STATE: kv(), RUNNER_KEY: KEY };
   await extraAdmin(env, { action: "add", name: "f", token: TOK }, { fetchImpl: gh({ [TOK]: "friend" }) });
   const v = publicView(await loadExtra(env));
-  assert.deepEqual(Object.keys(v.tokens[0]).sort(), ["account", "added_at", "expires", "hint", "name", "prefer"]);
+  assert.deepEqual(Object.keys(v.tokens[0]).sort(), ["account", "added_at", "expires", "hint", "name", "prefer", "scope", "use"]);
 });

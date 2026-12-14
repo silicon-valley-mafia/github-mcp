@@ -50,7 +50,8 @@ export async function loadExtra(env) {
     repo_rules: Array.isArray(d && d.repo_rules) ? parseRepoRules(d.repo_rules).rules : [],
     // 2026-12-11 (owner): the rules text as typed, so "# ..." comment lines survive a save
     repo_rules_raw: typeof (d && d.repo_rules_raw) === "string" ? d.repo_rules_raw : "",
-    internal_token: typeof (d && d.internal_token) === "string" ? parseInternalToken(d.internal_token).canonical : "" };
+    internal_token: typeof (d && d.internal_token) === "string" ? parseInternalToken(d.internal_token).canonical : "",
+    groups: d && d.groups && typeof d.groups === "object" ? d.groups : {} };
 }
 async function saveExtra(env, d) {
   d.version = (Number(d.version) || 0) + 1;
@@ -62,10 +63,47 @@ async function saveExtra(env, d) {
 const INST_RE = /^\d{1,20}$/;
 const approvedList = (t) => Object.entries((t && t.approved && typeof t.approved === "object") ? t.approved : {})
   .filter(([id, a]) => INST_RE.test(id) && a && a.account).map(([id, a]) => ({ id, account: String(a.account).toLowerCase(), at: a.at || null }));
+// 2026-12-15 (owner): token classes. use: how a connection on "default" gets the token - "full" (read + write; the
+// old behaviour, default for PATs), "read" (reads only), "off" (only connections that name it; default for Apps).
+// scope: owner or owner/repo globs the token may be used for (empty = everywhere it reaches).
+export const USES = ["full", "read", "off"];
+const SCOPE_RE = /^[A-Za-z0-9_.*-]{1,39}(\/[A-Za-z0-9_.*-]{1,100})?$/;
+export function parseScope(v) {
+  const items = (Array.isArray(v) ? v : String(v || "").split(/[\s,]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (items.length > 50) return { error: "at most 50 owner / repository patterns" };
+  const bad = items.find((x) => !SCOPE_RE.test(x));
+  if (bad) return { error: `"${bad.slice(0, 60)}": use owner, owner/repo or a * pattern (e.g. friend/*)` };
+  return { scope: [...new Set(items)] };
+}
+const useOf = (t) => (USES.includes(t && t.use) ? t.use : "full");
+// Token groups: "name = a, b, app-name:account" per line -> { name: [items] }.
+const GROUP_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const GROUP_ITEM = /^(?:[a-z0-9][a-z0-9_-]{0,31}(?::(?:\*|[a-z0-9][a-z0-9-]{0,38}))?|app:(?:\*|[a-z0-9][a-z0-9-]{0,38}))$/;
+export function parseGroups(text) {
+  const groups = {}, errors = [];
+  for (const raw of String(text || "").replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const m = /^@?([^=\s]+)\s*=\s*(.*)$/.exec(line);
+    if (!m) { errors.push(`"${line.slice(0, 60)}": write name = token, token`); continue; }
+    const n = m[1].toLowerCase();
+    if (!GROUP_NAME.test(n)) { errors.push(`group name "${n.slice(0, 40)}": a-z 0-9 _ -`); continue; }
+    if (groups[n]) { errors.push(`group "${n}" twice`); continue; }
+    const items = [...new Set(m[2].split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
+    const bad = items.find((x) => !GROUP_ITEM.test(x));
+    if (bad) { errors.push(`group "${n}": "${bad.slice(0, 40)}" is not a token name (name, name:account or app:account)`); continue; }
+    if (!items.length || items.length > 30) { errors.push(`group "${n}": 1-30 tokens`); continue; }
+    groups[n] = items;
+  }
+  if (Object.keys(groups).length > 30) errors.push("at most 30 groups");
+  return { groups, errors };
+}
+const groupsText = (g) => Object.entries(g || {}).map(([n, l]) => `${n} = ${l.join(", ")}`).join("\n");
 // What the admin page sees: never the token.
 export function publicView(d) {
-  return { prefer_default: d.prefer_default, max: EXTRA_MAX,
+  return { prefer_default: d.prefer_default, max: EXTRA_MAX, groups: d.groups || {}, groups_text: groupsText(d.groups),
     tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
+      use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [],
       expires: t.expires || null, added_at: t.added_at || null,
       ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0,
         approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}) } : {}) })),
@@ -112,8 +150,12 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!primaryLogin && env.MCP_GH_PAT) { try { primaryLogin = (await checkWithGitHub(env.MCP_GH_PAT, fetchImpl)).account || null; } catch {} }
     if (primaryLogin && c.account && c.account.toLowerCase() === String(primaryLogin).toLowerCase())
       return { status: 400, error: `this token belongs to ${c.account}, the main account: it reaches nothing new` };
+    const u = b.use === undefined ? "full" : b.use;
+    if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
+    const sc = parseScope(b.scope);
+    if (sc.error) return { status: 400, error: sc.error };
     const s = await sealToken(env.RUNNER_KEY, token);
-    d.tokens.push({ name, ...s, hint: `${token.slice(0, 4)}…${token.slice(-4)}`, prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString() });
+    d.tokens.push({ name, ...s, hint: `${token.slice(0, 4)}…${token.slice(-4)}`, prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString(), use: u, scope: sc.scope });
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
   }
@@ -131,10 +173,14 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!k) return { status: 400, error: "private key: paste the whole .pem file (-----BEGIN RSA PRIVATE KEY----- ... END ...)" };
     const p = pref(b.prefer);
     if (!p) return { status: 400, error: "prefer: default, mine or this" };
+    const u = b.use === undefined ? "off" : b.use; // Apps: only connections that name them, unless chosen otherwise
+    if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
+    const sc = parseScope(b.scope);
+    if (sc.error) return { status: 400, error: sc.error };
     const c = await checkApp(appId, k.pem, fetchImpl);
     if (c.error) return { status: 400, error: c.error };
     const s = await sealToken(env.RUNNER_KEY, k.pem);
-    d.tokens.push({ name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
+    d.tokens.push({ use: u, scope: sc.scope, name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
       app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {} });
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.slug ? `${c.slug}[bot]` : null, expires: "never", installs: c.installs, installations: c.installations }, ...publicView(d) };
@@ -146,7 +192,9 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens and Apps together` };
     const p = pref(b.prefer);
     if (!p) return { status: 400, error: "prefer: default, mine or this" };
-    return manifestStart(env, { ...b, name, prefer: p }, { origin, now: () => now().getTime() });
+    const u = b.use === undefined ? "off" : b.use;
+    if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
+    return manifestStart(env, { ...b, name, prefer: p, use: u }, { origin, now: () => now().getTime() });
   }
   // ... back from GitHub: swap the one-time code for the App's ID + key, store it like add_app (no installation approved).
   if (action === "from_manifest") {
@@ -163,7 +211,8 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const s = await sealToken(env.RUNNER_KEY, k.pem);
     const slug = c.slug || cv.slug;
     d.tokens.push({ name: tname, kind: "app", app_id: cv.id, ...s, hint: `App ${slug || cv.id}`, prefer: st.prefer || "default", account: slug ? `${slug}[bot]` : null,
-      app_owner: c.owner || cv.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {}, made_here: true });
+      app_owner: c.owner || cv.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {}, made_here: true,
+      use: USES.includes(st.use) ? st.use : "off", scope: [] });
     await saveExtra(env, d);
     return { ok: true, added: { name: tname, account: slug ? `${slug}[bot]` : null, app_id: cv.id, slug, install_url: slug ? `https://github.com/apps/${slug}/installations/new` : null,
       installs: c.installs, installations: c.installations }, ...publicView(d) };
@@ -189,6 +238,26 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     t.approved[id] = { account: inst.account, at: now().toISOString() };
     await saveExtra(env, d);
     return { ok: true, approved: { name, id, account: inst.account }, ...publicView(d) };
+  }
+  // 2026-12-15: a token's class (use) and scope.
+  if (action === "class") {
+    const t = d.tokens.find((x) => x.name === name);
+    if (!t) return { status: 404, error: `no token named "${name}"` };
+    const u = String((b && b.use) || "");
+    if (!USES.includes(u)) return { status: 400, error: "class: full (every default connection, read + write), read (every default connection, reads only) or off (only connections that name it)" };
+    const sc = parseScope(b.scope);
+    if (sc.error) return { status: 400, error: sc.error };
+    t.use = u; t.scope = sc.scope;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
+  }
+  if (action === "groups") {
+    if (typeof b.groups === "string" && b.groups.length > 10000) return { status: 400, error: "the groups text is longer than 10,000 characters" };
+    const g = parseGroups(b.groups);
+    if (g.errors.length) return { status: 400, error: g.errors.join("; ") };
+    d.groups = g.groups;
+    await saveExtra(env, d);
+    return { ok: true, ...publicView(d) };
   }
   if (action === "remove") {
     const n = d.tokens.length;
@@ -235,7 +304,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
-  return { status: 400, error: "action: add, add_app, manifest_start, from_manifest, approve_install, revoke_install, remove, prefer, default, rules or internal" };
+  return { status: 400, error: "action: add, add_app, manifest_start, from_manifest, approve_install, revoke_install, class, groups, remove, prefer, default, rules or internal" };
 }
 
 // POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
@@ -279,12 +348,13 @@ export async function runnerTokens(env) {
   const errors = [];
   for (const t of d.tokens) {
     try {
+      const cls = { use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [] };
       if (t.kind === "app") tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
-        approved: approvedList(t).map(({ id, account }) => ({ id, account })) });
-      else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default" });
+        approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls });
+      else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default", ...cls });
     }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
-  return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token,
+  return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token, groups: d.groups || {},
     ...(errors.length ? { errors } : {}) };
 }

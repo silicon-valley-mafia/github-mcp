@@ -60,3 +60,32 @@ test("page: field, preset notes, risk-ladder + connector presets in the state", 
   assert.doesNotThrow(() => new Function(js));
   for (const s of ['"GitHub tokens it may use"', 't("token_access"', "data-pnote", "presets.notes", 'token_access:g("token_access")']) assert.ok(js.includes(s), s);
 });
+
+// 2026-12-15 (owner): token classes on the admin page: class + "only for" per token, token groups, suggestions.
+test("admin page: token class / only-for / groups save through /admin/api/tokens; logged; suggested in pickers", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  env.STATE.m.set("extra_tokens", JSON.stringify({ version: 3, prefer_default: "mine", tokens: [
+    { name: "de-zone", enc: "E", iv: "I", hint: "h", prefer: "default", account: "de-zone" },
+    { name: "full-app", kind: "app", app_id: "9", enc: "E", iv: "I", prefer: "default", account: "full[bot]", approved: { "5": { account: "Di-Kun" } } }] }));
+  let { r, d } = await call(env, "/admin/api/tokens", { cookie, body: { action: "class", name: "de-zone", use: "read", scope: "de-zone friend/proj" } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(d.tokens.find((t) => t.name === "de-zone").scope, ["de-zone", "friend/proj"]);
+  ({ r, d } = await call(env, "/admin/api/tokens", { cookie, body: { action: "groups", groups: "friends = de-zone, full-app:di-kun" } }));
+  assert.equal(r.status, 200);
+  assert.equal(d.groups_text, "friends = de-zone, full-app:di-kun");
+  ({ r, d } = await call(env, "/admin/api/tokens", { cookie, body: { action: "groups", groups: "nonsense" } }));
+  assert.equal(r.status, 400);
+  const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+  assert.ok(st.log.some((e) => /"de-zone" class read, only for de-zone friend\/proj/.test(e.what)), "class change logged");
+  assert.ok(st.log.some((e) => /token groups: friends = de-zone, full-app:di-kun/.test(e.what)), "groups logged");
+  const sug = (await call(env, "/admin/api/suggest", { method: "GET", cookie })).d;
+  for (const n of ["de-zone", "full-app", "@friends", "full-app:di-kun"]) assert.ok(sug.tokens.includes(n), n);
+  // a connection may name the group and the installation
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
+  assert.match(html, /id="xgroups"/);
+  assert.match(html, /only listed/);
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(js));
+  assert.match(js, /action:"class"/);
+});

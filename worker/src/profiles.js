@@ -318,7 +318,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
 const TA_MAIN = new Set(["main", "mine", "me", "pat", "user", "primary"]);
 const TA_RESERVE = new Set(["reserve", "app", "bot"]);
 // #187: an extra token name, or the connect App: app:<account> / app:* (every approved installation).
-const TOKEN_NAME_RE = /^(?:[a-z0-9][a-z0-9_-]{0,31}|app:(?:\*|[a-z0-9][a-z0-9-]{0,38}))$/;
+// 2026-12-15: also <extra App name>:<account> (one installation) and @group (admin page -> token groups).
+const TOKEN_NAME_RE = /^(?:[a-z0-9][a-z0-9_-]{0,31}(?::(?:\*|[a-z0-9][a-z0-9-]{0,38}))?|app:(?:\*|[a-z0-9][a-z0-9-]{0,38})|@[a-z0-9][a-z0-9_-]{0,31})$/;
 export function parseTokenAccess(v) {
   if (v === null || v === undefined || v === "" || v === true) return "default";
   const items = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
@@ -393,6 +394,12 @@ export function extraTokensHeader(profile) {
   if (e === "all") return "*";
   if (e === "none") return "-";
   return profile.tier === "read-only" ? "-" : "*";
+}
+
+// 2026-12-15: header x-mcp-read-only for the runner ("1" for a read-only connection): extra tokens only read and extra
+// Apps mint read-only tokens there.
+export function readOnlyHeader(profile) {
+  return profile && profile.tier === "read-only" ? "1" : "";
 }
 
 // TODO 376b: header x-mcp-deny-paths for the runner (runner/deny-paths.mjs parses it): encodeURIComponent of the JSON
