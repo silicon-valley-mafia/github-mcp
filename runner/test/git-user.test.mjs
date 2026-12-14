@@ -64,11 +64,12 @@ test("review baOC02: git_run refuses reading through a symlink to outside the wo
   G(dir, "init", seed);
   fs.writeFileSync(path.join(seed, "a.txt"), "one\n");
   fs.symlinkSync("/proc/self/environ", path.join(seed, "env"));
+  fs.symlinkSync("/proc/self/environ", path.join(seed, "-env"));
   G(seed, "add", "-A"); G(seed, "commit", "-m", "first"); G(seed, "push", bare, "main");
   const g = makeGitSessions({ token: "t0k3n-0000000", runAs: null, env: { ALLOWED_OWNERS: "me", PATH: process.env.PATH, GIT_ALLOW_PROTOCOL_TEST: "file" },
     root: path.join(dir, "sessions"), remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
   const { session_id } = await g.tools.git_session_open({ owner: "me", repo: "r" });
-  for (const args of [["commit", "--allow-empty", "-F", "env"], ["commit", "--allow-empty", "-Fenv"], ["commit", "--allow-empty", "-aFenv"], ["checkout", "--pathspec-from-file=env"],
+  for (const args of [["commit", "--allow-empty", "-F", "env"], ["commit", "--allow-empty", "-Fenv"], ["commit", "--allow-empty", "-aFenv"], ["commit", "--allow-empty", "-F-env"], ["commit", "--allow-empty", "-F", "-env"], ["checkout", "--pathspec-from-file=env"],
     ["apply", "env"], ["grep", "-f", "env", "x"], ["blame", "--contents", "env", "a.txt"]]) {
     await assert.rejects(g.tools.git_run({ session_id, args }), /symlink to something outside the work tree/, args.join(" "));
   }

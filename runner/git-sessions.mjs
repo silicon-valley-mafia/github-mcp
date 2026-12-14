@@ -587,7 +587,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         // --contents), e.g. /proc/self/environ with the session token. Checked for the plain value, the value after
         // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
         for (const c of new Set([x, v, ...shortValues(x)])) {
-          if (c && !c.startsWith("-") && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
+          // round 6: no "-" exception - a file name may start with "-" (-F-env reads the file "-env")
+          if (c && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
         }
       }
       const r = await git(s, a.args);
