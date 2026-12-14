@@ -503,6 +503,10 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
   warning. Narrowing saves without a question.
 - **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page.
+- **Per-connection chips**: the patterns of each connection's setting show as chips (x removes one); add one with
+  "never (-)" / "only (+)" + a pattern (suggestions: every `perm:` name, `kind:R/O/U/E/A`, `delete-*`, `graphql-*`).
+  Next to it, a live count: how many of the commands the setting allows, by risk. Save still asks before widening.
+- Each page loads only its own data (Apps page: tokens + approvals; Backups page: backups ...); **All** loads all.
 - **Check installations + missing permissions**: lists the chosen App's approved installations and, for each, the
   permissions the App commands use that it does not have (fix: App settings -> Permissions; the installation owner
   then accepts the new permissions).

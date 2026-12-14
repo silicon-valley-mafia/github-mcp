@@ -15,13 +15,30 @@ import { FULL_APP_ROWS, FULL_APP_PERMISSIONS, FULL_APP_SOURCE } from "./full-app
 
 export const FULL_APP_TOOL_NAME = "full_app";
 export const RISK_TEXT = { 1: "harmless read", 2: "sensitive read", 3: "normal write", 4: "destructive / security write", 5: "critical / account-wide" };
-export const KIND_TEXT = { R: "repository", O: "organization", U: "user account", E: "enterprise" };
+export const KIND_TEXT = { R: "repository", O: "organization", U: "user account", E: "enterprise", A: "the App itself (signed with its key)" };
 export const FULL_APP_CFG_KEY = "full_app_cfg";
 
+// Second pass (gaAA01 #14): App-level endpoints, signed with the App's own key (JWT), not an installation token.
+// Not in GitHub's permission list (no permission needed), so listed here. kind "A" = the App itself.
+// [command, method, path, risk, effect, docs category, docs subcategory]
+export const APP_JWT_ROWS = [
+  ["get-the-authenticated-app", "GET", "/app", 1, "r", "apps", "apps"],
+  ["list-installations-for-the-authenticated-app", "GET", "/app/installations", 1, "r", "apps", "apps"],
+  ["get-an-installation-for-the-authenticated-app", "GET", "/app/installations/{installation_id}", 1, "r", "apps", "apps"],
+  ["list-installation-requests-for-the-authenticated-app", "GET", "/app/installation-requests", 2, "r", "apps", "apps"],
+  ["suspend-an-app-installation", "PUT", "/app/installations/{installation_id}/suspended", 5, "d", "apps", "apps"],
+  ["unsuspend-an-app-installation", "DELETE", "/app/installations/{installation_id}/suspended", 4, "w", "apps", "apps"],
+  ["delete-an-installation-for-the-authenticated-app", "DELETE", "/app/installations/{installation_id}", 5, "d", "apps", "apps"],
+  ["get-a-webhook-configuration-for-an-app", "GET", "/app/hook/config", 2, "r", "apps", "webhooks"],
+  ["update-a-webhook-configuration-for-an-app", "PATCH", "/app/hook/config", 4, "w", "apps", "webhooks"],
+  ["list-deliveries-for-an-app-webhook", "GET", "/app/hook/deliveries", 2, "r", "apps", "webhooks"],
+];
 let byName = null;
 export function catalog() {
   if (byName) return byName;
   byName = new Map();
+  for (const r of APP_JWT_ROWS) byName.set(r[0], { name: r[0], method: r[1], path: r[2], risk: r[3], effect: r[4] === "r" ? "read" : r[4] === "d" ? "destructive" : "write",
+    installation: false, jwt: true, perms: [], kinds: "A", category: r[5], sub: r[6], params: [...r[2].matchAll(/\{([^}]+)\}/g)].map((m) => m[1]) });
   for (const r of FULL_APP_ROWS) {
     const perms = r[6].split("|").map((x) => { const i = x.lastIndexOf(":"); return { perm: x.slice(0, i), access: x.slice(i + 1) }; });
     byName.set(r[0], { name: r[0], method: r[1], path: r[2], risk: r[3], effect: r[4] === "r" ? "read" : r[4] === "d" ? "destructive" : "write",
@@ -37,7 +54,7 @@ export const docsUrl = (c) => `https://docs.github.com/en/rest/${c.category}/${c
 export { FULL_APP_SOURCE };
 
 // ---------- policy ----------
-const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUE]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
+const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUEA]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
 // input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
 // "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow). The word "tokens"
 // lets the connection see credentials in replies (show_tokens; baOC02 review: never the caller's own choice).
@@ -132,6 +149,23 @@ export function allCatalogPermissions(base = {}) {
   }
   return out;
 }
+// Second pass (gaAA01 #22): risk by arguments. A command whose body touches ONLY the listed harmless fields runs at
+// the lower risk (e.g. editing a repository's description is not a risk-5 "rename / make public / archive").
+const ARG_RISK = {
+  "update-a-repository": { risk: 3, effect: "write", safe: ["description", "homepage", "has_issues", "has_projects", "has_wiki", "has_discussions",
+    "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge", "allow_auto_merge", "delete_branch_on_merge", "allow_update_branch",
+    "use_squash_pr_title_as_default", "squash_merge_commit_title", "squash_merge_commit_message", "merge_commit_title", "merge_commit_message",
+    "web_commit_signoff_required", "is_template", "allow_forking"] },
+};
+export function effectiveCommand(c, args = {}) {
+  const rule = c && ARG_RISK[c.name];
+  if (!rule) return c;
+  const req = toRequest(c, args);
+  const b = req.error ? null : req.body;
+  if (!b || typeof b !== "object" || Array.isArray(b) || !Object.keys(b).length) return c;
+  if (!Object.keys(b).every((k) => rule.safe.includes(k))) return c;
+  return { ...c, risk: Math.min(c.risk, rule.risk), effect: rule.effect, risk_note: `risk ${rule.risk}: only ${Object.keys(b).join(", ")} changed` };
+}
 // null = allowed, else the reason (names the setting to change).
 export function policyProblem(policy, c) {
   if (!policy || policy === "off") return `full_app is off for this connection (admin page -> App commands -> per connection)`;
@@ -225,14 +259,15 @@ export function findCommands(args = {}, policy = null) {
 }
 export function row(c, policy = null) {
   const r = { command: c.name, method: c.method, path: c.path, risk: c.risk, effect: c.effect, permissions: c.perms.map((p) => `${p.perm}:${p.access}`) };
-  if (!c.installation) r.needs = "user token (not available yet)";
+  if (c.jwt) r.signed_with = "the App's key";
+  else if (!c.installation) r.needs = "user token (not available yet)";
   if (policy !== null) { const why = policyProblem(policy, c); if (why) r.allowed = false; }
   return r;
 }
 export function schemaOf(c) {
   return { command: c.name, method: c.method, path: c.path, path_params: c.params, risk: c.risk, risk_text: RISK_TEXT[c.risk], effect: c.effect,
     permissions: c.perms.map((p) => `${p.perm}:${p.access}`), kinds: c.kinds.split("").map((k) => KIND_TEXT[k]),
-    works_with_installation_token: c.installation, docs: docsUrl(c),
+    works_with_installation_token: c.installation, ...(c.jwt ? { signed_with: "the App's key (JWT); no account needed" } : {}), docs: docsUrl(c),
     how: `full_app {command: "${c.name}", params: {${c.params.map((p) => `${p}: ...`).join(", ")}}${c.method === "GET" ? "" : ", body: {...}"}} - other params go to the ${c.method === "GET" || c.method === "HEAD" ? "query string" : c.method === "DELETE" ? "JSON body if any (none: query string; query: {...} forces the query string)" : "JSON body (query: {...} for the query string)"}` };
 }
 

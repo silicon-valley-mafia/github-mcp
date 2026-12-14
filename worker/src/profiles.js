@@ -3,7 +3,7 @@
 // itself. A profile can only NARROW what the server's GitHub token allows; it never widens it.
 // Pure functions + a tiny KV store wrapper, so the Worker and the tests share the same logic.
 import { parseResearchId, searchScopes } from "./research-ids.js";
-import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem, graphqlCommand as fullAppGraphql } from "./full-app.js";
+import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem, graphqlCommand as fullAppGraphql, effectiveCommand as fullAppEffective } from "./full-app.js";
 
 export const TIERS = ["read-only", "read-write", "full"];
 export const DEFAULT_TIER = "read-only";
@@ -175,7 +175,7 @@ export function effectOf(tool, args = {}) {
     if (act === "graphql") return typeof args.graphql === "string" && !graphqlIsWrite(args.graphql) ? "read" : "write";
     if (act !== "run") return "read";
     const c = fullAppCatalog().get(String(args.command || ""));
-    return c ? c.effect : "write";
+    return c ? fullAppEffective(c, args).effect : "write";
   }
   if (tool === "github_api") {
     const c = parseApiCall(args);
@@ -780,7 +780,8 @@ function checkFullApp(p, args, now, opts) {
     return gv.ok ? { ...gv, effect: gc.effect, command: gc.name } : gv;
   }
   if (act !== "run") return { ok: true, effect: "read", workflows: false };
-  const c = fullAppCatalog().get(String(args.command || ""));
+  const c0 = fullAppCatalog().get(String(args.command || ""));
+  const c = c0 ? fullAppEffective(c0, args) : null;
   if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);
   const why = fullAppPolicyProblem(p.full_app, c);
   if (why) return no("full_app_policy", why + ". Nothing was read or changed.");

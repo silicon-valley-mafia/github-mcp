@@ -344,6 +344,14 @@ try {
   }
   await page.goto(base + "/admin/commands");
   step("App commands page fills after load (switch + finder)", await until(async () => (await page.locator("#faapp option").count()) >= 1));
+  // chips + live count (second pass): type a policy, a deny chip appears and the count follows
+  const fp = page.locator("#fapol tr[data-fc] [data-fp]").first();
+  await fp.fill("3 -delete-*");
+  await fp.dispatchEvent("input");
+  step("App commands: chips + live count", await until(async () => (await page.locator("#fapol [data-fx='-delete-*']").count()) === 1 && / of \d+ commands allowed/.test(await page.locator("#fapol [data-fcnt]").first().innerText())),
+    await page.locator("#fapol [data-fcnt]").first().innerText());
+  await page.locator("#fapol [data-fx='-delete-*']").first().click();
+  step("App commands: x removes the chip from the text", await until(async () => (await fp.inputValue()) === "3"));
 
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design

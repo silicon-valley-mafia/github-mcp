@@ -98,7 +98,7 @@ test("workflow files, .git and server code are refused for writes (like github_a
 
 test("bad values: traversal in a path param, missing param, unknown command, user-token-only command", async () => {
   const { run, g } = mk();
-  const userOnly = [...catalog().values()].find((c) => !c.installation);
+  const userOnly = [...catalog().values()].find((c) => !c.installation && !c.jwt);
   await as(hdr(ALL), async () => {
     await assert.rejects(run({ command: "get-a-repository", params: { owner: "..", repo: "x" } }), /not a valid value/);
     await assert.rejects(run({ command: "get-a-repository", params: { owner: "a" } }), /needs params.repo/);
@@ -111,7 +111,7 @@ test("bad values: traversal in a path param, missing param, unknown command, use
 test("account: from owner / org, else argument, else the only installation; unknown account refused", async () => {
   const { run, g } = mk();
   await as(hdr(ALL), async () => {
-    await assert.rejects(run({ command: "get-the-authenticated-app" }), /say which account|user access token|unknown command/);
+    await assert.rejects(run({ command: "render-a-markdown-document", body: { text: "x" } }), /say which account/);
     await assert.rejects(run({ command: "get-a-repository", params: { owner: "stranger", repo: "x" } }), /no approved installation on "stranger"/);
     const r = await run({ command: "get-a-repository", params: { owner: "me", repo: "x" } });
     assert.equal(r.account, "me");
@@ -273,4 +273,43 @@ test("batch 2: graphql action with the App token - query risk 2, mutation risk 4
     await assert.rejects(run({ action: "graphql", graphql: "mutation { x }", account: "me" }), /read-only/);
   });
   assert.equal(sent.length, 3);
+});
+
+test("App-level commands (kind A): signed with the App key, refused for repo-limited connections, secrets hidden", async () => {
+  const calls = [];
+  const tok = { ...fakeTokens(), async fullAppJwtFetch({ name, method, path, body }) {
+    calls.push({ name, method, path, body });
+    if (path === "/app/hook/config") return { response: J(200, { url: "https://h", secret: "whsec", content_type: "json" }) };
+    return { response: J(path.endsWith("/suspended") ? 204 : 200, path.endsWith("/suspended") ? undefined : [{ id: 1, account: { login: "me" } }]) };
+  } };
+  const run = makeFullAppTool({ appTokens: tok, fetchImpl: async () => J(500, {}), env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    const l = await run({ command: "list-installations-for-the-authenticated-app" });
+    assert.equal(l.signed_with, "the App's key"); assert.equal(l.data[0].id, 1);
+    const h = await run({ command: "get-a-webhook-configuration-for-an-app" });
+    assert.notEqual(h.data.secret, "whsec");
+    const s = await run({ command: "suspend-an-app-installation", params: { installation_id: 7 } });
+    assert.equal(s.status, 204);
+    assert.deepEqual(calls.map((c) => c.method + " " + c.path), ["GET /app/installations", "GET /app/hook/config", "PUT /app/installations/7/suspended"]);
+  });
+  await as(hdr({ max_risk: 4, allow: [], deny: [] }), async () => {
+    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 7 } }), /risk 5/);
+  });
+  await as(hdr(ALL, true), async () => {
+    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 7 } }), /read-only/);
+  });
+  await as({ "x-mcp-full-app": fullAppHeader({ on: true, app: "full" }, ALL, false, ["me"]) }, async () => {
+    await assert.rejects(run({ command: "list-installations-for-the-authenticated-app" }), /limited to listed repositories/);
+  });
+  assert.equal(calls.length, 3);
+});
+
+test("risk by arguments on the runner: a description edit runs at risk 3, a rename does not", async () => {
+  const { run, g } = mk();
+  await as(hdr({ max_risk: 3, allow: [], deny: [] }), async () => {
+    const r = await run({ command: "update-a-repository", params: { owner: "friend", repo: "proj" }, body: { description: "new" } });
+    assert.equal(r.risk, 3);
+    await assert.rejects(run({ command: "update-a-repository", params: { owner: "friend", repo: "proj" }, body: { name: "x" } }), /risk 5/);
+  });
+  assert.equal(g.calls.length, 1);
 });

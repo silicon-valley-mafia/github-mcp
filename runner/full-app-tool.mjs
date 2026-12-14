@@ -7,7 +7,7 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand } from "../worker/src/full-app.js";
+import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite } from "../worker/src/profiles.js";
 import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -144,6 +144,25 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const out = showTokens ? data : hideCreds(hideTokens(data, hidden), hidden);
     return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status: r.status, data: out, ...(hidden.n ? { note: `${hidden.n} token value(s) hidden` } : {}) };
   }
+  // App-level commands (kind A, gaAA01 #14): signed with the App's key. Never for repo-limited connections.
+  async function appLevel(ctx, c, args) {
+    if (ctx.owners) fail(`"${c.name}" is about the App itself, and this connection is limited to listed repositories`);
+    const req = toRequest(c, args);
+    if (req.error) fail(req.error);
+    if (req.query && Object.values(req.query).some((v) => !["string", "number", "boolean"].includes(typeof v))) fail("query values must be strings, numbers or booleans");
+    const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
+    if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, signed_with: "the App's key", request: { method: req.method, path: req.path + qs, ...(req.body !== undefined ? { body: req.body } : {}) } }; }
+    if (!appTokens || !appTokens.fullAppJwtFetch) fail("no App keys on this runner");
+    const o = await appTokens.fullAppJwtFetch({ name: ctx.app, method: req.method, path: req.path + qs, body: req.body });
+    if (o.problem) fail(o.problem);
+    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: "(App)", at: new Date().toISOString() };
+    const text = (await o.response.text()).slice(0, MAX_TEXT);
+    let data = text; try { data = text ? JSON.parse(text) : null; } catch {}
+    if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    const hidden = { n: 0 };
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    return { command: c.name, risk: c.risk, app: ctx.app, signed_with: "the App's key", status: o.response.status, data: showTokens ? data : hideCreds(hideTokens(data, hidden), hidden), ...(hidden.n ? { note: `${hidden.n} credential value(s) hidden` } : {}) };
+  }
   async function full_app(args = {}) {
     stats.calls++;
     const ctx = context();
@@ -170,11 +189,13 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     if (action === "graphql") return graphql(ctx, args);
     if (action !== "run") fail("action must be run, find, schema, permissions, accounts or graphql"); // baOC02 round 2
-    const c = catalog().get(String(args.command || ""));
-    if (!c) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
+    const c0 = catalog().get(String(args.command || ""));
+    if (!c0) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
+    const c = effectiveCommand(c0, args); // risk by arguments (same function as the Worker)
     const why = policyProblem(ctx.policy, c);
     if (why) fail(why);
     if (ctx.readOnly && c.effect !== "read") fail(`"${c.name}" is a ${c.effect} command and this connection is read-only`);
+    if (c.jwt) return appLevel(ctx, c, args);
     if (!c.installation) fail(`"${c.name}" works only with a user access token (GitHub does not accept an installation token for it); not available yet`);
     const req = toRequest(c, args);
     if (req.error) fail(req.error);

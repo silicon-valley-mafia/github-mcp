@@ -111,6 +111,12 @@ then run.
   token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
   read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
   GraphQL call can't be tied to one repository), read-only connections may only query.
+- **App-level commands** (kind `A`, 10 commands): the App itself, signed with its key - get the App, list / get
+  installations and installation requests, suspend (risk 5) / unsuspend (risk 4) / delete (risk 5) an installation,
+  webhook configuration and deliveries. No account needed; refused for repo-limited connections; `kind:A` patterns
+  select them.
+- **Risk by arguments**: `update-a-repository` that changes only harmless fields (description, homepage, feature
+  switches, merge options, template / forking flags) is risk 3; renaming, visibility or archiving stays risk 5.
 - **Missing permissions**: `{action: "accounts"}` lists, per approved installation, the catalog permissions it does
   not have; a dry run shows `permissions_needed` and `installation_lacks`; when GitHub answers 403 / 404 the error
   names the permission the installation lacks.

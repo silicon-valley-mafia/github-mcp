@@ -477,6 +477,16 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       if (!r || r.kind !== "app") return null;
       return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id, permissions: x.perms ? { ...x.perms } : null }));
     },
+    // full_app App-level commands (/app/...): signed with the App's own key. Only /app paths.
+    async fullAppJwtFetch({ name, method = "GET", path = "/app", body } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
+      if (!/^\/app(\/|$)/.test(String(path))) return { problem: "App-key calls are limited to /app paths" };
+      const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { response: await fetchImpl(API + path, init) };
+    },
     async fullAppToken({ name, account = null, read = false } = {}) {
       const r = list.get(name);
       if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };

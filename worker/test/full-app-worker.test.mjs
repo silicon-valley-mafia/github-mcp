@@ -296,6 +296,18 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     ({ r } = await a("/admin/api/fullapp", { body: { action: "accounts" } }));
     assert.equal(r.status, 200); assert.equal(forwarded[1].body.params.arguments.action, "accounts");
     assert.ok((await a("/admin/api/state", { method: "GET" })).d.log.some((e) => /GraphQL mutation \(risk 4\)/.test(e.what)));
+    // live count for the chips
+    ({ r, d } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "5" } }));
+    assert.equal(d.allowed, d.total);
+    const n5 = d.allowed;
+    ({ d } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "5 -delete-*" } }));
+    assert.ok(d.allowed < n5 && d.allowed > 0);
+    ({ d } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "1" } }));
+    assert.deepEqual(Object.keys(d.by_risk), ["1"]);
+    ({ d } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "off" } }));
+    assert.equal(d.allowed, 0);
+    ({ r } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "9" } }));
+    assert.equal(r.status, 400);
     // narrowing saves without a question
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "2 +perm:issues" } }));
     assert.equal(r.status, 200);
@@ -380,4 +392,45 @@ test("batch 2: full_app graphql is judged on the Worker (risk, deny, level, repo
   assert.equal(checkCall(P(), "full_app", { graphql: "{ a }" }, Date.now(), { fullApp: { on: false } }).code, "full_app_off");
   assert.equal(effectOf("full_app", { graphql: "{ a }" }), "read");
   assert.equal(effectOf("full_app", { graphql: "mutation { a }" }), "write");
+});
+
+test("risk by arguments: update-a-repository with harmless fields only is risk 3 (gaAA01 #22)", async () => {
+  const { checkCall, normalizeProfile, effectOf } = await import("../src/profiles.js");
+  const { effectiveCommand } = await import("../src/full-app.js");
+  const ONx = { fullApp: { on: true, app: "full" } };
+  const c = catalog().get("update-a-repository");
+  assert.equal(c.risk, 5);
+  const safe = { params: { owner: "me", repo: "app" }, body: { description: "new", has_wiki: false } };
+  assert.equal(effectiveCommand(c, safe).risk, 3);
+  assert.equal(effectiveCommand(c, { params: { owner: "me", repo: "app", description: "x" } }).risk, 3, "leftover params = body");
+  for (const bad of [{ private: false }, { name: "other" }, { archived: true }, { description: "x", visibility: "public" }, {}]) assert.equal(effectiveCommand(c, { params: { owner: "me", repo: "app" }, body: bad }).risk, 5, JSON.stringify(bad));
+  const P = normalizeProfile({ tier: "full", full_app: "3" });
+  assert.equal(checkCall(P, "full_app", { command: "update-a-repository", ...safe }, Date.now(), ONx).ok, true);
+  assert.equal(checkCall(P, "full_app", { command: "update-a-repository", params: { owner: "me", repo: "app" }, body: { private: false } }, Date.now(), ONx).code, "full_app_policy");
+  assert.equal(effectOf("full_app", { command: "update-a-repository", ...safe }), "write");
+  assert.equal(effectOf("full_app", { command: "update-a-repository", params: { owner: "me", repo: "app" }, body: { archived: true } }), "destructive");
+});
+
+test("App-level commands on the Worker: in the catalog as kind A, judged like other commands", async () => {
+  const { checkCall, normalizeProfile } = await import("../src/profiles.js");
+  const ONx = { fullApp: { on: true, app: "full" } };
+  const c = catalog().get("suspend-an-app-installation");
+  assert.equal(c.jwt, true); assert.equal(c.kinds, "A"); assert.equal(c.risk, 5);
+  const P = (x) => normalizeProfile({ tier: "full", full_app: "5", ...x });
+  const go = (p, cmd, params = {}) => checkCall(p, "full_app", { command: cmd, params }, Date.now(), ONx);
+  assert.equal(go(P(), "list-installations-for-the-authenticated-app").ok, true);
+  assert.equal(go(P(), "suspend-an-app-installation", { installation_id: 7 }).ok, true);
+  assert.equal(go(P({ full_app: "4" }), "suspend-an-app-installation", { installation_id: 7 }).code, "full_app_policy");
+  assert.equal(go(P({ full_app: "5 -kind:A" }), "list-installations-for-the-authenticated-app").code, "full_app_policy");
+  assert.equal(go(P({ repos: ["me/app"] }), "list-installations-for-the-authenticated-app").code, "repo_not_allowed");
+  assert.equal(go(P({ tier: "read-only" }), "unsuspend-an-app-installation", { installation_id: 7 }).code, "tier_too_low");
+  assert.equal(findCommands({ kind: "A" }).total, 10);
+});
+
+test("admin pages load only their own data (gaAA01 #18); /admin/all loads everything", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
+  assert.match(src, /const onPage=\(\.\.\.v\)=>VIEW==="all"\|\|v\.indexOf\(VIEW\)>=0;/);
+  for (const [fn, pages] of [["xLoad", '"tokens","apps"'], ["cLoad", '"apps"'], ["bLoad", '"maintenance"'], ["faLoad", '"overview","commands"']])
+    assert.ok(src.includes(`async function ${fn}(){if(!onPage(${pages}))return;`), fn);
 });
