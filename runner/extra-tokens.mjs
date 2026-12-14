@@ -165,6 +165,11 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
         }
       } catch (e) { problems.push(String((e && e.message) || e).slice(0, 100)); }
     }
+    // baOC02 review (PR #406): approvals may have changed while this ran - keep only what is approved NOW.
+    const nowOk = r.approved || new Set();
+    for (const [id, x] of insts) if (!nowOk.has(`${id}:${x.login}`)) { insts.delete(id); x.token = null; }
+    for (const [k, e] of repos) if (!insts.has(e.inst)) repos.delete(k);
+    for (const row of seen) row.approved = nowOk.has(`${row.id}:${row.account}`);
     r.insts = insts; r.repos = repos; r.reposAt = now(); r.seen = seen.slice(0, 200);
     r.expiry = "never";
     const waiting = seen.filter((x) => !x.approved).length;
@@ -173,17 +178,18 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     r.enabled = true; r.reason = problems.length ? problems.join("; ").slice(0, 200) : null;
   }
   // The installation token for owner/repo (async: may mint), or null.
+  const stillApproved = (r, x) => !!x && !!r.approved && r.approved.has(`${x.id}:${x.login}`);
   async function appTokenFor(r, k) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
-    if (!x) return null;
+    if (!x || !stillApproved(r, x)) return null;
     try { return await mintInst(r, x); } catch (err) { r.reason = String((err && err.message) || err).slice(0, 160); return null; }
   }
   // Same, synchronous, from the warm cache (useNamed): null when no token with at least 1 minute left.
   function appTokenNow(r, k) {
     const e = r.repos.get(k);
     const x = e && r.insts.get(e.inst);
-    return x && x.token && x.expiresAt - now() > 60000 ? x.token : null;
+    return x && stillApproved(r, x) && x.token && x.expiresAt - now() > 60000 ? x.token : null;
   }
   async function discover(r) {
     if (r.checking) return r.checking;
@@ -332,6 +338,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
             reread = true;
           }
         }
+        if (reread && rr.checking) await rr.checking.catch(() => {}); // an in-flight discovery used the old approvals
         if ((!rr.login && rr.enabled) || reread) await discover(rr); else rr.prefer = normPref(x.prefer);
       }
       workerVersion = d ? d.version : null;

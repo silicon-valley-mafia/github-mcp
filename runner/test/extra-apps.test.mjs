@@ -152,3 +152,33 @@ test("extra App: an approval for an id that now belongs to another account is no
   await x.init();
   assert.equal(await x.resolve({ owner: "newowner", repo: "r" }), null);
 });
+
+// baOC02 review (PR #406): a revoke that arrives while a discovery is running must not leave the token usable.
+test("extra App: revoke during a running discovery - nothing of the revoked installation survives", async () => {
+  let ok = [{ id: "41", account: "friend" }];
+  let gate = null;
+  const f = fake({ installs: [{ id: 41, account: { login: "friend" }, permissions: { contents: "write" } }], reach: { 41: ["friend/r"] }, approved: () => ok });
+  const slow = async (url, init) => {
+    if (gate && String(url).includes("/installation/repositories")) { const g = gate; gate = null; await g; }
+    return f.fetchImpl(url, init);
+  };
+  let clock = 1_000_000;
+  const x = makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: slow, local: true, jwt: (id) => "JWT:" + id, mask: null, now: () => clock });
+  await x.init();
+  assert.ok((await x.resolve({ owner: "friend", repo: "r" })).token);
+  // a periodic discovery (TTL passed) starts with the old approvals and stalls while listing repositories ...
+  let release;
+  gate = new Promise((res) => { release = res; });
+  clock += 61_000;
+  const stalled = x.refresh();
+  await new Promise((r) => setTimeout(r, 10));
+  // ... the owner revokes; the next pull applies it while the stalled discovery is still running
+  ok = [];
+  const pull = x.refresh();
+  setTimeout(() => release(), 20);
+  await pull;
+  await stalled;
+  assert.equal(await x.resolve({ owner: "friend", repo: "r" }), null);
+  assert.equal(x.useNamed({ name: "fapp", owner: "friend", repo: "r" }).token, undefined);
+  assert.deepEqual(x.owners(), []);
+});
