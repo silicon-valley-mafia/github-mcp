@@ -124,9 +124,12 @@ USAGE_DIR in OWNER-SETUP). Counts only: no arguments, paths, branches or tokens.
    day, an empty "to" = up to today). One period is at most 400 days (the page says when it was shortened). Periods
    over 92 days are charted per week (Monday, UTC). Runner 0.58.0 / Worker 0.34.2; an older runner still answers
    up to 31 days.
-2. Press **Load usage**. Nothing loads by itself: each day not read in the last 10 minutes (today: 1 minute) costs
-   the runner one GitHub request on the audit-log token.
-3. **Download CSV (per tool)** saves the per-tool table of what is shown.
+2. Press **Load usage**. Opening the page loads the last 7 days once; after that nothing loads by itself. Each day not
+   read in the last 10 minutes (today: 1 minute) costs the runner one GitHub request on the audit-log token; the runner
+   keeps every day of the longest period (400 days) in memory, so a long period is read once per 10 minutes.
+   "loaded at" shows when.
+3. **Download CSV (per tool)** saves the per-tool table; **Download all (JSON)** saves everything on the page as loaded.
+4. Runner asleep? **Wake runner and load** starts one (Actions minutes, only on a press) and loads when it is up.
 
 **Test calls** (runner 0.54.1 / Worker 0.28.1): the e2e test workflows send the header `x-mcp-test: 1` and make
 deliberate failing calls (a missing workflow, a wrong delete confirmation, ...). Their audit lines get `test:1` and the
@@ -138,14 +141,15 @@ What you see (a dashboard since 2026-12-09; before that it was text bars and lon
 
 | part | meaning |
 |------|---------|
-| coloured sentence at the top | the period in plain words: how many calls, how many failed, the most common failure ("not found" is usually harmless), how fast half the calls were, and a **Watch out** if a token got below 20% of its hourly GitHub calls. Green = under 5% failed, yellow = 5-15%, red = more |
-| cards | Tool calls (and how many changed something), Failed (% and how many a rule refused), GitHub requests (and per tool call), Typical wait (half the calls were faster), Slow end (the slowest 5% took this long or more) |
-| Calls per hour / day | bar chart: blue = worked, red = failed. Hover or tap a bar for its exact numbers and the server's own background GitHub requests. Times are UTC |
+| coloured sentence at the top | the period in plain words: how many calls, how many failed (and how many without "not found", which is usually harmless), the most common failure with **what to do**, how fast half / 95% of the calls were, and a **Watch out** if a token got below 20% of its hourly GitHub calls. The colour ignores "not found": green = under 5% other failures, yellow = 5-15%, red = more |
+| cards | Tool calls (and how many changed something), Failed (% of calls; calls the Worker blocked before running are listed apart and are not failures), GitHub requests (tool calls, per call, plus background / test requests and the total), Typical wait (half the calls were this fast), Slow end (95% finished within this) |
+| Calls per hour / day / week | bar chart: blue = worked, red = failed, purple line = % failed (right scale; only bars with 10+ calls). Hover a bar, or tap it on a phone (the numbers appear under the chart). The hourly chart shows every hour (quiet ones as 0) in your own time; days are UTC. Lighter bars are not over yet (this hour, today, this week) |
 | Busiest tools / repositories | top 8 as bars; red part = failed calls; for repositories the dark part = writes |
 | How close each token came to its hourly limit | per token the fewest GitHub calls it had left in any hour: green over 50%, yellow 20-50%, red under 20%. At 0 the server switches to the other token |
 | Which token paid for the GitHub requests | one split bar: your token (main), reserve app, extra tokens. "via official server" = one call to the hosted official server (its inner requests are not visible); "via git" / "via gh" = one git network command / one gh_run |
-| What went wrong | each failure kind with its meaning and where it happened most: not found, wrong arguments, refused by a rule, branch moved, out of GitHub calls, other, not recorded (errors from before kinds were recorded; TODO #178 "record error kinds") |
-| Connections | which agent (connection label + id) made the calls; `self-test` = the e2e test workflows (only with **include test calls**) |
+| What went wrong | each failure kind with its meaning, **what to do** and where it happened most (all 16 kinds the runner records, e.g. not found, wrong arguments, refused while running, branch moved, out of GitHub calls, no access, edit text not found, took too long, GitHub trouble; "not recorded" = errors from before kinds were recorded, TODO #178) |
+| Connections | which agent (connection label + id) made the calls; `self-test` = the e2e test workflows (only with **include test calls**); `admin page (you)` = App commands run from the admin page |
+| GitHub requests per agent | which connection used the GitHub quota, and per call (calls through the official server, git or gh count as one each) |
 | Slowest single calls | the 5 slowest, in words |
 | All numbers (tables) | folded at the bottom: the full per-tool / per-connection / per-token tables, as before |
 
@@ -153,7 +157,7 @@ The drawing code is `worker/src/usage-view.js` (one function, tested in `worker/
 
 Messages:
 
-- **runner asleep** - the page reads through the runner; it never starts one. Use wake_runner or wait for the next call.
+- **runner asleep** - the page reads through the runner; opening it never starts one. Press **Wake runner and load**.
 - **this runner is older than 0.54.0** - the runner from before the update is still serving; the next hand-over brings 0.54.0.
 - **usage rollups are off** - the audit log or USAGE_ROLLUP is off.
 - **no file for N day(s)** - nothing was logged those days, or they were before rollups existed (runner 0.53.0). Older
@@ -163,10 +167,10 @@ Messages:
   yesterday UTC). It reads the day's full raw audit log in the log repo, rebuilds the file on GitHub (no download
   needed, works for multi-MB days) and commits it. Only past UTC days; it refuses to write fewer events than are
   already there unless `force` is ticked; `dry_run` only shows the counts in the run summary.
-- Calls before runner 0.53.0 show the token source `unknown`.
+- Calls before runner 0.53.0 show the token source `unknown (old log lines)`; calls that asked GitHub nothing (blocked, dry runs) show `no GitHub request`.
 - **A tool shows 100 % errors** - first tick **include test calls** off: the e2e suites make deliberate failing calls
   (missing tag, missing workflow, no wiki on the private sandbox, notifications that a fine-grained token / App may
-  not read). Days before runner 0.54.1 have these mixed in as real calls. The **kinds** column tells the rest.
+  not read). Days before runner 0.54.1 have these mixed in as real calls. **What went wrong** tells the rest.
 
 API: `GET /admin/api/usage?days=N` (1-400), `?days=all` or `?from=YYYY-MM-DD&to=YYYY-MM-DD` (session cookie) returns the
 same data as JSON, with `range: {from, to, days, first_recorded, clamped}`.
