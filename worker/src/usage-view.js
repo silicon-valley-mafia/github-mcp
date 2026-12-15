@@ -90,6 +90,16 @@ export function usageView(d, names) {
     const over = (l) => /^>/.test(String(l || "").trim());
     said.push((over(t.p50) ? "Half of all calls took " + spd(t.p50) : "Half of all calls finished in " + spd(t.p50)) + "; " + (over(t.p95) ? "the slowest 5% took " + spd(t.p95) : "95% in " + spd(t.p95)) + ".");
   }
+  // usage batch 2: the same number of days just before
+  const pv = d.previous && d.previous.totals;
+  const before = pv ? (d.previous.range && d.previous.range.days > 1 ? "the " + d.previous.range.days + " days before" : "the day before") : "";
+  const delta = (now, was) => {
+    if (!pv) return "";
+    if (!was) return now ? "none in " + before : "";
+    const p = Math.round((100 * ((now || 0) - was)) / was);
+    return (p === 0 ? "same as " : (p > 0 ? "\u2191 " : "\u2193 ") + Math.abs(p) + "% vs ") + before + " (" + num(was) + ")";
+  };
+  if (pv) said.push(pv.calls ? "Compared with " + before + ": " + num(pv.calls) + " calls, " + pct(pv.errors || 0, pv.calls) + "% failed." : "No calls in " + before + ".");
   if (tight) said.push("Watch out: " + srcName(tight.s) + " got down to " + tight.p + "% of its hourly GitHub calls (" + hourText(tight.at) + ").");
   else if (rate.length) said.push("No token came close to running out of GitHub calls.");
 
@@ -102,7 +112,7 @@ export function usageView(d, names) {
   const card = (label, value, sub, cls) => '<div class="uv-card ' + (cls || "") + '"><div class="uv-l">' + esc(label) + '</div><div class="uv-v">' + value + '</div><div class="uv-s">' + sub + "</div></div>";
   // gaAA01 B5: Worker refusals never ran (not failures, not in the chart); runner refusals ARE failures ("refused while running")
   const cards = '<div class="uv-cards">'
-    + card("Tool calls", num(t.calls), num(t.writes) + " of them changed something", "")
+    + card("Tool calls", num(t.calls), num(t.writes) + " of them changed something" + (delta(t.calls, pv && pv.calls) ? "<br>" + esc(delta(t.calls, pv && pv.calls)) : ""), "")
     + card("Failed", num(t.errors), errPct + "% of calls" + (t.refused ? " \u00b7 " + num(t.refused) + " more blocked before running (not counted as failed)" : ""), "uv-" + tone)
     + card("GitHub requests", num(t.gh), (t.calls ? (Math.round((10 * t.gh) / t.calls) / 10) : 0) + " per tool call" + (ghExtra ? " \u00b7 + " + num(ghExtra) + " background / test requests (" + num(gtot) + " in all)" : ""), "")
     + card("Typical wait", esc(spd(t.p50)), "half the calls were this fast (average " + ms(t.avg_ms) + ")", "")
@@ -242,6 +252,7 @@ export function usageView(d, names) {
     + "</details>";
 
   return '<div class="uv">'
+    + (d.filter && d.filter.conn ? '<p class="muted uv-small">Showing <b>' + esc(connName(d.filter.conn)) + "</b> only. Busiest repositories, slowest calls, example errors and token limits are for all agents.</p>" : "")
     + '<p class="uv-verdict uv-' + tone + '">' + said.map(esc).join(" ") + "</p>"
     + cards + chart
     + '<div class="uv-grid2"><div><h3>Busiest tools</h3>' + bars(tools) + '</div><div><h3>Busiest repositories</h3><p class="muted uv-small">dark part = writes</p>' + bars(repos, { cls: "uv-c2", ecls: "uv-c1" }) + "</div></div>"
