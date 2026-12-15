@@ -1,0 +1,76 @@
+// 2026-12-15 option copy_needs_workflows (owner: "nice to have, by default allow"): with header x-mcp-copy-guard: 1
+// from the Worker, the runner refuses forks, repositories made from a template and fork syncs on every route
+// (github_api, official fork_repository / create_repository_from_template, own create_repository_from_template,
+// gh repo sync). Without the header nothing changes.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { contextFromHeaders, runWithContext, copyWriteRefusal } from "../call-context.mjs";
+import { makeOfficialWriteGuard } from "../aggregator.mjs";
+import { checkGhWorkflows } from "../workflow-guard.mjs";
+import { makeIssueTools } from "../issue-tools.mjs";
+import { guard } from "../github-api.mjs";
+import { parseApiCall, parseGhCall } from "../../worker/src/profiles.js";
+
+const on = (fn) => runWithContext({ ...contextFromHeaders({ "x-mcp-copy-guard": "1" }), workflows: true }, fn);
+const off = (fn) => runWithContext({ ...contextFromHeaders({}), workflows: false }, fn);
+
+test("header -> copyGuard; only exactly 1 switches it on; nothing outside a call", () => {
+  assert.equal(contextFromHeaders({ "x-mcp-copy-guard": "1" }).copyGuard, true);
+  for (const v of [undefined, "", "0", "true", "yes"]) assert.equal(contextFromHeaders(v === undefined ? {} : { "x-mcp-copy-guard": v }).copyGuard, false, String(v));
+  assert.equal(copyWriteRefusal("x"), null);
+  on(() => assert.match(copyWriteRefusal("x"), /^x is refused: .*copies need workflow writes/));
+  off(() => assert.equal(copyWriteRefusal("x"), null));
+});
+
+test("github_api: POST forks / generate / merge-upstream refused with the header; reads and other writes pass", () => {
+  const env = { ALLOWED_OWNERS: "me" };
+  const g = (a) => guard(parseApiCall(a), a, env);
+  on(() => {
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/forks", body: {} })), /copies need workflow writes/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/tpl/generate", body: { owner: "me", name: "n" } })), /copies need workflow writes/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/merge-upstream", body: { branch: "main" } })), /copies need workflow writes/);
+    assert.equal(g({ method: "GET", path: "/repos/me/app/forks" }), null, "listing forks is a read");
+    assert.equal(g({ method: "POST", path: "/repos/me/app/issues", body: { title: "t" } }), null);
+  });
+  off(() => {
+    assert.equal(g({ method: "POST", path: "/repos/me/app/forks", body: {} }), null, "no header: unchanged (default allow)");
+    assert.equal(g({ method: "POST", path: "/repos/me/app/merge-upstream", body: { branch: "main" } }), null);
+  });
+});
+
+test("official fork_repository / create_repository_from_template refused before any GitHub call", async () => {
+  const calls = [];
+  const gh = async (m, u) => { calls.push(`${m} ${u}`); return { status: 404, data: {} }; };
+  const stats = { checked: 0, refused: 0, last: null };
+  const g = makeOfficialWriteGuard(gh, stats);
+  await on(async () => {
+    assert.match(await g("fork_repository", { owner: "me", repo: "app" }), /fork_repository is refused/);
+    assert.match(await g("create_repository_from_template", { template_owner: "me", template_repo: "tpl", name: "n" }), /refused/);
+    assert.equal(await g("delete_file", { owner: "me", repo: "app", branch: "main", message: "m", path: "a" }), null);
+  });
+  assert.equal(stats.refused, 2);
+  assert.equal(calls.length, 0);
+  await off(async () => assert.equal(await g("fork_repository", { owner: "me", repo: "app" }), null, "no header: unchanged"));
+});
+
+test("own create_repository_from_template refused with the header", async () => {
+  const gh = async () => { throw new Error("must not be called"); };
+  const t = makeIssueTools({ gh });
+  const tool = t.tools.create_repository_from_template;
+  assert.equal(typeof tool, "function");
+  await on(async () => {
+    await assert.rejects(() => tool({ template_owner: "me", template_repo: "tpl", name: "n" }), /copies need workflow writes/);
+  });
+});
+
+test("gh repo sync refused with the header (even with workflows allowed); without it the usual check runs", async () => {
+  const gh = async () => { throw new Error("must not be called"); };
+  const st = () => ({ checked: 0, refused: 0, last: null });
+  const args = ["repo", "sync", "me/app"];
+  await on(async () => {
+    assert.match(await checkGhWorkflows(gh, parseGhCall({ owner: "me", repo: "app", args }), args, st()), /gh repo sync is refused/);
+  });
+  await runWithContext({ workflows: true }, async () => {
+    assert.equal(await checkGhWorkflows(gh, parseGhCall({ owner: "me", repo: "app", args }), args, st()), null, "no header + workflows on: unchanged");
+  });
+});
