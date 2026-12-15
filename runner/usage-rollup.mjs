@@ -104,6 +104,8 @@ export function addEvent(r, e) {
     rp.calls++;
     if (isWrite && !refused && e.outcome !== "error") rp.writes++;
   }
+  // usage batch 2: full_app commands per connection and risk level (optional map fa {"conn|risk": n})
+  if (e.tool === "full_app" && !isTest && /^[1-5]$/.test(String(e.risk || ""))) { const k = `${e.conn || "-"}|${e.risk}`; (r.fa ||= {})[k] = (r.fa[k] || 0) + 1; }
   if (Number.isFinite(e.ms) && e.tool !== "(internal)" && !isTest) {
     r.slowest.push({ tool: e.tool, repo: e.repo || null, ms: e.ms, at: e.at });
     r.slowest.sort((a, b) => b.ms - a.ms || (a.at < b.at ? -1 : 1));
@@ -152,6 +154,7 @@ export function mergeRollups(a, b) {
     t.writes += v.writes;
   }
   for (const [s, n] of Object.entries(b.sources)) r.sources[s] = (r.sources[s] || 0) + n;
+  for (const [k, n] of Object.entries(b.fa || {})) (r.fa ||= {})[k] = (r.fa[k] || 0) + n;
   for (const [tool, ms] of Object.entries(b.msgs || {})) for (const [msg, m] of Object.entries(ms)) addMsg(r, tool, { msg, ...m });
   for (const [hour, srcs] of Object.entries(b.rate || {})) {
     for (const [name, c] of Object.entries(srcs)) rateCell(((r.rate ||= {})[hour] ||= {}), name, c.min, c.limit, c.n || 0);
@@ -254,7 +257,7 @@ export function summarise(rollups, { tests = false, conn: only = null } = {}) {
   const tools = {}, conns = {}, srcs = {};
   const testCalls = { calls: 0, errors: 0, included: !!tests };
   const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
-  const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {}, examples = {};
+  const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {}, examples = {}, fa = {}, faRisk = {}, rw = {};
   let slowest = [];
   const hourly = rollups.length === 1;
   for (const { day, rollup } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
@@ -291,6 +294,18 @@ export function summarise(rollups, { tests = false, conn: only = null } = {}) {
       }
     }
     for (const [r, v] of Object.entries(rollup.repos || {})) { const t = (repos[r] ||= { calls: 0, writes: 0 }); t.calls += v.calls; t.writes += v.writes; }
+    for (const [k, n] of Object.entries(rollup.fa || {})) {
+      const [cn, rk] = k.split("|");
+      if (only && cn !== only) continue;
+      const x = (fa[cn] ||= { conn: cn, total: 0 });
+      x[rk] = (x[rk] || 0) + n; x.total += n; faRisk[rk] = (faRisk[rk] || 0) + n;
+    }
+    // writes per repository per day: total, days with writes, busiest day
+    for (const [rp, v] of Object.entries(rollup.repos || {})) if (v.writes) {
+      const w = (rw[rp] ||= { repo: rp, writes: 0, days: 0, busiest_day: null, busiest: 0 });
+      w.writes += v.writes; w.days++;
+      if (v.writes > w.busiest) { w.busiest = v.writes; w.busiest_day = day; }
+    }
     for (const [tool, ms] of Object.entries(rollup.msgs || {})) for (const [msg, m] of Object.entries(ms || {})) {
       const k = tool + "\u0000" + msg, x = examples[k];
       if (!x) examples[k] = { tool, msg, kind: errKind(m.k), n: Number(m.n) || 0, last: m.last || null, repo: m.repo || null };
@@ -308,6 +323,8 @@ export function summarise(rollups, { tests = false, conn: only = null } = {}) {
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
     series: hourly || series.length <= WEEKLY_AFTER_DAYS ? { unit: hourly ? "hour" : "day", points: series } : { unit: "week", points: byWeek(series) }, slowest,
     ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
+    ...(Object.keys(faRisk).length ? { full_app: { by_risk: faRisk, by_conn: Object.values(fa).sort((a, b) => b.total - a.total || (a.conn < b.conn ? -1 : 1)) } } : {}),
+    ...(Object.keys(rw).length ? { repo_writes: Object.values(rw).sort((a, b) => b.writes - a.writes || (a.repo < b.repo ? -1 : 1)).slice(0, 10) } : {}),
     ...(Object.keys(examples).length ? { error_examples: Object.values(examples).sort((a, b) => b.n - a.n || String(b.last || "").localeCompare(String(a.last || "")) || (a.tool + a.msg).localeCompare(b.tool + b.msg)).slice(0, 20) } : {}),
   };
 }
