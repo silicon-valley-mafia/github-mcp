@@ -783,6 +783,10 @@ function checkFullApp(p, args, now, opts) {
     const gwhy = fullAppPolicyProblem(p.full_app, gc);
     if (gwhy) return no("full_app_policy", gwhy + ". Nothing was read or changed.");
     if (!TIER_ALLOWS[p.tier].has(gc.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app ${gc.name} is a ${gc.effect} action.`);
+    // baOC02 round 8: a mutation (createCommitOnBranch ...) can write any file on any branch, which can't be checked
+    // here: it needs workflow writes ON for every repository and no write-branch limit
+    if (gc.effect !== "read" && p.workflow_writes !== "on") return no("workflow_not_allowed", "full_app graphql-mutation can write any file, including workflow files and guarded server code; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.");
+    if (gc.effect !== "read" && p.write_branches.length) return no("branch_not_allowed", "full_app graphql-mutation can write to any branch; this connection is limited to listed write branches. Nothing was read or changed.");
     // the github_api rules for the same GraphQL call (repo-limited connections refused, API rules, ...)
     const gv = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", { graphql: args.graphql, variables: args.variables }, now, opts);
     return gv.ok ? { ...gv, effect: gc.effect, command: gc.name } : gv;

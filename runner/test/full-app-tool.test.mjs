@@ -254,7 +254,7 @@ test("batch 2: graphql action with the App token - query risk 2, mutation risk 4
   const sent = [];
   const fetchImpl = async (url, init) => { sent.push({ url: String(url), body: JSON.parse(init.body), auth: init.headers.authorization }); return J(200, { data: { viewer: { login: "bot" } } }); };
   const run = makeFullAppTool({ appTokens: fakeTokens(), fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
-  await as(hdr(ALL), async () => {
+  await as({ ...hdr(ALL), "x-mcp-workflows": "1" }, async () => {
     const q = await run({ action: "graphql", graphql: "query { viewer { login } }", account: "me" });
     assert.equal(q.command, "graphql-query"); assert.equal(q.risk, 2); assert.equal(q.data.data.viewer.login, "bot");
     assert.equal(sent[0].url, "https://api.github.com/graphql"); assert.equal(sent[0].auth, "Bearer ghs_rw_me");
@@ -348,4 +348,14 @@ test("user-token commands run with the signed-in user's token; never for repo-li
     assert.equal((await run({ action: "accounts" })).signed_in_users, undefined);
   });
   assert.equal(calls.length, 1);
+});
+
+test("baOC02 round 8: a GraphQL mutation needs workflow writes on (runner second check)", async () => {
+  const sent = [];
+  const run = makeFullAppTool({ appTokens: fakeTokens(), fetchImpl: async (u, i) => { sent.push(u); return J(200, { data: {} }); }, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  await as(hdr(ALL), async () => {
+    await assert.rejects(run({ action: "graphql", graphql: "mutation { createCommitOnBranch(input:{}) { clientMutationId } }", account: "me" }), /workflow writes ON/);
+    assert.equal((await run({ action: "graphql", graphql: "{ viewer { login } }", account: "me" })).risk, 2, "queries need nothing more");
+  });
+  assert.equal(sent.length, 1);
 });

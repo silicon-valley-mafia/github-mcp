@@ -126,6 +126,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (why) fail(why);
     if (ctx.readOnly && write) fail("a GraphQL mutation is a write and this connection is read-only");
     if (write) { const w = uncheckableWriteRefusal("full_app graphql-mutation"); if (w) fail(w); }
+    // baOC02 round 8: a mutation can write workflow files / guarded code it does not name (second check)
+    if (write && !workflowsAllowed()) fail("a GraphQL mutation can write any file, including workflow files and guarded server code; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
     const account = args.account ? String(args.account) : null;
     if (account && !accountVisible(ctx.owners, account)) fail(`account "${account.slice(0, 80)}" is not one of this connection's repository owners`);
     if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account, request: { method: "POST", path: "/graphql", body: { query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) } } }; }

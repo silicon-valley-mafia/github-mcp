@@ -16,7 +16,7 @@ import { FULL_APP_FIELDS } from "./full-app-fields.js";
 
 export const FULL_APP_TOOL_NAME = "full_app";
 export const RISK_TEXT = { 1: "harmless read", 2: "sensitive read", 3: "normal write", 4: "destructive / security write", 5: "critical / account-wide" };
-export const KIND_TEXT = { R: "repository", O: "organization", U: "user account", E: "enterprise", A: "the App itself (signed with its key)" };
+export const KIND_TEXT = { R: "repository", O: "organization", U: "user account", E: "enterprise", A: "the App itself (signed with its key)", G: "GraphQL (any scope)" };
 export const FULL_APP_CFG_KEY = "full_app_cfg";
 
 // Second pass (gaAA01 #14): App-level endpoints, signed with the App's own key (JWT), not an installation token.
@@ -44,7 +44,7 @@ export const docsUrl = (c) => `https://docs.github.com/en/rest/${c.category}/${c
 export { FULL_APP_SOURCE };
 
 // ---------- policy ----------
-const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUEA]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
+const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUEAG]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
 // input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
 // "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow). The word "tokens"
 // lets the connection see credentials in replies (show_tokens; baOC02 review: never the caller's own choice).
@@ -175,8 +175,8 @@ export const ACTIONS = ["run", "find", "schema", "permissions", "accounts", "gra
 // graphql-mutation (risk 5, destructive: a mutation can delete anything - baOC02 round 7); "-graphql-*" in a policy denies both.
 export function graphqlCommand(isWrite) {
   return isWrite
-    ? { name: "graphql-mutation", method: "GRAPHQL", path: "/graphql", risk: 5, effect: "destructive", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] }
-    : { name: "graphql-query", method: "GRAPHQL", path: "/graphql", risk: 2, effect: "read", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] };
+    ? { name: "graphql-mutation", method: "GRAPHQL", path: "/graphql", risk: 5, effect: "destructive", installation: true, perms: [], kinds: "G", category: "graphql", sub: "graphql", params: [] }
+    : { name: "graphql-query", method: "GRAPHQL", path: "/graphql", risk: 2, effect: "read", installation: true, perms: [], kinds: "G", category: "graphql", sub: "graphql", params: [] };
 }
 export function actionOf(args) {
   if (args && args.action !== undefined) return typeof args.action === "string" && ACTIONS.includes(args.action) ? args.action : "invalid";

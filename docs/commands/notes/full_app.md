@@ -54,7 +54,7 @@ then run.
   `orgs/delete-attestations-by-id`); an allow pattern matches the full name only.
 - **GraphQL**: `{action: "graphql", graphql, variables?, account?}` (or just `graphql`) runs GraphQL with the App's
   token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
-  read) or `graphql-mutation` (risk 5, destructive: needs level 5 and the full tier); `-graphql-*` denies both; repo-limited connections are refused (a
+  read) or `graphql-mutation` (risk 5, destructive: needs level 5, the full tier, workflow writes ON and no write-branch limit, because a mutation can write any file on any branch); kind `G` (kind:R / O / U / E patterns never match GraphQL; use `+kind:G` or `+graphql-query`); `-graphql-*` denies both; repo-limited connections are refused (a
   GraphQL call can't be tied to one repository), read-only connections may only query.
 - **Commands that act as a user** (about 100: your emails, SSH / GPG keys, followers, starring, user codespaces ...):
   GitHub refuses an installation token there. They run with the token of a user signed in to the App (admin page ->

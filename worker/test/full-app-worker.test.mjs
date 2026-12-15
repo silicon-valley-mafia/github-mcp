@@ -389,7 +389,12 @@ test("batch 2: full_app graphql is judged on the Worker (risk, deny, level, repo
   const P = (x) => normalizeProfile({ tier: "full", full_app: "5", ...x });
   const g = (p, q) => checkCall(p, "full_app", { action: "graphql", graphql: q }, Date.now(), ONx);
   assert.equal(g(P(), "{ viewer { login } }").ok, true);
-  assert.equal(g(P(), "mutation { x }").ok, true);
+  assert.equal(g(P(), "mutation { x }").code, "workflow_not_allowed", "baOC02 round 8: a mutation needs workflow writes on");
+  assert.equal(g(P({ workflow_writes: "on" }), "mutation { x }").ok, true);
+  assert.equal(g(P({ workflow_writes: ["me/app"] }), "mutation { x }").code, "workflow_not_allowed", "a repo list is not enough");
+  assert.equal(g(P({ workflow_writes: "on", write_branches: ["dev"] }), "mutation { x }").code, "branch_not_allowed");
+  assert.equal(g(P({ full_app: "5 +kind:R" }), "{ viewer { login } }").code, "full_app_policy", "kind:R does not admit GraphQL");
+  assert.equal(g(P({ full_app: "5 +kind:G" }), "{ viewer { login } }").ok, true);
   assert.equal(g(P({ full_app: "3" }), "mutation { x }").code, "full_app_policy");
   assert.equal(g(P({ full_app: "3" }), "{ viewer { login } }").ok, true);
   assert.equal(g(P({ full_app: "5 -graphql-*" }), "{ a }").code, "full_app_policy");
