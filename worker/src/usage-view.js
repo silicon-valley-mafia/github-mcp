@@ -99,37 +99,73 @@ export function usageView(d, names) {
 
   // ---- cards ----
   const card = (label, value, sub, cls) => '<div class="uv-card ' + (cls || "") + '"><div class="uv-l">' + esc(label) + '</div><div class="uv-v">' + value + '</div><div class="uv-s">' + sub + "</div></div>";
+  // gaAA01 B5: Worker refusals never ran (not failures, not in the chart); runner refusals ARE failures ("refused while running")
   const cards = '<div class="uv-cards">'
     + card("Tool calls", num(t.calls), num(t.writes) + " of them changed something", "")
-    + card("Failed", num(t.errors), errPct + "% of calls" + (t.refused ? " \u00b7 " + num(t.refused) + " refused by rules" : ""), "uv-" + tone)
-    + card("GitHub requests", num(t.gh), (t.calls ? (Math.round((10 * t.gh) / t.calls) / 10) : 0) + " per tool call", "")
-    + card("Typical wait", esc(t.p50 || "-"), "half the calls were faster (average " + ms(t.avg_ms) + ")", "")
-    + card("Slow end", esc(t.p95 || "-"), "the slowest 5% took this long or more", "")
+    + card("Failed", num(t.errors), errPct + "% of calls" + (t.refused ? " \u00b7 " + num(t.refused) + " more blocked before running (not counted as failed)" : ""), "uv-" + tone)
+    + card("GitHub requests", num(t.gh), (t.calls ? (Math.round((10 * t.gh) / t.calls) / 10) : 0) + " per tool call" + (ghExtra ? " \u00b7 + " + num(ghExtra) + " background / test requests (" + num(gtot) + " in all)" : ""), "")
+    + card("Typical wait", esc(spd(t.p50)), "half the calls were this fast (average " + ms(t.avg_ms) + ")", "")
+    + card("Slow end", esc(spd(t.p95, true)), "95% of calls finished within this", "")
     + "</div>";
 
   // ---- activity chart (SVG) ----
-  const pts = (d.series && d.series.points) || [];
+  // gaAA01 B7: an hourly view gets every hour from 00 (to now for today, to 23 for another day), quiet hours as 0
+  let pts = (d.series && d.series.points) || [];
+  if (unit === "hour" && pts.length) {
+    const day = String(pts[0].t).slice(0, 10);
+    const last = day === today ? new Date().getUTCHours() : 23;
+    const have = Object.fromEntries(pts.map((p) => [String(p.t).slice(11, 13), p]));
+    const top = Math.max(last, ...pts.map((p) => Number(String(p.t).slice(11, 13)) || 0));
+    pts = [];
+    for (let h = 0; h <= top; h++) { const hh = String(h).padStart(2, "0"); pts.push(have[hh] || { t: day + "T" + hh, calls: 0, errors: 0, internal_gh: 0 }); }
+  }
+  // gaAA01 idea 11: buckets that are not over yet (this hour, today, this week, a week cut by the period start) drawn lighter
+  const nowHour = new Date().toISOString().slice(0, 13);
+  const partial = (p, i) => {
+    const s = String(p.t);
+    if (unit === "hour") return s === nowHour;
+    if (unit === "day") return s === today;
+    const end = new Date(Date.parse(s + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
+    return (today >= s && today <= end) || (i === 0 && rg && rg.from > s);
+  };
+  // idea 12: hourly labels in the viewer's local time (tooltips keep UTC too)
+  const localHour = (s) => { const dt = new Date(String(s).slice(0, 13) + ":00:00Z"); return isNaN(dt) ? String(s).slice(11) + ":00" : String(dt.getHours()).padStart(2, "0") + ":" + String(dt.getMinutes()).padStart(2, "0"); };
+  const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"; } catch { return "local time"; } })();
   let chart = "";
   if (pts.length) {
-    const W = 760, H = 200, L = 40, B = 26, T = 10, R = 8;
+    const W = 760, H = 200, L = 44, B = 26, T = 10, R = 34;
     const max = Math.max(1, ...pts.map((p) => p.calls));
     const step = (W - L - R) / pts.length, bw = Math.max(2, step * 0.7);
     const y = (v) => T + (H - T - B) * (1 - v / max);
+    const yp = (v) => T + (H - T - B) * (1 - v / 100);
     const every = Math.ceil(pts.length / 12);
     let g = "";
-    for (const f of [0, 0.5, 1]) { const v = Math.round(max * f); g += '<line class="uv-grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text class="uv-ax" x="' + (L - 4) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + "</text>"; }
+    // gaAA01 B8: no repeated axis numbers (max 1 printed "1" twice), thousands separators
+    const ticks = [...new Set([0, Math.round(max / 2), max])].filter((v, i) => i === 0 || v > 0);
+    for (const v of ticks) g += '<line class="uv-grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text class="uv-ax" x="' + (L - 4) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + num(v) + "</text>";
+    // idea 5: failure rate over time (only buckets with 10+ calls: 1 of 2 failed is not "50%")
+    const line = [];
     pts.forEach((p, i) => {
       const x = L + i * step + (step - bw) / 2;
-      const lab = unit === "hour" ? String(p.t).slice(11) + ":00" : String(p.t).slice(5);
-      g += "<g><title>" + esc((unit === "hour" ? p.t.slice(0, 10) + " " + lab + " UTC" : unit === "week" ? "week of " + p.t : p.t) + ": " + p.calls + " calls, " + p.errors + " failed" + (p.internal_gh ? ", " + p.internal_gh + " background GitHub requests" : "")) + "</title>"
-        + '<rect class="uv-ok" x="' + x.toFixed(1) + '" y="' + y(p.calls).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(p.errors) - y(p.calls)).toFixed(1) + '"/>'
-        + (p.errors ? '<rect class="uv-bad" x="' + x.toFixed(1) + '" y="' + y(p.errors).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(0) - y(p.errors)).toFixed(1) + '"/>' : "")
+      const lab = unit === "hour" ? localHour(p.t) : String(p.t).slice(5);
+      const part = partial(p, i);
+      const when = unit === "hour" ? p.t.slice(0, 10) + " " + String(p.t).slice(11) + ":00 UTC (" + lab + " " + tz + ")" : unit === "week" ? "week of " + p.t : p.t;
+      const tip = when + (part ? " (so far)" : "") + ": " + num(p.calls) + " calls, " + num(p.errors) + " failed" + (p.calls ? " (" + pct(p.errors, p.calls) + "%)" : "") + (p.internal_gh ? ", " + num(p.internal_gh) + " background GitHub requests" : "");
+      g += '<g data-tip="' + esc(tip) + '"><title>' + esc(tip) + "</title>"
+        + '<rect class="uv-ok' + (part ? " uv-part" : "") + '" x="' + x.toFixed(1) + '" y="' + y(p.calls).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(p.errors) - y(p.calls)).toFixed(1) + '"/>'
+        + (p.errors ? '<rect class="uv-bad' + (part ? " uv-part" : "") + '" x="' + x.toFixed(1) + '" y="' + y(p.errors).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (y(0) - y(p.errors)).toFixed(1) + '"/>' : "")
         + '<rect class="uv-hit" x="' + (L + i * step).toFixed(1) + '" y="' + T + '" width="' + step.toFixed(1) + '" height="' + (H - T - B) + '"/></g>';
       if (i % every === 0) g += '<text class="uv-ax" x="' + (x + bw / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(lab) + "</text>";
+      if (p.calls >= 10) line.push((x + bw / 2).toFixed(1) + "," + yp(pct(p.errors, p.calls)).toFixed(1));
     });
-    chart = '<h3>Calls per ' + esc(unit) + ' <span class="uv-key"><i class="uv-ok"></i>worked <i class="uv-bad"></i>failed</span></h3>'
+    if (line.length >= 2) {
+      g += '<polyline class="uv-line" points="' + line.join(" ") + '"/>';
+      for (const v of [0, 50, 100]) g += '<text class="uv-ax" x="' + (W - R + 4) + '" y="' + (yp(v) + 4) + '">' + v + "%</text>";
+    }
+    chart = '<h3>Calls per ' + esc(unit) + ' <span class="uv-key"><i class="uv-ok"></i>worked <i class="uv-bad"></i>failed' + (line.length >= 2 ? ' <i class="uv-lk"></i>% failed (right scale)' : "") + "</span></h3>"
       + '<svg class="uv-chart" width="100%" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="calls per ' + esc(unit) + '">' + g + "</svg>"
-      + '<p class="muted uv-small">Hover (or tap) a bar for its numbers. Times are UTC.</p>';
+      + '<p class="uv-tip" id="uvtip" aria-live="polite"></p>'
+      + '<p class="muted uv-small">Hover or tap a bar for its numbers. ' + (unit === "hour" ? "Hours in your time (" + esc(tz) + "); days are UTC." : "Days are UTC.") + " Lighter bars are not over yet.</p>";
   }
 
   // ---- horizontal bar list ----
@@ -139,7 +175,8 @@ export function usageView(d, names) {
     return '<div class="uv-bars">' + rows.map((r) => {
       const w = Math.max(r.v ? 1 : 0, Math.round((100 * r.v) / max));
       const e = r.e ? Math.max(1, Math.round((100 * r.e) / max)) : 0;
-      return '<div class="uv-row" title="' + esc(r.tip || "") + '"><div class="uv-name">' + esc(r.name) + '</div><svg class="uv-track" viewBox="0 0 100 10" preserveAspectRatio="none"><rect class="' + (opt && opt.cls || "uv-ok") + '" x="0" y="0" width="' + w + '" height="10"/>' + (e ? '<rect class="' + (opt && opt.ecls || "uv-bad") + '" x="' + (w - Math.min(e, w)) + '" y="0" width="' + Math.min(e, w) + '" height="10"/>' : "") + '</svg><div class="uv-num">' + r.label + "</div></div>";
+      // gaAA01 B1: data-tip = the numbers for a tap on a phone (title only shows on hover)
+      return '<div class="uv-row" title="' + esc(r.tip || "") + '" data-tip="' + esc(r.tip || "") + '"><div class="uv-name">' + esc(r.name) + '</div><svg class="uv-track" viewBox="0 0 100 10" preserveAspectRatio="none"><rect class="' + (opt && opt.cls || "uv-ok") + '" x="0" y="0" width="' + w + '" height="10"/>' + (e ? '<rect class="' + (opt && opt.ecls || "uv-bad") + '" x="' + (w - Math.min(e, w)) + '" y="0" width="' + Math.min(e, w) + '" height="10"/>' : "") + '</svg><div class="uv-num">' + r.label + "</div></div>";
     }).join("") + "</div>";
   };
 
@@ -149,31 +186,36 @@ export function usageView(d, names) {
     quota = "<h3>How close each token came to its hourly limit</h3><p class=\"muted uv-small\">The fewest GitHub calls each token had left in any hour of this period. A short bar means it nearly ran out; at 0 the server switches to the other token.</p>"
       + '<div class="uv-bars">' + rate.map((r) => {
         const p = r.p ?? 0, cls = r.p === null ? "uv-mute" : p < 20 ? "uv-bad" : p < 50 ? "uv-mid" : "uv-good";
-        return '<div class="uv-row"><div class="uv-name">' + esc(srcName(r.s)) + '</div><svg class="uv-track" viewBox="0 0 100 10" preserveAspectRatio="none"><rect class="' + cls + '" x="0" y="0" width="' + Math.max(1, p) + '" height="10"/></svg><div class="uv-num">' + (r.p === null ? num(r.min) + " left" : p + "% left (" + num(r.min) + " of " + num(r.limit) + ")") + "</div></div>";
+        const tip = srcName(r.s) + ": lowest " + num(r.min) + (r.limit ? " of " + num(r.limit) : "") + " calls left, at " + hourText(r.at);
+        return '<div class="uv-row" title="' + esc(tip) + '" data-tip="' + esc(tip) + '"><div class="uv-name">' + esc(srcName(r.s)) + '</div><svg class="uv-track" viewBox="0 0 100 10" preserveAspectRatio="none"><rect class="' + cls + '" x="0" y="0" width="' + Math.max(1, p) + '" height="10"/></svg><div class="uv-num">' + (r.p === null ? num(r.min) + " left" : p + "% left (" + num(r.min) + " of " + num(r.limit) + ")") + "</div></div>";
       }).join("") + "</div>";
   }
   // who paid for the GitHub requests
-  const gs = Object.entries(d.gh_by_source || {}).sort((a, b) => b[1] - a[1]);
-  const gtot = gs.reduce((a, x) => a + x[1], 0);
   let share = "";
   if (gtot) {
     let x = 0; const cl = ["uv-c1", "uv-c2", "uv-c3", "uv-c4", "uv-c5", "uv-c6"];
-    const segs = gs.map(([s, n], i) => { const w = (100 * n) / gtot; const r = '<rect class="' + cl[i % cl.length] + '" x="' + x.toFixed(2) + '" y="0" width="' + w.toFixed(2) + '" height="10"><title>' + esc(srcName(s) + ": " + n) + "</title></rect>"; x += w; return r; }).join("");
+    const segs = gs.map(([s, n], i) => { const w = (100 * n) / gtot; const tip = srcName(s) + ": " + num(n) + " (" + pct(n, gtot) + "%)"; const r = '<rect class="' + cl[i % cl.length] + '" data-tip="' + esc(tip) + '" x="' + x.toFixed(2) + '" y="0" width="' + w.toFixed(2) + '" height="10"><title>' + esc(tip) + "</title></rect>"; x += w; return r; }).join("");
     share = "<h3>Which token paid for the GitHub requests</h3>"
       + '<svg class="uv-share" viewBox="0 0 100 10" preserveAspectRatio="none">' + segs + "</svg>"
-      + '<p class="uv-legend">' + gs.map(([s, n], i) => '<span><i class="' + cl[i % cl.length] + '"></i>' + esc(srcName(s)) + " " + pct(n, gtot) + "% (" + num(n) + ")</span>").join(" ") + "</p>";
+      + '<p class="uv-legend">' + gs.map(([s, n], i) => '<span><i class="' + cl[i % cl.length] + '"></i>' + esc(srcName(s)) + " " + pct(n, gtot) + "% (" + num(n) + ")</span>").join(" ") + "</p>"
+      + (ghExtra ? '<p class="muted uv-small">Includes ' + num(ghExtra) + " requests outside the counted tool calls (the server's own background work" + (d.test_calls && !d.test_calls.included && d.test_calls.calls ? ", self-test calls" : "") + ").</p>" : "");
   }
 
   // top tools / repos / connections
-  const tools = (d.by_tool || []).slice(0, 8).map((r) => ({ name: r.tool, v: r.calls, e: r.errors, label: num(r.calls) + (r.errors ? ' <span class="err">' + num(r.errors) + " failed</span>" : ""), tip: r.tool + ": " + r.calls + " calls, " + r.errors + " failed, typical " + (r.p50 || "-") }));
-  const repos = (d.repos || []).slice(0, 8).map((r) => ({ name: r.repo, v: r.calls, e: r.writes, label: num(r.calls) + (r.writes ? ' <span class="muted">' + num(r.writes) + " writes</span>" : ""), tip: r.repo + ": " + r.calls + " calls, " + r.writes + " writes" }));
-  const conns = (d.by_conn || []).slice(0, 8).map((r) => ({ name: connName(r.conn), v: r.calls, e: r.errors, label: num(r.calls) + (r.errors ? ' <span class="err">' + num(r.errors) + " failed</span>" : ""), tip: r.conn }));
+  const tools = (d.by_tool || []).slice(0, 8).map((r) => ({ name: r.tool, v: r.calls, e: r.errors, label: num(r.calls) + (r.errors ? ' <span class="err">' + num(r.errors) + " failed</span>" : ""), tip: r.tool + ": " + num(r.calls) + " calls, " + num(r.errors) + " failed, typically " + spd(r.p50) + ", " + num(r.gh) + " GitHub requests" }));
+  const repos = (d.repos || []).slice(0, 8).map((r) => ({ name: r.repo, v: r.calls, e: r.writes, label: num(r.calls) + (r.writes ? ' <span class="muted">' + num(r.writes) + " writes</span>" : ""), tip: r.repo + ": " + num(r.calls) + " calls, " + num(r.writes) + " writes" }));
+  const conns = (d.by_conn || []).slice(0, 8).map((r) => ({ name: connName(r.conn), v: r.calls, e: r.errors, label: num(r.calls) + (r.errors ? ' <span class="err">' + num(r.errors) + " failed</span>" : ""), tip: connName(r.conn) + ": " + num(r.calls) + " calls, " + num(r.errors) + " failed, " + num(r.gh) + " GitHub requests" }));
+  // gaAA01 idea 4: which agent used the GitHub quota (gh per connection, already in by_conn)
+  const quotaRows = (d.by_conn || []).filter((r) => r.gh).sort((a, b) => b.gh - a.gh).slice(0, 8)
+    .map((r) => ({ name: connName(r.conn), v: r.gh, label: num(r.gh) + ' <span class="muted">' + (r.gh_per_call ?? "") + "/call</span>", tip: connName(r.conn) + ": " + num(r.gh) + " GitHub requests for " + num(r.calls) + " calls" + (t.gh ? " (" + pct(r.gh, t.gh) + "% of tool-call requests)" : "") }));
+  const perAgent = quotaRows.length ? "<h3>GitHub requests per agent</h3>" + bars(quotaRows, { cls: "uv-c3" })
+    + '<p class="muted uv-small">Calls through the official GitHub server, git or gh count as one request each, so their real use can be higher.</p>' : "";
 
-  // what went wrong
+  // what went wrong (+ idea 1: what to do)
   let wrong = "";
   if (kindRows.length) {
-    wrong = "<h3>What went wrong</h3><table class=\"uv-t\"><thead><tr><th>kind</th><th>times</th><th>what it means</th><th>mostly in</th></tr></thead><tbody>"
-      + kindRows.map(([k, v]) => { const top = Object.entries(v.tools).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([tl, n]) => esc(tl) + " (" + n + ")").join(", "); const m = KIND[k] || [k.replace(/_/g, " "), ""]; return "<tr><td><b>" + esc(m[0]) + "</b></td><td>" + num(v.n) + "</td><td class=\"muted\">" + esc(m[1]) + "</td><td>" + top + "</td></tr>"; }).join("")
+    wrong = "<h3>What went wrong</h3><table class=\"uv-t uv-kinds\"><thead><tr><th>kind</th><th>times</th><th>what it means</th><th>what to do</th><th>mostly in</th></tr></thead><tbody>"
+      + kindRows.map(([k, v]) => { const top = Object.entries(v.tools).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([tl, n]) => esc(tl) + " (" + n + ")").join(", "); const m = KIND[k] || [k.replace(/_/g, " "), "", ""]; return "<tr><td><b>" + esc(m[0]) + "</b></td><td>" + num(v.n) + "</td><td class=\"muted\">" + esc(m[1]) + "</td><td>" + esc(m[2] || "") + "</td><td>" + top + "</td></tr>"; }).join("")
       + "</tbody></table>";
   }
 
@@ -183,12 +225,13 @@ export function usageView(d, names) {
 
   // raw tables (folded)
   const COLS = ["calls", "errors", "error_pct", "refused", "writes", "gh", "gh_per_call", "avg_ms", "p50", "p95"];
-  const HEAD = ["calls", "failed", "failed %", "refused", "writes", "GitHub requests", "per call", "avg ms", "typical", "slow end"];
-  const tab = (rows, key, kh, f) => '<table class="uv-t"><thead><tr><th>' + esc(kh) + "</th>" + HEAD.map((h) => "<th>" + esc(h) + "</th>").join("") + "</tr></thead><tbody>" + (rows.length ? rows.map((r) => "<tr><td>" + esc(f ? f(r[key]) : r[key]) + "</td>" + COLS.map((c) => "<td>" + esc(r[c] ?? "") + "</td>").join("") + "</tr>").join("") : '<tr><td colspan="11" class="muted">nothing yet</td></tr>') + "</tbody></table>";
+  const HEAD = ["calls", "failed", "failed %", "blocked before running", "writes", "GitHub requests", "per call", "avg ms", "typical", "95% within"];
+  const cell = (r, c) => (c === "p50" ? spd(r[c]) : c === "p95" ? spd(r[c], true) : r[c] ?? "");
+  const tab = (rows, key, kh, f) => '<table class="uv-t"><thead><tr><th>' + esc(kh) + "</th>" + HEAD.map((h) => "<th>" + esc(h) + "</th>").join("") + "</tr></thead><tbody>" + (rows.length ? rows.map((r) => "<tr><td>" + esc(f ? f(r[key]) : r[key]) + "</td>" + COLS.map((c) => "<td>" + esc(cell(r, c)) + "</td>").join("") + "</tr>").join("") : '<tr><td colspan="11" class="muted">nothing yet</td></tr>') + "</tbody></table>";
   const details = '<details class="uv-det"><summary>All numbers (tables)</summary>'
     + "<h4>Per tool</h4>" + tab(d.by_tool || [], "tool", "tool")
     + "<h4>Per connection</h4>" + tab(d.by_conn || [], "conn", "connection", connName)
-    + "<h4>Per token</h4><p class=\"muted uv-small\">\u201c(internal:area)\u201d rows are the server\u2019s own GitHub requests outside tool calls (audit log, settings, ...).</p>" + tab(d.by_source || [], "source", "token", srcName)
+    + "<h4>Per token</h4><p class=\"muted uv-small\">\u201c(internal:area)\u201d rows are the server\u2019s own GitHub requests outside tool calls (audit log, settings, ...); \u201cno GitHub request\u201d = calls answered without asking GitHub (refused, dry runs, cached).</p>" + tab(d.by_source || [], "source", "token", srcName)
     + "</details>";
 
   return '<div class="uv">'
@@ -197,7 +240,7 @@ export function usageView(d, names) {
     + '<div class="uv-grid2"><div><h3>Busiest tools</h3>' + bars(tools) + '</div><div><h3>Busiest repositories</h3><p class="muted uv-small">dark part = writes</p>' + bars(repos, { cls: "uv-c2", ecls: "uv-c1" }) + "</div></div>"
     + '<div class="uv-grid2"><div>' + quota + "</div><div>" + share + "</div></div>"
     + wrong
-    + '<div class="uv-grid2"><div><h3>Connections (which agent called)</h3>' + bars(conns) + "</div><div>" + slowTxt + "</div></div>"
+    + '<div class="uv-grid2"><div><h3>Connections (which agent called)</h3>' + bars(conns) + perAgent + "</div><div>" + slowTxt + "</div></div>"
     + details + "</div>";
 }
 
@@ -208,4 +251,5 @@ export const USAGE_VIEW_CSS = ".uv{max-width:100%;min-width:0;overflow-wrap:anyw
   + ".uv-key{font-weight:normal;font-size:12px;color:#656d76;margin-left:.6rem}.uv-key i,.uv-legend i{display:inline-block;width:10px;height:10px;margin:0 .25rem 0 .5rem;border-radius:2px}.uv-legend{font-size:13px}.uv-legend span{white-space:nowrap}.uv-small{font-size:12px;margin:.2rem 0 .4rem}"
   + ".uv-grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1.2rem}.uv-bars{display:flex;flex-direction:column;gap:.3rem}.uv-row{display:grid;grid-template-columns:minmax(90px,38%) 1fr auto;gap:.5rem;align-items:center;font-size:13px}.uv-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.uv-track{width:100%;height:14px;background:#f6f8fa;border-radius:3px}.uv-num{white-space:nowrap;text-align:right}"
   + ".uv-share{width:100%;height:22px;border-radius:4px}.uv-t td,.uv-t th{font-size:13px}.uv-slow li{margin:.2rem 0}.uv-det{margin-top:1rem}.uv-det summary{cursor:pointer;font-weight:600}.uv-det table{margin-bottom:.8rem}"
-  + "@media (max-width:600px){.uv-row{grid-template-columns:1fr auto}.uv-row .uv-track{grid-column:1/3;grid-row:2}.uv-v{font-size:1.3rem}.uv-det{overflow-x:auto}}";
+  + ".uv-part{opacity:.45}.uv-line{fill:none;stroke:#8250df;stroke-width:2;stroke-linejoin:round}.uv-key i.uv-lk{height:3px;background:#8250df;vertical-align:middle}.uv-tip{min-height:1.2em;font-size:13px;margin:.2rem 0}.uv-tip:empty{display:none}[data-tip]{cursor:pointer}"
+  + "@media (max-width:600px){.uv-kinds thead{display:none}.uv-kinds tr{display:block;border-bottom:1px solid #d0d7de;padding:.3rem 0}.uv-kinds td{display:block;border:0;padding:.1rem 0}.uv-row{grid-template-columns:1fr auto}.uv-row .uv-track{grid-column:1/3;grid-row:2}.uv-v{font-size:1.3rem}.uv-det{overflow-x:auto}}";
