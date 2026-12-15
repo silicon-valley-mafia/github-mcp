@@ -14,7 +14,7 @@
 // worked). The reply budget (shaping.mjs) still applies.
 import { parseApiCall } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
-import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 // TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
 const API_UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -166,6 +166,10 @@ export function guard(call, args, env = process.env) {
     }
     if (API_UNCHECKABLE_RE.test(call.path)) {
       const why = uncheckableWriteRefusal(`github_api ${call.method} ${call.path}`);
+      if (why) return why;
+    }
+    if (/^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/i.test(call.path)) {
+      const why = copyWriteRefusal(`github_api ${call.method} ${call.path}`);
       if (why) return why;
     }
   }

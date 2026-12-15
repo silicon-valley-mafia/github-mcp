@@ -321,7 +321,32 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     token_access: parseTokenAccess(p.token_access) ?? "default",
     // 2026-12-15 full_app (the full-permission App's command tool): "off" (default) | { max_risk 1-5, allow, deny }.
     full_app: parseFullAppPolicy(p.full_app) ?? "off",
+    // 2026-12-15 (owner: "nice to have, by default allow"): true = forks, repositories made from a template and fork
+    // syncs (they bring in another repository's files, workflow files included, without naming them) need workflow
+    // writes ON for this connection, like full_app. Default false = allowed as before.
+    copy_needs_workflows: parseOnOff(p.copy_needs_workflows),
   };
+}
+
+// true only for true / "true" / "on" / "yes" / 1; anything else (missing, invalid) = false (the default).
+export function parseOnOff(v) {
+  if (v === true || v === 1) return true;
+  return ["true", "on", "yes", "1"].includes(String(v ?? "").trim().toLowerCase());
+}
+
+// Calls that copy another repository's files in without naming them (copy_needs_workflows).
+const COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "create_repository_using_template"]);
+export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/i;
+export function isCopyCall(tool, args = {}, api = null, ghc = null) {
+  if (COPY_TOOLS.has(tool)) return true;
+  if (tool === "github_api") { const c = api || parseApiCall(args); return !c.error && c.write && !c.graphql && COPY_API_RE.test(c.path); }
+  if (tool === "gh_run") { const g = ghc || parseGhCall(args); return !g.error && g.group === "repo" && g.sub === "sync"; }
+  return false;
+}
+// Header for the runner's second check: "1" when this connection's copies must be refused (option on, workflow
+// writes not ON, or "Lock code" in force). Built from the profile only; a client's own x-mcp-* headers never pass.
+export function copyGuardHeader(profile, codeLocked = false) {
+  return profile && profile.copy_needs_workflows && (codeLocked || profile.workflow_writes !== "on") ? "1" : "";
 }
 
 // #155 token_access input -> "default" | [names]; undefined = invalid. "main" = the owner's own token (MCP_GH_PAT),
@@ -740,6 +765,10 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
         // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
         || (ghc && ghc.group === "repo" && ghc.sub === "sync");
       if (uncheckable) return no("path_denied", `This connection has protected paths, and ${tool} changes files it does not name, so it can't be checked file by file; use the file tools (admin page → protected paths).`);
+    }
+    // 2026-12-15 option copy_needs_workflows (default off): forks / template copies / fork syncs need workflow writes ON
+    if (p.copy_needs_workflows && p.workflow_writes !== "on" && isCopyCall(tool, args, api, ghc)) {
+      return no("workflow_not_allowed", `${tool === "github_api" ? `github_api ${api.method} ${api.path}` : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
     }
     const apiPath = api ? apiContentsPath(args) : null;
     const named = tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path })

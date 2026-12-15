@@ -21,7 +21,7 @@ import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
-import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader } from "./profiles.js";
+import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos } from "./full-app.js";
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) {
@@ -957,6 +957,9 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") {
     const dp = denyPathsHeader(conn ? conn.profile : null);
     if (dp) auditExtra = { ...auditExtra, "x-mcp-deny-paths": dp };
+    // 2026-12-15 copy_needs_workflows: forks / template copies / fork syncs refused on the runner too (second check)
+    const cpg = copyGuardHeader(conn ? conn.profile : null, !!((conn && conn.codeGuard) || codeGuardOf(null, env)).lock);
+    if (cpg) auditExtra = { ...auditExtra, "x-mcp-copy-guard": cpg };
   }
   // 2026-12-15 full_app: the switch, App and this connection's policy for the runner's own second check (no header =
   // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
