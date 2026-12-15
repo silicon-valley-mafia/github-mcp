@@ -96,6 +96,18 @@ try {
   r = await modern("ping");
   check("modern: ping -> 404 / -32601", r.status === 404 && r.body && r.body.error && r.body.error.code === -32601, `status ${r.status}`);
 
+  // PR #415: an OFFICIAL tool from a modern client (its _meta names the protocol version) failed with
+  // "[id] header ... does not match request [id] ..." (ChatGPT, audit 2026-12-14/15). Other errors only warn.
+  {
+    const [lo, lr] = (process.env.GITHUB_REPOSITORY || "your-name/github-mcp").split("/");
+    r = await modern("tools/call", { name: "list_commits", arguments: { owner: lo, repo: lr, perPage: 1 } }, "list_commits");
+    const lc = r.body && r.body.result;
+    const lt = String((lc && lc.content && lc.content[0] && lc.content[0].text) || JSON.stringify(r.body && r.body.error)).slice(0, 120);
+    const clash = /does not match request|protocolVersion/i.test(lt);
+    if (lc && lc.isError && !clash) warn("modern: official tool (list_commits) answered with an error", lt);
+    else check("modern: official tool (list_commits) - protocol _meta not forwarded", r.status === 200 && !!lc && !lc.isError, `status ${r.status}, ${lt}`);
+  }
+
   // F2 (Worker 0.36.0): a destructive call from a client with form elicitation is asked first (MRTR). Never confirmed
   // here, so nothing runs: ask -> decline -> CANCELLED_BY_USER; a changed requestState -> -32602.
   {
