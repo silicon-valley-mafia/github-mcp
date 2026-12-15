@@ -336,7 +336,8 @@ export function parseOnOff(v) {
 
 // Calls that copy another repository's files in without naming them (copy_needs_workflows).
 const COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "create_repository_using_template"]);
-export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/i;
+// baOC02 PR #409 round 2: also the temporary private fork of a security advisory
+export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate|security-advisories\/[^/]+\/forks)\/?$/i;
 // GraphQL mutations that copy a repository in (baOC02 PR #409 round 1): field names are plain tokens in the query
 // text (aliases keep them: "x: cloneTemplateRepository"), so a word match finds them.
 export const COPY_GRAPHQL_RE = /\b(cloneTemplateRepository|forkRepository|mergeUpstream|syncFork)\b/;
@@ -848,7 +849,7 @@ function checkFullApp(p, args, now, opts) {
   if (!v.ok) return v;
   // baOC02 rounds 13-14: syncing a fork, creating a fork and creating a repository from a template bring in another
   // repository's files, workflow files included, without naming them
-  if (c.method !== "GET" && /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/.test(req.path) && p.workflow_writes !== "on")
+  if (c.method !== "GET" && COPY_API_RE.test(req.path) && p.workflow_writes !== "on")
     return no("workflow_not_allowed", `full_app "${c.name}" can bring workflow files in from another repository; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.`);
   const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
   if (!TIER_ALLOWS[p.tier].has(effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" with these arguments is a ${effect} action.`);

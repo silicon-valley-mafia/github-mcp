@@ -29,6 +29,7 @@ test("github_api: POST forks / generate / merge-upstream refused with the header
     assert.match(String(g({ method: "POST", path: "/repos/me/app/forks", body: {} })), /copies need workflow writes/);
     assert.match(String(g({ method: "POST", path: "/repos/me/tpl/generate", body: { owner: "me", name: "n" } })), /copies need workflow writes/);
     assert.match(String(g({ method: "POST", path: "/repos/me/app/merge-upstream", body: { branch: "main" } })), /copies need workflow writes/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/security-advisories/GHSA-xxxx-yyyy-zzzz/forks", body: {} })), /copies need workflow writes/, "baOC02 round 2");
     assert.equal(g({ method: "GET", path: "/repos/me/app/forks" }), null, "listing forks is a read");
     assert.equal(g({ method: "POST", path: "/repos/me/app/issues", body: { title: "t" } }), null);
   });

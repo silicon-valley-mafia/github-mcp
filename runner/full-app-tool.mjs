@@ -8,7 +8,7 @@
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
 import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
-import { parseApiCall, graphqlIsWrite } from "../worker/src/profiles.js";
+import { parseApiCall, graphqlIsWrite, COPY_API_RE } from "../worker/src/profiles.js";
 import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
@@ -231,7 +231,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     // #126 merges / ref moves that bring in workflow changes, with the App's own token
     if (c.effect !== "read") {
       // baOC02 rounds 13-14: fork sync / fork / template copy bring in another repository's files (workflows included)
-      if (/^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/.test(req.path) && !workflowsAllowed()) fail("syncing a fork, forking or copying a template can bring in workflow files from another repository; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
+      if (COPY_API_RE.test(req.path) && !workflowsAllowed()) fail("syncing a fork, forking or copying a template can bring in workflow files from another repository; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
       const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, req.body);
       if (wf) fail(wf);
     }

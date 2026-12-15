@@ -77,6 +77,15 @@ test("baOC02 round 1: presets keep the option; switching it off counts as wideni
   assert.ok(!wideningChanges(P({}), P({ copy_needs_workflows: true }), T).some((x) => /copies/.test(x)), "switching it on narrows");
 });
 
+test("baOC02 round 2: a security advisory's temporary private fork is a copy (github_api + full_app rule)", () => {
+  const a = { method: "POST", path: "/repos/me/app/security-advisories/GHSA-xxxx-yyyy-zzzz/forks" };
+  assert.equal(isCopyCall("github_api", a), true);
+  const v = checkCall(P({ copy_needs_workflows: true }), "github_api", a);
+  assert.equal(v.code, "workflow_not_allowed");
+  assert.equal(checkCall(P({}), "github_api", a).ok, true, "option off: unchanged");
+  assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/security-advisories/GHSA-x/forks" }), false);
+});
+
 test("isCopyCall: GraphQL and reads are never copies", () => {
   assert.equal(isCopyCall("github_api", { graphql: "query { viewer { login } }" }), false);
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/forks" }), false);

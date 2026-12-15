@@ -12,7 +12,7 @@
 // verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
 // in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
 // worked). The reply budget (shaping.mjs) still applies.
-import { parseApiCall, COPY_GRAPHQL_RE } from "../worker/src/profiles.js";
+import { parseApiCall, COPY_GRAPHQL_RE, COPY_API_RE } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 // TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
@@ -170,7 +170,7 @@ export function guard(call, args, env = process.env) {
       const why = uncheckableWriteRefusal(`github_api ${call.method} ${call.path}`);
       if (why) return why;
     }
-    if (/^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/i.test(call.path)) {
+    if (COPY_API_RE.test(call.path)) {
       const why = copyWriteRefusal(`github_api ${call.method} ${call.path}`);
       if (why) return why;
     }
