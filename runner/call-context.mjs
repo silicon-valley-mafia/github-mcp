@@ -84,6 +84,16 @@ export function noteExtraTokenUsed(name) {
   if (!s.usedTokens) s.usedTokens = [];
   if (!s.usedTokens.includes(name)) s.usedTokens.push(name);
 }
+// usage batch 2 (2026-12-15): highest full_app risk level this call ran (1-5), for its audit line (full_app risk history).
+export function noteRisk(n) {
+  const s = als.getStore();
+  if (!s || !Number.isInteger(n) || n < 1 || n > 5) return;
+  s.risk = Math.max(s.risk || 0, n);
+}
+export function callRisk() {
+  const s = als.getStore();
+  return s && s.risk ? s.risk : 0;
+}
 export function extraTokensUsed() {
   const s = als.getStore();
   return s && Array.isArray(s.usedTokens) ? [...s.usedTokens] : [];

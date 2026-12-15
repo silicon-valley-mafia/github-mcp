@@ -9,7 +9,7 @@
 // changes are checked with the same workflow guard.
 import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
-import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+import { noteRisk, fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
 // credentials some commands return (runner registration tokens, scoped / installation tokens, the leaked value in a
@@ -136,7 +136,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
     if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
     if (!accountVisible(ctx.owners, t.account)) fail("the App's installation is not on one of this connection's repository owners");
-    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
+    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; noteRisk(c.risk); stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
     const r = await fetchImpl(API + "/graphql", { method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
       body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
     const text = (await r.text()).slice(0, MAX_TEXT);
@@ -156,7 +156,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
     if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, signed_with: "the App's key", request: { method: req.method, path: req.path + qs, ...(req.body !== undefined ? { body: req.body } : {}) } }; }
     if (!appTokens || !appTokens.fullAppJwtFetch) fail("no App keys on this runner");
-    const o = await appTokens.fullAppJwtFetch({ name: ctx.app, method: req.method, path: req.path + qs, body: req.body });
+    // risk history (PR #413 review): counted when the request is really sent (even if it then fails), not for a refusal
+    const o = await appTokens.fullAppJwtFetch({ name: ctx.app, method: req.method, path: req.path + qs, body: req.body, onDispatch: () => noteRisk(c.risk) });
     if (o.problem) fail(o.problem);
     stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: "(App)", at: new Date().toISOString() };
     const text = (await o.response.text()).slice(0, MAX_TEXT);
@@ -237,7 +238,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       if (wf) fail(wf);
     }
     stats.runs++;
-    stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1;
+    stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; noteRisk(c.risk);
     stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
     const headers = { authorization: `Bearer ${t.token}`, accept: req.accept || "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" };
     if (req.body !== undefined) headers["content-type"] = "application/json";

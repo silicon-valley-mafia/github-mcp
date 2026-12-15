@@ -133,3 +133,12 @@ test("usage batch 2: compare line + filter note", () => {
   assert.doesNotMatch(nz, /none in the day before/);
   assert.doesNotMatch(usageView(base, {}), /Compared with|Showing/);
 });
+
+test("usage batch 2: full_app risk table + writes per repository", () => {
+  const h = usageView({ totals: { calls: 1 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: [], missing: [],
+    full_app: { by_risk: { 5: 1 }, by_conn: [{ conn: "abc", total: 1, 5: 1 }] }, repo_writes: [{ repo: "o/<r>", writes: 3, days: 2, busiest_day: "2026-12-15", busiest: 2 }] }, { abc: "bridge" });
+  assert.match(h, /full_app commands by risk level/);
+  assert.match(h, /<td>bridge \(abc\)<\/td><td>0<\/td><td>0<\/td><td>0<\/td><td>0<\/td><td class="err">1<\/td>/);
+  assert.match(h, /<td>o\/&lt;r&gt;<\/td><td>3<\/td><td>2<\/td><td>2026-12-15 \(2\)<\/td>/);
+  assert.doesNotMatch(usageView({ totals: { calls: 0 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: [], missing: [] }, {}), /full_app commands|Writes per repository/);
+});

@@ -5,7 +5,7 @@
 // Events hold who/what/where, never argument values: time, connection id, tool, effect, decision, code, repo,
 // branch, first path, outcome, duration. Errors of kind "other" also keep a short cleaned message (msg, errMsgOf).
 
-import { extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
+import { callRisk, extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
 import { rollupUpdater, usageSettings } from "./usage-rollup.mjs";
 import { PATTERNS as SECRET_SHAPES } from "./redact.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
@@ -14,7 +14,7 @@ const MAX_BUFFER = 5000; // default; AUDIT_MAX_BUFFER (admin page -> runner sett
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
 // src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
 // internal area of a "(internal)" line (audit, labels, guards, polling, other).
-const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16, msg: 160, trace: 32 };
+const FIELD = { at: 40, conn: 16, tool: 80, effect: 16, decision: 8, code: 40, repo: 140, branch: 120, path: 200, outcome: 8, lock: 8, token: 100, src: 200, area: 16, test: 1, err: 16, msg: 160, trace: 32, risk: 1 };
 
 // Validates one event from the Worker and keeps only known, short fields.
 export function cleanEvent(e) {
@@ -26,6 +26,7 @@ export function cleanEvent(e) {
   }
   if (Number.isFinite(Number(e.ms)) && e.ms !== null && e.ms !== undefined) out.ms = Math.max(0, Math.round(Number(e.ms)));
   if (e.gh !== null && e.gh !== undefined && e.gh !== "" && Number.isFinite(Number(e.gh)) && Number(e.gh) >= 0) out.gh = Math.round(Number(e.gh)); // 0 kept (PR #410): "no GitHub request", not "unknown"
+  if (out.risk && !/^[1-5]$/.test(out.risk)) delete out.risk; // full_app risk level (usage batch 2)
   if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;
   if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
@@ -337,7 +338,8 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       const msg = err ? errMsgOf(replyText, err) : undefined;
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } else e.gh = 0; }
+      const risk = callRisk(); // usage batch 2: full_app risk level of this call
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } else e.gh = 0; if (risk) e.risk = String(risk); }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);
