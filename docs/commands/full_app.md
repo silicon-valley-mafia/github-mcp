@@ -19,7 +19,7 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 | argument | type | required | meaning |
 |---|---|---|---|
 | `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" \| "graphql" |  | default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token |
-| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 4) |
+| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 5) |
 | `variables` | object |  | action graphql: GraphQL variables |
 | `command` | string |  | command name from find, e.g. create-an-issue |
 | `params` | object |  | path parameters (owner, repo, issue_number, ...) and other fields |
@@ -109,7 +109,7 @@ then run.
   `orgs/delete-attestations-by-id`); an allow pattern matches the full name only.
 - **GraphQL**: `{action: "graphql", graphql, variables?, account?}` (or just `graphql`) runs GraphQL with the App's
   token - Discussions, Projects (v2), merge queues and other things REST lacks. Judged as `graphql-query` (risk 2,
-  read) or `graphql-mutation` (risk 4, write); `-graphql-*` denies both; repo-limited connections are refused (a
+  read) or `graphql-mutation` (risk 5, destructive: needs level 5 and the full tier); `-graphql-*` denies both; repo-limited connections are refused (a
   GraphQL call can't be tied to one repository), read-only connections may only query.
 - **Commands that act as a user** (about 100: your emails, SSH / GPG keys, followers, starring, user codespaces ...):
   GitHub refuses an installation token there. They run with the token of a user signed in to the App (admin page ->

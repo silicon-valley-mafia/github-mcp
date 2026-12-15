@@ -172,10 +172,10 @@ export function policyProblem(policy, c) {
 export const ACTIONS = ["run", "find", "schema", "permissions", "accounts", "graphql"];
 // Second pass (gaAA01 #2): GraphQL with the App's token (Discussions, Projects, merge queues... have little or no
 // REST). Judged as two pseudo-commands so risk levels and patterns apply: graphql-query (risk 2, read) and
-// graphql-mutation (risk 4, write); "-graphql-*" in a policy denies both.
+// graphql-mutation (risk 5, destructive: a mutation can delete anything - baOC02 round 7); "-graphql-*" in a policy denies both.
 export function graphqlCommand(isWrite) {
   return isWrite
-    ? { name: "graphql-mutation", method: "GRAPHQL", path: "/graphql", risk: 4, effect: "write", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] }
+    ? { name: "graphql-mutation", method: "GRAPHQL", path: "/graphql", risk: 5, effect: "destructive", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] }
     : { name: "graphql-query", method: "GRAPHQL", path: "/graphql", risk: 2, effect: "read", installation: true, perms: [], kinds: "ROUE", category: "graphql", sub: "graphql", params: [] };
 }
 export function actionOf(args) {

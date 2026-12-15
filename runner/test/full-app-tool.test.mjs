@@ -259,11 +259,11 @@ test("batch 2: graphql action with the App token - query risk 2, mutation risk 4
     assert.equal(q.command, "graphql-query"); assert.equal(q.risk, 2); assert.equal(q.data.data.viewer.login, "bot");
     assert.equal(sent[0].url, "https://api.github.com/graphql"); assert.equal(sent[0].auth, "Bearer ghs_rw_me");
     const m = await run({ graphql: "mutation($id:ID!){ addDiscussionComment(input:{discussionId:$id, body:\"x\"}){ clientMutationId } }", variables: { id: "D_1" }, account: "me" });
-    assert.equal(m.command, "graphql-mutation"); assert.equal(m.risk, 4);
+    assert.equal(m.command, "graphql-mutation"); assert.equal(m.risk, 5);
     assert.deepEqual(sent[1].body.variables, { id: "D_1" });
   });
   await as(hdr({ max_risk: 3, allow: [], deny: [] }), async () => {
-    await assert.rejects(run({ action: "graphql", graphql: "mutation { x }", account: "me" }), /risk 4/);
+    await assert.rejects(run({ action: "graphql", graphql: "mutation { x }", account: "me" }), /risk 5/);
     assert.equal((await run({ action: "graphql", graphql: "{ viewer { login } }", account: "me" })).risk, 2);
   });
   await as(hdr({ max_risk: 5, allow: [], deny: ["graphql-*"] }), async () => {

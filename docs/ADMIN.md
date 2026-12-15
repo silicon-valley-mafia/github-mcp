@@ -519,7 +519,7 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
 - **Check installations + missing permissions**: lists the chosen App's approved installations and, for each, the
   permissions the App commands use that it does not have (fix: App settings -> Permissions; the installation owner
   then accepts the new permissions).
-- **GraphQL with the App** (folded box under the command runner): query = risk 2, mutation = risk 4 (asks first);
+- **GraphQL with the App** (folded box under the command runner): query = risk 2, mutation = risk 5 (type "mutation" to run it);
   dry run first, every run logged.
 - Creating an App here: **Permissions** has two fill buttons - the verified set (55, GitHub's published list) and
   **every permission the App commands use** (experimental: GitHub's published manifest list is shorter than its web

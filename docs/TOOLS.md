@@ -300,7 +300,7 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 | argument | type | required | meaning |
 |---|---|---|---|
 | `action` | "run" \| "find" \| "schema" \| "permissions" \| "accounts" \| "graphql" |  | default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token |
-| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 4) |
+| `graphql` | string |  | action graphql: the GraphQL document (query = risk 2, mutation = risk 5) |
 | `variables` | object |  | action graphql: GraphQL variables |
 | `command` | string |  | command name from find, e.g. create-an-issue |
 | `params` | object |  | path parameters (owner, repo, issue_number, ...) and other fields |

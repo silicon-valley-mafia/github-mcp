@@ -802,7 +802,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
       const args = { action: "graphql", graphql: b.graphql, variables: b.variables && typeof b.variables === "object" ? b.variables : undefined, account: b.account ? String(b.account) : undefined, dry_run: b.dry_run === true };
       const out = deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" };
-      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} GraphQL ${graphqlIsWrite(b.graphql) ? "mutation (risk 4)" : "query (risk 2)"} -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
+      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} GraphQL ${graphqlIsWrite(b.graphql) ? "mutation (risk 5)" : "query (risk 2)"} -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
       await saveState(env, s);
       return j(out);
     }
@@ -1209,7 +1209,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p>query (JSON object, optional)<br><textarea id="farq" rows="2" cols="60" spellcheck="false"></textarea></p>
 <p>body (JSON, optional)<br><textarea id="farb" rows="5" cols="60" spellcheck="false"></textarea></p>
 <p><button id="fadry">Dry run (show the request)</button> <button id="fago" class="danger">Run</button> <span id="farmsg"></span></p><pre id="farout" class="fout"></pre></div>
-<details><summary>GraphQL with the App (Discussions, Projects, merge queues ...)</summary><p class="muted">A query is risk 2, a mutation risk 4 (asks first). Account = which installation.</p>
+<details><summary>GraphQL with the App (Discussions, Projects, merge queues ...)</summary><p class="muted">A query is risk 2, a mutation risk 5 (type "mutation" to confirm). Account = which installation.</p>
 <p><textarea id="fagq" rows="5" cols="60" spellcheck="false" placeholder="query { viewer { login } }"></textarea></p>
 <p>variables (JSON, optional)<br><textarea id="fagv" rows="2" cols="60" spellcheck="false"></textarea></p>
 <p>account: <input id="faga" class="s9"> <button id="fagdry">Dry run</button> <button id="fagrun" class="danger">Run</button> <span id="fagmsg"></span></p><pre id="fagout" class="fout"></pre></details>
@@ -1490,7 +1490,7 @@ async function faSet(on){const {s,d}=await api("/admin/api/fullapp",on===false?{
 $("faacc").onclick=async()=>{$("faaccmsg").textContent="asking the runner\u2026";$("faaccout").innerHTML="";const {s,d}=await api("/admin/api/fullapp",{action:"accounts"},60000);if(s!==200||d.error||d.isError){$("faaccmsg").innerHTML='<span class="err">'+esc(d.error||d.text||("error "+s))+'</span>';return}let r;try{r=JSON.parse(d.text)}catch(e){$("faaccmsg").textContent=d.text;return}$("faaccmsg").textContent=r.accounts.length+" approved installation(s) of "+r.app;
 $("faaccout").innerHTML='<table><thead><tr><th>account</th><th>type</th><th>missing permissions</th></tr></thead><tbody>'+(r.accounts.length?r.accounts.map((a)=>'<tr><td>'+esc(a.account)+'</td><td>'+esc(a.type||"")+'</td><td>'+(a.missing_permissions===undefined?'<span class="muted">GitHub did not say</span>':a.missing_permissions?'<details><summary class="warn">'+a.missing_permissions+' missing</summary><code>'+esc(a.missing.join(" "))+'</code></details>':'<span class="ok">none - every command can run</span>')+'</td></tr>').join(""):'<tr><td colspan="3" class="muted">none approved yet (GitHub Apps page)</td></tr>')+'</tbody></table>'};
 const faGql=async(dry)=>{const q=$("fagq").value.trim();if(!q){$("fagmsg").textContent="write a query first";return}let v;if($("fagv").value.trim()){try{v=JSON.parse($("fagv").value)}catch(e){$("fagmsg").textContent="variables: not valid JSON";return}}
-const mut=q.indexOf("mutation")>=0;if(!dry&&mut&&!confirm("Run this GraphQL mutation (risk 4) with the full-permission App for real?"))return;$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
+const mut=q.indexOf("mutation")>=0;if(!dry&&mut&&(prompt("Risk 5: a GraphQL mutation can change or delete anything the App reaches. Type mutation to run it for real:")||"").trim()!=="mutation"){$("fagmsg").textContent="not run";return}$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
 const {s,d}=await api("/admin/api/fullapp",{action:"graphql",graphql:q,variables:v,account:$("faga").value.trim()||undefined,dry_run:dry},120000);$("fagmsg").textContent=s===200?(d.isError?"refused / failed":"done"):"error "+s;$("fagout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fagdry").onclick=()=>faGql(true);$("fagrun").onclick=()=>faGql(false);
 $("fasave").onclick=()=>faSet();$("faoff").onclick=()=>faSet(false);

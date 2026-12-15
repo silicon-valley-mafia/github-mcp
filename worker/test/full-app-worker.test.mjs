@@ -302,7 +302,7 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.equal(r.status, 400);
     ({ r } = await a("/admin/api/fullapp", { body: { action: "accounts" } }));
     assert.equal(r.status, 200); assert.equal(forwarded[1].body.params.arguments.action, "accounts");
-    assert.ok((await a("/admin/api/state", { method: "GET" })).d.log.some((e) => /GraphQL mutation \(risk 4\)/.test(e.what)));
+    assert.ok((await a("/admin/api/state", { method: "GET" })).d.log.some((e) => /GraphQL mutation \(risk 5\)/.test(e.what)));
     // live count for the chips
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "count", full_app: "5" } }));
     assert.equal(d.allowed, d.total);
@@ -394,11 +394,14 @@ test("batch 2: full_app graphql is judged on the Worker (risk, deny, level, repo
   assert.equal(g(P({ full_app: "3" }), "{ viewer { login } }").ok, true);
   assert.equal(g(P({ full_app: "5 -graphql-*" }), "{ a }").code, "full_app_policy");
   assert.equal(g(P({ tier: "read-only" }), "mutation { x }").code, "tier_too_low");
+  // baOC02 round 7: a mutation is risk 5 + destructive (needs the full tier, like a REST deletion)
+  assert.equal(g(P({ tier: "read-write" }), "mutation { deleteRepository(input:{repositoryId:\"R\"}){ clientMutationId } }").code, "tier_too_low");
+  assert.equal(g(P({ full_app: "4" }), "mutation { x }").code, "full_app_policy");
   assert.equal(g(P({ repos: ["me/app"] }), "{ a }").code, "repo_not_allowed");
   assert.equal(checkCall(P(), "full_app", { action: "graphql" }, Date.now(), ONx).code, "bad_arguments");
   assert.equal(checkCall(P(), "full_app", { graphql: "{ a }" }, Date.now(), { fullApp: { on: false } }).code, "full_app_off");
   assert.equal(effectOf("full_app", { graphql: "{ a }" }), "read");
-  assert.equal(effectOf("full_app", { graphql: "mutation { a }" }), "write");
+  assert.equal(effectOf("full_app", { graphql: "mutation { a }" }), "destructive");
 });
 
 test("risk by arguments: update-a-repository with harmless fields only is risk 3 (gaAA01 #22)", async () => {

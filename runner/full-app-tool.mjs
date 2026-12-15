@@ -62,7 +62,7 @@ export const FULL_APP_TOOL = {
     type: "object",
     properties: {
       action: { type: "string", enum: ["run", "find", "schema", "permissions", "accounts", "graphql"], description: "default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token" },
-      graphql: { type: "string", description: "action graphql: the GraphQL document (query = risk 2, mutation = risk 4)" },
+      graphql: { type: "string", description: "action graphql: the GraphQL document (query = risk 2, mutation = risk 5)" },
       variables: { type: "object", description: "action graphql: GraphQL variables" },
       command: { type: "string", description: "command name from find, e.g. create-an-issue" },
       params: { type: "object", description: "path parameters (owner, repo, issue_number, ...) and other fields" },
@@ -115,7 +115,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     return null;
   };
-  // GraphQL with the App's installation token (second pass, gaAA01 #2): graphql-query risk 2 / graphql-mutation risk 4
+  // GraphQL with the App's installation token (second pass, gaAA01 #2): graphql-query risk 2 / graphql-mutation risk 5
   async function graphql(ctx, args) {
     if (typeof args.graphql !== "string" || !args.graphql.trim()) fail("graphql: give graphql (the document) and optional variables");
     if (args.graphql.length > 100000) fail("graphql: the document is longer than 100,000 characters");

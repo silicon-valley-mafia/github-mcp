@@ -172,7 +172,7 @@ export function effectOf(tool, args = {}) {
   if (tool === "full_app") {
     const act = fullAppAction(args);
     if (act === "invalid") return "write";
-    if (act === "graphql") return typeof args.graphql === "string" && !graphqlIsWrite(args.graphql) ? "read" : "write";
+    if (act === "graphql") return typeof args.graphql === "string" && !graphqlIsWrite(args.graphql) ? "read" : "destructive";
     if (act !== "run") return "read";
     const c = fullAppCatalog().get(String(args.command || ""));
     return c ? fullAppEffective(c, args).effect : "write";
