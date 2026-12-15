@@ -10,6 +10,7 @@ import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { FULL_PERMISSIONS } from "./app-manifest.js";
+import { rerunConfig, RERUN_KEY } from "./rerun-dropped.js";
 import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { readCapped } from "./oauth.js"; // low list: capped bodies
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
@@ -1010,17 +1011,22 @@ async function handleAdminLocked(request, env, path, deps) {
   // registered; never wakes one), extra-token state and the connection list.
   if (path === "/admin/api/status" && request.method === "GET") {
     const now = Date.now();
-    const [health, live, extra, tokenStatus, conns, scheduled] = await Promise.all([
+    const rcfg = rerunConfig(env);
+    const [health, live, extra, tokenStatus, conns, scheduled, rerunState] = await Promise.all([
       deps.health ? deps.health(env).catch(() => null) : null,
       deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: String(e && e.message || e).slice(0, 120) })) : null,
       loadExtra(env).then(publicView).catch(() => null),
       loadRunnerStatus(env).catch(() => null),
       connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
       scheduledRuns(env).catch(() => []),
+      rcfg.on && env.STATE ? env.STATE.get(RERUN_KEY, "json").catch(() => null) : null,
     ]);
+    const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
-      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, now }),
+      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
+      rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
+        log: ((rerunState && rerunState.log) || []).slice(0, 10), last: (rerunState && rerunState.last) || null } : { off: true },
       last_handover: s.last_handover || null,
       paused: conns.paused || null,
       code_guard: conns.code_guard ? { ...conns.code_guard, default_spec: defaultCodeGuardSpec(env) } : null, // G8

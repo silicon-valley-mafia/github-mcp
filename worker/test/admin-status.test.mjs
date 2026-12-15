@@ -706,3 +706,43 @@ test("admin pages: /admin/<page> for every page, same element ids on each, only 
   }
   assert.notEqual((await get("/admin/nonsense")).status, 200, "not a page");
 });
+
+// #427 follow-up (2026-12-15): the dropped-job re-run's KV state shows on the Status tab (alerts + rerun_dropped).
+test("rerunAlerts: off / no check yet / stale / errors / re-runs in 24 h / gave up", async () => {
+  const { rerunAlerts } = await import("../src/admin-status.js");
+  const now = Date.parse("2026-12-15T23:00:00Z");
+  const at = (min) => new Date(now - min * 60e3).toISOString();
+  assert.deepEqual(rerunAlerts(null, now), []);
+  assert.deepEqual(rerunAlerts({ on: false, state: { checked_at: at(999), last: { errors: ["x"] } } }, now), [], "off: nothing at all");
+  assert.deepEqual(rerunAlerts({ on: true, minutes: 10, state: null }, now).map((a) => a.level), ["info"]);
+  assert.match(rerunAlerts({ on: true, minutes: 10, state: null }, now)[0].text, /no check recorded yet .* every 10 min/);
+  assert.deepEqual(rerunAlerts({ on: true, minutes: 10, state: { checked_at: at(29), last: {} } }, now), [], "29 min: fine (2x10+10)");
+  const stale = rerunAlerts({ on: true, minutes: 10, state: { checked_at: at(31), last: {} } }, now);
+  assert.equal(stale[0].level, "warn"); assert.match(stale[0].text, /31 min ago/);
+  const st = { checked_at: at(2), total: 7,
+    log: [{ repo: "o/r", run_id: 5, workflow: "dev: test", branch: "b", attempt: 1, jobs: 2, at: at(30) }, { repo: "o/r", run_id: 4, attempt: 2, jobs: 1, at: at(60 * 25) }],
+    last: { errors: ["o/r: runs 502"], skipped: [{ repo: "o/r", run_id: 9, branch: "c", reason: "limit: 3 re-run(s) already" }, { repo: "o/r", run_id: 8, reason: "branch gone" }] } };
+  const a = rerunAlerts({ on: true, minutes: 10, state: st }, now);
+  assert.deepEqual(a.map((x) => x.level), ["warn", "info", "info"]);
+  assert.match(a[0].text, /1 error\(s\): o\/r: runs 502/);
+  assert.match(a[1].text, /1 run\(s\) re-run in the last 24 h \(7 in all\); newest o\/r run 5 "dev: test" on b, attempt 1 -> 2, 2 job\(s\)/);
+  assert.match(a[2].text, /gave up on o\/r run 9 \(c\) after the re-run limit/);
+  assert.ok(!a[2].text.includes("run 8"), "other skip reasons are not 'gave up'");
+});
+
+test("status endpoint: rerun_dropped from KV + its alerts; RERUN_DROPPED=off hides both", async () => {
+  const env = setup();
+  const cookie = await loggedIn(env);
+  const checked = new Date(Date.now() - 60e3).toISOString();
+  env.STATE.m.set("rerun_dropped", JSON.stringify({ checked_at: checked, total: 1,
+    log: [{ repo: "o/github-mcp", run_id: 77, attempt: 1, jobs: 1, at: checked }], last: { reran: 1, skipped: [], errors: [] } }));
+  let { d } = await call(env, "/admin/api/status", { method: "GET", cookie });
+  assert.equal(d.rerun_dropped.checked_at, checked);
+  assert.equal(d.rerun_dropped.total, 1);
+  assert.equal(d.rerun_dropped.log[0].run_id, 77);
+  assert.ok(d.alerts.some((x) => x.level === "info" && /dropped-job re-run: 1 run\(s\) re-run .* run 77/.test(x.text)));
+  env.RERUN_DROPPED = "off";
+  ({ d } = await call(env, "/admin/api/status", { method: "GET", cookie }));
+  assert.deepEqual(d.rerun_dropped, { off: true });
+  assert.ok(!d.alerts.some((x) => /dropped-job re-run/.test(x.text)));
+});

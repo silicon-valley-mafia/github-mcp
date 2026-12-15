@@ -26,8 +26,33 @@ export function noRunnerOnly(jobs) {
   return n;
 }
 
+// Dropped-job re-run (#427, worker/src/rerun-dropped.js) on the admin page: rerun = { on, minutes, state } where state is
+// KV "rerun_dropped" ({ checked_at, total, log: [newest re-runs], last: { reran, skipped, errors } }). Off -> nothing.
+// warn: the last check had errors, or no check for 2x the interval + 10 min (Worker cron not running?).
+// info: re-runs in the last 24 h (the newest named), runs it gave up on (limit), "no check yet" right after a deploy.
+export function rerunAlerts(rerun, now = Date.now()) {
+  const out = [];
+  if (!rerun || !rerun.on) return out;
+  const st = rerun.state;
+  const p = "dropped-job re-run";
+  if (!st || !st.checked_at) return [{ level: "info", text: `${p}: no check recorded yet (the Worker cron checks every ${rerun.minutes || 10} min)` }];
+  const age = now - Date.parse(st.checked_at);
+  if (age > (2 * (rerun.minutes || 10) + 10) * 60e3) out.push({ level: "warn", text: `${p}: last check ${st.checked_at} (${Math.round(age / 60e3)} min ago) - the Worker cron should check every ${rerun.minutes || 10} min` });
+  const last = st.last || {};
+  const errs = Array.isArray(last.errors) ? last.errors : [];
+  if (errs.length) out.push({ level: "warn", text: `${p}: last check (${st.checked_at}) had ${errs.length} error(s): ${errs.slice(0, 3).join("; ")}` });
+  const day = (Array.isArray(st.log) ? st.log : []).filter((r) => r && r.at && now - Date.parse(r.at) < 86400e3);
+  if (day.length) {
+    const r = day[0];
+    out.push({ level: "info", text: `${p}: ${day.length} run(s) re-run in the last 24 h (${Number(st.total) || day.length} in all); newest ${r.repo} run ${r.run_id}${r.workflow ? ` "${r.workflow}"` : ""}${r.branch ? ` on ${r.branch}` : ""}, attempt ${r.attempt} -> ${r.attempt + 1}, ${r.jobs} job(s), at ${r.at}` });
+  }
+  const gaveUp = (Array.isArray(last.skipped) ? last.skipped : []).filter((s) => s && /^limit/.test(String(s.reason)));
+  if (gaveUp.length) out.push({ level: "info", text: `${p}: gave up on ${gaveUp.map((s) => `${s.repo} run ${s.run_id}${s.branch ? ` (${s.branch})` : ""}`).slice(0, 3).join(", ")} after the re-run limit - GitHub still had no runner; re-run by hand later or push a commit` });
+  return out;
+}
+
 // Alerts for the top of the page: [{ level: "warn" | "info", text }]. warn first, then info.
-export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, scheduled = [], now = Date.now() } = {}) {
+export function adminAlerts({ health = null, live = null, extra = null, tokenStatus = null, rows = [], admin = null, scheduled = [], rerun = null, now = Date.now() } = {}) {
   const out = [];
   const add = (level, text) => out.push({ level, text });
   const left = (ms) => Math.max(1, Math.ceil(ms / DAY_MS));
@@ -92,6 +117,7 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
     }
     add("warn", `scheduled check ${c.file}: last run ${r.conclusion} (${r.created_at || "?"}${r.sha ? ` on ${r.sha}` : ""}${r.event ? `, ${r.event}` : ""}) - open ${r.url || "Actions"}, fix or re-run it; this warning goes when a run passes`);
   }
+  for (const a of rerunAlerts(rerun, now)) add(a.level, a.text);
   if (admin && admin.paused) add("warn", `EMERGENCY STOP active since ${admin.paused.at}: ${(admin.paused.ids || []).length} connection(s) switched off; "Resume" switches exactly those back on`);
   if (admin && !admin.expires_at) add("info", "auto-off timer not set: this page stays on until the workflow admin-disable runs");
   return [...out.filter((a) => a.level === "warn"), ...out.filter((a) => a.level !== "warn")];
