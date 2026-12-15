@@ -42,6 +42,28 @@ export function errKind(err) { const k = String(err || "").toLowerCase(); return
 function addKind(c, kind, n) { if (!n) return; const m = (c.ek ||= {}); m[kind] = (m[kind] || 0) + n; }
 function addKinds(t, c) { for (const [k, n] of Object.entries((c && c.ek) || {})) addKind(t, errKind(k), Number(n) || 0); }
 
+// Usage batch 2 (owner OK 2026-12-15, "keeping a few example error messages ... ok if it mentions repo names"): per day
+// and tool up to MSG_PER_TOOL distinct cleaned messages (audit msg = kinds other / refused / bad_args only, redacted by
+// audit.mjs errMsgOf) with count, kind, last time and last repo. Optional map `msgs`, so older day files stay valid.
+// e2e test calls and internal lines are left out.
+export const MSG_PER_TOOL = 5;
+const MSG_TOOLS_MAX = 200;
+function addMsg(r, tool, m) {
+  const msg = String(m.msg || "").slice(0, 200);
+  if (!msg) return;
+  const all = (r.msgs ||= {});
+  if (!all[tool] && Object.keys(all).length >= MSG_TOOLS_MAX) return;
+  const t = (all[tool] ||= {});
+  const x = t[msg];
+  if (!x) {
+    if (Object.keys(t).length >= MSG_PER_TOOL) return;
+    t[msg] = { k: errKind(m.k), n: m.n || 1, last: String(m.last || "").slice(0, 40), ...(m.repo ? { repo: String(m.repo).slice(0, 140) } : {}) };
+    return;
+  }
+  x.n += m.n || 1;
+  if (String(m.last || "") >= String(x.last || "")) { x.last = String(m.last || "").slice(0, 40); if (m.repo) x.repo = String(m.repo).slice(0, 140); else delete x.repo; }
+}
+
 function newCell() {
   return { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
 }
@@ -62,7 +84,10 @@ export function addEvent(r, e) {
   const isWrite = e.effect === "write" || e.effect === "destructive";
   c.calls++;
   if (refused) c.refused++;
-  else if (e.outcome === "error") { c.errors++; addKind(c, errKind(e.err), 1); }
+  else if (e.outcome === "error") {
+    c.errors++; addKind(c, errKind(e.err), 1);
+    if (e.msg && !isTest && e.tool !== "(internal)") addMsg(r, e.tool, { msg: e.msg, k: e.err, n: 1, last: e.at, repo: e.repo });
+  }
   if (isWrite && !refused && e.outcome !== "error") c.writes++;
   if (Number.isFinite(e.gh)) c.gh += e.gh;
   if (Number.isFinite(e.ms)) { c.ms += e.ms; c.timed++; c.msb[bucketOf(e.ms)]++; }
@@ -127,6 +152,7 @@ export function mergeRollups(a, b) {
     t.writes += v.writes;
   }
   for (const [s, n] of Object.entries(b.sources)) r.sources[s] = (r.sources[s] || 0) + n;
+  for (const [tool, ms] of Object.entries(b.msgs || {})) for (const [msg, m] of Object.entries(ms)) addMsg(r, tool, { msg, ...m });
   for (const [hour, srcs] of Object.entries(b.rate || {})) {
     for (const [name, c] of Object.entries(srcs)) rateCell(((r.rate ||= {})[hour] ||= {}), name, c.min, c.limit, c.n || 0);
   }
@@ -224,7 +250,7 @@ export function summarise(rollups, { tests = false } = {}) {
   const tools = {}, conns = {}, srcs = {};
   const testCalls = { calls: 0, errors: 0, included: !!tests };
   const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
-  const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {};
+  const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {}, examples = {};
   let slowest = [];
   const hourly = rollups.length === 1;
   for (const { day, rollup } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
@@ -258,6 +284,11 @@ export function summarise(rollups, { tests = false } = {}) {
       }
     }
     for (const [r, v] of Object.entries(rollup.repos || {})) { const t = (repos[r] ||= { calls: 0, writes: 0 }); t.calls += v.calls; t.writes += v.writes; }
+    for (const [tool, ms] of Object.entries(rollup.msgs || {})) for (const [msg, m] of Object.entries(ms || {})) {
+      const k = tool + "\u0000" + msg, x = examples[k];
+      if (!x) examples[k] = { tool, msg, kind: errKind(m.k), n: Number(m.n) || 0, last: m.last || null, repo: m.repo || null };
+      else { x.n += Number(m.n) || 0; if (String(m.last || "") >= String(x.last || "")) { x.last = m.last || x.last; x.repo = m.repo || null; } }
+    }
     slowest = [...slowest, ...(rollup.slowest || [])].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MAX);
   }
   return {
@@ -269,6 +300,7 @@ export function summarise(rollups, { tests = false } = {}) {
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
     series: hourly || series.length <= WEEKLY_AFTER_DAYS ? { unit: hourly ? "hour" : "day", points: series } : { unit: "week", points: byWeek(series) }, slowest,
     ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
+    ...(Object.keys(examples).length ? { error_examples: Object.values(examples).sort((a, b) => b.n - a.n || String(b.last || "").localeCompare(String(a.last || "")) || (a.tool + a.msg).localeCompare(b.tool + b.msg)).slice(0, 20) } : {}),
   };
 }
 
