@@ -383,7 +383,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   Object.assign(tools, faT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
-  const ciT = makeCiTools({ gh: internalGh("polling", gh) });
+  // rerun_cancelled (2026-12-15): the re-run itself is a write by the caller, so it runs with the caller's token choice.
+  const ciT = makeCiTools({ gh: internalGh("polling", gh), writeGh: gh });
   Object.assign(tools, ciT.tools);
   // read_pull_requests (research #83 item 22): many PRs of one repo in one call, per-item errors.
   const prT = makePrTools({ gh });

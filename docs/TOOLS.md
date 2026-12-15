@@ -824,7 +824,7 @@ Upload a file as an asset of a GitHub release (create/edit/publish the release i
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** read
 
-Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request finish, then return one state: success / failure / failing (a check failed, others still running) / pending / cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check (name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as soon as one check fails. Read-only.
+Wait on the server until the CI checks (check runs + commit statuses) of a commit, branch or pull request finish, then return one state: success / failure / failing (a check failed, others still running) / pending / cancelled (nothing failed but some checks were cancelled, e.g. no runner) / no_checks, a count per state and each check (name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as soon as one check fails. Read-only, unless rerun_cancelled > 0: then cancelled Actions jobs (e.g. no macOS runner) are re-run while it waits, listed in `reruns` (a write; rules in that argument).
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -839,6 +839,7 @@ Wait on the server until the CI checks (check runs + commit statuses) of a commi
 | `ignore` | array of string |  | Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job. * is a wildcard: "*macos*" skips every check with macos in its name (a plain word matches only that exact name) |
 | `log_lines` | integer |  | Last log lines per failed Actions job (0-200, default 40; 0 = no logs) |
 | `max_failed_jobs` | integer |  | Failed Actions jobs to read logs for (0-10, default 3) |
+| `rerun_cancelled` | integer |  | Re-run cancelled GitHub Actions jobs automatically, at most this many times per workflow run (0-3, default 0 = never; counted by GitHub's run attempt). Only when no check really failed, only after the run finished. A write: needs a read-write connection |
 
 ### `wiki`
 

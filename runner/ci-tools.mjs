@@ -13,7 +13,7 @@ import { regexRunner } from "./safe-regex.mjs";
 
 export const CI_LIMITS = {
   timeoutDefault: 45, timeoutMax: 90, pollDefault: 10, pollMin: 5, pollMax: 30,
-  logLinesDefault: 40, logLinesMax: 200, jobsDefault: 3, jobsMax: 10, errorLinesMax: 20, lineMax: 300, checksMax: 300,
+  logLinesDefault: 40, logLinesMax: 200, rerunMax: 3, jobsDefault: 3, jobsMax: 10, errorLinesMax: 20, lineMax: 300, checksMax: 300,
   // search_job_log
   contextDefault: 3, contextMax: 10, matchesDefault: 30, matchesMax: 200, patternMax: 300, replyLinesMax: 600,
 };
@@ -33,7 +33,8 @@ export const CI_TOOLS = [
       "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
       "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if " +
       "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
-      "soon as one check fails. Read-only.",
+      "soon as one check fails. Read-only, unless rerun_cancelled > 0: then cancelled Actions jobs (e.g. no macOS " +
+      "runner) are re-run while it waits, listed in `reruns` (a write; rules in that argument).",
     inputSchema: {
       type: "object",
       properties: {
@@ -48,6 +49,7 @@ export const CI_TOOLS = [
         ignore: { type: "array", items: { type: "string" }, description: "Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job. * is a wildcard: \"*macos*\" skips every check with macos in its name (a plain word matches only that exact name)" },
         log_lines: { type: "integer", description: "Last log lines per failed Actions job (0-200, default 40; 0 = no logs)" },
         max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
+        rerun_cancelled: { type: "integer", description: "Re-run cancelled GitHub Actions jobs automatically, at most this many times per workflow run (0-3, default 0 = never; counted by GitHub's run attempt). Only when no check really failed, only after the run finished. A write: needs a read-write connection" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,
@@ -221,8 +223,8 @@ export function searchLog(text, { pattern, ignore_case, context, max_matches, of
   };
 }
 
-export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() }) {
-  let calls = 0, waitedMs = 0, searches = 0;
+export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now() }) {
+  let calls = 0, waitedMs = 0, searches = 0, reruns = 0, rerunErrors = 0;
 
   async function resolve(a) {
     if (a.pull_number !== undefined && a.ref !== undefined) throw new Error("give ref OR pull_number, not both");
@@ -297,6 +299,58 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
       .filter((c) => !ignore.length || !ignoreMatch(ignore, c.name.toLowerCase()));
   }
 
+  // Owner idea 2026-12-15: cancelled Actions jobs (no runner found, e.g. macOS / iOS queues) are re-run by the server
+  // while it waits. Per workflow run, once it finished: all its cancelled jobs at once (rerun-failed-jobs) when nothing
+  // in that run really failed; otherwise only the first cancelled job (jobs/{id}/rerun), so a real failure is not run
+  // again. Checked live 2026-12-15 (runs 49610035526, 49612055785): the new attempt lists every job with a new id, but
+  // the passed ones are copies (same start time + runner), only the re-run jobs really run. A run that is busy again
+  // can't take a second job re-run, so further cancelled jobs go on a later call. Limit = GitHub's run_attempt
+  // (attempt 1 + `max` re-runs), so it holds across calls.
+  async function rerunCancelled(a, cancelled, max, done, log, jobRuns = new Map()) {
+    const byRun = new Map();
+    let started = 0;
+    // One log entry per run (polls repeat every few seconds while a run is still busy).
+    const note = (entry) => { const i = log.findIndex((x) => x.run_id === entry.run_id && !x.rerun); if (i >= 0) log[i] = entry; else log.push(entry); };
+    for (const c of cancelled) {
+      if (!c.job_id) continue;
+      if (!jobRuns.has(c.job_id)) {
+        try { jobRuns.set(c.job_id, Number(((await gh("GET", `/repos/${a.owner}/${a.repo}/actions/jobs/${c.job_id}`)).data || {}).run_id)); }
+        catch (e) { jobRuns.set(c.job_id, 0); log.push({ name: c.name, job_id: c.job_id, rerun: false, reason: `could not read the job: ${String(e.message || e).slice(0, 160)}` }); continue; }
+      }
+      const runId = jobRuns.get(c.job_id);
+      if (!Number.isInteger(runId) || runId < 1) continue;
+      if (!byRun.has(runId)) byRun.set(runId, []);
+      byRun.get(runId).push(c);
+    }
+    for (const [runId, jobs] of byRun) {
+      if (done.has(runId)) continue;
+      const names = jobs.map((j) => j.name);
+      let run;
+      try { run = (await gh("GET", `/repos/${a.owner}/${a.repo}/actions/runs/${runId}`)).data || {}; }
+      catch (e) { note({ run_id: runId, jobs: names, rerun: false, reason: `could not read the run: ${String(e.message || e).slice(0, 160)}` }); continue; }
+      const attempt = Number(run.run_attempt || 1);
+      if (run.status !== "completed") { note({ run_id: runId, jobs: names, rerun: false, reason: `run still ${run.status || "running"}; re-run once it finished` }); continue; }
+      if (attempt > max) { done.add(runId); note({ run_id: runId, attempt, jobs: names, rerun: false, reason: `limit reached: ${attempt - 1} re-run(s) already (rerun_cancelled ${max})` }); continue; }
+      let realFail = false;
+      try {
+        const jd = (await gh("GET", `/repos/${a.owner}/${a.repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`)).data || {};
+        realFail = (jd.jobs || []).some((j) => j.conclusion && j.conclusion !== "cancelled" && FAILED.has(j.conclusion));
+      } catch { realFail = true; } // unknown: take the narrow way below
+      const path = realFail ? `/repos/${a.owner}/${a.repo}/actions/jobs/${jobs[0].job_id}/rerun` : `/repos/${a.owner}/${a.repo}/actions/runs/${runId}/rerun-failed-jobs`;
+      try {
+        await writeGh("POST", path, {});
+        done.add(runId); reruns++; started++;
+        const i = log.findIndex((x) => x.run_id === runId && !x.rerun); if (i >= 0) log.splice(i, 1); // the "still running" note is over
+        log.push({ run_id: runId, attempt: attempt + 1, jobs: realFail ? [jobs[0].name] : names, rerun: true, url: run.html_url || null,
+          ...(realFail && jobs.length > 1 ? { later: names.slice(1), later_note: "this run also has a real failure, so its cancelled jobs are re-run one at a time: call again with `next` once this attempt finished" } : {}) });
+      } catch (e) {
+        done.add(runId); rerunErrors++;
+        note({ run_id: runId, jobs: realFail ? [jobs[0].name] : names, rerun: false, reason: `GitHub refused the re-run (${e.status || "error"}): ${String(e.message || e).slice(0, 200)}` });
+      }
+    }
+    return started;
+  }
+
   async function failureLogs(a, failed, logLines, maxJobs) {
     const out = [];
     for (const c of failed.filter((x) => x.job_id).slice(0, maxJobs)) {
@@ -318,7 +372,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
   }
 
   return {
-    stats: () => ({ calls, waited_s: Math.round(waitedMs / 1000), searches }),
+    stats: () => ({ calls, waited_s: Math.round(waitedMs / 1000), searches, reruns, rerun_errors: rerunErrors }),
     tools: {
       async search_job_log(a = {}) {
         checkRepo(a.owner, a.repo);
@@ -363,8 +417,10 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const failFast = a.fail_fast !== false;
         const logLines = clamp(a.log_lines, 0, CI_LIMITS.logLinesMax, CI_LIMITS.logLinesDefault);
         const maxJobs = clamp(a.max_failed_jobs, 0, CI_LIMITS.jobsMax, CI_LIMITS.jobsDefault);
+        if (a.rerun_cancelled !== undefined && a.rerun_cancelled !== null && !(Number.isInteger(Number(a.rerun_cancelled)) && typeof a.rerun_cancelled !== "boolean")) throw new Error("rerun_cancelled must be a whole number 0-3 (re-runs per workflow run)");
+        const rerunMax = clamp(a.rerun_cancelled, 0, CI_LIMITS.rerunMax, 0);
         // #173: numbers outside the limits are capped, not refused - say so, and pass the used value on in `next`.
-        const used = { timeout_s: timeout, poll_s: poll, log_lines: logLines, max_failed_jobs: maxJobs };
+        const used = { timeout_s: timeout, poll_s: poll, log_lines: logLines, max_failed_jobs: maxJobs, ...(a.rerun_cancelled !== undefined ? { rerun_cancelled: rerunMax } : {}) };
         const adjusted = {};
         for (const k of Object.keys(used)) {
           if (a[k] === undefined || a[k] === null || a[k] === "") continue;
@@ -379,6 +435,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         const t0 = now();
         const deadline = t0 + timeout * 1000;
         let polls = 0, checks, v, warnings, dropped = 0, ignoredAll = false;
+        const rerunLog = [], rerunDone = new Set(), jobRuns = new Map();
         for (;;) {
           ({ checks, warnings, dropped = 0, ignoredAll = false } = await look(a, target.sha, names, ignore));
           polls++;
@@ -390,7 +447,14 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           // Bug hunt 2026-12-10: ignore ["*"] on a repo WITH CI said "no checks ... or the repository has no CI" and kept
           // polling. Polling stays as it was (other checks may still appear after the ignored ones); the reply now says
           // how many checks the filters left out instead of suggesting the repository has no CI.
-          const done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
+          let done = v.state === "success" || v.state === "failure" || v.state === "cancelled" || (failFast && v.state === "failing");
+          // Re-run cancelled jobs only when nothing really failed (a real failure is never hidden by a re-run).
+          if (rerunMax > 0 && !v.counts.failure && v.counts.cancelled) {
+            const canc = checks.filter((c) => c.status === "completed" && c.conclusion === "cancelled" && c.job_id);
+            if (canc.length) await rerunCancelled(a, canc, rerunMax, rerunDone, rerunLog, jobRuns);
+            // After a re-run GitHub may show the old "cancelled" attempt for a few seconds: keep waiting for the new one.
+            if (v.state === "cancelled" && rerunLog.some((r) => r.rerun)) done = false;
+          }
           const left = deadline - now();
           if (done || left <= 0) break;
           const nap = Math.min(poll * 1000, left);
@@ -400,7 +464,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
         waitedMs += waited;
         const failed = checks.filter((c) => c.status === "completed" && c.conclusion !== "cancelled" && FAILED.has(c.conclusion));
         const cancelled = checks.filter((c) => c.status === "completed" && c.conclusion === "cancelled");
-        const finished = v.state === "success" || v.state === "failure" || v.state === "cancelled";
+        const finished = v.state === "success" || v.state === "failure" || (v.state === "cancelled" && !rerunLog.some((r) => r.rerun));
         const res = {
           state: v.state, finished, sha: target.sha,
           ...(target.pull_number ? { pull_number: target.pull_number, pr_state: target.pr_state, head_ref: target.head_ref } : {}),
@@ -420,14 +484,18 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
           res.adjusted_note = `Out-of-range numbers were capped (timeout_s 0-${CI_LIMITS.timeoutMax} per call: one call must stay under the Worker's request limit). For a longer wait, call again with \`next\`.`;
         }
         if (failed.length) res.failed = await failureLogs(a, failed, logLines, maxJobs);
+        if (rerunLog.length) {
+          res.reruns = rerunLog;
+          if (rerunLog.some((r) => r.rerun) && !finished) res.rerun_note = "Cancelled jobs were re-run; their new attempt shows as pending until it finishes. Call again with `next` to keep waiting.";
+        }
         if (cancelled.length) {
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
-          res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result.";
+          res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result" + (rerunMax ? "." : " (or call again with rerun_cancelled: 2 to let the server re-run them).");
         }
         if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
           const next = { owner: a.owner, repo: a.repo, ref: target.sha };
-          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
+          for (const k of ["timeout_s", "poll_s", "fail_fast", "names", "ignore", "log_lines", "max_failed_jobs", "rerun_cancelled"]) if (a[k] !== undefined) next[k] = k in used ? used[k] : a[k];
           if (v.state === "failing") next.fail_fast = false;
           res.next = next;
           res.note = v.state === "no_checks" && dropped
@@ -436,6 +504,7 @@ export function makeCiTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(
             ? "No checks reported for this commit yet (they can take a few seconds to appear, or the repository has no CI). Call again with `next` to keep waiting."
             : v.state === "failing"
               ? "At least one check failed; others are still running. Call again with `next` (fail_fast: false) to wait for all."
+              : rerunLog.some((r) => r.rerun) ? "Cancelled jobs were re-run. Call again with `next` to wait for their result."
               : "Checks are still running. Call again with `next` to keep waiting.";
         }
         return res;
