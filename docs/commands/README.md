@@ -214,7 +214,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`get_repository_tree`](get_repository_tree.md) | Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA | read | official |
 | [`grep_repo`](grep_repo.md) | Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). | read | this server |
 | [`list_files`](list_files.md) | List files under a folder with size, git blob sha, type and an over-1-MiB flag (from the git tree; no content). | read | this server |
-| [`patch_text`](patch_text.md) | Edit text files in place on the server side; only the edits travel through you, not the file. | write (with `dry_run: true`: read) | this server |
+| [`patch_text`](patch_text.md) | Edit text files in place on the server; only the edits travel through you, not the file. | write (with `dry_run: true`: read) | this server |
 | [`push_files`](push_files.md) | Push multiple files to a GitHub repository in a single commit | write | official |
 | [`read_blob`](read_blob.md) | Read a git blob by its sha (up to 100 MB, exact bytes), e.g. | read | this server |
 | [`read_file_any_size`](read_file_any_size.md) | Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). | read | this server |
