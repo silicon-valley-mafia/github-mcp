@@ -302,10 +302,11 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
   }
 
   // Owner idea 2026-12-15: cancelled Actions jobs (no runner found, e.g. macOS / iOS queues) are re-run by the server
-  // while it waits. Per workflow run, once it finished: all its cancelled jobs at once (rerun-failed-jobs) when nothing
-  // in that run really failed; otherwise only the first cancelled job (jobs/{id}/rerun: a run that is busy again can't
-  // take a second job re-run, and rerun-failed-jobs would also repeat the real failure). Limit = GitHub's run_attempt
-  // (attempt 1 + `max` re-runs), so it holds across calls.
+  // while it waits. Per workflow run, once it finished: its first cancelled job only (jobs/{id}/rerun). Not
+  // rerun-failed-jobs: live 2026-12-15 (run 49610035526) it ran EVERY job of the matrix again as a new attempt, passed
+  // ones included, which wastes the scarce macOS runners. A run that is busy again can't take a second job re-run, so
+  // further cancelled jobs of the same run go on a later poll / call. Limit = GitHub's run_attempt (attempt 1 + `max`
+  // re-runs), so it holds across calls.
   async function rerunCancelled(a, cancelled, max, done, log, jobRuns = new Map()) {
     const byRun = new Map();
     let started = 0;
@@ -331,20 +332,15 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
       const attempt = Number(run.run_attempt || 1);
       if (run.status !== "completed") { note({ run_id: runId, jobs: names, rerun: false, reason: `run still ${run.status || "running"}; re-run once it finished` }); continue; }
       if (attempt > max) { done.add(runId); note({ run_id: runId, attempt, jobs: names, rerun: false, reason: `limit reached: ${attempt - 1} re-run(s) already (rerun_cancelled ${max})` }); continue; }
-      let realFail = false;
       try {
-        const jd = (await gh("GET", `/repos/${a.owner}/${a.repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`)).data || {};
-        realFail = (jd.jobs || []).some((j) => j.conclusion && j.conclusion !== "cancelled" && FAILED.has(j.conclusion));
-      } catch { realFail = true; } // unknown: take the narrow way below
-      const path = realFail ? `/repos/${a.owner}/${a.repo}/actions/jobs/${jobs[0].job_id}/rerun` : `/repos/${a.owner}/${a.repo}/actions/runs/${runId}/rerun-failed-jobs`;
-      try {
-        await writeGh("POST", path, {});
+        await writeGh("POST", `/repos/${a.owner}/${a.repo}/actions/jobs/${jobs[0].job_id}/rerun`, {});
         done.add(runId); reruns++; started++;
         const i = log.findIndex((x) => x.run_id === runId && !x.rerun); if (i >= 0) log.splice(i, 1); // the "still running" note is over
-        log.push({ run_id: runId, attempt: attempt + 1, jobs: realFail ? [jobs[0].name] : names, rerun: true, url: run.html_url || null });
+        log.push({ run_id: runId, attempt: attempt + 1, jobs: [jobs[0].name], rerun: true, url: run.html_url || null,
+          ...(jobs.length > 1 ? { later: names.slice(1), later_note: "one job re-run per run at a time: call again with `next` once this attempt finished" } : {}) });
       } catch (e) {
         done.add(runId); rerunErrors++;
-        note({ run_id: runId, jobs: names, rerun: false, reason: `GitHub refused the re-run (${e.status || "error"}): ${String(e.message || e).slice(0, 200)}` });
+        note({ run_id: runId, jobs: [jobs[0].name], rerun: false, reason: `GitHub refused the re-run (${e.status || "error"}): ${String(e.message || e).slice(0, 200)}` });
       }
     }
     return started;
