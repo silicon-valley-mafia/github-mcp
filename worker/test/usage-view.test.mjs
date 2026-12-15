@@ -104,3 +104,13 @@ test("PR #410 r2: zero sources are no payers; an overflow p95 is worded as the s
   assert.match(h, /the slowest 5% of calls took this long/);
   assert.doesNotMatch(h, /95% in more than/);
 });
+
+test("usage batch 2: example error messages are shown escaped", () => {
+  const d = { totals: { calls: 3, errors: 2, refused: 0, writes: 0, gh: 0 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: ["2026-12-14"], missing: [],
+    error_examples: [{ tool: "git_run", msg: "git push <b>not</b> allowed", kind: "refused", n: 2, last: "2026-12-14T10:01:00Z", repo: "o/r" }] };
+  const h = usageView(d, {});
+  assert.match(h, /Example error messages/);
+  assert.match(h, /git push &lt;b&gt;not&lt;\/b&gt; allowed/);
+  assert.match(h, /2026-12-14 10:01 UTC on o\/r/);
+  assert.doesNotMatch(usageView({ ...d, error_examples: undefined }, {}), /Example error messages/);
+});
