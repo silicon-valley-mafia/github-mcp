@@ -11,6 +11,7 @@
 // The check fails CLOSED (it is a permission check): if GitHub can't answer, the call is refused with the reason,
 // except a 404 for the PR / commit itself, which is left to GitHub (it answers 404 too and nothing changes).
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh, codeGuard, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
+import { decodedPath } from "../worker/src/profiles.js";
 const G = (gh) => internalGh("guards", gh); // #157: these reads are the server's own safety checks
 
 const enc = (s) => String(s).split("/").map(encodeURIComponent).join("/");
@@ -120,15 +121,19 @@ export async function checkApiWorkflows(gh, call, body, readRef = currentRef, st
   gh = G(gh);
   const { owner, repo } = call;
   const rest = call.path.replace(/^\/repos\/[^/]+\/[^/]+/, "");
+  // baOC02 PR #409 round 5: GitHub accepts percent-encoded segments (/pulls/%34%32/merge) - match the decoded path too
+  const drest = decodedPath(rest);
   let m;
-  if (call.method === "PUT" && (m = /^\/pulls\/(\d+)\/merge\/?$/.exec(rest))) return checkPullMergeWorkflows(gh, owner, repo, m[1], stats);
-  if (call.method === "POST" && /^\/merges\/?$/.test(rest) && body && body.base && body.head) return checkMergeWorkflows(gh, owner, repo, String(body.base), String(body.head), `merging ${body.head} into ${body.base}`, stats);
-  if (call.method === "POST" && /^\/git\/refs\/?$/.test(rest) && body && typeof body.ref === "string" && body.sha) {
+  if (call.method === "PUT" && (m = /^\/pulls\/(\d+)\/merge\/?$/.exec(drest))) return checkPullMergeWorkflows(gh, owner, repo, m[1], stats);
+  if (call.method === "POST" && /^\/merges\/?$/.test(drest) && body && body.base && body.head) return checkMergeWorkflows(gh, owner, repo, String(body.base), String(body.head), `merging ${body.head} into ${body.base}`, stats);
+  if (call.method === "POST" && /^\/git\/refs\/?$/.test(drest) && body && typeof body.ref === "string" && body.sha) {
     const ref = body.ref.replace(/^refs\//, "");
     if (/^(heads|tags)\//.test(ref)) return checkRefWorkflows(gh, owner, repo, ref, String(body.sha), null, stats);
   }
-  if (call.method === "PATCH" && (m = /^\/git\/refs\/((?:heads|tags)\/.+?)\/?$/.exec(rest)) && body && body.sha) {
-    const ref = decodeURIComponent(m[1]);
+  const pm = call.method === "PATCH" && body && body.sha ? (/^\/git\/refs\/((?:heads|tags)\/.+?)\/?$/.exec(rest) || /^\/git\/refs\/((?:heads|tags)\/.+?)\/?$/.exec(drest)) : null;
+  if (pm) {
+    m = pm;
+    let ref = m[1]; try { ref = decodeURIComponent(m[1]); } catch { /* already decoded */ }
     const old = readRef ? await readRef(gh, owner, repo, ref).catch(() => null) : null;
     return checkRefWorkflows(gh, owner, repo, ref, String(body.sha), old, stats);
   }

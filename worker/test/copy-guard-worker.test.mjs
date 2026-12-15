@@ -107,6 +107,20 @@ test("baOC02 round 4: pull request branch updates, GraphQL merges and migrations
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/pulls/3" }), false);
 });
 
+test("baOC02 round 5: percent-encoded path segments are matched too (copy option + protected paths)", async () => {
+  const { decodedPath, pathMatches, COPY_API_RE } = await import("../src/profiles.js");
+  assert.equal(decodedPath("/repos/me/app/pulls/%34%30%39/update-branch"), "/repos/me/app/pulls/409/update-branch");
+  assert.equal(decodedPath("/repos/me/app/pulls/%2534/update-branch"), "/repos/me/app/pulls/4/update-branch", "double encoded");
+  assert.equal(decodedPath("/a/%E0%A4%A"), "/a/%E0%A4%A", "malformed: raw");
+  assert.ok(pathMatches(COPY_API_RE, "/repos/me/app/%66orks"));
+  const p = P({ copy_needs_workflows: true });
+  for (const path of ["/repos/me/app/pulls/%34%30%39/update-branch", "/repos/me/app/%66orks", "/repos/me/app/merge%2Dupstream"]) {
+    assert.equal(checkCall(p, "github_api", { method: "POST", path, body: {} }).code, "workflow_not_allowed", path);
+  }
+  const d = P({ deny_paths: ["secrets/*"] });
+  assert.equal(checkCall(d, "github_api", { method: "PUT", path: "/repos/me/app/pulls/%34%32/merge", body: {} }).code, "path_denied", "protected paths: encoded merge refused like the plain one");
+});
+
 test("isCopyCall: GraphQL and reads are never copies", () => {
   assert.equal(isCopyCall("github_api", { graphql: "query { viewer { login } }" }), false);
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/forks" }), false);

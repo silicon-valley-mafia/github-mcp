@@ -82,6 +82,22 @@ test("own create_repository_from_template refused with the header", async () => 
   });
 });
 
+test("baOC02 round 5: percent-encoded paths are refused too; the workflow merge check sees encoded merges", async () => {
+  const env = { ALLOWED_OWNERS: "me" };
+  const g = (a) => guard(parseApiCall(a), a, env);
+  on(() => {
+    assert.match(String(g({ method: "PUT", path: "/repos/me/app/pulls/%34%30%39/update-branch", body: {} })), /copies need workflow writes/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/%66orks", body: {} })), /copies need workflow writes/);
+  });
+  const { checkApiWorkflows } = await import("../workflow-guard.mjs");
+  const gh = async () => { throw new Error("GitHub unavailable in test"); };
+  const st = { checked: 0, refused: 0, last: null };
+  await runWithContext({ workflows: false }, async () => {
+    const r = await checkApiWorkflows(gh, parseApiCall({ method: "PUT", path: "/repos/me/app/pulls/%34%32/merge" }), {}, null, st);
+    assert.ok(r, "an encoded PR merge reaches the workflow check (fails closed here)");
+  });
+});
+
 test("gh repo sync refused with the header (even with workflows allowed); without it the usual check runs", async () => {
   const gh = async () => { throw new Error("must not be called"); };
   const st = () => ({ checked: 0, refused: 0, last: null });

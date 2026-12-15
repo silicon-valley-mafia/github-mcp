@@ -343,12 +343,20 @@ export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|genera
 // text (aliases keep them: "x: cloneTemplateRepository"), so a word match finds them.
 // round 4: GraphQL merges / branch updates (the REST merge workflow check does not see GraphQL) and migrations
 export const COPY_GRAPHQL_RE = /\b(cloneTemplateRepository|forkRepository|mergeUpstream|syncFork|mergePullRequest|enablePullRequestAutoMerge|updatePullRequestBranch|mergeBranch|startRepositoryMigration|startOrganizationMigration)\b/;
+// baOC02 PR #409 round 5: GitHub accepts percent-encoded path segments (/pulls/%34%30%39/update-branch), so path
+// patterns are tested on the raw path AND on its decoded form (decoded up to 3 times; malformed = raw only).
+export function decodedPath(p) {
+  let s = String(p || "");
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(s); i++) { try { s = decodeURIComponent(s); } catch { break; } }
+  return s;
+}
+export function pathMatches(re, p) { return re.test(String(p || "")) || re.test(decodedPath(p)); }
 export function isCopyCall(tool, args = {}, api = null, ghc = null) {
   if (COPY_TOOLS.has(tool)) return true;
   if (tool === "github_api") {
     const c = api || parseApiCall(args);
     if (c.error || !c.write) return false;
-    return c.graphql ? COPY_GRAPHQL_RE.test(String(args.graphql || "")) : COPY_API_RE.test(c.path);
+    return c.graphql ? COPY_GRAPHQL_RE.test(String(args.graphql || "")) : pathMatches(COPY_API_RE, c.path);
   }
   if (tool === "gh_run") { const g = ghc || parseGhCall(args); return !g.error && g.group === "repo" && g.sub === "sync"; }
   return false;
@@ -770,7 +778,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     if (p.deny_paths.length) {
       // TODO 376b review: a GraphQL mutation (e.g. createCommitOnBranch) names its files in variables we don't read
-      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path)) || (api && api.graphql)
+      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && pathMatches(API_UNCHECKABLE_PATH_RE, api.path)) || (api && api.graphql)
         || (ghc && ghc.group === "pr" && ghc.sub === "merge")
         // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
         || (ghc && ghc.group === "repo" && ghc.sub === "sync");
@@ -851,7 +859,7 @@ function checkFullApp(p, args, now, opts) {
   if (!v.ok) return v;
   // baOC02 rounds 13-14: syncing a fork, creating a fork and creating a repository from a template bring in another
   // repository's files, workflow files included, without naming them
-  if (c.method !== "GET" && COPY_API_RE.test(req.path) && p.workflow_writes !== "on")
+  if (c.method !== "GET" && pathMatches(COPY_API_RE, req.path) && p.workflow_writes !== "on")
     return no("workflow_not_allowed", `full_app "${c.name}" can bring workflow files in from another repository; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.`);
   const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
   if (!TIER_ALLOWS[p.tier].has(effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" with these arguments is a ${effect} action.`);
