@@ -5,6 +5,7 @@
 // for now every tool checks ALLOWED_OWNERS, and the destructive ones need an explicit confirm / force argument.
 import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
+import { leadingFlags } from "./regex-flags.mjs";
 import zlib from "node:zlib";
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
@@ -704,9 +705,12 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       if (typeof a.pattern !== "string" || !a.pattern) throw new Error("pattern is required");
       const prefix = String(a.path_prefix || "").replace(/^\/+|\/+$/g, "");
       if (prefix) checkReadPath(prefix);
-      const re = a.regex ? new RegExp(a.pattern, a.ignore_case ? "i" : "") : null;
+      // a leading (?i) / (?s) / (?m) (PCRE / Python habit) becomes a JavaScript flag (regex-flags.mjs)
+      const pf = a.regex ? leadingFlags(a.pattern, a.ignore_case ? "i" : "") : null;
+      const re = pf ? new RegExp(pf.pattern, pf.flags) : null;
       const needle = a.ignore_case ? a.pattern.toLowerCase() : a.pattern;
-      const pathRe = a.path_regex ? new RegExp(a.path_regex) : null;
+      const pathF = a.path_regex ? leadingFlags(a.path_regex) : null;
+      const pathRe = pathF ? new RegExp(pathF.pattern, pathF.flags) : null;
       // caller regexes run under a time limit (safe-regex.mjs): a runaway pattern used to freeze the whole runner
       const rx = regexRunner();
       const pathOk = (p) => !pathRe || rx.test(pathRe, p);
