@@ -87,13 +87,14 @@ export function usageView(d, names) {
       const w = KIND[worstKind[0]] || [worstKind[0].replace(/_/g, " "), "", ""];
       said.push("Most failures were \u201c" + w[0] + "\u201d (" + num(worstKind[1].n) + ")" + (worstKind[0] === "not_found" ? " - usually harmless." : "." + (w[2] ? " What to do: " + w[2] + "." : "")));
     }
-    said.push("Half of all calls finished in " + spd(t.p50) + "; 95% in " + spd(t.p95) + ".");
+    const over = (l) => /^>/.test(String(l || "").trim());
+    said.push((over(t.p50) ? "Half of all calls took " + spd(t.p50) : "Half of all calls finished in " + spd(t.p50)) + "; " + (over(t.p95) ? "the slowest 5% took " + spd(t.p95) : "95% in " + spd(t.p95)) + ".");
   }
   if (tight) said.push("Watch out: " + srcName(tight.s) + " got down to " + tight.p + "% of its hourly GitHub calls (" + hourText(tight.at) + ").");
   else if (rate.length) said.push("No token came close to running out of GitHub calls.");
 
   // GitHub requests: tool calls (totals.gh) vs everything that used the quota (gh_by_source: background + test calls)
-  const gs = Object.entries(d.gh_by_source || {}).sort((a, b) => b[1] - a[1]);
+  const gs = Object.entries(d.gh_by_source || {}).filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1]); // a 0 ("no GitHub request") paid nothing (PR #410 r2)
   const gtot = gs.reduce((a, x) => a + x[1], 0);
   const ghExtra = Math.max(0, gtot - (t.gh || 0));
 
@@ -105,7 +106,7 @@ export function usageView(d, names) {
     + card("Failed", num(t.errors), errPct + "% of calls" + (t.refused ? " \u00b7 " + num(t.refused) + " more blocked before running (not counted as failed)" : ""), "uv-" + tone)
     + card("GitHub requests", num(t.gh), (t.calls ? (Math.round((10 * t.gh) / t.calls) / 10) : 0) + " per tool call" + (ghExtra ? " \u00b7 + " + num(ghExtra) + " background / test requests (" + num(gtot) + " in all)" : ""), "")
     + card("Typical wait", esc(spd(t.p50)), "half the calls were this fast (average " + ms(t.avg_ms) + ")", "")
-    + card("Slow end", esc(spd(t.p95, true)), "95% of calls finished within this", "")
+    + card("Slow end", esc(spd(t.p95, true)), /^>/.test(String(t.p95 || "").trim()) ? "the slowest 5% of calls took this long" : "95% of calls finished within this", "")
     + "</div>";
 
   // ---- activity chart (SVG) ----
