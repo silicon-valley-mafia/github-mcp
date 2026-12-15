@@ -10,6 +10,7 @@
 import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
 import { regexRunner } from "./safe-regex.mjs";
+import { leadingFlags } from "./regex-flags.mjs";
 
 export const CI_LIMITS = {
   timeoutDefault: 45, timeoutMax: 90, pollDefault: 10, pollMin: 5, pollMax: 30,
@@ -183,7 +184,7 @@ export function searchLog(text, { pattern, ignore_case, context, max_matches, of
   let re = FAILURE_RE;
   if (pattern !== undefined) {
     if (typeof pattern !== "string" || !pattern || pattern.length > CI_LIMITS.patternMax) throw new Error(`pattern must be a regular expression of 1-${CI_LIMITS.patternMax} characters`);
-    try { re = new RegExp(pattern, ignore_case ? "i" : ""); } catch (e) { throw new Error(`bad pattern: ${e.message}`); }
+    try { const lf = leadingFlags(pattern, ignore_case ? "i" : ""); re = new RegExp(lf.pattern, lf.flags); } catch (e) { throw new Error(`bad pattern: ${e.message}`); }
   } else if (ignore_case) re = new RegExp(FAILURE_RE.source, "i");
   const ctx = numArg(context, "context", 0, CI_LIMITS.contextMax, CI_LIMITS.contextDefault);
   const max = numArg(max_matches, "max_matches", 1, CI_LIMITS.matchesMax, CI_LIMITS.matchesDefault);

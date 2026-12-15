@@ -14,6 +14,7 @@
 // The report gives each edit's place (1-based line numbers right after that edit) with 2 lines of context, and a
 // "not found" error names the closest line (whitespace / indentation differences) so the caller can fix the edit.
 import vm from "node:vm";
+import { leadingFlags } from "./regex-flags.mjs";
 
 const KINDS = ["old", "regex", "after", "before", "between", "lines", "at_line"];
 const TEXT_KINDS = ["old", "regex", "after", "before", "between"];
@@ -301,7 +302,9 @@ function applyEditsInner(text, edits, eol) {
     };
 
     if (k === "regex") {
-      const m = matchList(s, e.regex, e.flags || "", i);
+      let lf;
+      try { lf = leadingFlags(e.regex, e.flags || ""); } catch (err) { throw new Error(`edit ${i + 1}: ${err.message}`); }
+      const m = matchList(s, lf.pattern, lf.flags, i);
       if (m.some(([, g]) => g[0] === "")) throw new Error(`edit ${i + 1}: regex matches empty text; use after / before / at_line to insert`);
       const spans = m.map(([off, g]) => [off, off + g[0].length]);
       const sel = pick(m.length, e, i, "regex", where(spans));
