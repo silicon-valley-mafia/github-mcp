@@ -808,6 +808,9 @@ function checkFullApp(p, args, now, opts) {
   if (p.repos.length && !/^\/repos\/[^/]+\/[^/]+(\/|$)/.test(req.path)) {
     return no("repo_not_allowed", `This connection is limited to listed repositories, and full_app "${c.name}" (${c.method} ${c.path}) is not a repository command. Nothing was read or changed (admin page -> repos).`);
   }
+  // baOC02 round 13: syncing a fork brings in the upstream branch, workflow files included, without naming them
+  if (/^\/repos\/[^/]+\/[^/]+\/merge-upstream\/?$/.test(req.path) && p.workflow_writes !== "on")
+    return no("workflow_not_allowed", `full_app "${c.name}" can bring workflow files in from the upstream repository; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.`);
   const v = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", req, now, opts);
   if (!v.ok) return v;
   const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;

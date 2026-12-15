@@ -359,3 +359,12 @@ test("baOC02 round 8: a GraphQL mutation needs workflow writes on (runner second
   });
   assert.equal(sent.length, 1);
 });
+
+test("round 13: sync-a-fork (merge-upstream) is refused unless workflow writes are on", async () => {
+  const calls = [];
+  const run = makeFullAppTool({ appTokens: fakeTokens(), env: { WORKER_URL: "https://w" }, ghFor: () => async (m, p) => { calls.push([m, p]); return { status: 200, data: { merge_type: "fast-forward" } }; } }).tools.full_app;
+  const args = { command: "sync-a-fork-branch-with-the-upstream-repository", params: { owner: "me", repo: "app", branch: "main" } };
+  await as(hdr(ALL), async () => { await assert.rejects(run(args), /workflow writes ON/); });
+  assert.equal(calls.filter(([m, p]) => /merge-upstream/.test(String(p))).length, 0, "nothing sent");
+  await as({ ...hdr(ALL), "x-mcp-workflows": "1" }, async () => { await run(args).catch((e) => assert.doesNotMatch(String(e.message), /workflow writes ON/)); });
+});

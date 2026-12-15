@@ -520,3 +520,9 @@ test("round 11: user-token commands are refused by the Worker while the App's us
   assert.notEqual(run({ on: true, app: "full", user_signin: true }).code, "user_signin_off");
   assert.equal(checkCall(p, "full_app", { command: "create-an-issue", params: { owner: "me", repo: "app", title: "t" } }, Date.now(), { fullApp: { on: true, app: "full", user_signin: false } }).ok, true, "installation commands not affected");
 });
+
+test("round 13: sync-a-fork (merge-upstream) needs workflow writes ON", () => {
+  const args = { command: "sync-a-fork-branch-with-the-upstream-repository", params: { owner: "me", repo: "app", branch: "main" } };
+  assert.equal(checkCall(prof(), "full_app", args, Date.now(), ON).code, "workflow_not_allowed");
+  assert.notEqual(checkCall(prof({ workflow_writes: "on" }), "full_app", args, Date.now(), ON).code, "workflow_not_allowed");
+});

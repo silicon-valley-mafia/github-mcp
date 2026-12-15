@@ -230,6 +230,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (!accountVisible(ctx.owners, t.account)) fail(`the App's installation is not on one of this connection's repository owners`);
     // #126 merges / ref moves that bring in workflow changes, with the App's own token
     if (c.effect !== "read") {
+      // baOC02 round 13: a fork sync brings in upstream files (workflows included) it does not name
+      if (/^\/repos\/[^/]+\/[^/]+\/merge-upstream\/?$/.test(req.path) && !workflowsAllowed()) fail("syncing a fork can bring in workflow files from the upstream repository; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
       const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, req.body);
       if (wf) fail(wf);
     }
