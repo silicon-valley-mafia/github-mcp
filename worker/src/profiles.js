@@ -336,8 +336,8 @@ export function parseOnOff(v) {
 
 // Calls that copy another repository's files in without naming them (copy_needs_workflows).
 const COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "create_repository_using_template"]);
-// baOC02 PR #409 round 2: also the temporary private fork of a security advisory
-export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate|security-advisories\/[^/]+\/forks)\/?$/i;
+// baOC02 PR #409 round 2: also the temporary private fork of a security advisory; round 3: source imports (PUT /import)
+export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate|import|security-advisories\/[^/]+\/forks)\/?$/i;
 // GraphQL mutations that copy a repository in (baOC02 PR #409 round 1): field names are plain tokens in the query
 // text (aliases keep them: "x: cloneTemplateRepository"), so a word match finds them.
 export const COPY_GRAPHQL_RE = /\b(cloneTemplateRepository|forkRepository|mergeUpstream|syncFork)\b/;

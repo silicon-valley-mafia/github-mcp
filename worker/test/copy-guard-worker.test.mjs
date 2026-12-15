@@ -86,6 +86,16 @@ test("baOC02 round 2: a security advisory's temporary private fork is a copy (gi
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/security-advisories/GHSA-x/forks" }), false);
 });
 
+test("baOC02 round 3: a source import (PUT / PATCH /import) is a copy; reading its status is not", () => {
+  for (const method of ["PUT", "PATCH"]) {
+    const a = { method, path: "/repos/me/app/import", body: { vcs_url: "https://example.com/x.git" } };
+    assert.equal(isCopyCall("github_api", a), true, method);
+    assert.equal(checkCall(P({ copy_needs_workflows: true }), "github_api", a).code, "workflow_not_allowed", method);
+  }
+  assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/import" }), false);
+  assert.equal(isCopyCall("github_api", { method: "PATCH", path: "/repos/me/app/import/lfs" }), false, "LFS preference only");
+});
+
 test("isCopyCall: GraphQL and reads are never copies", () => {
   assert.equal(isCopyCall("github_api", { graphql: "query { viewer { login } }" }), false);
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/forks" }), false);
