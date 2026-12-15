@@ -365,6 +365,17 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
     return started;
   }
 
+  // GitHub writes WHY a job never ran (no runner acquired, capacity notice, environment rules) only into the check
+  // run's annotations. Best-effort: [] when they can't be read.
+  async function annotationWhy(a, id, levels) {
+    try {
+      const an = await gh("GET", `/repos/${a.owner}/${a.repo}/check-runs/${id}/annotations`);
+      const arr = an && an.data !== undefined ? an.data : an;
+      return (Array.isArray(arr) ? arr : []).filter((x) => x && x.message && levels.includes(x.annotation_level))
+        .slice(0, 3).map((x) => String(x.message).replace(/\s+/g, " ").slice(0, 200));
+    } catch { return []; }
+  }
+
   async function failureLogs(a, failed, logLines, maxJobs) {
     const out = [];
     for (const c of failed.filter((x) => x.job_id).slice(0, maxJobs)) {
@@ -414,14 +425,8 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
           // Live 2026-12-11 (job 149637556293): a job refused before it started (environment protection rules) never got
           // a runner, so it has no log; GitHub puts the reason in the check run's annotations. Quote them instead of
           // blaming log retention.
-          let said = "";
-          try {
-            const an = await gh("GET", `/repos/${a.owner}/${a.repo}/check-runs/${id}/annotations`);
-            const arr = an && an.data !== undefined ? an.data : an;
-            const why = (Array.isArray(arr) ? arr : []).filter((x) => x && x.message && x.annotation_level === "failure")
-              .slice(0, 3).map((x) => `"${String(x.message).replace(/\s+/g, " ").slice(0, 200)}"`);
-            if (why.length) said = ` GitHub says: ${why.join("; ")}.`;
-          } catch { /* annotations are only a hint */ }
+          const why = (await annotationWhy(a, id, ["failure"])).map((m) => `"${m}"`);
+          const said = why.length ? ` GitHub says: ${why.join("; ")}.` : "";
           const fin = `job ${id} finished (${job.conclusion || "no conclusion"})`;
           if (!job.runner_name && !job.runner_id) {
             throw new Error(`${fin} without ever running: no runner picked it up, so there is no log.${said || " Typical causes: environment protection rules (allowed deployment branches), a job cancelled or skipped before it started, or no matching runner."} Nothing was read.`);
@@ -511,7 +516,14 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
         }
         if (cancelled.length) {
           res.cancelled = cancelled.slice(0, CI_LIMITS.checksMax).map((c) => ({ name: c.name, ...(c.job_id ? { job_id: c.job_id } : {}), url: c.url }));
-          res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them): not a test failure, and no log is read. Re-run those jobs for a result" + (rerunMax ? "." : " (or call again with rerun_cancelled: 2 to let the server re-run them).");
+          // Live 2026-12-15: three macOS jobs "cancelled" at once; only the annotations said why ("The job was not acquired
+          // by Runner of type hosted even after multiple attempts" + a macOS arm64 capacity notice) - without it the cause
+          // was misread as our own timeout. Quote GitHub's reason for the first few (one read each).
+          for (const c of res.cancelled.filter((x) => x.job_id).slice(0, 3)) {
+            const why = await annotationWhy(a, c.job_id, ["failure", "warning", "notice"]);
+            if (why.length) c.why = why;
+          }
+          res.cancelled_note = "Cancelled checks have no result (GitHub found no runner, a newer run replaced them, or someone cancelled them; `why` quotes GitHub's own reason when it gave one): not a test failure, and no log is read. Re-run those jobs for a result" + (rerunMax ? "." : " (or call again with rerun_cancelled: 2 to let the server re-run them).");
         }
         if (!finished) {
           // Same commit next time, so a push in between doesn't silently switch what is being watched.
