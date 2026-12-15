@@ -166,3 +166,15 @@ test("usage batch 2: example error messages per tool (max 5 distinct), merged ac
   assert.equal(s.error_examples[1].kind, "bad_args");
   assert.equal(summarise([{ day, rollup: ok }]).error_examples, undefined);
 });
+
+test("PR #411 r1: a newer message without repo clears the repo; sort is stable on ties", async () => {
+  const { summarise } = await import("../usage-rollup.mjs");
+  const day = "2026-12-14";
+  const e = (at, repo) => ({ at, tool: "t", conn: "c", decision: "allow", outcome: "error", err: "other", msg: "boom", ...(repo ? { repo } : {}) });
+  const r = rollupOf(day, [e(`${day}T10:00:00Z`, "o/r"), e(`${day}T11:00:00Z`)]);
+  assert.equal(r.msgs.t.boom.repo, undefined);
+  const s = summarise([{ day, rollup: r }]);
+  assert.equal(s.error_examples[0].repo, null);
+  const two = rollupOf(day, [{ ...e(`${day}T10:00:00Z`), msg: "b" }, { ...e(`${day}T10:00:00Z`), msg: "a" }]);
+  assert.deepEqual(summarise([{ day, rollup: two }]).error_examples.map((x) => x.msg), ["a", "b"]);
+});

@@ -223,7 +223,7 @@ export function usageView(d, names) {
   // usage batch 2: example error messages (cleaned by the runner; repo names allowed by the owner 2026-12-15)
   const exs = (d.error_examples || []).slice(0, 10);
   const examples = exs.length ? "<h3>Example error messages</h3><table class=\"uv-t uv-kinds\"><thead><tr><th>tool</th><th>kind</th><th>message</th><th>times</th><th>last seen</th></tr></thead><tbody>"
-    + exs.map((x) => { const m = KIND[x.kind] || [String(x.kind || "").replace(/_/g, " "), "", ""]; return "<tr><td><b>" + esc(x.tool) + "</b></td><td>" + esc(m[0]) + "</td><td><code>" + esc(x.msg) + "</code></td><td>" + num(x.n) + "</td><td class=\"muted\">" + esc(String(x.last || "").replace("T", " ").slice(0, 16)) + (x.last ? " UTC" : "") + (x.repo ? " on " + esc(x.repo) : "") + "</td></tr>"; }).join("")
+    + exs.map((x) => { const m = KIND[x.kind || "unknown"] || [String(x.kind).replace(/_/g, " "), "", ""]; return "<tr><td><b>" + esc(x.tool) + "</b></td><td>" + esc(m[0]) + "</td><td><code>" + esc(x.msg) + "</code></td><td>" + num(x.n) + "</td><td class=\"muted\">" + esc(String(x.last || "").replace("T", " ").slice(0, 16)) + (x.last ? " UTC" : "") + (x.repo ? " on " + esc(x.repo) : "") + "</td></tr>"; }).join("")
     + "</tbody></table><p class=\"muted uv-small\">Up to 5 different messages per tool and day; quoted values, ids and secrets are blanked by the server. Self-test calls are left out.</p>" : "";
 
   // slowest calls in words

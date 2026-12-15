@@ -61,7 +61,7 @@ function addMsg(r, tool, m) {
     return;
   }
   x.n += m.n || 1;
-  if (String(m.last || "") >= String(x.last || "")) { x.last = String(m.last || "").slice(0, 40); if (m.repo) x.repo = String(m.repo).slice(0, 140); }
+  if (String(m.last || "") >= String(x.last || "")) { x.last = String(m.last || "").slice(0, 40); if (m.repo) x.repo = String(m.repo).slice(0, 140); else delete x.repo; }
 }
 
 function newCell() {
@@ -287,7 +287,7 @@ export function summarise(rollups, { tests = false } = {}) {
     for (const [tool, ms] of Object.entries(rollup.msgs || {})) for (const [msg, m] of Object.entries(ms || {})) {
       const k = tool + "\u0000" + msg, x = examples[k];
       if (!x) examples[k] = { tool, msg, kind: errKind(m.k), n: Number(m.n) || 0, last: m.last || null, repo: m.repo || null };
-      else { x.n += Number(m.n) || 0; if (String(m.last || "") >= String(x.last || "")) { x.last = m.last || x.last; x.repo = m.repo || x.repo; } }
+      else { x.n += Number(m.n) || 0; if (String(m.last || "") >= String(x.last || "")) { x.last = m.last || x.last; x.repo = m.repo || null; } }
     }
     slowest = [...slowest, ...(rollup.slowest || [])].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MAX);
   }
@@ -300,7 +300,7 @@ export function summarise(rollups, { tests = false } = {}) {
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
     series: hourly || series.length <= WEEKLY_AFTER_DAYS ? { unit: hourly ? "hour" : "day", points: series } : { unit: "week", points: byWeek(series) }, slowest,
     ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
-    ...(Object.keys(examples).length ? { error_examples: Object.values(examples).sort((a, b) => b.n - a.n || (String(b.last) < String(a.last) ? -1 : 1)).slice(0, 20) } : {}),
+    ...(Object.keys(examples).length ? { error_examples: Object.values(examples).sort((a, b) => b.n - a.n || String(b.last || "").localeCompare(String(a.last || "")) || (a.tool + a.msg).localeCompare(b.tool + b.msg)).slice(0, 20) } : {}),
   };
 }
 

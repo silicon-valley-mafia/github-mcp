@@ -114,3 +114,8 @@ test("usage batch 2: example error messages are shown escaped", () => {
   assert.match(h, /2026-12-14 10:01 UTC on o\/r/);
   assert.doesNotMatch(usageView({ ...d, error_examples: undefined }, {}), /Example error messages/);
 });
+
+test("PR #411 r1: an example without kind says not recorded", () => {
+  const h = usageView({ totals: { calls: 1, errors: 1 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: [], missing: [], error_examples: [{ tool: "t", msg: "m", n: 1 }] }, {});
+  assert.match(h, /<td>not recorded<\/td><td><code>m<\/code>/);
+});
