@@ -497,13 +497,15 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       return { token: hit[1].token, account: hit[0] };
     },
     // full_app App-level commands (/app/...): signed with the App's own key. Only /app paths.
-    async fullAppJwtFetch({ name, method = "GET", path = "/app", body } = {}) {
+    // onDispatch (PR #413 review): called right before the request is sent - never for a refusal above it
+    async fullAppJwtFetch({ name, method = "GET", path = "/app", body, onDispatch } = {}) {
       const r = list.get(name);
       if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
       if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
       if (!/^\/app(\/|$)/.test(String(path))) return { problem: "App-key calls are limited to /app paths" };
       const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
       stats.used[name] = (stats.used[name] || 0) + 1;
+      if (typeof onDispatch === "function") onDispatch();
       return { response: await fetchImpl(API + path, init) };
     },
     async fullAppToken({ name, account = null, read = false } = {}) {

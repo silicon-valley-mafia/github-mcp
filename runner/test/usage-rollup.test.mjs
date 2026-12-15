@@ -215,3 +215,20 @@ test("usage batch 2: one connection only + compare with the days before", async 
   const no = await call("/usage?days=1");
   assert.equal(no.body.previous, undefined, "only on request");
 });
+
+test("usage batch 2: full_app risk per agent + writes per repository per day", async () => {
+  const { summarise } = await import("../usage-rollup.mjs");
+  const fe = (day, conn, risk, extra = {}) => ({ at: `${day}T09:00:00Z`, tool: "full_app", conn, decision: "allow", outcome: "ok", risk, ...extra });
+  const w = (day, repo, n) => Array.from({ length: n }, () => ({ at: `${day}T09:00:00Z`, tool: "commit_files", conn: "aaa", effect: "write", decision: "allow", outcome: "ok", repo }));
+  const a = rollupOf("2026-12-14", [fe("2026-12-14", "aaa", "1"), fe("2026-12-14", "aaa", "5"), fe("2026-12-14", "bbb", "3"), fe("2026-12-14", "aaa", "9"), fe("2026-12-14", "ccc", "4", { test: "1" }), ...w("2026-12-14", "o/r", 2)]);
+  assert.deepEqual(a.fa, { "aaa|1": 1, "aaa|5": 1, "bbb|3": 1 }, "bad risk + test calls left out");
+  assert.deepEqual(mergeRollups(a, a).fa["aaa|5"], 2);
+  const b = rollupOf("2026-12-15", [fe("2026-12-15", "aaa", "5"), ...w("2026-12-15", "o/r", 5), ...w("2026-12-15", "o/x", 1)]);
+  const s = summarise([{ day: "2026-12-14", rollup: a }, { day: "2026-12-15", rollup: b }]);
+  assert.deepEqual(s.full_app.by_risk, { 1: 1, 3: 1, 5: 2 });
+  assert.deepEqual(s.full_app.by_conn[0], { conn: "aaa", total: 3, 1: 1, 5: 2 });
+  assert.deepEqual(s.repo_writes[0], { repo: "o/r", writes: 7, days: 2, busiest_day: "2026-12-15", busiest: 5 });
+  assert.equal(summarise([{ day: "2026-12-14", rollup: a }], { conn: "bbb" }).full_app.by_conn.length, 1, "filter applies");
+  const none = summarise([{ day: "2026-12-15", rollup: rollupOf("2026-12-15", [{ at: "2026-12-15T01:00:00Z", tool: "get_me", conn: "a", decision: "allow", outcome: "ok" }]) }]);
+  assert.equal(none.full_app, undefined); assert.equal(none.repo_writes, undefined);
+});

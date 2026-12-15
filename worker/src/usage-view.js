@@ -236,6 +236,16 @@ export function usageView(d, names) {
     + exs.map((x) => { const m = KIND[x.kind || "unknown"] || [String(x.kind).replace(/_/g, " "), "", ""]; return "<tr><td><b>" + esc(x.tool) + "</b></td><td>" + esc(m[0]) + "</td><td><code>" + esc(x.msg) + "</code></td><td>" + num(x.n) + "</td><td class=\"muted\">" + esc(String(x.last || "").replace("T", " ").slice(0, 16)) + (x.last ? " UTC" : "") + (x.repo ? " on " + esc(x.repo) : "") + "</td></tr>"; }).join("")
     + "</tbody></table><p class=\"muted uv-small\">Up to 5 different messages per tool and day; quoted values, ids and secrets are blanked by the server. Self-test calls are left out.</p>" : "";
 
+  // usage batch 2: full_app commands by risk level per agent + writes per repository
+  const fa = d.full_app && d.full_app.by_conn && d.full_app.by_conn.length ? d.full_app : null;
+  const faTxt = fa ? "<h3>full_app commands by risk level</h3><table class=\"uv-t\"><thead><tr><th>agent</th><th>risk 1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>all</th></tr></thead><tbody>"
+    + fa.by_conn.map((x) => "<tr><td>" + esc(connName(x.conn)) + "</td>" + [1, 2, 3, 4, 5].map((k) => "<td" + (k >= 4 && x[k] ? ' class="err"' : "") + ">" + num(x[k] || 0) + "</td>").join("") + "<td><b>" + num(x.total) + "</b></td></tr>").join("")
+    + "</tbody></table><p class=\"muted uv-small\">Commands that ran (dry runs not counted). 1 = reads, 5 = the most dangerous; 4 and 5 are red. Each agent's highest allowed level is set on its connection.</p>" : "";
+  const rws = (d.repo_writes || []).slice(0, 10);
+  const rwTxt = rws.length ? "<h3>Writes per repository</h3><table class=\"uv-t\"><thead><tr><th>repository</th><th>writes</th><th>days with writes</th><th>busiest day</th></tr></thead><tbody>"
+    + rws.map((x) => "<tr><td>" + esc(x.repo) + "</td><td>" + num(x.writes) + "</td><td>" + num(x.days) + "</td><td>" + esc(x.busiest_day || "") + " (" + num(x.busiest) + ")</td></tr>").join("")
+    + "</tbody></table>" : "";
+
   // slowest calls in words
   const slow = (d.slowest || []).slice(0, 5);
   const slowTxt = slow.length ? "<h3>Slowest single calls</h3><ol class=\"uv-slow\">" + slow.map((s) => "<li><b>" + esc(s.tool) + "</b>" + (s.repo ? " on " + esc(s.repo) : "") + " took <b>" + ms(s.ms) + "</b> <span class=\"muted\">(" + esc(String(s.at || "").replace("T", " ").slice(0, 16)) + " UTC)</span></li>").join("") + "</ol>" : "";
@@ -252,13 +262,14 @@ export function usageView(d, names) {
     + "</details>";
 
   return '<div class="uv">'
-    + (d.filter && d.filter.conn ? '<p class="muted uv-small">Showing <b>' + esc(connName(d.filter.conn)) + "</b> only. Busiest repositories, slowest calls, example errors and token limits are for all agents.</p>" : "")
+    + (d.filter && d.filter.conn ? '<p class="muted uv-small">Showing <b>' + esc(connName(d.filter.conn)) + "</b> only. Busiest repositories, writes per repository, slowest calls, example errors and token limits are for all agents.</p>" : "")
     + '<p class="uv-verdict uv-' + tone + '">' + said.map(esc).join(" ") + "</p>"
     + cards + chart
     + '<div class="uv-grid2"><div><h3>Busiest tools</h3>' + bars(tools) + '</div><div><h3>Busiest repositories</h3><p class="muted uv-small">dark part = writes</p>' + bars(repos, { cls: "uv-c2", ecls: "uv-c1" }) + "</div></div>"
     + '<div class="uv-grid2"><div>' + quota + "</div><div>" + share + "</div></div>"
     + wrong
     + examples
+    + '<div class="uv-grid2"><div>' + rwTxt + "</div><div>" + faTxt + "</div></div>"
     + '<div class="uv-grid2"><div><h3>Connections (which agent called)</h3>' + bars(conns) + perAgent + "</div><div>" + slowTxt + "</div></div>"
     + details + "</div>";
 }
