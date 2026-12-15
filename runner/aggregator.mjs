@@ -374,7 +374,7 @@ export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_
   "fork_repository", "create_repository_from_template"]); // review baOC02: whole trees of files
 
 // 2026-12-15 copy_needs_workflows: official tools that copy another repository's files in.
-export const OFFICIAL_COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template"]);
+export const OFFICIAL_COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "update_pull_request_branch"]);
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {

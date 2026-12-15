@@ -30,6 +30,7 @@ test("github_api: POST forks / generate / merge-upstream refused with the header
     assert.match(String(g({ method: "POST", path: "/repos/me/tpl/generate", body: { owner: "me", name: "n" } })), /copies need workflow writes/);
     assert.match(String(g({ method: "POST", path: "/repos/me/app/merge-upstream", body: { branch: "main" } })), /copies need workflow writes/);
     assert.match(String(g({ method: "POST", path: "/repos/me/app/security-advisories/GHSA-xxxx-yyyy-zzzz/forks", body: {} })), /copies need workflow writes/, "baOC02 round 2");
+    assert.match(String(g({ method: "PUT", path: "/repos/me/app/pulls/3/update-branch", body: {} })), /copies need workflow writes/, "round 4");
     assert.match(String(g({ method: "PUT", path: "/repos/me/app/import", body: { vcs_url: "https://example.com/x.git" } })), /copies need workflow writes/, "baOC02 round 3");
     assert.equal(g({ method: "GET", path: "/repos/me/app/forks" }), null, "listing forks is a read");
     assert.equal(g({ method: "POST", path: "/repos/me/app/issues", body: { title: "t" } }), null);
@@ -44,8 +45,11 @@ test("baOC02 round 1: a GraphQL cloneTemplateRepository mutation is refused with
   const env = { ALLOWED_OWNERS: "me", API_GRAPHQL_WRITES: "on" };
   const gq = (graphql) => guard(parseApiCall({ graphql }), { graphql }, env);
   on(() => {
-    assert.match(String(gq("mutation { cloneTemplateRepository(input: {repositoryId: \"R\", name: \"n\", ownerId: \"O\", visibility: PRIVATE}) { repository { id } } }")), /copies a repository.*refused/);
+    assert.match(String(gq("mutation { cloneTemplateRepository(input: {repositoryId: \"R\", name: \"n\", ownerId: \"O\", visibility: PRIVATE}) { repository { id } } }")), /brings another branch or repository in.*refused/);
     assert.match(String(gq("mutation { x: cloneTemplateRepository(input: $i) { clientMutationId } }")), /refused/);
+    for (const f of ["mergePullRequest", "enablePullRequestAutoMerge", "updatePullRequestBranch", "mergeBranch", "startRepositoryMigration", "startOrganizationMigration"]) {
+      assert.match(String(gq(`mutation { ${f}(input: $i) { clientMutationId } }`)), /refused/, "round 4 " + f);
+    }
     assert.equal(gq("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"), null);
     assert.equal(gq("query { viewer { login } }"), null);
   });
@@ -60,9 +64,10 @@ test("official fork_repository / create_repository_from_template refused before 
   await on(async () => {
     assert.match(await g("fork_repository", { owner: "me", repo: "app" }), /fork_repository is refused/);
     assert.match(await g("create_repository_from_template", { template_owner: "me", template_repo: "tpl", name: "n" }), /refused/);
+    assert.match(await g("update_pull_request_branch", { owner: "me", repo: "app", pullNumber: 3 }), /update_pull_request_branch is refused/, "round 4");
     assert.equal(await g("delete_file", { owner: "me", repo: "app", branch: "main", message: "m", path: "a" }), null);
   });
-  assert.equal(stats.refused, 2);
+  assert.equal(stats.refused, 3);
   assert.equal(calls.length, 0);
   await off(async () => assert.equal(await g("fork_repository", { owner: "me", repo: "app" }), null, "no header: unchanged"));
 });

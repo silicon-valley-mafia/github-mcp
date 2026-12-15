@@ -96,6 +96,17 @@ test("baOC02 round 3: a source import (PUT / PATCH /import) is a copy; reading i
   assert.equal(isCopyCall("github_api", { method: "PATCH", path: "/repos/me/app/import/lfs" }), false, "LFS preference only");
 });
 
+test("baOC02 round 4: pull request branch updates, GraphQL merges and migrations are copies", () => {
+  const p = P({ copy_needs_workflows: true });
+  assert.equal(checkCall(p, "github_api", { method: "PUT", path: "/repos/me/app/pulls/3/update-branch", body: {} }).code, "workflow_not_allowed");
+  assert.equal(checkCall(p, "update_pull_request_branch", { owner: "me", repo: "app", pullNumber: 3 }).code, "workflow_not_allowed");
+  for (const f of ["mergePullRequest", "enablePullRequestAutoMerge", "updatePullRequestBranch", "mergeBranch", "startRepositoryMigration", "startOrganizationMigration"]) {
+    assert.equal(isCopyCall("github_api", { graphql: `mutation { ${f}(input: $i) { clientMutationId } }` }), true, f);
+  }
+  assert.equal(checkCall(P({}), "update_pull_request_branch", { owner: "me", repo: "app", pullNumber: 3 }).ok, true, "option off: unchanged");
+  assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/pulls/3" }), false);
+});
+
 test("isCopyCall: GraphQL and reads are never copies", () => {
   assert.equal(isCopyCall("github_api", { graphql: "query { viewer { login } }" }), false);
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/forks" }), false);
