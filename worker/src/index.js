@@ -1317,9 +1317,9 @@ export async function runnerUsage(env, period, tests = false) {
   const uq = usageQuery(period);
   if (uq.error) return { error: uq.error };
   const runner = await getRunner(env);
-  if (!runner) return { error: "runner asleep: the usage page reads through the runner (call wake_runner or wait for the next call)" };
+  if (!runner) return { error: "runner asleep: the usage page reads through the runner", asleep: true };
   try {
-    const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(20000) });
+    const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(55000) }); // gaAA01 B6: page waits 60 s
     if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
     if (r.status === 400) { const b = await r.json().catch(() => ({})); return { error: String(b.error || "bad period").slice(0, 200) }; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }
@@ -1448,7 +1448,7 @@ export default {
         if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, version: VERSION });
+      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before

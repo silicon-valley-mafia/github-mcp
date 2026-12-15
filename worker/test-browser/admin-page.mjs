@@ -322,6 +322,10 @@ try {
   step("usage dashboard draws (loads by itself on its page)", await until(async () => (await page.locator("#uout .uv-verdict").count()) === 1));
   step("usage verdict in plain words", /412 tool calls .* 9% of them failed/.test(await page.locator("#uout .uv-verdict").innerText()));
   step("usage chart has bars", (await page.locator("#uout svg.uv-chart rect.uv-ok").count()) === 3);
+  // gaAA01 usage review B1 (2026-12-15): a tap shows the bar's numbers under the chart (phones show no title tooltips)
+  await page.locator("#uout svg.uv-chart g[data-tip]").last().click({ force: true });
+  step("usage: tapping a bar shows its numbers", /calls, \d+ failed/.test(await page.locator("#uvtip").innerText()));
+  step("usage: JSON download button ready", await page.locator("#ujson").isEnabled());
   step("usage tables folded", !(await page.locator("#uout details.uv-det table").first().isVisible()));
   await page.locator("#uout").scrollIntoViewIfNeeded();
   await page.locator("#uout").screenshot({ path: `${SHOTS}/08-usage-desktop.png` });

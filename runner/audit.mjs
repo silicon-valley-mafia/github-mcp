@@ -337,7 +337,7 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       const msg = err ? errMsgOf(replyText, err) : undefined;
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } else e.gh = 0; }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);

@@ -24,7 +24,9 @@ export function sourceKey(e) {
     if (names.length) return names.join("+");
   }
   if (e.token) return `extra:${String(e.token).split(",")[0].trim()}`;
-  if (e.gh === undefined) return e.tool === "(internal)" ? "none" : "unknown";
+  // gaAA01 usage review B3: a refused call never reaches GitHub; since 2026-12-15 audit.mjs writes gh: 0 for allowed
+  // calls without a request, so "unknown" is left for lines from before #160 part 1 only
+  if (e.gh === undefined) return e.tool === "(internal)" || (e.decision && !OK_DECISIONS.has(e.decision)) ? "none" : "unknown";
   return "none";
 }
 
@@ -274,7 +276,8 @@ export function summarise(rollups, { tests = false } = {}) {
 // months); "all" = from the first day that has a rollup file to today.
 export const USAGE_RANGE_MAX = 400;
 export const USAGE_DAYS_MAX = USAGE_RANGE_MAX; // kept for old callers
-const USAGE_CACHE_DAYS = 120; // parsed days kept in memory (a day rollup can be large)
+// gaAA01 usage review B6: was 120, so "last 365 days" / "everything" re-read most days on every load
+const USAGE_CACHE_DAYS = USAGE_RANGE_MAX + 2; // parsed days kept in memory (counts only, a few KB each)
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isDay = (v) => typeof v === "string" && DAY_RE.test(v) && new Date(v + "T00:00:00Z").toISOString().slice(0, 10) === v;
 const addDays = (day, n) => new Date(Date.parse(day + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
