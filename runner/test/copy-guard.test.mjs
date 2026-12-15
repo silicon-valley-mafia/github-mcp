@@ -89,6 +89,12 @@ test("baOC02 round 5: percent-encoded paths are refused too; the workflow merge 
     assert.match(String(g({ method: "PUT", path: "/repos/me/app/pulls/%34%30%39/update-branch", body: {} })), /copies need workflow writes/);
     assert.match(String(g({ method: "POST", path: "/repos/me/app/%66orks", body: {} })), /copies need workflow writes/);
   });
+  // round 6: with protected paths, every copy route is refused (it changes files it does not name)
+  const { denyPathsHeader } = await import("../deny-paths.mjs");
+  await runWithContext(contextFromHeaders({ "x-mcp-deny-paths": denyPathsHeader(["secrets/*"]) }), async () => {
+    assert.match(String(g({ method: "PUT", path: "/repos/me/app/import", body: { vcs_url: "https://example.com/x.git" } })), /protected paths/);
+    assert.match(String(g({ method: "POST", path: "/repos/me/app/security-advisories/GHSA-x/forks", body: {} })), /protected paths/);
+  });
   const { checkApiWorkflows } = await import("../workflow-guard.mjs");
   const gh = async () => { throw new Error("GitHub unavailable in test"); };
   const st = { checked: 0, refused: 0, last: null };

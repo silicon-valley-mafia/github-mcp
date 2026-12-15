@@ -97,7 +97,8 @@ function guardWrite(call) {
     const denied = deniedPathOf(m[3]);
     if (denied) return denied;
   }
-  if (pathMatches(UNCHECKABLE_RE, call.path)) { const why = uncheckableWriteRefusal(`full_app ${call.method} ${call.path}`); if (why) return why; }
+  // baOC02 PR #409 round 6: every copy route also changes files it does not name
+  if (pathMatches(UNCHECKABLE_RE, call.path) || pathMatches(COPY_API_RE, call.path)) { const why = uncheckableWriteRefusal(`full_app ${call.method} ${call.path}`); if (why) return why; }
   return null;
 }
 

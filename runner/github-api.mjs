@@ -166,7 +166,7 @@ export function guard(call, args, env = process.env) {
       const denied = deniedPathOf(m[1]); // TODO 376b (the raw path: deny-paths.mjs decodes %xx itself)
       if (denied) return denied;
     }
-    if (pathMatches(API_UNCHECKABLE_RE, call.path)) {
+    if (pathMatches(API_UNCHECKABLE_RE, call.path) || pathMatches(COPY_API_RE, call.path)) { // round 6: every copy route
       const why = uncheckableWriteRefusal(`github_api ${call.method} ${call.path}`);
       if (why) return why;
     }

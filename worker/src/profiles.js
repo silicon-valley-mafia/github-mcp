@@ -778,7 +778,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     if (p.deny_paths.length) {
       // TODO 376b review: a GraphQL mutation (e.g. createCommitOnBranch) names its files in variables we don't read
-      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && pathMatches(API_UNCHECKABLE_PATH_RE, api.path)) || (api && api.graphql)
+      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && (pathMatches(API_UNCHECKABLE_PATH_RE, api.path) || pathMatches(COPY_API_RE, api.path))) /* round 6: every copy route */ || (api && api.graphql)
         || (ghc && ghc.group === "pr" && ghc.sub === "merge")
         // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
         || (ghc && ghc.group === "repo" && ghc.sub === "sync");

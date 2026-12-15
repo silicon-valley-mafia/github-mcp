@@ -119,6 +119,10 @@ test("baOC02 round 5: percent-encoded path segments are matched too (copy option
   }
   const d = P({ deny_paths: ["secrets/*"] });
   assert.equal(checkCall(d, "github_api", { method: "PUT", path: "/repos/me/app/pulls/%34%32/merge", body: {} }).code, "path_denied", "protected paths: encoded merge refused like the plain one");
+  // round 6: every copy route counts as "changes files it does not name" for protected paths
+  for (const path of ["/repos/me/app/import", "/repos/me/app/security-advisories/GHSA-x/forks", "/repos/me/app/pulls/3/update-branch"]) {
+    assert.equal(checkCall(d, "github_api", { method: "PUT", path, body: {} }).code, "path_denied", path);
+  }
 });
 
 test("isCopyCall: GraphQL and reads are never copies", () => {
