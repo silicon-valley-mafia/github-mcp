@@ -24,7 +24,7 @@ Same as github_api /repos/{owner}/{repo}/milestones; prefer that. Milestones of 
 | `number` | integer |  | Milestone number (update, close, reopen, delete) |
 | `title` | string |  |  |
 | `description` | string |  |  |
-| `due_on` | string \| null |  | Due date (YYYY-MM-DD or ISO time); null or "" clears it in update |
+| `due_on` | string |  | Due date (YYYY-MM-DD or ISO time); "" clears it in update (null also works) |
 | `state` | "open" \| "closed" \| "all" |  | list: which (default open); update: open or closed |
 | `sort` | "due_on" \| "completeness" |  | list only (default due_on) |
 | `direction` | "asc" \| "desc" |  | list only (default asc) |
