@@ -162,3 +162,18 @@ test("read_issue_comments takes issue_number too (the official tools' name); bot
   const s = ISSUE_TOOLS.find((x) => x.name === "read_issue_comments").inputSchema;
   assert.ok(s.properties.issue_number, "listed in the schema (strict-args would refuse it otherwise)");
 });
+
+// Research 2026-12-15 (MCP client limits): some clients (e.g. Gemini) refuse JSON-schema type arrays such as
+// ["string", "null"]. Every property here has one plain type; clearing a milestone date still works with "" and null.
+test("schemas use one plain type per property; due_on \"\" and null both clear the date", async () => {
+  for (const tool of ISSUE_TOOLS) {
+    for (const [k, p] of Object.entries(tool.inputSchema.properties || {})) {
+      assert.equal(typeof p.type, "string", `${tool.name}.${k} must have one plain type`);
+    }
+  }
+  const t = rig(() => ({ data: ms(7) }));
+  await t.milestones({ owner: O, repo: R, action: "update", number: 7, due_on: "" });
+  assert.deepEqual(t.calls.at(-1).body, { due_on: null });
+  await t.milestones({ owner: O, repo: R, action: "update", number: 7, due_on: null });
+  assert.deepEqual(t.calls.at(-1).body, { due_on: null });
+});
