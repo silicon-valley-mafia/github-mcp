@@ -31,3 +31,23 @@ test("official tools/list error throws (never an empty cached list); normal repl
   const callErr = makeCallOfficial(async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, error: { code: -32602, message: "x" } }), { headers: { "content-type": "application/json" } }));
   assert.equal((await callErr("http://x", "t", { jsonrpc: "2.0", id: 2, method: "tools/call" })).error.code, -32602, "tool-call errors pass through unchanged");
 });
+
+// ChatGPT (2026-07-28 client) official-tool calls: the per-request protocol _meta must not reach the official server
+test("official tool call: io.modelcontextprotocol/* _meta stripped before the official server (ChatGPT fix)", async () => {
+  let seen = null;
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    seen = body;
+    const v = body.params && body.params._meta && body.params._meta["io.modelcontextprotocol/protocolVersion"];
+    if (v && v !== init.headers["mcp-protocol-version"]) {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32001, message: "MCP-Protocol-Version header does not match request" } }), { headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } }), { headers: { "content-type": "application/json" } });
+  };
+  const call = makeCallOfficial(fetchImpl);
+  const m = await call("http://gms/mcp", "t", { jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "list_commits", arguments: { owner: "o", repo: "r" }, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, progressToken: "p1" } } });
+  assert.ok(m.result, JSON.stringify(m));
+  assert.deepEqual(seen.params._meta, { progressToken: "p1" });
+  assert.equal(seen.params.name, "list_commits");
+});
