@@ -798,6 +798,8 @@ function checkFullApp(p, args, now, opts) {
   const why = fullAppPolicyProblem(p.full_app, c);
   if (why) return no("full_app_policy", why + ". Nothing was read or changed.");
   if (!TIER_ALLOWS[p.tier].has(c.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" is a ${c.effect} action. An admin can raise the level (admin page -> level).`);
+  // commands that act as a signed-in person: only while the chosen App's "user sign-in" switch is on (round 11)
+  if (!c.installation && !c.jwt && cfg.user_signin === false) return no("user_signin_off", `full_app "${c.name}" acts as a signed-in person, and user sign-in is switched off for App "${cfg.app}" (admin page -> GitHub Apps -> Signed-in users). Nothing was read or changed.`);
   const req = fullAppRequest(c, args);
   if (req.error) return no("bad_arguments", `full_app: ${req.error}. Nothing was read or changed.`);
   // baOC02 review round 4 (PR #408): a repo-limited connection may run only repository commands; organization,

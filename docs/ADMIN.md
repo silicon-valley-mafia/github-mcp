@@ -589,6 +589,14 @@ default, the allowed range and what it means.
 - A running runner keeps its values until it stops or is replaced. Click **Hand over runner now** to apply them at once.
 - Rows marked *Worker, applies at once* are Worker settings (e.g. `MCP_MAX_BODY_MB`).
 - An AI agent can change the same variables with `gh variable set NAME --body VALUE`.
+- **Log rows** (help text starts with "Logs:") set how often and how big the server writes its logs:
+  - audit log: `AUDIT_FLUSH_MS` (how often), `AUDIT_FLUSH_AT` (write early at N waiting lines = biggest commit),
+    `AUDIT_MAX_BUFFER` (lines kept in memory), `HEARTBEAT_MIN`;
+  - runner logs to `LOG_KEEP_REPO`: `LIVE_LOG_EVERY_MIN`, `LIVE_LOG_MAX_KB`, `LOG_KEEP_EVERY_MIN`, `LOG_KEEP_RECENT`,
+    `LOG_KEEP_MAX_PER_SWEEP`;
+  - log repo size watch: `STORAGE_EVERY_MIN`, `STORAGE_WARN_MB`, `STORAGE_FULL_MB`.
+
+  Rows without "off" in their range refuse `off`.
 
 ## Auto-off timer
 

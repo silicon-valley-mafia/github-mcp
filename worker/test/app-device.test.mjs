@@ -144,3 +144,14 @@ test("user sign-in switch: off by default; off refuses sign-ins and hides stored
   await extraAdmin(env, { action: "user_signin", name: "full", on: true }, { now });
   assert.equal((await runnerTokens(env)).tokens[0].users.me.token, "ghu_tok");
 });
+
+test("round 11: the Worker reads the chosen App's user sign-in switch per call (loadFullAppCfg)", async () => {
+  const { loadFullAppCfg } = await import("../src/index.js");
+  const env = await setup();
+  env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "full" }));
+  assert.equal((await loadFullAppCfg(env)).user_signin, true);
+  await extraAdmin(env, { action: "user_signin", name: "full", on: false }, {});
+  assert.equal((await loadFullAppCfg(env)).user_signin, false, "off at once, no runner pull needed");
+  env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "other" }));
+  assert.equal((await loadFullAppCfg(env)).user_signin, false, "unknown App = off");
+});

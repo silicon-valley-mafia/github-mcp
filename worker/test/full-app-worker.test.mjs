@@ -510,3 +510,12 @@ test("round 9: reads that return file contents, diffs or archives are risk 2; a 
   assert.equal(diff.risk, 2);
   assert.match(policyProblem(one, diff), /risk 2/);
 });
+
+test("round 11: user-token commands are refused by the Worker while the App's user sign-in switch is off", () => {
+  const p = prof();
+  const run = (cfg) => checkCall(p, "full_app", { command: "accept-a-repository-invitation", params: { invitation_id: 1 } }, Date.now(), { fullApp: cfg });
+  assert.equal(run({ on: true, app: "full", user_signin: false }).code, "user_signin_off");
+  assert.match(run({ on: true, app: "full", user_signin: false }).reason, /switched off/);
+  assert.notEqual(run({ on: true, app: "full", user_signin: true }).code, "user_signin_off");
+  assert.equal(checkCall(p, "full_app", { command: "create-an-issue", params: { owner: "me", repo: "app", title: "t" } }, Date.now(), { fullApp: { on: true, app: "full", user_signin: false } }).ok, true, "installation commands not affected");
+});

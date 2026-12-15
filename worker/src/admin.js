@@ -589,7 +589,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const r = await getRepoVariables(env, RUNNER_SETTING_NAMES);
     return j({ settings: RUNNER_SETTING_NAMES.map((name) => ({ name, value: r.values[name] ?? "", default: RUNNER_SETTINGS[name].def,
       lo: RUNNER_SETTINGS[name].lo, hi: RUNNER_SETTINGS[name].hi, unit: RUNNER_SETTINGS[name].unit, help: RUNNER_SETTINGS[name].help,
-      scope: RUNNER_SETTINGS[name].scope || "runner" })),
+      scope: RUNNER_SETTINGS[name].scope || "runner", off_ok: RUNNER_SETTINGS[name].off !== undefined, group: RUNNER_SETTINGS[name].group || "" })),
       ...(r.error ? { error: `could not read the repo variables: ${r.error}` } : {}) });
   }
 
@@ -1362,7 +1362,7 @@ $("rpmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.var
 const hb=$("rphand");if(hb)hb.onclick=()=>$("hand").click();rpLoad();load()});
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
-$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+', off</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':x.scope==="workflow"?'<b>Scheduled workflow, read at each run.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
+$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+(x.off_ok===false?'':', off')+'</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':x.scope==="workflow"?'<b>Scheduled workflow, read at each run.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
 if(d.error)$("rsmsg").innerHTML='<span class="err">'+esc(d.error)+'</span>'}
 $("rssave").onclick=async()=>{const values={};for(const i of document.querySelectorAll("#rsrows input")){const v=i.value.trim();if(v!==(rsOld[i.dataset.rs]||""))values[i.dataset.rs]=v}
 if(!Object.keys(values).length){$("rsmsg").innerHTML='<span class="muted">nothing changed</span>';return}

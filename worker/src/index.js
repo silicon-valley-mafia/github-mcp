@@ -24,9 +24,18 @@ import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileAr
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader } from "./profiles.js";
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos } from "./full-app.js";
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
-export async function loadFullAppCfg(env) { return normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null); }
+export async function loadFullAppCfg(env) {
+  const cfg = normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null);
+  // baOC02 round 11: the chosen App's "user sign-in" switch, read per call, so switching it off works at once (the
+  // runner's token copy refreshes only about once a minute). Unreadable = off.
+  if (cfg.on && cfg.app) {
+    try { const t = (await loadExtra(env)).tokens.find((x) => x.name === cfg.app && x.kind === "app"); cfg.user_signin = !!(t && t.user_signin === true); }
+    catch { cfg.user_signin = false; }
+  }
+  return cfg;
+}
 const FULL_ALL = { max_risk: 5, allow: [], deny: [], tokens: true }; // profiles off = owner-only server
-import { runnerTokens, saveRunnerStatus } from "./extra-tokens.js";
+import { runnerTokens, saveRunnerStatus, loadExtra } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
