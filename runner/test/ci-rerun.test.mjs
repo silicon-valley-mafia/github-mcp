@@ -63,7 +63,7 @@ test("policy: read-only connection may wait but not re-run; branch-limited conne
   assert.equal(checkCall(br, "wait_for_checks", { owner: O, repo: R, pull_number: 3 }).ok, true, "plain wait stays allowed");
 });
 
-test("cancelled macOS job, nothing failed: only that job re-run (jobs/{id}/rerun, not the whole matrix), wait continues, ends success", async () => {
+test("cancelled macOS job, nothing failed: run's cancelled jobs re-run (rerun-failed-jobs), wait continues, ends success", async () => {
   const runs = { 900: { status: "completed", run_attempt: 1, jobs: [{ conclusion: "success" }, { conclusion: "cancelled" }] } };
   const frames = [
     [cr(1, "ubuntu", "completed", "success"), cr(2, "macos", "completed", "cancelled")],
@@ -72,7 +72,7 @@ test("cancelled macOS job, nothing failed: only that job re-run (jobs/{id}/rerun
   ];
   const g = rig({ frames, runs, jobRun: { 2: 900 } });
   const r = await g.w({ owner: O, repo: R, ref: SHA, timeout_s: 60, rerun_cancelled: 2 });
-  assert.deepEqual(g.posts, [`POST /repos/${O}/${R}/actions/jobs/2/rerun`]);
+  assert.deepEqual(g.posts, [`POST /repos/${O}/${R}/actions/runs/900/rerun-failed-jobs`]);
   assert.equal(r.state, "success"); assert.equal(r.finished, true);
   assert.equal(r.reruns.length, 1); assert.equal(r.reruns[0].rerun, true); assert.equal(r.reruns[0].attempt, 2);
   assert.deepEqual(r.reruns[0].jobs, ["macos"]);
@@ -132,19 +132,23 @@ test("two cancelled jobs in one run -> one POST; GitHub refusing the re-run is r
   const r = await g.w({ owner: O, repo: R, ref: SHA, timeout_s: 30, rerun_cancelled: 2 });
   assert.equal(g.posts.length, 1, "one POST per run, not per job, and no retry loop after a refusal");
   assert.equal(r.reruns[0].rerun, false); assert.match(r.reruns[0].reason, /refused the re-run \(403\)/);
-  assert.deepEqual(r.reruns[0].jobs, ["mac20"]);
+  assert.deepEqual(r.reruns[0].jobs, ["mac20", "mac22"]);
   assert.equal(r.state, "cancelled"); assert.equal(r.finished, true);
   assert.equal(g.stats().rerun_errors, 1);
 });
 
-test("two cancelled jobs in one run: the first is re-run now, the second is listed as later (one job per run at a time)", async () => {
+test("two cancelled jobs, clean run: one POST re-runs both; run with a real failure: one at a time, the rest listed as later", async () => {
   const frames = [[cr(2, "mac20", "completed", "cancelled"), cr(3, "mac22", "completed", "cancelled")]];
-  const g = rig({ frames, runs: { 900: { status: "completed", run_attempt: 1, jobs: [] } }, jobRun: { 2: 900, 3: 900 } });
+  const g = rig({ frames, runs: { 900: { status: "completed", run_attempt: 1, jobs: [{ conclusion: "cancelled" }, { conclusion: "cancelled" }] } }, jobRun: { 2: 900, 3: 900 } });
   const r = await g.w({ owner: O, repo: R, ref: SHA, timeout_s: 20, rerun_cancelled: 2 });
-  assert.deepEqual(g.posts, [`POST /repos/${O}/${R}/actions/jobs/2/rerun`]);
-  assert.deepEqual(r.reruns[0].jobs, ["mac20"]); assert.deepEqual(r.reruns[0].later, ["mac22"]);
+  assert.deepEqual(g.posts, [`POST /repos/${O}/${R}/actions/runs/900/rerun-failed-jobs`]);
+  assert.deepEqual(r.reruns[0].jobs, ["mac20", "mac22"]); assert.equal(r.reruns[0].later, undefined);
   assert.equal(r.finished, false, "the re-run attempt is still to come");
   assert.equal(r.next.rerun_cancelled, 2);
+  const g2 = rig({ frames, runs: { 900: { status: "completed", run_attempt: 1, jobs: [{ conclusion: "failure" }, { conclusion: "cancelled" }] } }, jobRun: { 2: 900, 3: 900 } });
+  const r2 = await g2.w({ owner: O, repo: R, ref: SHA, timeout_s: 20, rerun_cancelled: 2 });
+  assert.deepEqual(g2.posts, [`POST /repos/${O}/${R}/actions/jobs/2/rerun`]);
+  assert.deepEqual(r2.reruns[0].jobs, ["mac20"]); assert.deepEqual(r2.reruns[0].later, ["mac22"]);
 });
 
 test("same cancelled frame seen again right after the POST: no second re-run in the same call", async () => {
