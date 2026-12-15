@@ -17,7 +17,7 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
-import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries } from "./aggregator.mjs";
+import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries, stripProtocolMeta } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
 import { FOLDER_TOOLS, makeFolderTools } from "./folder-tools.mjs";
@@ -326,6 +326,10 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
 }
 function makeCallOfficialOnce(fetchImpl = fetch) {
   return async (gmsUrl, token, body) => {
+    // A 2026-07-28 client's (ChatGPT) call carries params._meta["io.modelcontextprotocol/protocolVersion"]; the official
+    // server refuses it when it differs from our MCP-Protocol-Version header ("[id] header ... does not match request
+    // [id] ...", audit 2026-12-14/15: get_repository_tree, list_commits). Same strip as makeRemote.
+    body = stripProtocolMeta(body);
     // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
     if (typeof token === "function") token = token(body && body.params && body.params.name);
     const res = await fetchImpl(gmsUrl, {
