@@ -139,7 +139,8 @@ export function guard(call, args, env = process.env) {
     // TODO 376b review (baOC02): mutations name their files in variables (createCommitOnBranch) - not checkable
     if (call.write) { const why = uncheckableWriteRefusal("a GraphQL mutation"); if (why) return why; }
     // copy_needs_workflows (baOC02 PR #409 round 1): cloneTemplateRepository & co. copy a repository in
-    if (call.write && COPY_GRAPHQL_RE.test(String(args.graphql || ""))) { const why = copyWriteRefusal("a GraphQL mutation that brings another branch or repository in (template copy / fork / merge / migration)"); if (why) return why; }
+    // round 7: every mutation (a name list such as COPY_GRAPHQL_RE is never complete: enqueuePullRequest ...)
+    if (call.write) { const why = copyWriteRefusal(COPY_GRAPHQL_RE.test(String(args.graphql || "")) ? "a GraphQL mutation that brings another branch or repository in (template copy / fork / merge / migration)" : "a GraphQL mutation (it can copy, merge or migrate without naming files)"); if (why) return why; }
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
     }

@@ -356,7 +356,9 @@ export function isCopyCall(tool, args = {}, api = null, ghc = null) {
   if (tool === "github_api") {
     const c = api || parseApiCall(args);
     if (c.error || !c.write) return false;
-    return c.graphql ? COPY_GRAPHQL_RE.test(String(args.graphql || "")) : pathMatches(COPY_API_RE, c.path);
+    // round 7: every GraphQL mutation counts (enqueuePullRequest & co.: a name list is never complete), like full_app,
+    // where a mutation needs workflow writes ON too. COPY_GRAPHQL_RE stays for the wording.
+    return c.graphql ? true : pathMatches(COPY_API_RE, c.path);
   }
   if (tool === "gh_run") { const g = ghc || parseGhCall(args); return !g.error && g.group === "repo" && g.sub === "sync"; }
   return false;
@@ -786,7 +788,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     // 2026-12-15 option copy_needs_workflows (default off): forks / template copies / fork syncs need workflow writes ON
     if (p.copy_needs_workflows && p.workflow_writes !== "on" && isCopyCall(tool, args, api, ghc)) {
-      return no("workflow_not_allowed", `${tool === "github_api" ? (api.graphql ? "a GraphQL mutation (template copy / fork / merge / migration)" : `github_api ${api.method} ${api.path}`) : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
+      return no("workflow_not_allowed", `${tool === "github_api" ? (api.graphql ? "a GraphQL mutation (it can copy, merge or migrate without naming files)" : `github_api ${api.method} ${api.path}`) : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
     }
     const apiPath = api ? apiContentsPath(args) : null;
     const named = tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path })

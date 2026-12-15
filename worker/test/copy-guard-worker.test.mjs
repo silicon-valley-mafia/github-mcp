@@ -62,7 +62,13 @@ test("baOC02 round 1: GraphQL template copies are copies (aliases too); other mu
     assert.equal(v.code, "workflow_not_allowed");
     assert.match(v.reason, /GraphQL mutation/);
   }
-  assert.equal(isCopyCall("github_api", m("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }")), false);
+  // round 7: EVERY mutation counts (enqueuePullRequest ... a name list is never complete), like full_app
+  for (const q of ["mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }", "mutation { enqueuePullRequest(input: $i) { clientMutationId } }"]) {
+    assert.equal(isCopyCall("github_api", m(q)), true, q);
+    assert.equal(checkCall(p, "github_api", m(q)).code, "workflow_not_allowed", q);
+  }
+  assert.equal(isCopyCall("github_api", m("query { viewer { login } }")), false);
+  assert.equal(checkCall(P({}), "github_api", m("mutation { enqueuePullRequest(input: $i) { clientMutationId } }")).code !== "workflow_not_allowed", true, "option off: unchanged");
   assert.equal(checkCall(P({ copy_needs_workflows: true, workflow_writes: "on" }), "github_api", m("mutation { cloneTemplateRepository(input: $i) { clientMutationId } }")).ok, true);
 });
 

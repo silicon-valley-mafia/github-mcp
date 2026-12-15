@@ -50,7 +50,9 @@ test("baOC02 round 1: a GraphQL cloneTemplateRepository mutation is refused with
     for (const f of ["mergePullRequest", "enablePullRequestAutoMerge", "updatePullRequestBranch", "mergeBranch", "startRepositoryMigration", "startOrganizationMigration"]) {
       assert.match(String(gq(`mutation { ${f}(input: $i) { clientMutationId } }`)), /refused/, "round 4 " + f);
     }
-    assert.equal(gq("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"), null);
+    // round 7: every mutation is refused with the header (a name list is never complete)
+    assert.match(String(gq("mutation { enqueuePullRequest(input: $i) { clientMutationId } }")), /GraphQL mutation .*refused/);
+    assert.match(String(gq("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }")), /refused/);
     assert.equal(gq("query { viewer { login } }"), null);
   });
   off(() => assert.equal(gq("mutation { cloneTemplateRepository(input: $i) { clientMutationId } }"), null, "no header: unchanged"));
