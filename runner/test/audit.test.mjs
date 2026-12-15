@@ -177,3 +177,14 @@ test("failed command tools (gh_run / git_run / run_command): kind from stderr, m
   assert.equal(errKindOf(plain), "not_found", "other replies unchanged");
   assert.equal(errKindOf(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })), undefined);
 });
+
+test("PR #410 review: an explicit gh: 0 survives cleanEvent and rolls up as \"none\", not \"unknown\"", async () => {
+  const { sourceKey } = await import("../usage-rollup.mjs");
+  const e = cleanEvent({ tool: "server_info", decision: "allow", outcome: "ok", gh: 0 });
+  assert.equal(e.gh, 0, "zero kept");
+  assert.equal(sourceKey(e), "none");
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", gh: 3 }).gh, 3);
+  for (const bad of [-1, "x", null, ""]) assert.equal(cleanEvent({ tool: "t", decision: "allow", gh: bad }).gh, undefined, String(bad));
+  const old = cleanEvent({ tool: "t", decision: "allow", outcome: "ok" });
+  assert.equal(sourceKey(old), "unknown", "lines from before #160 stay unknown");
+});
