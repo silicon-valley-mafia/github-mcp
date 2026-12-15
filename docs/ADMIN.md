@@ -502,7 +502,9 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
 - **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
   warning. Narrowing saves without a question.
-- **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page.
+- **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page. Like the emergency
+  stop and every other setting here, it reaches every Cloudflare location within about 60 s (KV); a call in that
+  window may still run. (An instant, strongly consistent store for all switches is a separate, server-wide item.)
 - **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. **Off by
   default** per App (tick **user sign-in on**, confirmed): while off nobody can sign in, and existing sign-ins are kept
   but neither used nor renewed (**Remove** deletes them). Your own account's user commands already work through your
