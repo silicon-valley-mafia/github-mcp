@@ -14,6 +14,7 @@
 //   x-mcp-read-only: 1 -> a read-only connection (2026-12-15): extra tokens are used for reads only and extra Apps
 //     mint read-only installation tokens (second layer behind the Worker's own read-only check).
 import { AsyncLocalStorage } from "node:async_hooks";
+import { parseFullAppHeader } from "../worker/src/full-app.js";
 import { DENY_PATHS_HEADER, parseDenyPaths, deniedBy, deniedText } from "./deny-paths.mjs";
 
 const als = new AsyncLocalStorage();
@@ -41,7 +42,7 @@ export function contextFromHeaders(headers = {}) {
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]),
-    readOnly: String(headers["x-mcp-read-only"] || "") === "1" };
+    readOnly: String(headers["x-mcp-read-only"] || "") === "1", fullApp: parseFullAppHeader(headers["x-mcp-full-app"]) };
 }
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
@@ -123,6 +124,11 @@ export function takeInternalRequests() {
 }
 
 // 2026-12-15: true when the Worker marked this call's connection read-only.
+// 2026-12-15 full_app: { app, policy, readOnly } from the Worker's x-mcp-full-app, or null (switched off / not allowed).
+export function fullAppNow() {
+  const s = als.getStore();
+  return (s && s.fullApp) || null;
+}
 export function readOnlyNow() {
   const s = als.getStore();
   return !!(s && s.readOnly);

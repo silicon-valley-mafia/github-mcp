@@ -96,6 +96,6 @@ test("no false 'more access' prompt: the page's typed token lists equal the stor
 
 test("admin page: the App list loads after login; an ended login shows the login box with a message", () => {
   const ad = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
-  assert.match(ad, /if\(s===200\)\{\$\("lmsg"\)\.textContent="";load\(\);xLoad\(\);bLoad\(\);cLoad\(\)\}/);
+  assert.match(ad, /if\(s===200\)\{\$\("lmsg"\)\.textContent="";load\(\);xLoad\(\);bLoad\(\);cLoad\(\);faLoad\(\)\}/);
   assert.match(ad, /if\(r\.status===401&&p!=="\/admin\/login"&&\$\("app"\)\.style\.display==="block"\)\{\$\("login"\)\.style\.display="";\$\("lmsg"\)\.textContent="Your admin login ended/);
 });

@@ -477,6 +477,76 @@ organisation), **installation** id, **repositories** (`all` or `selected`, and h
   own account.
 - Approve / Revoke start a profiles snapshot: the private config repo gets `profiles/connect.json`.
 
+## App commands (full_app)
+
+Owner 2026-12-15. Page **App commands** (`/admin/commands`). One tool, `full_app`, runs any of about 1240 GitHub REST
+commands (112 repository, organization, user and enterprise permissions) with the installation token of the
+full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, `CREATE-FULL-APP-BY-HAND.md`).
+
+- **On / off for the server** + **which App**: off = the tool is hidden and refused for EVERY connection from the next
+  call, whatever a connection may do. **Switch off now** is also on the Overview page.
+- **Per connection** (table on the page, or the side panel field "App commands"): `off` (default) or the highest risk
+  1-5, then optional `+pattern` (allow only these) and `-pattern` (never these). Patterns: command names with `*`,
+  `perm:issues`, `kind:R|O|U|E`, `cat:repos`. Example: `3 +perm:issues +perm:pull_requests -delete-*`. Add the word
+  `tokens` to let that connection see credentials some commands return (runner registration tokens ...); without it
+  they are always hidden.
+- Risk: 1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical /
+  account-wide. Rules: `scripts/full-app-risk.json` (catalog: `scripts/gen-full-app-catalog.mjs` from GitHub's own
+  permission list).
+- Every call is ALSO judged like the equivalent `github_api` request: level, repository list, write branches,
+  protected paths, workflow files, code guard, API rules. Read-only connections get a read-only App token.
+- **Find and run a command**: search by words / permission / kind / risk, **Use** fills a form (path parameters,
+  account, query, body), **Dry run** shows the request, **Run** runs it as you (risk 4 and 5 ask first). Every GUI run
+  is in Recent admin events with its result. Risk 5 needs the command name typed. GUI runs work even while the server
+  switch is off (the switch is for connections), and never write workflow files.
+- **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
+  widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
+  warning. Narrowing saves without a question.
+- **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page. Like the emergency
+  stop and every other setting here, it reaches every Cloudflare location within about 60 s (KV); a call in that
+  window may still run. (An instant, strongly consistent store for all switches is a separate, server-wide item.)
+- **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. **Off by
+  default** per App (tick **user sign-in on**, confirmed): while off nobody can sign in, and existing sign-ins are kept
+  but neither used nor renewed (**Remove** deletes them). Your own account's user commands already work through your
+  PAT with the ordinary tools, so this is only needed for other people's accounts. Pick the App, **Sign in a user**, open the link, type the code (signed in to GitHub as that user) and authorize; the page
+  notices by itself. Needs **Enable Device Flow** ticked in the App's settings (GitHub says so if not). Sign-ins last
+  8 hours unless you save the App's **client secret** (App settings -> Client secrets -> Generate; then they renew
+  themselves) or switch off "Expire user authorization tokens" in the App's settings. Tokens are stored encrypted and
+  never shown; **Remove** forgets one.
+- **Use** on a found command builds a form: path parameters (required), then its query and body fields from GitHub's
+  REST description (required ones marked *, allowed values as a list, true / false for switches, JSON for lists and
+  objects). The query / body boxes below still work and win over a field with the same name.
+- **Per-connection chips**: the patterns of each connection's setting show as chips (x removes one); add one with
+  "never (-)" / "only (+)" + a pattern (suggestions: every `perm:` name, `kind:R/O/U/E/A`, `delete-*`, `graphql-*`).
+  Next to it, a live count: how many of the commands the setting allows, by risk. Save still asks before widening.
+- Each page loads only its own data (Apps page: tokens + approvals; Backups page: backups ...); **All** loads all.
+- **Check installations + missing permissions**: lists the chosen App's approved installations and, for each, the
+  permissions the App commands use that it does not have (fix: App settings -> Permissions; the installation owner
+  then accepts the new permissions).
+- **GraphQL with the App** (folded box under the command runner): query = risk 2, mutation = risk 5 (type "mutation" to run it);
+  dry run first, every run logged.
+- Creating an App here: **Permissions** has two fill buttons - the verified set (55, GitHub's published list) and
+  **every permission the App commands use** (experimental: GitHub's published manifest list is shorter than its web
+  form; if GitHub refuses it, use the verified set and tick the rest on the App's settings page).
+- The App chosen here should keep class **only listed**: choosing an App with another class shows a warning, and
+  changing its class to "all" asks first (it would give every default connection its token for ordinary tools).
+- A connection's "GitHub tokens it may use" list does not limit App commands: an App commands level is its own
+  permission. A connection limited to listed repositories runs repository commands only.
+- The switch and the chosen App are backed up as `profiles/full-app.json` (per-connection levels are in
+  `profiles.json`). The tool list of a client follows a change within 60 s; calls follow at once.
+- Not covered: about 100 account commands that need a user token (marked), and endpoints that need no permission at
+  all (use `github_api`).
+
+## Pages
+
+The admin page is split into pages (same login): Overview (`/admin`), Connections, Tokens & routing, GitHub Apps,
+App commands, Server settings, Backups & security, Usage - each at `/admin/<page>`; **All** (`/admin/all`) shows
+every section except Usage on one long page, as before the split. Errors of the page itself show in a bar under the
+page tabs on every page. The **GitHub Apps** page shows
+every App's steps (created, installed, approved, used by App commands) with Install / Settings links, the add form
+(class chosen at once; new Apps default to "only listed"), the one-click full-permission App and the installation
+approvals.
+
 ## Backups and restore
 
 Every save on the page is already copied to the private config repo by "ops: profiles snapshot" (see
@@ -521,6 +591,14 @@ default, the allowed range and what it means.
 - A running runner keeps its values until it stops or is replaced. Click **Hand over runner now** to apply them at once.
 - Rows marked *Worker, applies at once* are Worker settings (e.g. `MCP_MAX_BODY_MB`).
 - An AI agent can change the same variables with `gh variable set NAME --body VALUE`.
+- **Log rows** (help text starts with "Logs:") set how often and how big the server writes its logs:
+  - audit log: `AUDIT_FLUSH_MS` (how often), `AUDIT_FLUSH_AT` (write early at N waiting lines = biggest commit),
+    `AUDIT_MAX_BUFFER` (lines kept in memory), `HEARTBEAT_MIN`;
+  - runner logs to `LOG_KEEP_REPO`: `LIVE_LOG_EVERY_MIN`, `LIVE_LOG_MAX_KB`, `LOG_KEEP_EVERY_MIN`, `LOG_KEEP_RECENT`,
+    `LOG_KEEP_MAX_PER_SWEEP`;
+  - log repo size watch: `STORAGE_EVERY_MIN`, `STORAGE_WARN_MB`, `STORAGE_FULL_MB`.
+
+  Rows without "off" in their range refuse `off`.
 
 ## Auto-off timer
 

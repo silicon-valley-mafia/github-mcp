@@ -8,8 +8,9 @@
 import { extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
 import { rollupUpdater, usageSettings } from "./usage-rollup.mjs";
 import { PATTERNS as SECRET_SHAPES } from "./redact.mjs";
+import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 
-const MAX_BUFFER = 5000;
+const MAX_BUFFER = 5000; // default; AUDIT_MAX_BUFFER (admin page -> runner settings) changes it
 // token (#131): the extra GitHub token(s) the call ran with (names, never values); absent = the main token / reserve.
 // src / gh (#160): GitHub requests the call made, by token source ("primary=3,app=1") and in total. area (#160): the
 // internal area of a "(internal)" line (audit, labels, guards, polling, other).
@@ -139,22 +140,24 @@ export function errMsgOf(body, kind) {
 // repoSpec = "owner/name" (from the secret). appendText = the append_text tool (server-side append with retries).
 // Audit settings from the optional GitHub variables AUDIT_FLUSH_MS / AUDIT_LOG_DIR / AUDIT_LOG_BRANCH. Unset variables
 // arrive as "". Anything invalid falls back to the default (never a tight flush loop, never a path outside the folder).
-export const AUDIT_DEFAULTS = { flushMs: 30000, dir: "github-mcp-audit", branch: "" };
+export const AUDIT_DEFAULTS = { flushMs: 30000, dir: "github-mcp-audit", branch: "", maxBuffer: MAX_BUFFER, flushAt: 0 };
 export function auditSettings(env = process.env) {
+  const maxBuffer = parseRunnerSetting("AUDIT_MAX_BUFFER", env.AUDIT_MAX_BUFFER).value;
+  const flushAt = parseRunnerSetting("AUDIT_FLUSH_AT", env.AUDIT_FLUSH_AT).value;
   const n = Number(String(env.AUDIT_FLUSH_MS ?? "").trim() || NaN);
   const flushMs = Number.isFinite(n) && n >= 5000 && n <= 3600000 ? Math.round(n) : AUDIT_DEFAULTS.flushMs;
   const d = String(env.AUDIT_LOG_DIR ?? "").trim().replace(/^\/+|\/+$/g, "");
   const dirOk = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(d) && !d.split("/").some((x) => x === "." || x === "..");
   const b = String(env.AUDIT_LOG_BRANCH ?? "").trim();
   const branchOk = /^[A-Za-z0-9._\/-]{1,200}$/.test(b) && !b.includes("..") && !b.startsWith("/") && !b.endsWith("/") && !b.endsWith(".lock");
-  return { flushMs, dir: dirOk ? d : AUDIT_DEFAULTS.dir, branch: branchOk ? b : AUDIT_DEFAULTS.branch };
+  return { flushMs, dir: dirOk ? d : AUDIT_DEFAULTS.dir, branch: branchOk ? b : AUDIT_DEFAULTS.branch, maxBuffer, flushAt };
 }
 
 // local = true: the file sink (audit-sink.mjs makeFileAppend); repoSpec / branch are not used.
 // usage (#160 part 2): { on, dir } - the day's usage rollup is updated in the same write as the audit lines.
 // rateSample (#160 part 2b, optional): () => [{source, remaining, limit}] - the token pool's last known counts, folded
 // into the rollup at each flush (no GitHub request). A throwing sampler is ignored.
-export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, usage = usageSettings(), getDefaultBranch, now = () => new Date(), rateSample = null }) {
+export function makeAuditLog({ repoSpec, appendText, local = false, branch = auditSettings().branch, dir = auditSettings().dir, usage = usageSettings(), getDefaultBranch, now = () => new Date(), rateSample = null, maxBuffer = auditSettings().maxBuffer, flushAt = auditSettings().flushAt }) {
   const m = local ? ["local", "local", "local"] : /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(repoSpec || "").trim());
   const enabled = !!m && typeof appendText === "function";
   const buf = [];
@@ -167,9 +170,11 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
     for (const e of events) {
       const c = cleanEvent(e);
       if (!c) continue;
-      if (buf.length >= MAX_BUFFER) { buf.shift(); stats.dropped++; }
+      if (buf.length >= maxBuffer) { buf.shift(); stats.dropped++; }
       buf.push(c);
     }
+    // AUDIT_FLUSH_AT: write early once this many lines wait (one write at a time; the timer still runs)
+    if (flushAt && buf.length >= flushAt && !flushing) api.flush().catch(() => {});
     return buf.length;
   }
 
@@ -210,7 +215,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
       } catch (e) {
         stats.failures++;
         stats.last_error = (local ? String(e.message || e) : String(e.message || e).split(m[0]).join("<audit repo>")).slice(0, 200);
-        const room = Math.max(0, MAX_BUFFER - buf.length);
+        const room = Math.max(0, maxBuffer - buf.length);
         stats.dropped += Math.max(0, evs.length - room);
         buf.unshift(...evs.slice(0, room)); // keep for the next try
       }
@@ -220,7 +225,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
     return { written };
   }
 
-  return {
+  const api = {
     enabled,
     add,
     size: () => buf.length,
@@ -232,6 +237,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
       return flushing;
     },
   };
+  return api;
 }
 
 // Server-side append for the audit log with its OWN GitHub client (optional secret AUDIT_LOG_TOKEN), so the log repo

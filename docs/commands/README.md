@@ -2,7 +2,7 @@
 
 # Command reference
 
-Every command this MCP server exposes: **171** = 4 answered by the Worker, 43 of this server's runner (0.59.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
+Every command this MCP server exposes: **172** = 4 answered by the Worker, 44 of this server's runner (0.59.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
 ## How to call a command
 
@@ -45,7 +45,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 - [Projects](#projects) (3)
 - [Gists](#gists) (4)
 - [Users, teams and organizations](#users-teams-and-organizations) (3)
-- [REST, GraphQL and gh CLI](#rest-graphql-and-gh-cli) (2)
+- [REST, GraphQL and gh CLI](#rest-graphql-and-gh-cli) (3)
 - [Wiki](#wiki) (1)
 
 ## Server and connection
@@ -305,6 +305,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 
 | command | what it does | class | source |
 |---|---|---|---|
+| [`full_app`](full_app.md) | Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), wi | depends on the arguments (judged per call) | this server |
 | [`gh_run`](gh_run.md) | Run one GitHub CLI (gh) command against owner/repo, e.g. | depends on the arguments (judged per call) | this server |
 | [`github_api`](github_api.md) | Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for things no other tool covers: releases, webhooks, de | depends on the arguments (judged per call) | this server |
 

@@ -123,12 +123,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   const rec = (t) => ({ name: t.name, token: t.token, prefer: normPref(t.prefer), source: t.source, enabled: true, reason: "starting",
     use: normUse(t.use), scope: normScope(t.scope),
     login: null, repos: new Map(), reposAt: 0, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiry: null, checking: null,
-    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved) } : {}) });
+    ...(t.kind === "app" ? { kind: "app", appId: String(t.app_id), key: t.key, token: null, insts: new Map(), seen: [], approved: approvedSet(t.approved), users: usersOf(t.users) } : {}) });
+  // full_app user sign-ins (worker/src/app-device.js): login -> { token, expires }
+  const usersOf = (u) => { const m = new Map(); for (const [k, v] of Object.entries(u && typeof u === "object" ? u : {})) if (v && typeof v.token === "string" && v.token) m.set(String(k).toLowerCase(), { token: v.token, expires: v.expires || null }); return m; };
   const sameEntry = (old, t) => (t.kind === "app" ? old.kind === "app" && old.appId === String(t.app_id) && old.key === t.key : !old.kind && old.token === t.token);
 
   function add(t) {
     const old = list.get(t.name);
-    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); return old; }
+    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); if (old.kind === "app") old.users = usersOf(t.users); return old; }
     if (old && old.source === "secret" && t.source === "admin") return old; // the secret keeps the name; that admin entry is ignored
     const r = rec(t);
     list.set(t.name, r);
@@ -175,15 +177,17 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     for (const i of all) {
       if (!i) continue;
       const id = String(i.id);
-      const login = String((i.account && i.account.login) || "").toLowerCase();
+      // enterprise installations name the enterprise by slug (no login)
+      const login = String((i.account && (i.account.login || i.account.slug)) || "").toLowerCase();
       const approved = ok.has(`${id}:${login}`);
-      const row = { id, account: login, type: i.account && i.account.type === "Organization" ? "Organization" : "User",
+      const row = { id, account: login, type: i.target_type === "Enterprise" ? "Enterprise" : i.account && i.account.type === "Organization" ? "Organization" : "User",
         repository_selection: i.repository_selection === "all" ? "all" : "selected", repos: null, approved, suspended: !!i.suspended_at };
       seen.push(row);
       if (!approved || i.suspended_at) continue;
       const old = r.insts.get(id);
       const x = old || { id, token: null, expiresAt: 0 };
       x.login = login;
+      x.type = row.type;
       x.push = !!(i.permissions && i.permissions.contents === "write");
       x.perms = i.permissions && typeof i.permissions === "object" ? { ...i.permissions } : {};
       insts.set(id, x);
@@ -467,6 +471,56 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     resolve,
     // #156: the named extra token for owner/repo if it may and can do the call now ({ name, token }), else
     // { problem } (why not). Same checks as resolve(), minus the preference logic.
+    // 2026-12-15 full_app (the full-permission App's command tool): the App's approved installations, and a token for
+    // one account's installation (read = GitHub-limited read-only token). Only approved installations, re-checked
+    // after the mint like appTokenFor.
+    fullAppAccounts(name) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return null;
+      return [...r.insts.values()].filter((x) => stillApproved(r, x)).map((x) => ({ account: x.login, type: x.type || null, installation: x.id, permissions: x.perms ? { ...x.perms } : null }));
+    },
+    // full_app commands that need a USER token: the signed-in user's token (admin page -> GitHub Apps -> Sign in a user)
+    fullAppUsers(name) {
+      const r = list.get(name);
+      return r && r.kind === "app" && r.users ? [...r.users].map(([login, u]) => ({ login, expires: u.expires })) : [];
+    },
+    fullAppUserToken({ name, login = null } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      const us = r.users ? [...r.users] : [];
+      if (!us.length) return { problem: `no user is signed in to App "${name}", or user sign-in is switched off for it (admin page -> GitHub Apps -> Signed-in users)` };
+      const want = login ? String(login).toLowerCase() : null;
+      const hit = want ? us.find(([l]) => l === want) : us.length === 1 ? us[0] : null;
+      if (!hit) return { problem: want ? `user "${want}" is not signed in to App "${name}" (signed in: ${us.map(([l]) => l).join(", ")})` : `say which user (argument account): signed in: ${us.map(([l]) => l).join(", ")}` };
+      if (hit[1].expires && Date.parse(hit[1].expires) <= now()) return { problem: `the sign-in of ${hit[0]} expired; sign in again on the admin page (or add the App's client secret so it renews itself)` };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { token: hit[1].token, account: hit[0] };
+    },
+    // full_app App-level commands (/app/...): signed with the App's own key. Only /app paths.
+    async fullAppJwtFetch({ name, method = "GET", path = "/app", body } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
+      if (!/^\/app(\/|$)/.test(String(path))) return { problem: "App-key calls are limited to /app paths" };
+      const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { response: await fetchImpl(API + path, init) };
+    },
+    async fullAppToken({ name, account = null, read = false } = {}) {
+      const r = list.get(name);
+      if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
+      if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
+      const xs = [...r.insts.values()].filter((x) => stillApproved(r, x));
+      if (!xs.length) return { problem: `App "${name}" has no approved installation yet (install it, then admin page -> GitHub Apps -> Approve)` };
+      const acc = account ? String(account).toLowerCase() : null;
+      const x = acc ? xs.find((y) => y.login === acc) : xs.length === 1 ? xs[0] : null;
+      if (!x) return { problem: acc ? `App "${name}" has no approved installation on "${acc}" (approved: ${xs.map((y) => y.login).join(", ")})` : `say which account (argument account): approved installations: ${xs.map((y) => y.login).join(", ")}` };
+      let tok;
+      try { tok = await mintInst(r, x, read); } catch (e) { return { problem: String((e && e.message) || e).slice(0, 160) }; }
+      if (!(stillApproved(r, x) && r.insts.get(x.id) === x)) return { problem: `the installation on ${x.login} was revoked just now` };
+      stats.used[name] = (stats.used[name] || 0) + 1;
+      return { token: tok, account: x.login, installation: x.id, type: x.type || null, perms: x.perms ? { ...x.perms } : null };
+    },
     useNamed({ name, owner, repo, write = false } = {}) {
       const r = list.get(name);
       const k = `${owner}/${repo}`.toLowerCase();

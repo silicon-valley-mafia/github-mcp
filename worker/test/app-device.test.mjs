@@ -1,0 +1,157 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { extraAdmin, sealToken, runnerTokens, publicView, loadExtra } from "../src/extra-tokens.js";
+import { DEVICE_KV, clientIdOf } from "../src/app-device.js";
+
+// full_app user sign-in (GitHub device flow) for the commands GitHub accepts only with a user token.
+const RUNNER_KEY = "0123456789abcdef0123456789abcdef";
+function kv() {
+  const m = new Map();
+  return { m, get: async (k, t) => (m.has(k) ? (t === "json" ? JSON.parse(m.get(k)) : m.get(k)) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); } };
+}
+async function setup(extra = {}) {
+  const STATE = kv();
+  const env = { STATE, RUNNER_KEY };
+  const pem = await sealToken(RUNNER_KEY, "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\n");
+  STATE.m.set("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", ...pem, prefer: "default", use: "off", client_id: "Iv23abc", user_signin: true, ...extra }] }));
+  return env;
+}
+function gh({ disabled = false, expires = true } = {}) {
+  const calls = [];
+  let polls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url: String(url), body });
+    const J = (s, o) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } });
+    if (String(url).endsWith("/login/device/code")) return disabled ? J(400, { error: "device_flow_disabled" }) : J(200, { device_code: "DC1", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5 });
+    if (String(url).endsWith("/login/oauth/access_token")) {
+      if (body.grant_type === "refresh_token") return J(200, { access_token: "ghu_new", expires_in: 28800, refresh_token: "ghr_new", refresh_token_expires_in: 15897600 });
+      polls++;
+      if (polls === 1) return J(200, { error: "authorization_pending" });
+      return J(200, { access_token: "ghu_tok", ...(expires ? { expires_in: 28800, refresh_token: "ghr_tok", refresh_token_expires_in: 15897600 } : {}) });
+    }
+    if (String(url) === "https://api.github.com/user") return J(200, { login: "Me" });
+    return J(404, {});
+  };
+  return { calls, fetchImpl };
+}
+
+test("device flow: start shows the code, poll waits, then stores the sealed token per login; the page never sees it", async () => {
+  const env = await setup();
+  const g = gh();
+  let t0 = Date.parse("2026-12-15T00:00:00Z");
+  const now = () => new Date(t0);
+  let r = await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.user_code, "ABCD-1234");
+  assert.deepEqual(g.calls[0].body, { client_id: "Iv23abc" });
+  assert.ok(!env.STATE.m.get(DEVICE_KV("full")).includes("DC1"), "device code sealed in KV");
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.pending, true);
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.login, "me");
+  assert.equal(env.STATE.m.has(DEVICE_KV("full")), false);
+  const raw = env.STATE.m.get("extra_tokens");
+  assert.ok(!raw.includes("ghu_tok") && !raw.includes("ghr_tok"), "tokens sealed at rest");
+  const pv = JSON.stringify(publicView(await loadExtra(env)));
+  assert.ok(!pv.includes("ghu_") && !pv.includes("\"enc\""), "the page view holds no token");
+  assert.equal(publicView(await loadExtra(env)).tokens[0].users[0].login, "me");
+  assert.equal(publicView(await loadExtra(env)).tokens[0].users[0].refreshable, false, "no client secret yet");
+  // the runner gets the token
+  const rt = await runnerTokens(env);
+  assert.equal(rt.tokens[0].users.me.token, "ghu_tok");
+  // client secret: validated, sealed; then a token near expiry is refreshed when the runner asks
+  r = await extraAdmin(env, { action: "app_secret", name: "full", client_secret: "nope" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.status, 400);
+  r = await extraAdmin(env, { action: "app_secret", name: "full", client_secret: "a".repeat(40) }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.ok, true);
+  assert.ok(!env.STATE.m.get("extra_tokens").includes("a".repeat(40)));
+  // forget a user
+  r = await extraAdmin(env, { action: "user_remove", name: "full", login: "me" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.removed, "me");
+  assert.deepEqual(publicView(await loadExtra(env)).tokens[0].users, []);
+});
+
+test("device flow: GitHub's 'device flow disabled' explains where to switch it on; unknown App / no running sign-in", async () => {
+  const env = await setup();
+  const g = gh({ disabled: true });
+  let r = await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl });
+  assert.equal(r.status, 400); assert.match(r.error, /Enable Device Flow/);
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl });
+  assert.equal(r.status, 404);
+  r = await extraAdmin(env, { action: "device_start", name: "nope" }, { fetchImpl: g.fetchImpl });
+  assert.equal(r.status, 404);
+});
+
+test("refresh: a token expiring within 30 minutes is renewed with the client secret when the runner asks", async () => {
+  const env = await setup();
+  const g = gh();
+  const now = () => new Date(Date.parse("2026-12-15T00:00:00Z"));
+  await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  await extraAdmin(env, { action: "app_secret", name: "full", client_secret: "b".repeat(40) }, { fetchImpl: g.fetchImpl, now });
+  // make it expire soon
+  const d = JSON.parse(env.STATE.m.get("extra_tokens"));
+  d.tokens[0].user_tokens.me.expires = new Date(Date.now() + 60000).toISOString();
+  env.STATE.m.set("extra_tokens", JSON.stringify(d));
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = g.fetchImpl;
+  try {
+    const rt = await runnerTokens(env);
+    assert.equal(rt.tokens[0].users.me.token, "ghu_new");
+    const ref = g.calls.find((c) => c.body && c.body.grant_type === "refresh_token");
+    assert.equal(ref.body.client_secret, "b".repeat(40));
+    assert.equal(ref.body.refresh_token, "ghr_tok");
+    assert.ok(!env.STATE.m.get("extra_tokens").includes("ghu_new"), "renewed token saved sealed");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("clientIdOf reads the App's client ID once with the App key", async () => {
+  const kp = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", kp.privateKey));
+  const pem = "-----BEGIN PRIVATE KEY-----\n" + Buffer.from(der).toString("base64").match(/.{1,64}/g).join("\n") + "\n-----END PRIVATE KEY-----\n";
+  const t = { app_id: "9", ...(await sealToken(RUNNER_KEY, pem)) };
+  let n = 0;
+  const f = async (url, init) => { n++; assert.match(init.headers.authorization, /^Bearer ey/); return new Response(JSON.stringify({ client_id: "Iv23xyz" }), { status: 200 }); };
+  assert.equal(await clientIdOf({ RUNNER_KEY }, t, f), "Iv23xyz");
+  assert.equal(await clientIdOf({ RUNNER_KEY }, t, f), "Iv23xyz");
+  assert.equal(n, 1);
+});
+
+test("user sign-in switch: off by default; off refuses sign-ins and hides stored ones from the runner; on brings them back", async () => {
+  const env = await setup({ user_signin: undefined });
+  const g = gh();
+  const now = () => new Date(Date.parse("2026-12-15T00:00:00Z"));
+  assert.equal(publicView(await loadExtra(env)).tokens[0].user_signin, false, "default off");
+  let r = await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.status, 403); assert.match(r.error, /switched off/);
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.status, 403);
+  assert.equal(g.calls.length, 0, "nothing sent to GitHub while off");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: true }, { now });
+  assert.equal(r.tokens[0].user_signin, true);
+  await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.login, "me");
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token, "ghu_tok");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: false }, { now });
+  assert.equal(r.tokens[0].user_signin, false);
+  assert.equal(r.tokens[0].users[0].login, "me", "kept, not deleted");
+  assert.equal((await runnerTokens(env)).tokens[0].users, undefined, "off: the runner gets no user tokens");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: "yes" }, { now });
+  assert.equal(r.tokens[0].user_signin, false, "only a real true switches on");
+  await extraAdmin(env, { action: "user_signin", name: "full", on: true }, { now });
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token, "ghu_tok");
+});
+
+test("round 11: the Worker reads the chosen App's user sign-in switch per call (loadFullAppCfg)", async () => {
+  const { loadFullAppCfg } = await import("../src/index.js");
+  const env = await setup();
+  env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "full" }));
+  assert.equal((await loadFullAppCfg(env)).user_signin, true);
+  await extraAdmin(env, { action: "user_signin", name: "full", on: false }, {});
+  assert.equal((await loadFullAppCfg(env)).user_signin, false, "off at once, no runner pull needed");
+  env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "other" }));
+  assert.equal((await loadFullAppCfg(env)).user_signin, false, "unknown App = off");
+});

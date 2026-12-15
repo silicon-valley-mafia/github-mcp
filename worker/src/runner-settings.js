@@ -51,6 +51,56 @@ export const RUNNER_SETTINGS = {
     def: 92, lo: 30, hi: 99, off: Infinity, unit: "%",
     help: "Above this % of memory and with no call running, restart the runner server at once to free memory; tunnel and uploads stay (30 .. 99; off = never).",
   },
+  // Logs (owner 2026-12-15: how often / how big the server writes its logs). Same ranges as the runner's own parsers
+  // (audit.mjs, live-log.mjs, log-keeper.mjs, storage-watch.mjs); a test keeps them in step. No `off` = "off" refused.
+  AUDIT_FLUSH_MS: {
+    def: 30000, lo: 5000, hi: 3600000, unit: "ms", group: "logs",
+    help: "Logs: write the buffered audit lines to the audit log repo every this many ms (5000 = 5 s .. 3600000 = 1 hour). Longer = fewer, bigger commits.",
+  },
+  AUDIT_FLUSH_AT: {
+    def: 0, lo: 10, hi: 5000, off: 0, unit: "events", group: "logs",
+    help: "Logs: also write as soon as this many audit lines are waiting, before the timer (10 .. 5000; off = only the timer). Caps how big one audit commit gets.",
+  },
+  AUDIT_MAX_BUFFER: {
+    def: 5000, lo: 100, hi: 100000, unit: "events", group: "logs",
+    help: "Logs: most audit lines kept in memory while a write is pending or failing; beyond it the oldest are dropped and a buffer_overflow note is written (100 .. 100000).",
+  },
+  HEARTBEAT_MIN: {
+    def: 5, lo: 1, hi: 60, off: 0, unit: "minutes", group: "logs",
+    help: "Logs: a heartbeat note in the audit log every this many minutes (1 .. 60; off = none).",
+  },
+  LIVE_LOG_EVERY_MIN: {
+    def: 30, lo: 5, hi: 720, off: 0, unit: "minutes", group: "logs",
+    help: "Logs: copy the tail of the runner's own log to LOG_KEEP_REPO runner-logs/<yyyy-mm>/live/ every this many minutes, and when it stops (5 .. 720; off = only when it stops). Needs LOG_KEEP_REPO.",
+  },
+  LIVE_LOG_MAX_KB: {
+    def: 256, lo: 16, hi: 2048, unit: "KB", group: "logs",
+    help: "Logs: size of that live log tail (16 .. 2048 KB).",
+  },
+  LOG_KEEP_EVERY_MIN: {
+    def: 30, lo: 5, hi: 720, unit: "minutes", group: "logs",
+    help: "Logs: look for finished runner job logs to copy to LOG_KEEP_REPO every this many minutes (5 .. 720). Needs LOG_KEEP_REPO.",
+  },
+  LOG_KEEP_RECENT: {
+    def: 5, lo: 1, hi: 30, unit: "runs", group: "logs",
+    help: "Logs: how many of the latest finished runner runs each look checks (1 .. 30).",
+  },
+  LOG_KEEP_MAX_PER_SWEEP: {
+    def: 6, lo: 1, hi: 50, unit: "logs", group: "logs",
+    help: "Logs: most job logs copied per look (1 .. 50).",
+  },
+  STORAGE_EVERY_MIN: {
+    def: 360, lo: 30, hi: 1440, unit: "minutes", group: "logs",
+    help: "Logs: check the size of the log repos every this many minutes (30 .. 1440).",
+  },
+  STORAGE_WARN_MB: {
+    def: 800, lo: 10, hi: 5000, unit: "MB", group: "logs",
+    help: "Logs: warn on the admin page when a log repo is bigger than this (10 .. 5000; never above STORAGE_FULL_MB).",
+  },
+  STORAGE_FULL_MB: {
+    def: 1000, lo: 50, hi: 5000, unit: "MB", group: "logs",
+    help: "Logs: a log repo this big counts as full (time to roll over to a new one; 50 .. 5000).",
+  },
   HEALTH_CHECK_DAYS: {
     def: 7, lo: 1, hi: 30, off: 0, unit: "days", scope: "workflow",
     help: "Scheduled health check (e2e.yml): every this many days the full end-to-end test runs against the live server; a failure e-mails you like any failed run (1 .. 30; off = no scheduled run, the Run button still works). Read by the workflow at each run: no restart needed.",
@@ -69,7 +119,10 @@ export function parseRunnerSetting(name, raw) {
   if (!r) return { value: undefined, source: "default", error: `${name}: not a runner setting` };
   const s = raw === undefined || raw === null ? "" : String(raw).trim();
   if (s === "") return { value: r.def, source: "default" };
-  if (OFF_WORDS.test(s)) return { value: r.off, source: "off" };
+  if (OFF_WORDS.test(s)) {
+    if (r.off === undefined) return { value: r.def, source: "default", error: `${name}: "off" is not allowed here; give a number ${r.lo}..${r.hi} (default ${r.def} used)` };
+    return { value: r.off, source: "off" };
+  }
   if (!/^\d+$/.test(s)) return { value: r.def, source: "default", error: `${name}: "${s.slice(0, 40)}" is not a whole number or "off" (default ${r.def} used)` };
   const x = Number(s);
   if (x < r.lo || x > r.hi) return { value: r.def, source: "default", error: `${name}: ${s} is outside ${r.lo}..${r.hi} (default ${r.def} used)` };

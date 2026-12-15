@@ -3,6 +3,7 @@
 // itself. A profile can only NARROW what the server's GitHub token allows; it never widens it.
 // Pure functions + a tiny KV store wrapper, so the Worker and the tests share the same logic.
 import { parseResearchId, searchScopes } from "./research-ids.js";
+import { parseFullAppPolicy, catalog as fullAppCatalog, actionOf as fullAppAction, toRequest as fullAppRequest, policyProblem as fullAppPolicyProblem, graphqlCommand as fullAppGraphql, effectiveCommand as fullAppEffective } from "./full-app.js";
 
 export const TIERS = ["read-only", "read-write", "full"];
 export const DEFAULT_TIER = "read-only";
@@ -65,7 +66,7 @@ export function baseEffect(tool) {
 // Shared by the Worker (permissions) and the runner (execution), so both read a call the same way.
 export const API_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 // Arg-dependent tools: listed for every tier that may read; each call is then judged by effectOf().
-export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki", "git_run"]);
+export const ARG_DEPENDENT = new Set(["github_api", "gh_run", "milestones", "wiki", "git_run", "full_app"]);
 // git_run commands that only look (security review G1). Everything else changes the session (files, index, refs,
 // config through --output...) and needs a write level.
 export const GIT_READ_CMDS = new Set(["status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
@@ -167,6 +168,15 @@ export function riskyRepoSettings(b, current = "") {
 
 // Arguments can make a call more dangerous than its name.
 export function effectOf(tool, args = {}) {
+  // full_app (owner 2026-12-15): the catalog command's own effect; find / schema / list / accounts only read.
+  if (tool === "full_app") {
+    const act = fullAppAction(args);
+    if (act === "invalid") return "write";
+    if (act === "graphql") return typeof args.graphql === "string" && !graphqlIsWrite(args.graphql) ? "read" : "destructive";
+    if (act !== "run") return "read";
+    const c = fullAppCatalog().get(String(args.command || ""));
+    return c ? fullAppEffective(c, args).effect : "write";
+  }
   if (tool === "github_api") {
     const c = parseApiCall(args);
     if (c.error) return "write";
@@ -309,6 +319,8 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // #155 which of the server's GitHub tokens this connection may use: "default" (all, as before: the main token,
     // the reserve app, extra tokens per extra_tokens) | ["main" | "reserve" | extra token names]; invalid = default.
     token_access: parseTokenAccess(p.token_access) ?? "default",
+    // 2026-12-15 full_app (the full-permission App's command tool): "off" (default) | { max_risk 1-5, allow, deny }.
+    full_app: parseFullAppPolicy(p.full_app) ?? "off",
   };
 }
 
@@ -489,6 +501,23 @@ export function reposOf(tool, args) {
   if (tool === "github_api") {
     const c = parseApiCall(args);
     if (!c.error && c.owner) add(c.owner, c.repo || "*");
+    // baOC02 review (PR #408): a template copy or a fork creates ANOTHER repository - it must be on the list too
+    // (no name given = a name the caller can't control here: counts as owner/*; no owner = the caller's account: */*)
+    if (!c.error && c.write && /^\/repos\/[^/]+\/[^/]+\/(generate|forks)\/?$/i.test(c.path)) {
+      const b = args.body && typeof args.body === "object" ? args.body : {};
+      const isGen = /\/generate\/?$/i.test(c.path);
+      const o = isGen ? b.owner : b.organization;
+      if (!o) out.push(isGen ? "*/*" : `*/${typeof b.name === "string" && b.name ? b.name : c.repo}`);
+      else add(String(o), typeof b.name === "string" && b.name ? b.name : isGen ? "*" : c.repo);
+    }
+    // baOC02 review round 6 (PR #408): a transfer moves the repository to ANOTHER owner - the destination must be on
+    // the list too (no new_owner given = refused by GitHub, counted as */* so a repo-limited connection never passes)
+    if (!c.error && c.write && /^\/repos\/[^/]+\/[^/]+\/transfer\/?$/i.test(c.path)) {
+      const b = args.body && typeof args.body === "object" ? args.body : {};
+      const no = typeof b.new_owner === "string" && b.new_owner ? b.new_owner : null;
+      if (!no) out.push("*/*");
+      else add(no, typeof b.new_name === "string" && b.new_name ? b.new_name : c.repo);
+    }
     if (!c.error && /^\/search\/(code|issues|commits)\/?$/i.test(c.path)) {
       const qs = [];
       const raw = String(args.path).split("?").slice(1).join("?");
@@ -652,6 +681,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
   if (p.expires_at && !(Date.parse(p.expires_at) > now)) return no("connection_expired", `This connection expired at ${p.expires_at}. An admin can extend it (admin page → expires).`);
   if (anyGlob(p.deny_tools, tool)) return no("tool_denied", `Tool "${tool}" is in this connection's deny list (admin page → deny tools).`);
   if (p.allow_tools.length && !anyGlob(p.allow_tools, tool)) return no("tool_not_allowed", `Tool "${tool}" is not in this connection's allow list (admin page → allow tools).`);
+  if (tool === "full_app") return checkFullApp(p, args, now, opts);
   const api = tool === "github_api" ? parseApiCall(args) : null;
   if (api && api.error) return no("bad_arguments", `github_api: ${api.error}. Nothing was read or changed.`);
   const ghc = tool === "gh_run" ? parseGhCall(args) : null;
@@ -734,6 +764,59 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
   }
   return { ok: true, effect, workflows };
+}
+
+// full_app (owner 2026-12-15): the server-wide switch (opts.fullApp = { on, app }), the connection's full_app policy
+// (risk level, allow / deny patterns), the tier against the command's own effect, then EVERY github_api rule on the
+// equivalent request (repos, write branches, protected paths, workflow files, code guard, API rules).
+const EFFECT_RANK = { read: 0, write: 1, destructive: 2 };
+function checkFullApp(p, args, now, opts) {
+  const no = (code, reason) => ({ ok: false, code, reason });
+  const cfg = opts && opts.fullApp;
+  if (!cfg || !cfg.on) return no("full_app_off", "full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.");
+  if (!p.full_app || p.full_app === "off") return no("full_app_not_allowed", "full_app is off for this connection (admin page -> connection -> App commands: a risk level 1-5). Nothing was read or changed.");
+  const act = fullAppAction(args);
+  if (act === "invalid") return no("bad_arguments", "full_app: action must be run, find, schema, permissions, accounts or graphql. Nothing was read or changed.");
+  if (act === "graphql") {
+    if (typeof args.graphql !== "string" || !args.graphql.trim()) return no("bad_arguments", "full_app graphql: give graphql (the document) and optional variables. Nothing was read or changed.");
+    const gc = fullAppGraphql(graphqlIsWrite(args.graphql));
+    const gwhy = fullAppPolicyProblem(p.full_app, gc);
+    if (gwhy) return no("full_app_policy", gwhy + ". Nothing was read or changed.");
+    if (!TIER_ALLOWS[p.tier].has(gc.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app ${gc.name} is a ${gc.effect} action.`);
+    // baOC02 round 8: a mutation (createCommitOnBranch ...) can write any file on any branch, which can't be checked
+    // here: it needs workflow writes ON for every repository and no write-branch limit
+    if (gc.effect !== "read" && p.workflow_writes !== "on") return no("workflow_not_allowed", "full_app graphql-mutation can write any file, including workflow files and guarded server code; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.");
+    if (gc.effect !== "read" && p.write_branches.length) return no("branch_not_allowed", "full_app graphql-mutation can write to any branch; this connection is limited to listed write branches. Nothing was read or changed.");
+    // the github_api rules for the same GraphQL call (repo-limited connections refused, API rules, ...)
+    const gv = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", { graphql: args.graphql, variables: args.variables }, now, opts);
+    return gv.ok ? { ...gv, effect: gc.effect, command: gc.name } : gv;
+  }
+  if (act !== "run") return { ok: true, effect: "read", workflows: false };
+  const c0 = fullAppCatalog().get(String(args.command || ""));
+  const c = c0 ? fullAppEffective(c0, args) : null;
+  if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);
+  const why = fullAppPolicyProblem(p.full_app, c);
+  if (why) return no("full_app_policy", why + ". Nothing was read or changed.");
+  if (!TIER_ALLOWS[p.tier].has(c.effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" is a ${c.effect} action. An admin can raise the level (admin page -> level).`);
+  // commands that act as a signed-in person: only while the chosen App's "user sign-in" switch is on (round 11)
+  if (!c.installation && !c.jwt && cfg.user_signin === false) return no("user_signin_off", `full_app "${c.name}" acts as a signed-in person, and user sign-in is switched off for App "${cfg.app}" (admin page -> GitHub Apps -> Signed-in users). Nothing was read or changed.`);
+  const req = fullAppRequest(c, args);
+  if (req.error) return no("bad_arguments", `full_app: ${req.error}. Nothing was read or changed.`);
+  // baOC02 review round 4 (PR #408): a repo-limited connection may run only repository commands; organization,
+  // enterprise, user and app-level commands can't be tied to its repositories (reads included: they reach an
+  // installation's account-wide data).
+  if (p.repos.length && !/^\/repos\/[^/]+\/[^/]+(\/|$)/.test(req.path)) {
+    return no("repo_not_allowed", `This connection is limited to listed repositories, and full_app "${c.name}" (${c.method} ${c.path}) is not a repository command. Nothing was read or changed (admin page -> repos).`);
+  }
+  const v = checkCall({ ...p, allow_tools: [], deny_tools: [] }, "github_api", req, now, opts);
+  if (!v.ok) return v;
+  // baOC02 rounds 13-14: syncing a fork, creating a fork and creating a repository from a template bring in another
+  // repository's files, workflow files included, without naming them
+  if (c.method !== "GET" && /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/.test(req.path) && p.workflow_writes !== "on")
+    return no("workflow_not_allowed", `full_app "${c.name}" can bring workflow files in from another repository; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.`);
+  const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
+  if (!TIER_ALLOWS[p.tier].has(effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" with these arguments is a ${effect} action.`);
+  return { ...v, effect, command: c.name };
 }
 
 // ---------- connection id ----------

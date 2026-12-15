@@ -1,0 +1,299 @@
+// full_app (owner 2026-12-15): one tool that runs ANY of the 1242 GitHub REST commands a GitHub App with every
+// permission can call, with that App's installation token for the account the command is about. Catalog, policy and
+// request building: worker/src/full-app.js (shared with the Worker, which judges each call first).
+//
+// Second check here (the Worker is the first): no x-mcp-full-app header from the Worker = refused (switched off for
+// the server or the connection); the header's risk level and allow / deny patterns are applied again; read-only
+// connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
+// .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
+// changes are checked with the same workflow guard.
+import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
+import { parseApiCall, graphqlIsWrite } from "../worker/src/profiles.js";
+import { fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+import { checkApiWorkflows } from "./workflow-guard.mjs";
+import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
+// credentials some commands return (runner registration tokens, scoped / installation tokens, the leaked value in a
+// secret-scanning alert - gaOA01 #1 -, App client secrets / keys): hidden by default too
+const CRED_KEYS = new Set(["token", "encoded_jit_config", "secret", "client_secret", "private_key", "pem", "webhook_secret"]);
+function hideCreds(v, c, depth = 0) {
+  if (v === null || typeof v !== "object" || depth > 40) return v;
+  if (Array.isArray(v)) return v.map((x) => hideCreds(x, c, depth + 1));
+  const o = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (CRED_KEYS.has(k) && typeof x === "string" && x && !/^\*+$/.test(x)) { o[k] = TOKEN_HIDDEN; c.n++; }
+    else o[k] = hideCreds(x, c, depth + 1);
+  }
+  return o;
+}
+import { makeGh } from "./aggregator.mjs";
+
+const API = "https://api.github.com";
+const MAX_PAGES = 20;
+const MAX_TEXT = 8_000_000;
+// the list in a reply: the array itself, or the one array field of an object page ({total_count, items: [...]})
+function listKey(d) {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const ks = Object.keys(d).filter((k) => Array.isArray(d[k]));
+  return ks.length === 1 ? ks[0] : null;
+}
+function listOf(d) { if (Array.isArray(d)) return d; const k = listKey(d); return k ? d[k] : []; }
+function setList(d, l) { if (Array.isArray(d)) return l; const k = listKey(d); return k ? { ...d, [k]: l } : d; }
+export function mergePages(pages) {
+  if (pages.length <= 1) return pages[0];
+  if (pages.every(Array.isArray)) return pages.flat();
+  const k = listKey(pages[0]);
+  if (k && pages.every((p) => listKey(p) === k)) return { ...pages[0], [k]: pages.flatMap((p) => p[k]) };
+  return pages[0];
+}
+const UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
+const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|application\/json|application\/vnd\.github\.(raw|diff|patch|html|sha|text)(\+json)?)$/i;
+
+export const FULL_APP_TOOL = {
+  name: "full_app",
+  description:
+    "Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, " +
+    "organization, user and enterprise permissions), with that App's installation token. Find first: " +
+    "{find: \"words\"} (optional permission, kind R/O/U/E, max_risk), {action: \"schema\", command} for its path " +
+    "parameters and docs link, {action: \"accounts\"} for the accounts it is installed on (and the permissions each lacks), {action: \"graphql\", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: " +
+    "{owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other " +
+    "params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per " +
+    "connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["run", "find", "schema", "permissions", "accounts", "graphql"], description: "default: run when command is given, else find; graphql = run graphql (+ variables) with the App's token" },
+      graphql: { type: "string", description: "action graphql: the GraphQL document (query = risk 2, mutation = risk 5)" },
+      variables: { type: "object", description: "action graphql: GraphQL variables" },
+      command: { type: "string", description: "command name from find, e.g. create-an-issue" },
+      params: { type: "object", description: "path parameters (owner, repo, issue_number, ...) and other fields" },
+      query: { type: "object", description: "query string values" },
+      body: { description: "JSON body (object or array)" },
+      account: { type: "string", description: "which installation (account login / enterprise slug) when the path has no owner / org / enterprise" },
+      dry_run: { type: "boolean", description: "only show the request that would be sent" },
+      all_pages: { type: "boolean", description: "GET lists: follow pages (max 20)" },
+      max_items: { type: "integer", description: "with all_pages: stop after this many items" },
+      accept: { type: "string", description: "GitHub media type, e.g. application/vnd.github.raw+json" },
+      show_tokens: { type: "boolean", description: "show token values in the reply (hidden by default; only if the owner allowed credentials for this connection)" },
+      find: { type: "string", description: "words to look for in command names, paths, categories and permissions" },
+      permission: { type: "string", description: "find: only this permission, e.g. issues" },
+      kind: { type: "string", description: "find: R repository, O organization, U user, E enterprise" },
+      max_risk: { type: "integer", description: "find: only commands up to this risk" },
+      limit: { type: "integer", description: "find: how many to show (default 50, max 300)" },
+    },
+    additionalProperties: false,
+  },
+};
+export const FULL_APP_TOOLS = [FULL_APP_TOOL];
+
+function guardWrite(call) {
+  if (!call.write) return null;
+  const m = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.*)$/.exec(call.path);
+  if (m) {
+    let p;
+    try { p = decodeURIComponent(m[3]).toLowerCase(); } catch { return "bad path encoding"; }
+    if (p === ".git" || p.startsWith(".git/")) return "writes to .git are off limits";
+    if (p.startsWith(".github/workflows/") && !workflowsAllowed()) return "writes to .github/workflows are refused: workflow files are off limits for this connection (owner: admin page -> workflows)";
+    if (!workflowsAllowed() && guardedCodeDir(m[1], m[2], p)) return `writes to ${p} are refused: ${guardedText(m[1], m[2], p)}`;
+    const denied = deniedPathOf(m[3]);
+    if (denied) return denied;
+  }
+  if (UNCHECKABLE_RE.test(call.path)) { const why = uncheckableWriteRefusal(`full_app ${call.method} ${call.path}`); if (why) return why; }
+  return null;
+}
+
+// appTokens: runner/extra-tokens.mjs (fullAppAccounts / fullAppToken). fetchImpl: tests.
+export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = process.env, ghFor = (tok) => makeGh(tok) } = {}) {
+  const stats = { calls: 0, refused: 0, runs: 0, dry_runs: 0, by_risk: {}, last: null };
+  const fail = (msg) => { stats.refused++; throw new Error(`full_app: ${msg}. Nothing was read or changed.`); };
+  // Local mode without a Worker: FULL_APP_TOOL=on + FULL_APP_NAME (+ FULL_APP_MAX_RISK) in the environment.
+  const context = () => {
+    const c = fullAppNow();
+    if (c) return c;
+    if (!env.WORKER_URL && String(env.FULL_APP_TOOL || "") === "on" && env.FULL_APP_NAME) {
+      const r = Math.min(Math.max(Number(env.FULL_APP_MAX_RISK) || 5, 1), 5);
+      return { app: String(env.FULL_APP_NAME), policy: { max_risk: r, allow: [], deny: [] }, readOnly: false };
+    }
+    return null;
+  };
+  // GraphQL with the App's installation token (second pass, gaAA01 #2): graphql-query risk 2 / graphql-mutation risk 5
+  async function graphql(ctx, args) {
+    if (typeof args.graphql !== "string" || !args.graphql.trim()) fail("graphql: give graphql (the document) and optional variables");
+    if (args.graphql.length > 100000) fail("graphql: the document is longer than 100,000 characters");
+    if (args.variables !== undefined && (args.variables === null || typeof args.variables !== "object" || Array.isArray(args.variables))) fail("variables must be an object");
+    const write = graphqlIsWrite(args.graphql);
+    const c = graphqlCommand(write);
+    const why = policyProblem(ctx.policy, c);
+    if (why) fail(why);
+    if (ctx.readOnly && write) fail("a GraphQL mutation is a write and this connection is read-only");
+    if (write) { const w = uncheckableWriteRefusal("full_app graphql-mutation"); if (w) fail(w); }
+    // baOC02 round 8: a mutation can write workflow files / guarded code it does not name (second check)
+    if (write && !workflowsAllowed()) fail("a GraphQL mutation can write any file, including workflow files and guarded server code; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
+    const account = args.account ? String(args.account) : null;
+    if (account && !accountVisible(ctx.owners, account)) fail(`account "${account.slice(0, 80)}" is not one of this connection's repository owners`);
+    if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account, request: { method: "POST", path: "/graphql", body: { query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) } } }; }
+    if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
+    const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
+    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
+    if (!accountVisible(ctx.owners, t.account)) fail("the App's installation is not on one of this connection's repository owners");
+    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
+    const r = await fetchImpl(API + "/graphql", { method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
+      body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
+    const text = (await r.text()).slice(0, MAX_TEXT);
+    let data = text; try { data = JSON.parse(text); } catch {}
+    if (r.status >= 400) throw new Error(`full_app: GitHub answered ${r.status} for ${c.name} on ${t.account}: ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    const hidden = { n: 0 };
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    const out = showTokens ? data : hideCreds(hideTokens(data, hidden), hidden);
+    return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status: r.status, data: out, ...(hidden.n ? { note: `${hidden.n} token value(s) hidden` } : {}) };
+  }
+  // App-level commands (kind A, gaAA01 #14): signed with the App's key. Never for repo-limited connections.
+  async function appLevel(ctx, c, args) {
+    if (ctx.owners) fail(`"${c.name}" is about the App itself, and this connection is limited to listed repositories`);
+    const req = toRequest(c, args);
+    if (req.error) fail(req.error);
+    if (req.query && Object.values(req.query).some((v) => !["string", "number", "boolean"].includes(typeof v))) fail("query values must be strings, numbers or booleans");
+    const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
+    if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, signed_with: "the App's key", request: { method: req.method, path: req.path + qs, ...(req.body !== undefined ? { body: req.body } : {}) } }; }
+    if (!appTokens || !appTokens.fullAppJwtFetch) fail("no App keys on this runner");
+    const o = await appTokens.fullAppJwtFetch({ name: ctx.app, method: req.method, path: req.path + qs, body: req.body });
+    if (o.problem) fail(o.problem);
+    stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: "(App)", at: new Date().toISOString() };
+    const text = (await o.response.text()).slice(0, MAX_TEXT);
+    let data = text; try { data = text ? JSON.parse(text) : null; } catch {}
+    if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    const hidden = { n: 0 };
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    return { command: c.name, risk: c.risk, app: ctx.app, signed_with: "the App's key", status: o.response.status, data: showTokens ? data : hideCreds(hideTokens(data, hidden), hidden), ...(hidden.n ? { note: `${hidden.n} credential value(s) hidden` } : {}) };
+  }
+  async function full_app(args = {}) {
+    stats.calls++;
+    const ctx = context();
+    if (!ctx) fail("switched off for the server or for this connection (owner: admin page -> App commands)");
+    const action = actionOf(args);
+    if (action === "find") return { source: FULL_APP_SOURCE, your_max_risk: ctx.policy.max_risk, ...findCommands(args, ctx.policy) };
+    if (action === "permissions") return { permissions: permissionsList() };
+    if (action === "schema") {
+      const c = catalog().get(String(args.command || ""));
+      if (!c) fail(`unknown command "${String(args.command || "").slice(0, 80)}" (use find)`);
+      const why = policyProblem(ctx.policy, c);
+      return { ...schemaOf(c), ...(why ? { allowed_for_this_connection: false, why } : { allowed_for_this_connection: true }) };
+    }
+    if (action === "accounts") {
+      const a = appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) : null;
+      if (!a) fail(`the App "${ctx.app || "(none chosen)"}" is not on this server (owner: admin page -> App commands -> App)`);
+      // gaOA01 #8: a repo-limited connection sees only the accounts of its own repositories
+      // gaAA01 #1: what each installation is missing compared with the catalog (null = GitHub did not say)
+      const accounts = a.filter((x) => accountVisible(ctx.owners, x.account)).map(({ permissions, ...x }) => {
+        const miss = missingForApp(permissions);
+        return { ...x, ...(miss ? { missing_permissions: miss.length, missing: miss.slice(0, 200) } : {}) };
+      });
+      const users = !ctx.owners && appTokens.fullAppUsers ? appTokens.fullAppUsers(ctx.app) : [];
+      return { app: ctx.app, accounts, ...(users.length ? { signed_in_users: users } : {}), ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
+    }
+    if (action === "graphql") return graphql(ctx, args);
+    if (action !== "run") fail("action must be run, find, schema, permissions, accounts or graphql"); // baOC02 round 2
+    const c0 = catalog().get(String(args.command || ""));
+    if (!c0) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
+    const c = effectiveCommand(c0, args); // risk by arguments (same function as the Worker)
+    const why = policyProblem(ctx.policy, c);
+    if (why) fail(why);
+    if (ctx.readOnly && c.effect !== "read") fail(`"${c.name}" is a ${c.effect} command and this connection is read-only`);
+    if (c.jwt) return appLevel(ctx, c, args);
+    const req = toRequest(c, args);
+    if (req.error) fail(req.error);
+    if (req.accept !== undefined && !(typeof req.accept === "string" && ACCEPT_RE.test(req.accept))) fail("accept must be a GitHub media type");
+    if (req.query && Object.values(req.query).some((v) => !["string", "number", "boolean"].includes(typeof v))) fail("query values must be strings, numbers or booleans");
+    const call = parseApiCall({ method: req.method, path: req.path, query: req.query, body: req.body });
+    if (call.error) fail(call.error);
+    const w = guardWrite({ ...call, write: c.effect !== "read" });
+    if (w) fail(w);
+    const account = accountOf(c, args);
+    if (args.dry_run === true) {
+      stats.dry_runs++;
+      const accs = (appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) || [] : []).filter((x) => accountVisible(ctx.owners, x.account));
+      const acc = account || (accs.length === 1 ? accs[0].account : null);
+      const inst = acc ? accs.find((x) => x.account === String(acc).toLowerCase()) : null;
+      const miss = inst ? missingPerms(c, inst.permissions) : [];
+      return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account: acc,
+        permissions_needed: c.perms.map((p) => `${p.perm}:${p.access}`), ...(miss.length ? { installation_lacks: miss } : {}), ...fieldHints(c, req),
+        request: { method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}), ...(req.body !== undefined ? { body: req.body } : {}) } };
+    }
+    if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
+    if (account && !accountVisible(ctx.owners, account)) fail(`account "${String(account).slice(0, 80)}" is not one of this connection's repository owners`);
+    // commands GitHub accepts only with a user token: the signed-in user's token of the App (app-device.js); never
+    // for repo-limited connections (they are about a user account, not a repository)
+    if (!c.installation && ctx.owners) fail(`"${c.name}" acts as a signed-in user, and this connection is limited to listed repositories`);
+    const t = c.installation ? await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly })
+      : appTokens.fullAppUserToken ? appTokens.fullAppUserToken({ name: ctx.app, login: account }) : { problem: "user sign-ins are not supported by this runner" };
+    // gaOA01 #8: never name other approved accounts to a repo-limited connection
+    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
+    if (!accountVisible(ctx.owners, t.account)) fail(`the App's installation is not on one of this connection's repository owners`);
+    // #126 merges / ref moves that bring in workflow changes, with the App's own token
+    if (c.effect !== "read") {
+      // baOC02 rounds 13-14: fork sync / fork / template copy bring in another repository's files (workflows included)
+      if (/^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/.test(req.path) && !workflowsAllowed()) fail("syncing a fork, forking or copying a template can bring in workflow files from another repository; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
+      const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, req.body);
+      if (wf) fail(wf);
+    }
+    stats.runs++;
+    stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1;
+    stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
+    const headers = { authorization: `Bearer ${t.token}`, accept: req.accept || "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" };
+    if (req.body !== undefined) headers["content-type"] = "application/json";
+    const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
+    let url = API + req.path + qs;
+    const pages = [];
+    let status = 0, last = null, items = 0, more = null, binary = null;
+    const maxItems = Number(req.max_items) > 0 ? Number(req.max_items) : Infinity;
+    const paging = req.all_pages === true && req.method === "GET";
+    for (let n = 0; n < (paging ? MAX_PAGES : 1); n++) {
+      const r = await fetchImpl(url, { method: req.method, headers, ...(req.body !== undefined ? { body: JSON.stringify(req.body) } : {}) });
+      status = r.status;
+      const hget = (k) => (r.headers && r.headers.get && r.headers.get(k)) || "";
+      // gaAA01 #7: archives, artifacts, logs and other binary replies are not text - report size and type only
+      const ctype = hget("content-type");
+      if (status < 400 && ctype && !/json|^text\/|xml|diff|patch/i.test(ctype)) {
+        const buf = r.arrayBuffer ? Buffer.from(await r.arrayBuffer()) : Buffer.from(await r.text());
+        binary = { content_type: ctype, bytes: buf.length, note: "binary reply not returned as text; save it with fetch_url (link from the redirect) or a github_api download" };
+        break;
+      }
+      let text = await r.text();
+      let cut = false;
+      if (text.length > MAX_TEXT) { text = text.slice(0, MAX_TEXT); cut = true; }
+      let data = text;
+      try { data = text ? JSON.parse(text) : null; } catch {}
+      if (cut) data = { truncated_text: text, note: `reply cut at ${MAX_TEXT} characters` };
+      last = data;
+      if (status >= 400) break;
+      pages.push(data);
+      items += listOf(data).length;
+      const next = /<([^>]+)>;\s*rel="next"/.exec(hget("link"));
+      more = next && next[1].startsWith(API + "/") ? next[1] : null;
+      if (!more || items >= maxItems) break;
+      url = more;
+    }
+    const hidden = { n: 0 };
+    // baOC02 review (PR #408): credentials only when the OWNER allowed it for this connection (policy word "tokens")
+    const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    if (args.show_tokens === true && !showTokens) hidden.refused = true;
+    const hide = (d) => (showTokens ? d : hideCreds(hideTokens(d, hidden), hidden));
+    const errMsg = () => (last && typeof last === "object" && last.message ? last.message : String(last && typeof last === "object" ? JSON.stringify(last) : last || "").slice(0, 300));
+    if (status >= 400 && !pages.length) {
+      const miss = (status === 403 || status === 404) ? missingPerms(c, t.perms) : [];
+      throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${errMsg()}` +
+        (miss.length ? ` - the App's installation on ${t.account} lacks ${miss.join(", ")} (App settings -> Permissions, then the installation accepts the new permissions)` : ""));
+    }
+    if (binary) return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, binary };
+    // gaAA01 #6: object pages ({total_count, workflow_runs: [...]}) are merged on their list field too
+    let data = mergePages(pages);
+    const list = listOf(data);
+    let cutItems = false;
+    if (list.length > maxItems) { cutItems = true; data = setList(data, list.slice(0, maxItems)); }
+    const paging_info = paging ? { pages: pages.length, ...(status >= 400 ? { stopped_by_error: `${status}: ${errMsg()}` } : {}),
+      ...(more && !cutItems && items < maxItems ? { truncated: true, next: more.slice(API.length), note: `stopped after ${MAX_PAGES} pages` } : {}) } : {};
+    return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, ...paging_info,
+      data: hide(data), ...(hidden.n ? { note: hidden.refused ? `${hidden.n} token value(s) hidden; this connection may not see credentials (owner: admin page -> App commands, add the word "tokens")` : `${hidden.n} token value(s) hidden; show_tokens: true shows them` } : {}) };
+  }
+  return { tools: { full_app }, stats: () => ({ ...stats, commands: catalog().size }) };
+}
+export { row };

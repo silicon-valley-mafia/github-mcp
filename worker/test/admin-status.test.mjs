@@ -678,8 +678,31 @@ test("usage on its own page (Worker 0.35.0): /admin/usage shows only usage, /adm
     assert.ok(h.includes('<a href="/admin/usage"') && h.includes('<a href="/admin"'), "tab bar");
     assert.doesNotThrow(() => new Function(h.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1]));
   }
-  assert.ok(main.includes('<section id="vusage" hidden>') && main.includes('const VIEW="main"'));
-  assert.ok(usage.includes('<section id="vusage">') && usage.includes('<section class="vmain" hidden>') && usage.includes('const VIEW="usage"'));
+  assert.ok(main.includes('<section id="vusage" data-v="usage" hidden>') && main.includes('const VIEW="overview"'));
+  assert.ok(usage.includes('<section id="vusage" data-v="usage">') && usage.includes('<section data-v="overview" hidden>') && usage.includes('const VIEW="usage"'));
   assert.match(usage, /<title>github-mcp usage<\/title>/);
   assert.equal((await worker.fetch(new Request("https://x.workers.dev/admin/usage/"), env, ctx)).status, 200);
+});
+
+// 2026-12-15 (owner): the admin page split into pages. Every page carries EVERY element (only hidden), so the one page
+// script finds every id it binds at load (gaAA01 review: removing a section would stop the whole script).
+test("admin pages: /admin/<page> for every page, same element ids on each, only that page visible, unknown -> 404", async () => {
+  const env = setup();
+  await loggedIn(env);
+  const get = async (p) => worker.fetch(new Request("https://x.workers.dev" + p), env, ctx);
+  const ids = (h) => [...h.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]).sort().join(",");
+  const pages = ["overview", "connections", "tokens", "apps", "commands", "server", "maintenance", "usage"];
+  const base = await (await get("/admin")).text();
+  for (const v of pages) {
+    const r = await get(v === "overview" ? "/admin" : "/admin/" + v);
+    assert.equal(r.status, 200, v);
+    const h = await r.text();
+    assert.equal(ids(h), ids(base), v + ": same ids");
+    assert.ok(h.includes(`const VIEW="${v}"`), v);
+    const shown = [...h.matchAll(/<section[^>]*data-v="([a-z]+)"(?! hidden)[^>]*>/g)].map((m) => m[1]);
+    assert.ok(shown.length && shown.every((x) => x === v), v + ": only its sections shown " + shown);
+    for (const w of pages) assert.ok(h.includes(`href="/admin${w === "overview" ? "" : "/" + w}"`), v + " tab " + w);
+    assert.doesNotThrow(() => new Function(h.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1]));
+  }
+  assert.notEqual((await get("/admin/nonsense")).status, 200, "not a page");
 });
