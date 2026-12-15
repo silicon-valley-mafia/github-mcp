@@ -188,3 +188,9 @@ test("PR #410 review: an explicit gh: 0 survives cleanEvent and rolls up as \"no
   const old = cleanEvent({ tool: "t", decision: "allow", outcome: "ok" });
   assert.equal(sourceKey(old), "unknown", "lines from before #160 stay unknown");
 });
+
+test("usage batch 2: audit keeps a full_app risk 1-5 only", () => {
+  assert.equal(cleanEvent({ tool: "full_app", decision: "allow", risk: 4 }).risk, "4");
+  assert.equal(cleanEvent({ tool: "full_app", decision: "allow", risk: "x" }).risk, undefined);
+  assert.equal(cleanEvent({ tool: "full_app", decision: "allow", risk: 0 }).risk, undefined);
+});
