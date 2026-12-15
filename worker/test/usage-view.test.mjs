@@ -119,3 +119,14 @@ test("PR #411 r1: an example without kind says not recorded", () => {
   const h = usageView({ totals: { calls: 1, errors: 1 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: [], missing: [], error_examples: [{ tool: "t", msg: "m", n: 1 }] }, {});
   assert.match(h, /<td>not recorded<\/td><td><code>m<\/code>/);
 });
+
+test("usage batch 2: compare line + filter note", () => {
+  const base = { totals: { calls: 120, errors: 0, writes: 0, gh: 0 }, series: { unit: "hour", points: [] }, by_tool: [], by_conn: [], repos: [], days: ["2026-12-15"], missing: [] };
+  const h = usageView({ ...base, previous: { range: { from: "2026-12-08", to: "2026-12-14", days: 7 }, totals: { calls: 100, errors: 5 } }, filter: { conn: "abc" } }, { abc: "bridge" });
+  assert.match(h, /Compared with the 7 days before: 100 calls, 5% failed\./);
+  assert.match(h, /\u2191 20% vs the 7 days before \(100\)/);
+  assert.match(h, /Showing <b>bridge \(abc\)<\/b> only/);
+  const z = usageView({ ...base, previous: { range: { days: 1 }, totals: { calls: 0 } } }, {});
+  assert.match(z, /No calls in the day before\./);
+  assert.doesNotMatch(usageView(base, {}), /Compared with|Showing/);
+});
