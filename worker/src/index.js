@@ -1313,13 +1313,16 @@ export async function runnerFullApp(env, args, cfg) {
     return { isError: !!res.isError, text: (res.content || []).map((c) => c.text || "").join("\n").slice(0, 200000) };
   } catch (e) { return { error: String((e && e.message) || e).slice(0, 200) }; }
 }
-export async function runnerUsage(env, period, tests = false) {
+export async function runnerUsage(env, period, tests = false, extra = {}) {
+  // usage batch 2: one agent only (conn) and the period before (compare)
+  const conn = typeof extra.conn === "string" && /^[A-Za-z0-9:_.@-]{1,60}$/.test(extra.conn) ? extra.conn : "";
+  const more = (conn ? "&conn=" + encodeURIComponent(conn) : "") + (extra.compare ? "&compare=1" : "");
   const uq = usageQuery(period);
   if (uq.error) return { error: uq.error };
   const runner = await getRunner(env);
   if (!runner) return { error: "runner asleep: the usage page reads through the runner", asleep: true };
   try {
-    const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(55000) }); // gaAA01 B6: page waits 60 s
+    const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}${more}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(55000) }); // gaAA01 B6: page waits 60 s
     if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
     if (r.status === 400) { const b = await r.json().catch(() => ({})); return { error: String(b.error || "bad period").slice(0, 200) }; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }

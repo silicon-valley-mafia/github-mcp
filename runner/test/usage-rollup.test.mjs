@@ -178,3 +178,40 @@ test("PR #411 r1: a newer message without repo clears the repo; sort is stable o
   const two = rollupOf(day, [{ ...e(`${day}T10:00:00Z`), msg: "b" }, { ...e(`${day}T10:00:00Z`), msg: "a" }]);
   assert.deepEqual(summarise([{ day, rollup: two }]).error_examples.map((x) => x.msg), ["a", "b"]);
 });
+
+test("usage batch 2: one connection only + compare with the days before", async () => {
+  const { summarise, makeUsageReader, withUsage } = await import("../usage-rollup.mjs");
+  const mk = (day, conn, n, extra = {}) => Array.from({ length: n }, (_, i) => ({ at: `${day}T10:0${i % 10}:00Z`, tool: "get_me", conn, decision: "allow", outcome: "ok", ms: 5, gh: 1, src: "app=1", ...extra }));
+  const d1 = rollupOf("2026-12-14", [...mk("2026-12-14", "aaa", 3), ...mk("2026-12-14", "bbb", 2), { at: "2026-12-14T10:00:00Z", tool: "(internal)", area: "audit", decision: "note", gh: 4, src: "app=4" }]);
+  const all = summarise([{ day: "2026-12-14", rollup: d1 }]);
+  assert.equal(all.totals.calls, 5);
+  assert.deepEqual(all.conn_ids, ["aaa", "bbb"]);
+  assert.equal(all.filter, undefined);
+  const one = summarise([{ day: "2026-12-14", rollup: d1 }], { conn: "aaa" });
+  assert.equal(one.totals.calls, 3);
+  assert.deepEqual(one.gh_by_source, { app: 3 }, "own requests only, no background");
+  assert.deepEqual(one.conn_ids, ["aaa", "bbb"], "picker still lists everyone");
+  assert.deepEqual(one.filter, { conn: "aaa" });
+  // compare through the HTTP handler: 1 day vs the day before
+  const files = { "2026-12-14": stringifyRollup(d1), "2026-12-15": stringifyRollup(rollupOf("2026-12-15", mk("2026-12-15", "aaa", 6))) };
+  const reader = makeUsageReader({ readDay: async (d) => files[d] || null, now: () => Date.parse("2026-12-15T12:00:00Z") });
+  const h = withUsage(() => {}, reader, () => true);
+  const call = (url) => new Promise((resolve) => { const res = { writeHead(st) { this.st = st; }, end(b) { resolve({ st: this.st, body: JSON.parse(b) }); } }; h({ url, method: "GET" }, res); });
+  const r = await call("/usage?days=1&compare=1");
+  assert.equal(r.st, 200);
+  assert.equal(r.body.totals.calls, 6);
+  assert.deepEqual(r.body.previous.range, { from: "2026-12-14", to: "2026-12-14", days: 1 });
+  assert.equal(r.body.previous.totals.calls, 5);
+  const f = await call("/usage?days=1&compare=1&conn=bbb");
+  assert.equal(f.body.totals.calls, 0);
+  assert.equal(f.body.previous.totals.calls, 2, "filter applies to the period before too");
+  const bad = await call("/usage?days=1&conn=" + encodeURIComponent("<x>"));
+  assert.equal(bad.body.filter, undefined, "odd ids are ignored");
+  const lr = makeUsageReader({ readDay: async (d) => files[d] || null, listDays: async () => ["2026-12-15"], now: () => Date.parse("2026-12-15T12:00:00Z") });
+  const lh = withUsage(() => {}, lr, () => true);
+  const first = await new Promise((resolve) => { const res = { writeHead(st) { this.st = st; }, end(b) { resolve(JSON.parse(b)); } }; lh({ url: "/usage?days=1&compare=1", method: "GET" }, res); });
+  assert.equal(first.previous.days_with_data, 0, "before the first record: an empty comparison, not none");
+  assert.equal(first.previous.totals.calls, 0);
+  const no = await call("/usage?days=1");
+  assert.equal(no.body.previous, undefined, "only on request");
+});

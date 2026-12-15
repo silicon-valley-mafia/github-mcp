@@ -246,7 +246,11 @@ function byWeek(points) {
   }
   return out;
 }
-export function summarise(rollups, { tests = false } = {}) {
+// Usage batch 2 (2026-12-15): only = one connection id (its test:<id> calls too); internal lines are left out then and
+// gh_by_source comes from that connection's own calls. Repos, slowest calls, examples and token limits are kept for all
+// agents (day files do not split them per connection) - filter says so. conn_ids = every connection seen (for the picker).
+export function summarise(rollups, { tests = false, conn: only = null } = {}) {
+  const connIds = new Set(), ghOnly = {};
   const tools = {}, conns = {}, srcs = {};
   const testCalls = { calls: 0, errors: 0, included: !!tests };
   const totals = { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) };
@@ -263,7 +267,10 @@ export function summarise(rollups, { tests = false } = {}) {
         const [tool, conn, src] = key.split("|");
         const internal = tool.startsWith("(internal");
         const blank = () => ({ calls: 0, errors: 0, refused: 0, writes: 0, gh: 0, ms: 0, timed: 0, msb: new Array(MS_BUCKETS.length + 1).fill(0) });
-        if (internal) { addCell((srcs[`${src} ${tool}`] ||= blank()), c); point.internal_gh += c.gh || 0; continue; }
+        if (internal) { if (only) continue; addCell((srcs[`${src} ${tool}`] ||= blank()), c); point.internal_gh += c.gh || 0; continue; }
+        if (!conn.startsWith("test:")) connIds.add(conn);
+        if (only && conn !== only && conn !== "test:" + only) continue;
+        if (only && c.gh) ghOnly[src] = (ghOnly[src] || 0) + c.gh;
         if (conn.startsWith("test:")) { testCalls.calls += c.calls; testCalls.errors += c.errors; if (!tests) continue; }
         addCell((srcs[src] ||= blank()), c);
         addCell((tools[tool] ||= blank()), c);
@@ -296,7 +303,8 @@ export function summarise(rollups, { tests = false } = {}) {
     totals: { calls: totals.calls, errors: totals.errors, refused: totals.refused, writes: totals.writes, gh: totals.gh,
       avg_ms: totals.timed ? Math.round(totals.ms / totals.timed) : null, p50: percentileLabel(totals.msb, 0.5), p95: percentileLabel(totals.msb, 0.95) },
     by_tool: rowsOf(tools, "tool"), by_conn: rowsOf(conns, "conn"), by_source: rowsOf(srcs, "source"),
-    gh_by_source: ghBySource,
+    gh_by_source: only ? ghOnly : ghBySource, conn_ids: [...connIds].sort(),
+    ...(only ? { filter: { conn: only } } : {}),
     repos: Object.entries(repos).map(([repo, v]) => ({ repo, ...v })).sort((a, b) => b.calls - a.calls).slice(0, 50),
     series: hourly || series.length <= WEEKLY_AFTER_DAYS ? { unit: hourly ? "hour" : "day", points: series } : { unit: "week", points: byWeek(series) }, slowest,
     ...(Object.keys(rateLow).length ? { rate_low: rateLow } : {}),
@@ -381,7 +389,9 @@ export function makeUsageReader({ readDay, listDays = null, now = () => Date.now
   };
 }
 
-// GET /usage?days=N|all or ?from=YYYY-MM-DD&to=YYYY-MM-DD (X-Runner-Key) -> {range, ...summarise(...)}. Read-only; the Worker's admin page is the only caller.
+export const COMPARE_MAX_DAYS = 92;
+const CONN_RE = /^[A-Za-z0-9:_.@-]{1,60}$/;
+// GET /usage?days=N|all ... &tests=1 &conn=<id> &compare=1 or ?from=YYYY-MM-DD&to=YYYY-MM-DD (X-Runner-Key) -> {range, ...summarise(...)}. Read-only; the Worker's admin page is the only caller.
 export function withUsage(httpHandler, reader, keyOk) {
   return async (req, res) => {
     const [p, q = ""] = (req.url || "/").split("?");
@@ -397,9 +407,24 @@ export function withUsage(httpHandler, reader, keyOk) {
       return;
     }
     try {
-      const view = summarise(got.rollups, { tests: sp.get("tests") === "1" });
+      const c = sp.get("conn");
+      const opts = { tests: sp.get("tests") === "1", conn: c && CONN_RE.test(c) ? c : null };
+      const view = summarise(got.rollups, opts);
+      // usage batch 2: the same number of days just before (periods up to COMPARE_MAX_DAYS; days with no file cost nothing)
+      let previous;
+      const rg = got.range;
+      if (sp.get("compare") === "1" && rg && reader.period && rg.days <= COMPARE_MAX_DAYS) {
+        const to = addDays(rg.from, -1), from = addDays(rg.from, -rg.days);
+        if (!rg.first_recorded || to >= rg.first_recorded) {
+          try {
+            const p = await reader.period({ from, to });
+            const pv = summarise(p.rollups, opts);
+            previous = { range: { from, to, days: rg.days }, totals: pv.totals, days_with_data: pv.days.length };
+          } catch { previous = undefined; }
+        } else previous = { range: { from, to, days: rg.days }, totals: { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0 }, days_with_data: 0 }; // before the first record
+      }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ enabled: true, ...(got.range ? { range: got.range } : {}), ...view }));
+      res.end(JSON.stringify({ enabled: true, ...(got.range ? { range: got.range } : {}), ...view, ...(previous ? { previous } : {}) }));
     } catch (e) {
       res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }));
