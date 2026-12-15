@@ -51,7 +51,8 @@ export const ISSUE_TOOLS = [
         action: { type: "string", enum: MILESTONE_ACTIONS },
         number: { type: "integer", description: "Milestone number (update, close, reopen, delete)" },
         title: { type: "string" }, description: { type: "string" },
-        due_on: { type: ["string", "null"], description: "Due date (YYYY-MM-DD or ISO time); null or \"\" clears it in update" },
+        // One plain type (research 2026-12-15: some clients, e.g. Gemini, refuse type arrays); null is still accepted.
+        due_on: { type: "string", description: "Due date (YYYY-MM-DD or ISO time); \"\" clears it in update (null also works)" },
         state: { type: "string", enum: ["open", "closed", "all"], description: "list: which (default open); update: open or closed" },
         sort: { type: "string", enum: ["due_on", "completeness"], description: "list only (default due_on)" },
         direction: { type: "string", enum: ["asc", "desc"], description: "list only (default asc)" },
