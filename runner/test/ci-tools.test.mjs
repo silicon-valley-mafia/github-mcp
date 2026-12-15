@@ -490,3 +490,24 @@ test("search_job_log: a job that never got a runner says so and quotes GitHub's 
   await assert.rejects(mk({ status: "completed", conclusion: "failure", runner_id: 5, runner_name: "r5" }, [ann[1]]).tools.search_job_log(a),
     (e) => /but GitHub has no log for it: logs expire/.test(e.message) && /GitHub says: "The deployment was rejected/.test(e.message));
 });
+
+test("audit 2026-12-15: search_job_log run_id picks the only job / the only failed job, else lists the jobs", async () => {
+  assert.equal(pickJob(5, [{ id: 7, name: "runner", status: "completed", conclusion: "success" }]), 7);
+  assert.equal(pickJob(5, [{ id: 7, name: "a", conclusion: "success" }, { id: 8, name: "b", conclusion: "failure" }]), 8);
+  assert.throws(() => pickJob(5, []), /no jobs/);
+  assert.throws(() => pickJob(5, [{ id: 7, name: "a", conclusion: "failure" }, { id: 8, name: "b", conclusion: "failure" }]), /2 jobs \(2 failed\): give job_id - a = 7 \(failure\); b = 8 \(failure\)/);
+  const calls = [];
+  const gh = async (m, url) => {
+    calls.push(url);
+    if (/\/runs\/99\/jobs/.test(url)) return { data: { jobs: [{ id: 147462679743, name: "runner", status: "completed", conclusion: "failure" }] } };
+    return Buffer.from(goLog);
+  };
+  const t = makeCiTools({ gh, now: () => 0, sleep: async () => {} });
+  const res = await t.tools.search_job_log({ owner: O, repo: R, run_id: 99, pattern: "--- FAIL", context: 0 });
+  assert.equal(res.job_id, 147462679743);
+  assert.equal(res.matches, 1);
+  assert.deepEqual(calls, [`/repos/${O}/${R}/actions/runs/99/jobs?per_page=100&filter=latest`, `/repos/${O}/${R}/actions/jobs/147462679743/logs`]);
+  await assert.rejects(t.tools.search_job_log({ owner: O, repo: R }), /job_id must be a positive integer .*or give run_id/);
+  await assert.rejects(t.tools.search_job_log({ owner: O, repo: R, run_id: -1 }), /run_id must be a positive integer/);
+  assert.deepEqual(CI_TOOLS[1].inputSchema.required, ["owner", "repo"]);
+});
