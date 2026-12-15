@@ -226,7 +226,7 @@ export function usageView(d, names) {
 
   // raw tables (folded)
   const COLS = ["calls", "errors", "error_pct", "refused", "writes", "gh", "gh_per_call", "avg_ms", "p50", "p95"];
-  const HEAD = ["calls", "failed", "failed %", "blocked before running", "writes", "GitHub requests", "per call", "avg ms", "typical", "95% within"];
+  const HEAD = ["calls", "failed", "failed %", "blocked before running", "writes", "GitHub requests", "per call", "avg ms", "typical", "95th percentile"];
   const cell = (r, c) => (c === "p50" ? spd(r[c]) : c === "p95" ? spd(r[c], true) : r[c] ?? "");
   const tab = (rows, key, kh, f) => '<table class="uv-t"><thead><tr><th>' + esc(kh) + "</th>" + HEAD.map((h) => "<th>" + esc(h) + "</th>").join("") + "</tr></thead><tbody>" + (rows.length ? rows.map((r) => "<tr><td>" + esc(f ? f(r[key]) : r[key]) + "</td>" + COLS.map((c) => "<td>" + esc(cell(r, c)) + "</td>").join("") + "</tr>").join("") : '<tr><td colspan="11" class="muted">nothing yet</td></tr>') + "</tbody></table>";
   const details = '<details class="uv-det"><summary>All numbers (tables)</summary>'
