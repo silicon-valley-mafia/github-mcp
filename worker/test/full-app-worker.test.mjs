@@ -133,7 +133,7 @@ test("checkCall: server switch, connection policy, tier, then every github_api r
   assert.equal(run(prof({ repos: ["me/app"] }), "get-a-repository", { owner: "me", repo: "app" }).ok, true);
   assert.equal(run(prof(), ent.name, { enterprise: "acme" }).ok, true, "no repo list: allowed");
   // baOC02 (PR #408): template copies / forks create another repository - it must be on the list too (github_api too)
-  const lim = prof({ repos: ["org/template", "org/ok"] });
+  const lim = prof({ repos: ["org/template", "org/ok"], workflow_writes: "on" }); // round 14: copies need workflow writes ON
   assert.equal(run(lim, "create-a-repository-using-a-template", { template_owner: "org", template_repo: "template" }, ON, { body: { owner: "org", name: "leak" } }).code, "repo_not_allowed");
   assert.equal(run(lim, "create-a-repository-using-a-template", { template_owner: "org", template_repo: "template" }, ON, { body: { owner: "org", name: "ok" } }).ok, true);
   assert.equal(run(lim, "create-a-fork", { owner: "org", repo: "template", organization: "elsewhere" }).code, "repo_not_allowed", "body built from params is checked too");
@@ -525,4 +525,10 @@ test("round 13: sync-a-fork (merge-upstream) needs workflow writes ON", () => {
   const args = { command: "sync-a-fork-branch-with-the-upstream-repository", params: { owner: "me", repo: "app", branch: "main" } };
   assert.equal(checkCall(prof(), "full_app", args, Date.now(), ON).code, "workflow_not_allowed");
   assert.notEqual(checkCall(prof({ workflow_writes: "on" }), "full_app", args, Date.now(), ON).code, "workflow_not_allowed");
+  // round 14: create a fork / create from a template too; listing forks (GET) is not affected
+  const fork = { command: "create-a-fork", params: { owner: "me", repo: "app" } };
+  assert.equal(checkCall(prof(), "full_app", fork, Date.now(), ON).code, "workflow_not_allowed");
+  const tpl = { command: "create-a-repository-using-a-template", params: { template_owner: "me", template_repo: "tpl", name: "new" } };
+  assert.equal(checkCall(prof(), "full_app", tpl, Date.now(), ON).code, "workflow_not_allowed");
+  assert.notEqual(checkCall(prof(), "full_app", { command: "list-forks", params: { owner: "me", repo: "app" } }, Date.now(), ON).code, "workflow_not_allowed");
 });
