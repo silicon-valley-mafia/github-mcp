@@ -386,11 +386,13 @@ Run ONE git command in a session, as an argument list without 'git', e.g. ["comm
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** read
 
-Delete a git session's workspace (unpushed work is lost).
+Delete a git session's workspace (unpushed work is lost). owner / repo are optional; if given they must be the session's.
 
 | argument | type | required | meaning |
 |---|---|---|---|
 | `session_id` | string | **yes** |  |
+| `owner` | string |  |  |
+| `repo` | string |  |  |
 
 ### `git_session_open`
 
@@ -678,7 +680,8 @@ Search the WHOLE log of one GitHub Actions job on the server and return only the
 |---|---|---|---|
 | `owner` | string | **yes** | Repository owner |
 | `repo` | string | **yes** | Repository name |
-| `job_id` | integer | **yes** | The Actions job id (wait_for_checks returns it as job_id) |
+| `job_id` | integer |  | The Actions job id (wait_for_checks returns it as job_id) |
+| `run_id` | integer |  | Instead of job_id: a workflow run id; used when the run has one job, or exactly one failed job (else the reply lists the jobs) |
 | `pattern` | string |  | JavaScript regular expression (default: failure markers of common test tools) |
 | `ignore_case` | boolean |  | Case-insensitive pattern (default false) |
 | `context` | integer |  | Lines shown before and after each match (0-10, default 3) |

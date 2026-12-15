@@ -37,3 +37,9 @@ test("github_api refusal: close name suggested, else REST parameters point to qu
   assert.match(guard({}, { path: "/repos/me/r", keep_fields: ["a"] }), /^unknown argument\(s\) keep_fields \(did you mean fields\?\); github_api takes /);
   assert.match(guard({}, { path: "/repos/me/r", per_page: 4 }), /^unknown argument\(s\) per_page \(REST parameters go in query, e\.g\. query: \{"per_page": \.\.\.\}, or in the path after \?\); github_api takes /);
 });
+
+test("audit 2026-12-15: jq (gh CLI habit) hints fields, only where fields exists", () => {
+  assert.equal(closestArg("jq", ["method", "path", "fields"]), "fields");
+  assert.equal(closestArg("jq", ["method", "path"]), null);
+  assert.equal(argHint(["jq"], ["path", "fields"]), " (did you mean fields?)");
+});

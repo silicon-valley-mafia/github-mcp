@@ -71,17 +71,30 @@ export const CI_TOOLS = [
         owner: { type: "string", description: "Repository owner" },
         repo: { type: "string", description: "Repository name" },
         job_id: { type: "integer", description: "The Actions job id (wait_for_checks returns it as job_id)" },
+        run_id: { type: "integer", description: "Instead of job_id: a workflow run id; used when the run has one job, or exactly one failed job (else the reply lists the jobs)" },
         pattern: { type: "string", description: "JavaScript regular expression (default: failure markers of common test tools)" },
         ignore_case: { type: "boolean", description: "Case-insensitive pattern (default false)" },
         context: { type: "integer", description: "Lines shown before and after each match (0-10, default 3)" },
         max_matches: { type: "integer", description: "Matches in this reply (1-200, default 30)" },
         offset: { type: "integer", description: "Start searching at this log line (1-based; use next_offset of the last reply)" },
       },
-      required: ["owner", "repo", "job_id"],
+      required: ["owner", "repo"],
       additionalProperties: false,
     },
   },
 ];
+
+// search_job_log {run_id} (audit 2026-12-15: agents pass the run id they have): pick the one job, or the one failed
+// job; otherwise refuse with the job list so the next call can name job_id.
+export function pickJob(runId, jobs) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  if (!list.length) throw new Error(`run ${runId} has no jobs (yet). Nothing was read.`);
+  if (list.length === 1) return list[0].id;
+  const failed = list.filter((j) => j.conclusion === "failure");
+  if (failed.length === 1) return failed[0].id;
+  const shown = list.slice(0, 20).map((j) => `${j.name} = ${j.id} (${j.conclusion || j.status})`).join("; ");
+  throw new Error(`run ${runId} has ${list.length} jobs${failed.length ? ` (${failed.length} failed)` : ""}: give job_id - ${shown}${list.length > 20 ? "; ..." : ""}. Nothing was read.`);
+}
 
 // One list of checks from check runs + legacy commit statuses.
 export function normalise(runs = [], statuses = []) {
@@ -377,8 +390,15 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
     tools: {
       async search_job_log(a = {}) {
         checkRepo(a.owner, a.repo);
-        const id = Number(a.job_id);
-        if (!Number.isInteger(id) || id < 1) throw new Error("job_id must be a positive integer (wait_for_checks returns it)");
+        let id = Number(a.job_id);
+        if (a.job_id === undefined && a.run_id !== undefined) {
+          const run = Number(a.run_id);
+          if (!Number.isInteger(run) || run < 1) throw new Error("run_id must be a positive integer");
+          const r = await gh("GET", `/repos/${a.owner}/${a.repo}/actions/runs/${run}/jobs?per_page=100&filter=latest`);
+          const body = r && r.data !== undefined ? r.data : r;
+          id = pickJob(run, body && body.jobs);
+        }
+        if (!Number.isInteger(id) || id < 1) throw new Error("job_id must be a positive integer (wait_for_checks returns it), or give run_id");
         searches++;
         let buf;
         try {
