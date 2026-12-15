@@ -1259,7 +1259,7 @@ let udata=null;
 const UCOLS=["calls","errors","error_pct","refused","writes","gh","gh_per_call","avg_ms","p50","p95"];
 function uQuery(){const v=$("udays").value;if(v!=="custom")return "days="+v;const f=$("ufrom").value,t=$("uto").value;if(!f&&!t)return null;if(f&&t&&f>t)return null;return [f?"from="+f:"",t?"to="+t:""].filter(Boolean).join("&")}
 $("udays").onchange=()=>{const c=$("udays").value==="custom";$("urange").hidden=!c;if(c&&!$("uto").value)$("uto").value=new Date().toISOString().slice(0,10)};
-let uBusy=false,uTimer=null;async function uLoad(){if(uBusy)return;uBusy=true;try{return await uLoad0()}finally{uBusy=false}}
+let uBusy=false,uAgain=false,uTimer=null;async function uLoad(){if(uBusy){uAgain=true;return}uBusy=true;try{do{uAgain=false;await uLoad0()}while(uAgain)}finally{uBusy=false}}
 $("uauto").onchange=()=>{clearInterval(uTimer);uTimer=$("uauto").checked?setInterval(()=>{if(!document.hidden)uLoad().catch(()=>{})},60000):null};
 async function uLoad0(){const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
 if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;

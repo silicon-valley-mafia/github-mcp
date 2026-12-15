@@ -95,11 +95,11 @@ export function usageView(d, names) {
   const before = pv ? (d.previous.range && d.previous.range.days > 1 ? "the " + d.previous.range.days + " days before" : "the day before") : "";
   const delta = (now, was) => {
     if (!pv) return "";
-    if (!was) return now ? "none in " + before : "";
+    if (!was) return now && d.previous.days_with_data !== 0 ? "none in " + before : "";
     const p = Math.round((100 * ((now || 0) - was)) / was);
     return (p === 0 ? "same as " : (p > 0 ? "\u2191 " : "\u2193 ") + Math.abs(p) + "% vs ") + before + " (" + num(was) + ")";
   };
-  if (pv) said.push(pv.calls ? "Compared with " + before + ": " + num(pv.calls) + " calls, " + pct(pv.errors || 0, pv.calls) + "% failed." : "No calls in " + before + ".");
+  if (pv) said.push(d.previous.days_with_data === 0 ? "No usage records for " + before + " to compare with." : pv.calls ? "Compared with " + before + ": " + num(pv.calls) + " calls, " + pct(pv.errors || 0, pv.calls) + "% failed." : "No calls in " + before + ".");
   if (tight) said.push("Watch out: " + srcName(tight.s) + " got down to " + tight.p + "% of its hourly GitHub calls (" + hourText(tight.at) + ").");
   else if (rate.length) said.push("No token came close to running out of GitHub calls.");
 

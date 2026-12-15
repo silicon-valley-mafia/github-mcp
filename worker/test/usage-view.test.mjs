@@ -126,7 +126,10 @@ test("usage batch 2: compare line + filter note", () => {
   assert.match(h, /Compared with the 7 days before: 100 calls, 5% failed\./);
   assert.match(h, /\u2191 20% vs the 7 days before \(100\)/);
   assert.match(h, /Showing <b>bridge \(abc\)<\/b> only/);
-  const z = usageView({ ...base, previous: { range: { days: 1 }, totals: { calls: 0 } } }, {});
+  const z = usageView({ ...base, previous: { range: { days: 1 }, totals: { calls: 0 }, days_with_data: 1 } }, {});
   assert.match(z, /No calls in the day before\./);
+  const nz = usageView({ ...base, previous: { range: { days: 1 }, totals: { calls: 0 }, days_with_data: 0 } }, {});
+  assert.match(nz, /No usage records for the day before to compare with\./);
+  assert.doesNotMatch(nz, /none in the day before/);
   assert.doesNotMatch(usageView(base, {}), /Compared with|Showing/);
 });
