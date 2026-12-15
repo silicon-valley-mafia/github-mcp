@@ -207,6 +207,11 @@ test("usage batch 2: one connection only + compare with the days before", async 
   assert.equal(f.body.previous.totals.calls, 2, "filter applies to the period before too");
   const bad = await call("/usage?days=1&conn=" + encodeURIComponent("<x>"));
   assert.equal(bad.body.filter, undefined, "odd ids are ignored");
+  const lr = makeUsageReader({ readDay: async (d) => files[d] || null, listDays: async () => ["2026-12-15"], now: () => Date.parse("2026-12-15T12:00:00Z") });
+  const lh = withUsage(() => {}, lr, () => true);
+  const first = await new Promise((resolve) => { const res = { writeHead(st) { this.st = st; }, end(b) { resolve(JSON.parse(b)); } }; lh({ url: "/usage?days=1&compare=1", method: "GET" }, res); });
+  assert.equal(first.previous.days_with_data, 0, "before the first record: an empty comparison, not none");
+  assert.equal(first.previous.totals.calls, 0);
   const no = await call("/usage?days=1");
   assert.equal(no.body.previous, undefined, "only on request");
 });

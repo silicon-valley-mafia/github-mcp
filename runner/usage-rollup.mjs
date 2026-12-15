@@ -421,7 +421,7 @@ export function withUsage(httpHandler, reader, keyOk) {
             const pv = summarise(p.rollups, opts);
             previous = { range: { from, to, days: rg.days }, totals: pv.totals, days_with_data: pv.days.length };
           } catch { previous = undefined; }
-        }
+        } else previous = { range: { from, to, days: rg.days }, totals: { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0 }, days_with_data: 0 }; // before the first record
       }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ enabled: true, ...(got.range ? { range: got.range } : {}), ...view, ...(previous ? { previous } : {}) }));
