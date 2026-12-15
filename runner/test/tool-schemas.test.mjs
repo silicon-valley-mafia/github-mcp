@@ -10,7 +10,7 @@ import { WAKE } from "../../scripts/gen-tools-doc.mjs";
 // allOf / $ref, an array without "items", a property without a type, very long descriptions (several clients cut or
 // refuse tool descriptions over ~1024 characters). Schema audit 2026-12-15 (#418 / #419) left only the two
 // exceptions listed below; anything new fails here instead of breaking a client after deploy.
-const LONG_DESCRIPTION_OK = new Set(["patch_text"]); // 2,058 chars; shortening it is a separate change
+const LONG_DESCRIPTION_OK = new Set([]); // none left (patch_text #424, read_file_any_size #423); add only with a reason
 const UNTYPED_OK = new Set(["full_app.body"]); // the REST body may be an object OR an array (a type array would be worse)
 const DESC_MAX = 1024;
 

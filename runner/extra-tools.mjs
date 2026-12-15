@@ -158,14 +158,14 @@ const EDITS_SCHEMA = {
     flags: str("regex flags: any of i m s u (g is implied)"),
     after: str("Exact anchor text: insert new right after it"),
     before: str("Exact anchor text: insert new right before it"),
-    between: { type: "array", minItems: 2, maxItems: 2, items: { type: "string" }, description: "[start, end] anchors: replace the text between them (end = first one after start)" },
+    between: { type: "array", minItems: 2, maxItems: 2, items: { type: "string" }, description: "[start, end] anchors: replace the text between them without quoting it (end = first one after start)" },
     inclusive: bool("between only: also replace the two anchors"),
-    lines: str("Whole lines to replace, 1-based inclusive: \"7\" or \"120-140\" (file before this call; 7 or [120, 140] also work)"),
+    lines: str("Whole lines to replace, 1-based inclusive: \"7\" or \"120-140\" (file before this call; 7 or [120, 140] also work); new \"\" deletes them"),
     expect: str("lines only: the text those lines must hold now (no edit if they differ)"),
     at_line: num("Insert new as whole line(s) before this line (last line + 1 = append)"),
     new: str("Replacement / inserted text"),
     count: num("old / regex / after / before: expected occurrences (default 1; 0 = all)"),
-    nth: num("old / regex / after / before / between: only this occurrence (1 = first, -1 = last); instead of count"),
+    nth: num("old / regex / after / before / between: only this occurrence (1 = first, 2 = second, -1 = last); instead of count"),
     ignore_whitespace: bool("old / after / before / between: whitespace runs match any whitespace (ends trimmed)"),
   }, ["new"]),
 };
@@ -283,23 +283,14 @@ export const EXTRA_TOOLS = [
   {
     name: "patch_text",
     description:
-      "Edit text files in place on the server side; only the edits travel through you, not the file. Each edit names " +
-      "exactly ONE target: old (exact text to replace), regex (JavaScript regex, flags i/m/s/u, new may use $1 / " +
-      "$<name> / $&), after or before (exact anchor; new is inserted next to it, the anchor stays), between ([start, end]: " +
-      "replace everything between two anchors - the end anchor is the first one after the start - without quoting the " +
-      "block; inclusive: true replaces the anchors too), lines (\"120-140\", 7 or [120, 140]: replace whole lines, new \"\" " +
-      "deletes them; add expect = the text those lines must hold now, so a stale line number fails instead of editing " +
-      "the wrong place) or at_line (insert new as whole line(s) before line N; last line + 1 appends). old / regex / " +
-      "after / before / between must match exactly once unless count is set (0 = every occurrence) or nth picks one " +
-      "(1 = first, 2 = second, -1 = last). ignore_whitespace: true (old / after / before / between) lets every run of " +
-      "spaces, tabs and line breaks in the text match any such run in the file (ends trimmed). Line edits refer to the " +
-      "file BEFORE the call, may not overlap, and are applied first; the other edits then run in order. Several files: " +
-      "pass files: [{path, edits}] instead of path + edits. All edits of all files land in one commit or none. The reply " +
-      "shows where each edit landed (line numbers + 2 lines of context); a target that is not found names the closest " +
-      "line (e.g. whitespace / indentation differences); an unknown field in an edit is refused. In a file whose line " +
-      "breaks are all CRLF, line breaks in the edit texts are matched and written as CRLF (line_endings: crlf), unless " +
-      "the target text contains a carriage return: then it is used exactly as given (e.g. to convert CRLF to LF). " +
-      "Tip: read_file_any_size with lines + numbered shows line numbers for lines edits. " + DRY_RUN_DOC,
+      "Edit text files in place on the server; only the edits travel through you, not the file. Each edit has " +
+      "exactly ONE target (old, regex, after, before, between, lines or at_line) plus new. " +
+      "old / regex / after / before / between must match exactly once unless count or nth says otherwise. Line edits " +
+      "refer to the file BEFORE the call, may not overlap and run first (add expect so a stale line number fails); the " +
+      "others then run in order. Several files: files: [{path, edits}]. All edits of all files land in one commit or " +
+      "none. The reply shows where each edit landed (line numbers + context); a target not found names the " +
+      "closest line; an unknown edit field is refused. In an all-CRLF file, line breaks in edit texts are matched and " +
+      "written as CRLF unless the target holds a carriage return (then used exactly as given). " + DRY_RUN_DOC,
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path (or use files for several files)"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
