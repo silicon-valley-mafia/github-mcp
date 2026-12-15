@@ -196,6 +196,8 @@ export function effectOf(tool, args = {}) {
   if (tool === "git_push" && args.force_with_lease) return "destructive";
   if (tool === "git_branch_transfer" && args.delete_source) return "destructive"; // deletes the source branch
   if (tool === "actions_cleanup") return args.dry_run === false ? "destructive" : "read";
+  // 2026-12-15: wait_for_checks re-runs cancelled Actions jobs when rerun_cancelled > 0 (a write: it starts CI jobs)
+  if (tool === "wait_for_checks") return args.rerun_cancelled !== undefined && args.rerun_cancelled !== null && Number(args.rerun_cancelled) !== 0 ? "write" : "read";
   if (tool === "copy_path" && (args.delete_source || args.move)) return "destructive";
   if (tool === "commit_files" && Array.isArray(args.files) && args.files.some((f) => f && f.delete)) return "destructive";
   if (tool === "concat_parts" && args.delete_parts) return "destructive";
@@ -756,6 +758,9 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
   if (p.repos.length) {
     const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));
     if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
+  }
+  if (tool === "wait_for_checks" && effect !== "read" && p.write_branches.length) {
+    return no("branch_not_allowed", "This connection may write only to listed branches, and re-running CI jobs (rerun_cancelled) cannot be tied to one branch; call wait_for_checks without rerun_cancelled (admin page → write branches).");
   }
   if (ghc && effect !== "read" && p.write_branches.length) {
     return no("branch_not_allowed", "This connection may write only to listed branches, and a gh_run write (releases, secrets, merges...) cannot be tied to one branch (admin page → write branches).");
