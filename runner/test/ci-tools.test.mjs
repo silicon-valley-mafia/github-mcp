@@ -332,7 +332,7 @@ test("triageLog on a real-shaped log: only failure lines, deduplicated; tail end
 });
 
 // ---- 2026-12-08: Go failures + search_job_log ----
-import { searchLog, FAILURE_RE } from "../ci-tools.mjs";
+import { searchLog, FAILURE_RE, pickJob } from "../ci-tools.mjs";
 
 // Shaped like TDrive PR #2 run 48062138466 job 147462679743: passing tests log expected "... failed: Error: x" lines,
 // the one real failure is a Go "--- FAIL" with its _test.go assertion line, followed by the package FAIL lines.

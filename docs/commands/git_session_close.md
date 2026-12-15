@@ -12,13 +12,15 @@
 
 ## What it does
 
-Delete a git session's workspace (unpushed work is lost).
+Delete a git session's workspace (unpushed work is lost). owner / repo are optional; if given they must be the session's.
 
 ## Arguments
 
 | argument | type | required | meaning |
 |---|---|---|---|
 | `session_id` | string | **yes** |  |
+| `owner` | string |  |  |
+| `repo` | string |  |  |
 
 ## Extra arguments added by this server
 

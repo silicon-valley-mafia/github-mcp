@@ -103,8 +103,8 @@ export const GIT_TOOLS = [
       tags: { type: "array", maxItems: 50, items: { type: "string" }, description: "Tags to push as well" },
       force_with_lease: { type: "boolean", description: "Rewrite the branch, only if it is still where this session last saw it" },
     }, required: ["session_id", "owner", "repo"], additionalProperties: false } },
-  { name: "git_session_close", description: "Delete a git session's workspace (unpushed work is lost).",
-    inputSchema: { type: "object", properties: { session_id: { type: "string" } }, required: ["session_id"], additionalProperties: false } },
+  { name: "git_session_close", description: "Delete a git session's workspace (unpushed work is lost). owner / repo are optional; if given they must be the session's.",
+    inputSchema: { type: "object", properties: { session_id: { type: "string" }, owner: { type: "string" }, repo: { type: "string" } }, required: ["session_id"], additionalProperties: false } },
   { name: "git_branch_transfer", description: "Copy or move a whole branch from one repository to another (or to another branch name) in ONE call. mode \"history\" (default) pushes the source commits unchanged (same SHAs, authors, dates, executable bits, merges); mode \"snapshot\" adds ONE commit whose files are exactly the source tip (on top of the target branch if it exists). Git LFS files are carried over. delete_source:true turns the copy into a move: the source branch is deleted only after the target is verified, never the source's default branch. Never rewrites the target: a target branch with commits the source lacks is refused in history mode. Commits that change .github/workflows are refused.",
     inputSchema: { type: "object", properties: {
       source_owner: { type: "string", description: "Default: owner" }, source_repo: { type: "string" },
@@ -813,6 +813,10 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       return { closed: true, session_id: a.session_id, already_gone: true, note: `nothing to close: the session ${goneWhy(a.session_id)}` };
     }
     const s = get(a.session_id);
+    // owner / repo accepted (audit 2026-12-15: agents pass them because git_push requires them); never close another repo's session.
+    if ((a.owner !== undefined && String(a.owner).toLowerCase() !== s.owner.toLowerCase()) || (a.repo !== undefined && String(a.repo).toLowerCase() !== s.repo.toLowerCase())) {
+      refuse(`git_session_close: this session is ${s.owner}/${s.repo}, not ${a.owner ?? s.owner}/${a.repo ?? s.repo}. Nothing was closed.`);
+    }
     await s.chain;
     drop(s.id, "closed");
     stats.closed++;

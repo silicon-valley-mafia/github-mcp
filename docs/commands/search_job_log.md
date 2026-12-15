@@ -20,7 +20,8 @@ Search the WHOLE log of one GitHub Actions job on the server and return only the
 |---|---|---|---|
 | `owner` | string | **yes** | Repository owner |
 | `repo` | string | **yes** | Repository name |
-| `job_id` | integer | **yes** | The Actions job id (wait_for_checks returns it as job_id) |
+| `job_id` | integer |  | The Actions job id (wait_for_checks returns it as job_id) |
+| `run_id` | integer |  | Instead of job_id: a workflow run id; used when the run has one job, or exactly one failed job (else the reply lists the jobs) |
 | `pattern` | string |  | JavaScript regular expression (default: failure markers of common test tools) |
 | `ignore_case` | boolean |  | Case-insensitive pattern (default false) |
 | `context` | integer |  | Lines shown before and after each match (0-10, default 3) |

@@ -18,9 +18,14 @@ function dist(a, b) {
   return d[b.length];
 }
 
+// Names from other tools that mean one of ours (audit 2026-12-15: github_api {jq: ...} from the gh CLI habit).
+// Only used when the target name is really accepted by the tool.
+const ALIASES = { jq: "fields" };
+
 export function closestArg(name, known) {
   const w = norm(name);
   if (!w) return null;
+  if (ALIASES[w] && known.includes(ALIASES[w])) return ALIASES[w];
   let best = null;
   for (const k of known) {
     const r = norm(k);
