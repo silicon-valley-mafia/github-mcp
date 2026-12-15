@@ -94,3 +94,13 @@ test("usage view: every error kind the runner can record has plain words (lists 
     assert.doesNotMatch(row, /<td class="muted"><\/td>/, `kind ${k} has no explanation in usage-view.js KIND`);
   }
 });
+
+test("PR #410 r2: zero sources are no payers; an overflow p95 is worded as the slowest 5%", () => {
+  const d = { totals: { calls: 10, errors: 0, refused: 0, writes: 0, gh: 4, p50: "<=1000 ms", p95: ">30000 ms", avg_ms: 900 },
+    gh_by_source: { app: 4, none: 0 }, series: [], by_tool: [], by_conn: [], by_source: [], by_kind: [], days: ["2026-12-14"], missing: [] };
+  const h = usageView(d, {});
+  assert.doesNotMatch(h, /no GitHub request 0%/, "0-count source left out of the share legend");
+  assert.match(h, /the slowest 5% took more than 30 s/);
+  assert.match(h, /the slowest 5% of calls took this long/);
+  assert.doesNotMatch(h, /95% in more than/);
+});
