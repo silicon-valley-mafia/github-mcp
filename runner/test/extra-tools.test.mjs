@@ -716,3 +716,14 @@ test("grep_repo + search_job_log: a runaway pattern fails fast instead of freezi
     assert.deepEqual([r.matches, r.next_offset], [1, 4], "max_matches still stops at the next hit");
   } finally { setRegexBudget(); }
 });
+
+test("grep_repo: leading (?i) / (?s) inline flags work in pattern and path_regex (live 2026-12-15: 'Invalid group')", async () => {
+  const tgz = tarball([["me-r-abc/src/App.GO", "Encrypt by DEFAULT\n"], ["me-r-abc/b.txt", "encrypt by default\n"]]);
+  const gh = fakeGh([["GET", /^\/repos\/me\/r$/, () => ok({ default_branch: "main" })], ["GET", /\/tarball\/main$/, () => tgz]]);
+  const t = makeExtraTools({ gh });
+  let out = await t.grep_repo({ owner: "me", repo: "r", pattern: "(?i)encrypt.{0,20}(default|preference|setting)", regex: true });
+  assert.equal(out.match_count, 2);
+  out = await t.grep_repo({ owner: "me", repo: "r", pattern: "encrypt", regex: true, ignore_case: true, path_regex: "(?i)\\.go$" });
+  assert.deepEqual(out.matches.map((m) => m.path), ["src/App.GO"]);
+  await assert.rejects(t.grep_repo({ owner: "me", repo: "r", pattern: "a(?i)b", regex: true }), /Invalid group/, "only a LEADING group is converted");
+});
