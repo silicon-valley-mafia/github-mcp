@@ -26,17 +26,23 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node: [20, 22]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # A job's timeout-minutes also counts time QUEUED for a runner (live 2026-12-15: macOS jobs cancelled after exactly
+    # 15:01 with no runner, no steps - every attempt, ~2 hours of re-runs). So the job limit only bounds the wait for a
+    # scarce macOS runner; the real run-time limits are on the steps below.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node }}
       - name: Local-mode tests
+        timeout-minutes: 5
         run: node --test runner/test/local.test.mjs runner/test/paths.test.mjs runner/test/audit-file.test.mjs
       - name: git /dev/null probe
+        timeout-minutes: 5
         run: node scripts/git-devnull-probe.mjs
       - name: Start-up smoke
+        timeout-minutes: 5
         shell: bash
         env:
           MCP_GH_PAT: not-a-real-token
@@ -49,6 +55,7 @@ jobs:
           cat out.jsonl | head -c 600; echo
           node -e "const l=require('fs').readFileSync('out.jsonl','utf8').trim().split('\n').map(JSON.parse); const i=JSON.parse(l[1].result.content[0].text); if(l.length!==2||i.mode!=='local'){process.exit(1)} console.log('ok', process.platform, i.storage)"
       - name: git as a separate user (TODO 376b step 2, Linux)
+        timeout-minutes: 5
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -61,6 +68,7 @@ jobs:
           # the off switch: nothing is exported, git runs as before
           ( GIT_SEPARATE_USER=off; setup_git_user; test -z "$GIT_RUN_AS" && echo "off switch ok: $GIT_ISOLATION" )
       - name: Full test suite
+        timeout-minutes: 15
         shell: bash
         # Globs expanded by bash (Node 20's test runner does not expand them). spec reporter: the list of failing tests
         # is printed at the END of the log.
