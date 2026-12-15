@@ -13,12 +13,14 @@ const cr = (id, name, status, conclusion) => ({ id, name, status, conclusion, ht
 
 // frames: check-runs per look (last repeats). runs: run_id -> { status, run_attempt, jobs: [{conclusion}] }.
 // jobRun: job_id -> run_id. postFail: { path-part: status } makes a POST fail.
-function rig({ frames, runs = {}, jobRun = {}, postFail = {}, afterPost = null }) {
+function rig({ frames, runs = {}, jobRun = {}, postFail = {}, afterPost = null, annotations = {} }) {
   let t = 0, i = 0;
   const reads = [], posts = [];
   const gh = async (method, url) => {
     reads.push(`${method} ${url}`);
     if (method !== "GET") throw new Error("polling token must not write: " + url);
+    const an = url.match(/\/check-runs\/(\d+)\/annotations$/);
+    if (an) { if (!annotations[an[1]]) { const e = new Error("GitHub API 404"); e.status = 404; throw e; } return { status: 200, data: annotations[an[1]] }; }
     if (url.includes("/check-runs")) { const f = frames[Math.min(i, frames.length - 1)]; i++; return { status: 200, data: { check_runs: f } }; }
     if (url.endsWith("/status?per_page=100")) return { status: 200, data: { statuses: [] } };
     if (url.includes("/actions/runs?head_sha=")) return { status: 200, data: { workflow_runs: [] } };
@@ -98,6 +100,23 @@ test("default (no rerun_cancelled): cancelled ends the wait as before, no write,
   assert.equal(r.state, "cancelled"); assert.equal(r.finished, true);
   assert.match(r.cancelled_note, /rerun_cancelled/);
   assert.equal(g.reads.some((u) => u.includes("/actions/jobs/2")), false, "no extra reads either");
+  assert.equal(r.cancelled[0].why, undefined, "no annotations readable: no why, still no error");
+});
+
+test("cancelled checks quote GitHub's reason from the annotations (live 2026-12-15 macOS capacity), first 3 only", async () => {
+  const notAcquired = { annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts" };
+  const capacity = { annotation_level: "notice", message: "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times." };
+  const frames = [[cr(1, "ubuntu", "completed", "success"), cr(2, "macos-20", "completed", "cancelled"), cr(3, "macos-22", "completed", "cancelled"),
+    cr(4, "c4", "completed", "cancelled"), cr(5, "c5", "completed", "cancelled")]];
+  const g = rig({ frames, annotations: { 2: [notAcquired, capacity, { annotation_level: "other", message: "x" }], 3: [], 4: [notAcquired], 5: [notAcquired] } });
+  const r = await g.w({ owner: O, repo: R, ref: SHA, timeout_s: 30 });
+  assert.equal(r.state, "cancelled");
+  assert.deepEqual(r.cancelled[0].why, [notAcquired.message, capacity.message]);
+  assert.equal(r.cancelled[1].why, undefined, "empty annotations: no why");
+  assert.deepEqual(r.cancelled[2].why, [notAcquired.message]);
+  assert.equal(r.cancelled[3].why, undefined, "only the first 3 cancelled checks are looked up");
+  assert.equal(g.reads.filter((u) => u.endsWith("/annotations")).length, 3);
+  assert.match(r.cancelled_note, /`why`/);
 });
 
 test("limit: run already at attempt 3 with rerun_cancelled 2 -> not re-run, said why, wait ends cancelled", async () => {
