@@ -33,10 +33,8 @@ export const CI_TOOLS = [
       "(name, status, conclusion, link). For failed GitHub Actions jobs it also returns the failed step, the error " +
       "lines and the log lines just before the job stopped. Waits at most timeout_s (default 45, max 90 per call - larger values are capped and reported in `adjusted`; 0 = report now); if " +
       "checks are still running, call again with the returned `next` arguments. fail_fast (default true) returns as " +
-      "soon as one check fails. Read-only, unless rerun_cancelled is set: then GitHub Actions jobs that were cancelled " +
-      "(typically no runner was found, e.g. macOS / iOS queues) are re-run automatically while it waits - only when no " +
-      "check really failed, only after their workflow run finished, at most rerun_cancelled re-runs per run (counted by " +
-      "GitHub's run attempt) - and `reruns` lists what was re-run. That re-run is a write (needs a read-write connection).",
+      "soon as one check fails. Read-only, unless rerun_cancelled > 0: then cancelled Actions jobs (e.g. no macOS " +
+      "runner) are re-run while it waits, listed in `reruns` (a write; rules in that argument).",
     inputSchema: {
       type: "object",
       properties: {
@@ -51,7 +49,7 @@ export const CI_TOOLS = [
         ignore: { type: "array", items: { type: "string" }, description: "Skip checks whose name is exactly one of these (case-insensitive), e.g. a long-running service job. * is a wildcard: \"*macos*\" skips every check with macos in its name (a plain word matches only that exact name)" },
         log_lines: { type: "integer", description: "Last log lines per failed Actions job (0-200, default 40; 0 = no logs)" },
         max_failed_jobs: { type: "integer", description: "Failed Actions jobs to read logs for (0-10, default 3)" },
-        rerun_cancelled: { type: "integer", description: "Re-run cancelled GitHub Actions jobs automatically, at most this many times per workflow run (0-3, default 0 = never). Only when no check failed. A write: needs a read-write connection" },
+        rerun_cancelled: { type: "integer", description: "Re-run cancelled GitHub Actions jobs automatically, at most this many times per workflow run (0-3, default 0 = never; counted by GitHub's run attempt). Only when no check really failed, only after the run finished. A write: needs a read-write connection" },
       },
       required: ["owner", "repo"],
       additionalProperties: false,

@@ -48,6 +48,8 @@ test("schema + effect: rerun_cancelled is optional 0-3; with it the call is a wr
   assert.equal(effectOf("wait_for_checks", { owner: O, repo: R, ref: "main" }), "read");
   assert.equal(effectOf("wait_for_checks", { owner: O, repo: R, ref: "main", rerun_cancelled: 0 }), "read");
   assert.equal(effectOf("wait_for_checks", { owner: O, repo: R, ref: "main", rerun_cancelled: 2 }), "write");
+  // research 2026-12-15: some clients cut or refuse tool descriptions over 1,024 characters
+  assert.ok(CI_TOOLS.every((t) => t.description.length <= 1024), CI_TOOLS.map((t) => `${t.name} ${t.description.length}`).join(", "));
 });
 
 test("policy: read-only connection may wait but not re-run; branch-limited connection is refused the re-run", () => {
