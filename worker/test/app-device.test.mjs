@@ -13,7 +13,7 @@ async function setup(extra = {}) {
   const STATE = kv();
   const env = { STATE, RUNNER_KEY };
   const pem = await sealToken(RUNNER_KEY, "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\n");
-  STATE.m.set("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", ...pem, prefer: "default", use: "off", client_id: "Iv23abc", ...extra }] }));
+  STATE.m.set("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", ...pem, prefer: "default", use: "off", client_id: "Iv23abc", user_signin: true, ...extra }] }));
   return env;
 }
 function gh({ disabled = false, expires = true } = {}) {
@@ -116,4 +116,31 @@ test("clientIdOf reads the App's client ID once with the App key", async () => {
   assert.equal(await clientIdOf({ RUNNER_KEY }, t, f), "Iv23xyz");
   assert.equal(await clientIdOf({ RUNNER_KEY }, t, f), "Iv23xyz");
   assert.equal(n, 1);
+});
+
+test("user sign-in switch: off by default; off refuses sign-ins and hides stored ones from the runner; on brings them back", async () => {
+  const env = await setup({ user_signin: undefined });
+  const g = gh();
+  const now = () => new Date(Date.parse("2026-12-15T00:00:00Z"));
+  assert.equal(publicView(await loadExtra(env)).tokens[0].user_signin, false, "default off");
+  let r = await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.status, 403); assert.match(r.error, /switched off/);
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.status, 403);
+  assert.equal(g.calls.length, 0, "nothing sent to GitHub while off");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: true }, { now });
+  assert.equal(r.tokens[0].user_signin, true);
+  await extraAdmin(env, { action: "device_start", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  r = await extraAdmin(env, { action: "device_poll", name: "full" }, { fetchImpl: g.fetchImpl, now });
+  assert.equal(r.login, "me");
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token, "ghu_tok");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: false }, { now });
+  assert.equal(r.tokens[0].user_signin, false);
+  assert.equal(r.tokens[0].users[0].login, "me", "kept, not deleted");
+  assert.equal((await runnerTokens(env)).tokens[0].users, undefined, "off: the runner gets no user tokens");
+  r = await extraAdmin(env, { action: "user_signin", name: "full", on: "yes" }, { now });
+  assert.equal(r.tokens[0].user_signin, false, "only a real true switches on");
+  await extraAdmin(env, { action: "user_signin", name: "full", on: true }, { now });
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token, "ghu_tok");
 });

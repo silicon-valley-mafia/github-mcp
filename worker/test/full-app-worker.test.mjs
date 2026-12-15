@@ -484,3 +484,28 @@ test("baOC02 round 5: every command (App-level too) takes its risk from scripts/
   assert.ok(checked > 50);
   for (const n of ["unsuspend-an-app-installation", "update-a-webhook-configuration-for-an-app", "suspend-an-app-installation"]) assert.equal(catalog().get(n).risk, 5, n);
 });
+
+test("round 9: reads that return file contents, diffs or archives are risk 2; a custom accept raises a risk-1 read to 2", async () => {
+  const { effectiveCommand } = await import("../src/full-app.js");
+  const all = [...catalog().values()];
+  const one = parseFullAppPolicy("1");
+  const fs = await import("node:fs");
+  const rules = JSON.parse(fs.readFileSync(new URL("../../scripts/full-app-risk.json", import.meta.url), "utf8"));
+  const ruleOf = (n) => rules.slug_overrides.find((o) => new RegExp(o.pattern).test(n));
+  for (const n of ["get-a-blob", "get-a-tree", "get-a-commit-object", "get-repository-content", "get-a-repository-readme",
+    "download-a-repository-archive-zip", "download-a-repository-archive-tar", "get-a-commit", "compare-two-commits", "get-a-release-asset"]) {
+    const c = all.find((x) => x.name === n);
+    assert.ok(c, n);
+    assert.equal(c.risk, 2, n);
+    assert.equal(ruleOf(n) && ruleOf(n).risk, 2, `${n}: the rule lives in scripts/full-app-risk.json (regenerate the catalog after editing it)`);
+    assert.match(policyProblem(one, c), /risk 2/, n);
+    assert.equal(policyProblem(parseFullAppPolicy("2"), c), null, n);
+  }
+  const pr = all.find((x) => x.name === "get-a-pull-request");
+  assert.equal(pr.risk, 1);
+  assert.equal(effectiveCommand(pr, { owner: "o", repo: "r", pull_number: 1 }).risk, 1);
+  assert.equal(effectiveCommand(pr, { owner: "o", repo: "r", pull_number: 1, accept: "application/vnd.github+json" }).risk, 1);
+  const diff = effectiveCommand(pr, { owner: "o", repo: "r", pull_number: 1, accept: "application/vnd.github.diff" });
+  assert.equal(diff.risk, 2);
+  assert.match(policyProblem(one, diff), /risk 2/);
+});

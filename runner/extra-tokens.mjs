@@ -488,7 +488,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const r = list.get(name);
       if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
       const us = r.users ? [...r.users] : [];
-      if (!us.length) return { problem: `no user is signed in to App "${name}" (admin page -> GitHub Apps -> Sign in a user)` };
+      if (!us.length) return { problem: `no user is signed in to App "${name}", or user sign-in is switched off for it (admin page -> GitHub Apps -> Signed-in users)` };
       const want = login ? String(login).toLowerCase() : null;
       const hit = want ? us.find(([l]) => l === want) : us.length === 1 ? us[0] : null;
       if (!hit) return { problem: want ? `user "${want}" is not signed in to App "${name}" (signed in: ${us.map(([l]) => l).join(", ")})` : `say which user (argument account): signed in: ${us.map(([l]) => l).join(", ")}` };

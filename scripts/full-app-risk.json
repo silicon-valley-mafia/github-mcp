@@ -104,6 +104,7 @@
 ],
 "pure_post": ["render-a-markdown-document", "check-license-compliance-for-packages"],
 "slug_overrides": [
+{"pattern":"^(get-a-blob|get-a-tree|get-a-commit-object|get-repository-content|get-a-repository-readme(-for-a-directory)?|download-a-repository-archive-(tar|zip)|get-a-commit|compare-two-commits|get-a-release-asset|get-a-codeql-database-for-a-repository|(export|fetch)-a-software-bill-of-materials-sbom-for-a-repository|get-a-diff-of-the-dependencies-between-commits)$","risk":2,"why":"returns file contents, code diffs or archives (baOC02 round 9): a risk-1 connection must not read private code"},
 {"pattern":"^(create-a-check-run|update-a-check-run|create-a-commit-status)$","risk":4},
 {"pattern":"^delete-attestations-in-bulk$","risk":4},
 {"pattern":"^delete-a-repository$","risk":5},

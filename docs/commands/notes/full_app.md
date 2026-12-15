@@ -58,7 +58,8 @@ then run.
   GraphQL call can't be tied to one repository), read-only connections may only query.
 - **Commands that act as a user** (about 100: your emails, SSH / GPG keys, followers, starring, user codespaces ...):
   GitHub refuses an installation token there. They run with the token of a user signed in to the App (admin page ->
-  GitHub Apps -> Signed-in users -> Sign in a user; GitHub's device flow, needs "Enable Device Flow" on the App).
+  GitHub Apps -> Signed-in users -> switch "user sign-in on" (off by default) -> Sign in a user; GitHub's device flow,
+  needs "Enable Device Flow" on the App). While the switch is off they answer "no signed-in user".
   `account` picks the user when several are signed in; `{action: "accounts"}` lists `signed_in_users`. Never for
   repo-limited connections; read-only connections may only read.
 - **Fields**: `{action: "schema", command}` also lists the command's query and body fields (name, type, required,

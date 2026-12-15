@@ -503,8 +503,10 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
   warning. Narrowing saves without a question.
 - **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page.
-- **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. Pick the
-  App, **Sign in a user**, open the link, type the code (signed in to GitHub as that user) and authorize; the page
+- **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. **Off by
+  default** per App (tick **user sign-in on**, confirmed): while off nobody can sign in, and existing sign-ins are kept
+  but neither used nor renewed (**Remove** deletes them). Your own account's user commands already work through your
+  PAT with the ordinary tools, so this is only needed for other people's accounts. Pick the App, **Sign in a user**, open the link, type the code (signed in to GitHub as that user) and authorize; the page
   notices by itself. Needs **Enable Device Flow** ticked in the App's settings (GitHub says so if not). Sign-ins last
   8 hours unless you save the App's **client secret** (App settings -> Client secrets -> Generate; then they renew
   themselves) or switch off "Expire user authorization tokens" in the App's settings. Tokens are stored encrypted and

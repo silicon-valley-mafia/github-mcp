@@ -107,7 +107,7 @@ export function publicView(d) {
       use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [],
       expires: t.expires || null, added_at: t.added_at || null,
       ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0,
-        approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}), users: userTokensView(t), client_secret: !!t.client_secret } : {}) })),
+        approved: approvedList(t), ...(t.made_here ? { made_here: true } : {}), users: userTokensView(t), user_signin: t.user_signin === true, client_secret: !!t.client_secret } : {}) })),
     repo_rules: d.repo_rules || [], repo_rules_text: rulesTextOf(d), internal_token: d.internal_token || "" };
 }
 // The text shown on the admin page: as typed (with its comments) when it still means exactly the saved rules, else
@@ -267,10 +267,19 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     return { ok: true, ...publicView(d) };
   }
   // full_app user sign-in (app-device.js): start / poll the device flow, forget a user, set the client secret
-  if (["device_start", "device_poll", "user_remove", "app_secret"].includes(action)) {
+  // user_signin { name, on }: the owner's switch for "a person says yes" sign-in (default off, owner 2026-12-15).
+  // Off: no new sign-ins; stored sign-ins stay (Remove deletes them) but are neither renewed nor given to the runner.
+  if (["device_start", "device_poll", "user_remove", "app_secret", "user_signin"].includes(action)) {
     const t = d.tokens.find((x) => x.name === name && x.kind === "app");
     if (!t) return { status: 404, error: `no App named "${name}"` };
     const o = { fetchImpl, now: () => now().getTime() };
+    if (action === "user_signin") {
+      if (b && b.on === true) t.user_signin = true; else delete t.user_signin;
+      await saveExtra(env, d);
+      return { ok: true, ...publicView(d) };
+    }
+    if ((action === "device_start" || action === "device_poll") && t.user_signin !== true)
+      return { status: 403, error: `user sign-in is switched off for App "${name}" (admin page: GitHub Apps -> Signed-in users -> switch on)` };
     if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(env, d); return r; }
     if (action === "device_poll") {
       let r;
@@ -384,9 +393,10 @@ export async function runnerTokens(env) {
     try {
       const cls = { use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [] };
       if (t.kind === "app") {
-        if (t.user_tokens && (await refreshUserTokens(env, t).catch(() => false))) refreshed = true;
+        const signin = t.user_signin === true && t.user_tokens;
+        if (signin && (await refreshUserTokens(env, t).catch(() => false))) refreshed = true;
         tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
-          approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls, ...(t.user_tokens ? { users: await userTokensForRunner(env, t) } : {}) });
+          approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls, ...(signin ? { users: await userTokensForRunner(env, t) } : {}) });
       }
       else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default", ...cls });
     }

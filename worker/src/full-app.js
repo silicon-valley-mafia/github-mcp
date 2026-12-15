@@ -147,7 +147,12 @@ const ARG_RISK = {
     "use_squash_pr_title_as_default", "squash_merge_commit_title", "squash_merge_commit_message", "merge_commit_title", "merge_commit_message",
     "web_commit_signoff_required", "is_template", "allow_forking"] },
 };
+// baOC02 round 9 (PR #408): a custom media type (diff, patch, raw, octet-stream ...) turns a harmless read into file
+// contents / code, so a risk-1 read with any accept other than plain JSON counts as a sensitive read (risk 2).
+const PLAIN_ACCEPT = new Set(["application/vnd.github+json", "application/vnd.github.v3+json", "application/json"]);
 export function effectiveCommand(c, args = {}) {
+  if (c && c.risk === 1 && args && args.accept !== undefined && !PLAIN_ACCEPT.has(String(args.accept).trim().toLowerCase()))
+    return { ...c, risk: 2, risk_note: `risk 2: accept "${String(args.accept).slice(0, 60)}" can return contents` };
   const rule = c && ARG_RISK[c.name];
   if (!rule) return c;
   const req = toRequest(c, args);
