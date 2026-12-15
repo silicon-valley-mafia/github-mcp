@@ -26,7 +26,7 @@ export function usageView(d, names) {
     if (!m) return String(l);
     const sec = m[3] === "ms" ? Number(m[2]) / 1000 : Number(m[2]);
     const v = sec < 1 ? sec + " s" : sec < 60 ? Math.round(sec * 10) / 10 + " s" : Math.round(sec / 6) / 10 + " min";
-    return m[1] === ">" ? "more than " + v : (upTo ? "up to " : "under ") + v;
+    return m[1] === ">" ? "more than " + v : "up to " + v; // buckets are inclusive (<=): "up to" (PR #410 review)
   };
   // gaAA01 B8: "2026-12-08T10" -> "2026-12-08 10:00 UTC"
   const hourText = (at) => { const s = String(at || ""); return /^\d{4}-\d\d-\d\dT\d\d$/.test(s) ? s.replace("T", " ") + ":00 UTC" : s + " UTC"; };
@@ -126,7 +126,7 @@ export function usageView(d, names) {
     if (unit === "hour") return s === nowHour;
     if (unit === "day") return s === today;
     const end = new Date(Date.parse(s + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
-    return (today >= s && today <= end) || (i === 0 && rg && rg.from > s);
+    return (today >= s && today <= end) || (i === 0 && rg && rg.from > s) || (i === pts.length - 1 && rg && rg.to < end);
   };
   // idea 12: hourly labels in the viewer's local time (tooltips keep UTC too)
   const localHour = (s) => { const dt = new Date(String(s).slice(0, 13) + ":00:00Z"); return isNaN(dt) ? String(s).slice(11) + ":00" : String(dt.getHours()).padStart(2, "0") + ":" + String(dt.getMinutes()).padStart(2, "0"); };

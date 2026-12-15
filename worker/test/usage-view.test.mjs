@@ -25,7 +25,7 @@ test("usage view: plain-words verdict, cards, chart, gauges, kinds; escaped; no 
   const h = usageView(D, { "2f537864": "bridge" });
   assert.match(h, /412 tool calls in the last 3 days; 9% of them failed \(4\.1% without \u201cnot found\u201d\)\./);
   assert.match(h, /uv-verdict uv-good/, "not found failures do not colour the verdict (gaAA01 B8)");
-  assert.match(h, /Half of all calls finished in under 1 s; 95% in under 10 s\./, "speeds in words (gaAA01 B2)");
+  assert.match(h, /Half of all calls finished in up to 1 s; 95% in up to 10 s\./, "speeds in words (gaAA01 B2)");
   assert.match(h, /\(2026-12-08 10:00 UTC\)/, "watch-out hour readable (B8)");
   assert.match(h, /3 more blocked before running \(not counted as failed\)/, "B5");
   assert.match(h, /\+ 4 background \/ test requests \(1,534 in all\)/, "B4");
