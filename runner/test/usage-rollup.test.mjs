@@ -140,3 +140,29 @@ test("usageSettings: on by default, USAGE_ROLLUP=off, safe USAGE_DIR only", () =
   assert.equal(usageSettings({ USAGE_DIR: "stats/usage" }).dir, "stats/usage");
   assert.equal(usageSettings({ USAGE_DIR: "../x" }).dir, "github-mcp-usage");
 });
+
+test("usage batch 2: example error messages per tool (max 5 distinct), merged across flushes and days, tests left out", async () => {
+  const { summarise, MSG_PER_TOOL } = await import("../usage-rollup.mjs");
+  const day = "2026-12-14";
+  const ev = (i, msg, extra = {}) => ({ at: `${day}T10:0${i % 10}:00Z`, tool: "git_run", conn: "c1", decision: "allow", outcome: "error", err: "refused", msg, repo: "o/r", ms: 5, gh: 0, ...extra });
+  const a = rollupOf(day, [ev(1, "git push is not allowed here"), ev(2, "git push is not allowed here", { repo: "o/r2" })]);
+  assert.equal(a.msgs.git_run["git push is not allowed here"].n, 2);
+  assert.equal(a.msgs.git_run["git push is not allowed here"].repo, "o/r2", "last repo kept");
+  const many = rollupOf(day, Array.from({ length: 8 }, (_, i) => ev(i, "m" + i)));
+  assert.equal(Object.keys(many.msgs.git_run).length, MSG_PER_TOOL, "capped per tool");
+  const t = rollupOf(day, [ev(1, "secret test msg", { test: "1" }), { ...ev(2, "internal"), tool: "(internal)" }]);
+  assert.equal(t.msgs, undefined, "test + internal calls keep no messages");
+  const ok = rollupOf(day, [{ at: `${day}T10:00:00Z`, tool: "x", conn: "c", decision: "allow", outcome: "ok" }]);
+  assert.equal(ok.msgs, undefined, "no map without errors (older files stay byte-identical)");
+  const m = mergeRollups(a, a);
+  assert.equal(m.msgs.git_run["git push is not allowed here"].n, 4);
+  // round trip through the stored text + summarise over two days
+  const back = parseRollup(stringifyRollup(m), day);
+  const b2 = rollupOf("2026-12-15", [{ ...ev(1, "git push is not allowed here"), at: "2026-12-15T09:00:00Z" }, { ...ev(2, "unknown argument(s) per_page"), at: "2026-12-15T09:01:00Z", err: "bad_args", tool: "github_api" }]);
+  const s = summarise([{ day, rollup: back }, { day: "2026-12-15", rollup: b2 }]);
+  assert.equal(s.error_examples[0].msg, "git push is not allowed here");
+  assert.equal(s.error_examples[0].n, 5);
+  assert.equal(s.error_examples[0].last, "2026-12-15T09:00:00Z");
+  assert.equal(s.error_examples[1].kind, "bad_args");
+  assert.equal(summarise([{ day, rollup: ok }]).error_examples, undefined);
+});
