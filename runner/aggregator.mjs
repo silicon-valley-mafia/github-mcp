@@ -6,7 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -373,6 +373,9 @@ export const OFFICIAL_PATH_WRITERS = new Set(["push_files", "create_or_update_fi
 export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch",
   "fork_repository", "create_repository_from_template"]); // review baOC02: whole trees of files
 
+// 2026-12-15 copy_needs_workflows: official tools that copy another repository's files in.
+export const OFFICIAL_COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "update_pull_request_branch"]);
+
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
   return async (name, args) => {
     // TODO 376b: protected paths, checked again here for the official file writers and merges (the Worker checks
@@ -385,7 +388,7 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
       }
     }
     if (args && typeof args === "object" && OFFICIAL_UNCHECKABLE.has(name)) {
-      const why = uncheckableWriteRefusal(name);
+      const why = uncheckableWriteRefusal(name) || (OFFICIAL_COPY_TOOLS.has(name) ? copyWriteRefusal(name) : null);
       if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return why; }
     }
     if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;

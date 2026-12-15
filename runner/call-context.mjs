@@ -11,6 +11,7 @@
 //     Worker; extra tokens are named in x-mcp-tokens). Absent = all (local mode, older Workers).
 // Read through AsyncLocalStorage, so deep guards (checkWritePath, git_push) need no extra arguments.
 //   x-mcp-deny-paths: <encodeURIComponent(JSON array)> -> the connection's protected paths (TODO 376b, deny-paths.mjs).
+//   x-mcp-copy-guard: 1 -> forks / template copies / fork syncs refused (2026-12-15, copy_needs_workflows option).
 //   x-mcp-read-only: 1 -> a read-only connection (2026-12-15): extra tokens are used for reads only and extra Apps
 //     mint read-only installation tokens (second layer behind the Worker's own read-only check).
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -42,7 +43,7 @@ export function contextFromHeaders(headers = {}) {
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]),
-    readOnly: String(headers["x-mcp-read-only"] || "") === "1", fullApp: parseFullAppHeader(headers["x-mcp-full-app"]) };
+    readOnly: String(headers["x-mcp-read-only"] || "") === "1", copyGuard: String(headers["x-mcp-copy-guard"] || "") === "1", fullApp: parseFullAppHeader(headers["x-mcp-full-app"]) };
 }
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
@@ -241,6 +242,12 @@ export function deniedPathOf(p) {
 export function checkDenyPath(p) {
   const by = deniedBy(denyPaths(), p);
   if (by) throw new Error(deniedText(p, by));
+}
+// 2026-12-15 copy_needs_workflows (x-mcp-copy-guard: 1 from the Worker): forks, repositories made from a template and
+// fork syncs copy another repository's files in (workflow files included) without naming them. Refusal text or null.
+export function copyWriteRefusal(what) {
+  const s = als.getStore();
+  return s && s.copyGuard ? `${what} is refused: it copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (owner: admin page -> connection -> workflows). Nothing was changed` : null;
 }
 // Refusal text for a write that changes files it does not name (git push, ref moves, merges); null when allowed.
 export function uncheckableWriteRefusal(what) {

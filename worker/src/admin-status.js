@@ -147,7 +147,7 @@ export function runView(run) {
 // permission fields of the side panel; nothing is saved until Save (so the risky / widening checks still run).
 // Label, on/off, expiry and the OAuth idle limit are never part of a preset.
 export const PRESET_FIELDS = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens",
-  "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute", "copy_needs_workflows"];
 export const PRESETS_MAX = 30;
 // #155 (owner request 2026-12-08): built-ins on a risk ladder (1 safest .. 5) plus ones that mirror well-known GitHub
 // connectors (researched 2026-12-08: OpenAI GitHub app, Claude.ai GitHub integration, github-mcp-server default
@@ -449,7 +449,7 @@ export function presetFields(p) {
 }
 // Runs in the page too (injected): the current panel values with the preset's fields laid over them.
 export function applyPreset(current, fields) {
-  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute"];
+  const keys = ["tier", "repos", "write_branches", "deny_paths", "workflow_writes", "api_rules", "extra_tokens", "token_choice", "token_access", "listing", "allow_tools", "deny_tools", "calls_per_minute", "copy_needs_workflows"];
   const out = { ...current };
   for (const k of keys) if (fields && Object.prototype.hasOwnProperty.call(fields, k)) out[k] = fields[k];
   return out;
@@ -584,6 +584,9 @@ export function wideningChanges(a, b, tiers) {
   }
   const wa = L(a.workflow_writes).join(", ") || "off", wb = L(b.workflow_writes).join(", ") || "off";
   if (wb !== wa && wb !== "off") out.push(`workflow-file writes: ${wa} -> ${wb}`);
+  // 2026-12-15: "copies need workflow writes" switched off lets forks / template copies / fork syncs through again
+  const on = (v) => v === true || ["true", "on", "yes", "1"].includes(String(v ?? "").trim().toLowerCase());
+  if (on(a.copy_needs_workflows) && !on(b.copy_needs_workflows)) out.push("copies need workflow writes: on -> off");
   // The page sends token lists as typed text ("a, b"), the store keeps arrays: compare the normalised names.
   const N = (v) => [...new Set((Array.isArray(v) ? v : String(v === null || v === undefined ? "" : v).split(/[\s,]+/)).map((s) => String(s).trim().toLowerCase()).filter(Boolean))];
   const one = (v, d) => { const n = N(v); return !n.length ? d : n.length === 1 && ["default", "all", "none"].includes(n[0]) ? n[0] : n.length === 1 && ["*", "on", "yes"].includes(n[0]) ? "all" : n.length === 1 && ["-", "off", "no"].includes(n[0]) ? "none" : n.sort().join(", "); };

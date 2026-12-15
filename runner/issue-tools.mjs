@@ -7,7 +7,7 @@
 // Replies are compact (GitHub's milestone / comment objects are mostly URL templates and copies of the user).
 import { numArg } from "./num-arg.mjs";
 import { checkRepo } from "./aggregator.mjs";
-import { uncheckableWriteRefusal } from "./call-context.mjs";
+import { uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 
 export const ISSUE_LIMITS = { commentsDefault: 50, commentsMax: 200, bodyDefault: 500, bodyMax: 20000, pagesMax: 30, milestonesMax: 100 };
 export const MILESTONE_ACTIONS = ["list", "create", "update", "close", "reopen", "delete"];
@@ -237,7 +237,7 @@ export function makeIssueTools({ gh }) {
   }
 
   async function create_repository_from_template(a = {}) {
-    const denied = uncheckableWriteRefusal("create_repository_from_template"); // TODO 376b review (baOC02)
+    const denied = uncheckableWriteRefusal("create_repository_from_template") || copyWriteRefusal("create_repository_from_template"); // TODO 376b review (baOC02); copy option 2026-12-15
     if (denied) throw new Error(denied);
     if (!OWNER_RE.test(a.template_owner || "") || !REPO_RE.test(a.template_repo || "")) throw new Error("bad template_owner / template_repo");
     const owner = a.owner || a.template_owner;

@@ -321,7 +321,52 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     token_access: parseTokenAccess(p.token_access) ?? "default",
     // 2026-12-15 full_app (the full-permission App's command tool): "off" (default) | { max_risk 1-5, allow, deny }.
     full_app: parseFullAppPolicy(p.full_app) ?? "off",
+    // 2026-12-15 (owner: "nice to have, by default allow"): true = forks, repositories made from a template and fork
+    // syncs (they bring in another repository's files, workflow files included, without naming them) need workflow
+    // writes ON for this connection, like full_app. Default false = allowed as before.
+    copy_needs_workflows: parseOnOff(p.copy_needs_workflows),
   };
+}
+
+// true only for true / "true" / "on" / "yes" / 1; anything else (missing, invalid) = false (the default).
+export function parseOnOff(v) {
+  if (v === true || v === 1) return true;
+  return ["true", "on", "yes", "1"].includes(String(v ?? "").trim().toLowerCase());
+}
+
+// Calls that copy another repository's files in without naming them (copy_needs_workflows).
+const COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "create_repository_using_template", "update_pull_request_branch"]);
+// baOC02 PR #409 round 2: also the temporary private fork of a security advisory; round 3: source imports (PUT /import);
+// round 4: updating a pull request branch (brings the base branch in, e.g. from the parent into a fork's branch)
+export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate|import|security-advisories\/[^/]+\/forks|pulls\/\d+\/update-branch)\/?$/i;
+// GraphQL mutations that copy a repository in (baOC02 PR #409 round 1): field names are plain tokens in the query
+// text (aliases keep them: "x: cloneTemplateRepository"), so a word match finds them.
+// round 4: GraphQL merges / branch updates (the REST merge workflow check does not see GraphQL) and migrations
+export const COPY_GRAPHQL_RE = /\b(cloneTemplateRepository|forkRepository|mergeUpstream|syncFork|mergePullRequest|enablePullRequestAutoMerge|updatePullRequestBranch|mergeBranch|startRepositoryMigration|startOrganizationMigration)\b/;
+// baOC02 PR #409 round 5: GitHub accepts percent-encoded path segments (/pulls/%34%30%39/update-branch), so path
+// patterns are tested on the raw path AND on its decoded form (decoded up to 3 times; malformed = raw only).
+export function decodedPath(p) {
+  let s = String(p || "");
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(s); i++) { try { s = decodeURIComponent(s); } catch { break; } }
+  return s;
+}
+export function pathMatches(re, p) { return re.test(String(p || "")) || re.test(decodedPath(p)); }
+export function isCopyCall(tool, args = {}, api = null, ghc = null) {
+  if (COPY_TOOLS.has(tool)) return true;
+  if (tool === "github_api") {
+    const c = api || parseApiCall(args);
+    if (c.error || !c.write) return false;
+    // round 7: every GraphQL mutation counts (enqueuePullRequest & co.: a name list is never complete), like full_app,
+    // where a mutation needs workflow writes ON too. COPY_GRAPHQL_RE stays for the wording.
+    return c.graphql ? true : pathMatches(COPY_API_RE, c.path);
+  }
+  if (tool === "gh_run") { const g = ghc || parseGhCall(args); return !g.error && g.group === "repo" && g.sub === "sync"; }
+  return false;
+}
+// Header for the runner's second check: "1" when this connection's copies must be refused (option on, workflow
+// writes not ON, or "Lock code" in force). Built from the profile only; a client's own x-mcp-* headers never pass.
+export function copyGuardHeader(profile, codeLocked = false) {
+  return profile && profile.copy_needs_workflows && (codeLocked || profile.workflow_writes !== "on") ? "1" : "";
 }
 
 // #155 token_access input -> "default" | [names]; undefined = invalid. "main" = the owner's own token (MCP_GH_PAT),
@@ -735,11 +780,15 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     if (p.deny_paths.length) {
       // TODO 376b review: a GraphQL mutation (e.g. createCommitOnBranch) names its files in variables we don't read
-      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && API_UNCHECKABLE_PATH_RE.test(api.path)) || (api && api.graphql)
+      const uncheckable = UNCHECKABLE_PATH_WRITERS.has(tool) || (api && (pathMatches(API_UNCHECKABLE_PATH_RE, api.path) || pathMatches(COPY_API_RE, api.path))) /* round 6: every copy route */ || (api && api.graphql)
         || (ghc && ghc.group === "pr" && ghc.sub === "merge")
         // TODO 376b: gh repo sync brings the parent's branch into a fork (files it doesn't name), like merge-upstream
         || (ghc && ghc.group === "repo" && ghc.sub === "sync");
       if (uncheckable) return no("path_denied", `This connection has protected paths, and ${tool} changes files it does not name, so it can't be checked file by file; use the file tools (admin page → protected paths).`);
+    }
+    // 2026-12-15 option copy_needs_workflows (default off): forks / template copies / fork syncs need workflow writes ON
+    if (p.copy_needs_workflows && p.workflow_writes !== "on" && isCopyCall(tool, args, api, ghc)) {
+      return no("workflow_not_allowed", `${tool === "github_api" ? (api.graphql ? "a GraphQL mutation (it can copy, merge or migrate without naming files)" : `github_api ${api.method} ${api.path}`) : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
     }
     const apiPath = api ? apiContentsPath(args) : null;
     const named = tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path })
@@ -812,7 +861,7 @@ function checkFullApp(p, args, now, opts) {
   if (!v.ok) return v;
   // baOC02 rounds 13-14: syncing a fork, creating a fork and creating a repository from a template bring in another
   // repository's files, workflow files included, without naming them
-  if (c.method !== "GET" && /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/.test(req.path) && p.workflow_writes !== "on")
+  if (c.method !== "GET" && pathMatches(COPY_API_RE, req.path) && p.workflow_writes !== "on")
     return no("workflow_not_allowed", `full_app "${c.name}" can bring workflow files in from another repository; it needs workflow writes ON for this connection (admin page -> workflows). Nothing was read or changed.`);
   const effect = EFFECT_RANK[v.effect] >= EFFECT_RANK[c.effect] ? v.effect : c.effect;
   if (!TIER_ALLOWS[p.tier].has(effect)) return no("tier_too_low", `This connection is "${p.tier}"; full_app "${c.name}" with these arguments is a ${effect} action.`);

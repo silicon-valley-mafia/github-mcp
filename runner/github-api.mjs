@@ -12,9 +12,9 @@
 // verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
 // in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
 // worked). The reply budget (shaping.mjs) still applies.
-import { parseApiCall } from "../worker/src/profiles.js";
+import { parseApiCall, COPY_GRAPHQL_RE, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
-import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
+import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 // TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
 const API_UNCHECKABLE_RE = /^\/repos\/[^/]+\/[^/]+\/(git\/|merges\/?$|merge-upstream\/?$|pulls\/\d+\/(merge|update-branch)\/?$|contents\/?$|generate\/?$|forks\/?$)/;
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -138,6 +138,9 @@ export function guard(call, args, env = process.env) {
   if (call.graphql) {
     // TODO 376b review (baOC02): mutations name their files in variables (createCommitOnBranch) - not checkable
     if (call.write) { const why = uncheckableWriteRefusal("a GraphQL mutation"); if (why) return why; }
+    // copy_needs_workflows (baOC02 PR #409 round 1): cloneTemplateRepository & co. copy a repository in
+    // round 7: every mutation (a name list such as COPY_GRAPHQL_RE is never complete: enqueuePullRequest ...)
+    if (call.write) { const why = copyWriteRefusal(COPY_GRAPHQL_RE.test(String(args.graphql || "")) ? "a GraphQL mutation that brings another branch or repository in (template copy / fork / merge / migration)" : "a GraphQL mutation (it can copy, merge or migrate without naming files)"); if (why) return why; }
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
     }
@@ -164,8 +167,12 @@ export function guard(call, args, env = process.env) {
       const denied = deniedPathOf(m[1]); // TODO 376b (the raw path: deny-paths.mjs decodes %xx itself)
       if (denied) return denied;
     }
-    if (API_UNCHECKABLE_RE.test(call.path)) {
+    if (pathMatches(API_UNCHECKABLE_RE, call.path) || pathMatches(COPY_API_RE, call.path)) { // round 6: every copy route
       const why = uncheckableWriteRefusal(`github_api ${call.method} ${call.path}`);
+      if (why) return why;
+    }
+    if (pathMatches(COPY_API_RE, call.path)) {
+      const why = copyWriteRefusal(`github_api ${call.method} ${call.path}`);
       if (why) return why;
     }
   }
