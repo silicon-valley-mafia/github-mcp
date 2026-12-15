@@ -15,6 +15,7 @@ export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
+import { rerunDroppedTick } from "./rerun-dropped.js";
 import { scheduleWatchTick } from "./schedule-watch.js";
 import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
@@ -1475,5 +1476,6 @@ export default {
     ctx.waitUntil(housekeepingTick(env).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     ctx.waitUntil(scheduleBackstopTick(env).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env).catch(() => {})); // other repos: admin page > Repos > Schedule watch
+    ctx.waitUntil(rerunDroppedTick(env).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
   },
 };
