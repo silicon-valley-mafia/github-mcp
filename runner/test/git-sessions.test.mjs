@@ -518,3 +518,14 @@ test("bug hunt 2026-12-13: a symlink to outside never gets a folder created thro
   assert.equal(fs.existsSync(path.join(w, "d")), false);
   g.closeAll();
 });
+
+test("audit 2026-12-15: git_session_close takes owner / repo like git_push; another repo's session is never closed", async () => {
+  const g = makeGitSessions({ token: "t", env: ENV, root: tmp(), exec: fakeExec([]) });
+  const s = await g.tools.git_session_open({ owner: "me", repo: "r" });
+  assert.deepEqual(GIT_TOOLS[4].inputSchema.required, ["session_id"]);
+  assert.ok(GIT_TOOLS[4].inputSchema.properties.owner && GIT_TOOLS[4].inputSchema.properties.repo);
+  await assert.rejects(g.tools.git_session_close({ session_id: s.session_id, owner: "me", repo: "other" }), /this session is me\/r, not me\/other\. Nothing was closed/);
+  await assert.rejects(g.tools.git_session_close({ session_id: s.session_id, owner: "you" }), /Nothing was closed/);
+  assert.deepEqual(await g.tools.git_session_close({ session_id: s.session_id, owner: "ME", repo: "R" }), { closed: true, session_id: s.session_id });
+  g.closeAll?.();
+});
