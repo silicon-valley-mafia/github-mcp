@@ -11,7 +11,7 @@
 // Every call is turned into the equivalent github_api request and judged by the same rules as github_api (tier,
 // repos, write branches, protected paths, workflow files and the code guard), so nothing the connection could not do
 // through github_api becomes possible here except reaching owners only the full App reaches.
-import { FULL_APP_ROWS, FULL_APP_PERMISSIONS, FULL_APP_SOURCE } from "./full-app-catalog.js";
+import { FULL_APP_ROWS, FULL_APP_PERMISSIONS, FULL_APP_SOURCE, FULL_APP_JWT_ROWS } from "./full-app-catalog.js";
 import { FULL_APP_FIELDS } from "./full-app-fields.js";
 
 export const FULL_APP_TOOL_NAME = "full_app";
@@ -22,18 +22,7 @@ export const FULL_APP_CFG_KEY = "full_app_cfg";
 // Second pass (gaAA01 #14): App-level endpoints, signed with the App's own key (JWT), not an installation token.
 // Not in GitHub's permission list (no permission needed), so listed here. kind "A" = the App itself.
 // [command, method, path, risk, effect, docs category, docs subcategory]
-export const APP_JWT_ROWS = [
-  ["get-the-authenticated-app", "GET", "/app", 1, "r", "apps", "apps"],
-  ["list-installations-for-the-authenticated-app", "GET", "/app/installations", 1, "r", "apps", "apps"],
-  ["get-an-installation-for-the-authenticated-app", "GET", "/app/installations/{installation_id}", 1, "r", "apps", "apps"],
-  ["list-installation-requests-for-the-authenticated-app", "GET", "/app/installation-requests", 2, "r", "apps", "apps"],
-  ["suspend-an-app-installation", "PUT", "/app/installations/{installation_id}/suspended", 5, "d", "apps", "apps"],
-  ["unsuspend-an-app-installation", "DELETE", "/app/installations/{installation_id}/suspended", 4, "w", "apps", "apps"],
-  ["delete-an-installation-for-the-authenticated-app", "DELETE", "/app/installations/{installation_id}", 5, "d", "apps", "apps"],
-  ["get-a-webhook-configuration-for-an-app", "GET", "/app/hook/config", 2, "r", "apps", "webhooks"],
-  ["update-a-webhook-configuration-for-an-app", "PATCH", "/app/hook/config", 4, "w", "apps", "webhooks"],
-  ["list-deliveries-for-an-app-webhook", "GET", "/app/hook/deliveries", 2, "r", "apps", "webhooks"],
-];
+export const APP_JWT_ROWS = FULL_APP_JWT_ROWS; // generated (scripts/full-app-risk.json app_level + overrides)
 let byName = null;
 export function catalog() {
   if (byName) return byName;

@@ -451,3 +451,21 @@ test("fields from the REST description: schema lists query / body fields; dry-ru
   const { FULL_APP_FIELDS } = await import("../src/full-app-fields.js");
   for (const k of Object.keys(FULL_APP_FIELDS)) assert.ok(catalog().has(k), k);
 });
+
+test("baOC02 round 5: every command (App-level too) takes its risk from scripts/full-app-risk.json overrides", async () => {
+  const fs = await import("node:fs");
+  const rules = JSON.parse(fs.readFileSync(new URL("../../scripts/full-app-risk.json", import.meta.url), "utf8"));
+  const ov = rules.slug_overrides.map((o) => ({ re: new RegExp(o.pattern), risk: o.risk }));
+  let checked = 0;
+  for (const c of catalog().values()) {
+    const short = c.name.split("/").pop();
+    if (rules.pure_post && rules.pure_post.includes(short)) continue;
+    const o = ov.find((x) => x.re.test(c.name) || x.re.test(short));
+    if (!o) continue;
+    const want = c.method === "GET" || c.method === "HEAD" ? o.risk : Math.max(o.risk, 3);
+    assert.equal(c.risk, want, c.name);
+    checked++;
+  }
+  assert.ok(checked > 50);
+  for (const n of ["unsuspend-an-app-installation", "update-a-webhook-configuration-for-an-app", "suspend-an-app-installation"]) assert.equal(catalog().get(n).risk, 5, n);
+});

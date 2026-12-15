@@ -1246,3 +1246,14 @@ export const FULL_APP_ROWS = [["accept-a-repository-invitation","PATCH","/user/r
 ["users/delete-attestations-by-id","DELETE","/users/{username}/attestations/{attestation_id}",4,"d",1,"attestations:write","R","users","attestations"],
 ["users/delete-attestations-by-subject-digest","DELETE","/users/{username}/attestations/digest/{subject_digest}",4,"d",1,"attestations:write","R","users","attestations"],
 ["users/delete-attestations-in-bulk","POST","/users/{username}/attestations/delete-request",4,"d",1,"attestations:write","R","users","attestations"]];
+// App-level commands: [command, method, path, risk, effect, docs category, docs subcategory]
+export const FULL_APP_JWT_ROWS = [["get-the-authenticated-app","GET","/app",1,"r","apps","apps"],
+["list-installations-for-the-authenticated-app","GET","/app/installations",1,"r","apps","apps"],
+["get-an-installation-for-the-authenticated-app","GET","/app/installations/{installation_id}",1,"r","apps","apps"],
+["list-installation-requests-for-the-authenticated-app","GET","/app/installation-requests",2,"r","apps","apps"],
+["suspend-an-app-installation","PUT","/app/installations/{installation_id}/suspended",5,"d","apps","apps"],
+["unsuspend-an-app-installation","DELETE","/app/installations/{installation_id}/suspended",5,"d","apps","apps"],
+["delete-an-installation-for-the-authenticated-app","DELETE","/app/installations/{installation_id}",5,"d","apps","apps"],
+["get-a-webhook-configuration-for-an-app","GET","/app/hook/config",2,"r","apps","webhooks"],
+["update-a-webhook-configuration-for-an-app","PATCH","/app/hook/config",5,"d","apps","webhooks"],
+["list-deliveries-for-an-app-webhook","GET","/app/hook/deliveries",2,"r","apps","webhooks"]];

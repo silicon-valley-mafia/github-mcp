@@ -89,6 +89,19 @@
 "git_signing_ssh_public_keys":{"get":2,"write":5,"delete":5},
 "starring":{"get":1,"write":3,"delete":3}
 },
+"app_level_about": "App-level endpoints signed with the App key (no permission needed, so not in GitHub's permission list): [command, method, path, default risk, docs category, docs subcategory]; slug_overrides apply to them too (baOC02 round 5: one source of truth).",
+"app_level": [
+["get-the-authenticated-app", "GET", "/app", 1, "apps", "apps"],
+["list-installations-for-the-authenticated-app", "GET", "/app/installations", 1, "apps", "apps"],
+["get-an-installation-for-the-authenticated-app", "GET", "/app/installations/{installation_id}", 1, "apps", "apps"],
+["list-installation-requests-for-the-authenticated-app", "GET", "/app/installation-requests", 2, "apps", "apps"],
+["suspend-an-app-installation", "PUT", "/app/installations/{installation_id}/suspended", 5, "apps", "apps"],
+["unsuspend-an-app-installation", "DELETE", "/app/installations/{installation_id}/suspended", 4, "apps", "apps"],
+["delete-an-installation-for-the-authenticated-app", "DELETE", "/app/installations/{installation_id}", 5, "apps", "apps"],
+["get-a-webhook-configuration-for-an-app", "GET", "/app/hook/config", 2, "apps", "webhooks"],
+["update-a-webhook-configuration-for-an-app", "PATCH", "/app/hook/config", 4, "apps", "webhooks"],
+["list-deliveries-for-an-app-webhook", "GET", "/app/hook/deliveries", 2, "apps", "webhooks"]
+],
 "pure_post": ["render-a-markdown-document", "check-license-compliance-for-packages"],
 "slug_overrides": [
 {"pattern":"^(create-a-check-run|update-a-check-run|create-a-commit-status)$","risk":4},
