@@ -510,6 +510,14 @@ export function reposOf(tool, args) {
       if (!o) out.push(isGen ? "*/*" : `*/${typeof b.name === "string" && b.name ? b.name : c.repo}`);
       else add(String(o), typeof b.name === "string" && b.name ? b.name : isGen ? "*" : c.repo);
     }
+    // baOC02 review round 6 (PR #408): a transfer moves the repository to ANOTHER owner - the destination must be on
+    // the list too (no new_owner given = refused by GitHub, counted as */* so a repo-limited connection never passes)
+    if (!c.error && c.write && /^\/repos\/[^/]+\/[^/]+\/transfer\/?$/i.test(c.path)) {
+      const b = args.body && typeof args.body === "object" ? args.body : {};
+      const no = typeof b.new_owner === "string" && b.new_owner ? b.new_owner : null;
+      if (!no) out.push("*/*");
+      else add(no, typeof b.new_name === "string" && b.new_name ? b.new_name : c.repo);
+    }
     if (!c.error && /^\/search\/(code|issues|commits)\/?$/i.test(c.path)) {
       const qs = [];
       const raw = String(args.path).split("?").slice(1).join("?");

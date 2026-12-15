@@ -146,6 +146,13 @@ test("checkCall: server switch, connection policy, tier, then every github_api r
   assert.equal(fork({ organization: "elsewhere" }).code, "repo_not_allowed");
   assert.equal(fork({}).code, "repo_not_allowed");
   assert.equal(checkCall(prof(), "github_api", { method: "POST", path: "/repos/org/template/generate", body: { owner: "x", name: "y" } }, Date.now(), ON).ok, true, "no repo list: unchanged");
+  // baOC02 round 6: a transfer's destination must be on the list too (github_api and full_app)
+  const tr = (body) => checkCall(lim, "github_api", { method: "POST", path: "/repos/org/ok/transfer", body }, Date.now(), ON);
+  assert.equal(tr({ new_owner: "stranger" }).code, "repo_not_allowed");
+  assert.equal(tr({}).code, "repo_not_allowed");
+  assert.equal(tr({ new_owner: "org", new_name: "template" }).ok, true, "to a listed repository name: allowed");
+  assert.equal(run(lim, "transfer-a-repository", { owner: "org", repo: "ok" }, ON, { body: { new_owner: "stranger" } }).code, "repo_not_allowed");
+  assert.equal(checkCall(prof(), "github_api", { method: "POST", path: "/repos/org/ok/transfer", body: { new_owner: "x" } }, Date.now(), ON).ok, true, "no repo list: unchanged");
   assert.equal(run(prof({ deny_paths: ["secrets/*"] }), "create-or-update-file-contents", { owner: "me", repo: "app", path: "secrets/k", message: "m", content: "x" }).code, "path_denied");
   assert.equal(run(prof(), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).code, "workflow_not_allowed");
   assert.equal(run(prof({ workflow_writes: "on" }), "create-or-update-file-contents", { owner: "me", repo: "app", path: ".github/workflows/x.yml", message: "m", content: "x" }).ok, true);
