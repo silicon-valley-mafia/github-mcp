@@ -49,13 +49,13 @@ test("token pool: every GitHub request through pool.fetch is counted for the cal
   });
 });
 
-test("audit events keep src / gh / area; gh must be a positive number", () => {
+test("audit events keep src / gh / area; gh must be a number >= 0 (0 kept since PR #410)", () => {
   const e = cleanEvent({ tool: "t", decision: "allow", src: "app=1,primary=2", gh: 3, area: "audit", secret: "x" });
   assert.equal(e.src, "app=1,primary=2");
   assert.equal(e.gh, 3);
   assert.equal(e.area, "audit");
   assert.equal(e.secret, undefined);
-  assert.equal(cleanEvent({ tool: "t", decision: "allow", gh: 0 }).gh, undefined);
+  assert.equal(cleanEvent({ tool: "t", decision: "allow", gh: 0 }).gh, 0, "0 = no GitHub request (rolls up as none)");
   assert.equal(cleanEvent({ tool: "t", decision: "allow", gh: "x" }).gh, undefined);
 });
 

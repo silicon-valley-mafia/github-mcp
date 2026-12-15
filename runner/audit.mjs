@@ -25,7 +25,7 @@ export function cleanEvent(e) {
     out[k] = String(e[k]).slice(0, max);
   }
   if (Number.isFinite(Number(e.ms)) && e.ms !== null && e.ms !== undefined) out.ms = Math.max(0, Math.round(Number(e.ms)));
-  if (Number.isFinite(Number(e.gh)) && e.gh !== null && e.gh !== undefined && Number(e.gh) > 0) out.gh = Math.round(Number(e.gh));
+  if (e.gh !== null && e.gh !== undefined && e.gh !== "" && Number.isFinite(Number(e.gh)) && Number(e.gh) >= 0) out.gh = Math.round(Number(e.gh)); // 0 kept (PR #410): "no GitHub request", not "unknown"
   if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;
   if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
@@ -337,7 +337,7 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       const msg = err ? errMsgOf(replyText, err) : undefined;
       const used = extraTokensUsed(); // #131: res.end runs inside the call's own context (withCallContext)
       const { src, gh } = requestSummary(callRequests()); // #160
-      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } }
+      for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } else e.gh = 0; }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);

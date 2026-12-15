@@ -17,6 +17,8 @@ test("sourceKey: src names, extra token, none, unknown (lines before #160 part 1
   assert.equal(sourceKey({ token: "friend", gh: 1 }), "extra:friend");
   assert.equal(sourceKey({ tool: "x", gh: 0 }), "none");
   assert.equal(sourceKey({ tool: "x" }), "unknown");
+  assert.equal(sourceKey({ tool: "x", decision: "allow" }), "unknown", "old allowed line without gh");
+  assert.equal(sourceKey({ tool: "x", decision: "deny" }), "none", "B3: refused calls never reach GitHub");
 });
 
 test("addEvent: counts per hour x tool x conn x source; errors, refusals, writes, gh, ms buckets, repos, sources", () => {
@@ -32,8 +34,9 @@ test("addEvent: counts per hour x tool x conn x source; errors, refusals, writes
   assert.equal(mixed.errors, 1);
   assert.equal(mixed.msb[MS_BUCKETS.indexOf(10000)], 1); // 6000 ms -> the <=10000 bucket
   assert.equal(h["commit_files|c1|primary"].writes, 1);
-  assert.equal(h["commit_files|c1|unknown"].refused, 1);
-  assert.equal(h["commit_files|c1|unknown"].writes, 0, "a refused write is not a write");
+  // gaAA01 usage review B3 (2026-12-15): a refused call never asked GitHub -> "none", not "unknown"
+  assert.equal(h["commit_files|c1|none"].refused, 1);
+  assert.equal(h["commit_files|c1|none"].writes, 0, "a refused write is not a write");
   assert.equal(h["(internal:audit)|-|app"].gh, 4);
   assert.deepEqual(r.sources, { app: 7, primary: 4 });
   assert.deepEqual(r.repos["o/r"], { calls: 4, writes: 1 });

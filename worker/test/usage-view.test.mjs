@@ -6,7 +6,7 @@ import { usageView, USAGE_VIEW_CSS } from "../src/usage-view.js";
 
 const D = {
   days: ["2026-12-07", "2026-12-08"], missing: ["2026-12-06"], test_calls: { calls: 5, errors: 2, included: false },
-  totals: { calls: 412, errors: 37, refused: 3, writes: 96, gh: 1530, avg_ms: 1840, p50: "<=1 s", p95: "<=10 s" },
+  totals: { calls: 412, errors: 37, refused: 3, writes: 96, gh: 1530, avg_ms: 1840, p50: "<=1000 ms", p95: "<=10000 ms" },
   by_tool: [
     { tool: "patch_text", calls: 120, errors: 9, error_kinds: { stale_head: 2, bad_args: 7 } },
     { tool: "get_file_contents", calls: 90, errors: 20, error_kinds: { not_found: 20 } },
@@ -23,7 +23,15 @@ const D = {
 
 test("usage view: plain-words verdict, cards, chart, gauges, kinds; escaped; no inline styles", () => {
   const h = usageView(D, { "2f537864": "bridge" });
-  assert.match(h, /412 tool calls in the last 3 days; 9% of them failed\./);
+  assert.match(h, /412 tool calls in the last 3 days; 9% of them failed \(4\.1% without \u201cnot found\u201d\)\./);
+  assert.match(h, /uv-verdict uv-good/, "not found failures do not colour the verdict (gaAA01 B8)");
+  assert.match(h, /Half of all calls finished in up to 1 s; 95% in up to 10 s\./, "speeds in words (gaAA01 B2)");
+  assert.match(h, /\(2026-12-08 10:00 UTC\)/, "watch-out hour readable (B8)");
+  assert.match(h, /3 more blocked before running \(not counted as failed\)/, "B5");
+  assert.match(h, /\+ 4 background \/ test requests \(1,534 in all\)/, "B4");
+  assert.match(h, /<th>what to do<\/th>/, "idea 1");
+  assert.match(h, /data-tip="2026-12-07: 200 calls, 30 failed \(15%\)/, "B1: tap data");
+  assert.match(h, /<polyline class="uv-line"/, "idea 5: failure line (buckets with 10+ calls)");
   assert.match(h, /Most failures were \u201cnot found\u201d \(20\) - usually harmless\./);
   assert.match(h, /Watch out: your token \(main\) got down to 12% of its hourly GitHub calls/);
   assert.match(h, /<svg class="uv-chart"/);
@@ -48,6 +56,27 @@ test("usage view: empty / one-day hourly / no rate data do not throw", () => {
   assert.match(one, /Calls per hour/);
 });
 
+test("gaAA01 review: quiet hours filled, unfinished bars lighter, rate_limit kinds merged, per-agent quota, admin name", () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const nowH = new Date().getUTCHours();
+  const h = usageView({ ...D, range: { from: today, to: today }, by_conn: [{ conn: "admin", calls: 4, errors: 0, gh: 9, gh_per_call: 2.3 }],
+    by_tool: [{ tool: "t", calls: 5, errors: 3, error_kinds: { rate_limit: 1, rate_limited: 2 } }],
+    series: { unit: "hour", points: [{ t: today + "T" + String(nowH).padStart(2, "0"), calls: 3, errors: 0, internal_gh: 0 }] } }, {});
+  assert.equal((h.match(/<g data-tip=/g) || []).length, nowH + 1, "every hour from 00 to now");
+  assert.match(h, /class="uv-ok uv-part"/, "this hour is not over");
+  assert.equal((h.match(/<b>out of GitHub calls<\/b>/g) || []).length, 1, "one row for rate_limit + rate_limited");
+  assert.match(h, /<td>3<\/td>/);
+  assert.match(h, /GitHub requests per agent/);
+  assert.match(h, /admin page \(you\)/);
+  assert.match(h, /Hours in your time/);
+  // a past day gets all 24 hours, none lighter
+  const p = usageView({ ...D, series: { unit: "hour", points: [{ t: "2026-12-08T05", calls: 1, errors: 0, internal_gh: 0 }] } }, {});
+  assert.equal((p.match(/<g data-tip=/g) || []).length, 24);
+  assert.doesNotMatch(p, /uv-part/);
+  // max 1: axis prints 0 and 1 once each (B8)
+  assert.equal((p.match(/text-anchor="end">1</g) || []).length, 1);
+});
+
 test("usage view is self-contained (the admin page copies it with .toString())", () => {
   const ctx = vm.createContext({ D });
   vm.runInContext("var __name=(f)=>f;" + usageView.toString() + ";globalThis.out=usageView(D,{})", ctx);
@@ -64,4 +93,14 @@ test("usage view: every error kind the runner can record has plain words (lists 
     assert.ok(row, `no row for ${k}`);
     assert.doesNotMatch(row, /<td class="muted"><\/td>/, `kind ${k} has no explanation in usage-view.js KIND`);
   }
+});
+
+test("PR #410 r2: zero sources are no payers; an overflow p95 is worded as the slowest 5%", () => {
+  const d = { totals: { calls: 10, errors: 0, refused: 0, writes: 0, gh: 4, p50: "<=1000 ms", p95: ">30000 ms", avg_ms: 900 },
+    gh_by_source: { app: 4, none: 0 }, series: [], by_tool: [], by_conn: [], by_source: [], by_kind: [], days: ["2026-12-14"], missing: [] };
+  const h = usageView(d, {});
+  assert.doesNotMatch(h, /no GitHub request 0%/, "0-count source left out of the share legend");
+  assert.match(h, /the slowest 5% took more than 30 s/);
+  assert.match(h, /the slowest 5% of calls took this long/);
+  assert.doesNotMatch(h, /95% in more than/);
 });

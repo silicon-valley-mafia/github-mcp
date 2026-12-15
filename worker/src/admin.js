@@ -998,6 +998,14 @@ async function handleAdminLocked(request, env, path, deps) {
     return j(deps.runnerUsage ? await deps.runnerUsage(env, period, sp.get("tests") === "1") : { error: "not available" });
   }
 
+  // gaAA01 usage review idea 2 (2026-12-15): the usage page reads through the runner; a button wakes one (uses
+  // Actions minutes, so only on a press - opening the page never wakes one).
+  if (path === "/admin/api/wake" && request.method === "POST") {
+    if (!deps.wake) return j({ error: "not available" }, 501);
+    try { await deps.wake(env); } catch (e) { return j({ error: String((e && e.message) || e).slice(0, 160) }, 502); }
+    return j({ ok: true, note: "runner starting: it is usually up in about a minute" });
+  }
+
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
   // registered; never wakes one), extra-token state and the connection list.
   if (path === "/admin/api/status" && request.method === "GET") {
@@ -1138,7 +1146,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 </section>
 <section id="vusage" data-v="usage"${hid("usage")}>
 <h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
-<p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <span id="umsg"></span></p>
+<p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <button id="ujson" disabled title="everything on this page, as loaded">Download all (JSON)</button> <button id="uwake" hidden>Wake runner and load</button> <span id="umsg"></span> <span id="uat" class="muted"></span></p>
 <div id="uout"></div>
 </section>
 <section data-v="connections"${hid("connections")}>
@@ -1248,23 +1256,20 @@ async function cgSet(spec,confirmOff){const {s,d}=await api("/admin/api/codeguar
 $("cgsave").onclick=()=>cgSet($("cgspec").value.split("\\n").map((x)=>x.trim()).filter(Boolean).join(";")||"off");
 $("cgdef").onclick=()=>cgSet(null);
 let udata=null;
-const ubar=(n,max)=>max?"\\u2588".repeat(Math.max(n?1:0,Math.round(30*n/max))):"";
-const utab=(rows,cols,head)=>'<table><thead><tr>'+head.map((h)=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+(rows.length?rows.map((r)=>'<tr>'+cols.map((c)=>'<td>'+esc(r[c]??"")+'</td>').join("")+'</tr>').join(""):'<tr><td colspan="'+cols.length+'" class="muted">nothing yet</td></tr>')+'</tbody></table>';
 const UCOLS=["calls","errors","error_pct","refused","writes","gh","gh_per_call","avg_ms","p50","p95"];
-const UHEAD=["calls","errors","error %","refused","writes","GitHub requests","per call","avg ms","p50","p95"];
 function uQuery(){const v=$("udays").value;if(v!=="custom")return "days="+v;const f=$("ufrom").value,t=$("uto").value;if(!f&&!t)return null;if(f&&t&&f>t)return null;return [f?"from="+f:"",t?"to="+t:""].filter(Boolean).join("&")}
 $("udays").onchange=()=>{const c=$("udays").value==="custom";$("urange").hidden=!c;if(c&&!$("uto").value)$("uto").value=new Date().toISOString().slice(0,10)};
 async function uLoad(){const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":""),undefined,60000);
-if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';return}
+if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
-udata=d;$("ucsv").disabled=false;const t=d.totals;
+udata=d;$("ucsv").disabled=false;$("ujson").disabled=false;$("uat").textContent="loaded at "+new Date().toLocaleTimeString();
 $("umsg").textContent=(d.range?d.range.from+" \\u2192 "+d.range.to+" \\u00b7 ":"")+(d.range&&d.range.clamped?"limited to the last "+d.range.max_days+" days of that period \\u00b7 ":"")+(!d.range&&$("udays").value!=="1"&&$("udays").value!=="7"&&$("udays").value!=="14"?"this runner is older: longer periods and dates work after the next hand-over \\u00b7 ":"")+d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
-const pts=d.series.points,mx=Math.max(0,...pts.map((p)=>p.calls));
-const gs=Object.entries(d.gh_by_source).sort((a,b)=>b[1]-a[1]),gmx=Math.max(0,...gs.map((x)=>x[1]));
-const errs=d.by_tool.filter((r)=>r.errors).sort((a,b)=>b.errors-a.errors).slice(0,10).map((r)=>({...r,kinds:Object.entries(r.error_kinds||{}).map(([k,n])=>k.replace(/_/g," ")+" "+n).join(", ")}));
-const slow=d.by_tool.filter((r)=>r.avg_ms!==null).sort((a,b)=>b.avg_ms-a.avg_ms).slice(0,10);
 $("uout").innerHTML=usageView(d,Object.fromEntries(Object.entries(profs).map(([k,v])=>[k,(v&&v.label)||""])))}
 $("uload").onclick=()=>uLoad().catch((e)=>pageErr(e&&e.message));
+$("uout").addEventListener("click",(ev)=>{const x=ev.target.closest&&ev.target.closest("[data-tip]");const o=$("uvtip");if(!x||!o)return;o.textContent=x.getAttribute("data-tip")});
+$("uwake").onclick=async()=>{$("uwake").disabled=true;$("umsg").textContent="starting the runner\\u2026";const {s,d}=await api("/admin/api/wake",{}).catch((e)=>({s:0,d:{error:(e&&e.message)||"could not reach the admin page"}}));if(s!==200){$("umsg").innerHTML='<span class="err">'+esc(d.error||("error "+s))+'</span>';$("uwake").disabled=false;return}
+const t0=Date.now();const tick=async()=>{$("umsg").textContent="waiting for the runner ("+Math.round((Date.now()-t0)/1000)+" s)\\u2026";const left=180000-(Date.now()-t0);const {s:s2,d:d2}=await api("/admin/api/usage?"+(uQuery()||"days=7"),undefined,Math.max(5000,Math.min(60000,left))).catch(()=>({s:0,d:{}}));if(s2===200&&!d2.error){$("uwake").disabled=false;return uLoad().catch((e)=>pageErr(e&&e.message))}if(Date.now()-t0+15000<175000)setTimeout(tick,15000);else{$("umsg").innerHTML='<span class="err">the runner did not come up within 3 minutes; try Load usage later</span>';$("uwake").disabled=false}};setTimeout(tick,15000)};
+$("ujson").onclick=()=>{if(!udata)return;const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(udata,null,1)],{type:"application/json"}));a.download="github-mcp-usage-"+(udata.range?udata.range.from+"_to_"+udata.range.to:"period")+".json";document.body.appendChild(a);a.click();a.remove()};
 $("ucsv").onclick=()=>{if(!udata)return;const q=(v)=>{const s=String(v??"");return /[",\\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};
 const lines=[["tool",...UCOLS].join(",")].concat(udata.by_tool.map((r)=>["tool",...UCOLS].map((c)=>q(r[c])).join(",")));
 const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines.join("\\n")+"\\n"],{type:"text/csv"}));const ud=udata.days.concat(udata.missing).sort();a.download="github-mcp-usage-"+(udata.range?udata.range.from+"_to_"+udata.range.to:ud[0]+"_to_"+ud[ud.length-1])+".csv";document.body.appendChild(a);a.click();a.remove()};
