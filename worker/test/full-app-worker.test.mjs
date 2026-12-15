@@ -494,7 +494,8 @@ test("round 9: reads that return file contents, diffs or archives are risk 2; a 
   const ruleOf = (n) => rules.slug_overrides.find((o) => new RegExp(o.pattern).test(n));
   for (const n of ["get-a-blob", "get-a-tree", "get-a-commit-object", "get-repository-content", "get-a-repository-readme",
     "download-a-repository-archive-zip", "download-a-repository-archive-tar", "get-a-commit", "compare-two-commits", "get-a-release-asset",
-    "list-pull-requests-files", "get-a-review-comment-for-a-pull-request", "list-review-comments-in-a-repository", "list-review-comments-on-a-pull-request", "list-comments-for-a-pull-request-review"]) {
+    "list-pull-requests-files", "get-a-review-comment-for-a-pull-request", "list-review-comments-in-a-repository", "list-review-comments-on-a-pull-request", "list-comments-for-a-pull-request-review",
+    "download-step-logs-for-a-workflow-run-job", "download-an-artifact", "get-an-environment-variable", "list-environment-variables"]) {
     const c = all.find((x) => x.name === n);
     assert.ok(c, n);
     assert.equal(c.risk, 2, n);
