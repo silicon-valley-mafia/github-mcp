@@ -401,8 +401,14 @@ try {
   r = await post("tools/call", { name: "github_api", arguments: { path: `/repos/${repo[0]}/${repo[1]}/commits`, query: { per_page: 10 }, all_pages: true, max_items: 25, verbosity: "lean" } }, L);
   const gp = textJson(r);
   const gpa = gp && gp._auto_paging;
-  check("github_api: all_pages whole pages + lean", !!(gpa && gpa.pages === 3 && Array.isArray(gp.data) && gp.data.length === 30 && gpa.next_page === 4 && !/https:\/\/api\.github\.com\//.test(JSON.stringify(gp.data))),
-    `pages ${gpa && gpa.pages}, items ${gp && gp.data && gp.data.length}, next ${gpa && gpa.next_page}`);
+  // The reply budget (MCP_OUTPUT_MAX_CHARS, default 100000) may trim the merged list when the commits are big
+  // (long squash-merge messages): _auto_paging still reports all 30 fetched items and _output_trimmed says so.
+  const gpTrimmed = !!(gp && gp._output_trimmed);
+  const gpShown = gp && Array.isArray(gp.data) ? gp.data.length : -1;
+  check("github_api: all_pages whole pages + lean", !!(gpa && gpa.pages === 3 && gpa.items === 30 && gpa.next_page === 4
+      && (gpShown === 30 || (gpTrimmed && gpShown > 0 && gpShown < 30))
+      && !/https:\/\/api\.github\.com\//.test(JSON.stringify(gp.data))),
+    `pages ${gpa && gpa.pages}, fetched ${gpa && gpa.items}, shown ${gpShown}${gpTrimmed ? " (reply budget trimmed)" : ""}, next ${gpa && gpa.next_page}`);
 
   // compact listing dispatchers (Worker 0.5.8, #93): work in every listing mode.
   r = await post("tools/call", { name: "github_tools", arguments: { query: "workflow job logs" } }, L);
