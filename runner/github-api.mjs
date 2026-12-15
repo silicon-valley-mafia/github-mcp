@@ -12,7 +12,7 @@
 // verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
 // in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
 // worked). The reply budget (shaping.mjs) still applies.
-import { parseApiCall } from "../worker/src/profiles.js";
+import { parseApiCall, COPY_GRAPHQL_RE } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
 // TODO 376b: the Worker's API_UNCHECKABLE_PATH_RE (profiles.js): writes that change files they don't name.
@@ -138,6 +138,8 @@ export function guard(call, args, env = process.env) {
   if (call.graphql) {
     // TODO 376b review (baOC02): mutations name their files in variables (createCommitOnBranch) - not checkable
     if (call.write) { const why = uncheckableWriteRefusal("a GraphQL mutation"); if (why) return why; }
+    // copy_needs_workflows (baOC02 PR #409 round 1): cloneTemplateRepository & co. copy a repository in
+    if (call.write && COPY_GRAPHQL_RE.test(String(args.graphql || ""))) { const why = copyWriteRefusal("a GraphQL mutation that copies a repository (cloneTemplateRepository / fork)"); if (why) return why; }
     if (call.write && String(env.API_GRAPHQL_WRITES || "").toLowerCase() !== "on") {
       return "GraphQL mutations are off on this server (variable API_GRAPHQL_WRITES=on turns them on); use a REST path, which is checked against ALLOWED_OWNERS";
     }

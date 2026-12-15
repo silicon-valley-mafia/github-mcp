@@ -51,6 +51,32 @@ test("option on + workflows ON: copies pass; Lock code turns the runner header b
   assert.equal(checkCall({ ...p, workflow_writes: "off" }, "fork_repository", { owner: "me", repo: "app" }).code, "workflow_not_allowed");
 });
 
+test("baOC02 round 1: GraphQL template copies are copies (aliases too); other mutations and queries are not", () => {
+  const p = P({ copy_needs_workflows: true });
+  const m = (q) => ({ graphql: q });
+  for (const q of ["mutation { cloneTemplateRepository(input: {repositoryId: \"R\", name: \"n\", ownerId: \"O\", visibility: PRIVATE}) { repository { id } } }",
+    "mutation M { x: cloneTemplateRepository(input: $i) { clientMutationId } }"]) {
+    assert.equal(isCopyCall("github_api", m(q)), true, q);
+    const v = checkCall(p, "github_api", m(q));
+    assert.equal(v.ok, false);
+    assert.equal(v.code, "workflow_not_allowed");
+    assert.match(v.reason, /GraphQL mutation/);
+  }
+  assert.equal(isCopyCall("github_api", m("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }")), false);
+  assert.equal(checkCall(P({ copy_needs_workflows: true, workflow_writes: "on" }), "github_api", m("mutation { cloneTemplateRepository(input: $i) { clientMutationId } }")).ok, true);
+});
+
+test("baOC02 round 1: presets keep the option; switching it off counts as widening", async () => {
+  const { PRESET_FIELDS, presetFields, applyPreset, wideningChanges } = await import("../src/admin-status.js");
+  assert.ok(PRESET_FIELDS.includes("copy_needs_workflows"));
+  assert.equal(presetFields(P({ copy_needs_workflows: true })).copy_needs_workflows, true);
+  assert.equal(applyPreset({ copy_needs_workflows: false }, { copy_needs_workflows: true }).copy_needs_workflows, true);
+  assert.equal(applyPreset({ copy_needs_workflows: true }, { tier: "read-write" }).copy_needs_workflows, true, "a preset without it keeps the current value");
+  const T = ["read-only", "read-write", "full"];
+  assert.ok(wideningChanges(P({ copy_needs_workflows: true }), P({}), T).some((x) => /copies need workflow writes: on -> off/.test(x)));
+  assert.ok(!wideningChanges(P({}), P({ copy_needs_workflows: true }), T).some((x) => /copies/.test(x)), "switching it on narrows");
+});
+
 test("isCopyCall: GraphQL and reads are never copies", () => {
   assert.equal(isCopyCall("github_api", { graphql: "query { viewer { login } }" }), false);
   assert.equal(isCopyCall("github_api", { method: "GET", path: "/repos/me/app/forks" }), false);

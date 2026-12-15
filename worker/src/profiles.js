@@ -337,9 +337,16 @@ export function parseOnOff(v) {
 // Calls that copy another repository's files in without naming them (copy_needs_workflows).
 const COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "create_repository_using_template"]);
 export const COPY_API_RE = /^\/repos\/[^/]+\/[^/]+\/(merge-upstream|forks|generate)\/?$/i;
+// GraphQL mutations that copy a repository in (baOC02 PR #409 round 1): field names are plain tokens in the query
+// text (aliases keep them: "x: cloneTemplateRepository"), so a word match finds them.
+export const COPY_GRAPHQL_RE = /\b(cloneTemplateRepository|forkRepository|mergeUpstream|syncFork)\b/;
 export function isCopyCall(tool, args = {}, api = null, ghc = null) {
   if (COPY_TOOLS.has(tool)) return true;
-  if (tool === "github_api") { const c = api || parseApiCall(args); return !c.error && c.write && !c.graphql && COPY_API_RE.test(c.path); }
+  if (tool === "github_api") {
+    const c = api || parseApiCall(args);
+    if (c.error || !c.write) return false;
+    return c.graphql ? COPY_GRAPHQL_RE.test(String(args.graphql || "")) : COPY_API_RE.test(c.path);
+  }
   if (tool === "gh_run") { const g = ghc || parseGhCall(args); return !g.error && g.group === "repo" && g.sub === "sync"; }
   return false;
 }
@@ -768,7 +775,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
     // 2026-12-15 option copy_needs_workflows (default off): forks / template copies / fork syncs need workflow writes ON
     if (p.copy_needs_workflows && p.workflow_writes !== "on" && isCopyCall(tool, args, api, ghc)) {
-      return no("workflow_not_allowed", `${tool === "github_api" ? `github_api ${api.method} ${api.path}` : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
+      return no("workflow_not_allowed", `${tool === "github_api" ? (api.graphql ? "a GraphQL mutation (template copy / fork)" : `github_api ${api.method} ${api.path}`) : tool === "gh_run" ? "gh repo sync" : tool} copies another repository's files in (workflow files included) without naming them, and this connection has "copies need workflow writes" on; it needs workflow writes ON (admin page → connection → workflows), or switch that option off. Nothing was changed.`);
     }
     const apiPath = api ? apiContentsPath(args) : null;
     const named = tool === "download_folder" ? pathsOf({ path: args.save_to && args.save_to.path })

@@ -38,6 +38,18 @@ test("github_api: POST forks / generate / merge-upstream refused with the header
   });
 });
 
+test("baOC02 round 1: a GraphQL cloneTemplateRepository mutation is refused with the header", () => {
+  const env = { ALLOWED_OWNERS: "me", API_GRAPHQL_WRITES: "on" };
+  const gq = (graphql) => guard(parseApiCall({ graphql }), { graphql }, env);
+  on(() => {
+    assert.match(String(gq("mutation { cloneTemplateRepository(input: {repositoryId: \"R\", name: \"n\", ownerId: \"O\", visibility: PRIVATE}) { repository { id } } }")), /copies a repository.*refused/);
+    assert.match(String(gq("mutation { x: cloneTemplateRepository(input: $i) { clientMutationId } }")), /refused/);
+    assert.equal(gq("mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"), null);
+    assert.equal(gq("query { viewer { login } }"), null);
+  });
+  off(() => assert.equal(gq("mutation { cloneTemplateRepository(input: $i) { clientMutationId } }"), null, "no header: unchanged"));
+});
+
 test("official fork_repository / create_repository_from_template refused before any GitHub call", async () => {
   const calls = [];
   const gh = async (m, u) => { calls.push(`${m} ${u}`); return { status: 404, data: {} }; };
