@@ -15,47 +15,64 @@ export function usageView(d, names) {
     const via = { mcp: " via official server", git: " via git", gh: " via gh" };
     const m = /^(.*)\/(mcp|git|gh)$/.exec(base);
     if (m) return srcName(m[1]) + via[m[2]] + (rest ? " " + rest : "");
-    const nm = base === "primary" ? "your token (main)" : base === "app" ? "reserve app" : base === "unknown" || !base ? "unknown" : base.startsWith("extra:") ? "extra token " + base.slice(6) : base;
+    const nm = base === "primary" ? "your token (main)" : base === "app" ? "reserve app" : base === "none" ? "no GitHub request" : base === "unknown" || !base ? "unknown (old log lines)" : base.startsWith("extra:") ? "extra token " + base.slice(6) : base;
     return rest ? nm + " " + rest : nm;
   };
-  const connName = (c) => (names[c] ? names[c] + " (" + c + ")" : String(c).startsWith("test:") ? "self-test " + String(c).slice(5) : c);
+  const connName = (c) => (names[c] ? names[c] + " (" + c + ")" : c === "admin" ? "admin page (you)" : String(c).startsWith("test:") ? "self-test " + String(c).slice(5) : c);
+  // 2026-12-15 (gaAA01 usage review B2): the runner sends bucket labels ("<=500 ms", ">30000 ms"); say them in words.
+  const spd = (l, upTo) => {
+    if (l === null || l === undefined || l === "") return "-";
+    const m = /^(<=|>)\s*([\d.]+)\s*(ms|s)$/.exec(String(l).trim());
+    if (!m) return String(l);
+    const sec = m[3] === "ms" ? Number(m[2]) / 1000 : Number(m[2]);
+    const v = sec < 1 ? sec + " s" : sec < 60 ? Math.round(sec * 10) / 10 + " s" : Math.round(sec / 6) / 10 + " min";
+    return m[1] === ">" ? "more than " + v : (upTo ? "up to " : "under ") + v;
+  };
+  // gaAA01 B8: "2026-12-08T10" -> "2026-12-08 10:00 UTC"
+  const hourText = (at) => { const s = String(at || ""); return /^\d{4}-\d\d-\d\dT\d\d$/.test(s) ? s.replace("T", " ") + ":00 UTC" : s + " UTC"; };
+  const today = new Date().toISOString().slice(0, 10);
+  // [short name, what it means, what to do] (gaAA01 usage review idea 1: a next step for each problem)
   const KIND = {
-    not_found: ["not found", "the file, branch or repository did not exist - often normal (looking before creating)"],
-    bad_args: ["wrong arguments", "the caller (an AI agent) sent arguments the tool refused"],
-    refused: ["refused by a rule", "a connection setting, repository rule or safety guard said no"],
-    stale_head: ["branch moved", "someone else pushed in between; the write was not applied"],
+    not_found: ["not found", "the file, branch or repository did not exist - often normal (looking before creating)", "nothing, unless one tool shows many: then check the repository or branch names the agent uses"],
+    bad_args: ["wrong arguments", "the caller (an AI agent) sent arguments the tool refused", "the reply told the agent what was wrong; if one agent keeps doing it, give it clearer instructions"],
+    refused: ["refused while running", "a repository rule or safety guard on the runner said no", "check the connection's settings (repos, branches, protected paths, workflows) if the call should have worked"],
+    stale_head: ["branch moved", "someone else pushed in between; the write was not applied", "usually retried by the agent; many of these = two agents writing the same branch"],
     // Every kind runner/audit.mjs ERR_KINDS can write (2026-12-09: "rate_limit" was listed as "rate_limited" and seven
     // kinds had no words at all; worker/test/usage-view.test.mjs now checks the two lists match).
-    rate_limit: ["out of GitHub calls", "the token had no calls left this hour (or GitHub's short-term limit)"],
-    rate_limited: ["out of GitHub calls", "the token had no calls left this hour"],
-    no_access: ["no access", "the token or plan may not do this (GitHub 403, feature not on this plan)"],
-    no_match: ["edit text not found", "an edit's old text / anchor was not in the file (often the file changed)"],
-    ambiguous: ["edit text found twice", "an edit's old text matched more than once; the caller must say which"],
-    too_large: ["too large", "the file, folder or repository was over a size limit"],
-    conflict: ["conflict", "it already existed, or GitHub refused the change as conflicting"],
-    not_ready: ["not ready yet", "GitHub has not published it yet (a run or job still in progress); retry later"],
-    gone_session: ["session ended", "a git session or upload was on a runner that has since been replaced"],
-    timeout: ["took too long", "the call was stopped before it finished"],
-    upstream: ["GitHub trouble", "GitHub answered 5xx or the connection broke"],
-    other: ["other", "anything else - look at the audit log"],
-    unknown: ["not recorded", "errors from before error kinds were recorded"],
+    rate_limit: ["out of GitHub calls", "the token had no calls left this hour (or GitHub's short-term limit)", "wait for the hour to end, or add an extra token / GitHub App (admin page -> Tokens & routing)"],
+    rate_limited: ["out of GitHub calls", "the token had no calls left this hour", "wait for the hour to end, or add an extra token / GitHub App (admin page -> Tokens & routing)"],
+    no_access: ["no access", "the token or plan may not do this (GitHub 403, feature not on this plan)", "check the token's permissions or which token the connection uses"],
+    no_match: ["edit text not found", "an edit's old text / anchor was not in the file (often the file changed)", "the agent should read the file again before editing"],
+    ambiguous: ["edit text found twice", "an edit's old text matched more than once; the caller must say which", "the agent should give a longer piece of text or say which one (nth)"],
+    too_large: ["too large", "the file, folder or repository was over a size limit", "use the big-file tools (read_file_any_size, upload_chunk) or split the file"],
+    conflict: ["conflict", "it already existed, or GitHub refused the change as conflicting", "check whether the thing already exists; a merge conflict needs a person"],
+    not_ready: ["not ready yet", "GitHub has not published it yet (a run or job still in progress); retry later", "nothing - try again a little later"],
+    gone_session: ["session ended", "a git session or upload was on a runner that has since been replaced", "start the git session / upload again"],
+    timeout: ["took too long", "the call was stopped before it finished", "if it keeps happening for one tool, ask for smaller pieces (paging, fewer files)"],
+    upstream: ["GitHub trouble", "GitHub answered 5xx or the connection broke", "nothing - check githubstatus.com if it lasts"],
+    other: ["other", "anything else - look at the audit log", "open the audit log for the exact message"],
+    unknown: ["not recorded", "errors from before error kinds were recorded", "nothing"],
   };
   const t = d.totals || {};
   const errPct = pct(t.errors || 0, t.calls || 0);
-  const tone = errPct >= 15 ? "bad" : errPct >= 5 ? "mid" : "good";
   const unit = (d.series && d.series.unit) || "day";
   const rg = d.range;
   const period = rg
-    ? (rg.from === rg.to ? (rg.to === new Date().toISOString().slice(0, 10) ? "today" : "on " + rg.from) : "from " + rg.from + " to " + rg.to)
+    ? (rg.from === rg.to ? (rg.to === today ? "today" : "on " + rg.from) : "from " + rg.from + " to " + rg.to)
     : unit === "hour" ? "today" : "in the last " + ((d.days || []).length + (d.missing || []).length) + " days";
 
-  // ---- error kinds over all tools ----
+  // ---- error kinds over all tools (gaAA01 B8: rate_limited and rate_limit are one row) ----
   const kinds = {};
-  for (const r of d.by_tool || []) for (const [k, n] of Object.entries(r.error_kinds || {})) {
+  for (const r of d.by_tool || []) for (const [k0, n] of Object.entries(r.error_kinds || {})) {
+    const k = k0 === "rate_limited" ? "rate_limit" : k0;
     const e = (kinds[k] ||= { n: 0, tools: {} }); e.n += n; e.tools[r.tool] = (e.tools[r.tool] || 0) + n;
   }
   const kindRows = Object.entries(kinds).sort((a, b) => b[1].n - a[1].n);
   const worstKind = kindRows[0];
+  // gaAA01 B8: "not found" is usually harmless, so the colour follows the other failures only
+  const serious = Math.max(0, (t.errors || 0) - ((kinds.not_found && kinds.not_found.n) || 0));
+  const seriousPct = pct(serious, t.calls || 0);
+  const tone = seriousPct >= 15 ? "bad" : seriousPct >= 5 ? "mid" : "good";
 
   // ---- quota ----
   const rate = Object.entries(d.rate_low || {}).map(([s, v]) => ({ s, min: v.min, limit: v.limit, at: v.at, p: v.limit ? Math.round((100 * v.min) / v.limit) : null })).sort((a, b) => (a.p ?? 101) - (b.p ?? 101));
@@ -65,12 +82,20 @@ export function usageView(d, names) {
   const said = [];
   if (!t.calls) said.push("No tool calls " + period + ".");
   else {
-    said.push(num(t.calls) + " tool calls " + period + "; " + (t.errors ? errPct + "% of them failed" : "none failed") + ".");
-    if (worstKind) said.push("Most failures were \u201c" + (KIND[worstKind[0]] || [worstKind[0]])[0] + "\u201d (" + num(worstKind[1].n) + ")" + (worstKind[0] === "not_found" ? " - usually harmless." : "."));
-    said.push("Half of all calls finished within " + (t.p50 || "-") + "; the slowest 5% took " + (t.p95 || "-") + " or more.");
+    said.push(num(t.calls) + " tool calls " + period + "; " + (t.errors ? errPct + "% of them failed" + (serious !== t.errors ? " (" + seriousPct + "% without \u201cnot found\u201d)" : "") : "none failed") + ".");
+    if (worstKind) {
+      const w = KIND[worstKind[0]] || [worstKind[0].replace(/_/g, " "), "", ""];
+      said.push("Most failures were \u201c" + w[0] + "\u201d (" + num(worstKind[1].n) + ")" + (worstKind[0] === "not_found" ? " - usually harmless." : "." + (w[2] ? " What to do: " + w[2] + "." : "")));
+    }
+    said.push("Half of all calls finished in " + spd(t.p50) + "; 95% in " + spd(t.p95) + ".");
   }
-  if (tight) said.push("Watch out: " + srcName(tight.s) + " got down to " + tight.p + "% of its hourly GitHub calls (" + tight.at + " UTC).");
+  if (tight) said.push("Watch out: " + srcName(tight.s) + " got down to " + tight.p + "% of its hourly GitHub calls (" + hourText(tight.at) + ").");
   else if (rate.length) said.push("No token came close to running out of GitHub calls.");
+
+  // GitHub requests: tool calls (totals.gh) vs everything that used the quota (gh_by_source: background + test calls)
+  const gs = Object.entries(d.gh_by_source || {}).sort((a, b) => b[1] - a[1]);
+  const gtot = gs.reduce((a, x) => a + x[1], 0);
+  const ghExtra = Math.max(0, gtot - (t.gh || 0));
 
   // ---- cards ----
   const card = (label, value, sub, cls) => '<div class="uv-card ' + (cls || "") + '"><div class="uv-l">' + esc(label) + '</div><div class="uv-v">' + value + '</div><div class="uv-s">' + sub + "</div></div>";
