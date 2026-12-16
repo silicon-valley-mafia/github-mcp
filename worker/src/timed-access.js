@@ -87,8 +87,50 @@ function receiptProblem(rid, e) {
   if (!Object.keys(r).every((k) => SAFE_RECEIPT_KEYS.includes(k))) return "receipt field";
   if (typeof r.ok !== "boolean" || !ACTIONS.includes(r.action) || r.request_id !== rid || r.at !== e.at) return "receipt identity";
   if (!Object.values(r).every((v) => jsonSafe(v))) return "receipt value";
+  // R5 round E: every key has a typed domain, and each action/outcome has its own required + allowed keys
+  for (const [k, v] of Object.entries(r)) if (!own(RECEIPT_TYPES, k) || !RECEIPT_TYPES[k](v)) return "receipt type";
+  const has = (k) => own(r, k);
+  if (r.ok === false) {
+    if (!has("code") || !has("error")) return "receipt outcome";
+    return null; // refusal extras vary, but every one is typed above
+  }
+  if (has("code") || has("error")) return "receipt outcome";
+  const spec = RECEIPT_OK[r.action];
+  if (!spec) return "receipt outcome";
+  const req = typeof spec.req === "function" ? spec.req(r) : spec.req;
+  if (!req.every(has)) return "receipt outcome";
+  if (!Object.keys(r).every((k) => RECEIPT_COMMON.includes(k) || spec.allow.includes(k) || req.includes(k))) return "receipt outcome";
   return null;
 }
+const isGid = (v) => typeof v === "string" && GRANT_ID_RE.test(v);
+const isBool = (v) => typeof v === "boolean";
+const RECEIPT_TYPES = {
+  ok: isBool, action: (v) => ACTIONS.includes(v), request_id: validRid, at: (v) => isIso(v),
+  code: (v) => typeof v === "string" && /^[a-z_]{1,40}$/.test(v), error: (v) => typeof v === "string" && v.length <= 300,
+  field: (v) => typeof v === "string" && /^[a-z_.]{1,60}$/.test(v), problem: (v) => typeof v === "string" && /^[a-z_ ]{0,60}$/.test(v),
+  grant_id: isGid, ended_grant: isGid, kept_grant: isGid,
+  grant_rev: (v) => isVer(v, 1), policy_rev: (v) => isVer(v, 1), row_rev: (v) => isVer(v, 1), generation: (v) => isVer(v, 1),
+  stop_epoch: (v) => isVer(v, 0), remaining: (v) => isVer(v, 0),
+  start_at: (v) => isIso(v), end_at: (v) => isIso(v), effective_end_at: (v) => isIso(v), old_end_at: (v) => isIso(v), ended_at: (v) => isIso(v), recorded_at: (v) => isIso(v),
+  changed: isBool, capped: isBool, stop_active: isBool, feature_enabled: isBool, stored: isBool, noop: isBool, permission: isBool, replay: isBool,
+  reason: (v) => TERMINAL_REASONS.includes(v),
+  changed_fields: (v) => Array.isArray(v) && new Set(v).size === v.length && v.every((x) => CLASSIC_OWNED.includes(x)),
+  ended: (v) => Array.isArray(v) && v.every(isGid), settled: (v) => Array.isArray(v) && v.every(isGid),
+};
+const RECEIPT_COMMON = ["ok", "action", "request_id", "at"];
+const GATE = ["stop_epoch", "stop_active", "feature_enabled"];
+const RECEIPT_OK = {
+  start: { req: ["grant_id", "grant_rev", "start_at", "end_at", "effective_end_at"], allow: [] },
+  extend: { req: ["changed", "capped", "grant_id", "grant_rev", "end_at", "effective_end_at"], allow: ["old_end_at"] },
+  end: { req: ["grant_id", "reason", "ended_at"], allow: [] },
+  expire: { req: ["grant_id", "reason", "ended_at", "recorded_at"], allow: ["replay"] },
+  reconcile: { req: ["settled", "remaining", "changed"], allow: [] },
+  permanent_edit: { req: (r) => (r.noop === true ? ["noop", "permission", "stored", "policy_rev", "row_rev"] : ["permission", "changed_fields", "stored", "policy_rev", "row_rev"]), allow: ["noop", "ended_grant", "kept_grant"] },
+  reset: { req: ["generation"], allow: ["ended_grant"] },
+  delete: { req: [], allow: ["ended_grant"] }, revoke: { req: [], allow: ["ended_grant"] },
+  stop: { req: [...GATE, "ended", "remaining"], allow: [] }, disable_feature: { req: [...GATE, "ended", "remaining"], allow: [] },
+  resume: { req: GATE, allow: [] }, enable_feature: { req: GATE, allow: [] },
+};
 const REPO_RE = /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/;
 const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const FP_RE = /^[0-9a-f]{32}$/;
@@ -370,12 +412,12 @@ const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => (SET_LIKE.includes(k
 // Every supplied owned value is validated with classic's parsers BEFORE normalizing; refused = nothing changes.
 const NESTED_OWNED = { full_app: FULL_APP_OWNED };
 const ownedProblem = (k, v) => (own(OWNED_VALIDATORS, k) && !OWNED_VALIDATORS[k](v) ? k : null);
-const safeField = (k) => String(k).replace(/[^A-Za-z0-9_.]/g, "").slice(0, 60);
 function mergeEdit(row, edit, defTier) {
   if (!isObj(edit)) return { error: "bad_edit" };
   if (edit.kind === "replace") {
     if (edit.provenance !== "server_merge" || !isObj(edit.raw)) return { error: "untrusted_replace" };
     for (const k of CLASSIC_OWNED) if (own(edit.raw, k)) { const bad = ownedProblem(k, edit.raw[k]); if (bad) return { error: "invalid_field", field: bad }; }
+    if (tokenAccessProblem(edit.raw)) return { error: "invalid_field", field: "token_choice" }; // R4: same cross-field check as classic
     return { raw: clone(edit.raw), profile: normalizeProfile(edit.raw, defTier), stored: true, replace: true };
   }
   if (edit.kind !== "owned") return { error: "bad_edit" };
@@ -399,17 +441,23 @@ function mergeEdit(row, edit, defTier) {
   if (keys.includes("full_app") && isObj(raw.full_app) && isObj(oldRaw.full_app)) {
     for (const [k, v] of Object.entries(oldRaw.full_app)) if (!FULL_APP_OWNED.includes(k)) raw.full_app[k] = clone(v);
   }
-  // partial nested paths: only the named owned member changes; owned siblings come from the current policy,
-  // opaque members of the stored object are kept
+  // partial nested paths (R4 round E): group by parent; each parent starts ONCE from the current policy (owned
+  // members) + the stored object (opaque members), ALL requested members are applied, and the completed candidate is
+  // validated once - so key order never changes the result and one invalid member rejects the whole edit.
+  // An unrecognised path is reported with the fixed indicator "paths" (never echoes client text).
+  const groups = {};
   for (const path of Object.keys(edit.paths || {})) {
     const m = /^([a-z_]+)\.([a-z_]+)$/.exec(path);
-    if (!m || !own(NESTED_OWNED, m[1]) || !NESTED_OWNED[m[1]].includes(m[2]) || own(fields, m[1])) return { error: "not_owned", field: safeField(path) };
-    const top = m[1], cur = next[top];
+    if (!m || !own(NESTED_OWNED, m[1]) || !NESTED_OWNED[m[1]].includes(m[2]) || own(fields, m[1])) return { error: "not_owned", field: "paths" };
+    (groups[m[1]] ||= {})[m[2]] = edit.paths[path];
+  }
+  for (const top of Object.keys(groups).sort()) {
+    const cur = next[top];
     const obj = isObj(raw[top]) ? clone(raw[top]) : {};
     if (isObj(cur)) for (const k of NESTED_OWNED[top]) { if (own(cur, k)) obj[k] = clone(cur[k]); else delete obj[k]; }
     else { obj.allow = []; obj.deny = []; delete obj.tokens; } // was off: start from an empty policy
-    obj[m[2]] = clone(edit.paths[path]);
-    if (ownedProblem(top, obj)) return { error: "invalid_field", field: path };
+    for (const k of NESTED_OWNED[top]) if (own(groups[top], k)) obj[k] = clone(groups[top][k]);
+    if (ownedProblem(top, obj)) return { error: "invalid_field", field: top };
     raw[top] = obj;
     if (!keys.includes(top)) keys.push(top);
   }
@@ -458,6 +506,8 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     const r = state.receipts[rid];
     if (r.fp !== fp) return { state, receipt: refuse("request_id_reused", "this request_id was already used for a different request"), events };
     if (r.tombstone) return { state, receipt: refuse("request_expired", "this request is older than the retry window; it was not executed again"), events };
+    // R5 round E: the recorded operation must be the retried command's; a receipt for another action is never replayed
+    if (r.receipt.action !== type) return { state, receipt: refuse("receipt_mismatch", "the recorded result belongs to a different operation; nothing was executed"), events };
     return { state, receipt: clone(r.receipt), events };
   }
   const actor = action.actor_ref === undefined ? (unkeyed ? "system/cron" : "admin") : action.actor_ref;
@@ -621,12 +671,15 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       //                           current default tier
       if (own(action, "profile") || own(action, "keep_label")) return done(refuse("bad_reset", "reset takes no profile or label; it returns the connection to the default"));
       const dir = action.directory;
-      if (dir !== undefined && (!isObj(dir) || dir.source !== "oauth_directory" || dir.connection_id !== action.id || dir.generation !== row.generation || typeof dir.live !== "boolean"))
+      if (dir !== undefined && (!isObj(dir) || dir.source !== "oauth_directory" || dir.connection_id !== action.id || dir.generation !== row.generation || typeof dir.live !== "boolean"
+        || (dir.name !== undefined && dir.name !== null && typeof dir.name !== "string")))
         return done(refuse("bad_reset", "directory must be the trusted OAuth directory decision for this connection and generation"));
       let ended = null;
       if (active) { endGrant(active, "reset"); ended = active.grant_id; }
       const before = { generation: row.generation, row_rev: row.row_rev, policy_rev: row.policy_rev };
-      const label = (row.profile.label || "OAuth: sign-in").slice(0, 120);
+      // R1 round E = classic oauth.js resetRow: a non-empty label is kept VERBATIM (no length cut); a blank one gets the
+      // generated fallback from the trusted directory's client name ("OAuth: <name>" | "OAuth: sign-in"), cut to 120.
+      const label = row.profile.label ? row.profile.label : `OAuth: ${(dir && dir.name) || "sign-in"}`.slice(0, 120);
       const raw = dir && dir.live ? { tier: defTier, label } : null;
       Object.assign(row, { generation: row.generation + 1, policy_rev: row.policy_rev + 1, row_rev: row.row_rev + 1, stored: !!raw, raw_base: raw, profile: normalizeProfile(raw || {}, defTier) });
       rowEvent("row-reset", action.id, row, before, { new_generation: row.generation });
@@ -667,7 +720,9 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       // epoch the Stop / switch-off produced (it stays the same while that interval is closed). A command prepared for
       // an earlier interval (another tab resumed and someone stopped again) is stale: no change, no events.
       // Conservative: any other fence change during the interval (e.g. feature-off while stopped) also makes it stale.
-      if (!isVer(action.expected_epoch, 1) || action.expected_epoch !== state.stop_epoch) return done(refuse("stale_stop", "the stop / switch state changed since this was reviewed; reload and confirm again", { stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled }));
+      // R2 round E: the first Enable of a fresh model (emptyState, epoch 0) reviews epoch 0; a Resume always follows a
+      // Stop, so its interval epoch is >= 1. Missing / mismatched / stale stay refused.
+      if (!isVer(action.expected_epoch, isResume ? 1 : 0) || action.expected_epoch !== state.stop_epoch) return done(refuse("stale_stop", "the stop / switch state changed since this was reviewed; reload and confirm again", { stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled }));
       if (isResume && state.stop_active !== true) return done(refuse("not_stopped", "no emergency stop is active"));
       if (!isResume && state.feature_enabled === true) return done(refuse("already_enabled", "timed access is already switched on"));
       if (isResume) state.stop_active = false; else state.feature_enabled = true;

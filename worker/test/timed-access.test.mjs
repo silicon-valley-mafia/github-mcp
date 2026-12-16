@@ -911,8 +911,8 @@ test("R4: owned inputs validated BEFORE normalization like classic; a refused va
     [partial({ extra_tokens: ["BAD NAME!"] }), "invalid_field", "extra_tokens"], [partial({ token_choice: "nope" }), "invalid_field", "token_choice"],
     [partial({ token_access: ["main", "none"] }), "invalid_field", "token_access"], [partial({ full_app: { max_risk: 9 } }), "invalid_field", "full_app"],
     [partial({ token_access: ["reserve"], token_choice: "user" }), "invalid_field", "token_choice"],
-    [paths({ "full_app.max_risk": 9 }), "invalid_field", "full_app.max_risk"], [paths({ "full_app.allow": ["BAD PATTERN"] }), "invalid_field", "full_app.allow"],
-    [paths({ "full_app.note": "x" }), "not_owned", "full_app.note"], [paths({ "tier.x": 1 }), "not_owned", "tier.x"], [paths({ __proto__x: 1 }), "not_owned", undefined],
+    [paths({ "full_app.max_risk": 9 }), "invalid_field", "full_app"], [paths({ "full_app.allow": ["BAD PATTERN"] }), "invalid_field", "full_app"],
+    [paths({ "full_app.note": "x" }), "not_owned", "paths"], [paths({ "tier.x": 1 }), "not_owned", "paths"], [paths({ __proto__x: 1 }), "not_owned", "paths"],
     [form({ ...RISKY, expires_at: "garbage" }), "invalid_field", "expires_at"],
     [{ type: "permanent_edit", request_id: "r-rep", id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw: { ...RISKY, expires_at: "garbage" } } }, "invalid_field", "expires_at"],
   ];
@@ -1045,6 +1045,142 @@ test("R6: load derives the cutoff for older records and refuses a stored cutoff 
   const ex = run(a.state, [[extOf(a.receipts[0], { add_minutes: 30 }), T0 + MIN]]);
   assert.equal(ex.state.grants[a.receipts[0].grant_id].effective_end_at, new Date(T0 + 90 * MIN).toISOString());
   assert.equal(ex.receipts[0].effective_end_at, new Date(T0 + 90 * MIN).toISOString());
+});
+
+// ---------- round E (gaOA01 re-review 6b81f22d: R1, R2, R4, R5) ----------
+test("R2e: the first Enable of a fresh emptyState (epoch 0) is accepted with expected_epoch 0; missing / mismatched refused; replay exact", () => {
+  const fresh = emptyState();
+  assert.equal(fresh.stop_epoch, 0);
+  assert.equal(fresh.feature_enabled, false);
+  for (const ee of [undefined, 1, -1, "0", 0.5, null]) {
+    const r = run(fresh, [[{ type: "enable_feature", request_id: "en-bad", expected_epoch: ee }, T0]]);
+    assert.equal(r.receipts[0].code, "stale_stop", String(ee));
+    assert.equal(r.state.feature_enabled, false);
+    assert.equal(r.events.length, 0);
+  }
+  const en = { type: "enable_feature", request_id: "en-1", expected_epoch: 0 };
+  const a = run(fresh, [[en, T0]]);
+  assert.equal(a.receipts[0].ok, true, JSON.stringify(a.receipts[0]));
+  assert.equal(a.state.feature_enabled, true);
+  assert.equal(a.state.stop_epoch, 1);
+  assert.equal(a.events.length, 1);
+  const again = run(JSON.parse(JSON.stringify(a.state)), [[en, T0 + MIN]]);
+  assert.deepEqual(again.receipts[0], a.receipts[0]);
+  assert.equal(again.events.length, 0);
+  assert.equal(again.state.stop_epoch, 1);
+  // a delayed first-Enable after a later Disable (epoch 2) is stale; Resume at epoch 0 is never accepted
+  const off = run(a.state, [[{ type: "disable_feature", request_id: "off-1" }, T0 + MIN], [{ ...en, request_id: "en-2" }, T0 + 2 * MIN]]);
+  assert.equal(off.receipts[1].code, "stale_stop");
+  assert.equal(off.state.feature_enabled, false);
+  assert.equal(run(world(), [[{ type: "resume", request_id: "rs", expected_epoch: 0 }, T0]]).receipts[0].code, "stale_stop");
+});
+
+test("R4e: all paths of one edit compose against ONE candidate (both key orders identical, both applied); one bad member rejects all", () => {
+  const s0 = riskyWorld();
+  const p1 = { "full_app.max_risk": 2, "full_app.allow": ["perm:pulls"] };
+  const p2 = { "full_app.allow": ["perm:pulls"], "full_app.max_risk": 2 };
+  const a = run(s0, [[paths(p1), T0]]), b = run(s0, [[paths(p2), T0]]);
+  for (const r of [a, b]) {
+    assert.equal(r.receipts[0].ok, true, JSON.stringify(r.receipts[0]));
+    assert.deepEqual(r.state.rows[ID].raw_base.full_app, { max_risk: 2, allow: ["perm:pulls"], deny: ["delete-*"], note: "opaque" });
+  }
+  assert.deepEqual(a.state.rows, b.state.rows, "key order never changes the stored policy");
+  assert.equal(fingerprint(paths(p1)), fingerprint(paths(p2)), "same canonical request");
+  const all = run(s0, [[paths({ "full_app.max_risk": 1, "full_app.allow": [], "full_app.deny": ["perm:admin"], "full_app.tokens": true }), T0]]);
+  assert.equal(all.receipts[0].ok, true, JSON.stringify(all.receipts[0]));
+  assert.deepEqual(all.state.rows[ID].profile.full_app, { max_risk: 1, allow: [], deny: ["perm:admin"], tokens: true });
+  for (const bad of [{ "full_app.max_risk": 2, "full_app.allow": ["BAD PATTERN"] }, { "full_app.allow": ["perm:pulls"], "full_app.max_risk": 0 }]) {
+    const r = run(s0, [[paths(bad), T0]]);
+    assert.equal(r.receipts[0].code, "invalid_field");
+    assert.equal(core(r.state), core(s0), "nothing applied");
+  }
+});
+
+test("R4e: trusted whole-row replacement runs the same token-pin consistency check as classic; no echo of unknown path text", () => {
+  const s0 = world();
+  const rep = (raw, rid = "r-rep") => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw } });
+  for (const [ta, tc] of [[["reserve"], "user"], [["main"], "reserve"]]) {
+    const r = run(s0, [[rep({ ...RISKY, token_access: ta, token_choice: tc }), T0]]);
+    assert.equal(r.receipts[0].code, "invalid_field");
+    assert.equal(r.receipts[0].field, "token_choice");
+    assert.equal(core(r.state), core(s0));
+    assert.equal(r.events.length, 0);
+  }
+  assert.equal(run(s0, [[rep({ ...RISKY, token_access: ["main"], token_choice: "user" }), T0]]).receipts[0].ok, true);
+  const odd = run(s0, [[paths({ "full_app.secret_x": 1 }), T0]]);
+  assert.equal(odd.receipts[0].field, "paths");
+  assert.doesNotMatch(JSON.stringify(odd), /secret_x/);
+});
+
+test("R5e: receipts typed per action/outcome on load (wrong shallow types, missing required, foreign keys); replay must match the command", () => {
+  // every cached receipt kind the reducer produces survives a JSON round trip
+  const s = world();
+  const seq = run(s, [
+    [start(), T0], [extOf({ grant_id: `tg_${ID}_1_1` }, { request_id: "x-ext", add_minutes: 5 }), T0 + 1],
+    [partial({ label: "Ana 3" }, "x-lab"), T0 + 2], [partial({ tier: "full" }, "x-perm"), T0 + 3],
+    [{ type: "stop", request_id: "x-stop" }, T0 + 4], [{ type: "resume", request_id: "x-res", expected_epoch: 1 }, T0 + 5],
+    [{ type: "reset", request_id: "x-reset", id: ID, generation: 1 }, T0 + 6], [{ type: "delete", request_id: "x-del", id: ID2, generation: 1 }, T0 + 7],
+    [start({ request_id: "x-bad", id: ID, generation: 2, base_rev: 99 }), T0 + 8],
+    [{ type: "disable_feature", request_id: "x-off" }, T0 + 9], [{ type: "enable_feature", request_id: "x-on", expected_epoch: 3 }, T0 + 10],
+  ]);
+  for (const r of seq.receipts) assert.ok(r.request_id, JSON.stringify(r));
+  assert.equal(seq.receipts[8].ok, false);
+  const persisted = JSON.parse(JSON.stringify(seq.state));
+  const l = loadState(persisted);
+  assert.equal(l.ok, true, l.problem);
+  const ed = seq.state.receipts["x-perm"].receipt;
+  assert.equal(typeof ed.row_rev, "number");
+  const damage = [
+    ["row_rev as string", (r) => { r["x-perm"].receipt.row_rev = String(ed.row_rev); }],
+    ["changed_fields as object", (r) => { r["x-perm"].receipt.changed_fields = { tier: true }; }],
+    ["changed_fields unknown name", (r) => { r["x-perm"].receipt.changed_fields = ["bogus"]; }],
+    ["edit receipt relabelled reset", (r) => { r["x-perm"].receipt.action = "reset"; }],
+    ["start missing grant_id", (r) => { delete r["r-start"].receipt.grant_id; }],
+    ["grant_id not an id", (r) => { r["r-start"].receipt.grant_id = "hello"; }],
+    ["grant_rev zero", (r) => { r["r-start"].receipt.grant_rev = 0; }],
+    ["start with foreign key", (r) => { r["r-start"].receipt.policy_rev = 1; }],
+    ["ok receipt with code", (r) => { r["r-start"].receipt.code = "x"; }],
+    ["refusal without error", (r) => { delete r["x-bad"].receipt.error; }],
+    ["reason outside the list", (r) => { r["x-stop"].receipt.ended = ["nope"]; }],
+    ["stop_active as string", (r) => { r["x-res"].receipt.stop_active = "false"; }],
+    ["code free text", (r) => { r["x-bad"].receipt.code = "Hello World"; }],
+  ];
+  for (const [name, f] of damage) {
+    const st = JSON.parse(JSON.stringify(seq.state)); f(st.receipts);
+    assert.equal(loadState(st).ok, false, name);
+    const r = applyTimed(st, { type: "stop", request_id: "zz" }, { now: T0 + 20 });
+    assert.equal(r.receipt.code, "corrupt_state", name);
+    assert.deepEqual(r.state, st, name + ": unchanged");
+  }
+  // replay cross-check (defence in depth past load): a receipt recorded for another action is never returned
+  // a well-formed RESET receipt stored under the edit's request id + fingerprint passes the per-action schema...
+  const forged = JSON.parse(JSON.stringify(seq.state));
+  const e = forged.receipts["x-lab"];
+  e.receipt = { ok: true, action: "reset", request_id: "x-lab", at: e.at, generation: 2 };
+  assert.equal(loadState(forged).ok, true);
+  // ...but the retried edit is refused instead of reporting a reset, and nothing is executed
+  const r2 = applyTimed(forged, partial({ label: "Ana 3" }, "x-lab"), { now: T0 + 30 });
+  assert.equal(r2.receipt.code, "receipt_mismatch");
+  assert.equal(r2.events.length, 0);
+  assert.equal(core(r2.state), core(loadState(forged).state));
+});
+
+test("R1e: reset of a live OAuth row keeps a non-empty label VERBATIM (no cut); blank label -> trusted directory fallback like classic", () => {
+  const long = "OAuth: " + "L".repeat(118); // 125 characters
+  const dir = (extra = {}) => ({ source: "oauth_directory", connection_id: ID, generation: 1, live: true, ...extra });
+  const rs = (d) => ({ type: "reset", request_id: "rs-1", id: ID, generation: 1, directory: d });
+  const a = world({ [ID]: normalizeProfile({ tier: "full", label: long }) });
+  const ra = run(a, [[rs(dir({ name: "Build client" })), T0]]);
+  assert.equal(ra.state.rows[ID].profile.label, long);
+  assert.equal(ra.state.rows[ID].profile.label.length, 125);
+  const b = world({ [ID]: normalizeProfile({ tier: "full", label: "" }) });
+  assert.equal(run(b, [[rs(dir({ name: "Build client" })), T0]]).state.rows[ID].profile.label, "OAuth: Build client");
+  assert.equal(run(b, [[rs(dir()), T0]]).state.rows[ID].profile.label, "OAuth: sign-in");
+  assert.equal(run(b, [[rs(dir({ name: "N".repeat(200) })), T0]]).state.rows[ID].profile.label.length, 120, "only the generated fallback is cut");
+  const bad = run(b, [[rs(dir({ name: 5 })), T0]]);
+  assert.equal(bad.receipts[0].code, "bad_reset");
+  // the directory name never replaces an existing label
+  assert.equal(run(world({ [ID]: normalizeProfile({ label: "Mine" }) }), [[rs(dir({ name: "Other" })), T0]]).state.rows[ID].profile.label, "Mine");
 });
 
 // ---------- purity ----------
