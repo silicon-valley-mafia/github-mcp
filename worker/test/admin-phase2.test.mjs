@@ -56,6 +56,14 @@ test("server: reset answers with the reset assessment (still 200)", async () => 
   const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, reset: true, base } });
   assert.equal(r.s, 200);
   assert.ok(Array.isArray(r.d.warnings));
+  // re-review R10: an empty list must fail. The stored row (read-only, repos o/r) goes back to the read-only default,
+  // so the answer names the reset itself and the lost repo limit.
+  const sigs = r.d.warnings.map((w) => `${w.field}:${w.level}`);
+  assert.ok(sigs.includes("reset:warn"), JSON.stringify(r.d.warnings));
+  assert.ok(sigs.includes("repos:warn"), JSON.stringify(r.d.warnings));
+  assert.match(r.d.warnings.find((w) => w.field === "reset").text, /^Reset: its stored settings are removed and it gets the server default \(level read-only\)/);
+  assert.match(r.d.warnings.find((w) => w.field === "repos").text, /^Can READ every repository/);
+  for (const w of r.d.warnings) assert.deepEqual(Object.keys(w).sort(), ["field", "level", "text"]);
 });
 
 test("page: the save flow uses assessChange (danger -> red sheet, warn -> one question, info -> next to 'saved')", async () => {

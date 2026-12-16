@@ -14,7 +14,9 @@ import { readFileSync } from "node:fs";
 import { assessChange } from "../src/assess-change.js";
 import { applyPreset, BUILTIN_PRESETS } from "../src/admin-status.js";
 import { normalizeProfile, checkCall, extraTokensHeader, workflowsAllowedFor } from "../src/profiles.js";
-import { policyProblem, parseFullAppPolicy, catalog as fullAppCatalog } from "../src/full-app.js";
+import { policyProblem, parseFullAppPolicy, catalog as fullAppCatalog, ownersOfRepos, accountVisible } from "../src/full-app.js";
+import { parseDenyPaths, deniedBy, DENY_ALL } from "../../runner/deny-paths.mjs";
+import { denyPathsHeader } from "../src/profiles.js";
 
 const tiers = ["read-only", "read-write", "full"];
 const B = { tier: "read-write", enabled: true, repos: ["me/a"], write_branches: ["feat/*"], api_rules: ["GET /repos/**"], allow_tools: ["x"], deny_paths: [".github/**"],
@@ -831,6 +833,185 @@ test("R10 connection.reset: the items are the save items of 'stored -> server de
   assert.deepEqual(r94.items.slice(1), assessChange("connection.save", B, { tier: "read-only" }, { tiers }).items);
 });
 
+// ---------- re-review gaOA01 2026-12-16 (handoff/agents/gaOA01/2026-12-16-phase2-rereview.md), items 1 - 6 ----------
+// Same method as above: the enforcement code is asked first, then assessChange.
+const stored = (p) => normalizeProfile(normalizeProfile(p)); // what a save stores, as the next call reads it (profileFor)
+
+test("RR1 expires_at: a stored text that is no date blocks every call; clearing it is a revival -> danger; keeping it blocked is calm", () => {
+  const bad = { ...FULL, expires_at: "soon" };
+  assert.equal(normalizeProfile(bad).expires_at, "soon", "normalizeProfile keeps the text");
+  assert.equal(checkCall(normalizeProfile(bad), "get_me", {}, AT).code, "connection_expired", "checkCall: NaN > now is false");
+  assert.ok(opens(bad, { ...FULL, expires_at: null }, "get_me", {}));
+  const r = is(save(bad, { ...FULL, expires_at: null }, NOW), "danger", ["expires_at:danger"]);
+  assert.equal(text(r), 'Blocked connection works again: its stored end date "soon" was not a date, so every call was refused; now it never expires');
+  is(save(bad, { ...FULL, expires_at: "" }), "danger", ["expires_at:danger"], "the form sends an empty value; no ctx.now");
+  is(save(bad, { ...FULL }), "danger", ["expires_at:danger"], "key missing");
+  // an unrelated save from the form (the date field shows empty) is the same revival, next to the other item
+  is(save(P({ expires_at: "soon" }), P({ expires_at: null, calls_per_minute: 5 }), NOW), "danger", ["expires_at:danger"]);
+  // a real later date revives it too
+  assert.ok(opens(bad, { ...FULL, expires_at: "2026-12-20T00:00:00Z" }, "get_me", {}));
+  const r2 = is(save(bad, { ...FULL, expires_at: "2026-12-20T00:00:00Z" }, NOW), "danger", ["expires_at:danger"]);
+  assert.match(text(r2), /; new end date 2026-12-20T00:00:00Z$/);
+  // still blocked: the same text (the server answers 400 for it, the stored state stays), or a date already past
+  is(save(bad, bad, NOW), "none", []);
+  assert.ok(!opens(bad, { ...FULL, expires_at: "2026-12-01T00:00:00Z" }, "get_me", {}));
+  is(save(bad, { ...FULL, expires_at: "2026-12-01T00:00:00Z" }, NOW), "none", []);
+  // the other way cannot be saved (400), so nothing is said; a blocked row that only gets wider settings gets the closing note
+  is(save({ ...FULL, expires_at: null }, bad, NOW), "none", []);
+  is(save({ tier: "read-write", repos: ["me/a"], expires_at: "soon" }, { tier: "read-write", repos: [], expires_at: "soon" }, NOW), "danger", ["repos:danger", "enabled:info"]);
+  // reset removes the text as well
+  const rs = assessChange("connection.reset", { tier: "read-only", expires_at: "soon" }, null, { tiers, defaultTier: "read-only" });
+  is(rs, "danger", ["reset:warn", "expires_at:danger"]);
+});
+
+test("RR2 extra_tokens: a repeated mode word is stored as one word and READ BACK as the mode ('all, all' = all)", () => {
+  const from = { ...RW, extra_tokens: ["a", "all"] }; // a token a and a token named all
+  const to = { ...RW, extra_tokens: "all, all" };
+  assert.deepEqual(normalizeProfile(to).extra_tokens, ["all"], "what the save stores");
+  assert.equal(stored(to).extra_tokens, "all", "what the next call reads");
+  assert.equal(extraTokensHeader(stored(from)), "a,all");
+  assert.equal(extraTokensHeader(stored(to)), "*", "the runner gets every extra token");
+  const r = is(save(from, to), "warn", ["extra_tokens:warn"]);
+  assert.equal(text(r), "May use EVERY extra token (other accounts' tokens too)");
+  is(save({ ...RW, extra_tokens: "none" }, { ...RW, extra_tokens: ["on", "on"] }), "warn", ["extra_tokens:warn"], "on, on = all");
+  is(save({ tier: "read-only", extra_tokens: ["a"] }, { tier: "read-only", extra_tokens: "yes yes" }), "warn", ["extra_tokens:warn"]);
+  // the same value by another spelling, and the narrowing direction
+  is(save({ ...RW, extra_tokens: "all" }, to), "none", []);
+  for (const v of ["none, none", "off off", "no,no"]) {
+    assert.equal(extraTokensHeader(stored({ ...RW, extra_tokens: v })), "-", v);
+    is(save({ ...RW, extra_tokens: "all" }, { ...RW, extra_tokens: v }), "none", [], v);
+    is(save({ ...RW, extra_tokens: "none" }, { ...RW, extra_tokens: v }), "none", [], v);
+  }
+  // "default, default" reads back as default: on a writing level that is every token again
+  assert.equal(extraTokensHeader(stored({ ...RW, extra_tokens: "default default" })), "*");
+  is(save({ ...RW, extra_tokens: "none" }, { ...RW, extra_tokens: "default default" }), "warn", ["extra_tokens:warn"]);
+  // every spelling: the header of the value read back decides whether "all" is reached
+  for (const v of ["all all", "on,on", "yes yes", "a a", "all a", "none none", "default default", "a, b, a", "off off"]) {
+    const h = extraTokensHeader(stored({ ...RW, extra_tokens: v }));
+    const res = save({ ...RW, extra_tokens: "none" }, { ...RW, extra_tokens: v });
+    assert.equal(res.items.some((i) => /^May use EVERY extra token/.test(i.text)), h === "*", v + " -> " + h);
+    assert.equal(res.level === "none", h === "-", v + " -> " + h);
+  }
+});
+
+test("RR3 deny_paths: more than 200 stored entries (doubles count) make the runner refuse every write; dropping doubles lifts that -> warn", () => {
+  const many = Array.from({ length: 201 }, () => ".github/**");
+  const a = { ...FULL, deny_paths: many }, b = { ...FULL, deny_paths: [".github/**"] };
+  assert.equal(normalizeProfile(a).deny_paths.length, 201, "the stored list keeps doubles");
+  const seen = (p) => parseDenyPaths(denyPathsHeader(normalizeProfile(p)));
+  assert.deepEqual(seen(a), [DENY_ALL], "runner: over the limit = unreadable = deny all");
+  assert.ok(deniedBy(seen(a), "README.md"), "every write is refused");
+  assert.deepEqual(seen(b), [".github/**"]);
+  assert.equal(deniedBy(seen(b), "README.md"), null, "README.md can be written again");
+  const r = is(save(a, b), "warn", ["deny_paths:warn"]);
+  assert.match(text(r), /^Protected paths: the list is back under the runner's limit \(200 entries, 500 characters each\), so the runner no longer refuses every write$/);
+  is(save({ tier: "read-only", deny_paths: many }, { tier: "read-only", deny_paths: [".github/**"] }), "info", ["deny_paths:info"]);
+  // exactly 200 is under the limit; 201 distinct entries cut to 200 also lifts it (and names the removed one)
+  assert.deepEqual(seen({ ...FULL, deny_paths: many.slice(0, 200) }).length, 200);
+  is(save({ ...FULL, deny_paths: many.slice(0, 200) }, b), "none", []);
+  const distinct = Array.from({ length: 201 }, (_, i) => `d${i}/**`);
+  is(save({ ...FULL, deny_paths: distinct }, { ...FULL, deny_paths: distinct.slice(0, 200) }), "warn", ["deny_paths:warn", "deny_paths:warn"]);
+  // one entry over 500 characters does the same
+  const long = "x".repeat(501);
+  assert.deepEqual(seen({ ...FULL, deny_paths: [long] }), [DENY_ALL]);
+  is(save({ ...FULL, deny_paths: [long, "a"] }, { ...FULL, deny_paths: ["x".repeat(500), "a"] }), "warn", ["deny_paths:warn", "deny_paths:warn"]);
+  // the other way stops writes: info only
+  assert.ok(deniedBy(seen(a), "README.md") && !deniedBy(seen(b), "README.md"));
+  const back = calm(save(b, a));
+  assert.deepEqual(sig(back), ["deny_paths:info"]);
+  assert.match(text(back), /the runner will refuse every write of this connection$/);
+  is(save(a, a), "none", []);
+  // typed as text, counted like the stored list
+  is(save({ ...FULL, deny_paths: many.join(",") }, b), "warn", ["deny_paths:warn"]);
+});
+
+test("RR4 repos order: App commands get the first 200 distinct owners; a reorder that changes them -> warn while App commands can run", () => {
+  const owners = Array.from({ length: 201 }, (_, i) => `o${i}/r`); // o0 .. o200
+  const moved = [owners[200], ...owners.slice(0, 200)]; // the same set, o200 first
+  assert.deepEqual([...new Set(moved)].sort(), [...new Set(owners)].sort(), "the same repositories");
+  const oa = ownersOfRepos(normalizeProfile({ repos: owners }).repos), ob = ownersOfRepos(normalizeProfile({ repos: moved }).repos);
+  assert.equal(oa.length, 200);
+  assert.ok(!accountVisible(oa, "o200") && accountVisible(ob, "o200"), "full-app.js: the account o200 becomes visible");
+  assert.ok(accountVisible(oa, "o199") && !accountVisible(ob, "o199"), "and o199 drops out");
+  const on = { ...FULL, full_app: "3" };
+  const r = is(save({ ...on, repos: owners }, { ...on, repos: moved }, { fullAppOn: true }), "warn", ["repos:warn"]);
+  assert.equal(text(r), "App commands: installations of o200 become visible and usable");
+  is(save({ ...on, repos: owners }, { ...on, repos: moved }), "warn", ["repos:warn"], "server switch unknown: not taken as off");
+  // not asked while App commands cannot run: server switch off, or no level on the connection
+  is(save({ ...on, repos: owners }, { ...on, repos: moved }, { fullAppOn: false }), "none", []);
+  is(save({ ...FULL, repos: owners }, { ...FULL, repos: moved }, { fullAppOn: true }), "none", []);
+  // a reorder inside the first 200, a reorder of a short list, and dropping owners: the owner set only shrinks or stays
+  const inside = [owners[5], ...owners.slice(0, 5), ...owners.slice(6)];
+  assert.deepEqual([...ownersOfRepos(inside)].sort(), [...oa].sort());
+  is(save({ ...on, repos: owners }, { ...on, repos: inside }, { fullAppOn: true }), "none", []);
+  is(save({ ...on, repos: ["a/x", "b/y"] }, { ...on, repos: ["b/y", "a/x"] }, { fullAppOn: true }), "none", []);
+  is(save({ ...on, repos: owners }, { ...on, repos: owners.slice(0, 150) }, { fullAppOn: true }), "none", []);
+  // a removed entry lets the 201st owner in
+  const cut = owners.filter((_, i) => i !== 3);
+  assert.ok(accountVisible(ownersOfRepos(cut), "o200"));
+  const rc = is(save({ ...on, repos: owners }, { ...on, repos: cut }, { fullAppOn: true }), "warn", ["repos:warn"]);
+  assert.match(text(rc), /^App commands: installations of o200 become visible/);
+  // an owner can be new although the repository entry is covered: "*a" covers me/a, the owner pattern *a does not match me
+  assert.ok(!accountVisible(ownersOfRepos(["*a"]), "me") && accountVisible(ownersOfRepos(["me/a"]), "me"));
+  is(save({ ...on, repos: ["*a"] }, { ...on, repos: ["me/a"] }, { fullAppOn: true }), "warn", ["repos:warn"]);
+  is(save({ ...on, repos: ["me/a"] }, { ...on, repos: ["ME/a"] }, { fullAppOn: true }), "none", [], "owners are compared without case");
+  // an added repository names its owner once, in the item that was there before
+  const add = is(save({ ...on, repos: ["me/a"] }, { ...on, repos: ["me/a", "you/b"] }, { fullAppOn: true }), "warn", ["repos:warn"]);
+  assert.equal(text(add), "Repositories added: you/b");
+});
+
+test("RR5 expires_at, legacy spelling without a zone: the Worker's (UTC) reading in every zone, inside a skipped hour too", () => {
+  // 2026-03-08 02:30 does not exist in New York (clocks jump from 02:00 to 03:00)
+  const gap = "Mar 08 2026 02:30";
+  const workerMs = inZone("UTC", () => Date.parse(gap));
+  assert.equal(workerMs, Date.UTC(2026, 2, 8, 2, 30), "what the Worker (UTC) makes of it");
+  const ctx = { now: "2026-03-08T03:00:00Z" }; // half an hour after the Worker's end of that connection
+  inZone("UTC", () => assert.equal(checkCall(normalizeProfile({ ...FULL, expires_at: gap }), "get_me", {}, Date.parse(ctx.now)).code, "connection_expired"));
+  const answers = ["America/New_York", "America/Los_Angeles", "Australia/Lord_Howe", "Asia/Kolkata", "UTC"].map((tz) => inZone(tz, () => {
+    if (tz === "America/New_York") assert.notEqual(new Date(2026, 2, 8, 2, 30).getHours(), 2, "the hour is really skipped in this zone");
+    // the same moment written with and without a zone is one date: nothing to say
+    is(save(P({ expires_at: gap }), P({ expires_at: "2026-03-08T02:30:00Z" }), ctx), "none", [], tz);
+    is(save(P({ expires_at: "2026-03-08T02:30:00Z" }), P({ expires_at: gap }), ctx), "none", [], tz);
+    // it is expired for the Worker, so a later date is a revival; the local reading (03:30) would have missed it
+    const r = is(save(P({ expires_at: gap }), P({ expires_at: "2026-03-09T00:00:00Z" }), ctx), "warn", ["expires_at:warn"], tz);
+    assert.equal(text(r), "Expired connection works again until 2026-03-09T00:00:00Z", tz);
+    // and 45 minutes later is "later", one minute earlier is not
+    is(save(P({ expires_at: gap }), P({ expires_at: "2026-03-08T03:15:00Z" }), { now: "2026-03-08T01:00:00Z" }), "warn", ["expires_at:warn"], tz);
+    is(save(P({ expires_at: gap }), P({ expires_at: "2026-03-08T02:29:00Z" }), { now: "2026-03-08T01:00:00Z" }), "none", [], tz);
+    // more legacy spellings, each against the Worker's own Date.parse
+    for (const s of [gap, "Mar 08 2026 02:30:15", "8 March 2026 02:30", "2026/03/08 02:30", "Sun, 08 Mar 2026 02:30:00", "Nov 01 2026 01:30", "Dec 16 2026", "Dec 16 2026 10:00 pm", "March 8, 2026"]) {
+      const w = inZone("UTC", () => Date.parse(s));
+      assert.ok(Number.isFinite(w), s);
+      is(save(P({ expires_at: s }), P({ expires_at: new Date(w).toISOString() }), ctx), "none", [], tz + " " + s);
+      const later = save(P({ expires_at: s }), P({ expires_at: new Date(w + 60000).toISOString() }), { now: 0 });
+      assert.deepEqual(sig(later), ["expires_at:warn"], tz + " " + s);
+    }
+    // a spelling that names its zone keeps it
+    for (const s of ["Mar 08 2026 02:30 EST", "Mar 08 2026 02:30 GMT+0100", "Sun, 08 Mar 2026 02:30:00 GMT", "Mar 08 2026 02:30 +0530", "Sun Mar 08 2026 02:30:00 GMT-0500 (Eastern Standard Time)"]) {
+      is(save(P({ expires_at: s }), P({ expires_at: new Date(Date.parse(s)).toISOString() }), ctx), "none", [], tz + " " + s);
+    }
+    // ctx.now in a legacy spelling is read the same way
+    is(save(P({ expires_at: gap }), P({ expires_at: "2026-03-09T00:00:00Z" }), { now: "Mar 08 2026 03:00" }), "warn", ["expires_at:warn"], tz);
+    return JSON.stringify(save(P({ expires_at: gap }), P({ expires_at: "2026-03-09T00:00:00Z" }), ctx));
+  }));
+  assert.equal(new Set(answers).size, 1, "one answer in every zone");
+});
+
+test("RR6 workflow_writes: a lost exclusion too long to test counts as a possible overlap -> danger (never silent), quickly", () => {
+  // the lost exclusion is a literal over the 200-character bound; no regular expression is run on it, so there is
+  // no proof that it cannot meet the new inclusion me/a* (it cannot, but only a proof may keep the answer quiet)
+  const longRepo = "me/" + "b".repeat(250);
+  const t0 = performance.now();
+  is(wfSave(["me/*", "!" + longRepo], ["me/a*"]), "danger", ["workflow_writes:danger"]);
+  is(wfSave(["me/*", "!me/" + "a".repeat(250)], ["me/a*"]), "danger", ["workflow_writes:danger"], "this one really meets it");
+  // a new inclusion over the bound is never taken as covered either
+  is(wfSave(["me/*", "!me/pr*"], ["me/" + "a".repeat(250)]), "danger", ["workflow_writes:danger"]);
+  assert.ok(performance.now() - t0 < 1000);
+  // within the bound the proof still works, both ways round
+  is(wfSave(["me/*", "!me/" + "b".repeat(150)], ["me/a*"]), "none", []);
+  is(wfSave(["me/*", "!me/pr*"], ["me/" + "a".repeat(150)]), "none", []);
+});
+
 // ---------- (a) rebuilt from its own text: the same results ----------
 test("(a) rebuilt from its own .toString() with var __name=(f)=>f, 10 rows give the same results", () => {
   const rebuilt = vm.runInNewContext("var __name=(f)=>f;(" + assessChange.toString() + ")", {});
@@ -847,6 +1028,9 @@ test("(a) rebuilt from its own .toString() with var __name=(f)=>f, 10 rows give 
     ["fullapp.switch", OFF, { on: true, app: "full" }, { policies: 3, risk5: 1 }], // row 97
     ["timer", { expires_at: "2026-12-16T03:00:00Z" }, { minutes: 0 }, {}], // row 105
     ["fullapp.policy", "3", "5 tokens", { fullAppOn: false }],
+    // re-review items 1 - 5
+    ["connection.save", P({ expires_at: "soon", extra_tokens: ["a", "all"], deny_paths: Array.from({ length: 201 }, () => "x") }), P({ expires_at: null, extra_tokens: "all, all", deny_paths: ["x"] }), { tiers, now: "Mar 08 2026 03:00" }],
+    ["connection.save", { tier: "full", full_app: "3", repos: ["*a"], expires_at: "Mar 08 2026 02:30" }, { tier: "full", full_app: "3", repos: ["me/a"], expires_at: "2026-03-09T00:00:00Z" }, { tiers, now: "2026-03-08T03:00:00Z", fullAppOn: true }],
     // review R1 - R7
     ["connection.save", { tier: "full", repos: ["*"], write_branches: ["*/*"], api_rules: ["* /*"] }, { tier: "full", repos: [], write_branches: ["*"], api_rules: ["* *"] }, { tiers }],
     ["connection.save", P({ extra_tokens: "all", deny_tools: ["a", "b"], workflow_writes: "me/*" }), P({ extra_tokens: "a", deny_tools: "a\nb", workflow_writes: "Me/A" }), { tiers }],

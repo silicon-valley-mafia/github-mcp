@@ -40,6 +40,10 @@ export function assessChange(kind, before, after, ctx) {
     // zone is UTC, so there a date-time WITHOUT a zone means UTC. A browser would read the same text in the admin's
     // zone, so a zone-less text is read as UTC here by hand (review R7); the page and the Worker then agree.
     // Whether a text is a date at all is asked of Date.parse, exactly like admin.js does before it answers 400.
+    // Nothing here reads the local zone of the page for a text the parser accepts with a zone word: a zone-less ISO
+    // date-time gets "Z", any other zone-less spelling ("Mar 08 2026 02:30") is parsed again with " UTC" behind it,
+    // which is what the Worker (UTC) makes of it. Local wall-clock parts are never read back for those, because an
+    // hour that a summer-time change skips (02:30 on 2026-03-08 in New York) comes back as another hour (re-review 5).
     const when = (v) => {
       const s = String(v);
       const ms = Date.parse(s);
@@ -51,7 +55,11 @@ export function assessChange(kind, before, after, ctx) {
       }
       if (/^([+-]\d{6}|\d{4})(-\d{2}(-\d{2})?)?$/.test(t)) return ms; // ISO date only: UTC everywhere
       if (/(Z|GMT|UTC?|[ECMP][SD]T)$/i.test(t) || /(\d:\d\d(:\d\d(\.\d+)?)?\s*([ap]m)?|GMT|UTC?)\s*[+-]\d{1,2}(:?\d{2})?$/i.test(t)) return ms; // names its zone
-      // any other spelling without a zone ("Dec 16 2026 10:00"): the same wall-clock time, taken as UTC
+      // any other spelling without a zone ("Dec 16 2026 10:00"): the same text with the zone UTC named
+      const u = Date.parse(t + " UTC");
+      if (Number.isFinite(u)) return u;
+      // last resort (a parser that refuses the added word): the wall-clock parts of the local reading, taken as UTC;
+      // right everywhere except inside an hour that a summer-time change skips
       const d = new Date(ms);
       return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
     };
@@ -178,6 +186,7 @@ export function assessChange(kind, before, after, ctx) {
       const apart = (e, i) => {
         const es = e.includes("*"), si = i.includes("*");
         if (es && si) return false;
+        if (e.length > 200 || i.length > 200) return false; // too long to try: they may meet (never silent)
         const re = globRe(es ? e : i);
         return !!re && !re.test(es ? i : e);
       };
@@ -197,7 +206,14 @@ export function assessChange(kind, before, after, ctx) {
       if (items.length === 1 && ["*", "on", "yes"].includes(items[0])) return "all";
       if (items.length === 1 && ["-", "off", "no"].includes(items[0])) return "none";
       if (items.length > 20 || items.some((x) => !tokName(x))) return undefined;
-      return uniq(items).sort();
+      // What is stored is read again on every call (profiles.js profileFor -> normalizeProfile -> parseExtraTokens),
+      // and "return [...new Set(items)]" can leave ONE word: "all, all" is stored as ["all"], which the next read
+      // takes as the mode "all" (header "*"), not as a token named all. The value read back is assessed (re-review 2).
+      const names = uniq(items);
+      if (names.length === 1 && ["default", "all", "none"].includes(names[0])) return names[0];
+      if (names.length === 1 && ["on", "yes"].includes(names[0])) return "all";
+      if (names.length === 1 && ["off", "no"].includes(names[0])) return "none";
+      return names.sort();
     };
     // token_access -> "default" | names (main / reserve aliases mapped); undefined = invalid
     const parseTA = (v) => {
@@ -272,15 +288,29 @@ export function assessChange(kind, before, after, ctx) {
       n.ti = ti >= 0 ? ti : fb ? fb.ti : defTi;
       n.tier = tiers[n.ti];
       n.enabled = !(p.enabled === false || p.enabled === 0 || String(p.enabled).toLowerCase() === "false");
+      // expires_at has three states: none, a date, or a STORED text that is no date (xBad; imports can leave one).
+      // The last one is not "no end date": profiles.js checkCall refuses every call,
+      //   if (p.expires_at && !(Date.parse(p.expires_at) > now)) return no("connection_expired", ...
+      // because Date.parse gives NaN and NaN > now is false (re-review 1). In AFTER such a text is answered 400 by
+      // the server (admin.js: "expires_at must be an ISO date or empty"), so the state before stays.
       n.x = null;
       n.xText = "";
+      n.xBad = false;
       if (p.expires_at) {
         const ms = when(p.expires_at);
-        if (Number.isFinite(ms)) { n.x = ms; n.xText = String(p.expires_at); } else if (fb) { n.x = fb.x; n.xText = fb.xText; }
+        if (Number.isFinite(ms)) { n.x = ms; n.xText = String(p.expires_at); }
+        else if (fb) { n.x = fb.x; n.xText = fb.xText; n.xBad = fb.xBad; }
+        else { n.xBad = true; n.xText = String(p.expires_at).slice(0, 60); }
       }
       n.repos = list(p.repos);
       n.write_branches = list(p.write_branches);
       n.deny_paths = list(p.deny_paths);
+      // The stored list keeps doubles (normalizeProfile does not drop them) and profiles.js denyPathsHeader sends it
+      // as it is. runner/deny-paths.mjs parseDenyPaths (MAX_ITEMS = 200, MAX_ITEM = 500) then fails CLOSED:
+      //   if (!Array.isArray(list) || list.length > MAX_ITEMS || list.some((x) => typeof x !== "string" || x.length > MAX_ITEM)) return [DENY_ALL];
+      // and deniedBy answers "every write refused". So the RAW count is a state of its own (re-review 3).
+      const dpRaw = (Array.isArray(p.deny_paths) ? p.deny_paths : typeof p.deny_paths === "string" ? p.deny_paths.split(",") : []).map((x) => String(x).trim()).filter(Boolean);
+      n.dpAll = dpRaw.length > 200 || dpRaw.some((x) => x.length > 500);
       n.api_rules = list(p.api_rules);
       n.allow_tools = list(p.allow_tools);
       n.deny_tools = list(p.deny_tools);
@@ -299,7 +329,7 @@ export function assessChange(kind, before, after, ctx) {
     };
     // ---------- section 2.2: derived values ----------
     const writes = (n) => n.ti >= 1;
-    const live = (n) => n.enabled && (n.x === null || now === null || n.x > now);
+    const live = (n) => n.enabled && !n.xBad && (n.x === null || now === null || n.x > now);
     // extra-token reach: "all" or a list of names
     const reach = (n) => {
       if (Array.isArray(n.ta)) return n.ta.filter((x) => x !== "main" && x !== "reserve");
@@ -310,7 +340,7 @@ export function assessChange(kind, before, after, ctx) {
     };
     const setSame = (x, y) => (Array.isArray(x) && Array.isArray(y) ? same(x, y) : x === y);
     const faSame = (x, y) => (x === "off" || y === "off" ? x === y : x.r === y.r && x.tokens === y.tokens && same(x.allow, y.allow) && same(x.deny, y.deny));
-    const equal = (a, b) => a.ti === b.ti && a.enabled === b.enabled && a.x === b.x && same(a.repos, b.repos) && same(a.write_branches, b.write_branches)
+    const equal = (a, b) => a.ti === b.ti && a.enabled === b.enabled && a.x === b.x && a.xBad === b.xBad && a.dpAll === b.dpAll && same(a.repos, b.repos) && same(a.write_branches, b.write_branches)
       && same(a.deny_paths, b.deny_paths) && same(a.api_rules, b.api_rules) && same(a.allow_tools, b.allow_tools) && same(a.deny_tools, b.deny_tools)
       && a.cpm === b.cpm && a.idle === b.idle && wwSame(a.ww, b.ww) && setSame(a.et, b.et) && a.tc === b.tc && setSame(a.ta, b.ta) && faSame(a.fa, b.fa)
       && a.copy === b.copy && a.listing === b.listing;
@@ -373,6 +403,8 @@ export function assessChange(kind, before, after, ctx) {
       if (a.enabled && !b.enabled) { add("enabled", "info", "Connection switched off: its next call is refused (a call already running finishes)", "The Worker reads the profile on each call."); quiet++; } // C06
       // expires_at
       const revived = now !== null && a.x !== null && a.x <= now && (b.x === null || b.x > now);
+      // a stored end date that is no date refused every call; without it (or with a date that is not past) it works again
+      if (a.xBad && !b.xBad && (b.x === null || now === null || b.x > now)) add("expires_at", "danger", `Blocked connection works again: its stored end date "${a.xText}" was not a date, so every call was refused` + (b.x !== null ? `; new end date ${b.xText}` : "; now it never expires"), "A stored end date that cannot be read counts as expired. The form shows it as empty, so a save of anything else clears it."); // C10x
       if (a.x !== null && b.x === null && !revived) add("expires_at", "warn", "End date removed: it never expires", "Without an end date the connection works until you switch it off."); // C07
       if (revived) add("expires_at", "warn", "Expired connection works again" + (b.x !== null ? ` until ${b.xText}` : ""), "It was refusing calls; the new date lifts that."); // C10
       if (a.x !== null && b.x !== null && b.x > a.x && !revived && !(now !== null && b.x <= now)) add("expires_at", "warn", `End date moved later: ${b.xText}`, "It keeps working for longer."); // C08
@@ -388,6 +420,20 @@ export function assessChange(kind, before, after, ctx) {
       if (rsa === "all" && rsb === "empty" && !(wb && !wa)) add("repos", wb ? "danger" : "warn", "Repo list emptied (it was " + a.repos.join(", ") + "): GraphQL, account-wide API writes, gists / notifications / by-id paths and non-repository App commands are no longer refused", "While the repo list has any entry, calls that cannot be tied to one repository are refused."); // C11p
       const newRepos = !ra && !rb ? fresh(a.repos, b.repos) : [];
       if (newRepos.length) add("repos", "warn", `Repositories added: ${newRepos.join(", ")}`, "Each list entry is a repository (or pattern) it may use. An entry is listed unless an old entry surely covers it."); // C13
+      // App commands see installations by OWNER, and only the first 200 distinct owner patterns of the repo list
+      // travel to the runner (re-review 4). full-app.js ownersOfRepos:
+      //   if (!Array.isArray(repos) || !repos.length) return null;
+      //   return [...new Set(repos.map((r) => String(r).split("/")[0].toLowerCase()).filter(Boolean))].slice(0, 200);
+      // runner/full-app-tool.mjs then lists and uses only accounts with accountVisible(ctx.owners, account). So the
+      // ORDER of the list counts once it has more than 200 owners, and an owner can be new although its repository
+      // entry is covered ("*a" covers "me/a", but the owner pattern "*a" does not match the account me).
+      // Asked only while App commands can run: a level before and after, and the server switch not known to be off.
+      if (a.fa !== "off" && b.fa !== "off" && c.fullAppOn !== false && a.repos.length && b.repos.length && !(rb && !ra)) {
+        const owners = (l) => uniq(l.map((r) => r.split("/")[0].toLowerCase()).filter(Boolean)).slice(0, 200);
+        const told = new Set(owners(newRepos)); // owners of entries that "Repositories added" names already
+        const newOwners = fresh(owners(a.repos), owners(b.repos)).filter((o) => !told.has(o));
+        if (newOwners.length) add("repos", "warn", `App commands: installations of ${newOwners.slice(0, 10).join(", ")}${newOwners.length > 10 ? ` and ${newOwners.length - 10} more owner(s)` : ""} become visible and usable`, "Only the first 200 distinct owners of the repo list are passed to App commands, in list order; these were not among them before."); // C13o
+      }
       // write_branches (states: see branchState)
       const bsa = branchState(a.write_branches), bsb = branchState(b.write_branches);
       const ba = bsa !== "some", bb = bsb !== "some";
@@ -401,6 +447,9 @@ export function assessChange(kind, before, after, ctx) {
       // deny_paths (by spelling: the runner checks these paths too, so no pattern reasoning here)
       const gonePaths = plus(b.deny_paths, a.deny_paths);
       if (gonePaths.length) add("deny_paths", wb ? "warn" : "info", `Protected paths removed: ${gonePaths.join(", ")}` + (b.deny_paths.length ? "" : "; git_push is allowed again"), "It may now change those files. git_push is refused while any protected path is set."); // C17
+      // more than 200 stored entries (doubles count) or an entry over 500 characters: the runner refused EVERY write
+      if (a.dpAll && !b.dpAll) add("deny_paths", wb ? "warn" : "info", "Protected paths: the list is back under the runner's limit (200 entries, 500 characters each), so the runner no longer refuses every write" + (wb ? "" : " (no effect while the level is read-only)"), "Over that limit the runner cannot read the list and refuses every write; doubles count toward the 200."); // C17a
+      if (!a.dpAll && b.dpAll) add("deny_paths", "info", "Protected paths: over the runner's limit (200 entries, 500 characters each); the runner will refuse every write of this connection", "Over that limit the runner cannot read the list and fails closed. Doubles count toward the 200."); // C17b
       // api_rules (states: see apiState; "* *" and an empty list are enforced alike)
       const asa = apiState(a.api_rules), asb = apiState(b.api_rules);
       if (asa === "some" && asb !== "some") add("api_rules", wb ? "danger" : "warn", "Raw REST / GraphQL calls no longer limited (" + (asb === "empty" ? "API rules empty" : "API rule " + apiParse(b.api_rules).filter((r) => allStar(r.m) && allStar(r.p)).map((r) => r.text).join(", ")) + ")", "Without API rules github_api may call any path its level allows."); // C18
