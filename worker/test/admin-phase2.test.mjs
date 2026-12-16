@@ -70,8 +70,8 @@ test("page: the save flow uses assessChange (danger -> red sheet, warn -> one qu
   const { env, cookie } = await setup();
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, ctx)).text();
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
-  assert.match(js, /const ac=assessChange\("connection\.save",profs\[id\]\|\|\{\},body\.profile,\{tiers,now:Date\.now\(\)\}\);/);
-  assert.match(js, /const dg=by\("danger"\),wn=by\("warn"\);if\(dg\.length\)\{pend=tr;/);
+  assert.match(js, /const ac=assessChange\("connection\.save",profs\[id\]\|\|\{\},body\.profile,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\);/);
+  assert.match(js, /const dg=by\("danger"\),wn=by\("warn"\);if\(dg\.length\)\{pend=\{tr,k:key\};/);
   assert.match(js, /if\(wn\.length&&!confirm\("This save gives connection "\+id\+" MORE access:/);
   assert.match(js, /\(acInfo\?'<br><span class="muted">'\+esc\(acInfo\)\+'<\/span>':''\)/);
   assert.doesNotThrow(() => new Function(js));
@@ -96,4 +96,30 @@ test("spec row 34: the function pasted into the page gives the same answer as th
   ];
   const J = (x) => JSON.parse(JSON.stringify(x)); // results come from another vm realm
   for (const [a, b] of cases) assert.deepEqual(J(pageFn("connection.save", a, b, { tiers, now: 1797390000000 })), J(assessChange("connection.save", a, b, { tiers, now: 1797390000000 })));
+});
+
+test("R8: approval on the red sheet is bound to the exact reviewed request (id + base + proposal + from_history)", async () => {
+  const { env, cookie } = await setup();
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  // Yes stores the reviewed body's JSON on the row; the next save only skips the questions when the rebuilt body
+  // (fresh form values + fresh base from the last load) is byte-identical. Any edit, refresh or row switch = assess again.
+  assert.match(js, /\$\("rwyes"\)\.onclick=\(\)=>\{const t=pend;pend=null;\$\("rwarn"\)\.style\.display="none";if\(t\)\{t\.tr\.dataset\.ok=t\.k;/);
+  assert.match(js, /const key=JSON\.stringify\(body\);const okd=tr\.dataset\.ok===key;delete tr\.dataset\.ok;if\(!okd\)\{/);
+  assert.ok(js.indexOf("const key=JSON.stringify(body)") > js.indexOf("from_history:tr.dataset.fh"), "the key covers from_history");
+  assert.doesNotMatch(js, /dataset\.ok="1"/, "no blanket approval flag any more");
+  // Cancel sends nothing
+  assert.match(js, /\$\("rwno"\)\.onclick=\(\)=>\{pend=null;\$\("rwarn"\)\.style\.display="none"\};/);
+  // reset is assessed on the page too, with the real default tier
+  assert.match(js, /assessChange\("connection\.reset",profs\[id\]\|\|\{\},null,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\)/);
+  assert.match(js, /defTier=d\.default_tier;/);
+});
+
+test("R8: the server passes the App-commands switch (off -> the info line that nothing happens yet)", async () => {
+  const { env, cookie, row } = await setup();
+  const base = { ...row.profile, tier: "read-write", repos: ["o/r"] };
+  await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } });
+  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...base, full_app: "3" }, base } });
+  assert.equal(r.s, 200);
+  assert.ok(r.d.warnings.some((w) => w.field === "full_app" && w.level === "info" && /App commands are OFF for the whole server/.test(w.text)), JSON.stringify(r.d.warnings));
 });

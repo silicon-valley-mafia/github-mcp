@@ -106,7 +106,7 @@ test("D9: manifest callback keeps code+state in the address until the exchange i
 
 test("D11 / D12 / D13: page asks before Reset, before clearing the timer, before App commands ON for the server", async () => {
   const js = script(await page());
-  assert.match(js, /if\(a==="reset"&&!confirm\("Reset this connection to the server default\?/);
+  assert.match(js, /if\(a==="reset"\)\{const rr=rowsById\[id\]\|\|\{\};const ac=assessChange\("connection\.reset",[\s\S]{0,400}?if\(!confirm\("Reset this connection to the server default\?/);
   assert.match(js, /if\(mv===""\)\{\$\("tmsg"\)\.textContent="type the minutes first \(0 = no timer\)";return\}/);
   assert.match(js, /if\(Number\(mv\)===0&&!confirm\("Remove the auto-off timer\?/);
   assert.match(js, /if\(on!==false&&\$\("faon"\)\.checked&&!faWasOn&&!confirm\("Switch App commands ON for the whole server\?/);
