@@ -961,13 +961,12 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = await readBody(request);
     if (!["both", "either", "default"].includes(b.mode)) return j({ error: "mode must be both, either or default" }, 400);
     const next = b.mode === "default" ? (String(env.ADMIN_LOGIN_MODE || "both").toLowerCase() === "either" ? "either" : "both") : b.mode;
-    if (next === "either" && loginMode(s, env) === "both") {
-      const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, "both");
-      if (!c.ok) return j({ error: "switching to 'either' weakens login: enter both the passcode and the master password" }, 401);
-    }
+    // Owner rule 2026-12-16: the password is asked ONLY at login. Weakening both -> either is no longer re-checked here
+    // (the page warns with a pop-up first); the event log says it was a weakening. Extra passcode/password fields are ignored.
+    const weakened = next === "either" && loginMode(s, env) === "both";
     if (next === "both" && !env.ADMIN_MASTER_PASSWORD) return j({ error: "'both' needs the secret ADMIN_MASTER_PASSWORD; set it first" }, 400);
     s.mode = b.mode === "default" ? null : b.mode;
-    logEvent(s, `login mode: ${loginMode(s, env)}${s.mode ? "" : " (default)"}`);
+    logEvent(s, `login mode: ${loginMode(s, env)}${s.mode ? "" : " (default)"}${weakened ? " (WEAKENED from both: one of passcode / master password now logs in)" : ""}`);
     await saveState(env, s);
     return j({ ok: true, mode: loginMode(s, env) });
   }
@@ -1268,7 +1267,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 </section><section data-v="maintenance"${hid("maintenance")}>
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" class="s7" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
-<input id="mpc" type="password" placeholder="passcode (only to weaken)" autocomplete="off"> <input id="mpw" type="password" placeholder="master password (only to weaken)" autocomplete="off"> <button id="mset">Apply</button> <span id="mmsg"></span></p>
+<button id="mset">Apply</button> <span id="mmsg"></span></p>
 </section><section data-v="commands"${hid("commands")}>
 <h2>App commands (full_app)</h2><p class="muted">One tool, <code>full_app</code>, runs <b>any</b> GitHub REST command the full-permission App can call: <span id="fainfo">\u2026</span> Each has a <b>risk</b>: 1 harmless read, 2 sensitive read, 3 normal write, 4 destructive / security write, 5 critical / account-wide. <b>Off</b> here = hidden and refused for every connection at once, whatever they are allowed. Each connection also needs its own level below (default off). Every call still obeys the connection's level, repos, write branches, protected paths and workflow rule (it is checked exactly like github_api).</p>
 <p><label><input type="checkbox" id="faon"> <b>App commands on</b> for the server</label> \u00b7 App: <select id="faapp"></select> <button id="fasave">Save</button> <button id="faoff" class="danger">Switch off now</button> <span id="famsg"></span></p>
@@ -1301,7 +1300,7 @@ window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
-let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;let defTier;const faOnNow=()=>(typeof faD!=="undefined"&&faD&&faD.cfg)?!!faD.cfg.on:undefined;
+let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;let defTier;let curMode;const faOnNow=()=>(typeof faD!=="undefined"&&faD&&faD.cfg)?!!faD.cfg.on:undefined;
 ${assessChange.toString()}
 ${usageView.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
@@ -1412,7 +1411,7 @@ $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;if(VIEW==="usage"){if(!uAuto){uAuto=true;uLoad().catch((e)=>pageErr(e&&e.message))}}else{sLoad();if(!tLoaded){tLoaded=true;tLoad()}}
-defTier=d.default_tier;$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
+defTier=d.default_tier;curMode=d.mode;$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
@@ -1567,7 +1566,7 @@ async function faSet(on){if(on!==false&&$("faon").checked&&!faWasOn&&!confirm("S
 $("faacc").onclick=async()=>{$("faaccmsg").textContent="asking the runner\u2026";$("faaccout").innerHTML="";const {s,d}=await api("/admin/api/fullapp",{action:"accounts"},60000);if(s!==200||d.error||d.isError){$("faaccmsg").innerHTML='<span class="err">'+esc(d.error||d.text||("error "+s))+'</span>';return}let r;try{r=JSON.parse(d.text)}catch(e){$("faaccmsg").textContent=d.text;return}$("faaccmsg").textContent=r.accounts.length+" approved installation(s) of "+r.app;
 $("faaccout").innerHTML='<table><thead><tr><th>account</th><th>type</th><th>missing permissions</th></tr></thead><tbody>'+(r.accounts.length?r.accounts.map((a)=>'<tr><td>'+esc(a.account)+'</td><td>'+esc(a.type||"")+'</td><td>'+(a.missing_permissions===undefined?'<span class="muted">GitHub did not say</span>':a.missing_permissions?'<details><summary class="warn">'+a.missing_permissions+' missing</summary><code>'+esc(a.missing.join(" "))+'</code></details>':'<span class="ok">none - every command can run</span>')+'</td></tr>').join(""):'<tr><td colspan="3" class="muted">none approved yet (GitHub Apps page)</td></tr>')+'</tbody></table>'};
 const faGql=async(dry)=>{const q=$("fagq").value.trim();if(!q){$("fagmsg").textContent="write a query first";return}let v;if($("fagv").value.trim()){try{v=JSON.parse($("fagv").value)}catch(e){$("fagmsg").textContent="variables: not valid JSON";return}}
-const mut=q.indexOf("mutation")>=0;if(!dry&&mut&&(prompt("Risk 5: a GraphQL mutation can change or delete anything the App reaches. Type mutation to run it for real:")||"").trim()!=="mutation"){$("fagmsg").textContent="not run";return}$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
+const mut=q.indexOf("mutation")>=0;if(!dry&&mut&&!confirm("\u26a0 RISK 5: a GraphQL mutation can change or delete anything the App reaches.\\n\\nRun it for real?")){$("fagmsg").textContent="not run";return}$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
 const {s,d}=await api("/admin/api/fullapp",{action:"graphql",graphql:q,variables:v,account:$("faga").value.trim()||undefined,dry_run:dry},120000);$("fagmsg").textContent=faOutcome(s,d,dry);$("fagout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fagdry").onclick=()=>faGql(true);$("fagrun").onclick=()=>faGql(false);
 $("fasave").onclick=()=>faSet();$("faoff").onclick=()=>faSet(false);
@@ -1589,10 +1588,10 @@ query=Object.keys(qf).length||qj?Object.assign({},qf,qj||{}):undefined;body=bj!=
 // Phase 1 D2 (2026-12-16): the route answers 200 with {error} when the runner was asleep or the call never reached
 // GitHub - that is "not run", never "done".
 function faOutcome(s,d,dry){if(s!==200)return "error "+s+(d&&d.error?": "+d.error:"");if(d&&d.error)return (d.outcome_unknown&&!dry?"outcome unknown - check before you run it again: ":"not run: ")+d.error;if(d&&d.isError)return "refused / failed";return dry?"preview ready (nothing was sent)":"done"}
-const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk===4&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;if(!dry&&faCmd&&faCmd.risk>=5&&(prompt("Risk 5 ("+faCmd.risk_text+"). Type the command name to run it for real:")||"").trim()!==faCmd.command){$("farmsg").textContent="not run (name not typed)";return}$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=faOutcome(s,d,dry);$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
+const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk===4&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;if(!dry&&faCmd&&faCmd.risk>=5&&!confirm("\u26a0 RISK 5 ("+faCmd.risk_text+")\\n\\nRun "+faCmd.command+" for real? This can change or delete things account-wide.")){$("farmsg").textContent="not run";return}$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=faOutcome(s,d,dry);$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
-$("mset").onclick=async()=>{const {s,d}=await api("/admin/api/mode",{mode:$("mode").value,passcode:$("mpc").value,password:$("mpw").value});$("mpc").value=$("mpw").value="";$("mmsg").textContent=s===200?"applied":d.error;load()};
+$("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
 load();
 </script></body></html>`;
   return new Response(html, {

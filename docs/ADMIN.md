@@ -507,7 +507,7 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   is in Recent admin events with its result. The result line says **done**, **refused / failed**, **preview ready
   (nothing was sent)** for a dry run, **not run: ...** when nothing reached GitHub (e.g. runner asleep), or
   **outcome unknown - check before you run it again: ...** when the runner was asked but no clear answer came back
-  (the command may have run). Risk 5 needs the command name typed. GUI runs work even while the server
+  (the command may have run). Risk 5 shows a red warning pop-up first (nothing to type). GUI runs work even while the server
   switch is off (the switch is for connections), and never write workflow files.
 - **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
@@ -533,7 +533,7 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
 - **Check installations + missing permissions**: lists the chosen App's approved installations and, for each, the
   permissions the App commands use that it does not have (fix: App settings -> Permissions; the installation owner
   then accepts the new permissions).
-- **GraphQL with the App** (folded box under the command runner): query = risk 2, mutation = risk 5 (type "mutation" to run it);
+- **GraphQL with the App** (folded box under the command runner): query = risk 2, mutation = risk 5 (a red warning pop-up asks first);
   dry run first, every run logged.
 - Creating an App here: **Permissions** has two fill buttons - the verified set (55, GitHub's published list) and
   **every permission the App commands use** (experimental: GitHub's published manifest list is shorter than its web
@@ -622,7 +622,8 @@ itself, which deletes the passcode file.
 ## Login mode
 
 Choose `both`, `either` or `default` (= the variable `ADMIN_LOGIN_MODE`).
-- Weakening to `either` asks for both the passcode and the master password once.
+- The password is asked only at login. Weakening to `either` shows a warning pop-up first (no second password ask)
+  and is logged in Recent admin events as `WEAKENED`.
 - The next ON run applies `ADMIN_LOGIN_MODE` again.
 
 ## Recent admin events
