@@ -632,10 +632,21 @@ The last 50 actions, newest first: logins (ok / refused), saves, resets, restore
 settings, timer, login mode, hand-overs, emergency stop / resume. The list starts empty after each
 "admin: turn admin page OFF" run (the permission snapshots in your config repo keep the history of permissions).
 
-### Weekly event files (backend only so far; the page card comes next)
+### Weekly event files
 
 The same events can be kept for good in a repository: one file per ISO week, `events/<year>/W<week>.jsonl` (UTC,
 one JSON line per event: `at`, `text`, `seq`), append-only.
+
+The card **Keep the events for good** sits under the event list on the Overview page:
+- **Write the events to a repository** (on / off), **Repository** (pick from the list or type `owner/repo`),
+  **Branch** (empty = `main`), **Written with** (the main token, or a name from Extra GitHub tokens / GitHub Apps;
+  only names are shown), then **Save**. Switching it on, or changing where the files go, asks once in a pop-up: the
+  files are kept for good and everyone who can read that repository can read them, so use a private one.
+- **Write now** writes the waiting events at once. The line above the fields says how many are waiting and how the
+  last write went.
+- **Older weeks** lists the week files, newest first. Choose one to read it, newest event first, 50 at a time
+  (**Show older**).
+- The card never asks for the password. It follows the light or dark setting of your device.
 
 - **Off by default.** Settings are in KV `events_cfg`: `{on, repo, branch, identity}`. Set them with
   `POST /admin/api/events {action:"config", on, repo, branch?, identity?}`. `repo` is `owner/name`; a good choice is
@@ -705,7 +716,7 @@ GitHub instead:
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `GET/POST /admin/api/repos` | the server's own repositories (`settings`, `choices`, `audit_in_use`, `audit_secret`) · `{name, value, drop_secret?}` — see [Repos](#repos) |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
-| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?}` · `{action:"flush"}` — see [Weekly event files](#weekly-event-files-backend-only-so-far-the-page-card-comes-next) |
+| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?}` · `{action:"flush"}` — see [Weekly event files](#weekly-event-files) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
 
 Required fields (2026-12-16): `value` for `listed` and `repos`, `minutes` for `timer`, `profile` for a `connection`

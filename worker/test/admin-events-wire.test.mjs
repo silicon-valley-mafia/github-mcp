@@ -250,7 +250,7 @@ test("config: save, defaults, switch off, clear; each save is one line in Recent
   assert.equal((await raw(env, "/admin/api/state", { method: "GET", cookie })).s, 200, "no new login asked");
 });
 
-test("lock-free: POST /admin/api/events skips the state lock (admin-slow lock); the old list is unchanged", async () => {
+test("lock-free: POST /admin/api/events skips the state lock (admin-slow lock); it is in the one pinned list", async () => {
   const rq = (path, body, h = {}, method = "POST") => new Request("https://x" + path, { method, headers: { "content-type": "application/json", "x-admin": "1", ...h }, body: method === "GET" ? undefined : JSON.stringify(body) });
   assert.equal(await adminLockFree(rq("/admin/api/events", { action: "flush" }), "/admin/api/events"), true);
   assert.equal(await adminLockFree(rq("/admin/api/events", CFG), "/admin/api/events"), true);
@@ -258,9 +258,8 @@ test("lock-free: POST /admin/api/events skips the state lock (admin-slow lock); 
   assert.equal(await adminLockFree(rq("/admin/api/events", null, {}, "GET"), "/admin/api/events"), false, "a GET takes no lock at all");
   assert.equal(await adminLockFree(rq("/admin/api/eventsx", CFG), "/admin/api/eventsx"), false);
   const adm = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
-  assert.match(adm, /const LOCK_FREE_EVENTS = new Set\(\["\/admin\/api\/events"\]\);/);
-  assert.match(adm, /if \(LOCK_FREE_PATHS\.has\(path\) \|\| LOCK_FREE_EVENTS\.has\(path\)\) return true;/);
-  assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake"\]\);/);
+  assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake", "\/admin\/api\/events"\]\);/, "the ONE lock-free list");
+  assert.doesNotMatch(adm, /LOCK_FREE_EVENTS/);
   const body = adm.slice(adm.indexOf('path === "/admin/api/events" && request.method === "POST"'), adm.indexOf("// #135 status panel"));
   assert.ok(body.length > 50 && body.length < 600);
   assert.match(body, /await logLocked\(env, r\.log\)/, "its event line takes the state lock only for its own write");

@@ -518,16 +518,14 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
 // WAIT on GitHub or the runner do not hold the state lock for the whole request - a new agent's OAuth sign-in waits
 // on that lock (up to 12 s). Their own KV changes take the lock only around the read-modify-write (logLocked,
 // applySettings under withStateLock); the GitHub / runner calls run outside it.
-const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake"]);
+const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake", "/admin/api/events"]);
 const LOCK_FREE_FULLAPP = new Set(["run", "graphql", "accounts", "find", "schema", "count"]);
-// Weekly admin-event files: the config save and "flush now" wait on GitHub as well (a line of its own, pinned in admin-events-wire.test.mjs).
-const LOCK_FREE_EVENTS = new Set(["/admin/api/events"]);
 export async function adminLockFree(request, path) {
   if (request.method !== "POST") return false;
   // gaAA01 S1: only well-formed page requests can be lock-free (anything else takes the normal locked path, which
   // refuses it); the body is peeked only when it is small enough, never before these checks.
   if (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || "")) return false;
-  if (LOCK_FREE_PATHS.has(path) || LOCK_FREE_EVENTS.has(path)) return true;
+  if (LOCK_FREE_PATHS.has(path)) return true;
   if (path !== "/admin/api/fullapp") return false;
   const len = Number(request.headers.get("content-length"));
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
@@ -1206,7 +1204,7 @@ body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 .warn{color:#9a6700}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.pk{margin:.2rem 0 .4rem}.chip{display:inline-block;margin:.1rem .2rem .1rem 0;padding:0 .1rem 0 .4rem;border:1px solid #8c959f;border-radius:10px;background:#f6f8fa}.chip button{border:0;background:none;padding:0 .3rem;cursor:pointer;color:#cf222e}.pkb{margin-top:.2rem;padding:.3rem;border:1px solid #d0d7de;border-radius:4px;max-height:220px;overflow:auto}.pkb input{width:100%;box-sizing:border-box;margin-bottom:.3rem}.pko button{margin:.1rem .2rem .1rem 0;border:1px solid #d0d7de;border-radius:10px;background:#fff;cursor:pointer}.pko button.on{background:#ddf4ff;border-color:#0969da}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}.evc{--evb:#fff;--evf:#1f2328;--evm:#656d76;--evl:#d0d7de;--evi:#fff;--eve:#cf222e;--evo:#1a7f37;color-scheme:light;margin-top:1rem;padding:.8rem 1rem;border:1px solid var(--evl);border-radius:8px;background:var(--evb);color:var(--evf);max-width:60rem;box-sizing:border-box}.evc h3{margin:.3rem 0 .5rem;font-size:1rem}.evc .muted{color:var(--evm)}.evc .err{color:var(--eve)}.evc .ok{color:var(--evo)}.evc input,.evc select,.evc button{min-height:2.2rem;box-sizing:border-box;max-width:100%;color:var(--evf);background:var(--evi);border:1px solid var(--evl);border-radius:4px}.evc button{cursor:pointer;padding:.25rem .8rem}.evc button:disabled{cursor:default;opacity:.55}.evc input[type=checkbox]{min-height:0;width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.3rem}.evg{display:grid;grid-template-columns:minmax(7rem,max-content) minmax(0,28rem);gap:.5rem .8rem;align-items:center}.evg .evchk{grid-column:1/-1}.evg input:not([type=checkbox]),.evg select{width:100%}.evw,.evl{list-style:none;padding:0;margin:.3rem 0}.evw li{display:inline-block;margin:.15rem .4rem .15rem 0}.evl{max-height:28rem;overflow:auto}.evl li{padding:.35rem 0;border-top:1px solid var(--evl);overflow-wrap:anywhere}.evl time{color:var(--evm);margin-right:.6rem}@media (max-width:600px){.evc{padding:.6rem}.evg{grid-template-columns:minmax(0,1fr)}.evc button{min-height:2.75rem}.evl time{display:block}}@media (prefers-color-scheme:dark){.evc{--evb:#0d1117;--evf:#e6edf3;--evm:#9198a1;--evl:#3d444d;--evi:#151b23;--eve:#ff7b72;--evo:#3fb950;color-scheme:dark}}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
@@ -1302,7 +1300,17 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p>variables (JSON, optional)<br><textarea id="fagv" rows="2" cols="60" spellcheck="false"></textarea></p>
 <p>account: <input id="faga" class="s9"> <button id="fagdry">Dry run</button> <button id="fagrun" class="danger">Run</button> <span id="fagmsg"></span></p><pre id="fagout" class="fout"></pre></details>
 </section><section data-v="overview"${hid("overview")}>
-<h2>Recent admin events</h2><ul id="log" class="muted"></ul></section></div>
+<h2>Recent admin events</h2><ul id="log" class="muted"></ul>
+<div class="evc" id="evcard"><h3>Keep the events for good</h3>
+<p class="muted">The list above shows only the last 50 events. Switch this on and every event is also written to a repository of yours, one file per week. Lines are only ever added, never changed.</p>
+<p id="evstat" class="muted" role="status"></p>
+<div class="evg"><label class="evchk" for="evon"><input type="checkbox" id="evon"> Write the events to a repository</label>
+<label for="evrepo">Repository</label><input id="evrepo" list="evrepos" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="evrepos"></datalist>
+<label for="evbranch">Branch</label><input id="evbranch" placeholder="main" autocomplete="off" autocapitalize="off" spellcheck="false">
+<label for="evid">Written with</label><select id="evid"></select></div>
+<p><button type="button" id="evsave">Save</button> <button type="button" id="evflush">Write now</button> <span id="evmsg" role="status"></span></p>
+<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
+<div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
 <script nonce="${nonce}">
 const VIEW=${JSON.stringify(view)};
@@ -1432,7 +1440,7 @@ $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
-$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad()}}
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad();evLoad()}}
 let rsLoaded=false;
 async function rpLoad(){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
 $("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
@@ -1607,6 +1615,32 @@ const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);re
 $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
+/* events card */
+let evD=null,evW=null;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+async function evLoad(){if(!onPage("overview"))return;const {s,d}=await api("/admin/api/events");if(s!==200){if(s!==401)$("evmsg").innerHTML=evErr(d,s);return}evD=d;const c=d.cfg,o=d.outbox,l=d.last;
+$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch;
+$("evid").innerHTML=d.identities.map((n)=>'<option value="'+esc(n)+'"'+(n===c.identity?" selected":"")+">"+esc(n==="main"?"main token":n)+"</option>").join("")+(d.identities.indexOf(c.identity)<0?'<option value="'+esc(c.identity)+'" selected>'+esc(c.identity)+" (no longer on the token page)</option>":"");
+$("evstat").textContent=[c.on?"On":"Off",o.count?o.count+(o.count===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
+$("evflush").disabled=!c.repo;
+$("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
+if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
+sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{})}
+$("evsave").onclick=async()=>{const on=$("evon").checked,repo=$("evrepo").value.trim(),branch=$("evbranch").value.trim(),identity=$("evid").value||"main";const c=(evD&&evD.cfg)||{};
+if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
+if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
+$("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity});if(s!==200){$("evmsg").innerHTML=evErr(d,s);return}
+await evLoad();$("evmsg").innerHTML='<span class="ok">saved</span>';load()};
+$("evflush").onclick=async()=>{$("evmsg").textContent="writing…";$("evflush").disabled=true;const {s,d}=await api("/admin/api/events",{action:"flush"},60000);$("evflush").disabled=false;await evLoad();
+$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
+const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;
+if(s!==200){$("evvmsg").innerHTML=evErr(d,s);$("evmore").hidden=!evW.next;return}
+$("evvl").insertAdjacentHTML("beforeend",d.events.map((e)=>"<li><time>"+esc(evTime(e.at))+"</time>"+esc(e.text)+"</li>").join(""));evW.n+=d.events.length;evW.next=d.more?d.next:null;$("evmore").hidden=!d.more;
+$("evvmsg").textContent=evW.n+" of "+d.total+" events, newest first"+(d.bad?" · "+d.bad+" lines could not be read":"");if(!before)$("evview").scrollIntoView({block:"nearest"})}
+$("evweeks").addEventListener("click",(e)=>{const b=e.target.closest("button[data-evw]");if(b)evOpen(b.dataset.evw)});
+$("evmore").onclick=()=>{if(evW&&evW.next)evOpen(evW.path,evW.next)};
+$("evclose").onclick=()=>{evW=null;$("evview").hidden=true};
+/* end events card */
 load();
 </script></body></html>`;
   return new Response(html, {

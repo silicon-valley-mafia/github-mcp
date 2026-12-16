@@ -41,8 +41,9 @@ const GET = {
   connect: ["installations"],
   tests: ["suites"],
   status: ["alerts", "at", "code_guard", "paused", "rerun_dropped", "status"],
+  events: ["cfg", "identities", "last", "outbox", "weeks"],
 };
-const POST = ["listed", "runner-settings", "repos", "connection", "fullapp", "tokens", "backups", "connect", "timer", "mode", "tests", "test", "presets", "wake", "handover", "codeguard", "stop"];
+const POST = ["listed", "runner-settings", "repos", "connection", "fullapp", "tokens", "backups", "connect", "timer", "mode", "tests", "test", "presets", "wake", "handover", "codeguard", "stop", "events"];
 
 test("contract: every /admin/api route answers 401 without a session (never 200, never 404 while the page is on)", async () => {
   const { env } = await setup();
@@ -143,6 +144,22 @@ test("Phase 0b fix (gaOA01 R8): repos without value and connection without profi
   assert.match(r.d.error, /reset: true/);
   assert.equal(env.STATE.m.get("profiles"), before, "stored profile unchanged");
   assert.equal((await raw(env, "/admin/api/repos", { body: { name: "AUDIT_LOG_REPO" }, cookie })).s, 400);
+});
+
+test("contract: an events config save without action, on or repo is refused, the stored settings are kept", async () => {
+  const { env, cookie } = await setup();
+  const ok = await raw(env, "/admin/api/events", { body: { action: "config", on: false, repo: "o/config" }, cookie });
+  assert.equal(ok.s, 200);
+  assert.deepEqual(Object.keys(ok.d).sort(), ["cfg", "ok"]);
+  assert.deepEqual(Object.keys(ok.d.cfg).sort(), ["branch", "identity", "on", "repo"]);
+  const before = env.STATE.m.get("events_cfg");
+  for (const b of [{}, { on: true, repo: "o/config" }, { action: "config", repo: "o/config" }, { action: "config", on: true }, { action: "config", on: true, repo: "" }]) {
+    const r = await raw(env, "/admin/api/events", { body: b, cookie });
+    assert.equal(r.s, 400, JSON.stringify(b));
+    assert.equal(typeof r.d.error, "string");
+  }
+  assert.equal(env.STATE.m.get("events_cfg"), before, "stored settings unchanged");
+  assert.equal((await raw(env, "/admin/api/events?path=nope", { method: "GET", cookie })).s, 400);
 });
 
 test("contract: wake is idempotent and always 200 {ok}", async () => {

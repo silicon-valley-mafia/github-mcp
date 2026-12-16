@@ -146,7 +146,7 @@ test("Phase 0b (gaAA01 S1/S5): which requests may skip the state lock - a closed
   const { adminLockFree } = await import("../src/admin.js");
   const rq = (path, body, h = {}) => { const t = typeof body === "string" ? body : JSON.stringify(body);
     return new Request("https://x" + path, { method: "POST", headers: { "content-type": "application/json", "x-admin": "1", "content-length": String(t.length), ...h }, body: t }); };
-  const yes = [["/admin/api/listed", { value: "" }], ["/admin/api/runner-settings", { values: {} }], ["/admin/api/repos", { name: "x", value: "" }], ["/admin/api/wake", {}],
+  const yes = [["/admin/api/listed", { value: "" }], ["/admin/api/runner-settings", { values: {} }], ["/admin/api/repos", { name: "x", value: "" }], ["/admin/api/wake", {}], ["/admin/api/events", { action: "flush" }],
     ...["run", "graphql", "accounts", "find", "schema", "count"].map((a) => ["/admin/api/fullapp", { action: a }])];
   for (const [p, b] of yes) assert.equal(await adminLockFree(rq(p, b), p), true, p + " " + JSON.stringify(b));
   const no = [["/admin/api/fullapp", { action: "set", on: true }], ["/admin/api/fullapp", { action: "policy" }], ["/admin/api/fullapp", { action: ["run"] }],
@@ -201,7 +201,7 @@ test("wiring: every profile/admin save path takes the lock", () => {
   assert.match(adm, /const s = deps\.lockFree \? await withStateLock\(env, \(e\) => loadState\(e\)\) : await loadState\(env\);/, "S2: fresh login check");
   // Phase 0b: only these named routes skip the request-wide lock (they wait on GitHub / the runner); their KV writes
   // take it themselves. A new route is locked unless it is added here on purpose.
-  assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake"\]\);/);
+  assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake", "\/admin\/api\/events"\]\);/);
   assert.match(adm, /const LOCK_FREE_FULLAPP = new Set\(\["run", "graphql", "accounts", "find", "schema", "count"\]\);/);
   for (const [from, to] of [['path === "/admin/api/listed" && request.method === "POST"', 'path === "/admin/api/runner-settings" && request.method === "GET"'],
     ['path === "/admin/api/runner-settings" && request.method === "POST"', 'path === "/admin/api/repos" && request.method === "GET"'],
