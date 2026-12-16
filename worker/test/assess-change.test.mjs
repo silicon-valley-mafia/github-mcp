@@ -3,12 +3,18 @@
 // pass is one test named with its row number: connection.save (1-92), the unknown kind (93), connection.reset (94-96),
 // connection.preset (26), fullapp.switch (97-100) and timer (105-107). fullapp.policy has no row in the table; its
 // tests are named "extra". Rows 101-104 and 108-124 belong to kinds of a later pass.
+// Review gaOA01 2026-12-16 (agent-webchat-logs handoff/agents/gaOA01/2026-12-16-phase2-review.md): the tests named
+// R1 - R10 are derived from the enforcement code itself (profiles.js checkCall, full-app.js policyProblem, the
+// runner's extra-token rules); rows 2, 47, 50 and 74 of the table called a narrowing a widening or missed one and
+// are corrected here.
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import { assessChange } from "../src/assess-change.js";
 import { applyPreset, BUILTIN_PRESETS } from "../src/admin-status.js";
+import { normalizeProfile, checkCall, extraTokensHeader, workflowsAllowedFor } from "../src/profiles.js";
+import { policyProblem, parseFullAppPolicy, catalog as fullAppCatalog } from "../src/full-app.js";
 
 const tiers = ["read-only", "read-write", "full"];
 const B = { tier: "read-write", enabled: true, repos: ["me/a"], write_branches: ["feat/*"], api_rules: ["GET /repos/**"], allow_tools: ["x"], deny_paths: [".github/**"],
@@ -45,9 +51,12 @@ const text = (r, i = 0) => r.items[i].text;
 
 // ---------- connection.save: rows 1 - 25 (the legacy tests of wideningChanges / riskyChanges) ----------
 test("row 1: nothing changed -> none", () => { is(save(B, B), "none", []); });
-test("row 2: a new write branch -> warn (C15)", () => {
-  const r = is(save(B, P({ write_branches: ["feat/x"] })), "warn", ["write_branches:warn"]);
-  assert.match(text(r), /^Write branches added: feat\/x$/);
+// Row 2 of the table changed feat/* to feat/x and called it a new branch. It is a narrowing (feat/* matches feat/x:
+// profiles.js anyGlob(p.write_branches, b)), so the row now ADDS a branch; the narrowing is asserted next to it.
+test("row 2: a new write branch -> warn (C15); feat/* -> feat/x is a narrowing -> none", () => {
+  const r = is(save(B, P({ write_branches: ["feat/*", "fix/x"] })), "warn", ["write_branches:warn"]);
+  assert.match(text(r), /^Write branches added: fix\/x$/);
+  is(save(B, P({ write_branches: ["feat/x"] })), "none", [], "narrowing");
 });
 test("row 3: narrowing only -> none", () => {
   is(save(B, P({ tier: "read-only", deny_paths: [".github/**", "secrets/**"], calls_per_minute: 5, expires_at: "2026-12-08T00:00:00Z", extra_tokens: "none" })), "none", []);
@@ -215,10 +224,10 @@ test("row 46: token_choice reserve -> user -> warn (C36)", () => {
   const r = is(save(P({ token_choice: "reserve" }), P({ token_choice: "user" })), "warn", ["token_choice:warn"]);
   assert.match(text(r), /^GitHub identity reserve -> user/);
 });
-test("row 47: auto -> user, auto -> reserve, user -> reserve, missing -> missing -> none", () => {
+test("row 47: auto -> user, auto -> reserve, missing -> missing -> none; user -> reserve -> warn (review R6)", () => {
   is(save(P({ token_choice: "auto" }), P({ token_choice: "user" })), "none", [], "auto -> user");
   is(save(P({ token_choice: "auto" }), P({ token_choice: "reserve" })), "none", [], "auto -> reserve");
-  is(save(P({ token_choice: "user" }), P({ token_choice: "reserve" })), "none", [], "user -> reserve");
+  is(save(P({ token_choice: "user" }), P({ token_choice: "reserve" })), "warn", ["token_choice:warn"], "user -> reserve");
   is(save(B, { ...B }), "none", [], "missing -> missing");
 });
 test("row 48: token list -> default -> warn (C33)", () => {
@@ -229,9 +238,11 @@ test("row 49: main added to the token list -> warn (C34)", () => {
   const r = is(save(P({ token_access: ["de-zone"] }), P({ token_access: ["de-zone", "main"] })), "warn", ["token_access:warn"]);
   assert.equal(text(r), "GitHub tokens added: main");
 });
-test("row 50: default -> a list, and a shorter list -> none", () => {
-  is(save(P({ token_access: "default" }), P({ token_access: ["de-zone"] })), "none", [], "default -> list");
+test("row 50: default -> [main], and a shorter list -> none; default -> a NAMED extra token -> warn (review R2)", () => {
+  is(save(P({ token_access: "default" }), P({ token_access: ["main"] })), "none", [], "default -> [main]");
   is(save(P({ token_access: ["main", "de-zone"] }), P({ token_access: ["de-zone"] })), "none", [], "shorter list");
+  const r = is(save(P({ token_access: "default" }), P({ token_access: ["de-zone"] })), "warn", ["token_access:warn"], "default -> a named extra token");
+  assert.match(text(r), /^Extra token\(s\) now named: de-zone: /);
 });
 test("row 51: token list [main] -> default -> warn (C33), never danger", () => { is(save(P({ token_access: ["main"] }), P({ token_access: "default" })), "warn", ["token_access:warn"]); });
 const T2 = ["read-only", "write", "full"];
@@ -291,7 +302,11 @@ test("row 72: workflow writes no longer on everywhere while copies need them -> 
   assert.match(text(r), /^Workflow writes no longer ON everywhere/);
 });
 test("row 73: extra_tokens two names -> one name -> none", () => { is(save(P({ extra_tokens: ["a", "b"] }), P({ extra_tokens: "a" })), "none", []); });
-test("row 74: extra_tokens all -> one name -> none", () => { is(save(P({ extra_tokens: "all" }), P({ extra_tokens: "a" })), "none", []); });
+test("row 74: extra_tokens all -> one name -> warn (review R2: a named token ignores its class); all -> none -> none", () => {
+  const r = is(save(P({ extra_tokens: "all" }), P({ extra_tokens: "a" })), "warn", ["extra_tokens:warn"]);
+  assert.match(text(r), /^Extra token\(s\) now named: a: /);
+  is(save(P({ extra_tokens: "all" }), P({ extra_tokens: "none" })), "none", []);
+});
 test("row 75: extra_tokens none -> default at a writing level -> warn (C29)", () => {
   const r = is(save(P({ extra_tokens: "none" }), P({ extra_tokens: "default" })), "warn", ["extra_tokens:warn"]);
   assert.match(text(r), /^May use EVERY extra token/);
@@ -460,6 +475,362 @@ test("extra: kinds of a later pass answer none for now", () => {
   }
 });
 
+// ---------- review gaOA01 2026-12-16 (R1 - R7): rows derived from the REAL enforcement code ----------
+// Each row first asks the code that decides a call (profiles.js checkCall / workflowsAllowedFor / extraTokensHeader,
+// full-app.js policyProblem) what the change does to one concrete call, and only then asks assessChange. A widening
+// must give an item (warn or danger); a narrowing must give neither warn nor danger. Both directions, every finding.
+const AT = Date.parse("2026-12-16T02:00:00Z");
+const FULL = { tier: "full" };
+const can = (p, tool, args) => checkCall(normalizeProfile(p), tool, args, AT).ok;
+// the call was refused before and is allowed after = the change widens (asked of checkCall, not of assessChange)
+const opens = (a, b, tool, args) => !can(a, tool, args) && can(b, tool, args);
+const calm = (r, note) => { shape(r); assert.ok(r.level === "none" || r.level === "info", `${note || ""} -> ${r.level}: ${sig(r).join(" ")}`); return r; };
+const GQL = { graphql: "query { viewer { login } }" };
+const NEW_REPO = { method: "POST", path: "/user/repos" };
+const MERGE = { owner: "me", repo: "a", pullNumber: 1 };
+const put = (branch, repo = "a") => ({ owner: "me", repo, branch, path: "x.txt", content: "x", message: "m" });
+
+// ----- R1: the PRESENCE of a list is enforced apart from what its patterns match -----
+test("R1 repos: [*] -> [] lifts the GraphQL / account-wide bans -> danger on a writing level, warn on read-only; [] -> [*] is calm", () => {
+  const a = { ...FULL, repos: ["*"] }, b = { ...FULL, repos: [] };
+  assert.ok(opens(a, b, "github_api", GQL), "checkCall: GraphQL was refused while the repo list had an entry");
+  assert.ok(opens({ ...FULL, repos: ["*/*"] }, b, "github_api", NEW_REPO), "checkCall: an account-wide write was refused");
+  assert.ok(can(a, "create_or_update_file", put("main")) && can(b, "create_or_update_file", put("main")), "the repositories themselves were reachable before and after");
+  const r = is(save(a, b), "danger", ["repos:danger"]);
+  assert.match(text(r), /^Repo list emptied \(it was \*\): GraphQL, account-wide API writes/);
+  is(save({ ...FULL, repos: ["*/*"] }, b), "danger", ["repos:danger"]);
+  const ro = is(save({ tier: "read-only", repos: ["*"] }, { tier: "read-only", repos: [] }), "warn", ["repos:warn"]);
+  assert.match(text(ro), /^Repo list emptied/);
+  // the other way adds those bans
+  assert.ok(!opens(b, a, "github_api", GQL) && !opens(b, a, "create_or_update_file", put("main")));
+  calm(save(b, a), "[] -> [*]");
+  is(save(b, a), "none", []);
+});
+test("R1 repos: me/a -> */*/* does not say EVERY repository (it matches none); me/a -> */* does; */* -> me/a is calm", () => {
+  const a = { ...FULL, repos: ["me/a"] };
+  const none = { ...FULL, repos: ["*/*/*"] }, all = { ...FULL, repos: ["*/*"] };
+  assert.ok(!can(none, "create_or_update_file", put("main")) && !can(none, "create_or_update_file", put("main", "b")), "checkCall: */*/* matches no owner/repo");
+  const r = is(save(a, none), "warn", ["repos:warn"]);
+  assert.equal(text(r), "Repositories added: */*/*");
+  assert.ok(!r.items.some((i) => /EVERY/.test(i.text)));
+  assert.ok(opens(a, all, "create_or_update_file", put("main", "b")), "checkCall: */* reaches another repository");
+  const r2 = is(save(a, all), "danger", ["repos:danger"]);
+  assert.equal(text(r2), "Can WRITE to EVERY repository the server reaches (repo list: */*)");
+  assert.ok(!opens(all, a, "create_or_update_file", put("main", "b")));
+  is(save(all, a), "none", []);
+});
+test("R1 repos: an entry an old pattern covers is not new (me/* -> me/*, me/a; case only); a real new one is", () => {
+  const a = { ...FULL, repos: ["me/*"] };
+  assert.ok(!opens(a, { ...FULL, repos: ["me/*", "me/a"] }, "create_or_update_file", put("main")));
+  is(save(a, { ...FULL, repos: ["me/*", "me/a"] }), "none", []);
+  is(save(a, { ...FULL, repos: ["ME/*"] }), "none", [], "glob() has the i flag");
+  is(save(a, { ...FULL, repos: ["me/a"] }), "none", [], "narrowed to one repository");
+  assert.ok(opens(a, { ...FULL, repos: ["me/*", "you/b"] }, "create_or_update_file", { ...put("main", "b"), owner: "you" }));
+  const r = is(save(a, { ...FULL, repos: ["me/*", "you/b"] }), "warn", ["repos:warn"]);
+  assert.equal(text(r), "Repositories added: you/b");
+  // widening a pattern is new as well
+  assert.ok(opens({ ...FULL, repos: ["me/a"] }, a, "create_or_update_file", put("main", "b")));
+  is(save({ ...FULL, repos: ["me/a"] }, a), "warn", ["repos:warn"]);
+});
+test("R1 write_branches: [*] -> [] lifts the merge / raw-write / gh-write bans -> danger; [] -> [*] is calm", () => {
+  const a = { ...FULL, write_branches: ["*"] }, b = { ...FULL, write_branches: [] };
+  assert.ok(opens(a, b, "merge_pull_request", MERGE), "checkCall: a merge was refused while the list had an entry");
+  assert.ok(opens(a, b, "github_api", NEW_REPO), "checkCall: a raw API write was refused");
+  assert.ok(can(a, "create_or_update_file", put("main")), "main itself was writable already");
+  const r = is(save(a, b), "danger", ["write_branches:danger"]);
+  assert.match(text(r), /^Write-branch list emptied \(it was \*\): merges, raw API writes, gh writes/);
+  is(save({ tier: "read-only", write_branches: ["*"] }, { tier: "read-only", write_branches: [] }), "info", ["write_branches:info"]);
+  assert.ok(!opens(b, a, "merge_pull_request", MERGE) && !opens(b, a, "create_or_update_file", put("main")));
+  is(save(b, a), "none", []);
+});
+test("R1 write_branches: */* -> * adds main -> danger; * -> */* is calm", () => {
+  const a = { ...FULL, write_branches: ["*/*"] }, b = { ...FULL, write_branches: ["*"] };
+  assert.ok(opens(a, b, "create_or_update_file", put("main")), "checkCall: */* does not match main, * does");
+  assert.ok(!can(b, "merge_pull_request", MERGE), "the merge ban stays: the list still has an entry");
+  const r = is(save(a, b), "danger", ["write_branches:danger"]);
+  assert.equal(text(r), "Can write to ANY branch, including main (write branches: *)");
+  assert.match(r.items[0].why, /stay refused while the list has an entry/);
+  assert.ok(!opens(b, a, "create_or_update_file", put("main")) && !opens(b, a, "create_or_update_file", put("feat/x")));
+  is(save(b, a), "none", []);
+});
+test("R1 write_branches: feat/* -> feat/x (and case only) is a narrowing -> none; feat/x -> feat/* is a widening -> warn", () => {
+  const wide = { ...FULL, write_branches: ["feat/*"] }, one = { ...FULL, write_branches: ["feat/x"] };
+  assert.ok(!opens(wide, one, "create_or_update_file", put("feat/x")) && !opens(wide, one, "create_or_update_file", put("feat/y")));
+  is(save(wide, one), "none", []);
+  is(save(wide, { ...FULL, write_branches: ["FEAT/*", "feat/x"] }), "none", []);
+  assert.ok(opens(one, wide, "create_or_update_file", put("feat/y")));
+  const r = is(save(one, wide), "warn", ["write_branches:warn"]);
+  assert.equal(text(r), "Write branches added: feat/*");
+});
+test("R1 api_rules: GraphQL paths are query / mutation: '* /*' -> '* *' (or -> empty) opens GraphQL -> danger; back is calm", () => {
+  const a = { ...FULL, api_rules: ["* /*"] }, star = { ...FULL, api_rules: ["* *"] }, empty = { ...FULL, api_rules: [] };
+  assert.ok(can(a, "github_api", { path: "/user" }), "every REST path was allowed");
+  assert.ok(opens(a, star, "github_api", GQL), "checkCall: '* /*' does not match the GraphQL path");
+  assert.ok(opens(a, empty, "github_api", GQL));
+  const r = is(save(a, star), "danger", ["api_rules:danger"]);
+  assert.equal(text(r), "Raw REST / GraphQL calls no longer limited (API rule * *)");
+  is(save(a, empty), "danger", ["api_rules:danger"]);
+  is(save({ tier: "read-only", api_rules: ["* /*"] }, { tier: "read-only", api_rules: ["* *"] }), "warn", ["api_rules:warn"]);
+  assert.ok(!opens(star, a, "github_api", GQL) && !opens(empty, a, "github_api", { path: "/user" }));
+  is(save(star, a), "none", []);
+  is(save(empty, a), "none", []);
+});
+test("R1 api_rules: a GraphQL rule added is new; a rule an old one covers is not; '* *' and empty are enforced alike", () => {
+  const a = { ...FULL, api_rules: ["GET /repos/*"] };
+  const q = { ...FULL, api_rules: ["GET /repos/*", "GRAPHQL query"] };
+  assert.ok(opens(a, q, "github_api", GQL));
+  const r = is(save(a, q), "warn", ["api_rules:warn"]);
+  assert.equal(text(r), "API rules added: GRAPHQL query");
+  const cov = { ...FULL, api_rules: ["GET /repos/*", "get /repos/me/a/releases"] };
+  assert.ok(!opens(a, cov, "github_api", { path: "/repos/me/a/releases" }));
+  is(save(a, cov), "none", []);
+  is(save(q, a), "none", []);
+  // the only test of the list's presence is "p.api_rules.length && !apiRuleMatches(...)": '* *' = no rules
+  const star = { ...FULL, api_rules: ["* *"] }, empty = { ...FULL, api_rules: [] };
+  for (const args of [GQL, { graphql: "mutation { x }" }, NEW_REPO, { path: "/user" }, { method: "DELETE", path: "/repos/me/a" }]) {
+    assert.equal(can(star, "github_api", args), can(empty, "github_api", args), JSON.stringify(args));
+  }
+  is(save(star, empty), "none", []);
+  is(save(empty, star), "none", []);
+  // a rule that does not parse matches nothing: the list still limits
+  assert.ok(!can({ ...FULL, api_rules: ["GET"] }, "github_api", { path: "/user" }));
+  is(save({ ...FULL, api_rules: ["GET"] }, empty), "danger", ["api_rules:danger"]);
+});
+
+// ----- R2: "all" -> names is not a plain narrowing -----
+// runner/extra-tokens.mjs accessOf, ported line by line (the source lines are checked below)
+const accessOf = (header, readOnly, r, write) => {
+  const a = header === "*" ? "*" : header === "-" ? [] : header.split(",");
+  let level;
+  if (a === "*") {
+    if (r.use === "off") return { problem: "only listed" };
+    level = r.use === "read" ? "read" : "full";
+  } else {
+    if (!a.includes(r.name)) return { problem: "may not use" };
+    level = "full";
+  }
+  if (readOnly) level = "read";
+  if (write && level === "read") return { problem: "read-only" };
+  return { level };
+};
+const tokenOpens = (a, b, tok, write) => {
+  const pa = normalizeProfile(a), pb = normalizeProfile(b);
+  return !!accessOf(extraTokensHeader(pa), pa.tier === "read-only", tok, write).problem && !accessOf(extraTokensHeader(pb), pb.tier === "read-only", tok, write).problem;
+};
+const RW = { tier: "read-write" };
+const LISTED = { name: "a", use: "off" }, READ = { name: "a", use: "read" };
+test("R2: the runner lines this section ports are still there", () => {
+  const src = readFileSync(new URL("../../runner/extra-tokens.mjs", import.meta.url), "utf8");
+  for (const line of ['if (a === "*") {', 'if (r.use === "off") return { problem:', 'level = r.use === "read" ? "read" : "full";', 'level = "full";', 'if (readOnlyNow()) level = "read";',
+    'if (write && level === "read") return { problem:']) assert.ok(src.includes(line), line);
+});
+test("R2 extra_tokens: all -> [a] on a writing level frees an 'only listed' / read-only token -> warn; [a] -> all warns as before; [a, b] -> [a] is calm", () => {
+  const all = { ...RW, extra_tokens: "all" }, one = { ...RW, extra_tokens: ["a"] };
+  assert.equal(extraTokensHeader(normalizeProfile(all)), "*");
+  assert.equal(extraTokensHeader(normalizeProfile(one)), "a");
+  assert.ok(tokenOpens(all, one, LISTED, false), "accessOf: a token of class 'only listed' is refused under * and usable when named");
+  assert.ok(tokenOpens(all, one, READ, true), "accessOf: a read-only token may write when named");
+  const r = is(save(all, one), "warn", ["extra_tokens:warn"]);
+  assert.equal(text(r), 'Extra token(s) now named: a: a named token is used even if its class is "only listed", and with write access even if its class is read-only');
+  is(save(RW, one), "warn", ["extra_tokens:warn"], "default at a writing level is * too");
+  // on read-only the named token is still freed for reads
+  assert.ok(tokenOpens({ tier: "read-only", extra_tokens: "all" }, { tier: "read-only", extra_tokens: ["a"] }, LISTED, false));
+  const ro = is(save({ tier: "read-only", extra_tokens: "all" }, { tier: "read-only", extra_tokens: ["a"] }), "warn", ["extra_tokens:warn"]);
+  assert.match(text(ro), /\(read access\)$/);
+  // narrowing: a shorter list, and names -> none
+  const two = { ...RW, extra_tokens: ["a", "b"] };
+  assert.ok(!tokenOpens(two, one, LISTED, true) && !tokenOpens(two, one, { name: "b", use: "full" }, true));
+  is(save(two, one), "none", []);
+  is(save(one, { ...RW, extra_tokens: "none" }), "none", []);
+  is(save(all, { ...RW, extra_tokens: "none" }), "none", []);
+});
+test("R2 token_access: default -> [a] on a writing level -> warn; default -> [main] and a shorter list are calm", () => {
+  const d = { ...RW, token_access: "default" }, one = { ...RW, token_access: ["a"] };
+  assert.equal(extraTokensHeader(normalizeProfile(d)), "*");
+  assert.equal(extraTokensHeader(normalizeProfile(one)), "a");
+  assert.ok(tokenOpens(d, one, LISTED, false) && tokenOpens(d, one, READ, true));
+  const r = is(save(d, one), "warn", ["token_access:warn"]);
+  assert.match(text(r), /^Extra token\(s\) now named: a: /);
+  // [main] names no extra token: header "-"
+  assert.equal(extraTokensHeader(normalizeProfile({ ...RW, token_access: ["main"] })), "-");
+  assert.ok(!tokenOpens(d, { ...RW, token_access: ["main"] }, LISTED, false));
+  is(save(d, { ...RW, token_access: ["main"] }), "none", []);
+  assert.ok(!tokenOpens({ ...RW, token_access: ["main", "a"] }, one, LISTED, true));
+  is(save({ ...RW, token_access: ["main", "a"] }, one), "none", []);
+});
+
+// ----- R3: text is split exactly like profiles.js normalizeProfile (commas only) -----
+test("R3: 'a\\nb' is ONE stored pattern: two blocked tools typed with a line break are no longer blocked -> warn; with a comma -> none", () => {
+  const a = { ...FULL, deny_tools: ["get_me", "search_code"] };
+  const typed = { ...FULL, deny_tools: "get_me\nsearch_code" };
+  assert.deepEqual(normalizeProfile(typed).deny_tools, ["get_me\nsearch_code"], "what the server stores");
+  assert.ok(opens(a, typed, "get_me", {}), "checkCall: get_me is callable again");
+  const r = is(save(a, typed), "warn", ["deny_tools:warn"]);
+  assert.equal(text(r), "Tools no longer blocked: get_me, search_code");
+  const comma = { ...FULL, deny_tools: " get_me , search_code ,, " };
+  assert.deepEqual(normalizeProfile(comma).deny_tools, ["get_me", "search_code"]);
+  assert.ok(!opens(a, comma, "get_me", {}));
+  is(save(a, comma), "none", []);
+  // the same rule for every list field: the assessment sees the stored list
+  for (const [k, v] of [["repos", "me/a\nme/b"], ["write_branches", "feat/*\nmain"], ["api_rules", "GET /repos/**\nPOST /x"], ["allow_tools", "x\nz"], ["deny_paths", ".github/**\nsecrets/**"]]) {
+    const stored = normalizeProfile({ ...B, [k]: v })[k];
+    assert.equal(stored.length, 1, k);
+    assert.deepEqual(save(B, P({ [k]: v })), save(B, P({ [k]: stored })), k + ": text and stored list give the same answer");
+  }
+  // one pattern "x\nz" matches neither x nor z (the s flag only lets * cross the line break): the tool x is gone, nothing is added
+  assert.ok(!opens(B, P({ allow_tools: "x\nz" }), "z", {}));
+});
+
+// ----- R4: workflow_writes is judged by anyGlob (flags "is"), not by spelling -----
+const wfOk = (w, repo) => workflowsAllowedFor(normalizeProfile({ ...FULL, workflow_writes: w }), "create_or_update_file", { owner: "me", repo, branch: "main", path: ".github/workflows/x.yml" });
+const wfSave = (wa, wb) => save({ ...FULL, workflow_writes: wa }, { ...FULL, workflow_writes: wb });
+test("R4 workflow_writes: me/* -> me/a and Me/A -> me/a are not widenings -> none; me/a -> me/* and a lost exclusion are -> danger", () => {
+  // subset
+  assert.ok(wfOk("me/*", "a") && wfOk("me/a", "a") && !wfOk("me/a", "b"));
+  is(wfSave("me/*", "me/a"), "none", []);
+  // case only
+  assert.ok(wfOk("Me/A", "a") && wfOk("me/a", "a"));
+  is(wfSave("Me/A", "me/a"), "none", []);
+  is(wfSave("me/a", "ME/A"), "none", []);
+  // an exclusion added, an exclusion kept under a narrower inclusion, an exclusion that cannot meet the new inclusion
+  is(wfSave("me/*", "me/*, !me/prod"), "none", []);
+  is(wfSave(["me/*", "!me/prod"], ["me/a", "!me/prod"]), "none", []);
+  assert.ok(!wfOk(["me/a"], "prod"));
+  is(wfSave("on, !me/prod", "me/a"), "none", []);
+  is(wfSave(["me/*", "!me/pr*"], ["me/a"]), "none", [], "me/a does not match the old exclusion me/pr*");
+  // real widenings
+  assert.ok(!wfOk("me/a", "b") && wfOk("me/*", "b"));
+  const r = is(wfSave("me/a", "me/*"), "danger", ["workflow_writes:danger"]);
+  assert.match(text(r), /^Workflow-file writes ON \(me\/\*\): /);
+  assert.ok(!wfOk(["me/*", "!me/prod"], "prod") && wfOk("me/*", "prod"));
+  is(wfSave(["me/*", "!me/prod"], "me/*"), "danger", ["workflow_writes:danger"]);
+  is(wfSave(["me/*", "!me/prod"], ["me/prod"]), "danger", ["workflow_writes:danger"], "the new inclusion is the old exclusion");
+  is(wfSave(["me/*", "!me/pr*"], ["me/p*"]), "danger", ["workflow_writes:danger"], "two patterns: no proof, so it warns");
+  is(wfSave("me/a", "on, !me/prod"), "danger", ["workflow_writes:danger"]);
+  is(wfSave("off", "me/a"), "danger", ["workflow_writes:danger"]);
+});
+
+// ----- R5: full_app - what can run, not the configured ceiling alone -----
+const cat = [...fullAppCatalog().values()];
+const TOP = cat.find((c) => c.risk === 5);
+const runs = (policy, c) => policyProblem(parseFullAppPolicy(policy), c) === null;
+const faSave = (a, b) => save({ ...FULL, full_app: a }, { ...FULL, full_app: b });
+test("R5 full_app: '4 -*' -> '5 -*' frees nothing -> no warn / danger; '5 -*' -> '5' frees critical commands -> danger; back is calm", () => {
+  assert.ok(TOP, "the catalog has a risk-5 command");
+  assert.ok(!cat.some((c) => runs("5 -*", c)), "policyProblem: with the deny pattern * no command runs at any level");
+  assert.ok(!runs("4 -*", TOP) && !runs("5 -*", TOP));
+  const r = calm(faSave("4 -*", "5 -*"));
+  assert.deepEqual(sig(r), ["full_app:info"]);
+  assert.equal(text(r), "App commands risk 4 -> 5: no command can run while the deny pattern * is set");
+  const on = is(faSave("off", "5 -*"), "warn", ["full_app:warn"]);
+  assert.match(text(on), /^App commands switched on, up to risk 5 .*deny pattern \* blocks every command/);
+  // removing the broad deny at risk 5
+  assert.ok(runs("5", TOP), "policyProblem: the risk-5 command runs once the deny is gone");
+  const d = is(faSave("5 -*", "5"), "danger", ["full_app:danger", "full_app:danger"]);
+  assert.match(text(d, 0), /^App commands up to risk 5: /);
+  assert.equal(text(d, 1), "App commands: deny pattern(s) removed: * (at risk 5: critical commands may run again)");
+  // any deny removed at risk 5 is red, below risk 5 it stays a warning
+  const del = cat.find((c) => c.risk === 5 && /^delete-/.test(c.name.split("/").pop()));
+  if (del) assert.ok(!runs("5 -delete-*", del) && runs("5", del), del.name);
+  is(faSave("5 -delete-*", "5"), "danger", ["full_app:danger"]);
+  is(faSave("4 -delete-*", "4"), "warn", ["full_app:warn"]);
+  // narrowing: a deny added, the level lowered, a covered deny dropped
+  is(faSave("5", "5 -*"), "none", []);
+  is(faSave("5 -*", "4 -*"), "none", []);
+  is(faSave("5 -delete-* -*", "5 -*"), "none", [], "* covers delete-*");
+  is(faSave("5 -delete-* -delete-a-repository", "5 -delete-*"), "none", [], "delete-* covers delete-a-repository");
+  is(faSave("4 -*", "5 -* tokens"), "danger", ["full_app:info", "full_app:danger"], "credentials stay red");
+});
+
+// ----- R6: token_choice user -> reserve is not surely narrower -----
+test("R6 token_choice: user -> reserve -> warn (and reserve -> user as before); auto -> a pin is calm", () => {
+  const src = readFileSync(new URL("../../runner/token-choice.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes("if (given === undefined || given === null) return { choice: p };"), "a pinned connection always runs as its pin");
+  const r = is(save(P({ token_choice: "user" }), P({ token_choice: "reserve" })), "warn", ["token_choice:warn"]);
+  assert.equal(text(r), "GitHub identity user -> reserve: it always acts as the reserve app / token");
+  is(save(P({ token_choice: "reserve" }), P({ token_choice: "user" })), "warn", ["token_choice:warn"]);
+  // auto lets the caller choose either identity, so a pin only takes a choice away
+  is(save(P({ token_choice: "auto" }), P({ token_choice: "reserve" })), "none", []);
+  is(save(P({ token_choice: "auto" }), P({ token_choice: "user" })), "none", []);
+  is(save(P({ token_choice: "reserve" }), P({ token_choice: "bot" })), "none", [], "the same pin by another name");
+});
+
+// ----- R7: an end date without a zone is read as the Worker reads it (UTC), whatever the zone of the page -----
+const inZone = (tz, fn) => {
+  const old = process.env.TZ;
+  process.env.TZ = tz;
+  try { return fn(); } finally { if (old === undefined) delete process.env.TZ; else process.env.TZ = old; }
+};
+test("R7 expires_at without a zone: the same answer in Los Angeles, Kolkata and UTC, and it is the Worker's answer", () => {
+  const ctx = { now: "2026-12-16T02:00:00Z" };
+  const a = P({ expires_at: "2026-12-16T00:00:00" }), b = P({ expires_at: "2026-12-16T08:00:00.000Z" });
+  // the Worker (its zone is UTC): checkCall refuses a as expired at that moment, and allows b
+  inZone("UTC", () => {
+    assert.equal(checkCall(normalizeProfile({ ...FULL, expires_at: a.expires_at }), "get_me", {}, AT).code, "connection_expired");
+    assert.ok(checkCall(normalizeProfile({ ...FULL, expires_at: b.expires_at }), "get_me", {}, AT).ok);
+  });
+  const answers = ["America/Los_Angeles", "Asia/Kolkata", "UTC"].map((tz) => inZone(tz, () => {
+    assert.equal(new Date(Date.UTC(2026, 11, 16, 12)).getHours(), tz === "UTC" ? 12 : tz === "Asia/Kolkata" ? 17 : 4, "the zone is really in force: " + tz);
+    const r = is(save(a, b, ctx), "warn", ["expires_at:warn"], tz);
+    assert.equal(text(r), "Expired connection works again until 2026-12-16T08:00:00.000Z", tz);
+    // the other way: a live connection gets a zone-less date that is past in UTC -> it stops (info), no warning
+    const back = is(save(b, a, ctx), "info", ["expires_at:info"], tz);
+    assert.match(text(back), /^End date is already past/);
+    // zone-less and zoned spellings of one moment are the same date -> none
+    is(save(P({ expires_at: "2026-12-20T10:00" }), P({ expires_at: "2026-12-20T10:00:00Z" }), ctx), "none", [], tz);
+    is(save(P({ expires_at: "2026-12-20 10:00:00" }), P({ expires_at: "2026-12-20T11:00:00+01:00" }), ctx), "none", [], tz);
+    is(save(P({ expires_at: "Dec 20 2026 10:00" }), P({ expires_at: "2026-12-20T10:00:00Z" }), ctx), "none", [], tz);
+    is(save(P({ expires_at: "2026-12-20" }), P({ expires_at: "2026-12-20T00:00:00Z" }), ctx), "none", [], tz);
+    // a zone-less ctx.now is read the same way
+    is(save(a, b, { now: "2026-12-16T02:00:00" }), "warn", ["expires_at:warn"], tz);
+    // later / earlier by one hour, zone-less on both sides
+    is(save(P({ expires_at: "2026-12-20T10:00" }), P({ expires_at: "2026-12-20T11:00" }), ctx), "warn", ["expires_at:warn"], tz);
+    is(save(P({ expires_at: "2026-12-20T11:00" }), P({ expires_at: "2026-12-20T10:00" }), ctx), "none", [], tz);
+    return JSON.stringify(save(a, b, ctx));
+  }));
+  assert.equal(new Set(answers).size, 1, "one answer in every zone");
+});
+
+// ----- R9: long lists -----
+test("R9: two lists of 20000 entries are compared with Sets (fast), the output keeps the order of the list", () => {
+  const big = Array.from({ length: 20000 }, (_, i) => `me/r${i}`);
+  const t0 = performance.now();
+  const r = is(save({ ...FULL, repos: big }, { ...FULL, repos: ["zz/new2", ...big.slice().reverse(), "aa/new1"] }), "warn", ["repos:warn"]);
+  const ms = performance.now() - t0;
+  assert.equal(text(r), "Repositories added: zz/new2, aa/new1");
+  assert.ok(ms < 2000, `took ${Math.round(ms)} ms`);
+  is(save({ ...FULL, repos: big }, { ...FULL, repos: big.slice().reverse() }), "none", []);
+  // doubles count once
+  is(save({ ...FULL, repos: ["me/a", "me/a"] }, { ...FULL, repos: ["me/a"] }), "none", []);
+  // a hostile pattern (many stars) is not tried as a regular expression: it just counts as new
+  const stars = "a*".repeat(40) + "b";
+  const t1 = performance.now();
+  is(save({ ...FULL, repos: [stars] }, { ...FULL, repos: [stars, "a".repeat(190) + "/c"] }), "warn", ["repos:warn"]);
+  assert.ok(performance.now() - t1 < 1000);
+});
+
+// ----- R10: the reset really lists what the stored settings were holding back -----
+test("R10 connection.reset: the items are the save items of 'stored -> server default', each with its text", () => {
+  const stored = { tier: "read-write", repos: ["*"], write_branches: ["*"], api_rules: ["* /*"], extra_tokens: ["a"], token_choice: "reserve", full_app: "5 -*", workflow_writes: ["me/a"] };
+  const r = is(assessChange("connection.reset", stored, null, { tiers, defaultTier: "read-write" }), "danger",
+    ["reset:warn", "repos:danger", "write_branches:danger", "api_rules:danger", "extra_tokens:warn", "token_choice:warn"]);
+  assert.match(text(r, 0), /^Reset: its stored settings are removed and it gets the server default \(level read-write\)/);
+  assert.match(text(r, 1), /^Repo list emptied \(it was \*\)/);
+  assert.match(text(r, 2), /^Write-branch list emptied \(it was \*\)/);
+  assert.equal(text(r, 3), "Raw REST / GraphQL calls no longer limited (API rules empty)");
+  assert.equal(text(r, 4), "May use EVERY extra token (other accounts' tokens too)");
+  assert.match(text(r, 5), /^GitHub identity no longer pinned \(reserve -> auto\)/);
+  // every item of the reset after the first is exactly the save item
+  const viaSave = assessChange("connection.save", stored, { tier: "read-write" }, { tiers });
+  assert.deepEqual(r.items.slice(1), viaSave.items);
+  assert.ok(r.items.length > 1 && r.items.every((i) => i.text && i.why));
+  // row 94 again, now with the repo item's text and field asserted
+  const r94 = assessChange("connection.reset", B, undefined, { tiers, defaultTier: "read-only" });
+  const repo = r94.items.find((i) => i.field === "repos");
+  assert.deepEqual(repo, { field: "repos", text: "Can READ every repository the server reaches (repo list empty)", why: "An empty repo list means no repository limit.", level: "warn" });
+  assert.deepEqual(r94.items.slice(1), assessChange("connection.save", B, { tier: "read-only" }, { tiers }).items);
+});
+
 // ---------- (a) rebuilt from its own text: the same results ----------
 test("(a) rebuilt from its own .toString() with var __name=(f)=>f, 10 rows give the same results", () => {
   const rebuilt = vm.runInNewContext("var __name=(f)=>f;(" + assessChange.toString() + ")", {});
@@ -476,6 +847,10 @@ test("(a) rebuilt from its own .toString() with var __name=(f)=>f, 10 rows give 
     ["fullapp.switch", OFF, { on: true, app: "full" }, { policies: 3, risk5: 1 }], // row 97
     ["timer", { expires_at: "2026-12-16T03:00:00Z" }, { minutes: 0 }, {}], // row 105
     ["fullapp.policy", "3", "5 tokens", { fullAppOn: false }],
+    // review R1 - R7
+    ["connection.save", { tier: "full", repos: ["*"], write_branches: ["*/*"], api_rules: ["* /*"] }, { tier: "full", repos: [], write_branches: ["*"], api_rules: ["* *"] }, { tiers }],
+    ["connection.save", P({ extra_tokens: "all", deny_tools: ["a", "b"], workflow_writes: "me/*" }), P({ extra_tokens: "a", deny_tools: "a\nb", workflow_writes: "Me/A" }), { tiers }],
+    ["connection.save", P({ full_app: "5 -*", token_choice: "user", expires_at: "2026-12-16T00:00:00" }), P({ full_app: "5", token_choice: "reserve", expires_at: "2026-12-16T08:00:00.000Z" }), { tiers, now: "2026-12-16T02:00:00Z" }],
   ];
   assert.ok(cases.length >= 10);
   for (const [k, a, b, ctx] of cases) {

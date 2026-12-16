@@ -35,29 +35,99 @@ export function assessChange(kind, before, after, ctx) {
     const k = typeof kind === "string" ? kind : "";
     const tiers = Array.isArray(c.tiers) && c.tiers.length ? c.tiers.map((t) => String(t)) : ["read-only", "read-write", "full"];
     const defTi = typeof c.defaultTier === "string" && tiers.indexOf(c.defaultTier) >= 0 ? tiers.indexOf(c.defaultTier) : 0;
-    const nowMs = typeof c.now === "number" ? c.now : c.now === null || c.now === undefined || c.now === "" ? NaN : Date.parse(String(c.now));
+    // A point in time, read the way the Worker reads a stored expires_at. profiles.js keeps the text as it came
+    // ("expires_at: p.expires_at || null") and checkCall does "Date.parse(p.expires_at) > now". The Worker's own time
+    // zone is UTC, so there a date-time WITHOUT a zone means UTC. A browser would read the same text in the admin's
+    // zone, so a zone-less text is read as UTC here by hand (review R7); the page and the Worker then agree.
+    // Whether a text is a date at all is asked of Date.parse, exactly like admin.js does before it answers 400.
+    const when = (v) => {
+      const s = String(v);
+      const ms = Date.parse(s);
+      if (!Number.isFinite(ms)) return NaN;
+      const t = s.trim().replace(/\s*\([^)]*\)\s*$/, "");
+      if (/^([+-]\d{6}|\d{4})-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}([.,]\d+)?)?$/.test(t)) { // ISO date-time, no zone
+        const u = Date.parse(t.replace(" ", "T") + "Z");
+        if (Number.isFinite(u)) return u;
+      }
+      if (/^([+-]\d{6}|\d{4})(-\d{2}(-\d{2})?)?$/.test(t)) return ms; // ISO date only: UTC everywhere
+      if (/(Z|GMT|UTC?|[ECMP][SD]T)$/i.test(t) || /(\d:\d\d(:\d\d(\.\d+)?)?\s*([ap]m)?|GMT|UTC?)\s*[+-]\d{1,2}(:?\d{2})?$/i.test(t)) return ms; // names its zone
+      // any other spelling without a zone ("Dec 16 2026 10:00"): the same wall-clock time, taken as UTC
+      const d = new Date(ms);
+      return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
+    };
+    const nowMs = typeof c.now === "number" ? c.now : c.now === null || c.now === undefined || c.now === "" ? NaN : when(c.now);
     const now = Number.isFinite(nowMs) ? nowMs : null;
 
     // ---------- section 2: normalising (ports of the server parsers) ----------
-    // repos, write_branches, deny_paths, api_rules, allow_tools, deny_tools: array, or text split on commas / new lines
-    const list = (v) => {
+    // repos, write_branches, deny_paths, api_rules, allow_tools, deny_tools: exactly profiles.js normalizeProfile
+    //   const list = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(",") : []).map((x) => String(x).trim()).filter(Boolean);
+    // Text is split on commas ONLY (review R3): "a\nb" is ONE stored pattern, and that is what gets assessed.
+    // Doubles are dropped here (they change nothing for a matcher); the order stays.
+    const uniq = (l) => Array.from(new Set(l));
+    const list = (v) => uniq((Array.isArray(v) ? v : typeof v === "string" ? v.split(",") : []).map((x) => String(x).trim()).filter(Boolean));
+    const words = (v) => (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean);
+    const lower = (v) => words(v).map((x) => x.toLowerCase());
+    // entries of y that x has not, by spelling; a Set, so two long lists are not compared entry by entry (review R9)
+    const plus = (x, y) => { const s = new Set(x); return y.filter((v) => !s.has(v)); };
+    const same = (x, y) => x.length === y.length && !plus(x, y).length;
+    // ---------- pattern matching, as enforced ----------
+    // profiles.js: export function glob(pattern, value) {
+    //   const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is");
+    // Only * is special, letter case does not count, and * also matches "/".
+    const globRe = (p) => {
+      if (p.length > 200 || p.split("*").length > 8) return null; // too long / too many stars to try: counts as "covers nothing"
+      try { return new RegExp("^" + p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is"); } catch (e) { return null; }
+    };
+    // Pattern p covers pattern q (everything q matches, p matches too) when p, used as a glob, matches the TEXT of q:
+    // a star of q can only fall inside a star of p. Without a proof the answer is false, which leads to a warning.
+    const coverer = (pats) => {
+      const res = pats.map(globRe).filter(Boolean);
+      return (q) => q.length <= 200 && res.some((re) => re.test(q));
+    };
+    // entries of y that x has not AND that no entry of x covers: the patterns that can match something new.
+    // The pattern test is skipped for very large lists (then every new spelling counts as new): bounded work (R9).
+    const fresh = (x, y) => {
+      const cand = plus(x, y);
+      if (!cand.length || !x.length || cand.length * x.length > 20000) return cand;
+      const cov = coverer(x);
+      return cand.filter((q) => !cov(q));
+    };
+    const allStar = (s) => /^\*+$/.test(s);
+    // A list is "empty", "all" (an entry that matches every name) or "some". "empty" and "all" are NOT the same thing
+    // (review R1): checkCall tests the list's PRESENCE too. profiles.js checkCall:
+    //   if (p.repos.length && (api.graphql || (api.scope === "global" && api.write))) return no("repo_not_allowed", ...
+    //   if (p.repos.length && /^\/(repositories|gists|notifications)(\/|$)/i.test(api.path)) return no("repo_not_allowed", ...
+    //   if (effect !== "read" && p.write_branches.length) return no("branch_not_allowed", ... a github_api write ...
+    //   if (ghc && effect !== "read" && p.write_branches.length) return no("branch_not_allowed", ... a gh_run write ...
+    //   if (tool === "merge_pull_request" || tool === "enable_pull_request_auto_merge") return no("branch_not_allowed", ...
+    // and checkFullApp: if (p.repos.length && !/^\/repos\/[^/]+\/[^/]+(\/|$)/.test(req.path)) return no("repo_not_allowed", ...
+    // repos are matched as "owner/repo" (anyGlob(p.repos, full)): "*" and "*/*" match every one, "*/*/*" matches none.
+    const repoState = (l) => (!l.length ? "empty" : l.some((s) => /^\*+(\/\*+)?$/.test(s)) ? "all" : "some");
+    // branch names may hold "/" (anyGlob(p.write_branches, b)): only a pattern of stars matches every one; "*/*" misses main.
+    const branchState = (l) => (!l.length ? "empty" : l.some(allStar) ? "all" : "some");
+    // api_rules: "METHOD path-glob". profiles.js apiRuleMatches:
+    //   const m = /^\s*(\S+)\s+(\S.*?)\s*$/.exec(String(r)); if (!m) return false; return glob(m[1], call.method) && glob(m[2], call.path);
+    // call.path is "/..." for REST, but for GraphQL parseApiCall gives { method: "GRAPHQL", path: write ? "mutation" : "query" }:
+    // "* /*" does NOT reach GraphQL, only a path of stars does. A rule that does not parse matches nothing.
+    const apiParse = (l) => {
       const out = [];
-      for (const x of Array.isArray(v) ? v : typeof v === "string" ? v.split(/[,\n]/) : []) {
-        const s = String(x).trim();
-        if (s && !out.includes(s)) out.push(s);
+      for (const r of l) {
+        const m = /^\s*(\S+)\s+(\S.*?)\s*$/.exec(r);
+        if (m) out.push({ m: m[1], p: m[2], text: r });
       }
       return out;
     };
-    const words = (v) => (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean);
-    const lower = (v) => words(v).map((x) => x.toLowerCase());
-    const plus = (x, y) => y.filter((v) => !x.includes(v)); // entries of y that x has not
-    const same = (x, y) => x.length === y.length && !plus(x, y).length;
-    const starOnly = (s) => /^[*\/]+$/.test(s) && s.includes("*");
-    const noLimit = (l) => !l.length || l.some(starOnly); // repos / write_branches: empty, or *, */*, **
-    const apiNoLimit = (l) => !l.length || l.some((r) => {
-      const m = /^\s*(\S+)\s+(\S.*?)\s*$/.exec(r);
-      return !!m && /^\*+$/.test(m[1]) && starOnly(m[2]);
-    });
+    // The presence of the list is tested once only: "if (p.api_rules.length && !apiRuleMatches(p.api_rules, api))".
+    // So here a rule "* *" really is the same as an empty list.
+    const apiState = (l) => (!l.length ? "empty" : apiParse(l).some((r) => allStar(r.m) && allStar(r.p)) ? "all" : "some");
+    // rules of y that can allow a call no rule of x allows (method and path both covered = nothing new)
+    const apiFresh = (x, y) => {
+      const cand = apiParse(plus(x, y));
+      const old = apiParse(x);
+      if (!cand.length || !old.length || cand.length * old.length > 20000) return cand.map((r) => r.text);
+      const olds = old.map((r) => ({ m: globRe(r.m), p: globRe(r.p) })).filter((r) => r.m && r.p);
+      return cand.filter((q) => !(q.m.length <= 200 && q.p.length <= 200 && olds.some((r) => r.m.test(q.m) && r.p.test(q.p)))).map((r) => r.text);
+    };
     // oauth_idle_days -> 0 (never), 1..3650, undefined = invalid; missing / "" / default = 30
     const parseIdle = (v) => {
       if (v === null || v === undefined) return 30;
@@ -83,19 +153,35 @@ export function assessChange(kind, before, after, ctx) {
         if (/^(on|yes|true|all|\*|\*\/\*)$/i.test(raw)) { all = true; continue; }
         const x = raw.replace(/^[!-]\s*/, "");
         if (!/^[A-Za-z0-9_.*-]+\/[A-Za-z0-9_.*-]+$/.test(x) || x.includes("..")) return undefined;
-        if (x !== raw) { if (!exc.includes(x)) exc.push(x); } else if (!inc.includes(x)) inc.push(x);
+        if (x !== raw) exc.push(x); else inc.push(x);
       }
       if (!inc.length && !exc.length) return mkW("on", [], []);
       if (all && inc.length) return undefined; // "on" + an inclusion is contradictory
-      return mkW("list", inc, exc);
+      return mkW("list", uniq(inc), uniq(exc));
     };
     const wwSame = (x, y) => x.k === y.k && same(x.inc, y.inc) && same(x.exc, y.exc);
-    // wider = more repositories may get workflow writes. An inclusion only counts as new when the old list had
-    // inclusions (a list of exclusions alone already means "every repository except ...").
+    // wider = a repository may get workflow writes that could not before. Judged by what is enforced, not by
+    // spelling (review R4). profiles.js workflowsAllowedFor:
+    //   if (w === "on") return true; ...
+    //   return repos.length > 0 && repos.every((r) => !r.includes("*") && (!include.length || anyGlob(include, r)) && !anyGlob(exclude, r));
+    // (anyGlob = the glob above: letter case does not count.) NOT wider only when both hold:
+    //   1. every new inclusion is covered by an old one (no old inclusion = every repository was included already);
+    //   2. every old exclusion is still covered by a new one, or cannot meet any new inclusion.
     const wwWider = (x, y) => {
       if (y.k === "off" || x.k === "on") return false;
-      if (x.k === "off" || y.k === "on") return true;
-      return (!y.inc.length && x.inc.length > 0) || (x.inc.length > 0 && plus(x.inc, y.inc).length > 0) || plus(y.exc, x.exc).length > 0;
+      if (x.k === "off") return true;
+      if (x.inc.length && (!y.inc.length || fresh(x.inc, y.inc).length)) return true;
+      const lost = fresh(y.exc, x.exc); // old exclusions no new exclusion covers
+      if (!lost.length) return false;
+      if (!y.inc.length || lost.length * y.inc.length > 20000) return true;
+      // an old exclusion e and a new inclusion i surely never meet when one has no star and the other does not match it
+      const apart = (e, i) => {
+        const es = e.includes("*"), si = i.includes("*");
+        if (es && si) return false;
+        const re = globRe(es ? e : i);
+        return !!re && !re.test(es ? i : e);
+      };
+      return lost.some((e) => !y.inc.every((i) => apart(e, i)));
     };
     const wwScope = (w) => (w.k === "on" ? "every repository" : !w.inc.length ? "all except " + w.exc.join(", ") : w.inc.join(", "));
     const wwText = (w) => (w.k !== "list" ? w.k : (w.inc.length ? w.inc : ["on"]).concat(w.exc.map((x) => "!" + x)).join(", "));
@@ -111,7 +197,7 @@ export function assessChange(kind, before, after, ctx) {
       if (items.length === 1 && ["*", "on", "yes"].includes(items[0])) return "all";
       if (items.length === 1 && ["-", "off", "no"].includes(items[0])) return "none";
       if (items.length > 20 || items.some((x) => !tokName(x))) return undefined;
-      return items.filter((x, i) => items.indexOf(x) === i).sort();
+      return uniq(items).sort();
     };
     // token_access -> "default" | names (main / reserve aliases mapped); undefined = invalid
     const parseTA = (v) => {
@@ -125,9 +211,9 @@ export function assessChange(kind, before, after, ctx) {
         const n = ["main", "mine", "me", "pat", "user", "primary"].includes(x) ? "main" : ["reserve", "app", "bot"].includes(x) ? "reserve" : x;
         if (["default", "all", "*", "on", "none", "-", "off"].includes(n)) return undefined;
         if (!tokName(n)) return undefined;
-        if (!out.includes(n)) out.push(n);
+        out.push(n);
       }
-      return out;
+      return uniq(out);
     };
     // token_choice -> "auto" | "user" | "reserve"; undefined = invalid
     const parseTC = (v) => {
@@ -141,7 +227,6 @@ export function assessChange(kind, before, after, ctx) {
     // full_app -> "off" | { r, allow, deny, tokens }; undefined = invalid
     const patOk = (q) => /^(perm:[a-z0-9_]{1,80}|kind:[ROUEAG]|cat:[a-z0-9-]{1,60}|[a-z0-9*\/-]{1,120})$/.test(q);
     const patNorm = (p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase());
-    const uniq = (l) => l.filter((x, i) => l.indexOf(x) === i);
     const patList = (v) => {
       if (v === undefined || v === null) return [];
       const arr = words(v).map(patNorm);
@@ -190,7 +275,7 @@ export function assessChange(kind, before, after, ctx) {
       n.x = null;
       n.xText = "";
       if (p.expires_at) {
-        const ms = Date.parse(String(p.expires_at));
+        const ms = when(p.expires_at);
         if (Number.isFinite(ms)) { n.x = ms; n.xText = String(p.expires_at); } else if (fb) { n.x = fb.x; n.xText = fb.xText; }
       }
       n.repos = list(p.repos);
@@ -231,19 +316,39 @@ export function assessChange(kind, before, after, ctx) {
       && a.copy === b.copy && a.listing === b.listing;
 
     // ---------- rules C37 - C44 (full_app), shared by connection.save and fullapp.policy ----------
+    // What can RUN counts, not the configured ceiling alone (review R5). full-app.js policyProblem:
+    //   if (c.risk > policy.max_risk) return `"${c.name}" is risk ${c.risk} ...
+    //   const d = policy.deny.find((p) => patternMatches(p, c, true)); if (d) return ... deny pattern ...
+    //   if (policy.allow.length && !policy.allow.some((p) => patternMatches(p, c))) return ... not in ... allow patterns
+    // A deny pattern of stars matches every command name, so with it no command runs at any risk level.
+    const faBlocked = (p) => p !== "off" && p.deny.some(allStar);
+    const faTop = (p) => p !== "off" && p.r === 5 && !faBlocked(p); // risk-5 commands can really run
+    // patterns of y that can match a command no pattern of x matches. perm: / kind: / cat: are compared by spelling
+    // (patternMatches reads them as exact names, never as globs); a pattern of stars in x covers everything.
+    const faFresh = (x, y) => {
+      if (x.some(allStar)) return [];
+      const named = (q) => /^(perm|kind|cat):/.test(q);
+      const globs = new Set(fresh(x.filter((q) => !named(q)), y.filter((q) => !named(q))));
+      const names = new Set(plus(x, y.filter(named)));
+      return y.filter((q) => globs.has(q) || names.has(q));
+    };
     const faItems = (fa, fb) => {
       const out = [];
       const F = "full_app";
       const aOn = fa !== "off", bOn = fb !== "off";
       const sameWhy = "The connection may run commands of the full-permission App up to that level.";
-      if (bOn && fb.r === 5 && !(aOn && fa.r === 5)) out.push(mk(F, "danger", "App commands up to risk 5: it can run critical, account-wide commands of the full-permission App (delete repositories, change organization / enterprise settings)", "Risk 5 is the top of the ladder.")); // C38
-      if (!aOn && bOn && fb.r < 5) out.push(mk(F, "warn", `App commands switched on, up to risk ${fb.r} (${RISK_TEXT[fb.r]})`, sameWhy)); // C37
+      const blockedWhy = "A deny pattern of stars matches every command, whatever the risk level.";
+      const blocked = faBlocked(fb);
+      if (faTop(fb) && !faTop(fa)) out.push(mk(F, "danger", "App commands up to risk 5: it can run critical, account-wide commands of the full-permission App (delete repositories, change organization / enterprise settings)", "Risk 5 is the top of the ladder.")); // C38
+      if (!aOn && bOn && !faTop(fb)) out.push(mk(F, "warn", `App commands switched on, up to risk ${fb.r} (${RISK_TEXT[fb.r]})` + (blocked ? "; its deny pattern * blocks every command (find / schema still answer)" : ""), sameWhy)); // C37
       if (aOn && bOn) {
-        if (fb.r > fa.r && fb.r < 5) out.push(mk(F, "warn", `App commands risk ${fa.r} -> ${fb.r} (${RISK_TEXT[fb.r]})`, sameWhy)); // C39
-        const gone = plus(fb.deny, fa.deny);
-        if (gone.length) out.push(mk(F, "warn", `App commands: deny pattern(s) removed: ${gone.join(", ")}`, "Those commands are no longer blocked.")); // C40
-        if (fa.allow.length && !fb.allow.length) out.push(mk(F, "warn", "App commands: allow list removed (every command up to the risk level)", "An empty allow list means no command limit.")); // C41
-        const added = fa.allow.length && fb.allow.length ? plus(fa.allow, fb.allow) : [];
+        if (fb.r > fa.r && blocked) out.push(mk(F, "info", `App commands risk ${fa.r} -> ${fb.r}: no command can run while the deny pattern * is set`, blockedWhy)); // C39b
+        else if (fb.r > fa.r && fb.r < 5) out.push(mk(F, "warn", `App commands risk ${fa.r} -> ${fb.r} (${RISK_TEXT[fb.r]})`, sameWhy)); // C39
+        const gone = faFresh(fb.deny, fa.deny);
+        // at risk 5 a removed deny pattern can free critical commands: red (review R5)
+        if (gone.length) out.push(mk(F, fb.r === 5 ? "danger" : "warn", `App commands: deny pattern(s) removed: ${gone.join(", ")}` + (fb.r === 5 ? " (at risk 5: critical commands may run again)" : ""), "Those commands are no longer blocked.")); // C40
+        if (!blocked && fa.allow.length && !fb.allow.length) out.push(mk(F, "warn", "App commands: allow list removed (every command up to the risk level)", "An empty allow list means no command limit.")); // C41
+        const added = !blocked && fa.allow.length && fb.allow.length ? faFresh(fa.allow, fb.allow) : [];
         if (added.length) out.push(mk(F, "warn", `App commands: allow pattern(s) added: ${added.join(", ")}`, "More commands match.")); // C42
       }
       if (bOn && fb.tokens && !(aOn && fa.tokens)) out.push(mk(F, "danger", "App commands may return credentials (tokens) in replies", "The word tokens lets replies carry live tokens.")); // C43
@@ -262,7 +367,7 @@ export function assessChange(kind, before, after, ctx) {
       // enabled
       let quiet = 0; // items that only say "it stops working" (C06, C09): they do not call for the closing note C46
       if (!a.enabled && b.enabled) {
-        const more = (noLimit(b.repos) ? ", every repository" : "") + (wb && noLimit(b.write_branches) ? ", any branch" : "") + (wb && b.ww.k !== "off" ? ", workflow writes" : "");
+        const more = (repoState(b.repos) !== "some" ? ", every repository" : "") + (wb && branchState(b.write_branches) !== "some" ? ", any branch" : "") + (wb && b.ww.k !== "off" ? ", workflow writes" : "");
         add("enabled", "warn", `Connection switched ON (level ${b.tier}${more})`, "A switched-off connection refuses every call; it works again from its next call."); // C05
       }
       if (a.enabled && !b.enabled) { add("enabled", "info", "Connection switched off: its next call is refused (a call already running finishes)", "The Worker reads the profile on each call."); quiet++; } // C06
@@ -272,29 +377,41 @@ export function assessChange(kind, before, after, ctx) {
       if (revived) add("expires_at", "warn", "Expired connection works again" + (b.x !== null ? ` until ${b.xText}` : ""), "It was refusing calls; the new date lifts that."); // C10
       if (a.x !== null && b.x !== null && b.x > a.x && !revived && !(now !== null && b.x <= now)) add("expires_at", "warn", `End date moved later: ${b.xText}`, "It keeps working for longer."); // C08
       if (now !== null && live(a) && b.x !== null && b.x <= now) { add("expires_at", "info", "End date is already past: its next call is refused", "An end date in the past switches it off at once."); quiet++; } // C09
-      // repos
-      const ra = noLimit(a.repos), rb = noLimit(b.repos);
-      if (wb && rb && (!ra || !wa)) add("repos", "danger", "Can WRITE to EVERY repository the server reaches (repo list empty)", "An empty repo list (or a lone *) means no repository limit."); // C11
-      if (!wb && !ra && rb) add("repos", "warn", "Can READ every repository the server reaches (repo list empty)", "An empty repo list means no repository limit."); // C12
-      if (!ra && !rb && plus(a.repos, b.repos).length) add("repos", "warn", `Repositories added: ${plus(a.repos, b.repos).join(", ")}`, "Each list entry is a repository (or pattern) it may use. New entries are always listed, patterns are not compared."); // C13
-      // write_branches
-      const ba = noLimit(a.write_branches), bb = noLimit(b.write_branches);
-      const newBr = !ba && !bb ? plus(a.write_branches, b.write_branches) : [];
-      if (wb && bb && (!ba || !wa)) add("write_branches", "danger", "Can write to ANY branch, including main (write branches empty)", "An empty list means no branch limit; it also lifts the bans on merges, raw API writes and gh writes."); // C14
+      // repos (states "empty" / "all" / "some": see repoState)
+      const rsa = repoState(a.repos), rsb = repoState(b.repos);
+      const ra = rsa !== "some", rb = rsb !== "some";
+      const rHow = rsb === "empty" ? "repo list empty" : "repo list: " + b.repos.filter((x) => /^\*+(\/\*+)?$/.test(x)).join(", ");
+      const rWhy = rsb === "empty" ? "An empty repo list means no repository limit." : "That pattern matches every owner/repo. GraphQL and account-wide API calls stay refused while the list has an entry.";
+      if (wb && rb && (!ra || !wa)) add("repos", "danger", `Can WRITE to EVERY repository the server reaches (${rHow})`, rWhy); // C11
+      if (!wb && !ra && rb) add("repos", "warn", `Can READ every repository the server reaches (${rHow})`, rWhy); // C12
+      // the list itself is gone (it matched everything already): what its presence refused is allowed again (R1)
+      if (rsa === "all" && rsb === "empty" && !(wb && !wa)) add("repos", wb ? "danger" : "warn", "Repo list emptied (it was " + a.repos.join(", ") + "): GraphQL, account-wide API writes, gists / notifications / by-id paths and non-repository App commands are no longer refused", "While the repo list has any entry, calls that cannot be tied to one repository are refused."); // C11p
+      const newRepos = !ra && !rb ? fresh(a.repos, b.repos) : [];
+      if (newRepos.length) add("repos", "warn", `Repositories added: ${newRepos.join(", ")}`, "Each list entry is a repository (or pattern) it may use. An entry is listed unless an old entry surely covers it."); // C13
+      // write_branches (states: see branchState)
+      const bsa = branchState(a.write_branches), bsb = branchState(b.write_branches);
+      const ba = bsa !== "some", bb = bsb !== "some";
+      const newBr = !ba && !bb ? fresh(a.write_branches, b.write_branches) : [];
+      const brGone = bsa === "all" && bsb === "empty"; // the list matched every branch already, now it is gone (R1)
+      if (wb && bb && (!ba || !wa)) add("write_branches", "danger", "Can write to ANY branch, including main (" + (bsb === "empty" ? "write branches empty" : "write branches: " + b.write_branches.filter(allStar).join(", ")) + ")",
+        bsb === "empty" ? "An empty list means no branch limit; it also lifts the bans on merges, raw API writes and gh writes." : "That pattern matches every branch name. Merges, raw API writes and gh writes stay refused while the list has an entry."); // C14
+      if (wb && wa && brGone) add("write_branches", "danger", "Write-branch list emptied (it was " + a.write_branches.join(", ") + "): merges, raw API writes, gh writes, tag pushes and writes that name no branch are no longer refused", "While the list has any entry, writes that cannot be tied to one branch are refused."); // C14p
       if (wb && newBr.length) add("write_branches", "warn", `Write branches added: ${newBr.join(", ")}`, "It may write to more branches."); // C15
-      if (!wb && ((!ba && bb) || newBr.length)) add("write_branches", "info", "Write branches changed: no effect while the level is read-only", "A read-only connection cannot write to any branch."); // C16
-      // deny_paths
+      if (!wb && ((!ba && bb) || newBr.length || brGone)) add("write_branches", "info", "Write branches changed: no effect while the level is read-only", "A read-only connection cannot write to any branch."); // C16
+      // deny_paths (by spelling: the runner checks these paths too, so no pattern reasoning here)
       const gonePaths = plus(b.deny_paths, a.deny_paths);
       if (gonePaths.length) add("deny_paths", wb ? "warn" : "info", `Protected paths removed: ${gonePaths.join(", ")}` + (b.deny_paths.length ? "" : "; git_push is allowed again"), "It may now change those files. git_push is refused while any protected path is set."); // C17
-      // api_rules
-      const aa = apiNoLimit(a.api_rules), ab = apiNoLimit(b.api_rules);
-      if (!aa && ab) add("api_rules", wb ? "danger" : "warn", "Raw REST / GraphQL calls no longer limited (API rules empty)", "Without API rules github_api may call any path its level allows."); // C18
-      if (!aa && !ab && plus(a.api_rules, b.api_rules).length) add("api_rules", "warn", `API rules added: ${plus(a.api_rules, b.api_rules).join(", ")}`, "More raw API calls are allowed."); // C19
+      // api_rules (states: see apiState; "* *" and an empty list are enforced alike)
+      const asa = apiState(a.api_rules), asb = apiState(b.api_rules);
+      if (asa === "some" && asb !== "some") add("api_rules", wb ? "danger" : "warn", "Raw REST / GraphQL calls no longer limited (" + (asb === "empty" ? "API rules empty" : "API rule " + apiParse(b.api_rules).filter((r) => allStar(r.m) && allStar(r.p)).map((r) => r.text).join(", ")) + ")", "Without API rules github_api may call any path its level allows."); // C18
+      const newApi = asa === "some" && asb === "some" ? apiFresh(a.api_rules, b.api_rules) : [];
+      if (newApi.length) add("api_rules", "warn", `API rules added: ${newApi.join(", ")}`, "More raw API calls are allowed."); // C19
       // allow_tools
       if (a.allow_tools.length && !b.allow_tools.length) add("allow_tools", "warn", "Tool allow-list removed: every tool its level permits", "An empty allow-list means no tool limit."); // C20
-      if (a.allow_tools.length && b.allow_tools.length && plus(a.allow_tools, b.allow_tools).length) add("allow_tools", "warn", `Tools added to the allow-list: ${plus(a.allow_tools, b.allow_tools).join(", ")}`, "It may see and call more tools."); // C21
+      const newTools = a.allow_tools.length && b.allow_tools.length ? fresh(a.allow_tools, b.allow_tools) : []; // anyGlob(p.allow_tools, tool)
+      if (newTools.length) add("allow_tools", "warn", `Tools added to the allow-list: ${newTools.join(", ")}`, "It may see and call more tools."); // C21
       // deny_tools
-      const goneTools = plus(b.deny_tools, a.deny_tools);
+      const goneTools = fresh(b.deny_tools, a.deny_tools); // anyGlob(p.deny_tools, tool): a removed entry that a kept one covers frees nothing
       if (goneTools.length) add("deny_tools", "warn", `Tools no longer blocked: ${goneTools.join(", ")}`, "Those tools are callable again."); // C22
       // calls_per_minute
       if (a.cpm !== null && (b.cpm === null || b.cpm > a.cpm)) add("calls_per_minute", "warn", `Rate limit ${a.cpm} -> ${b.cpm === null ? "no limit" : b.cpm} calls/min`, "It may make more calls per minute."); // C23
@@ -321,6 +438,14 @@ export function assessChange(kind, before, after, ctx) {
       const tokWhy = "Extra tokens reach repositories of other accounts.";
       if (!taWide && xb === "all" && xa !== "all") add(tokField, "warn", "May use EVERY extra token (other accounts' tokens too)", tokWhy); // C29
       if (!taWide && Array.isArray(xa) && Array.isArray(xb) && plus(xa, xb).length) add(tokField, "warn", `May use extra token(s): ${plus(xa, xb).join(", ")}`, tokWhy); // C30
+      // "all" -> names is NOT a plain narrowing (review R2). profiles.js extraTokensHeader sends "*" or the names, and
+      // runner/extra-tokens.mjs accessOf honours the class of a token only under "*":
+      //   if (a === "*") { if (r.use === "off") return { problem: ... only for connections that name it ... }; level = r.use === "read" ? "read" : "full"; }
+      //   else { ... if (!l.includes(r.name) && ...) return { problem: ... }; level = "full"; }
+      //   if (readOnlyNow()) level = "read";
+      // A NAMED token is usable even when its class is "only listed", and at full level even when its class is read-only.
+      // The classes are not known here, so this always warns.
+      if (!taWide && xa === "all" && Array.isArray(xb) && xb.length) add(tokField, "warn", `Extra token(s) now named: ${xb.join(", ")}: a named token is used even if its class is "only listed"` + (wb ? ", and with write access even if its class is read-only" : " (read access)"), "Under \"all\" each token keeps its class (off / read-only); a named token does not."); // C30n
       if (a.et === "default" && b.et === "all" && reachSame && !taB) add("extra_tokens", "info", "Extra tokens stay allowed even if the level is lowered to read-only", "\"default\" means none for read-only; \"all\" does not."); // C31
       if (etCh && taB && reachSame) add("extra_tokens", "info", "Extra tokens setting has no effect while \"GitHub tokens it may use\" is a list", "The token list decides alone."); // C32
       if (taA && !taB) add("token_access", "warn", `GitHub tokens: ${a.ta.join(", ")} -> all (default)`, "The allow-list is gone: main token, reserve and extra tokens per the extra-tokens setting."); // C33
@@ -328,6 +453,10 @@ export function assessChange(kind, before, after, ctx) {
       // token_choice
       if (a.tc !== "auto" && b.tc === "auto") add("token_choice", "warn", `GitHub identity no longer pinned (${a.tc} -> auto): the caller can choose`, "With auto the caller's token argument decides."); // C35
       if (a.tc === "reserve" && b.tc === "user") add("token_choice", "warn", "GitHub identity reserve -> user: it always acts with your own token", "Your own token reaches everything your account can."); // C36
+      // review R6: the other way is not surely narrower. runner/token-choice.mjs resolveChoice returns { choice: p } for a
+      // pinned connection: every call then runs as the reserve (a GitHub App installation or RESERVE_PAT), whose
+      // repositories and permissions are its own and need not lie inside those of the owner token.
+      if (a.tc === "user" && b.tc === "reserve") add("token_choice", "warn", "GitHub identity user -> reserve: it always acts as the reserve app / token", "The reserve has its own repositories and permissions; they may reach what your own token does not."); // C36r
       // full_app (C38, C37, C39 - C44)
       for (const it of faItems(a.fa, b.fa)) out.push(it);
       // listing
