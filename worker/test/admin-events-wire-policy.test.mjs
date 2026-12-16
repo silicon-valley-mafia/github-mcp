@@ -111,87 +111,6 @@ test("B1: the 'only for' rule is the runner's rule (same answers for the same pa
   assert.equal(inScope(["owner1"], "owner1/config"), true);
 });
 
-test("B1: a token limited to other repositories is refused (403) for writing AND reading; no GitHub call, no fall-back to main", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }]));
-  assert.equal((await save(env, cookie, "cfgbot")).s, 200, "the name exists, so the settings can be saved");
-  await eventsIdle();
-  const before = Q(env);
-  const f = await flush(env, cookie);
-  assert.equal(f.s, 403, f.text);
-  assert.match(f.d.error, /limited to other repositories on the token page/);
-  assert.equal(Q(env), before, "every event stays queued");
-  assert.equal((await raw(env, "/admin/api/events?path=events/2026/W51.jsonl", { method: "GET", cookie })).s, 403);
-  const list = await raw(env, "/admin/api/events", { method: "GET", cookie });
-  assert.equal(list.s, 200);
-  assert.match(list.d.weeks_error, /limited to other repositories/);
-  assert.deepEqual(g.calls, [], "GitHub was never called");
-  // the owner widens the list: now that token is used, and only that token
-  env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*", "owner1/config"] }], 2));
-  const ok = await flush(env, cookie);
-  assert.equal(ok.s, 200, ok.text);
-  assert.ok(g.auth.length > 0 && g.auth.every((a) => a === `Bearer ${EXTRA}`));
-  // "use: off" (not for default connections) does not stop a token that is named here on purpose
-  env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["owner1"], use: "off" }], 3));
-  await timer(env, cookie, 5);
-  assert.equal((await flush(env, cookie)).s, 200);
-  assert.equal(g.auth.some((a) => a === `Bearer ${PAT}`), false);
-});
-
-test("B1: an App is used only through an approved installation (id AND account), checked on cached tokens too; read-only token for reading", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  const seen = [];
-  const say = (r) => { seen.push(r.text); return r; };
-  env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM }]));
-  assert.equal(say(await save(env, cookie, "histapp")).s, 200);
-  await eventsIdle();
-  const before = Q(env);
-  const none = say(await flush(env, cookie));
-  assert.equal(none.s, 403, none.text);
-  assert.match(none.d.error, /has no approved installation/);
-  assert.deepEqual(g.calls, [], "nothing is asked of GitHub for an App without approvals");
-  let v = 1;
-  for (const approved of [{ 77: { account: "someone-else" } }, { 78: { account: "owner1" } }]) {
-    env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM, approved }], ++v));
-    const r = say(await flush(env, cookie));
-    assert.equal(r.s, 403, JSON.stringify(approved));
-    assert.match(r.d.error, /is not approved on the admin page/);
-  }
-  assert.equal(g.mints(), 0, "no installation token was made");
-  assert.equal(Q(env), before, "every event stays queued");
-  // approved: id 77 on owner1 (GitHub says "Owner1": compared without case)
-  env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM, approved: { 77: { account: "owner1" } } }], ++v));
-  const ok = say(await flush(env, cookie));
-  assert.equal(ok.s, 200, ok.text);
-  assert.deepEqual(g.bodies.at(-1), { repositories: ["config"], permissions: { contents: "write" } }, "a token for this one repository");
-  const list = say(await raw(env, "/admin/api/events", { method: "GET", cookie }));
-  assert.equal(list.d.weeks.length, 1);
-  assert.deepEqual(g.bodies.at(-1).permissions, { contents: "read" }, "the list and the viewer ask for read only");
-  assert.equal(g.mints(), 2);
-  say(await raw(env, `/admin/api/events?path=${list.d.weeks[0].path}`, { method: "GET", cookie }));
-  await timer(env, cookie, 7);
-  assert.equal(say(await flush(env, cookie)).s, 200);
-  assert.equal(g.mints(), 2, "both tokens come from the cache while nothing changed");
-  // approval taken back: refused at once although cached tokens are at hand
-  env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM }], ++v));
-  await timer(env, cookie, 8);
-  const calls = g.calls.length;
-  assert.equal(say(await flush(env, cookie)).s, 403);
-  assert.equal(say(await raw(env, `/admin/api/events?path=${list.d.weeks[0].path}`, { method: "GET", cookie })).s, 403);
-  assert.equal(g.calls.length, calls, "the cached tokens were not used");
-  // the name now belongs to ANOTHER App (removed and added again): a new token is made, the old one is gone
-  env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "99999", secret: PEM, approved: { 77: { account: "owner1" } }, added_at: "2026-12-16T12:00:00Z" }], ++v));
-  assert.equal(say(await flush(env, cookie)).s, 200);
-  assert.equal(g.mints(), 3);
-  assert.equal(g.auth.some((a) => a === `Bearer ${PAT}`), false, "the main token is never used instead");
-  const text = seen.join("\n") + Q(env) + Q(env) + QA(env) + env.STATE.m.get("admin") + env.STATE.m.get(EVENTS_CFG_KEY);
-  for (const secret of [PAT, "ghs_installationtoken", "PRIVATE KEY"]) assert.equal(text.includes(secret), false, secret);
-});
-
 test("B1: resolveIdentity - the cache key holds the App, the permission and the token-page revision; older entries of the name are dropped", async () => {
   const g = github();
   const cache = new Map();
@@ -222,7 +141,7 @@ test("B1 / B4: an unknown identity gets one generic answer; the name that was se
     assert.equal(r.text.includes(name), false, r.text);
   }
   const r = await raw(env, "/admin/api/events", { body: { action: "config", on: true, repo: REPO, identity: "sentinel-name-zzz" }, cookie });
-  assert.equal(r.d.error, 'identity: choose "main" or a name from the token page');
+  assert.equal(r.d.error, 'identity: only "main" (the main token) can be chosen in this version');
   assert.equal(env.STATE.m.has(EVENTS_CFG_KEY), false);
 });
 

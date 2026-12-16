@@ -15,9 +15,7 @@
 // Nothing here may break an admin save: noteEvent / queueEvents never throw and are never awaited by the save.
 import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
-import { loadExtra, openToken } from "./extra-tokens.js";
-import { appJwtWeb } from "./app-key.js";
-import { evCall, _resetEvMemory, freshDoc, confirmDoc, DOC_FRESH_MS } from "./auth-guard.js";
+import { evCall, _resetEvMemory } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
 export const REPLAY_GAP_MS = 900000; // the cron offers the saved receipts again at most this often
@@ -33,10 +31,10 @@ const ADD_TRIES_MS = [0, 300, 1500, 4000]; // offering events to the queue: firs
 const ADD_TIMEOUT_MS = 5000;
 const EMPTY_CFG = { on: false, repo: "", branch: "main", identity: "main", rev: 0 };
 
-const appTokens = new Map(); // App installation tokens for the event files (resolveIdentity keeps them until 5 min before they end)
-let queued = new Set(); // ids the queue has confirmed (this isolate): a save with nothing new makes no call
+let queued = new Set();
+let refused = new Set(); // ids the queue will never take // ids the queue has confirmed (this isolate): a save with nothing new makes no call
 let running = new Set(); // background offers that are not finished
-export function _resetEventsMemory() { appTokens.clear(); queued = new Set(); running = new Set(); _resetEvMemory(); }
+export function _resetEventsMemory() { queued = new Set(); refused = new Set(); running = new Set(); _resetEvMemory(); }
 
 const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e || "")).slice(0, 160)); } catch {} };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
@@ -62,6 +60,7 @@ export const PENDING_CHARS = 150000;
 export function notePending(s, entry) {
   try {
     if (!s || !entry || !isId(entry.id)) return;
+    prunePending(s); // confirmed receipts go first, so the limit below only ever cuts receipts that are really still waiting
     // a doc from before this list existed: start it from the log lines that carry an id (the new line is among them)
     const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, 2000) }])
       : (Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) })).reverse();
@@ -74,28 +73,85 @@ export function notePending(s, entry) {
   } catch (e) { warn("a receipt could not be noted", e); }
 }
 // Before the admin doc is saved: leave out the receipts the queue has confirmed (known in this isolate).
+// A receipt the queue REFUSED for good (no valid id or time) also leaves the list, and is counted as lost.
 export function prunePending(s) {
-  try { if (s && Array.isArray(s.pending) && s.pending.length) s.pending = s.pending.filter((e) => e && !queued.has(e.id)); } catch {}
+  try {
+    if (!s || !Array.isArray(s.pending) || !s.pending.length) return;
+    let lost = 0;
+    s.pending = s.pending.filter((e) => { if (!e) return false; if (refused.has(e.id)) { lost += 1; return false; } return !queued.has(e.id); });
+    if (lost) s.pending_dropped = (Number(s.pending_dropped) || 0) + lost;
+  } catch {}
 }
+// The admin doc is about to be deleted (page switched off, timer ran out) or replaced (switched on again): its
+// receipts that the queue has not confirmed are kept in a KV key of their own - ids, times and texts only, no
+// session, no passcode. One KV read + write, only at that moment and only when there is something to keep. The
+// cron offers them to the queue; switching the page on again takes them back into the new admin doc.
+export const PARKED_KEY = "admin_events_pending";
+function joinReceipts(a, b) {
+  const seen = new Set(), list = [];
+  for (const e of [...a, ...b]) if (e && typeof e.id === "string" && typeof e.at === "string" && !seen.has(e.id)) { seen.add(e.id); list.push({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) }); }
+  list.sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
+  let chars = 0, cut = 0;
+  for (const e of list) chars += e.what.length;
+  while (list.length - cut > PENDING_MAX || (chars > PENDING_CHARS && list.length - cut > 1)) { chars -= list[cut].what.length; cut += 1; }
+  return { list: cut ? list.slice(cut) : list, cut };
+}
+const listOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && !queued.has(e.id));
+export async function parkReceipts(env, s) {
+  try {
+    const mine = listOf(s), lost = Number(s && s.pending_dropped) || 0;
+    if (!mine.length && !lost) return false;
+    const raw = env.__rawState || env.STATE;
+    const old = await raw.get(PARKED_KEY, "json").catch(() => null);
+    const j = joinReceipts(old && Array.isArray(old.pending) ? old.pending : [], mine);
+    await raw.put(PARKED_KEY, JSON.stringify({ pending: j.list, dropped: (Number(old && old.dropped) || 0) + lost + j.cut }));
+    return true;
+  } catch (e) { warn("receipts could not be kept aside", e); return false; }
+}
+// The page is switched on again: the new admin doc `s` takes the receipts of the doc before it (`old`, when there
+// still is one) and the ones kept aside. -> true when there is a kept-aside key to delete AFTER `s` is saved.
+export async function takeReceipts(env, s, old) {
+  try {
+    const raw = env.__rawState || env.STATE;
+    const parked = await raw.get(PARKED_KEY, "json").catch(() => null);
+    const j = joinReceipts(parked && Array.isArray(parked.pending) ? parked.pending : [], listOf(old));
+    s.pending = j.list;
+    const lost = (Number(parked && parked.dropped) || 0) + (Number(old && old.pending_dropped) || 0) + j.cut;
+    if (lost) s.pending_dropped = lost;
+    return !!parked;
+  } catch (e) { warn("receipts could not be taken back", e); return false; }
+}
+export async function dropParked(env) { try { await (env.__rawState || env.STATE).delete(PARKED_KEY); } catch (e) { warn("the kept-aside receipts could not be removed", e); } }
 // The archive record of one receipt: built from these three fields only, whatever else the entry holds.
 const receiptsOf = (s) => (s && Array.isArray(s.pending) ? s.pending
   : (s && Array.isArray(s.log) ? s.log : []).slice().reverse()) // a doc without the list: its log lines, oldest first
-  .filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" }));
+  .filter((e) => e && typeof e.id === "string" && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" }));
+const settled = (id) => queued.has(id) || refused.has(id);
 
-// Offer the doc's log lines to the queue. -> the queue's answer, or null when it could not be reached.
+// Offer the doc's receipts to the queue, OFFER_CHUNK at a time. A receipt counts as handed over only when the
+// queue's answer names its id (taken now or earlier); one it refuses for good is remembered as refused.
+// -> { ok: true, added, count? } when every receipt is settled, or null when some are not (queue not reached).
+export const OFFER_CHUNK = 100;
 async function offer(env, s, { tries = ADD_TRIES_MS } = {}) {
-  const events = receiptsOf(s);
-  if (!events.length || events.every((e) => queued.has(e.id))) return { ok: true, added: 0, skipped: true };
+  let added = 0, last = null;
+  if (!receiptsOf(s).some((e) => !settled(e.id))) return { ok: true, added: 0, skipped: true };
   for (const wait of tries) {
     if (wait) await sleep(wait);
-    let r = null;
-    let timer = null; // cleared when the queue answers, so no timer is left running after the save
-    try { r = await Promise.race([evCall(env, { op: "add", events }), new Promise((res) => { timer = setTimeout(() => res(null), ADD_TIMEOUT_MS); })]); } catch { r = null; }
-    clearTimeout(timer);
-    if (r && r.ok) {
-      for (const e of events) queued.add(e.id);
-      if (queued.size > 2000) queued = new Set([...queued].slice(-1000));
-      return r;
+    for (;;) {
+      const events = receiptsOf(s).filter((e) => !settled(e.id)).slice(0, OFFER_CHUNK);
+      if (!events.length) return { ok: true, added, ...(last ? { count: last.count } : {}) };
+      let r = null;
+      let timer = null; // cleared when the queue answers, so no timer is left running after the save
+      try { r = await Promise.race([evCall(env, { op: "add", events }), new Promise((res) => { timer = setTimeout(() => res(null), ADD_TIMEOUT_MS); })]); } catch { r = null; }
+      clearTimeout(timer);
+      if (!r || !r.ok || !Array.isArray(r.known)) break; // not reached: the next try
+      const before = queued.size + refused.size;
+      for (const id of r.known) if (typeof id === "string") queued.add(id);
+      for (const id of Array.isArray(r.rejected) ? r.rejected : []) if (typeof id === "string") refused.add(id);
+      added += Number(r.added) || 0; last = r;
+      if (queued.size > 4000) queued = new Set([...queued].slice(-2000));
+      if (refused.size > 2000) refused = new Set([...refused].slice(-1000));
+      if (queued.size + refused.size === before && events.every((e) => !settled(e.id))) break; // an answer that settles nothing: do not spin
     }
   }
   return null;
@@ -143,79 +199,9 @@ export async function loadEventsCfg(env, testNow) {
 
 // ---------------------------------------------------------------- identity
 
-// A token of the token page with the limits the owner set there:
-//   PAT -> { token, scope }            App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
-// null when there is none of that name. The limits are checked in resolveIdentity at every use.
-// The token page as it is NOW. A change there (a token removed, an approval taken back, a repository list made
-// smaller) must count at once, and KV can lag behind for up to a minute. Every save of the token page is recorded
-// in the lock object FIRST, with its version number (auth-guard.js DOC_VERSIONED), and is only reported as saved
-// when that worked. So: the object is asked for the newest version it knows, KV is read, and the NEWER of the two
-// is used (KV can only be newer when something wrote it without the object). When the object holds no text (page
-// too big to keep there) KV is used only if it shows at least that version. When the object cannot be asked, or
-// KV is behind and the object has no text, nobody can tell what is current: this throws, and the caller uses no
-// token ("could not be checked"). One call to the object; the sign-in lock is NOT taken.
-export async function tokenPageNow(env) {
-  const d = await freshDoc(env, "extra_tokens");
-  if (!d) throw new Error("token page: the newest version could not be checked");
-  const rawDoc = env.STATE ? await env.STATE.get("extra_tokens", "json") : null;
-  const from = (doc) => loadExtra({ STATE: { get: async () => doc } });
-  const kv = await from(rawDoc);
-  if (rawDoc && rawDoc.unconfirmed && !d.local) {
-    // saved while the object could not record it: usable only once the object knows exactly this version
-    if (d.known && !d.gone && d.ver === kv.version && typeof d.text === "string") return from(JSON.parse(d.text));
-    if (await confirmDoc(env, "extra_tokens", rawDoc)) return kv;
-    const e = new Error("token page: the last change is not confirmed yet");
-    e.unconfirmed = true;
-    throw e;
-  }
-  if (d.local || !d.known) return kv;
-  if (d.gone) return d.age < DOC_FRESH_MS || kv.version === 0 ? loadExtra({ STATE: { get: async () => null } }) : kv;
-  if (kv.version > d.ver) return kv;
-  if (typeof d.text === "string") return loadExtra({ STATE: { get: async () => JSON.parse(d.text) } });
-  if (kv.version === d.ver) return kv;
-  throw new Error("token page: the newest version is not readable yet");
-}
-// What decides whether a token may be used, as one short value: a change of any of it is a new revision. The
-// page's own version number is left out on purpose - it also counts saves that have nothing to do with this token.
-function tokenRev(t) {
-  const approved = Object.entries(t.approved && typeof t.approved === "object" ? t.approved : {}).map(([id, a]) => `${id}=${String((a && a.account) || "").toLowerCase()}`).sort();
-  const scope = (Array.isArray(t.scope) ? t.scope.filter((x) => typeof x === "string") : []).map((x) => x.toLowerCase()).sort();
-  const text = JSON.stringify([t.kind || "", t.app_id || "", t.added_at || "", scope, approved, t.kind === "app" ? [t.enc || "", t.iv || ""] : []]);
-  let a = 0x811c9dc5, b = 0x01000193; // two 32-bit runs (FNV-1a and a shifted sum): a label, not a secret
-  for (let i = 0; i < text.length; i += 1) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 0x01000193) >>> 0; b = (Math.imul(b, 31) + c) >>> 0; }
-  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
-}
-function helpersFor(env, permission) {
-  const find = async (name) => { const d = await tokenPageNow(env); return d.tokens.find((x) => x && x.name === name) || null; };
-  return {
-    cache: appTokens,
-    appJwt: appJwtWeb,
-    permission,
-    // the revision of one token right now; null = gone, or it cannot be told
-    revision: async (name) => { try { const t = await find(name); return t ? tokenRev(t) : null; } catch { return null; } },
-    loadToken: async (name) => {
-      const t = await find(name);
-      if (!t) return null;
-      const scope = Array.isArray(t.scope) ? t.scope.filter((x) => typeof x === "string") : [];
-      const secret = await openToken(env.RUNNER_KEY, t);
-      if (t.kind !== "app") return { token: secret, scope, rev: tokenRev(t) };
-      const approved = Object.entries(t.approved && typeof t.approved === "object" ? t.approved : {})
-        .filter(([id, a]) => /^\d{1,20}$/.test(id) && a && a.account).map(([id, a]) => ({ id, account: String(a.account).toLowerCase() }));
-      return { kind: "app", app_id: t.app_id, key: secret, scope, approved, rev: tokenRev(t) };
-    },
-  };
-}
-// Asked right before every write (deps.guard in flushOutbox): is the token page still the one the token was
-// taken from? null = yes. The main token has no entry on the token page: nothing to ask.
-function writeGuard(h, cfg, id) {
-  if (cfg.identity === "main" || !cfg.identity || id.rev === undefined) return null;
-  return async () => {
-    const now = await h.revision(cfg.identity);
-    if (now !== null && now === id.rev) return null;
-    for (const k of [...appTokens.keys()]) if (k.split("|")[0] === cfg.identity) appTokens.delete(k);
-    return { status: 403, error: "event files: the chosen token was changed or removed on the token page (or the page could not be checked); writing stopped, the events stay waiting" };
-  };
-}
+// In this version the event files are written and read with the MAIN token only (the Worker's own MCP_GH_PAT).
+// Tokens and Apps of the token page are not used here at all, so nothing in this file reads the token page.
+const MAIN_ONLY = 'event files: this version writes with the main token only; set "Written with" to the main token and save';
 // deps for one request / one flush: a clock and a fetch that counts (and stops at `max` calls)
 function depsFor(opts, max = 0) {
   const f = (opts && opts.fetch) || ((...a) => fetch(...a));
@@ -223,13 +209,7 @@ function depsFor(opts, max = 0) {
   d.fetch = (...a) => { if (max && d.calls >= max) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
   return d;
 }
-// The reason an identity cannot be used, for the page. A name that is no longer on the token page is NOT repeated
-// (it is whatever was typed there once); the settings on the page still show which one is chosen.
-const identityError = (id) => {
-  if (id.gone) return { error: "event files: the chosen token is not on the token page any more; choose another one and save", status: 502 };
-  if (id.unreadable) return { error: "event files: the chosen token could not be read or checked just now; nothing was done - try again", status: 502 };
-  return { error: clean(id.error), status: id.policy ? 403 : 502 };
-};
+const identityError = (id) => ({ error: clean(id.error), status: id.policy ? 403 : 502 });
 // The result of the last write as the page gets it: built from known fields only, each of a known form.
 const WEEK_PATH_RE = /^events\/\d{4}\/W\d{2}\.jsonl$/;
 function lastResult(l) {
@@ -241,6 +221,7 @@ function lastResult(l) {
     ok: l.ok === true,
     wrote: (Array.isArray(l.wrote) ? l.wrote : []).filter((p) => typeof p === "string" && WEEK_PATH_RE.test(p)).slice(0, 60),
     error: typeof l.error === "string" && l.error ? clean(l.error) : null,
+    ...(l.superseded === true ? { superseded: true } : {}), ...(l.expired === true ? { expired: true } : {}),
   };
 }
 // The page cursor of the viewer: "o<number>" = how many older events are left. It is made here and holds nothing
@@ -308,18 +289,19 @@ export async function eventsFlush(env, opts = {}) {
         : ok && ok.why === "expired" ? "event files: this write took too long and was given up; writing stopped, the events stay waiting"
         : "event files: this write could not be confirmed with the queue; writing stopped, the events stay waiting" };
     };
-    const h = helpersFor(env, "write");
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, h);
+    const id = cfg.identity === "main" ? await resolveIdentity(env, "main", cfg.repo, deps, { permission: "write" }) : { error: MAIN_ONLY, policy: true };
     if (id.error) { const e = identityError(id); out.errors.push({ path: null, status: e.status, error: e.error }); out.stopped = true; out.identity = e; }
     else {
-      const tokenGuard = writeGuard(h, cfg, id);
       const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
       for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
       for (const path of [...weeks.keys()].sort()) {
         if (deps.calls >= DRAIN_SOFT_CALLS || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
         const items = weeks.get(path);
         const jg = jobGuard(items.map((e) => e.id));
-        deps.guard = async () => (await jg()) || (tokenGuard ? tokenGuard() : null);
+        // B5: ONE question to the queue (job, lease, settings revision and batch are checked together, in one
+        // step inside the object) and it is the LAST thing waited for before the request to GitHub is sent:
+        // flushOutbox calls deps.guard and then builds and sends the PUT without waiting for anything else.
+        deps.guard = jg;
         const r = await flushOutbox(cfg, id, { seq: 0, items, dropped: 0 }, deps);
         const left = new Set(r.outbox.items.map((e) => e.id));
         const ids = items.filter((e) => !left.has(e.id)).map((e) => e.id);
@@ -362,9 +344,22 @@ export async function eventsTick(env, opts = {}) {
     if (d.replay) { // B3: every 15 minutes, one KV read: receipts saved with the admin doc that never reached the queue
       try {
         const raw = env.__rawState || env.STATE;
+        const e2 = { STATE: raw, AUTH_GUARD: env.AUTH_GUARD };
         const doc = await raw.get("admin", "json");
-        const r = doc ? await offer({ STATE: raw, AUTH_GUARD: env.AUTH_GUARD }, doc, { tries: [0] }) : null;
-        if (r && r.added) d.count = r.count;
+        let r = doc ? await offer(e2, doc, { tries: [0] }) : null;
+        if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
+        if (!doc) { // the page is off: receipts kept aside when its doc went (one more KV read; the key is removed once the queue has them all)
+          const parked = await raw.get(PARKED_KEY, "json");
+          if (parked) {
+            r = await offer(e2, parked, { tries: [0] });
+            if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
+            if (r) {
+              const lost = (Number(parked.dropped) || 0) + (Array.isArray(parked.pending) ? parked.pending.filter((e) => e && refused.has(e.id)).length : 0);
+              const told = lost ? await evCall(env, { op: "lost", n: lost }, t) : { ok: true };
+              if (told && told.ok) await raw.delete(PARKED_KEY);
+            }
+          }
+        }
       } catch (e) { warn("receipts could not be offered again", e); }
     }
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once
@@ -404,7 +399,8 @@ export async function eventsGet(env, url, opts = {}) {
     if (sp.has("limit")) { limit = Number(sp.get("limit")); if (!Number.isInteger(limit) || limit < 1) return { status: 400, body: { error: "limit must be a whole number, 1 or more" } }; }
     let before;
     if (sp.has("before") && sp.get("before") !== "") { before = cursor(sp.get("before")); if (before === null) return { status: 400, body: { error: "before must be the `next` value of the page before" } }; }
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
+    if (cfg.identity !== "main") return { status: 403, body: { error: MAIN_ONLY } };
+    const id = await resolveIdentity(env, "main", cfg.repo, deps, { permission: "read" });
     if (id.error) { const e = identityError(id); return { status: e.status, body: { error: e.error } }; }
     let r = await readWeek(cfg, id, path, deps);
     if (r.changed) r = await readWeek(cfg, id, path, deps); // the file moved on between listing and reading: once more
@@ -420,8 +416,6 @@ export async function eventsGet(env, url, opts = {}) {
   const s = opts.s || null;
   const offered = s ? await offer(env, s, { tries: [0] }) : { ok: true };
   const info = await evCall(env, { op: "info", ids: receiptsOf(s).map((e) => e.id) }).catch(() => null);
-  let extraErr = null;
-  const extra = await tokenPageNow(env).catch((e) => { extraErr = e; return null; });
   const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
     // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
     // but not yet taken by the queue
@@ -429,14 +423,12 @@ export async function eventsGet(env, url, opts = {}) {
     // receipts: kept with the admin doc until the queue confirmed them; dropped = lost because more than the limit waited there
     receipts: { kept: receiptsOf(s).length, dropped: Number(s && s.pending_dropped) || 0, max: PENDING_MAX },
     last: info ? lastResult(info.last) : null,
-    identities: ["main", ...(extra ? extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string") : [])],
+    identities: ["main"],
     weeks: [], limits: { week_file_bytes: WEEK_FILE_MAX, waiting_max: 500 } };
   if (cfg.copy_only) body.cfg_unconfirmed = true; // the queue did not answer: this is the stored copy; saving and writing are refused until it does
   if (!info) body.outbox_error = "The number of waiting events is not known just now (the queue did not answer).";
-  if (!extra) body.identities_error = "The token page could not be read just now.";
-  if (extraErr && extraErr.unconfirmed) { body.token_page_unconfirmed = true; body.identities_error = "The last change of the token page is not confirmed yet. Until it is, the event files use no token from that page (the main token still works). Saving the token page again confirms it."; }
   if (cfg.repo) {
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
+    const id = cfg.identity === "main" ? await resolveIdentity(env, "main", cfg.repo, deps, { permission: "read" }) : { error: MAIN_ONLY, policy: true };
     const r = id.error ? identityError(id) : await listWeeks(cfg, id, deps, { maxYears: LIST_MAX_YEARS, beforeYear: sp.get("years_before") || undefined });
     if (r.error) body.weeks_error = clean(r.error); else { body.weeks = r.weeks; if (r.more_before) body.weeks_more = r.more_before; }
   }
@@ -476,12 +468,8 @@ export async function eventsPost(env, b, opts = {}) {
     if (!v.ok) return { status: 400, body: { error: v.error } };
     cfg = { on: body.on, ...v.value };
   }
-  if (cfg.identity !== "main") {
-    let extra;
-    try { extra = await tokenPageNow(env); } catch { return { status: 503, body: { error: "The token page could not be read just now. Nothing was changed; try again.", unavailable: true } }; }
-    // the name that was sent is never repeated in the answer
-    if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: 'identity: choose "main" or a name from the token page' } };
-  }
+  // the name that was sent is never repeated in the answer
+  if (cfg.identity !== "main") return { status: 400, body: { error: 'identity: only "main" (the main token) can be chosen in this version' } };
   const same = old.on === cfg.on && old.repo === cfg.repo && old.branch === cfg.branch && old.identity === cfg.identity;
   if (same) return { status: 200, body: { ok: true, unchanged: true, cfg: { ...cfg, rev: old.rev } } }; // nothing to store: no KV write, no log line
   // The queue object takes the change first and gives it its revision (one higher than before). Only then is it

@@ -248,7 +248,7 @@ test("without the AuthGuard object (local mode): the queue is in memory, the rou
 
 test("source pins: logEvent writes s.log (LOG_MAX) with an id; saveState saves the doc before the queue is offered", () => {
   const adm = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
-  assert.ok(adm.includes('function logEvent(s, what) { const e = { at: new Date().toISOString(), what, id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }'));
+  assert.ok(adm.includes('function logEvent(s, what) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }'));
   assert.ok(adm.includes('async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }'));
   assert.match(adm, /const LOG_MAX = 50;/);
   assert.ok(isId(newEventId()) && newEventId() !== newEventId());
@@ -510,105 +510,6 @@ test("flush: GitHub refuses -> 502 {error}, every event stays, no token in the a
 const tokens = async (list) => JSON.stringify({ version: 1, tokens: await Promise.all(list.map(async (t) => ({ name: t.name, ...(t.app ? { kind: "app", app_id: t.app } : {}), ...(await sealToken(RUNNER_KEY, t.secret)), ...(t.scope ? { scope: t.scope } : {}), ...(t.approved ? { approved: t.approved } : {}), added_at: t.added_at || "2026-12-01T00:00:00Z" }))) });
 const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 
-test("B1: a token limited to other repositories on the token page is refused (403), nothing is written or read with it", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  env.STATE.m.set("extra_tokens", await tokens([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }]));
-  assert.equal((await save(env, cookie, { identity: "cfgbot" })).s, 200, "the name exists: the settings can be saved");
-  await eventsIdle();
-  const n = queue(env).items.length;
-  const f = await flush(env, cookie);
-  assert.equal(f.s, 403, f.text);
-  assert.match(f.d.error, /limited to other repositories/);
-  assert.equal(queue(env).items.length, n, "every event stays");
-  assert.equal(g.calls.length, 0, "GitHub was not called with that token");
-  const view = await raw(env, "/admin/api/events?path=events/2026/W51.jsonl", { method: "GET", cookie });
-  assert.equal(view.s, 403);
-  assert.equal((await raw(env, "/admin/api/events", { method: "GET", cookie })).d.weeks_error.includes("limited to other repositories"), true);
-  assert.equal(g.calls.length, 0);
-  assert.equal(g.auth.some((a) => a === `Bearer ${PAT}`), false, "never falls back to the main token");
-  // the owner widens the scope: now it works, with that token
-  env.STATE.m.set("extra_tokens", await tokens([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*", "owner1/config"] }]));
-  const ok = await flush(env, cookie);
-  assert.equal(ok.s, 200, ok.text);
-  assert.ok(g.auth.length > 0 && g.auth.every((a) => a === `Bearer ${EXTRA}`));
-  // a scope by owner only, and "use: off" (no default connections) do not stop a token that is named here
-  env.STATE.m.set("extra_tokens", JSON.stringify({ ...JSON.parse(await tokens([{ name: "cfgbot", secret: EXTRA, scope: ["owner1"] }])), tokens: JSON.parse(await tokens([{ name: "cfgbot", secret: EXTRA, scope: ["owner1"] }])).tokens.map((t) => ({ ...t, use: "off" })) }));
-  await timer(env, cookie, 5);
-  assert.equal((await flush(env, cookie)).s, 200);
-});
-
-test("B1: an App writes only through an installation the owner approved (id AND account); the viewer asks for read only", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  const seen = [];
-  const say = (r) => { seen.push(r.text); return r; };
-  env.STATE.m.set("extra_tokens", await tokens([{ name: "histapp", app: "12345", secret: PEM }]));
-  assert.equal(say(await save(env, cookie, { identity: "histapp" })).s, 200);
-  await eventsIdle();
-  const n = queue(env).items.length;
-  const none = say(await flush(env, cookie));
-  assert.equal(none.s, 403, none.text);
-  assert.match(none.d.error, /no approved installation/);
-  assert.equal(g.calls.length, 0, "not even the installation is looked up");
-  // approved for another account, or another installation id: refused before any token is made
-  for (const approved of [{ 77: { account: "someone-else" } }, { 78: { account: "owner1" } }]) {
-    env.STATE.m.set("extra_tokens", await tokens([{ name: "histapp", app: "12345", secret: PEM, approved }]));
-    const r = say(await flush(env, cookie));
-    assert.equal(r.s, 403, JSON.stringify(approved));
-    assert.match(r.d.error, /is not approved on the admin page/);
-  }
-  assert.equal(g.calls.filter((c) => /access_tokens/.test(c)).length, 0, "no installation token was made");
-  assert.equal(queue(env).items.length, n);
-  // approved (the account is compared without case)
-  env.STATE.m.set("extra_tokens", await tokens([{ name: "histapp", app: "12345", secret: PEM, approved: { 77: { account: "Owner1" } } }]));
-  const ok = say(await flush(env, cookie));
-  assert.equal(ok.s, 200, ok.text);
-  assert.deepEqual(g.bodies.at(-1), { repositories: ["config"], permissions: { contents: "write" } }, "a token for this repository only");
-  assert.ok(g.auth.some((a) => /^Bearer ghs_installationtoken1x/.test(a)));
-  assert.equal(g.auth.some((a) => a === `Bearer ${PAT}`), false);
-  // reading: a separate read-only token, cached on its own
-  const list = say(await raw(env, "/admin/api/events", { method: "GET", cookie }));
-  assert.deepEqual(list.d.identities, ["main", "histapp"]);
-  assert.deepEqual(g.bodies.at(-1).permissions, { contents: "read" }, "the viewer uses read permission");
-  const mints = () => g.calls.filter((c) => /access_tokens/.test(c)).length;
-  assert.equal(mints(), 2);
-  say(await raw(env, "/admin/api/events", { method: "GET", cookie }));
-  await timer(env, cookie, 7);
-  assert.equal(say(await flush(env, cookie)).s, 200);
-  assert.equal(mints(), 2, "both tokens come from the cache");
-  // approval taken back: refused at once, although a cached token is at hand
-  env.STATE.m.set("extra_tokens", JSON.stringify({ ...JSON.parse(await tokens([{ name: "histapp", app: "12345", secret: PEM }])), version: 2 }));
-  await timer(env, cookie, 8);
-  const revoked = say(await flush(env, cookie));
-  assert.equal(revoked.s, 403);
-  assert.equal(say(await raw(env, "/admin/api/events?path=events/2026/W51.jsonl", { method: "GET", cookie })).s, 403);
-  assert.equal(mints(), 2);
-  // the App is replaced by another one of the same name: the old cached token is not used
-  env.STATE.m.set("extra_tokens", JSON.stringify({ ...JSON.parse(await tokens([{ name: "histapp", app: "99999", secret: PEM, approved: { 77: { account: "owner1" } }, added_at: "2026-12-16T12:00:00Z" }])), version: 3 }));
-  const replaced = say(await flush(env, cookie));
-  assert.equal(replaced.s, 200, replaced.text);
-  assert.equal(mints(), 3, "a new token for the new App");
-  const text = seen.join("\n") + JSON.stringify(queue(env)) + env.STATE.m.get("admin") + env.STATE.m.get(EVENTS_CFG_KEY);
-  for (const secret of [PAT, "ghs_installationtoken", "PRIVATE KEY"]) assert.equal(text.includes(secret), false, secret);
-});
-
-test("B1: a token removed from the token page -> refused, events kept; the name is not needed to be 'main' silently", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  env.STATE.m.set("extra_tokens", await tokens([{ name: "cfgbot", secret: EXTRA }]));
-  await save(env, cookie, { identity: "cfgbot" });
-  await eventsIdle();
-  env.STATE.m.set("extra_tokens", JSON.stringify({ version: 2, tokens: [] }));
-  const gone = await flush(env, cookie);
-  assert.equal(gone.s, 502);
-  assert.ok(queue(env).items.length > 0, "the events stay queued");
-  assert.equal(g.calls.length, 0, "the main token is not used instead");
-});
-
 // ---------------------------------------------------------------- 5. one writer at a time, bound to the destination (B5)
 
 test("B5: the queue steps - one claim at a time, bound to the settings revision; events leave only by id through that claim", () => {
@@ -733,7 +634,7 @@ test("cron: off / waiting / empty cost no KV read and no KV write (one call to t
   const opts = () => ({ fetch: g.fetch, now: () => now, testNow: now });
   const add = (i) => evCall(env, { op: "add", events: [ev(i, new Date(now).toISOString())] }, now);
   const cost = async (want, label) => { STATE.gets.length = 0; STATE.puts.length = 0; env.AUTH_GUARD.ops.length = 0; const calls = g.calls.length; const r = await eventsTick(env, opts());
-    assert.equal(r, want, label); return { admin: STATE.gets.filter((k) => k === "admin").length, gets: STATE.gets.filter((k) => k !== "admin"), puts: STATE.puts.slice(), ops: env.AUTH_GUARD.ops.slice(), gh: g.calls.length - calls }; };
+    assert.equal(r, want, label); return { admin: STATE.gets.filter((k) => k === "admin").length, gets: STATE.gets.filter((k) => k !== "admin" && k !== "admin_events_pending"), puts: STATE.puts.slice(), ops: env.AUTH_GUARD.ops.slice(), gh: g.calls.length - calls }; };
   await add(1);
   // first run ever: the queue does not know the settings -> one KV read, once
   let c = await cost("off", "no settings saved");

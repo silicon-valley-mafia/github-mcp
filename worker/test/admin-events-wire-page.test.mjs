@@ -119,15 +119,16 @@ test("page: the card is on the Overview page, under Recent admin events, with ev
   const html = await r.text();
   const sec = html.slice(html.indexOf("<h2>Recent admin events</h2>"), html.indexOf('<div id="rwarn"'));
   assert.match(sec, /^<h2>Recent admin events<\/h2><ul id="log" class="muted"><\/ul>\s*<div class="evc" id="evcard">/);
-  for (const id of ["evcard", "evon", "evrepo", "evrepos", "evbranch", "evid", "evsave", "evflush", "evmsg", "evstat", "evweeks", "evwmsg", "evview", "evvt", "evvl", "evmore", "evclose", "evvmsg"]) {
+  for (const id of ["evcard", "evon", "evrepo", "evrepos", "evbranch", "evwith", "evsave", "evflush", "evmsg", "evstat", "evweeks", "evwmsg", "evview", "evvt", "evvl", "evmore", "evclose", "evvmsg"]) {
     assert.equal(html.split(`id="${id}"`).length - 1, 1, "one element with id " + id);
     assert.ok(sec.includes(`id="${id}"`), id + " is in the events section");
   }
   assert.match(sec, /<input id="evrepo" list="evrepos"/, "repository: pick from the list or type");
-  assert.match(sec, /<select id="evid"><\/select>/);
+  assert.doesNotMatch(html, /id="evid"|<select[^>]*id="ev/, "no choice of who writes: the main token only");
+  assert.match(sec, /<span>Written with<\/span><span id="evwith">the main token<\/span>/);
   assert.match(sec, /<div id="evview" hidden>/, "the week viewer starts closed");
   assert.match(sec, /<h3>Older weeks<\/h3>/);
-  for (const l of ["evon", "evrepo", "evbranch", "evid"]) assert.ok(sec.includes(`<label for="${l}"`) || sec.includes(`<label class="evchk" for="${l}"`), "a label for " + l);
+  for (const l of ["evon", "evrepo", "evbranch"]) assert.ok(sec.includes(`<label for="${l}"`) || sec.includes(`<label class="evchk" for="${l}"`), "a label for " + l);
   assert.doesNotMatch(sec, /type="password"|passcode|master password/i, "the card never asks for the password again");
   assert.doesNotMatch(sec.replace(/<[^>]*>/g, " "), /flush|outbox|KV|jsonl|ISO|cron/i, "plain words on the card");
   // the section belongs to the Overview page: shown there, hidden on the others
@@ -172,7 +173,6 @@ test("card: first load shows Off, the repository choices and the main token only
   assert.equal(c.$("evon").checked, false);
   assert.equal(c.$("evrepo").value, "");
   assert.equal(c.$("evbranch").value, "main");
-  assert.equal(c.$("evid").innerHTML, '<option value="main" selected>main token</option>');
   assert.match(c.$("evstat").textContent, /^Off · \d+ events are waiting to be written$/);
   assert.equal(c.$("evflush").disabled, true, "nothing to write to yet");
   assert.equal(c.$("evwmsg").textContent, "Choose a repository and save first.");
@@ -309,25 +309,20 @@ test("card: GitHub refuses -> the error is shown in plain words (escaped), nothi
   assert.equal(shown(c).includes(PAT), false);
 });
 
-test("card: the identity list holds names from the token page, never a token value", async () => {
+test("card: 'Written with' offers the main token only, even when the token page holds tokens and Apps; no token value on the card", async () => {
   const { env, cookie } = await setup();
   const g = github();
   globalThis.fetch = g.fetch;
   env.STATE.m.set("extra_tokens", JSON.stringify({ version: 1, tokens: [{ name: "cfgbot", ...(await sealToken(RUNNER_KEY, EXTRA)) }, { name: "histapp", kind: "app", app_id: "12345", ...(await sealToken(RUNNER_KEY, "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----")) }] }));
   const c = await card(env, cookie);
   await c.run("evLoad()");
-  assert.equal(c.$("evid").innerHTML, '<option value="main" selected>main token</option><option value="cfgbot">cfgbot</option><option value="histapp">histapp</option>');
-  c.$("evon").checked = true; c.$("evrepo").value = "me/site"; c.$("evid").value = "cfgbot";
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
   await c.$("evsave").onclick();
   await c.settle();
-  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).identity, "cfgbot");
-  assert.match(c.$("evid").innerHTML, /<option value="cfgbot" selected>cfgbot<\/option>/);
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).identity, "main");
   await c.$("evflush").onclick();
   assert.match(c.$("evmsg").innerHTML, /written to/);
   for (const secret of [PAT, EXTRA]) assert.equal((shown(c) + c.html).includes(secret), false, secret);
   assert.equal(shown(c).includes("PRIVATE KEY"), false, "no key on the card");
-  // the token is removed from the token page: the card still shows what is stored, and says so
-  env.STATE.m.set("extra_tokens", JSON.stringify({ version: 2, tokens: [] }));
-  await c.run("evLoad()");
-  assert.match(c.$("evid").innerHTML, /<option value="cfgbot" selected>cfgbot \(no longer on the token page\)<\/option>$/);
 });
+

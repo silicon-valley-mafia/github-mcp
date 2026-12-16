@@ -8,7 +8,7 @@
 // Sentinels are inert test values, never real secrets.
 import { evInit, planFlush } from "../src/admin-events.js";
 import { wrapState, withStateLock, evCall } from "../src/auth-guard.js";
-import { tokenPageNow, eventsTick, notePending, PENDING_MAX } from "../src/admin-events-routes.js";
+import { eventsTick, notePending, PENDING_MAX } from "../src/admin-events-routes.js";
 import { settingsSource } from "../src/admin.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -119,86 +119,6 @@ const tokDoc = (env) => JSON.parse(env.STATE.m.get("extra_tokens"));
 const adminDoc = (env) => JSON.parse(env.STATE.m.get("admin"));
 
 // ---------------------------------------------------------------- 0. token-page saves keep working
-
-test("0: with the lock object down a token-page save still works (KV, as before); it is marked unconfirmed and the event files use no extra token until the object knows it", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  const v1 = await page([{ name: "cfgbot", secret: EXTRA }, { name: "other", secret: "other-pat-0000000000000" }], 1);
-  await wrapState(env).STATE.put("extra_tokens", v1);
-  assert.equal((await save(env, cookie, "cfgbot")).s, 200);
-  await eventsIdle();
-  // the object cannot record the save
-  let back = blockObj(env, (b) => b.op === "doc_put" && b.name === "extra_tokens");
-  const r = await raw(env, "/admin/api/tokens", { body: { action: "remove", name: "other" }, cookie });
-  assert.equal(r.s, 200, r.text);
-  assert.equal(r.d.unconfirmed, true, "the page is told");
-  assert.deepEqual(r.d.tokens.map((t) => t.name), ["cfgbot"]);
-  assert.deepEqual(tokDoc(env).tokens.map((t) => t.name), ["cfgbot"], "the save happened");
-  assert.equal(tokDoc(env).version, 2); assert.equal(tokDoc(env).unconfirmed.why, "unreachable");
-  assert.equal(rec(env).ver, 1);
-  assert.equal((await raw(env, "/admin/api/tokens", { method: "GET", cookie })).d.unconfirmed, true);
-  await eventsIdle();
-  const before = Q(env);
-  // the event files: no extra token while it is not confirmed; nothing sent to GitHub; events kept; the list says why
-  const f = await flush(env, cookie);
-  assert.equal(f.s, 502, f.text);
-  assert.match(f.d.error, /could not be read or checked/);
-  assert.deepEqual(g.calls, []); assert.equal(Q(env), before);
-  const list = await raw(env, "/admin/api/events", { method: "GET", cookie });
-  assert.equal(list.s, 200); assert.equal(list.d.token_page_unconfirmed, true); assert.match(list.d.identities_error, /not confirmed yet/);
-  assert.deepEqual(list.d.identities, ["main"]);
-  back();
-  // the object answers again: the first use hands it the saved page; from then on it is used
-  const ok = await flush(env, cookie);
-  assert.equal(ok.s, 200, ok.text);
-  assert.equal(rec(env).ver, 2); assert.equal(JSON.parse(rec(env).text).unconfirmed, undefined);
-  assert.equal((await raw(env, "/admin/api/events", { method: "GET", cookie })).d.token_page_unconfirmed, undefined);
-  // the next save of the token page under the lock starts from the KV-only save (not from the object's older copy) and clears the mark
-  env.AUTH_GUARD.storage.set("doc:extra_tokens", { text: v1, at: Date.now(), ver: 1 });
-  const r2 = await raw(env, "/admin/api/tokens", { body: { action: "class", name: "cfgbot", use: "read" }, cookie });
-  assert.equal(r2.s, 200, r2.text); assert.equal(r2.d.unconfirmed, undefined);
-  assert.deepEqual(tokDoc(env).tokens.map((t) => t.name), ["cfgbot"], "the removal was not undone");
-  assert.equal(tokDoc(env).version, 3); assert.equal(tokDoc(env).unconfirmed, undefined);
-  assert.equal(rec(env).ver, 3);
-  // main token: never affected
-  back = blockObj(env, (b) => b.name === "extra_tokens");
-  assert.equal((await save(env, cookie, "main")).s, 200);
-  await eventsIdle();
-  assert.equal((await flush(env, cookie)).s, 200);
-  back();
-});
-
-test("0: a KV failure after the object took the save is told to the object; an older version arriving late is saved as before but stays unconfirmed", async () => {
-  const { env } = await setup();
-  const e = wrapState(env);
-  const mk = (v, scope) => page([{ name: "cfgbot", secret: EXTRA, ...(scope ? { scope } : {}) }], v);
-  const v1 = await mk(1);
-  await e.STATE.put("extra_tokens", v1);
-  assert.equal(rec(env).ver, 1); assert.equal(rec(env).text, v1);
-  const kvBack = kvFail(env, (k) => k === "extra_tokens");
-  await assert.rejects(async () => e.STATE.put("extra_tokens", await mk(2)), /kv down/);
-  kvBack();
-  assert.equal(rec(env).ver, 1); assert.equal(rec(env).text, undefined);
-  assert.equal((await tokenPageNow(e)).version, 1, "KV shows exactly the version the object remembers: KV is used");
-  // v3 saved; then a writer that started from an old copy and does not hold the lock comes with v2
-  await e.STATE.put("extra_tokens", await mk(3, ["friend/*"]));
-  await e.STATE.put("extra_tokens", await mk(2));
-  assert.equal(tokDoc(env).version, 2, "saved, as it always was");
-  assert.equal(tokDoc(env).unconfirmed.why, "older");
-  assert.equal(rec(env).ver, 3, "the object did not go back");
-  await assert.rejects(() => tokenPageNow(e), (err) => err.unconfirmed === true);
-  assert.equal(rec(env).ver, 3);
-  assert.deepEqual(e.__docNotes, ["extra_tokens"]);
-  // a save under the state lock is always taken and confirms the page again
-  await withStateLock(e, async (le) => { await le.STATE.put("extra_tokens", await mk(4)); });
-  assert.equal(rec(env).ver, 4); assert.equal(tokDoc(env).unconfirmed, undefined);
-  assert.equal((await tokenPageNow(e)).version, 4);
-  // the record is kept for good: an old KV copy at this edge does not win
-  env.AUTH_GUARD.storage.set("doc:extra_tokens", { ...rec(env), at: Date.now() - 7 * 86400000 });
-  env.STATE.m.set("extra_tokens", await mk(2));
-  assert.equal((await tokenPageNow(e)).version, 4);
-});
 
 // ---------------------------------------------------------------- B3
 

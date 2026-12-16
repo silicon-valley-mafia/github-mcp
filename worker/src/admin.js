@@ -30,7 +30,8 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
-import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, parkReceipts, takeReceipts, dropParked } from "./admin-events-routes.js";
+import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -59,7 +60,8 @@ async function loadState(env) {
 // the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
 // run out while nobody opens the page.
 async function expireAdmin(env, s) {
-  queueEvents(env, s); // B3: the doc goes; its receipts are handed to the queue first (in the background)
+  await parkReceipts(env, s); // B3: the doc goes; receipts the queue has not confirmed are kept aside first
+  queueEvents(env, s);
   await env.STATE.delete("admin");
   await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
   // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
@@ -76,6 +78,7 @@ async function expireAdmin(env, s) {
 export async function adminCleanupTick(env) {
   const s = await env.STATE.get("admin", "json");
   if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
+    await parkReceipts(env, s);
     queueEvents(env, s);
     await env.STATE.delete("admin");
     await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
@@ -405,7 +408,7 @@ async function suggestions(env) {
 // log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
 // (admin-events-routes.js).
 async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
-function logEvent(s, what) { const e = { at: new Date().toISOString(), what, id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }
+function logEvent(s, what) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -465,6 +468,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
+    await parkReceipts(env, await env.STATE.get("admin", "json").catch(() => null)); // B3: receipts not yet in the queue outlive the doc
     await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
@@ -480,8 +484,10 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     // A pending clean-up from an earlier expiry must not run now: it would delete the passcode this run just wrote.
     await env.STATE.delete("admin_cleanup");
     const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: wanted || (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
+    const parked = await takeReceipts(env, s, old); // B3: receipts of the doc before and the ones kept aside
     logEvent(s, `enabled by workflow (new passcode; earlier sessions ended; login mode: ${loginMode(s, env)})`);
     await saveState(env, s);
+    if (parked) await dropParked(env);
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
   }
@@ -580,11 +586,6 @@ export async function handleAdmin(request, env, path, deps) {
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
-  // The token page was saved while the lock object could not record it: the save is done (KV), and the answer says
-  // so, so the page can tell the owner that the event files use no extra token until it is confirmed.
-  if (path === "/admin/api/tokens" && res.status === 200 && Array.isArray(env.__docNotes) && env.__docNotes.includes("extra_tokens")) {
-    try { const d = await res.clone().json(); if (d && typeof d === "object" && !Array.isArray(d)) return j({ ...d, unconfirmed: true }, 200); } catch {}
-  }
   return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
@@ -593,15 +594,11 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
-  const s = deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
+  // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
+  // decides (page on, timer, login) - no unlocked read before it. The lock is held for that read only.
+  const fresh = deps.lockFree || (path === "/admin/api/events" && request.method === "GET");
+  const s = fresh ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
-  // B6: so does reading the event files (a GET that uses GitHub credentials): page still on and login still valid in
-  // the newest admin doc. The lock is held for the read of the admin doc only, never over a call to GitHub.
-  if (!deps.lockFree && path === "/admin/api/events" && request.method === "GET") {
-    const now = await withStateLock(env, (e) => loadState(e));
-    if (!now) return notFound();
-    if (!(await sessionOk(request, now))) return j({ error: "login required" }, 401);
-  }
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
@@ -653,7 +650,8 @@ async function handleAdminLocked(request, env, path, deps) {
       tiers: TIERS, default_tier: profileFor({ connections: {} }, "", env).tier,
       profiles_enforced: String(env.PROFILES || "on").toLowerCase() !== "off",
       listed: { value: parseListed(env.LISTED_TOOLS).value ?? "", names: listedExtras(env), defaults: DEFAULT_LISTED },
-      ...(await connectionsView(env, clientKeys)), log: s.log || [],
+      // B4: time and text only, cleaned again on the way out (lines logged by an older version); ids stay inside
+      ...(await connectionsView(env, clientKeys)), log: (s.log || []).map((e) => ({ at: e && e.at, what: scrubEvent(e && e.what) })),
     });
   }
 
@@ -941,10 +939,7 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   // #131 extra GitHub tokens (other accounts' PATs). The page never receives a token back.
-  if (path === "/admin/api/tokens" && request.method === "GET") {
-    const rawTok = await env.STATE.get("extra_tokens", "json");
-    return j({ ...publicView(await loadExtra({ STATE: { get: async () => rawTok } })), runner: await loadRunnerStatus(env), ...(rawTok && rawTok.unconfirmed ? { unconfirmed: true } : {}) });
-  }
+  if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });
   if (path === "/admin/api/tokens" && request.method === "POST") {
     const b = await readBody(request);
     const r = await extraAdmin(env, b, { origin: new URL(request.url).origin });
@@ -964,7 +959,7 @@ async function handleAdminLocked(request, env, path, deps) {
       : b.action === "approve_install" ? `App "${r.approved.name}": approved installation ${r.approved.id} (${r.approved.account})`
       : b.action === "revoke_install" ? `App "${r.revoked.name}": revoked installation ${r.revoked.id} (${r.revoked.account})`
       : b.action === "remove" ? `removed "${String(b.name)}"` : b.action === "default" ? `default preference ${r.prefer_default}`
-      : b.action === "rules" ? `repository rules: ${r.repo_rules.length ? r.repo_rules_text.split("\n").join("; ") : "none"}`
+      : b.action === "rules" ? `repository rules: ${r.repo_rules.length} rule(s) saved` // B4: not the editor text (it keeps typed comments)
       : b.action === "internal" ? `internal actions use: ${r.internal_token || "auto"}` : `"${String(b.name)}" prefers ${String(b.prefer)}`;
     logEvent(s, `extra token: ${what}`);
     await saveState(env, s);
@@ -1357,7 +1352,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <div class="evg"><label class="evchk" for="evon"><input type="checkbox" id="evon"> Write the events to a repository</label>
 <label for="evrepo">Repository</label><input id="evrepo" list="evrepos" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="evrepos"></datalist>
 <label for="evbranch">Branch</label><input id="evbranch" placeholder="main" autocomplete="off" autocapitalize="off" spellcheck="false">
-<label for="evid">Written with</label><select id="evid"></select></div>
+<span>Written with</span><span id="evwith">the main token</span></div>
 <p><button type="button" id="evsave">Save</button> <button type="button" id="evflush">Write now</button> <span id="evmsg" role="status"></span></p>
 <h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
 <div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
@@ -1669,13 +1664,12 @@ $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="
 let evD=null,evW=null;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
 async function evLoad(){if(!onPage("overview"))return;const {s,d}=await api("/admin/api/events");if(s!==200){if(s!==401)$("evmsg").innerHTML=evErr(d,s);return}evD=d;const c=d.cfg,o=d.outbox,l=d.last;
 $("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch;
-$("evid").innerHTML=d.identities.map((n)=>'<option value="'+esc(n)+'"'+(n===c.identity?" selected":"")+">"+esc(n==="main"?"main token":n)+"</option>").join("")+(d.identities.indexOf(c.identity)<0?'<option value="'+esc(c.identity)+'" selected>'+esc(c.identity)+" (no longer on the token page)</option>":"");
 const n=o?o.count+(o.unqueued||0):0;$("evstat").textContent=[c.on?"On":"Off",!o?d.outbox_error:n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
 $("evflush").disabled=!c.repo;
 $("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
 sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{})}
-$("evsave").onclick=async()=>{const on=$("evon").checked,repo=$("evrepo").value.trim(),branch=$("evbranch").value.trim(),identity=$("evid").value||"main";const c=(evD&&evD.cfg)||{};
+$("evsave").onclick=async()=>{const on=$("evon").checked,repo=$("evrepo").value.trim(),branch=$("evbranch").value.trim(),identity="main";const c=(evD&&evD.cfg)||{};
 if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
 $("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity});if(s!==200){$("evmsg").innerHTML=evErr(d,s);return}

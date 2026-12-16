@@ -639,8 +639,7 @@ one JSON line per event: `at`, `text`, `seq`), append-only.
 
 The card **Keep the events for good** sits under the event list on the Overview page:
 - **Write the events to a repository** (on / off), **Repository** (pick from the list or type `owner/repo`),
-  **Branch** (empty = `main`), **Written with** (the main token, or a name from Extra GitHub tokens / GitHub Apps;
-  only names are shown), then **Save**. Switching it on, or changing where the files go, asks once in a pop-up: the
+  **Branch** (empty = `main`), **Written with** (always the main token in this version), then **Save**. Switching it on, or changing where the files go, asks once in a pop-up: the
   files are kept for good and everyone who can read that repository can read them, so use a private one.
 - **Write now** writes the waiting events at once. The line above the fields says how many are waiting and how the
   last write went.
@@ -651,7 +650,7 @@ The card **Keep the events for good** sits under the event list on the Overview 
 - **Off by default.** Settings are in KV `events_cfg`: `{on, repo, branch, identity}`. Set them with
   `POST /admin/api/events {action:"config", on, repo, branch?, identity?}`. `repo` is `owner/name`; a good choice is
   your own private config repo (the one that already holds the permission snapshots). `branch` defaults to `main` and
-  must exist. `identity` is `main` (the main token, default) or the name of a token / App on the token page; it needs
+  must exist. `identity` is `main` (the main token; nothing else can be chosen in this version); it needs
   write access to the contents of that repo.
 - Every logged event gets an id that never changes and waits in a queue until it is in its week file (at most 500
   wait; older ones are dropped and counted), also while the feature is off. Secrets are cut out of the text first
@@ -669,15 +668,10 @@ The card **Keep the events for good** sits under the event list on the Overview 
   file over 2 MB is not rewritten: its events stay waiting and the error says so.
 - `GET /admin/api/events` gives `cfg` (with `rev`), `outbox` (count, dropped, oldest, newest, `unqueued` = saved but
   not yet in the queue, `busy`; `null` + `outbox_error` when the numbers are not known), `last` (the last write try),
-  `identities` and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
+  `identities` (always `["main"]`) and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
   reads one week, newest first: `events`, `total`, `more`, `next`; pass `&before=<next>` for the older page and
   `&limit=N` (default 100). Times come back in one form (`2026-12-16T10:00:00.000Z`), whatever the file holds;
   `before` takes only a `next` value (anything else: 400). No answer ever holds a token value.
-- **A change on the token page counts at once.** Before a token or App named under "Written with" is used, after an
-  App signed in, and again right before every write, the newest copy of the token page is asked (every save of that
-  page also goes to the lock object, so a slow KV copy cannot be used by mistake). Removed, limited to other
-  repositories, approval taken back, App key replaced: the write stops before it writes, the events stay waiting.
-  If the newest copy cannot be asked, no token of the token page is used (the main token still is).
 - **Where the settings live.** The queue object holds the settings and gives every change a revision that only
   goes up; KV `events_cfg` is a copy (read once, when the object has none yet). A save is done when the object took
   it (otherwise 503 and nothing changed). A job is made for one revision: before every write and before events are
@@ -685,13 +679,18 @@ The card **Keep the events for good** sits under the event list on the Overview 
   off / another token), its time has not run out and the events are its own. A second "Write now" joins the running
   job and gets that job's result (`job` in the answer). If the object cannot be asked, the page shows the stored
   copy (`cfg_unconfirmed`) and saving / writing answer 503.
-- **Token page saves** are recorded in the lock object first, with the page's version number; the object never
-  goes back to an older version. For the event files the newer of the
-  object's record and KV is used; when it cannot be told which is current, no token of the token page is used.
-- **Token page saved while the lock object is down:** the save still works (KV, as always). The page is then
-  marked "not confirmed" (`unconfirmed: true` in the answer of `/admin/api/tokens`, `token_page_unconfirmed` in
-  `GET /admin/api/events`), and the event files use no token of the token page until the object knows that version
-  (the next use or the next save of the token page does that by itself). The main token is not affected.
+- **Written with the main token only (this version).** The event files are written and read with the Worker's
+  own main token. Tokens and Apps from the token page are not used for them and cannot be chosen (the card shows no
+  choice); the token page and sign-in work exactly as before this feature - nothing about the token page is kept
+  anywhere else.
+- The queue lives in an object instance of its own (`admin-events`), not in the one that sign-in and the save lock
+  use, so queue work never makes a sign-in wait.
+- **Switching the page off, on again, or the timer running out** does not lose receipts: the ones the queue has not
+  confirmed are kept in KV `admin_events_pending` (ids, times and texts only) and are handed over by the cron, or
+  taken into the new admin doc when the page is switched on again. What was lost because too many were waiting is
+  counted (`receipts.dropped`, and the queue's `dropped`).
+- "extra token: repository rules: N rule(s) saved" - the log names the operation and a count, not the text of the
+  rules box (it keeps your comments). Event text is cleaned of secrets when it is logged and again when it is shown.
 - **Receipts.** Every logged event is also kept in the admin doc's own list (`pending`: id, time, text), saved in
   the same write as the change - not tied to the 50 lines shown. A receipt stays until the queue confirmed it. The
   cron offers the list again every 15 minutes (one KV read, no KV write), so nothing depends on someone opening the

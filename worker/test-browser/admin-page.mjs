@@ -343,7 +343,7 @@ try {
   // Weekly event files (the card under Recent admin events): settings, Write now, older weeks, the week viewer.
   await page.locator("#evcard").scrollIntoViewIfNeeded();
   step("events card: shown, off, the main token first", await until(async () => /^Off/.test(await page.locator("#evstat").innerText())) && !(await page.locator("#evon").isChecked())
-    && (await page.locator("#evid option").first().innerText()) === "main token" && await page.locator("#evflush").isDisabled(), await page.locator("#evstat").innerText());
+    && (await page.locator("#evwith").innerText()) === "the main token" && (await page.locator("#evid").count()) === 0 && await page.locator("#evflush").isDisabled(), await page.locator("#evstat").innerText());
   step("events card: repository choices from the page's list", await until(async () => (await page.locator('#evrepos option[value="me/site"]').count()) === 1) && (await page.locator('#evrepos option[value="me/*"]').count()) === 0);
   await page.locator("#evon").check();
   await page.fill("#evrepo", "me/site");

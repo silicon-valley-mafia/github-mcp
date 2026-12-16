@@ -11,7 +11,7 @@
 //    sign-in ends (RFC 9700 2.2.2).
 // Without the AUTH_GUARD binding (local mode, old deploys) the same logic runs on KV as before (not serialized).
 
-import { evApply } from "./admin-events.js"; // the admin-event queue: pure steps, applied here one at a time
+import { evApply } from "./admin-events.js"; // the admin-event queue: pure steps, applied one at a time
 
 export const FAIL_WINDOW_MS = 15 * 60000;
 export const FAIL_MAX = 5; // per address
@@ -130,14 +130,7 @@ export class Locks {
 }
 export const LOCK_TTL_MS = 15000; // a save sequence (a few KV reads + writes) takes well under a second
 export const LOCK_WAIT_MS = 12000;
-// KV keys that are loaded, changed and saved again. "extra_tokens" (the token page) joined them 2026-12-16: an
-// approval or a token taken away must count at once, not when KV has caught up (see freshDoc).
-export const DOC_KEYS = ["profiles", "admin", "extra_tokens"];
-// Of those, the ones that carry a version number ("version", raised by every save). For them the object's record
-// is written FIRST and must succeed: a save is only reported as done when the newest version is known here.
-export const DOC_VERSIONED = ["extra_tokens"];
-export function docUnconfirmed(text) { try { const d = typeof text === "string" ? JSON.parse(text) : text; return !!(d && typeof d === "object" && d.unconfirmed); } catch { return false; } }
-export function docVersion(text) { try { const v = Number(JSON.parse(text).version); return Number.isFinite(v) && v >= 0 ? v : 0; } catch { return 0; } }
+export const DOC_KEYS = ["profiles", "admin"]; // KV keys that are loaded, changed and saved again
 export const DOC_FRESH_MS = 120000; // KV is consistent everywhere after ~60 s; the object's copy is only used before that
 const DOC_MAX = 1500000; // SQLite object values may be 2 MB
 
@@ -173,30 +166,7 @@ export class AuthGuard {
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
-      return Response.json(d && now - d.at < DOC_FRESH_MS && (d.gone || typeof d.text === "string") ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
-    }
-    // A document with a version number of its own (the token page): what is recorded here never goes back to an
-    // older version, and the record is kept for good (not only for DOC_FRESH_MS), so a reader can always tell
-    // whether the KV copy it holds is at least as new. See the STATE view below for the order of the writes.
-    if (b.op === "doc_now" && DOC_VERSIONED.includes(b.name)) {
-      const d = await this.state.storage.get(`doc:${b.name}`);
-      if (!d) return Response.json({ known: false });
-      return Response.json({ known: true, ver: Number.isFinite(d.ver) ? d.ver : 0, gone: !!d.gone, age: now - d.at, ...(typeof d.text === "string" ? { text: d.text } : {}) });
-    }
-    if (b.op === "doc_put" && DOC_VERSIONED.includes(b.name)) {
-      const key = `doc:${b.name}`;
-      const old = await this.state.storage.get(key);
-      const prev = old && Number.isFinite(old.ver) ? old.ver : null;
-      // the KV write that should have followed did not happen: forget the text; KV counts when it shows `ver`
-      if (b.revert) { await this.state.storage.put(key, { at: now, ver: Number.isFinite(b.ver) ? b.ver : 0 }); return Response.json({ ok: true }); }
-      if (b.gone) { await this.state.storage.put(key, { gone: true, at: now, ver: 0 }); return Response.json({ ok: true, ver: 0, prev }); }
-      if (typeof b.text !== "string") return Response.json({ ok: false, error: "no text" });
-      const ver = docVersion(b.text);
-      // a writer that does not hold the state lock and comes with an OLDER version started from an old copy:
-      // refused, nothing is stored (a writer under the lock always started from the newest copy)
-      if (!b.locked && prev !== null && ver < prev) return Response.json({ ok: false, stale: true, ver: prev });
-      await this.state.storage.put(key, b.text.length <= DOC_MAX ? { text: b.text, at: now, ver } : { at: now, ver }); // too big: the version only
-      return Response.json({ ok: true, ver, prev });
+      return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
@@ -204,9 +174,10 @@ export class AuthGuard {
       else await this.state.storage.delete(`doc:${b.name}`); // too big / unknown: KV only
       return Response.json({ ok: true });
     }
-    // Weekly admin-event files: the queue of events not yet in the repository lives HERE (one stored value, "ev"),
-    // so adding, handing a batch to a writer and taking written events out can never work from different copies.
-    // The steps themselves are evApply (admin-events.js); the time and new ids are given here, not by the caller.
+    // Weekly admin-event files: the queue of events not yet in the repository (one stored value, "ev"). It is used
+    // only on the object instance named EV_INSTANCE - NOT the "auth" instance that sign-in, refresh, revoke and the
+    // state lock use - so queue work can never make a sign-in wait. The steps are evApply (admin-events.js); the
+    // time and new ids are given here, not by the caller.
     if (b.op === "ev") {
       let out = { error: "bad op" };
       await this.state.blockConcurrencyWhile(async () => {
@@ -294,7 +265,7 @@ export const guard = {
 // Every write of "profiles" / "admin" also goes to the object (wrapState, set up once per request in index.js), and
 // inside withStateLock reads of those keys come from the object's copy while it is fresher than KV can be. So two saves
 // never interleave, and a save can't be undone by a later save that started from an older KV copy.
-function view(env, raw, locked, notes = []) {
+function view(env, raw, locked) {
   const typed = (text, o) => {
     if (text === null || text === undefined) return null;
     const t = typeof o === "string" ? o : o && o.type;
@@ -303,17 +274,6 @@ function view(env, raw, locked, notes = []) {
   return new Proxy(raw, {
     get(t, p) {
       if (p === "get") return async (k, o) => {
-        if (locked && DOC_VERSIONED.includes(k)) {
-          // the newer of the object's copy and KV (KV is newer after a save the object could not record)
-          const d = await call(env, { op: "doc_get", name: k });
-          if (d && d.has && d.gone) return null;
-          const kvText = await t.get(k);
-          if (d && d.has && typeof d.text === "string") {
-            const kv = typeof kvText === "string" ? docVersion(kvText) : -1, ob = docVersion(d.text);
-            if (!(kv > ob || (kv === ob && docUnconfirmed(kvText)))) return typed(d.text, o);
-          }
-          return typed(kvText, o);
-        }
         if (locked && DOC_KEYS.includes(k)) {
           const d = await call(env, { op: "doc_get", name: k });
           if (d && d.has) return d.gone ? null : typed(d.text, o);
@@ -321,34 +281,10 @@ function view(env, raw, locked, notes = []) {
         return t.get(k, o);
       };
       if (p === "put") return async (k, v, o) => {
-        if (DOC_VERSIONED.includes(k)) {
-          // B1 (re-review of PR #435): first the object, then KV: "saved" normally means the object knows this
-          // version. If KV then fails, the object is told to forget the text again.
-          const r = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null, locked: !!locked });
-          if (r && r.ok) {
-            try { await t.put(k, v, o); } catch (e) { await call(env, { op: "doc_put", name: k, revert: true, ver: r.prev === null || r.prev === undefined ? 0 : r.prev }); throw e; }
-            return;
-          }
-          // The object did not take it (it cannot be reached, or it holds a newer version). The save is NOT
-          // refused - it goes to KV as it always did - but the document is marked "unconfirmed" inside itself
-          // (no extra KV key). Readers that decide about credentials for the event files use no token of the
-          // token page while that mark is there and the object does not know this version (tokenPageNow in
-          // admin-events-routes.js); the next save that reaches the object writes the document without the mark.
-          let text = v;
-          try { const d = JSON.parse(v); if (d && typeof d === "object" && !Array.isArray(d)) { d.unconfirmed = { at: new Date().toISOString(), why: r && r.stale ? "older" : "unreachable" }; text = JSON.stringify(d); } } catch {}
-          await t.put(k, text, o);
-          if (!notes.includes(k)) notes.push(k);
-          return;
-        }
         await t.put(k, v, o);
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
       };
       if (p === "delete") return async (k) => {
-        if (DOC_VERSIONED.includes(k)) {
-          await call(env, { op: "doc_put", name: k, gone: true, locked: !!locked }); // not reached: the delete still happens, as before
-          await t.delete(k);
-          return;
-        }
         await t.delete(k);
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
       };
@@ -359,8 +295,7 @@ function view(env, raw, locked, notes = []) {
 }
 function derive(env, raw, locked) {
   const e = Object.create(env); // bindings, secrets and settings stay on the prototype
-  e.__docNotes = Array.isArray(env.__docNotes) ? env.__docNotes : []; // per request: documents saved "unconfirmed" (see the put below)
-  e.STATE = view(env, raw, locked, e.__docNotes);
+  e.STATE = view(env, raw, locked);
   e.__rawState = raw;
   e.__stateLocked = locked;
   return e;
@@ -388,37 +323,24 @@ export async function withNamedLock(env, name, fn, ttl_ms = 60000, wait_ms = 250
 }
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
 
-// What the object knows about a DOC_VERSIONED document, read WITHOUT the state lock (one call to the object).
-// -> { known: false }                         never written through the object
-//    { known: true, ver, gone, age, text? }   the newest version it recorded (text is missing when the document
-//                                             was too big to keep, or when the KV write after it failed)
-//    { local: true }                          no AUTH_GUARD binding (local mode): there is only KV
-//    null                                     the object did not answer: nobody can tell what the newest version
-//                                             is (callers that decide about credentials must refuse)
-export async function freshDoc(env, name) {
-  if (!env || !env.AUTH_GUARD) return { local: true };
-  const d = await call(env, { op: "doc_now", name });
-  return d && typeof d.known === "boolean" ? d : null;
-}
-
-// A document that was saved "unconfirmed" (the object could not record it): hand it to the object now, without
-// the mark. -> true when the object then knows this version (it refuses an older one than it has).
-export async function confirmDoc(env, name, doc) {
-  if (!env || !env.AUTH_GUARD || !DOC_VERSIONED.includes(name) || !doc || typeof doc !== "object") return false;
-  const { unconfirmed, ...rest } = doc;
-  const r = await call(env, { op: "doc_put", name, text: JSON.stringify(rest) });
-  return !!(r && r.ok);
-}
-
 // ---- weekly admin-event files: the queue ----
 // evCall(env, args) -> the step's answer, or null when the queue could not be reached (the caller tries again
-// later; nothing is taken as done). With the AUTH_GUARD binding every step runs inside the object. Without it
-// (local mode, tests) the same steps run on a copy in this isolate's memory: no KV key, not kept across restarts.
+// later; nothing is taken as done). With the AUTH_GUARD binding every step runs inside an object of the same
+// class but ANOTHER instance (EV_INSTANCE): its own storage, its own request line. Nothing here touches the "auth"
+// instance or the state lock. Without the binding (local mode, tests) the same steps run on a copy in this
+// isolate's memory: no KV key, not kept across restarts.
+export const EV_INSTANCE = "admin-events";
 let evMem = new WeakMap();
 export function _resetEvMemory() { evMem = new WeakMap(); }
 export async function evCall(env, args, testNow) {
   if (!env) return null;
-  if (env.AUTH_GUARD) return call(env, { op: "ev", args, ...(Number.isFinite(testNow) ? { test_now: testNow } : {}) });
+  if (env.AUTH_GUARD) {
+    try {
+      const st = env.AUTH_GUARD.get(env.AUTH_GUARD.idFromName(EV_INSTANCE));
+      const r = await st.fetch("https://auth-guard/", { method: "POST", body: JSON.stringify({ op: "ev", args, ...(Number.isFinite(testNow) ? { test_now: testNow } : {}) }) });
+      return r.ok ? await r.json() : null;
+    } catch { return null; }
+  }
   const key = env.__rawState || env.STATE;
   if (!key || typeof key !== "object") return null;
   try {

@@ -431,6 +431,7 @@ export function validateEventsSettings(input) {
 //   "done"     { claim, ids, result }          the writer is finished (result: { ok, wrote, error })
 //   "info"     { ids? }                        numbers for the page; `unknown` = how many of `ids` were never seen
 export const EV_SEEN_MAX = 600;
+export const EV_ADD_MAX = 200; // events looked at in one "add"
 export const EV_TEXT_BUDGET = 600000; // characters of event text kept in the queue (the queue is one stored value)
 export const EV_LEASE_MS = 120000;
 export const EV_LEASE_MAX_MS = 300000;
@@ -480,20 +481,33 @@ export function evApply(state, op) {
   if (o.op === "add") {
     const known = new Set(st.seen);
     let added = 0;
-    for (const ev of Array.isArray(o.events) ? o.events.slice(0, 200) : []) {
-      if (!ev || typeof ev !== "object" || !isId(ev.id) || known.has(ev.id)) continue;
+    // The answer names every id: `known` = in the queue now or taken earlier (the caller may forget its copy of
+    // exactly these), `rejected` = can never be taken (no valid id or time). An event beyond EV_ADD_MAX in one
+    // call is in neither list: it was not looked at and must be offered again.
+    const took = [], rejected = [];
+    for (const ev of Array.isArray(o.events) ? o.events.slice(0, EV_ADD_MAX) : []) {
+      if (!ev || typeof ev !== "object" || !isId(ev.id)) { if (ev && typeof ev === "object" && typeof ev.id === "string") rejected.push(ev.id.slice(0, 64)); continue; }
+      if (known.has(ev.id)) { took.push(ev.id); continue; }
       const at = toIso(ev.at);
-      if (!at) continue;
+      if (!at) { rejected.push(ev.id); continue; }
+      took.push(ev.id);
       const next = outboxAdd({ seq: st.seq, items: [], dropped: 0 }, { at, text: ev.text }, { max: 1 });
       st.seq = next.seq;
       st.items.push({ id: ev.id, at, text: next.items[0].text, seq: next.seq });
       st.seen.push(ev.id); known.add(ev.id);
       added += 1;
     }
-    if (!added) return keep({ ok: true, added: 0, ...evNumbers(st) }, false);
+    if (!added) return keep({ ok: true, added: 0, known: took, rejected, ...evNumbers(st) }, false);
     st.seen = st.seen.slice(-EV_SEEN_MAX);
     evTrim(st);
-    return keep({ ok: true, added, ...evNumbers(st) });
+    return keep({ ok: true, added, known: took, rejected, ...evNumbers(st) });
+  }
+  // "lost" { n }: receipts that were lost before they could be offered (counted by the caller) join the count here
+  if (o.op === "lost") {
+    const n = Number.isSafeInteger(o.n) && o.n > 0 ? Math.min(o.n, 1000000) : 0;
+    if (!n) return keep({ ok: true, dropped: st.dropped }, false);
+    st.dropped += n;
+    return keep({ ok: true, dropped: st.dropped });
   }
 
   // The settings live HERE ({ on, repo, branch, identity, rev }); KV "events_cfg" is a copy for reading back when

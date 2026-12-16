@@ -8,7 +8,7 @@
 // Sentinels are inert test values, never real secrets.
 import { evInit, evApply } from "../src/admin-events.js";
 import { wrapState, withStateLock, evCall } from "../src/auth-guard.js";
-import { tokenPageNow, eventsFlush, eventsTick, loadEventsCfg } from "../src/admin-events-routes.js";
+import { eventsFlush, eventsTick, loadEventsCfg } from "../src/admin-events-routes.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createHash } from "node:crypto";
@@ -118,38 +118,6 @@ function blockObj(env, pred) { const real = env.AUTH_GUARD.get; env.AUTH_GUARD.g
 const kvFail = (env, pred) => { const put = env.STATE.put; env.STATE.put = async (k, v) => { if (pred(k)) throw new Error("kv down"); return put(k, v); }; return () => { env.STATE.put = put; }; };
 
 // ---------------------------------------------------------------- B1
-
-test("B1: the archive uses the newer of object and KV, and no token at all when it cannot tell which is current", async () => {
-  const { env, cookie } = await setup();
-  const g = github();
-  globalThis.fetch = g.fetch;
-  const e = wrapState(env);
-  const open = await page([{ name: "cfgbot", secret: EXTRA }], 1);
-  await e.STATE.put("extra_tokens", open);
-  assert.equal((await save(env, cookie, "cfgbot")).s, 200);
-  await eventsIdle();
-  const before = Q(env);
-  // the owner narrows the token (saved through the object); this edge still reads the old KV copy
-  await e.STATE.put("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }], 2));
-  env.STATE.m.set("extra_tokens", open);
-  const f = await flush(env, cookie);
-  assert.equal(f.s, 403, f.text);
-  assert.deepEqual(g.calls, []); assert.equal(Q(env), before);
-  // the page is too big for the object (it keeps the version only) and KV is behind: nobody can tell -> no token
-  env.AUTH_GUARD.storage.set("doc:extra_tokens", { at: Date.now() - 600000, ver: 3 });
-  const f2 = await flush(env, cookie);
-  assert.equal(f2.s, 502, f2.text);
-  assert.match(f2.d.error, /could not be read or checked/);
-  assert.deepEqual(g.calls, []); assert.equal(Q(env), before);
-  assert.equal((await raw(env, "/admin/api/events?path=events/2026/W51.jsonl", { method: "GET", cookie })).s, 502);
-  // KV has caught up with that version: used
-  env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA }], 3));
-  assert.equal((await flush(env, cookie)).s, 200);
-  // KV is newer than the object (written without it): KV is used
-  env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }], 4));
-  await timer(env, cookie, 5);
-  assert.equal((await flush(env, cookie)).s, 403);
-});
 
 // ---------------------------------------------------------------- B5
 
@@ -261,7 +229,7 @@ test("B5: a settings save is done only when the queue took it; a failed KV copy 
 });
 
 test("B5: settings changed, or the lease run out, after the job started but BEFORE its write: nothing is written, nothing leaves the queue (main token too)", async () => {
-  for (const change of ["off", "identity", "lease"]) {
+  for (const change of ["off", "branch", "lease"]) {
     const { env, cookie } = await setup();
     const g = github();
     env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA }]));
@@ -273,7 +241,7 @@ test("B5: settings changed, or the lease run out, after the job started but BEFO
       if (!did && (!init.method || init.method === "GET")) { // the job reads the week file; at that moment ...
         did = true;
         if (change === "lease") { const st = env.AUTH_GUARD.storage.get("ev"); st.claim.until = Date.now() - 1; }
-        else assert.equal((await evCall(env, { op: "cfg_set", cfg: { on: change !== "off", repo: REPO, branch: "main", identity: change === "identity" ? "cfgbot" : "main" }, base: 1 })).ok, true);
+        else assert.equal((await evCall(env, { op: "cfg_set", cfg: { on: change !== "off", repo: REPO, branch: change === "branch" ? "history" : "main", identity: "main" }, base: 1 })).ok, true);
       }
       return g.fetch(u, init);
     };
