@@ -582,8 +582,9 @@ export function riskyChanges(a, b, tiers) {
     if (L(a.api_rules).length && !L(b.api_rules).length) out.push("raw REST / GraphQL calls no longer limited (API rules emptied)");
   }
   // 2026-12-15 second pass: App commands up to risk 5 (critical / account-wide), or credentials shown
-  const fr = (v) => (v && typeof v === "object" ? Number(v.max_risk) || 0 : /(^|\s)(5|on|yes|all|risk[:=]?5)(\s|$)/i.test(String(v || "")) ? 5 : 0);
-  const ft = (v) => (v && typeof v === "object" ? v.tokens === true : /(^|\s)tokens(\s|$)/i.test(String(v || "")));
+  // Phase 1 D3 (2026-12-16): the policy parser splits on spaces AND commas (full-app.js), so "5,-delete-*" is risk 5 too.
+  const fr = (v) => (v && typeof v === "object" ? Number(v.max_risk) || 0 : /(^|[\s,])(5|on|yes|all|risk[:=]?5)([\s,]|$)/i.test(String(v || "")) ? 5 : 0);
+  const ft = (v) => (v && typeof v === "object" ? v.tokens === true : /(^|[\s,])tokens([\s,]|$)/i.test(String(v || "")));
   if (fr(b.full_app) === 5 && fr(a.full_app) !== 5) out.push("App commands up to risk 5: it can run critical, account-wide commands of the full-permission App (delete repositories, change organization / enterprise settings)");
   if (ft(b.full_app) && !ft(a.full_app)) out.push("App commands may return credentials (tokens) in replies");
   return out;
