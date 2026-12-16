@@ -151,7 +151,7 @@ test("contract: an events config save without action, on or repo is refused, the
   const ok = await raw(env, "/admin/api/events", { body: { action: "config", on: false, repo: "o/config" }, cookie });
   assert.equal(ok.s, 200);
   assert.deepEqual(Object.keys(ok.d).sort(), ["cfg", "ok"]);
-  assert.deepEqual(Object.keys(ok.d.cfg).sort(), ["branch", "identity", "on", "repo"]);
+  assert.deepEqual(Object.keys(ok.d.cfg).sort(), ["branch", "identity", "on", "repo", "rev"]);
   const before = env.STATE.m.get("events_cfg");
   for (const b of [{}, { on: true, repo: "o/config" }, { action: "config", repo: "o/config" }, { action: "config", on: true }, { action: "config", on: true, repo: "" }]) {
     const r = await raw(env, "/admin/api/events", { body: b, cookie });

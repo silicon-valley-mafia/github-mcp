@@ -1,100 +1,117 @@
-// Weekly admin-event history: the WIRING (KV, the admin routes, the cron flush). The rules are in
+// Weekly admin-event history: the WIRING (the queue, the admin routes, the cron flush). The rules are in
 // admin-events.js (pure) and the GitHub calls in admin-events-io.js; admin.js and index.js only call in here.
 //
-// KV keys (all in env.STATE, none of them inside the admin doc):
-//   admin_events_outbox  { seq, items: [{ at, text, seq }], dropped }   events not yet in the repo (at most 500)
-//   events_cfg           { on, repo, branch, identity }                 default: off, nothing set
-//   admin_events_flush   { at, ms, by, ok, wrote, left, error }         the last flush try (cron: one per 10 min)
+// Where things live
+//   the queue      events not yet in the repository, the claim of the job that is writing and the last result:
+//                  ONE stored value inside the AuthGuard Durable Object (auth-guard.js evCall -> evApply). No KV key.
+//   the receipt    every event is a line of the admin doc's own log ({ at, what, id }), saved WITH the change it
+//                  describes. The queue takes events by id, so the same lines can be sent again and again: after
+//                  every save the whole log (at most 50 lines) is offered, in the background, with retries. An event
+//                  the queue missed once is picked up by the next save, page load or "Write now".
+//   events_cfg     KV: { on, repo, branch, identity, rev }; default off. Written only when the owner saves settings.
 //
-// Nothing here may break an admin save: noteEvent / queueEvents never throw, the outbox write runs after the admin
-// doc is saved and is not awaited by the save, and a KV problem is logged (console) and dropped.
-import { outboxAdd, ack, parseWeek, weekList, validateEventsSettings, scrubEvent, PARSE_LIMIT } from "./admin-events.js";
+// KV cost: an admin save adds 0 KV reads and 0 KV writes. A cron run that is off / waiting / empty: 0 reads, 0
+// writes (one call to the object). A flush: 1 KV read (the settings), 0 writes. A settings save: 1 write.
+// Nothing here may break an admin save: noteEvent / queueEvents never throw and are never awaited by the save.
+import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { loadExtra, openToken } from "./extra-tokens.js";
 import { appJwtWeb } from "./app-key.js";
-import { withNamedLock } from "./auth-guard.js";
+import { evCall, _resetEvMemory } from "./auth-guard.js";
 
-export const OUTBOX_KEY = "admin_events_outbox";
 export const EVENTS_CFG_KEY = "events_cfg";
-export const FLUSH_KEY = "admin_events_flush";
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
-export const EVENTS_LOCK = "admin-events"; // keeps outbox writes in order (never the state lock)
-const EMPTY_CFG = { on: false, repo: "", branch: "main", identity: "main" };
+export const DRAIN_MAX_CALLS = 20; // GitHub calls one flush may make at most (a cron run has 50 for ALL its jobs)
+export const DRAIN_SOFT_CALLS = 12; // no new week file is started after this many
+export const DRAIN_MAX_WEEKS = 4; // week files one flush handles; the rest waits for the next one
+export const DRAIN_MAX_MS = 20000;
+export const WEEK_FILE_MAX = 2000000; // bytes of one week file this server reads / rewrites in one go
+export const LIST_MAX_YEARS = 5; // year folders one listing reads
+export const JOIN_WAIT_MS = 20000; // how long "Write now" waits for a write that is already running
+const ADD_TRIES_MS = [0, 300, 1500, 4000]; // offering events to the queue: first try, then three more
+const ADD_TIMEOUT_MS = 5000;
+const EMPTY_CFG = { on: false, repo: "", branch: "main", identity: "main", rev: 0 };
 
 const appTokens = new Map(); // App installation tokens for the event files (resolveIdentity keeps them until 5 min before they end)
-export function _resetEventsMemory() { appTokens.clear(); pending = new WeakMap(); idle = Promise.resolve(); }
+let queued = new Set(); // ids the queue has confirmed (this isolate): a save with nothing new makes no call
+let running = new Set(); // background offers that are not finished
+export function _resetEventsMemory() { appTokens.clear(); queued = new Set(); running = new Set(); _resetEvMemory(); }
 
-const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e)).slice(0, 160)); } catch {} };
-// What leaves this module towards the page or KV is scrubbed once more: a week file can hold anything (it is read
-// from the repository), and so can an error text.
-const clean = (v, max = 300) => scrubEvent(v).slice(0, max);
-// A refusal by the owner's own token-page limits is a 403; anything else about the identity a 502.
-const identityError = (id) => ({ status: id.policy ? 403 : 502, error: clean(id.error) });
+const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e || "")).slice(0, 160)); } catch {} };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const destOf = (cfg) => `${cfg.repo}@${cfg.branch}`;
+// what leaves this module towards the page is scrubbed once more (a week file can hold anything; so can an error)
+const clean = (v, max = 300) => scrubEvent(v).slice(0, max);
 
-// ---------------------------------------------------------------- outbox (KV)
+// ---------------------------------------------------------------- receipts -> queue
 
-async function readOutbox(env) {
-  const o = await env.STATE.get(OUTBOX_KEY, "json");
-  return ack(o, []); // a clean { seq, items, dropped } whatever is stored
+// A new id for an event line (admin.js logEvent). Random; never reused.
+export function newEventId() {
+  const a = new Uint8Array(9);
+  crypto.getRandomValues(a);
+  return Date.now().toString(36) + "-" + [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-// One read-change-write of the outbox, in order with every other one (lock "admin-events").
-async function changeOutbox(env, change) {
-  return withNamedLock(env, EVENTS_LOCK, async () => {
-    const next = change(await readOutbox(env));
-    await env.STATE.put(OUTBOX_KEY, JSON.stringify(next));
-    return next;
-  }, 15000, 5000);
-}
+// The archive record of one log line: built from these three fields only, whatever else the line holds.
+const receiptsOf = (s) => (s && Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string")
+  .map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" })).reverse(); // oldest first
 
-// logEvent -> noteEvent(s, at, what): remember the event next to the admin doc it was logged in (not IN it).
-// saveState -> queueEvents(env, s): once that doc is saved, add its events to the outbox, in the background.
-// An event of a doc that is never saved is dropped, exactly like its line in s.log.
-let pending = new WeakMap();
-let idle = Promise.resolve();
-export function noteEvent(s, at, what) {
-  try {
-    if (!s || typeof s !== "object") return;
-    const list = pending.get(s) || [];
-    list.push({ at: typeof at === "string" ? at : "", text: typeof what === "string" ? what : "" }); // the archive record: these two fields, nothing else from the caller
-    pending.set(s, list);
-  } catch {}
+// Offer the doc's log lines to the queue. -> the queue's answer, or null when it could not be reached.
+async function offer(env, s, { tries = ADD_TRIES_MS } = {}) {
+  const events = receiptsOf(s);
+  if (!events.length || events.every((e) => queued.has(e.id))) return { ok: true, added: 0, skipped: true };
+  for (const wait of tries) {
+    if (wait) await sleep(wait);
+    let r = null;
+    let timer = null; // cleared when the queue answers, so no timer is left running after the save
+    try { r = await Promise.race([evCall(env, { op: "add", events }), new Promise((res) => { timer = setTimeout(() => res(null), ADD_TIMEOUT_MS); })]); } catch { r = null; }
+    clearTimeout(timer);
+    if (r && r.ok) {
+      for (const e of events) queued.add(e.id);
+      if (queued.size > 2000) queued = new Set([...queued].slice(-1000));
+      return r;
+    }
+  }
+  return null;
 }
+// admin.js: logEvent -> noteEvent (kept for callers; the line itself, with its id, is the receipt)
+export function noteEvent() {}
+// admin.js: saveState -> queueEvents(env, s), AFTER the admin doc is saved. Never throws, never awaited by the save.
 export function queueEvents(env, s) {
   try {
-    const list = s && typeof s === "object" ? pending.get(s) : null;
-    if (!list || !list.length) return;
-    pending.delete(s);
-    if (!env || !env.STATE) return;
-    const state = env.__rawState || env.STATE; // the plain KV: this runs after a state lock was given back
-    const e2 = { STATE: state, AUTH_GUARD: env.AUTH_GUARD };
-    idle = idle.then(() => changeOutbox(e2, (o) => list.reduce((acc, ev) => outboxAdd(acc, ev, { now: Date.now() }), o))).catch((e) => warn("the outbox could not be written", e));
-  } catch (e) { warn("the outbox could not be queued", e); }
+    if (!env || !env.STATE || !receiptsOf(s).length) return;
+    const e2 = { STATE: env.__rawState || env.STATE, AUTH_GUARD: env.AUTH_GUARD };
+    const copy = { log: s.log.slice() };
+    const p = offer(e2, copy).then((r) => { if (!r) warn("the queue could not be reached; the events stay in the admin log and are offered again with the next save"); })
+      .catch((e) => warn("the queue could not be reached", e)).finally(() => running.delete(p));
+    running.add(p);
+  } catch (e) { warn("the events could not be offered", e); }
 }
-// Resolves when every queued outbox write so far is done (index.js: ctx.waitUntil; tests: await). Never rejects.
-export function eventsIdle() { return idle.catch(() => {}); }
+// Resolves when every background offer so far is done (index.js: ctx.waitUntil; tests: await). Never rejects.
+export function eventsIdle() { return Promise.allSettled([...running]).then(() => {}); }
 
 // ---------------------------------------------------------------- config (KV)
 
 export function normEventsCfg(d) {
   const src = d && typeof d === "object" ? d : {};
   const v = validateEventsSettings(src);
-  if (!v.ok) return { ...EMPTY_CFG };
-  return { on: src.on === true, ...v.value };
+  const rev = Number.isSafeInteger(src.rev) && src.rev >= 0 ? src.rev : 0;
+  if (!v.ok) return { ...EMPTY_CFG, rev };
+  return { on: src.on === true, ...v.value, rev };
 }
+// -> the settings; `unavailable: true` when they could not be READ (that is not the same as "off": callers must
+// not show or save defaults over settings they could not see).
 export async function loadEventsCfg(env) {
-  try { return normEventsCfg(await env.STATE.get(EVENTS_CFG_KEY, "json")); } catch { return { ...EMPTY_CFG }; }
+  try { return normEventsCfg(await env.STATE.get(EVENTS_CFG_KEY, "json")); } catch { return { ...EMPTY_CFG, unavailable: true }; }
 }
+const mirror = (env, cfg, testNow) => evCall(env, { op: "cfg", on: cfg.on, dest: destOf(cfg), rev: cfg.rev }, testNow);
 
 // ---------------------------------------------------------------- identity
 
-// A token of the token page WITH the limits the owner set there (the same rules as runner/extra-tokens.mjs):
-//   PAT -> { token, scope }      App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
-// scope = its "only for" list; approved = the installations approved on the admin page; rev changes whenever the
-// token page changes or the name is given to another App. resolveIdentity checks all of it at every use, also when
-// a cached App token is at hand. permission: "write" for a flush, "read" for the viewer and the week list.
-// The token's class for default connections (use: full / read / off) plays no part: it is named here on purpose.
-function helpersFor(env, permission = "write") {
+// A token of the token page with the limits the owner set there:
+//   PAT -> { token, scope }            App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
+// null when there is none of that name. The limits are checked in resolveIdentity at every use.
+function helpersFor(env, permission) {
   return {
     cache: appTokens,
     appJwt: appJwtWeb,
@@ -112,123 +129,214 @@ function helpersFor(env, permission = "write") {
     },
   };
 }
-const depsFor = (opts) => ({ fetch: (opts && opts.fetch) || ((...a) => fetch(...a)), now: (opts && opts.now) || (() => Date.now()) });
+// deps for one request / one flush: a clock and a fetch that counts (and stops at `max` calls)
+function depsFor(opts, max = 0) {
+  const f = (opts && opts.fetch) || ((...a) => fetch(...a));
+  const d = { now: (opts && opts.now) || (() => Date.now()), calls: 0, maxBytes: WEEK_FILE_MAX, bindSha: true, strict: true };
+  d.fetch = (...a) => { if (max && d.calls >= max) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
+  return d;
+}
+const identityError = (id) => ({ error: clean(id.error), status: id.policy ? 403 : 502 });
 
 // ---------------------------------------------------------------- flush
 
-const outboxInfo = (o) => ({ count: o.items.length, dropped: o.dropped || 0, oldest: o.items.length ? o.items[0].at : null, newest: o.items.length ? o.items[o.items.length - 1].at : null });
-
-// Write the outbox to the repo and take what was written out of it. Never throws.
-// -> { ok, wrote: [paths], left, errors: [{ path, status, error }], stopped } | { error, status }
+// Write waiting events to the repository. ONE job at a time: the queue hands out a claim that is bound to the saved
+// destination and settings revision; events leave the queue only by id, only through that claim, only after their
+// week file was written (checkpoint after every file). Never throws.
+// -> { ok, wrote, left, errors, stopped, more } | { skipped: "wait"|"busy" } | { joined: true, ... } | { error, status }
 export async function eventsFlush(env, opts = {}) {
-  const deps = depsFor(opts);
-  const by = opts.by || "page";
-  let out;
+  const by = opts.by === "cron" ? "cron" : "page";
+  const t = opts.testNow; // tests: the queue's clock
+  const deps = depsFor(opts, DRAIN_MAX_CALLS);
+  const started = deps.now();
+  let claim = null;
+  const done = [];
+  const out = { ok: false, wrote: [], left: null, errors: [], stopped: false, more: false };
   try {
     const cfg = opts.cfg || (await loadEventsCfg(env));
-    if (!cfg.repo) return { error: "event files: no repo is set", status: 400 };
-    const before = await readOutbox(env);
-    if (!before.items.length) out = { ok: true, wrote: [], left: 0, errors: [], stopped: false };
-    else {
-      const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "write"));
-      if (id.error) out = identityError(id);
-      else {
-        const r = await flushOutbox(cfg, id, before, deps);
-        const left = new Set(r.outbox.items.map((e) => e.seq));
-        const done = before.items.filter((e) => !left.has(e.seq)).map((e) => e.seq);
-        // only the events that were written leave the outbox; events logged meanwhile stay (the outbox is read again)
-        const now = done.length ? await changeOutbox(env, (o) => ack(o, done)) : await readOutbox(env);
-        out = { ok: r.errors.length === 0, wrote: r.wrote, left: now.items.length, errors: r.errors.map((e) => ({ path: e.path, status: e.status, error: clean(e.error) })), stopped: r.stopped };
-      }
+    if (cfg.unavailable) return { error: "event files: the settings could not be read just now; nothing was written", status: 503 };
+    if (!cfg.repo) return { error: "event files: no repository is set", status: 400 };
+    const ask = { op: "claim", dest: destOf(cfg), rev: cfg.rev, by, max_weeks: DRAIN_MAX_WEEKS, ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
+    let c = await evCall(env, ask, t);
+    if (c && c.stale) { await mirror(env, cfg, t); c = await evCall(env, ask, t); } // the queue had older settings: tell it, ask again
+    if (!c || c.error || c.stale) return { error: "event files: the queue could not be reached just now; nothing was written", status: 503 };
+    if (c.wait) return { skipped: "wait" };
+    if (c.empty) return { ok: true, wrote: [], left: 0, errors: [], stopped: false, more: false };
+    if (c.busy) {
+      if (by === "cron") return { skipped: "busy" };
+      // a write is already running: join it (no second writer, no error) and report what it did
+      const until = Date.now() + (Number.isFinite(opts.joinMs) ? opts.joinMs : JOIN_WAIT_MS);
+      let info = null;
+      do { await sleep(Number.isFinite(opts.pollMs) ? opts.pollMs : 500); info = await evCall(env, { op: "info" }, t); } while (info && info.busy && Date.now() < until);
+      if (!info) return { error: "event files: the queue could not be reached just now", status: 503 };
+      if (info.busy) return { ok: true, joined: true, running: true, wrote: [], left: info.count, errors: [], stopped: false, more: info.count > 0 };
+      const l = info.last || {};
+      return { ok: l.ok === true, joined: true, wrote: l.wrote || [], left: info.count, errors: l.error ? [{ path: null, status: 0, error: clean(l.error) }] : [], stopped: !l.ok, more: info.count > 0 };
     }
-  } catch (e) { warn("flush failed", e); out = { error: "event files: the flush failed in the Worker (logged)", status: 500 }; }
-  try {
-    const ms = deps.now();
-    await env.STATE.put(FLUSH_KEY, JSON.stringify({ at: new Date(ms).toISOString(), ms, by, ok: out.ok === true, wrote: out.wrote || [], left: Number.isFinite(out.left) ? out.left : null,
-      error: clean(out.error || (out.errors && out.errors[0] && out.errors[0].error) || "") || null }));
-  } catch (e) { warn("the flush time could not be stored", e); }
+    claim = c.claim;
+    out.left = c.total;
+    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "write"));
+    if (id.error) { const e = identityError(id); out.errors.push({ path: null, status: e.status, error: e.error }); out.stopped = true; out.identity = e; }
+    else {
+      const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
+      for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
+      for (const path of [...weeks.keys()].sort()) {
+        if (deps.calls >= DRAIN_SOFT_CALLS || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
+        const items = weeks.get(path);
+        const r = await flushOutbox(cfg, id, { seq: 0, items, dropped: 0 }, deps);
+        const left = new Set(r.outbox.items.map((e) => e.id));
+        const ids = items.filter((e) => !left.has(e.id)).map((e) => e.id);
+        for (const p of r.wrote) out.wrote.push(p);
+        for (const e of r.errors) out.errors.push({ path: e.path, status: e.status, error: clean(e.error) });
+        if (ids.length) {
+          const pr = await evCall(env, { op: "progress", claim, ids }, t); // checkpoint: these are in their file
+          if (!pr || pr.stale) { out.stopped = true; out.superseded = !!(pr && pr.revoked); break; }
+          done.push(...ids);
+          out.left = pr.left;
+        }
+        if (r.stopped) { out.stopped = true; break; }
+      }
+      if (!out.more && c.items.length < c.total) out.more = true;
+    }
+    out.ok = out.errors.length === 0 && !out.stopped;
+  } catch (e) { warn("flush failed", e); out.errors.push({ path: null, status: 500, error: "event files: the flush failed in the Worker (logged)" }); out.stopped = true; out.ok = false; }
+  if (claim) {
+    const fin = await evCall(env, { op: "done", claim, ids: [], result: { ok: out.ok, wrote: out.wrote, error: out.errors[0] ? out.errors[0].error : null } }, t).catch(() => null);
+    if (fin && Number.isFinite(fin.left)) out.left = fin.left;
+    if (fin && fin.revoked) { out.ok = false; out.superseded = true; }
+  }
+  out.calls = deps.calls;
   return out;
 }
 
-// The cron (index.js scheduled): flush when the history is on, the last try is 10 minutes old and the outbox is
-// not empty. -> "off" | "wait" | "empty" | "flushed" | "error". Never throws.
+// The cron (index.js scheduled). ONE call to the queue decides: off / not yet (10 minutes) / nothing waiting cost no
+// KV read and no write. -> "off" | "wait" | "empty" | "busy" | "flushed" | "error" | "unavailable". Never throws.
 export async function eventsTick(env, opts = {}) {
   try {
     if (!env || !env.STATE) return "off";
-    const cfg = await loadEventsCfg(env);
-    if (!cfg.on || !cfg.repo) return "off";
-    const now = ((opts && opts.now) || (() => Date.now()))();
-    const last = await env.STATE.get(FLUSH_KEY, "json");
-    if (last && Number.isFinite(last.ms) && now - last.ms < FLUSH_GAP_MS && now >= last.ms) return "wait";
-    if (!(await readOutbox(env)).items.length) return "empty";
+    const t = opts.testNow;
+    let d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS }, t);
+    if (!d) return "unavailable";
+    let cfg = null;
+    if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once
+      cfg = await loadEventsCfg(env);
+      if (cfg.unavailable) return "unavailable";
+      await mirror(env, cfg, t);
+      d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS }, t);
+      if (!d) return "unavailable";
+    }
+    if (!d.on) return "off";
+    if (!d.due) return "wait";
+    if (!d.count) return "empty";
+    if (d.busy) return "busy";
+    cfg = cfg || (await loadEventsCfg(env));
+    if (cfg.unavailable) return "unavailable";
+    if (!cfg.on || !cfg.repo) { await mirror(env, cfg, t); return "off"; }
     const r = await eventsFlush(env, { ...opts, cfg, by: "cron" });
+    if (r.skipped) return r.skipped;
     return r.ok ? "flushed" : "error";
   } catch (e) { warn("cron flush failed", e); return "error"; }
 }
 
 // ---------------------------------------------------------------- routes (admin.js wraps the answer in JSON)
 
-// GET /admin/api/events                                   -> config, outbox numbers, last flush, the week files
+// GET /admin/api/events                                   -> settings, queue numbers, last write, the week files
 // GET /admin/api/events?path=events/2026/W51.jsonl[&before=...&limit=...] -> one week, newest first, paged
-// Reads only: no KV write. -> { status, body }
+// GET /admin/api/events?years_before=2024                 -> the week list of older years
+// No KV write. opts.s = the admin doc of this request: its log lines are offered to the queue first, so the numbers
+// are current and an event the queue missed is caught here. -> { status, body }
 export async function eventsGet(env, url, opts = {}) {
-  const deps = depsFor(opts);
+  const deps = depsFor(opts, DRAIN_MAX_CALLS);
   const sp = new URL(url).searchParams;
   const cfg = await loadEventsCfg(env);
+  if (cfg.unavailable) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
   if (sp.has("path")) {
     const path = sp.get("path") || "";
     const week = weekList([path])[0];
     if (!week || week.path !== path) return { status: 400, body: { error: "path must look like events/YYYY/Www.jsonl" } };
-    if (!cfg.repo) return { status: 400, body: { error: "event files: no repo is set" } };
+    if (!cfg.repo) return { status: 400, body: { error: "event files: no repository is set" } };
     let limit = PARSE_LIMIT;
     if (sp.has("limit")) { limit = Number(sp.get("limit")); if (!Number.isInteger(limit) || limit < 1) return { status: 400, body: { error: "limit must be a whole number, 1 or more" } }; }
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
     if (id.error) { const e = identityError(id); return { status: e.status, body: { error: e.error } }; }
-    const r = await readWeek(cfg, id, path, deps);
-    if (r.error) return { status: 502, body: { error: clean(r.error) } };
+    let r = await readWeek(cfg, id, path, deps);
+    if (r.changed) r = await readWeek(cfg, id, path, deps); // the file moved on between listing and reading: once more
+    if (r.changed) return { status: 502, body: { error: `read ${path}: the file is being changed right now; try again` } };
+    if (r.error) return { status: 502, body: { error: clean(r.error), ...(r.too_big ? { too_big: true, size: r.size, max: WEEK_FILE_MAX } : {}) } };
     if (r.missing) return { status: 404, body: { error: `no such week file: ${path}` } };
-    // the file comes from the repository: every text is scrubbed again on its way to the page
     const page = parseWeek(r.text, { limit, before: sp.get("before") || undefined });
-    return { status: 200, body: { path, key: week.key, size: r.size, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };
+    return { status: 200, body: { path, key: week.key, size: r.size, rev: cfg.rev, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };
   }
-  const [outbox, last, extra] = await Promise.all([readOutbox(env).catch(() => ack(null, [])), env.STATE.get(FLUSH_KEY, "json").catch(() => null), loadExtra(env).catch(() => ({ tokens: [] }))]);
-  const body = { cfg, outbox: outboxInfo(outbox), last: last ? { ...last, error: last.error ? clean(last.error) : null } : null, identities: ["main", ...extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string")], weeks: [] };
+  if (sp.has("years_before") && !/^\d{4}$/.test(sp.get("years_before") || "")) return { status: 400, body: { error: "years_before must be a year (YYYY)" } };
+  const s = opts.s || null;
+  const offered = s ? await offer(env, s, { tries: [0] }) : { ok: true };
+  const info = await evCall(env, { op: "info", ids: receiptsOf(s).map((e) => e.id) }).catch(() => null);
+  const extra = await loadExtra(env).catch(() => null);
+  const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
+    // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
+    // but not yet taken by the queue
+    outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy } : null,
+    last: info && info.last ? { ...info.last, error: info.last.error ? clean(info.last.error) : null } : null,
+    identities: ["main", ...(extra ? extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string") : [])],
+    weeks: [], limits: { week_file_bytes: WEEK_FILE_MAX, waiting_max: 500 } };
+  if (!info) body.outbox_error = "The number of waiting events is not known just now (the queue did not answer).";
+  if (!extra) body.identities_error = "The token page could not be read just now.";
   if (cfg.repo) {
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
-    const r = id.error ? id : await listWeeks(cfg, id, deps);
-    if (r.error) body.weeks_error = clean(r.error); else body.weeks = r.weeks;
+    const r = id.error ? id : await listWeeks(cfg, id, deps, { maxYears: LIST_MAX_YEARS, beforeYear: sp.get("years_before") || undefined });
+    if (r.error) body.weeks_error = clean(r.error); else { body.weeks = r.weeks; if (r.more_before) body.weeks_more = r.more_before; }
   }
   return { status: 200, body };
 }
 
-// POST /admin/api/events { action: "config", on, repo, branch?, identity? } | { action: "flush" }
+// POST /admin/api/events { action: "config", on, repo, branch?, identity? }
+//                        { action: "flush", rev? }    rev = the settings revision the owner saw (checked when given)
 // A body that leaves out action, on or repo is refused (400) and changes nothing.
 // -> { status, body, log? }  (log: the line for Recent admin events; admin.js writes it)
 export async function eventsPost(env, b, opts = {}) {
   const body = b && typeof b === "object" && !Array.isArray(b) ? b : {};
-  if (body.action === "flush") {
-    const r = await eventsFlush(env, { ...opts, by: "page" });
-    if (r.error) return { status: r.status || 502, body: { error: clean(r.error) } };
-    if (!r.ok) return { status: 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the flush did not finish", wrote: r.wrote, left: r.left, errors: r.errors, stopped: r.stopped } };
-    return { status: 200, body: { ok: true, wrote: r.wrote, left: r.left } };
+  if (body.action !== "config" && body.action !== "flush") return { status: 400, body: { error: 'action must be "config" or "flush"' } };
+  // rev (optional for now): the settings revision the page showed; when given it must be the saved one
+  if (body.action === "flush" && has(body, "rev") && !(Number.isSafeInteger(body.rev) && body.rev >= 0)) return { status: 400, body: { error: "rev must be the settings revision shown on the page (a whole number)" } };
+  if (body.action === "config") {
+    if (typeof body.on !== "boolean") return { status: 400, body: { error: "on is required: true or false" } };
+    if (!has(body, "repo") || typeof body.repo !== "string") return { status: 400, body: { error: 'repo is required: "owner/name" ("" only with on: false)' } };
   }
-  if (body.action !== "config") return { status: 400, body: { error: 'action must be "config" or "flush"' } };
-  if (typeof body.on !== "boolean") return { status: 400, body: { error: "on is required: true or false" } };
-  if (!has(body, "repo") || typeof body.repo !== "string") return { status: 400, body: { error: 'repo is required: "owner/name" ("" only with on: false)' } };
+  const old = await loadEventsCfg(env);
+  if (old.unavailable) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
+
+  if (body.action === "flush") {
+    if (has(body, "rev") && body.rev !== old.rev) return { status: 400, body: { error: "The saved settings changed since this page loaded them. Nothing was written; reload and check where the events go.", rev: old.rev } };
+    if (opts.s) await offer(env, opts.s, { tries: [0] });
+    const r = await eventsFlush(env, { ...opts, cfg: old, by: "page" });
+    if (r.error) return { status: r.status || 502, body: { error: clean(r.error) } };
+    const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
+    if (!r.ok) return { status: r.identity && r.identity.status === 403 ? 403 : 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the write did not finish", ...answer, errors: r.errors, stopped: r.stopped, ...(r.superseded ? { superseded: true } : {}) } };
+    return { status: 200, body: { ok: true, ...answer } };
+  }
+
   let cfg;
   if (!body.repo.trim()) {
     if (body.on) return { status: 400, body: { error: "repo is required (owner/name) to turn the event files on" } };
-    cfg = { ...EMPTY_CFG };
+    cfg = { on: false, repo: "", branch: "main", identity: "main" };
   } else {
     const v = validateEventsSettings(body);
     if (!v.ok) return { status: 400, body: { error: v.error } };
     cfg = { on: body.on, ...v.value };
   }
   if (cfg.identity !== "main") {
-    const extra = await loadExtra(env);
+    let extra;
+    try { extra = await loadExtra(env); } catch { return { status: 503, body: { error: "The token page could not be read just now. Nothing was changed; try again.", unavailable: true } }; }
     // the name that was sent is never repeated in the answer
     if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: 'identity: choose "main" or a name from the token page' } };
   }
+  const same = old.on === cfg.on && old.repo === cfg.repo && old.branch === cfg.branch && old.identity === cfg.identity;
+  if (same) { await mirror(env, old).catch(() => null); return { status: 200, body: { ok: true, unchanged: true, cfg: { ...cfg, rev: old.rev } } }; } // nothing to store: no KV write, no log line
+  cfg.rev = old.rev + 1;
   await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg));
-  return { status: 200, body: { ok: true, cfg }, log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}` };
+  // tell the queue: a job still writing to the old place can no longer take events out of the queue
+  const m = await mirror(env, cfg).catch(() => null);
+  const moved = old.repo && cfg.repo && (old.repo !== cfg.repo || old.branch !== cfg.branch);
+  return { status: 200, body: { ok: true, cfg, ...(m && m.revoked ? { note: "A write to the old place was still running. What it wrote stays there; the waiting events go to the new place." } : {}) },
+    log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}${moved ? ` (was ${old.repo}, branch ${old.branch}; waiting events go to the new place)` : ""}` };
 }

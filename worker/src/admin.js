@@ -30,7 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
-import { noteEvent, queueEvents, eventsGet, eventsPost } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
+import { queueEvents, eventsGet, eventsPost, newEventId } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -380,10 +380,12 @@ async function suggestions(env) {
   };
 }
 
-// Weekly admin-event files: logEvent also notes the event for the outbox (KV "admin_events_outbox", its own key);
-// saveState hands the noted events over once the doc is saved. Neither call throws or waits (admin-events-routes.js).
+// Weekly admin-event files: every log line gets an id that never changes. The line is saved with the change it
+// describes (this one KV write, as before); it is the receipt the event queue is filled from. saveState offers the
+// log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
+// (admin-events-routes.js).
 async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
-function logEvent(s, what) { const at = new Date().toISOString(); s.log = [{ at, what }, ...(s.log || [])].slice(0, LOG_MAX); noteEvent(s, at, what); }
+function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what, id: newEventId() }, ...(s.log || [])].slice(0, LOG_MAX); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -1070,9 +1072,9 @@ async function handleAdminLocked(request, env, path, deps) {
   // Weekly admin-event files (admin-events-routes.js). GET: config, outbox numbers and the week files, or one week
   // with ?path=events/YYYY/Www.jsonl (&before= for older pages); reads only. POST {action:"config"|"flush"}: lock-free
   // (GitHub I/O); its own KV writes are single keys of their own, the event line goes through logLocked.
-  if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url); return j(r.body, r.status); }
+  if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url, { s }); return j(r.body, r.status); }
   if (path === "/admin/api/events" && request.method === "POST") {
-    const r = await eventsPost(env, await readBody(request));
+    const r = await eventsPost(env, await readBody(request), { s });
     if (r.log) await logLocked(env, r.log);
     return j(r.body, r.status);
   }
@@ -1621,7 +1623,7 @@ let evD=null,evW=null;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,1
 async function evLoad(){if(!onPage("overview"))return;const {s,d}=await api("/admin/api/events");if(s!==200){if(s!==401)$("evmsg").innerHTML=evErr(d,s);return}evD=d;const c=d.cfg,o=d.outbox,l=d.last;
 $("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch;
 $("evid").innerHTML=d.identities.map((n)=>'<option value="'+esc(n)+'"'+(n===c.identity?" selected":"")+">"+esc(n==="main"?"main token":n)+"</option>").join("")+(d.identities.indexOf(c.identity)<0?'<option value="'+esc(c.identity)+'" selected>'+esc(c.identity)+" (no longer on the token page)</option>":"");
-$("evstat").textContent=[c.on?"On":"Off",o.count?o.count+(o.count===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
+const n=o?o.count+(o.unqueued||0):0;$("evstat").textContent=[c.on?"On":"Off",!o?d.outbox_error:n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
 $("evflush").disabled=!c.repo;
 $("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
@@ -1631,7 +1633,7 @@ if(on&&!repo){alert("Choose a repository first. The events need a place to go.")
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
 $("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity});if(s!==200){$("evmsg").innerHTML=evErr(d,s);return}
 await evLoad();$("evmsg").innerHTML='<span class="ok">saved</span>';load()};
-$("evflush").onclick=async()=>{$("evmsg").textContent="writing…";$("evflush").disabled=true;const {s,d}=await api("/admin/api/events",{action:"flush"},60000);$("evflush").disabled=false;await evLoad();
+$("evflush").onclick=async()=>{$("evmsg").textContent="writing…";$("evflush").disabled=true;const {s,d}=await api("/admin/api/events",{action:"flush",rev:evD.cfg.rev},60000);$("evflush").disabled=false;await evLoad();
 $("evmsg").innerHTML=s===200?'<span class="ok">'+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
 async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
 const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;

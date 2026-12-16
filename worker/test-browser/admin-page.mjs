@@ -8,6 +8,7 @@
 import http from "node:http";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 // WORKER_MODULE=<bundle.mjs>: test the Worker as deployed (esbuild bundle with keepNames, see admin-browser.yml);
 // default: the source. 2026-12-08 the source passed while the bundled page failed ("__name is not defined").
@@ -36,6 +37,7 @@ const ctx = { waitUntil() {} };
 // GitHub and the runner are stubbed; only our own server is reached for real.
 const realFetch = globalThis.fetch;
 const vars = new Map();
+const evSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex"); // the sha GitHub lists for a file
 // an older week already in the repository: 120 events, so the week viewer has three pages
 const evFiles = new Map([["events/2026/W01.jsonl", Array.from({ length: 120 }, (_, i) => JSON.stringify({ at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), text: "old event " + i, seq: i + 1 })).join("\n") + "\n"]]);
 globalThis.fetch = async (url, init) => {
@@ -65,10 +67,10 @@ globalThis.fetch = async (url, init) => {
     if (em[1] !== "contents") return J(200, { name: "main" });
     const path = decodeURIComponent(em[2]);
     if (method === "PUT") { const b = JSON.parse(init.body); evFiles.set(path, Buffer.from(b.content, "base64").toString("utf8")); return J(201, { content: { path } }); }
-    if (evFiles.has(path)) return /raw/.test(String((init && init.headers && init.headers.accept) || "")) ? new Response(evFiles.get(path), { status: 200 }) : J(200, { type: "file", path, sha: "sha-" + evFiles.get(path).length });
+    if (evFiles.has(path)) return /raw/.test(String((init && init.headers && init.headers.accept) || "")) ? new Response(evFiles.get(path), { status: 200 }) : J(200, { type: "file", path, sha: evSha(evFiles.get(path)) });
     const kids = new Map();
     for (const [fp, text] of evFiles) if (fp.startsWith(path + "/")) { const rest = fp.slice(path.length + 1), name = rest.split("/")[0];
-      kids.set(name, rest.includes("/") ? { type: "dir", name, path: path + "/" + name } : { type: "file", name, path: fp, sha: "sha-" + text.length, size: text.length }); }
+      kids.set(name, rest.includes("/") ? { type: "dir", name, path: path + "/" + name } : { type: "file", name, path: fp, sha: evSha(text), size: text.length }); }
     return kids.size ? J(200, [...kids.values()]) : J(404, { message: "Not Found" });
   }
   return new Response(null, { status: 204 });

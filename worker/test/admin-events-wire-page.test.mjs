@@ -5,9 +5,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import { createHash } from "node:crypto";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
-import { OUTBOX_KEY, EVENTS_CFG_KEY, eventsIdle, _resetEventsMemory } from "../src/admin-events-routes.js";
+import { EVENTS_CFG_KEY, eventsIdle, _resetEventsMemory } from "../src/admin-events-routes.js";
+import { AuthGuard } from "../src/auth-guard.js";
 import { sealToken } from "../src/extra-tokens.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa", RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx", PASSCODE = "one-time-passcode-123456";
@@ -15,9 +17,21 @@ const SALT = "00112233445566778899aabbccddeeff", MASTER = "master-password-long-
 const PAT = "main-pat-value-that-must-never-leak", EXTRA = "extra-pat-value-0123456789", REPO = "me/site";
 const ctx = { waitUntil() {} };
 function kv() { const m = new Map(); return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } }; }
+// The real AuthGuard class on an in-memory storage: the event queue lives in it (stored value "ev").
+function guard(STATE) {
+  const storage = new Map();
+  let chain = Promise.resolve();
+  const state = { storage: { get: async (k) => storage.get(k), put: async (k, v) => { storage.set(k, JSON.parse(JSON.stringify(v))); }, delete: async (k) => { storage.delete(k); }, list: async () => storage }, blockConcurrencyWhile: (fn) => (chain = chain.then(fn, fn)) };
+  const obj = new AuthGuard(state, { STATE });
+  return { storage, idFromName: () => "auth", get: () => ({ fetch: (u, init) => obj.fetch(new Request(u, init)) }) };
+}
+const QA = (env) => JSON.stringify(env.AUTH_GUARD.storage.get("ev") || { items: [] }); // everything the queue stores
+const Q = (env) => JSON.stringify({ items: ((env.AUTH_GUARD.storage.get("ev") || {}).items || []).map((e) => ({ id: e.id, at: e.at, text: e.text, seq: e.seq })) }); // the waiting events
+const blobSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex"); // the sha GitHub lists for these bytes
 async function setup() {
   _resetMemory(); _resetEventsMemory();
-  const env = { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: PAT, STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off" };
+  const STATE = kv();
+  const env = { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: PAT, STATE, AUTH_GUARD: guard(STATE), ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off" };
   await worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify({ action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }) }), env, ctx);
   const lg = await worker.fetch(new Request("https://x.workers.dev/admin/login", { method: "POST", headers: { "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ passcode: PASSCODE, password: MASTER }) }), env, ctx);
   await eventsIdle();
@@ -45,16 +59,16 @@ function github({ repo = REPO, branch = "main" } = {}) {
     if (method === "PUT") {
       const b = JSON.parse(init.body);
       const old = g.files.get(path);
-      if ((old && b.sha !== old.sha) || (!old && b.sha)) return res(409, { message: "sha does not match" });
+      if ((old && b.sha !== blobSha(old.text)) || (!old && b.sha)) return res(409, { message: "sha does not match" });
       g.files.set(path, { text: Buffer.from(b.content, "base64").toString("utf8"), sha: `sha${++g.n}` });
       return res(old ? 200 : 201, { content: { path } });
     }
     const f = g.files.get(path);
-    if (f) return /raw/.test(hdr.get("accept") || "") ? new Response(f.text, { status: 200 }) : res(200, { type: "file", path, sha: f.sha });
+    if (f) return /raw/.test(hdr.get("accept") || "") ? new Response(f.text, { status: 200 }) : res(200, { type: "file", path, sha: blobSha(f.text) });
     const kids = new Map();
     for (const [fp, v] of g.files) if (fp.startsWith(path + "/")) {
       const rest = fp.slice(path.length + 1), name = rest.split("/")[0];
-      kids.set(name, rest.includes("/") ? { type: "dir", name, path: `${path}/${name}` } : { type: "file", name, path: fp, sha: v.sha, size: v.text.length });
+      kids.set(name, rest.includes("/") ? { type: "dir", name, path: `${path}/${name}` } : { type: "file", name, path: fp, sha: blobSha(v.text), size: v.text.length });
     }
     return kids.size ? res(200, [...kids.values()]) : res(404, { message: "Not Found" });
   };
@@ -187,7 +201,7 @@ test("card: Save asks in a pop-up before switching on; Cancel sends nothing; no 
   await c.$("evsave").onclick();
   await c.settle();
   assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1))), ["/admin/api/events", { action: "config", on: true, repo: "me/site", branch: "main", identity: "main" }]);
-  assert.deepEqual(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)), { on: true, repo: "me/site", branch: "main", identity: "main" });
+  assert.deepEqual(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)), { on: true, repo: "me/site", branch: "main", identity: "main", rev: 1 });
   assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
   assert.equal(c.t.loads, 1, "the event list above is refreshed");
   assert.equal(c.$("evrepo").value, "me/site");
@@ -224,7 +238,7 @@ test("card: Write now, the week list and the paged week viewer", async () => {
   c.$("evon").checked = true; c.$("evrepo").value = "me/site";
   await c.$("evsave").onclick();
   await c.settle();
-  const waiting = JSON.parse(env.STATE.m.get(OUTBOX_KEY)).items.length;
+  const waiting = JSON.parse(Q(env)).items.length;
   assert.ok(waiting >= 3);
   assert.match(c.$("evstat").textContent, new RegExp(`^On · ${waiting} events are waiting to be written$`));
   await c.$("evflush").onclick();
@@ -232,7 +246,7 @@ test("card: Write now, the week list and the paged week viewer", async () => {
   assert.match(c.$("evmsg").innerHTML, /^<span class="ok">written to events\/\d{4}\/W\d{2}\.jsonl<\/span>$/);
   assert.equal(c.$("evflush").disabled, false);
   assert.match(c.$("evstat").textContent, /^On · nothing is waiting · last write \d{4}-\d\d-\d\d \d\d:\d\d UTC: worked$/);
-  assert.equal(JSON.parse(env.STATE.m.get(OUTBOX_KEY)).items.length, 0);
+  assert.equal(JSON.parse(Q(env)).items.length, 0);
   const weeks = [...c.$("evweeks").innerHTML.matchAll(/data-evw="([^"]+)">([^<]+)</g)].map((m) => [m[1], m[2]]);
   assert.equal(weeks.length, 2);
   assert.deepEqual(weeks[1], ["events/2026/W01.jsonl", "2026-W01"], "newest week first, the old one last");
@@ -278,12 +292,12 @@ test("card: GitHub refuses -> the error is shown in plain words (escaped), nothi
   c.$("evon").checked = true; c.$("evrepo").value = "me/site";
   await c.$("evsave").onclick();
   await c.settle();
-  const before = env.STATE.m.get(OUTBOX_KEY);
+  const before = Q(env);
   g.status = 403;
   await c.$("evflush").onclick();
   assert.match(c.$("evmsg").innerHTML, /^<span class="err">[^<]*GitHub refused \(403\)[^<]*&lt;b&gt;by&lt;\/b&gt;[^<]*<\/span>$/);
   assert.equal(c.$("evflush").disabled, false, "the button is ready for another try");
-  assert.equal(env.STATE.m.get(OUTBOX_KEY), before);
+  assert.equal(Q(env), before);
   assert.match(c.$("evwmsg").innerHTML, /^<span class="err">/, "the week list says why it is empty");
   assert.match(c.$("evstat").textContent, /last write .* UTC: failed \(/);
   await c.run('evOpen("events/2026/W01.jsonl")');

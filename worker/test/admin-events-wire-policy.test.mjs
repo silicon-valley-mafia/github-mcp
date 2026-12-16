@@ -7,10 +7,11 @@
 //       JSON fields are cut out. Sentinels below are inert test values, never real secrets.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, createHash } from "node:crypto";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
-import { OUTBOX_KEY, EVENTS_CFG_KEY, FLUSH_KEY, noteEvent, queueEvents, eventsIdle, _resetEventsMemory } from "../src/admin-events-routes.js";
+import { EVENTS_CFG_KEY, queueEvents, eventsIdle, _resetEventsMemory } from "../src/admin-events-routes.js";
+import { AuthGuard } from "../src/auth-guard.js";
 import { scrubEvent, outboxAdd, REDACTED } from "../src/admin-events.js";
 import { resolveIdentity, inScope } from "../src/admin-events-io.js";
 import { inScope as runnerInScope } from "../../runner/extra-tokens.mjs";
@@ -32,13 +33,25 @@ async function raw(env, path, { method = "POST", body, cookie } = {}) {
 }
 async function setup() {
   _resetMemory(); _resetEventsMemory();
-  const env = { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: PAT, STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off" };
+  const STATE = kv();
+  const env = { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: PAT, STATE, AUTH_GUARD: guard(STATE), ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off" };
   await worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify({ action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }) }), env, ctx);
   const lg = await worker.fetch(new Request("https://x.workers.dev/admin/login", { method: "POST", headers: { "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ passcode: PASSCODE, password: MASTER }) }), env, ctx);
   await eventsIdle();
   return { env, cookie: (lg.headers.get("set-cookie") || "").split(";")[0] };
 }
-const outboxOf = (env) => JSON.parse(env.STATE.m.get(OUTBOX_KEY) || '{"seq":0,"items":[],"dropped":0}');
+// The real AuthGuard class on an in-memory storage: the event queue lives in it (stored value "ev").
+function guard(STATE) {
+  const storage = new Map();
+  let chain = Promise.resolve();
+  const state = { storage: { get: async (k) => storage.get(k), put: async (k, v) => { storage.set(k, JSON.parse(JSON.stringify(v))); }, delete: async (k) => { storage.delete(k); }, list: async () => storage }, blockConcurrencyWhile: (fn) => (chain = chain.then(fn, fn)) };
+  const obj = new AuthGuard(state, { STATE });
+  return { storage, idFromName: () => "auth", get: () => ({ fetch: (u, init) => obj.fetch(new Request(u, init)) }) };
+}
+const QA = (env) => JSON.stringify(env.AUTH_GUARD.storage.get("ev") || { items: [] }); // everything the queue stores
+const Q = (env) => JSON.stringify({ items: ((env.AUTH_GUARD.storage.get("ev") || {}).items || []).map((e) => ({ id: e.id, at: e.at, text: e.text, seq: e.seq })) }); // the waiting events
+const blobSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex"); // the sha GitHub lists for these bytes
+const outboxOf = (env) => JSON.parse(Q(env));
 const save = (env, cookie, identity = "main") => raw(env, "/admin/api/events", { body: { action: "config", on: true, repo: REPO, branch: "main", identity }, cookie });
 const flush = (env, cookie) => raw(env, "/admin/api/events", { body: { action: "flush" }, cookie });
 const timer = async (env, cookie, minutes) => { await raw(env, "/admin/api/timer", { body: { minutes }, cookie }); await eventsIdle(); };
@@ -65,16 +78,16 @@ function github() {
     if (method === "PUT") {
       const b = JSON.parse(init.body);
       const old = g.files.get(path);
-      if ((old && b.sha !== old.sha) || (!old && b.sha)) return res(409, { message: "sha does not match" });
+      if ((old && b.sha !== blobSha(old.text)) || (!old && b.sha)) return res(409, { message: "sha does not match" });
       g.files.set(path, { text: Buffer.from(b.content, "base64").toString("utf8"), sha: `sha${++g.n}` });
       return res(old ? 200 : 201, { content: { path } });
     }
     const f = g.files.get(path);
-    if (f) return /raw/.test(hdr.get("accept") || "") ? new Response(f.text, { status: 200 }) : res(200, { type: "file", path, sha: f.sha });
+    if (f) return /raw/.test(hdr.get("accept") || "") ? new Response(f.text, { status: 200 }) : res(200, { type: "file", path, sha: blobSha(f.text) });
     const kids = new Map();
     for (const [fp, v] of g.files) if (fp.startsWith(path + "/")) {
       const rest = fp.slice(path.length + 1), name = rest.split("/")[0];
-      kids.set(name, rest.includes("/") ? { type: "dir", name, path: `${path}/${name}` } : { type: "file", name, path: fp, sha: v.sha, size: v.text.length });
+      kids.set(name, rest.includes("/") ? { type: "dir", name, path: `${path}/${name}` } : { type: "file", name, path: fp, sha: blobSha(v.text), size: v.text.length });
     }
     return kids.size ? res(200, [...kids.values()]) : res(404, { message: "Not Found" });
   };
@@ -105,11 +118,11 @@ test("B1: a token limited to other repositories is refused (403) for writing AND
   env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }]));
   assert.equal((await save(env, cookie, "cfgbot")).s, 200, "the name exists, so the settings can be saved");
   await eventsIdle();
-  const before = env.STATE.m.get(OUTBOX_KEY);
+  const before = Q(env);
   const f = await flush(env, cookie);
   assert.equal(f.s, 403, f.text);
   assert.match(f.d.error, /limited to other repositories on the token page/);
-  assert.equal(env.STATE.m.get(OUTBOX_KEY), before, "every event stays queued");
+  assert.equal(Q(env), before, "every event stays queued");
   assert.equal((await raw(env, "/admin/api/events?path=events/2026/W51.jsonl", { method: "GET", cookie })).s, 403);
   const list = await raw(env, "/admin/api/events", { method: "GET", cookie });
   assert.equal(list.s, 200);
@@ -136,7 +149,7 @@ test("B1: an App is used only through an approved installation (id AND account),
   env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM }]));
   assert.equal(say(await save(env, cookie, "histapp")).s, 200);
   await eventsIdle();
-  const before = env.STATE.m.get(OUTBOX_KEY);
+  const before = Q(env);
   const none = say(await flush(env, cookie));
   assert.equal(none.s, 403, none.text);
   assert.match(none.d.error, /has no approved installation/);
@@ -149,7 +162,7 @@ test("B1: an App is used only through an approved installation (id AND account),
     assert.match(r.d.error, /is not approved on the admin page/);
   }
   assert.equal(g.mints(), 0, "no installation token was made");
-  assert.equal(env.STATE.m.get(OUTBOX_KEY), before, "every event stays queued");
+  assert.equal(Q(env), before, "every event stays queued");
   // approved: id 77 on owner1 (GitHub says "Owner1": compared without case)
   env.STATE.m.set("extra_tokens", await page([{ name: "histapp", app: "12345", secret: PEM, approved: { 77: { account: "owner1" } } }], ++v));
   const ok = say(await flush(env, cookie));
@@ -175,7 +188,7 @@ test("B1: an App is used only through an approved installation (id AND account),
   assert.equal(say(await flush(env, cookie)).s, 200);
   assert.equal(g.mints(), 3);
   assert.equal(g.auth.some((a) => a === `Bearer ${PAT}`), false, "the main token is never used instead");
-  const text = seen.join("\n") + env.STATE.m.get(FLUSH_KEY) + env.STATE.m.get(OUTBOX_KEY) + env.STATE.m.get("admin") + env.STATE.m.get(EVENTS_CFG_KEY);
+  const text = seen.join("\n") + Q(env) + Q(env) + QA(env) + env.STATE.m.get("admin") + env.STATE.m.get(EVENTS_CFG_KEY);
   for (const secret of [PAT, "ghs_installationtoken", "PRIVATE KEY"]) assert.equal(text.includes(secret), false, secret);
 });
 
@@ -236,16 +249,17 @@ test("B4: scrubEvent cuts runner tunnel addresses, session cookies and credentia
 
 test("B4: the stored record is built from at + text only and scrubbed before it is stored; nothing else from the caller is kept", async () => {
   _resetEventsMemory();
-  const env = { STATE: kv() };
-  const s = {};
-  noteEvent(s, new Date().toISOString(), Object.values(SECRETS).join(" | "));
-  noteEvent(s, { toString() { return "x"; }, secret: "SENTINEL-OPAQUE-8" }, { secret: "SENTINEL-OPAQUE-9" });
+  const STATE = kv();
+  const env = { STATE, AUTH_GUARD: guard(STATE) };
+  // log lines as the admin doc holds them, newest first; the second one carries things a line never should
+  const s = { log: [{ at: new Date().toISOString(), what: { secret: "SENTINEL-OPAQUE-9" }, id: "line-id-0002", cookie: "gm_admin=SENTINELCOOKIE0123456789abcdef", extra: "SENTINEL-OPAQUE-8" },
+    { at: new Date().toISOString(), what: Object.values(SECRETS).join(" | "), id: "line-id-0001" }] };
   queueEvents(env, s);
   await eventsIdle();
   const o = outboxOf(env);
   assert.equal(o.items.length, 2);
-  for (const it of o.items) assert.deepEqual(Object.keys(it).sort(), ["at", "seq", "text"]);
-  for (const leak of LEAKS) assert.equal(env.STATE.m.get(OUTBOX_KEY).includes(leak), false, leak);
+  for (const it of o.items) assert.deepEqual(Object.keys(it).sort(), ["at", "id", "seq", "text"]);
+  for (const leak of LEAKS) assert.equal(QA(env).includes(leak), false, leak);
   assert.equal(o.items[1].text, "", "a text that is not a string is not turned into one");
   const viaCore = outboxAdd(null, { at: "2026-12-16T10:00:00Z", text: SECRETS.tunnel, id: 5, extra: "SENTINEL-OPAQUE-10" });
   assert.deepEqual(Object.keys(viaCore.items[0]).sort(), ["at", "seq", "text"]);
@@ -260,7 +274,7 @@ test("B4: a settings source given by the caller is not copied into the event log
   assert.equal((await send("ops: apply Worker settings (run 123)")).status, 200);
   await eventsIdle();
   assert.match(JSON.parse(env.STATE.m.get("admin")).log[0].what, /^settings applied \(ops: apply Worker settings \(run 123\)\): /, "an ordinary source reads as before");
-  for (const leak of LEAKS) { assert.equal(env.STATE.m.get("admin").includes(leak), false, leak); assert.equal(env.STATE.m.get(OUTBOX_KEY).includes(leak), false, leak); }
+  for (const leak of LEAKS) { assert.equal(env.STATE.m.get("admin").includes(leak), false, leak); assert.equal(Q(env).includes(leak), false, leak); }
 });
 
 test("B4: text read back from the repository is scrubbed on its way to the page; so are errors and the last result", async () => {
@@ -285,5 +299,5 @@ test("B4: text read back from the repository is scrubbed on its way to the page;
   const list = await raw(env, "/admin/api/events", { method: "GET", cookie });
   assert.equal(typeof list.d.weeks_error, "string");
   assert.equal(list.d.last.ok, false);
-  for (const leak of [...LEAKS, PAT]) for (const [what, text] of [["flush answer", f.text], ["stored result", env.STATE.m.get(FLUSH_KEY)], ["list answer", list.text]]) assert.equal(text.includes(leak), false, `${what}: ${leak}`);
+  for (const leak of [...LEAKS, PAT]) for (const [what, text] of [["flush answer", f.text], ["stored result", QA(env)], ["list answer", list.text]]) assert.equal(text.includes(leak), false, `${what}: ${leak}`);
 });

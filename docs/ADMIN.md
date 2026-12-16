@@ -653,14 +653,22 @@ The card **Keep the events for good** sits under the event list on the Overview 
   your own private config repo (the one that already holds the permission snapshots). `branch` defaults to `main` and
   must exist. `identity` is `main` (the main token, default) or the name of a token / App on the token page; it needs
   write access to the contents of that repo.
-- Every logged event also goes to an outbox (KV `admin_events_outbox`, at most 500; older ones are dropped and
-  counted), also while the feature is off. Secrets are cut out of the text first (tokens, keys, `password=` …). The
-  outbox write happens after the save and never delays or fails it.
-- The cron trigger writes the outbox to the repo when the feature is on and the outbox is not empty, at most once per
-  10 minutes (also after a failed try). `POST /admin/api/events {action:"flush"}` does it at once (needs `repo` set;
-  works while `on` is false). An event leaves the outbox only after its week file was written; a flush that fails
-  keeps everything queued and can simply be run again.
-- `GET /admin/api/events` gives `cfg`, `outbox` (count, dropped, oldest, newest), `last` (the last flush try),
+- Every logged event gets an id that never changes and waits in a queue until it is in its week file (at most 500
+  wait; older ones are dropped and counted), also while the feature is off. Secrets are cut out of the text first
+  (tokens, keys, `password=`, cookies, runner tunnel addresses …). The queue is kept in the server's own lock object
+  (a Durable Object), not in KV: **an admin save costs no extra KV write**. The event is saved with the change it
+  describes (a line of the admin log); if the queue cannot be reached at that moment, the next save, page load or
+  "Write now" hands it over again - an event of a successful save is not lost.
+- The cron trigger writes the queue to the repo when the feature is on and something is waiting, at most once per
+  10 minutes (also after a failed try); off / waiting / nothing to do costs no KV read and no KV write.
+  `POST /admin/api/events {action:"flush"}` does it at once (needs `repo` set; works while `on` is false).
+- Only ONE write runs at a time. A second "Write now" (or the cron) during a write joins it instead of failing. A
+  write is bound to the saved repository, branch and settings revision: if you change them while it runs, what it
+  wrote stays where it was written (the last-write line names it) and the waiting events go to the new place.
+- One write handles at most 4 week files and 20 GitHub calls; the rest waits for the next one (`more: true`). A week
+  file over 2 MB is not rewritten: its events stay waiting and the error says so.
+- `GET /admin/api/events` gives `cfg` (with `rev`), `outbox` (count, dropped, oldest, newest, `unqueued` = saved but
+  not yet in the queue, `busy`; `null` + `outbox_error` when the numbers are not known), `last` (the last write try),
   `identities` and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
   reads one week, newest first: `events`, `total`, `more`, `next`; pass `&before=<next>` for the older page and
   `&limit=N` (default 100). No answer ever holds a token value.
