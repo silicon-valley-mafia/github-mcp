@@ -13,6 +13,7 @@
 
 export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
+import { eventsTick, eventsIdle } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
 import { rerunDroppedTick } from "./rerun-dropped.js";
@@ -1455,7 +1456,11 @@ export default {
         if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
         return json({ result: await wake(env) });
       }
-      if (path === "/admin" || path.startsWith("/admin/")) return await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+      if (path === "/admin" || path.startsWith("/admin/")) {
+        const res = await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
+        return res;
+      }
       if (path === "/health" || path === "/") return await handleHealth(request, env);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before
@@ -1480,5 +1485,6 @@ export default {
     ctx.waitUntil(scheduleBackstopTick(env).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
+    ctx.waitUntil(eventsTick(env).catch(() => {})); // weekly admin-event files: outbox -> config repo (at most once per 10 min; never throws)
   },
 };

@@ -30,6 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
+import { noteEvent, queueEvents, eventsGet, eventsPost } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -378,8 +379,10 @@ async function suggestions(env) {
   };
 }
 
-async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
-function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
+// Weekly admin-event files: logEvent also notes the event for the outbox (KV "admin_events_outbox", its own key);
+// saveState hands the noted events over once the doc is saved. Neither call throws or waits (admin-events-routes.js).
+async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
+function logEvent(s, what) { const at = new Date().toISOString(); s.log = [{ at, what }, ...(s.log || [])].slice(0, LOG_MAX); noteEvent(s, at, what); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -517,12 +520,14 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
 // applySettings under withStateLock); the GitHub / runner calls run outside it.
 const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake"]);
 const LOCK_FREE_FULLAPP = new Set(["run", "graphql", "accounts", "find", "schema", "count"]);
+// Weekly admin-event files: the config save and "flush now" wait on GitHub as well (a line of its own, pinned in admin-events-wire.test.mjs).
+const LOCK_FREE_EVENTS = new Set(["/admin/api/events"]);
 export async function adminLockFree(request, path) {
   if (request.method !== "POST") return false;
   // gaAA01 S1: only well-formed page requests can be lock-free (anything else takes the normal locked path, which
   // refuses it); the body is peeked only when it is small enough, never before these checks.
   if (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || "")) return false;
-  if (LOCK_FREE_PATHS.has(path)) return true;
+  if (LOCK_FREE_PATHS.has(path) || LOCK_FREE_EVENTS.has(path)) return true;
   if (path !== "/admin/api/fullapp") return false;
   const len = Number(request.headers.get("content-length"));
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
@@ -1061,6 +1066,16 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!deps.wake) return j({ error: "not available" }, 501);
     try { await deps.wake(env); } catch (e) { return j({ error: String((e && e.message) || e).slice(0, 160) }, 502); }
     return j({ ok: true, note: "runner starting: it is usually up in about a minute" });
+  }
+
+  // Weekly admin-event files (admin-events-routes.js). GET: config, outbox numbers and the week files, or one week
+  // with ?path=events/YYYY/Www.jsonl (&before= for older pages); reads only. POST {action:"config"|"flush"}: lock-free
+  // (GitHub I/O); its own KV writes are single keys of their own, the event line goes through logLocked.
+  if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url); return j(r.body, r.status); }
+  if (path === "/admin/api/events" && request.method === "POST") {
+    const r = await eventsPost(env, await readBody(request));
+    if (r.log) await logLocked(env, r.log);
+    return j(r.body, r.status);
   }
 
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is

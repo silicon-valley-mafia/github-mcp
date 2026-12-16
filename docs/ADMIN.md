@@ -632,6 +632,28 @@ The last 50 actions, newest first: logins (ok / refused), saves, resets, restore
 settings, timer, login mode, hand-overs, emergency stop / resume. The list starts empty after each
 "admin: turn admin page OFF" run (the permission snapshots in your config repo keep the history of permissions).
 
+### Weekly event files (backend only so far; the page card comes next)
+
+The same events can be kept for good in a repository: one file per ISO week, `events/<year>/W<week>.jsonl` (UTC,
+one JSON line per event: `at`, `text`, `seq`), append-only.
+
+- **Off by default.** Settings are in KV `events_cfg`: `{on, repo, branch, identity}`. Set them with
+  `POST /admin/api/events {action:"config", on, repo, branch?, identity?}`. `repo` is `owner/name`; a good choice is
+  your own private config repo (the one that already holds the permission snapshots). `branch` defaults to `main` and
+  must exist. `identity` is `main` (the main token, default) or the name of a token / App on the token page; it needs
+  write access to the contents of that repo.
+- Every logged event also goes to an outbox (KV `admin_events_outbox`, at most 500; older ones are dropped and
+  counted), also while the feature is off. Secrets are cut out of the text first (tokens, keys, `password=` …). The
+  outbox write happens after the save and never delays or fails it.
+- The cron trigger writes the outbox to the repo when the feature is on and the outbox is not empty, at most once per
+  10 minutes (also after a failed try). `POST /admin/api/events {action:"flush"}` does it at once (needs `repo` set;
+  works while `on` is false). An event leaves the outbox only after its week file was written; a flush that fails
+  keeps everything queued and can simply be run again.
+- `GET /admin/api/events` gives `cfg`, `outbox` (count, dropped, oldest, newest), `last` (the last flush try),
+  `identities` and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
+  reads one week, newest first: `events`, `total`, `more`, `next`; pass `&before=<next>` for the older page and
+  `&limit=N` (default 100). No answer ever holds a token value.
+
 ## Common tasks
 
 | Task | Steps |
@@ -683,15 +705,16 @@ GitHub instead:
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `GET/POST /admin/api/repos` | the server's own repositories (`settings`, `choices`, `audit_in_use`, `audit_secret`) · `{name, value, drop_secret?}` — see [Repos](#repos) |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
+| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?}` · `{action:"flush"}` — see [Weekly event files](#weekly-event-files-backend-only-so-far-the-page-card-comes-next) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
 
 Required fields (2026-12-16): `value` for `listed` and `repos`, `minutes` for `timer`, `profile` for a `connection`
-save (reset is `{id, reset:true}`). A request that leaves the field out gets 400 and changes nothing (it used to mean
-"default" / "no timer" / "all defaults").
+save (reset is `{id, reset:true}`), `action`, `on` and `repo` for an `events` config save. A request that leaves the
+field out gets 400 and changes nothing (it used to mean "default" / "no timer" / "all defaults").
 
 Admin changes never block live work: MCP tool calls never wait for the admin page. A new agent's sign-in shares a
 short lock with admin saves; no save holds it while waiting on GitHub or the runner:
-- `listed`, `runner-settings`, `repos`, `wake` and App command runs / searches take it only for their own KV write
+- `listed`, `runner-settings`, `repos`, `wake`, `events` and App command runs / searches take it only for their own KV write
   (they queue behind each other on a separate lock, and still check your login against the fresh state);
 - every other save starts its backup snapshot workflow right after releasing it (answer `snapshot: "queued"`).
 
