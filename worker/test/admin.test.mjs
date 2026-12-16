@@ -149,14 +149,18 @@ test("import_profiles (config route) replaces listed connections, validates, nee
   assert.deepEqual(stored.repos, ["o/*"]);
 });
 
-test("weakening to either needs both credentials once; disable ends everything", async () => {
+test("weakening to either never asks for the password again (owner 2026-12-16: only at login); logged; disable ends everything", async () => {
   const env = setup();
   await enable(env);
   const { cookie } = await login(env, PASSCODE, MASTER);
-  const no = await call(env, "/admin/api/mode", { cookie, body: { mode: "either", passcode: PASSCODE } });
-  assert.equal(no.r.status, 401);
-  const yes = await call(env, "/admin/api/mode", { cookie, body: { mode: "either", passcode: PASSCODE, password: MASTER } });
+  const yes = await call(env, "/admin/api/mode", { cookie, body: { mode: "either" } });
+  assert.equal(yes.r.status, 200);
   assert.equal(yes.d.mode, "either");
+  const ev = JSON.stringify((await call(env, "/admin/api/state", { method: "GET", cookie })).d);
+  assert.match(ev, /login mode: either \(WEAKENED from both/);
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, { waitUntil() {} })).text();
+  assert.doesNotMatch(html, /id="mpc"|id="mpw"|Type the command name|Type mutation/, "no second password / typed-word ask on the page");
+  assert.match(html, /if\(curMode==="both"&&mv!=="both"&&!confirm\(/);
   assert.equal((await login(env, "", MASTER)).status, 200);
   await call(env, "/admin/control", { body: { action: "disable" }, headers: { "x-runner-key": RUNNER_KEY } });
   assert.equal((await call(env, "/admin/api/state", { method: "GET", cookie })).r.status, 404);
