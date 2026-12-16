@@ -8,6 +8,8 @@ import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { riskyChanges } from "../src/admin-status.js";
 import { TIERS } from "../src/profiles.js";
+import { catalog } from "../src/full-app.js";
+import { readFileSync } from "node:fs";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
@@ -43,6 +45,9 @@ test("D2: App command result - {error} with HTTP 200 is 'not run', never 'done'"
   assert.ok(line, "faOutcome helper on its own line");
   const f = vm.runInNewContext(line + ";faOutcome", {});
   assert.equal(f(200, { error: "runner asleep: started it, try again in about a minute" }, false), "not run: runner asleep: started it, try again in about a minute");
+  // review F1: an error after the request reached the runner may hide a run that happened -> never "not run"
+  assert.equal(f(200, { error: "timeout", outcome_unknown: true }, false), "outcome unknown - check before you run it again: timeout");
+  assert.equal(f(200, { error: "timeout", outcome_unknown: true }, true), "not run: timeout", "a dry run sends nothing");
   assert.equal(f(200, { isError: true, text: "x" }, false), "refused / failed");
   assert.equal(f(200, { isError: false, text: "{}" }, false), "done");
   assert.equal(f(200, { isError: false, text: "{}" }, true), "preview ready (nothing was sent)");
@@ -74,6 +79,7 @@ test("D9: manifest callback keeps code+state in the address until the exchange i
   const js = script(await page());
   const line = js.split("\n").find((l) => l.startsWith("async function fBack("));
   assert.ok(line);
+  assert.ok(line.includes('$("fmsg").textContent=$("lmsg").textContent="log in to finish'), "review F8: hint also next to the login box");
   assert.ok(line.indexOf("if(s===401){fBack.done=0;") > 0 && line.indexOf("if(s===401)") < line.indexOf("history.replaceState"), "401 -> retry after login, address kept");
 });
 
@@ -86,12 +92,44 @@ test("D11 / D12 / D13: page asks before Reset, before clearing the timer, before
   assert.match(js, /\$\("faon"\)\.checked=d\.cfg\.on;faWasOn=!!d\.cfg\.on/);
 });
 
+async function login(env) {
+  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  assert.equal(lg.r.status, 200);
+  return (lg.r.headers.get("set-cookie") || "").split(";")[0];
+}
+
 test("D11 / D12 / D13: APIs unchanged (Phase 1 adds no server enforcement)", async () => {
   const env = await env1();
-  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
-  const cookie = (lg.r.headers.get("set-cookie") || "").split(";")[0];
+  const cookie = await login(env);
   assert.equal((await call(env, "/admin/api/timer", { cookie, body: { minutes: 0 } })).r.status, 200, "timer 0 still clears it");
   assert.equal((await call(env, "/admin/api/timer", { cookie, body: { minutes: 30 } })).r.status, 200);
+  assert.equal((await call(env, "/admin/api/timer", { cookie, body: { minutes: null } })).r.status, 200, "no timer");
+  // D11: reset needs no confirm field
+  const rs = await call(env, "/admin/api/connection", { cookie, body: { id: "0123456789abcdef", reset: true } });
+  assert.equal(rs.r.status, 200, JSON.stringify(rs.d));
+  // D13: switching App commands on is still a plain request (no App chosen -> the old 400, not a new 409)
+  const fa = await call(env, "/admin/api/fullapp", { cookie, body: { action: "set", on: true } });
+  assert.notEqual(fa.r.status, 409);
+});
+
+test("review F1: run with no runner answers 200 {error} WITHOUT outcome_unknown (nothing was sent)", async () => {
+  const env = await env1();
+  const cookie = await login(env);
+  await env.STATE.put("full_app_cfg", JSON.stringify({ on: false, app: "svm-mcp-full", at: null }));
+  const name = [...catalog().keys()][0];
+  const { r, d } = await call(env, "/admin/api/fullapp", { cookie, body: { action: "run", command: name, params: {} } });
+  assert.equal(r.status, 200);
+  assert.match(d.error, /^runner asleep/);
+  assert.equal(d.outcome_unknown, undefined);
+});
+
+test("review F1/F2: runnerFullApp marks errors after sending, and a reply without a result is not 'done'", () => {
+  const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("export async function runnerFullApp"), src.indexOf("export async function runnerUsage"));
+  assert.match(fn, /if \(!m\.result \|\| typeof m\.result !== "object"\) return \{ error: "no result from the runner \(HTTP " \+ r\.status \+ "\)", outcome_unknown: true \}/);
+  const code = fn.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  assert.equal((code.match(/outcome_unknown: true/g) || []).length, 3, "JSON-RPC error, no result, thrown");
+  assert.ok(!/runner asleep[^\n]*outcome_unknown/.test(fn), "asleep = certainly not run");
 });
 
 test("D14: history Load fills the App commands box with policy TEXT, not [object Object]", async () => {
@@ -106,7 +144,8 @@ test("D14: history Load fills the App commands box with policy TEXT, not [object
 
 test("D15: a failed / off usage load clears the old data and disables the downloads", async () => {
   const js = script(await page());
-  assert.match(js, /if\(s!==200\|\|d\.error\|\|!d\.enabled\)\{udata=null;\$\("ucsv"\)\.disabled=true;\$\("ujson"\)\.disabled=true\}/);
+  // review F3/F7: cleared FIRST, so a thrown load (timeout) or a bad date range also leaves nothing old to download
+  assert.match(js, /async function uLoad0\(\)\{udata=null;\$\("ucsv"\)\.disabled=true;\$\("ujson"\)\.disabled=true;const uq=uQuery\(\);/);
 });
 
 test("D20: fullapp route's error names every action", async () => {
