@@ -664,8 +664,32 @@ The card **Keep the events for good** sits under the event list on the Overview 
 - Only ONE write runs at a time. A second "Write now" (or the cron) during a write joins it instead of failing. A
   write is bound to the saved repository, branch and settings revision: if you change them while it runs, what it
   wrote stays where it was written (the last-write line names it) and the waiting events go to the new place.
-- One write handles at most 4 week files and 20 GitHub calls; the rest waits for the next one (`more: true`). A week
-  file over 2 MB is not rewritten: its events stay waiting and the error says so.
+- One write handles at most 4 week files and 20 GitHub calls; the rest waits for the next one (`more: true`).
+- **The cron's calls are shared.** Cloudflare's Free plan allows 50 calls to other servers per cron run. The older
+  cron jobs (clean-up, schedule watch, re-runs ...) run first and their calls are counted; the event files start
+  only after them and use what is left (4 are kept spare, never more than 20). With fewer than 4 left nothing is
+  started in that run and the 10 minutes are not used up - the next run (5 minutes later) tries again.
+- **A week file never grows past 2,000,000 bytes.** Before a write the size of the file as it would be (UTF-8
+  bytes) is worked out; over the limit nothing is sent. Reading stops at the limit too (the announced size is
+  looked at first, then the body is read in pieces and given up as soon as it is too long). That week's events stay
+  waiting, the other weeks are written all the same (`blocked` in the answer names the full week), and no file is
+  ever deleted or shortened. To free a full week, move its file away in the repository yourself.
+- **Changing the settings while a write runs.** The queue notes a permit each time it clears one file for writing.
+  If you switch off or choose another place after that, the answer of your save says so: `may_start: 1` and a note
+  "at most 1 more write to the old place may still start" (the cleared one - it may already be on its way), or
+  `may_start: 0` when nothing was cleared. Nothing further is written with the old settings.
+- **The card.** Save and "Write now" are off until the settings were loaded once (and while they cannot be
+  confirmed). If loading fails, what you typed and what was loaded before stay; "Try again" reloads. Save sends
+  the revision the card showed (`rev`); if another one was saved meanwhile the server changes nothing (400,
+  `changed: true`) and a pop-up says so. "Write now" is off while the fields differ from what is saved, and asks
+  in a pop-up that names the saved repository, branch, how many events wait (or "not known") and that what is
+  written is kept forever; Cancel sends nothing. No password is asked. The status line also says when the number
+  waiting is not known, when a write is running, when the settings are unconfirmed and how many receipts were lost.
+- **Known limits of this version** (planned for the full-version PR): repositories that use SHA-256 object ids are
+  not supported, and GitHub's 422 answers are told apart only roughly (about the sha = try again, anything else =
+  stop) (review item S10); the
+  week viewer does not tie its pages to one version of the file, so a file that changes while you page through it
+  can show a line twice or skip one (review item S14) - close and open the week again.
 - `GET /admin/api/events` gives `cfg` (with `rev`), `outbox` (count, dropped, oldest, newest, `unqueued` = saved but
   not yet in the queue, `busy`; `null` + `outbox_error` when the numbers are not known), `last` (the last write try),
   `identities` (always `["main"]`) and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
@@ -764,7 +788,7 @@ GitHub instead:
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `GET/POST /admin/api/repos` | the server's own repositories (`settings`, `choices`, `audit_in_use`, `audit_secret`) · `{name, value, drop_secret?}` — see [Repos](#repos) |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
-| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?}` · `{action:"flush"}` — see [Weekly event files](#weekly-event-files) |
+| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?, rev?}` · `{action:"flush", rev?}` — see [Weekly event files](#weekly-event-files) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
 
 Required fields (2026-12-16): `value` for `listed` and `repos`, `minutes` for `timer`, `profile` for a `connection`

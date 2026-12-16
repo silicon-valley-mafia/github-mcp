@@ -39,7 +39,7 @@ function safeText(text, secrets) {
 
 // One GitHub call. -> { status, ok, headers, json | text | bytes } ; status 0 = no answer (network, timeout).
 // want: "json" (default), "bytes" or "none".
-async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want = "json" } = {}) {
+async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want = "json", maxBytes = 0 } = {}) {
   if (!deps || typeof deps.fetch !== "function") return { status: 0, ok: false, message: "no fetch was passed in" };
   const headers = { authorization: `Bearer ${token}`, accept, "x-github-api-version": GH_API_VERSION, "user-agent": GH_USER_AGENT };
   if (body !== undefined) headers["content-type"] = "application/json";
@@ -58,7 +58,26 @@ async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want 
     }
     const out = { status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers };
     try {
-      if (out.ok && want === "bytes") out.bytes = new Uint8Array(await res.arrayBuffer());
+      if (out.ok && want === "bytes" && maxBytes > 0) {
+        // S9: never take in more than maxBytes. The size GitHub announces is looked at first; then the body is read
+        // piece by piece and dropped as soon as it is over the limit (out.too_big = bytes seen so far).
+        const len = res.headers && typeof res.headers.get === "function" ? Number(res.headers.get("content-length")) : NaN;
+        if (Number.isFinite(len) && len > maxBytes) { try { await res.body?.cancel(); } catch {} out.too_big = len; }
+        else if (res.body && typeof res.body.getReader === "function") {
+          const reader = res.body.getReader();
+          const parts = [];
+          let n = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            n += value.length;
+            if (n > maxBytes) { try { await reader.cancel(); } catch {} out.too_big = n; break; }
+            parts.push(value);
+          }
+          if (!out.too_big) { const all = new Uint8Array(n); let at = 0; for (const p of parts) { all.set(p, at); at += p.length; } out.bytes = all; }
+        } else out.bytes = new Uint8Array(await res.arrayBuffer());
+      }
+      else if (out.ok && want === "bytes") out.bytes = new Uint8Array(await res.arrayBuffer());
       else if (out.ok && want === "none") { /* body not needed */ } else {
         const text = await res.text();
         try { out.json = text ? JSON.parse(text) : null; } catch { out.json = null; }
@@ -272,9 +291,10 @@ export async function readWeek(cfg, tok, path, deps, opts = {}) {
     if (maxBytes && Number.isFinite(entry.size) && entry.size > maxBytes) return tooBig(entry.size);
     sha = entry.sha;
   }
-  const r = await gh(deps, token, "GET", contentsUrl(cfg, path), { accept: ACCEPT_RAW, want: "bytes" });
+  const r = await gh(deps, token, "GET", contentsUrl(cfg, path), { accept: ACCEPT_RAW, want: "bytes", maxBytes });
   if (r.status === 404) return (await branchProblem(cfg, token, deps, memo)) || { missing: true };
   if (!r.ok) return problem(r, `read ${path}`, cfg, token);
+  if (r.too_big) return tooBig(r.too_big);
   if (maxBytes && r.bytes.length > maxBytes) return tooBig(r.bytes.length);
   // deps.bindSha: the bytes must BE the listed version (git's sha of them equals the listed sha). The raw read
   // follows the branch, so after a push or a rollback in between it can show another version than the listing.
@@ -300,7 +320,8 @@ export async function flushOutbox(cfg, tok, outbox, deps) {
   if (bad) { out.errors.push({ path: null, ...bad }); out.stopped = true; return out; }
   const token = tokenOf(tok);
   const memo = {};
-  const fail = (path, p, stop) => { out.errors.push({ path, status: p.status, error: p.error }); if (stop) out.stopped = true; };
+  const fail = (path, p, stop) => { out.errors.push({ path, status: p.status, error: p.error, ...(p.too_big ? { too_big: true } : {}) }); if (stop) out.stopped = true; };
+  const maxBytes = Number.isFinite(deps && deps.maxBytes) && deps.maxBytes > 0 ? deps.maxBytes : 0;
   for (const week of planFlush(out.outbox, {})) {
     const { path } = week;
     const key = weekList([path])[0].key;
@@ -317,6 +338,14 @@ export async function flushOutbox(cfg, tok, outbox, deps) {
       const step = planFlush(part, { [path]: old.missing ? "" : old.text })[0];
       if (!step) { done = true; break; }
       if (step.append.length) {
+        // S9: the file as it WOULD be is measured (UTF-8 bytes) before anything is sent. Over the limit: no write -
+        // this server could not read its own file afterwards. The events of this week stay queued; the file stays
+        // as it is; other weeks are not held up (stop = false).
+        const merged = mergeFile(old.missing ? "" : old.text, step.append);
+        if (maxBytes) {
+          const size = new TextEncoder().encode(merged).length;
+          if (size > maxBytes) { fail(path, { status: 0, too_big: true, error: `write ${path}: with the new events the file would have ${size} bytes, more than this server reads in one go (${maxBytes}); nothing was written, the file is left as it is and the events of that week stay queued` }, false); break; }
+        }
         // deps.guard: asked right before EVERY write. It answers null (go on) or { error, status } (stop: the
         // events stay queued). The routes use it to check that the token page still allows this identity.
         if (deps && typeof deps.guard === "function") {
@@ -324,7 +353,7 @@ export async function flushOutbox(cfg, tok, outbox, deps) {
           try { stop = await deps.guard(); } catch { stop = { error: `write ${path}: the check before writing failed; nothing was written`, status: 0 }; }
           if (stop) { fail(path, { status: stop.status || 0, error: safeText(stop.error, [token]) }, true); break; }
         }
-        const body = { message: `admin events ${key}`, content: utf8ToBase64(mergeFile(old.missing ? "" : old.text, step.append)), branch: cfg.branch, ...(old.missing ? {} : { sha: old.sha }) };
+        const body = { message: `admin events ${key}`, content: utf8ToBase64(merged), branch: cfg.branch, ...(old.missing ? {} : { sha: old.sha }) };
         const put = await gh(deps, token, "PUT", `/repos/${cfg.repo}/contents/${encPath(path)}`, { body });
         // 409 = the sha is no longer the newest; 422 about the sha = the file was created in between. Those two are
         // races and are tried again. With deps.strict any other 422 (a validation refusal) is NOT: it stops here.

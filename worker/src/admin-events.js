@@ -453,7 +453,7 @@ export function evInit(state) {
     v: 1, seq: o.seq, dropped: o.dropped, items: o.items,
     seen: Array.isArray(s.seen) ? s.seen.filter(isId).slice(-EV_SEEN_MAX) : [],
     claim: c ? { id: c.id, job: Number(c.job) || 0, dest: String(c.dest || ""), rev: Number(c.rev) || 0, by: String(c.by || ""), at: Number(c.at) || 0, until: Number(c.until) || 0,
-      ids: Array.isArray(c.ids) ? c.ids.filter(isId) : [], ...(c.revoked ? { revoked: true } : {}) } : null,
+      ids: Array.isArray(c.ids) ? c.ids.filter(isId) : [], ...(c.revoked ? { revoked: true } : {}), ...(c.permit === true ? { permit: true } : {}) } : null,
     jobseq: Number.isSafeInteger(s.jobseq) && s.jobseq > 0 ? s.jobseq : 0,
     jobs: Array.isArray(s.jobs) ? s.jobs.filter((x) => x && typeof x === "object" && Number.isFinite(x.job)).slice(-EV_JOBS_MAX) : [],
     last: s.last && typeof s.last === "object" ? s.last : null,
@@ -537,8 +537,9 @@ export function evApply(state, op) {
     if (st.cfg && st.cfg.rev !== base) return keep({ ok: false, conflict: true, cfg: st.cfg }, false);
     st.cfg = { ...c, rev: (st.cfg ? st.cfg.rev : base) + 1 };
     const running = !!alive && !alive.revoked;
+    const mayStart = running && alive.permit === true ? 1 : 0; // writes to the old place that were already permitted
     supersede();
-    return keep({ ok: true, cfg: st.cfg, revoked: running });
+    return keep({ ok: true, cfg: st.cfg, revoked: running, may_start: mayStart });
   }
   if (o.op === "cfg_get") return keep({ cfg: st.cfg }, false);
 
@@ -604,8 +605,14 @@ export function evApply(state, op) {
 
   // "check" { claim, ids? }: asked right before every write to GitHub
   if (o.op === "check") {
-    const why = refuse(st.claim && st.claim.id === o.claim ? st.claim : null, [...idList(o.ids)]);
-    return keep(why ? { stale: true, why } : { ok: true }, false);
+    const mine = st.claim && st.claim.id === o.claim ? st.claim : null;
+    const why = refuse(mine, [...idList(o.ids)]);
+    if (why) return keep({ stale: true, why }, false);
+    // B5: "yes" is a PERMIT for one write, and it is written down here before the writer hears it. A change of the
+    // settings that comes after this cannot take it back (the writer may already be sending); it is told that one
+    // more write to the old place may still start. The writer works on one file at a time, so one permit at most.
+    mine.permit = true;
+    return keep({ ok: true });
   }
 
   if (o.op === "progress" || o.op === "done") {
@@ -617,6 +624,7 @@ export function evApply(state, op) {
       if (why) return keep({ stale: true, why, ...(why === "superseded" ? { revoked: true } : {}) }, false);
       if (gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
       mine.until = now + leaseOf(o.lease);
+      mine.permit = false; // the write it was for is done
       return keep({ ok: true, left: st.items.length });
     }
     if (!why && gone.size) st.items = st.items.filter((e) => !gone.has(e.id));

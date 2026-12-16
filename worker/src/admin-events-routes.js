@@ -18,6 +18,35 @@ import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-event
 import { evCall, _resetEvMemory } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
+// S8: one budget of calls to other servers for a whole cron run. Cloudflare's Free plan allows 50 per run, and
+// the other scheduled jobs (schedule watch, re-runs ...) were there first: they run, their calls are counted, and
+// the event files get what is left (minus CRON_KEEP_FREE), never more than DRAIN_MAX_CALLS. Fewer than
+// CRON_MIN_CALLS left -> nothing is started in this run (and the 10 minutes are not used up).
+export const CRON_EXTERNAL_MAX = 50;
+export const CRON_KEEP_FREE = 4;
+export const CRON_MIN_CALLS = 4;
+// Counting: while a cron run is on, the global fetch is a pass-through that counts (KV and the lock object are
+// not fetch calls and are not counted). Calls of requests served by the same isolate at that moment are counted
+// too - that only makes the event files more careful. Put back when the last run ends.
+const cronRuns = new Set();
+let cronReal = null, cronWrapped = null;
+export function cronBudget() {
+  const c = { used: 0 };
+  try {
+    if (!cronRuns.size) {
+      cronReal = globalThis.fetch;
+      const real = cronReal;
+      cronWrapped = function countedFetch(...a) { for (const x of cronRuns) x.used += 1; return real(...a); };
+      globalThis.fetch = cronWrapped;
+    }
+    cronRuns.add(c);
+  } catch (e) { warn("the cron's call counter could not be set up", e); }
+  return {
+    used: () => c.used,
+    left: () => Math.max(0, CRON_EXTERNAL_MAX - CRON_KEEP_FREE - c.used),
+    end: () => { cronRuns.delete(c); if (!cronRuns.size && cronWrapped && globalThis.fetch === cronWrapped) globalThis.fetch = cronReal; },
+  };
+}
 export const REPLAY_GAP_MS = 900000; // the cron offers the saved receipts again at most this often
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
 export const DRAIN_MAX_CALLS = 20; // GitHub calls one flush may make at most (a cron run has 50 for ALL its jobs)
@@ -249,7 +278,7 @@ const MAIN_ONLY = 'event files: this version writes with the main token only; se
 function depsFor(opts, max = 0) {
   const f = (opts && opts.fetch) || ((...a) => fetch(...a));
   const d = { now: (opts && opts.now) || (() => Date.now()), calls: 0, maxBytes: WEEK_FILE_MAX, bindSha: true, strict: true };
-  d.fetch = (...a) => { if (max && d.calls >= max) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
+  d.fetch = (...a) => { if (max && d.calls >= Math.max(0, max)) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
   return d;
 }
 const identityError = (id) => ({ error: clean(id.error), status: id.policy ? 403 : 502 });
@@ -283,11 +312,14 @@ function cursor(v) {
 export async function eventsFlush(env, opts = {}) {
   const by = opts.by === "cron" ? "cron" : "page";
   const t = opts.testNow; // tests: the queue's clock
-  const deps = depsFor(opts, DRAIN_MAX_CALLS);
+  // opts.maxCalls: what the cron run has left (S8). No new week is started with fewer than 3 calls to go.
+  const max = Number.isFinite(opts.maxCalls) ? Math.max(0, Math.min(DRAIN_MAX_CALLS, Math.floor(opts.maxCalls))) : DRAIN_MAX_CALLS;
+  const soft = Math.min(DRAIN_SOFT_CALLS, Math.max(0, max - 3));
+  const deps = depsFor(opts, max || -1);
   const started = deps.now();
   let claim = null;
   const done = [];
-  const out = { ok: false, wrote: [], left: null, errors: [], stopped: false, more: false };
+  const out = { ok: false, wrote: [], left: null, errors: [], stopped: false, more: false, blocked: [] };
   try {
     // The job is made for the settings the QUEUE holds (they come back with the claim); a caller's own copy of
     // the settings is never used and never handed to the queue here. opts.rev = the revision the owner saw.
@@ -338,7 +370,7 @@ export async function eventsFlush(env, opts = {}) {
       const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
       for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
       for (const path of [...weeks.keys()].sort()) {
-        if (deps.calls >= DRAIN_SOFT_CALLS || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
+        if (deps.calls >= soft || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
         const items = weeks.get(path);
         const jg = jobGuard(items.map((e) => e.id));
         // B5: ONE question to the queue (job, lease, settings revision and batch are checked together, in one
@@ -349,7 +381,7 @@ export async function eventsFlush(env, opts = {}) {
         const left = new Set(r.outbox.items.map((e) => e.id));
         const ids = items.filter((e) => !left.has(e.id)).map((e) => e.id);
         for (const p of r.wrote) out.wrote.push(p);
-        for (const e of r.errors) out.errors.push({ path: e.path, status: e.status, error: clean(e.error) });
+        for (const e of r.errors) out.errors.push({ path: e.path, status: e.status, error: clean(e.error), ...(e.too_big ? { too_big: true } : {}) });
         if (ids.length) {
           const pr = await evCall(env, { op: "progress", claim, ids }, t); // checkpoint: these are in their file
           if (!pr || pr.stale) { // written, but not taken out of the queue: the lines are in the file, a later job finds them there (by id) and does not write them twice
@@ -360,6 +392,7 @@ export async function eventsFlush(env, opts = {}) {
           done.push(...ids);
           out.left = pr.left;
         }
+        if (r.errors.length && r.errors.every((e) => e.too_big)) { out.blocked.push(path); continue; } // S9: that week waits; the next ones go on
         if (r.stopped) { out.stopped = true; break; }
       }
       if (!out.more && c.items.length < c.total) out.more = true;
@@ -405,6 +438,7 @@ export async function eventsTick(env, opts = {}) {
     if (!d.due) return "wait";
     if (!d.count) return "empty";
     if (d.busy) return "busy";
+    if (Number.isFinite(opts.maxCalls) && opts.maxCalls < CRON_MIN_CALLS) return "budget"; // S8: the other cron jobs used the calls of this run; next run
     const r = await eventsFlush(env, { ...opts, by: "cron" }); // the settings come from the queue: no KV read
     if (r.skipped) return r.skipped;
     return r.ok ? "flushed" : "error";
@@ -476,7 +510,7 @@ export async function eventsPost(env, b, opts = {}) {
   const body = b && typeof b === "object" && !Array.isArray(b) ? b : {};
   if (body.action !== "config" && body.action !== "flush") return { status: 400, body: { error: 'action must be "config" or "flush"' } };
   // rev (optional for now): the settings revision the page showed; when given it must be the saved one
-  if (body.action === "flush" && has(body, "rev") && !(Number.isSafeInteger(body.rev) && body.rev >= 0)) return { status: 400, body: { error: "rev must be the settings revision shown on the page (a whole number)" } };
+  if (has(body, "rev") && !(Number.isSafeInteger(body.rev) && body.rev >= 0)) return { status: 400, body: { error: "rev must be the settings revision shown on the page (a whole number)" } };
   if (body.action === "config") {
     if (typeof body.on !== "boolean") return { status: 400, body: { error: "on is required: true or false" } };
     if (!has(body, "repo") || typeof body.repo !== "string") return { status: 400, body: { error: 'repo is required: "owner/name" ("" only with on: false)' } };
@@ -485,7 +519,7 @@ export async function eventsPost(env, b, opts = {}) {
     if (opts.s) await offer(env, opts.s, { tries: [0] });
     const r = await eventsFlush(env, { ...opts, by: "page", ...(has(body, "rev") ? { rev: body.rev } : {}) });
     if (r.error) return { status: r.status || 502, body: { error: clean(r.error), ...(Number.isSafeInteger(r.rev) ? { rev: r.rev } : {}) } };
-    const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(Number.isFinite(r.job) ? { job: r.job } : {}), ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
+    const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(r.blocked && r.blocked.length ? { blocked: r.blocked } : {}), ...(Number.isFinite(r.job) ? { job: r.job } : {}), ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
     if (!r.ok) return { status: r.identity && r.identity.status === 403 ? 403 : 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the write did not finish", ...answer, errors: r.errors, stopped: r.stopped, ...(r.superseded ? { superseded: true } : {}) } };
     return { status: 200, body: { ok: true, ...answer } };
   }
@@ -501,6 +535,8 @@ export async function eventsPost(env, b, opts = {}) {
     if (!v.ok) return { status: 400, body: { error: v.error } };
     cfg = { on: body.on, ...v.value };
   }
+  // S12: rev = the settings revision the page showed. Another one is saved by now -> nothing is changed.
+  if (has(body, "rev") && body.rev !== old.rev) return { status: 400, body: { error: "The saved settings changed since this page loaded them. Nothing was changed. Check what is saved now and save again.", rev: old.rev, changed: true } };
   // the name that was sent is never repeated in the answer
   if (cfg.identity !== "main") return { status: 400, body: { error: 'identity: only "main" (the main token) can be chosen in this version' } };
   const same = old.on === cfg.on && old.repo === cfg.repo && old.branch === cfg.branch && old.identity === cfg.identity;
@@ -514,6 +550,8 @@ export async function eventsPost(env, b, opts = {}) {
   let copied = true;
   try { await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg)); } catch (e) { copied = false; warn("settings copy to KV failed (the queue has them)", e); }
   const moved = old.repo && cfg.repo && (old.repo !== cfg.repo || old.branch !== cfg.branch);
-  return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && m.revoked ? { note: "A write to the old place was still running. What it wrote stays there; the waiting events go to the new place." } : {}) },
+  return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && m.revoked ? { may_start: m.may_start ? 1 : 0, note: m.may_start
+      ? "A write to the old place was still running, and one file had already been cleared for writing: at most 1 more write to the old place may still start. Nothing after that. What it wrote stays there; the waiting events go to the new place."
+      : "A write to the old place was still running. It starts no further write. What it wrote stays there; the waiting events go to the new place." } : {}) },
     log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}${moved ? ` (was ${old.repo}, branch ${old.branch}; waiting events go to the new place)` : ""}` };
 }

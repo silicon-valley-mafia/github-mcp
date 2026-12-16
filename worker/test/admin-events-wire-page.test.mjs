@@ -200,7 +200,7 @@ test("card: Save asks in a pop-up before switching on; Cancel sends nothing; no 
   c.t.answer = true;
   await c.$("evsave").onclick();
   await c.settle();
-  assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1))), ["/admin/api/events", { action: "config", on: true, repo: "me/site", branch: "main", identity: "main" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1))), ["/admin/api/events", { action: "config", on: true, repo: "me/site", branch: "main", identity: "main", rev: 0 }]);
   assert.deepEqual(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)), { on: true, repo: "me/site", branch: "main", identity: "main", rev: 1 });
   assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
   assert.equal(c.t.loads, 1, "the event list above is refreshed");
@@ -326,3 +326,148 @@ test("card: 'Written with' offers the main token only, even when the token page 
   assert.equal(shown(c).includes("PRIVATE KEY"), false, "no key on the card");
 });
 
+// ---------------------------------------------------------------- piece 5: S11 / S12
+
+test("card S12: Save and Write now are off until the first confirmed load, and a click before it sends nothing", async () => {
+  const { env, cookie } = await setup();
+  const html = await (await pageOf(env, cookie)).text();
+  assert.match(html, /<button type="button" id="evsave" disabled>Save<\/button> <button type="button" id="evflush" disabled>Write now<\/button> <button type="button" id="evretry" hidden>Try again<\/button>/, "off in the markup itself");
+  const c = await card(env, cookie);
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true);
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick(); await c.$("evflush").onclick();
+  assert.equal(c.t.posts.length, 0); assert.equal(c.t.asked.length, 0); assert.equal(c.t.told.length, 0);
+  // the first load fails: still off, the reason is shown, "Try again" appears
+  c.run("var api0 = api; api = async () => ({ s: 503, d: { error: 'not reachable <now>' } })");
+  await c.run("evLoad()");
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true);
+  assert.equal(c.$("evmsg").innerHTML, '<span class="err">not reachable &lt;now&gt;</span>');
+  assert.match(c.$("evstat").textContent, /^The settings could not be loaded\. Nothing can be saved or written until they are\.$/);
+  assert.equal(c.$("evretry").hidden, false);
+  await c.$("evsave").onclick();
+  assert.equal(c.t.posts.length, 0);
+  // Try again works: the buttons come on (no repository saved yet -> Write now stays off)
+  c.run("api = api0");
+  c.$("evon").checked = false; c.$("evrepo").value = "";
+  await c.$("evretry").onclick();
+  assert.equal(c.$("evretry").hidden, true);
+  assert.equal(c.$("evsave").disabled, false);
+  assert.equal(c.$("evflush").disabled, true);
+  assert.equal(c.$("evmsg").textContent, "");
+  assert.match(c.$("evnote").textContent, /^Saved: off, no repository yet$/);
+});
+
+test("card S12: a failed reload keeps what was typed and what was loaded; Save sends the revision shown; a stale revision changes nothing and says so in a pop-up", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1)[1])), { action: "config", on: true, repo: "me/site", branch: "main", identity: "main", rev: 0 }, "the first save carries revision 0");
+  assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch main$/);
+  // typing, then a reload that fails
+  c.$("evrepo").value = "me/other"; c.$("evrepo").on.input();
+  c.run("var api0 = api; api = async () => ({ s: 500, d: { error: 'boom' } })");
+  assert.equal(await c.run("evLoad()"), false);
+  assert.equal(c.$("evrepo").value, "me/other", "what was typed is still there");
+  assert.equal(c.$("evon").checked, true);
+  assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch main · You changed the fields above\. Save first: Write now uses what is saved\.$/, "what was loaded before is still shown");
+  assert.equal(c.$("evsave").disabled, false, "the earlier confirmed load still stands");
+  assert.equal(c.$("evretry").hidden, false);
+  c.run("api = api0");
+  // a reload that works does not wipe unsaved typing either
+  assert.equal(await c.run("evLoad()"), true);
+  assert.equal(c.$("evrepo").value, "me/other");
+  // meanwhile another tab saved something else -> this page's revision (1) is old
+  const other = await worker.fetch(new Request("https://x.workers.dev/admin/api/events", { method: "POST", headers: { cookie, "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ action: "config", on: true, repo: "me/site", branch: "history", identity: "main" }) }), env, ctx);
+  assert.equal(other.status, 200);
+  await eventsIdle();
+  const stored = env.STATE.m.get(EVENTS_CFG_KEY);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(c.t.posts.at(-1)[1].rev, 1);
+  assert.equal(env.STATE.m.get(EVENTS_CFG_KEY), stored, "nothing was changed");
+  assert.match(c.$("evmsg").innerHTML, /^<span class="err">The saved settings changed since this page loaded them\. Nothing was changed\./);
+  assert.match(c.t.told.at(-1), /^Someone saved other settings in the meantime\. Nothing was changed\./);
+  assert.equal(c.$("evrepo").value, "me/other", "the typed values are kept");
+  assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch history · You changed/, "and the card shows what IS saved now");
+  // saving again now goes through with the new revision
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(c.t.posts.at(-1)[1].rev, 2);
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).repo, "me/other");
+  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
+  assert.doesNotMatch(c.js.slice(c.js.indexOf("/* events card */"), c.js.indexOf("/* end events card */")), /password|passcode|prompt\(/i, "the card never asks for a password");
+});
+
+test("card S11: Write now is off while the form differs from what is saved, and asks in a pop-up naming the SAVED repository, branch, the number waiting and 'kept forever'; Cancel sends nothing", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick();
+  await c.settle();
+  await c.run("evLoad()");
+  assert.equal(c.$("evflush").disabled, false);
+  // dirty: every field counts
+  for (const [id, set, back] of [["evrepo", (e) => { e.value = "me/elsewhere"; }, (e) => { e.value = "me/site"; }], ["evbranch", (e) => { e.value = "history"; }, (e) => { e.value = "main"; }], ["evon", (e) => { e.checked = false; }, (e) => { e.checked = true; }]]) {
+    set(c.$(id)); c.$(id).on.input();
+    assert.equal(c.$("evflush").disabled, true, id + " changed -> Write now is off");
+    assert.match(c.$("evnote").textContent, /Save first: Write now uses what is saved\.$/);
+    const n = c.t.posts.length, a = c.t.asked.length;
+    await c.$("evflush").onclick();
+    assert.equal(c.t.posts.length, n, "a click all the same sends nothing"); assert.equal(c.t.asked.length, a);
+    back(c.$(id)); c.$(id).on.change();
+    assert.equal(c.$("evflush").disabled, false, id + " back -> on again");
+  }
+  // the pop-up
+  const waiting = JSON.parse(Q(env)).items.length;
+  assert.ok(waiting > 1);
+  c.t.answer = false;
+  const posts = c.t.posts.length, calls = g.calls.length;
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.equal(c.t.asked.at(-1), "Write the waiting events now?\n\nRepository: me/site\nBranch: main\nWaiting: " + waiting + " events\n\nWhat is written is kept forever: lines are only added to the files, never changed or removed.");
+  assert.equal(c.t.posts.length, posts, "Cancel sends nothing");
+  assert.equal(g.calls.length, calls, "and nothing goes to GitHub");
+  assert.equal(JSON.parse(Q(env)).items.length, waiting);
+  c.t.answer = true;
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1))), ["/admin/api/events", { action: "flush", rev: 1 }]);
+  assert.match(c.$("evmsg").innerHTML, /^<span class="ok">written to events\//);
+  assert.equal(JSON.parse(Q(env)).items.length, 0);
+  // switched off: one write by hand, said so in the pop-up
+  c.$("evon").checked = false; c.$("evon").on.change();
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(c.$("evflush").disabled, false);
+  c.t.answer = false;
+  await c.$("evflush").onclick();
+  assert.match(c.t.asked.at(-1), /Waiting: 1 event\n\nWriting is switched off\. This is one write by hand; it stays off afterwards\.\n\nWhat is written is kept forever/);
+});
+
+test("card S12: the status line says what is not known, what is running, unconfirmed settings and lost receipts; unconfirmed settings switch both buttons off", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  const show = async (d) => { c.run("api = async () => (" + JSON.stringify({ s: 200, d }) + ")"); await c.run("evLoad(true)"); return c.$("evstat").textContent; };
+  const base = { cfg: { on: true, repo: "me/site", branch: "main", identity: "main", rev: 3 }, outbox: { count: 2, unqueued: 1, dropped: 0 }, receipts: { kept: 1, dropped: 0, max: 300 }, last: null, identities: ["main"], weeks: [] };
+  assert.equal(await show(base), "On · 3 events are waiting to be written");
+  assert.equal(c.$("evsave").disabled, false); assert.equal(c.$("evflush").disabled, false);
+  assert.equal(await show({ ...base, outbox: null, outbox_error: "the queue could not be reached" }), "On · how many events are waiting is not known (the queue could not be reached)");
+  c.t.answer = false;
+  await c.$("evflush").onclick();
+  assert.match(c.t.asked.at(-1), /\nWaiting: not known\n/, "the pop-up does not make up a number");
+  assert.equal(await show({ ...base, outbox: { count: 2, unqueued: 0, dropped: 4, busy: true } }), "On · 2 events are waiting to be written · a write is running · 4 old events were dropped (at most 500 can wait)");
+  assert.equal(await show({ ...base, receipts: { kept: 0, dropped: 7, max: 300 } }), "On · 3 events are waiting to be written · 7 events were lost before they could be queued");
+  assert.equal(await show({ ...base, cfg_unconfirmed: true }), "On · the saved settings could not be confirmed just now, so nothing can be saved or written until they can · 3 events are waiting to be written");
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true);
+  const n = c.t.asked.length;
+  await c.$("evsave").onclick(); await c.$("evflush").onclick();
+  assert.equal(c.t.asked.length, n, "and a click does nothing");
+  assert.equal(await show({ ...base, cfg: { ...base.cfg, on: false }, last: { at: "2026-12-16T10:00:00.000Z", by: "page", ok: false, wrote: [], error: "no access" } }), "Off · 3 events are waiting to be written · last write 2026-12-16 10:00 UTC: failed (no access)");
+  assert.equal(c.$("evsave").disabled, false, "confirmed again -> on again");
+});

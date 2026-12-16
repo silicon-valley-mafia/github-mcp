@@ -352,6 +352,12 @@ try {
   await page.click("#evsave");
   step("events card: settings saved", await until(async () => /saved/.test(await page.locator("#evmsg").innerText()) && JSON.parse(m.get("events_cfg") || "{}").on === true && JSON.parse(m.get("events_cfg")).repo === "me/site"), await page.locator("#evmsg").innerText());
   step("events card: the save shows in Recent admin events", await until(async () => /event files: ON, repo me\/site/.test(await page.locator("#log").innerText())));
+  await page.fill("#evbranch", "other");
+  step("events card: Write now is off while the form has unsaved changes", await until(async () => await page.locator("#evflush").isDisabled()) && /Save first/.test(await page.locator("#evnote").innerText()), await page.locator("#evnote").innerText());
+  await page.fill("#evbranch", "main");
+  step("events card: Write now is on again when the form shows what is saved", await until(async () => !(await page.locator("#evflush").isDisabled())));
+  const evF = await cancelled(() => page.click("#evflush"), "/admin/api/events", '"action":"flush"');
+  step("events card: Write now asks first and names the saved place; Cancel sends nothing", /Repository: me\/site\nBranch: main\nWaiting: \d+ events?/.test(evF.asked) && /kept forever/.test(evF.asked) && !/password/i.test(evF.asked) && evF.sent.length === 0, evF.asked + " | sent " + evF.sent.length);
   await page.click("#evflush");
   step("events card: Write now writes this week's file", await until(async () => /written to events\/\d{4}\/W\d{2}\.jsonl/.test(await page.locator("#evmsg").innerText())) && evFiles.size === 2, await page.locator("#evmsg").innerText());
   step("events card: nothing left waiting", await until(async () => /nothing is waiting/.test(await page.locator("#evstat").innerText())), await page.locator("#evstat").innerText());

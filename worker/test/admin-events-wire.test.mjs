@@ -710,7 +710,7 @@ test("cron: eventsTick / eventsFlush never throw; scheduled() runs the flush and
   const r = await eventsFlush(env, { cfg: { on: true, repo: REPO, branch: "main", identity: "main", rev: 1 } });
   assert.equal(r.status, 503);
   const idx = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-  assert.match(idx, /ctx\.waitUntil\(eventsTick\(env\)\.catch\(\(\) => \{\}\)\);/, "own waitUntil, own catch");
+  assert.ok(idx.includes("ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: budget.left() })).catch(() => {}).finally(() => budget.end()));"), "own waitUntil, own catch, after the other jobs");
   assert.match(idx, /try \{ ctx\.waitUntil\(eventsIdle\(\)\); \} catch \{\}/);
 });
 

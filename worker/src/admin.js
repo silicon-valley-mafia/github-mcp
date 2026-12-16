@@ -1386,7 +1386,8 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <label for="evrepo">Repository</label><input id="evrepo" list="evrepos" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="evrepos"></datalist>
 <label for="evbranch">Branch</label><input id="evbranch" placeholder="main" autocomplete="off" autocapitalize="off" spellcheck="false">
 <span>Written with</span><span id="evwith">the main token</span></div>
-<p><button type="button" id="evsave">Save</button> <button type="button" id="evflush">Write now</button> <span id="evmsg" role="status"></span></p>
+<p id="evnote" class="muted"></p>
+<p><button type="button" id="evsave" disabled>Save</button> <button type="button" id="evflush" disabled>Write now</button> <button type="button" id="evretry" hidden>Try again</button> <span id="evmsg" role="status"></span></p>
 <h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
 <div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
@@ -1694,21 +1695,33 @@ $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
 /* events card */
-let evD=null,evW=null;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
-async function evLoad(){if(!onPage("overview"))return;const {s,d}=await api("/admin/api/events");if(s!==200){if(s!==401)$("evmsg").innerHTML=evErr(d,s);return}evD=d;const c=d.cfg,o=d.outbox,l=d.last;
-$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch;
-const n=o?o.count+(o.unqueued||0):0;$("evstat").textContent=[c.on?"On":"Off",!o?d.outbox_error:n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
-$("evflush").disabled=!c.repo;
+let evD=null,evW=null,evOk=false,evBusy=false;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+const evForm=()=>({on:$("evon").checked,repo:$("evrepo").value.trim(),branch:$("evbranch").value.trim()});
+const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!==!!c.on||f.repo!==c.repo||(f.branch||"main")!==(c.branch||"main")};
+function evGate(){const ok=evOk&&!evBusy&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
+$("evnote").textContent=!evOk?"":(evD.cfg.repo?"Saved: "+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:"Saved: "+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
+async function evLoad(fill){if(!onPage("overview"))return false;const {s,d}=await api("/admin/api/events");
+if(s!==200||!d||!d.cfg){if(s!==401){$("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
+const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;$("evretry").hidden=true;const c=d.cfg,o=d.outbox,l=d.last,rc=d.receipts;
+if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
+const n=o?o.count+(o.unqueued||0):0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
+evGate();
 $("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
-sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{})}
-$("evsave").onclick=async()=>{const on=$("evon").checked,repo=$("evrepo").value.trim(),branch=$("evbranch").value.trim(),identity="main";const c=(evD&&evD.cfg)||{};
+sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
+for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
+$("evretry").onclick=async()=>{$("evmsg").textContent="loading…";if(await evLoad())$("evmsg").textContent=""};
+$("evsave").onclick=async()=>{if(!evOk||evBusy||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
 if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
-$("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity});if(s!==200){$("evmsg").innerHTML=evErr(d,s);return}
-await evLoad();$("evmsg").innerHTML='<span class="ok">saved</span>';load()};
-$("evflush").onclick=async()=>{$("evmsg").textContent="writing…";$("evflush").disabled=true;const {s,d}=await api("/admin/api/events",{action:"flush",rev:evD.cfg.rev},60000);$("evflush").disabled=false;await evLoad();
-$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+evBusy=true;evGate();$("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev});evBusy=false;
+if(s!==200){await evLoad();$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
+await evLoad(true);$("evmsg").innerHTML='<span class="ok">saved</span>';if(d.note)alert(d.note);load()};
+$("evflush").onclick=async()=>{if(!evOk||evBusy||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null;
+if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
+evBusy=true;evGate();$("evmsg").textContent="writing…";const {s,d}=await api("/admin/api/events",{action:"flush",rev:c.rev},60000);evBusy=false;await evLoad();
+$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+evGate();
 async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
 const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;
 if(s!==200){$("evvmsg").innerHTML=evErr(d,s);$("evmore").hidden=!evW.next;return}

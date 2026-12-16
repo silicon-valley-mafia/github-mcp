@@ -13,7 +13,7 @@
 
 export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
-import { eventsTick, eventsIdle } from "./admin-events-routes.js"; // weekly admin-event files
+import { eventsTick, eventsIdle, cronBudget } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
 import { rerunDroppedTick } from "./rerun-dropped.js";
@@ -1478,6 +1478,12 @@ export default {
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
   async scheduled(event, rawEnv, ctx) {
     const env = wrapState(await withSettings(rawEnv)); // low list: cron jobs see the runtime settings like fetch does
+    // S8: every job below is started exactly as before; its promise is also kept, and its calls to other servers
+    // are counted, so that the event files (last line) only use what this run has left under the plan's limit.
+    const budget = cronBudget();
+    const jobs = [];
+    const ctx0 = ctx;
+    ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are
     ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
     ctx.waitUntil(snapshotTick(env).catch(() => {}));
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
@@ -1485,6 +1491,7 @@ export default {
     ctx.waitUntil(scheduleBackstopTick(env).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
-    ctx.waitUntil(eventsTick(env).catch(() => {})); // weekly admin-event files: outbox -> config repo (at most once per 10 min; never throws)
+    // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs, with the calls they left.
+    ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: budget.left() })).catch(() => {}).finally(() => budget.end()));
   },
 };
