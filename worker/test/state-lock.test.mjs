@@ -106,13 +106,60 @@ test("the object's copy is used only while KV may still be stale; nested locks d
   assert.equal(await withStateLock(plain, async (e) => e === plain), true);
 });
 
+test("Phase 0b (gaOA01 R2): an admin repo save stalled on GitHub does not hold the lock an agent sign-in needs", async () => {
+  const { default: worker, _resetMemory } = await import("../src/index.js");
+  const { sha256hex } = await import("../src/admin.js");
+  const s = setup({ delay: 0 });
+  _resetMemory();
+  const RK = "runner-key-xxxxxxxxxxxxxxxx", PC = "one-time-passcode-123456", SALT = "00112233445566778899aabbccddeeff", PW = "master-password-long-enough";
+  const env = Object.assign(Object.create(s.env), { MCP_KEY: "client-key-aaaaaaaaaaaaaaaa", RUNNER_KEY: RK, GH_REPO: "o/r", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: PW, AUDIT: "off", PROFILE_SNAPSHOTS: "off" });
+  const ctx = { waitUntil() {} };
+  const post = (p, body, h = {}) => worker.fetch(new Request("https://x.workers.dev" + p, { method: "POST", headers: { "content-type": "application/json", "x-admin": "1", ...h }, body: JSON.stringify(body) }), env, ctx);
+  await post("/admin/control", { action: "enable", pass_hash: await sha256hex(SALT + PC), salt: SALT }, { "x-runner-key": RK });
+  const lg = await post("/admin/login", { passcode: PC, password: PW });
+  const cookie = (lg.headers.get("set-cookie") || "").split(";")[0];
+  let release; const stalled = new Promise((r) => { release = r; });
+  let ghCalls = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (u, init = {}) => {
+    ghCalls++;
+    if (/\/actions\/variables/.test(String(u)) && (init.method || "GET") !== "GET") await stalled; // GitHub is slow
+    return new Response(JSON.stringify({ variables: [], total_count: 0 }), { status: /variables\/[A-Z_]+$/.test(String(u)) && (init.method || "GET") === "GET" ? 404 : 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const save = post("/admin/api/repos", { name: "AUDIT_LOG_REPO", value: "" }, { cookie });
+    await new Promise((r) => setTimeout(r, 30));
+    const t0 = Date.now();
+    await withStateLock(env, addConn("oauth-signin")); // what a new agent's sign-in does
+    const waited = Date.now() - t0;
+    release();
+    const r = await save;
+    assert.ok(waited < 1000, `sign-in waited ${waited} ms for an admin save`);
+    assert.ok(r.status === 200 || r.status === 502, "the save itself still finishes: " + r.status);
+    assert.ok(JSON.parse(s.kv.get("profiles")).connections["oauth-signin"], "the sign-in's row is saved");
+    assert.match(s.kv.get("admin"), /repos: AUDIT_LOG_REPO=default/, "the save's event is still logged (under the lock)");
+    assert.ok(ghCalls > 0);
+  } finally { globalThis.fetch = real; release(); }
+});
+
 test("wiring: every profile/admin save path takes the lock", () => {
   const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
   const idx = src("index.js"), adm = src("admin.js"), oa = src("oauth.js");
   assert.match(idx, /const env = wrapState\(await withSettings\(rawEnv\)\)/);
   assert.equal((idx.match(/const env = wrapState\(await withSettings\(rawEnv\)\)/g) || []).length, 2, "fetch and scheduled");
   assert.match(idx, /withStateLock\(env, \(e\) => oauthSweep\(e\)\)/);
-  assert.match(adm, /request\.method !== "GET" && request\.method !== "HEAD"\) return withStateLock\(env, \(e\) => handleAdminLocked\(/);
+  assert.match(adm, /request\.method !== "GET" && request\.method !== "HEAD" && !\(await adminLockFree\(request, path\)\)\) return withStateLock\(env, \(e\) => handleAdminLocked\(/);
+  // Phase 0b: only these named routes skip the request-wide lock (they wait on GitHub / the runner); their KV writes
+  // take it themselves. A new route is locked unless it is added here on purpose.
+  assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake"\]\);/);
+  assert.match(adm, /const LOCK_FREE_FULLAPP = new Set\(\["run", "graphql", "accounts", "find", "schema", "count"\]\);/);
+  for (const [from, to] of [['path === "/admin/api/listed" && request.method === "POST"', 'path === "/admin/api/runner-settings" && request.method === "GET"'],
+    ['path === "/admin/api/runner-settings" && request.method === "POST"', 'path === "/admin/api/repos" && request.method === "GET"'],
+    ['path === "/admin/api/repos" && request.method === "POST"', 'path === "/admin/api/connection" && request.method === "POST"']]) {
+    const body = adm.slice(adm.indexOf(from), adm.indexOf(to));
+    assert.ok(body.length > 100, from);
+    assert.ok(!/saveState\(env, s2?\)|saveProfiles\(/.test(body), from + ": no unlocked save of admin / profiles");
+  }
   const forget = oa.slice(oa.indexOf("export async function forgetSignIn"), oa.indexOf("async function liveConns"));
   assert.match(forget, /withStateLock\(env,/);
   const code = oa.slice(oa.indexOf("const conn = await keyId(`oauth:${k.g}`)"), oa.indexOf("return issueTokens("));
