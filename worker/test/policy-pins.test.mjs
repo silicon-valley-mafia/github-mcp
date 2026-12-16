@@ -82,7 +82,7 @@ function assertSaved(s, d, view) {
   assert.equal(d.ok, true);
   assert.equal(d.snapshot, "off", "PROFILE_SNAPSHOTS=off in this fixture");
   assert.ok(Array.isArray(d.warnings));
-  if (view !== undefined) assert.deepEqual(d.profile === null ? null : normalizeProfile(d.profile, d.profile.tier), view, "public profile = the expected classic view");
+  if (view !== undefined) assert.deepEqual(d.profile, view, "public profile, as received = the expected classic view");
 }
 
 test("pin: classic save REPLACES the whole stored row with normalizeProfile(profile) (no merge with what was stored); 200 {ok, profile, snapshot, warnings}", async () => {
@@ -197,6 +197,9 @@ async function unknownFieldSave() {
   const client = { ...cur, label: "edited", grant: { until: "2099-01-01T00:00:00Z", by: "client" }, paused: { at: "x", ids: [id] },
     history: { [OTHER]: [], [id]: [{ at: "client", profile: {} }] }, full_app: { ...fa, future_member: "client" } };
   const { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: client, base: cur }, cookie });
+  // the save itself must have happened (no 409, no 200-that-wrote-nothing) - so the todo alone fails only on preservation
+  assert.equal(s, 200, JSON.stringify(d));
+  assert.equal(stored(env).connections[id].label, "edited", "the save was persisted");
   return { env, id, cur, s, d, doc: stored(env), expectedView: normalizeProfile({ ...cur, label: "edited" }) };
 }
 test("pin: classic save with stored unknown data - 200, classic view returned, client-authored control state never stored, document history kept", async () => {
