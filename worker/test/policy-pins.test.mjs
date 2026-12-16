@@ -1,10 +1,11 @@
 // Timed access step 1 (gaOA01 2026-12-16-timed-bulk-design.md sections 1 and 8.1): PIN TODAY'S BEHAVIOUR before any
 // storage / grant change. Contract + golden tests only: no source change. Where an older test already pins a point it
 // is named here and not repeated (admin-status.test.mjs, oauth-restore.test.mjs, review-gc.test.mjs, state-lock.test.mjs).
-// The known gap (an unknown profile field is lost on a classic save) is a test.todo: reported, never fails CI.
+// #432 lock-free boundary: pinned by the real suite worker/test/state-lock.test.mjs (run by the same worker test glob):
+// stalled GitHub I/O, agent sign-in < 1000 ms, closed lock-free table, snapshot queued until after release. Not repeated.
+// Only the known loss (server-owned unknown data dropped by a classic save) is a test.todo: reported, never fails CI.
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import worker, { _resetMemory, connectionOff } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId, normalizeProfile, profileFor, checkCall, filterTools, loadProfilesForCall, _resetProfilesMemo, _profilesMemo, TIERS, DEFAULT_TIER } from "../src/profiles.js";
@@ -65,75 +66,132 @@ test("pin: normalizeProfile returns a NEW object with exactly the fixed field se
 });
 
 // ---------- classic connection save ----------
-test("pin: classic save REPLACES the whole stored row with normalizeProfile(profile) (no merge with what was stored)", async () => {
+// Counts KV writes (put/delete, any key) made while fn runs.
+async function ops(env, fn) {
+  const put = env.STATE.put, del = env.STATE.delete, seen = [];
+  env.STATE.put = async (k, v) => { seen.push("put " + k); return put.call(env.STATE, k, v); };
+  env.STATE.delete = async (k) => { seen.push("delete " + k); return del.call(env.STATE, k); };
+  try { return { r: await fn(), seen }; } finally { env.STATE.put = put; env.STATE.delete = del; }
+}
+const RESPONSE_KEYS = ["ok", "profile", "snapshot", "warnings"];
+function assertSaved(s, d, row) {
+  assert.equal(s, 200, JSON.stringify(d));
+  for (const k of RESPONSE_KEYS) assert.ok(d && k in d, "response key " + k + " (got " + Object.keys(d || {}).join(",") + ")");
+  assert.equal(d.ok, true);
+  assert.equal(d.snapshot, "off", "PROFILE_SNAPSHOTS=off in this fixture");
+  assert.ok(Array.isArray(d.warnings));
+  if (row !== undefined) assert.deepEqual(d.profile, row, "response profile = the stored row");
+}
+
+test("pin: classic save REPLACES the whole stored row with normalizeProfile(profile) (no merge with what was stored); 200 {ok, profile, snapshot, warnings}", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
   let { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { tier: "read-write", label: "first", repos: ["o/a"], deny_tools: ["x"] } }, cookie });
-  assert.equal(s, 200, JSON.stringify(d));
+  assertSaved(s, d, stored(env).connections[id]);
+  assert.deepEqual(stored(env).connections[id], normalizeProfile({ tier: "read-write", label: "first", repos: ["o/a"], deny_tools: ["x"] }));
+  assert.deepEqual(stored(env).connections[id].repos, ["o/a"], "first save stored the restriction");
   // second save omits repos/deny_tools -> they are gone (whole-profile replace)
   ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { label: "second" } }, cookie }));
-  assert.equal(s, 200, JSON.stringify(d));
   const row = stored(env).connections[id];
+  assertSaved(s, d, row);
   assert.deepEqual(Object.keys(row), PROFILE_KEYS);
+  assert.deepEqual(row.repos, [], "restriction removed by the second save");
+  assert.deepEqual(row.deny_tools, []);
   // a missing tier keeps the CURRENT effective tier (fallback = profileFor(...).tier), everything else is the default
   assert.deepEqual(row, normalizeProfile({ label: "second" }, "read-write"));
-  assert.equal(d.ok, true);
-  assert.ok("profile" in d || "snapshot" in d, "keys: " + Object.keys(d).join(","));
 });
 
-test("pin: classic save validates before writing (400s leave KV unchanged); a profile-less save is a 400", async () => {
+test("pin: 400s - cold store: missing/array profile = 0 KV writes; bad tier/date = 1 seeding profiles PUT (first-use exception, not a goal)", async () => {
+  for (const [body, writes] of [
+    [(id) => ({ id: "nothex", profile: {} }), []],
+    [(id) => ({ id }), []],
+    [(id) => ({ id, profile: [] }), []],
+    [(id) => ({ id, profile: { tier: "admin" } }), ["put profiles"]],
+    [(id) => ({ id, profile: { expires_at: "not a date" } }), ["put profiles"]],
+  ]) {
+    const { env, cookie } = await setup(); // fresh, never seeded
+    const id = await keyId(KEY);
+    assert.equal(env.STATE.m.get("profiles"), undefined, "cold");
+    const { r: { s, d }, seen } = await ops(env, () => raw(env, "/admin/api/connection", { body: body(id), cookie }));
+    assert.equal(s, 400, JSON.stringify(body(id)));
+    assert.ok(d && typeof d.error === "string");
+    assert.deepEqual(seen, writes, JSON.stringify(body(id)));
+  }
+});
+
+test("pin: seeded store - every 400 and every stale 409 (save and reset) makes 0 KV writes", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
-  await raw(env, "/admin/api/state", { method: "GET", cookie }); // seeds once
-  const before = env.STATE.m.get("profiles");
-  for (const body of [
-    { id: "nothex", profile: {} }, { id }, { id, profile: [] }, { id, profile: { tier: "admin" } }, { id, profile: { expires_at: "not a date" } },
-  ]) {
-    const { s, d } = await raw(env, "/admin/api/connection", { body, cookie });
+  const cur = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile; // seeds once
+  for (const body of [{ id: "nothex", profile: {} }, { id }, { id, profile: [] }, { id, profile: { tier: "admin" } }, { id, profile: { expires_at: "not a date" } }]) {
+    const { r: { s }, seen } = await ops(env, () => raw(env, "/admin/api/connection", { body, cookie }));
     assert.equal(s, 400, JSON.stringify(body));
-    assert.ok(d && typeof d.error === "string");
+    assert.deepEqual(seen, [], JSON.stringify(body));
   }
-  assert.equal(env.STATE.m.get("profiles"), before);
+  const stale = { ...cur, label: "not what is stored" };
+  for (const body of [{ id, profile: { ...cur, label: "b" }, base: stale }, { id, reset: true, base: stale }]) {
+    const { r: { s, d }, seen } = await ops(env, () => raw(env, "/admin/api/connection", { body, cookie }));
+    assert.equal(s, 409, JSON.stringify(body));
+    assert.equal(d.code, "stale");
+    assert.deepEqual(seen, [], "stale: " + JSON.stringify(body));
+  }
 });
 
-test("pin: base -> 409 {code:'stale', current} and nothing written; matching base saves; base is compared NORMALIZED; no base = legacy contract", async () => {
+test("pin: base -> 409 {code:'stale', current}; matching base saves; base is compared NORMALIZED; no base = legacy contract", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
   const cur = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
   // base with extra junk / string forms still matches once normalized
   let { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "a" }, base: { ...cur, junk: 1, repos: cur.repos.join(",") } }, cookie });
-  assert.equal(s, 200, JSON.stringify(d));
-  const beforeStale = env.STATE.m.get("profiles");
+  assertSaved(s, d);
   ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "b" }, base: cur }, cookie }));
   assert.equal(s, 409);
   assert.equal(d.code, "stale");
   assert.deepEqual(d.current, profileFor(stored(env), id));
-  assert.equal(env.STATE.m.get("profiles"), beforeStale, "a stale refusal writes nothing (no history either)");
-  // reset is guarded by base too
-  assert.equal((await raw(env, "/admin/api/connection", { body: { id, reset: true, base: cur }, cookie })).s, 409);
+  assert.equal(stored(env).connections[id].label, "a");
   // legacy caller: no base -> saves over whatever is there
-  ({ s } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "legacy" } }, cookie }));
-  assert.equal(s, 200);
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "legacy" } }, cookie }));
+  assertSaved(s, d);
   assert.equal(stored(env).connections[id].label, "legacy");
   // see also admin-status.test.mjs "edit-conflict guard" (page wiring: base:profs[id])
 });
 
-// KNOWN GAP (design section 1 + 8.1): a field the classic form does not know is lost by reassignment. Step 1 of the
-// plan fixes storage merge; until then this is a todo (node --test reports it, CI does not fail).
-test.todo("gap: an unknown stored field survives a classic save (today it is lost: normalizeProfile reassigns the row)", async () => {
+// Unknown-field round trip (design section 1 + 8.1). Setup, save success, the known-field change and the rejection of
+// client-authored control fields are ORDINARY assertions; only the known loss (server-owned data dropped) is the todo.
+const SERVER_GRANT = { until: "2027-01-01T00:00:00Z", by: "server" };
+let unknownCase = null;
+test("pin: classic save with stored unknown data - 200, known field changed, client-authored control fields never stored", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
   await raw(env, "/admin/api/state", { method: "GET", cookie });
   const data = stored(env);
-  data.connections[id] = { ...data.connections[id], grant: { until: "2027-01-01T00:00:00Z" } };
+  const fa = { max_risk: 3, allow: [], deny: [] };
+  // top-level extension (server-owned) + unknown nested member of a retained object (full_app)
+  data.connections[id] = { ...normalizeProfile({ ...data.connections[id], full_app: fa }), grant: SERVER_GRANT, full_app: { ...fa, future_member: "keep" } };
   env.STATE.m.set("profiles", JSON.stringify(data));
   const cur = profileFor(data, id);
-  assert.equal((await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "x" }, base: cur }, cookie })).s, 200);
-  assert.deepEqual(stored(env).connections[id].grant, { until: "2027-01-01T00:00:00Z" });
+  assert.deepEqual(cur.full_app, fa, "enforcement view ignores the nested unknown member");
+  // the client tries to author control data: its own grant, paused, history, a nested member
+  const client = { ...cur, label: "edited", grant: { until: "2099-01-01T00:00:00Z", by: "client" }, paused: { at: "x", ids: [id] }, history: { [id]: [] }, full_app: { ...fa, future_member: "client" } };
+  const { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: client, base: cur }, cookie });
+  const row = stored(env).connections[id];
+  assertSaved(s, d, row);
+  assert.equal(row.label, "edited", "known field change applied");
+  assert.deepEqual(row.full_app.max_risk, 3, "retained object kept its known members");
+  assert.notDeepEqual(row.grant, client.grant, "a client-authored grant is never stored");
+  assert.equal("paused" in row || "history" in row, false, "client control fields are not stored on the row");
+  assert.equal(stored(env).paused, undefined, "client paused does not reach the document");
+  assert.notEqual(row.full_app.future_member, "client", "client-authored nested member never stored");
+  unknownCase = row;
+});
+test.todo("gap (known loss): server-owned unknown data survives a classic save - top-level grant and nested full_app.future_member", () => {
+  assert.ok(unknownCase, "the ordinary test above must have run");
+  assert.deepEqual(unknownCase.grant, SERVER_GRANT);
+  assert.equal(unknownCase.full_app.future_member, "keep");
 });
 
 // ---------- history push / load ----------
-test("pin: history caps 500 / 200 ids / 3000 total, 5 shown; entry shape {at, reason<=80, stored, profile}; equal profiles skipped", () => {
+test("pin: history caps 500 / 200 ids / 3000 total; entry shape {at, reason<=80, stored, profile}; equal profiles skipped", () => {
   assert.deepEqual([HISTORY_MAX, HISTORY_IDS_MAX, HISTORY_TOTAL_MAX, HISTORY_SHOWN], [500, 200, 3000, 5]);
   const d = {};
   assert.equal(pushHistory(d, "a", { tier: "full" }, { tier: "full" }), false);
@@ -144,32 +202,40 @@ test("pin: history caps 500 / 200 ids / 3000 total, 5 shown; entry shape {at, re
   // equality is JSON.stringify (key order matters) - pinned as-is
   assert.equal(pushHistory(d, "a", { a: 1, b: 2 }, { b: 2, a: 1 }), true);
   assert.equal(historyFor({ history: { a: [null, { at: "x" }, { at: "y", profile: { tier: "full" } }] } }, "a").length, 1, "entries without a profile are hidden");
-  // caps themselves: admin-status.test.mjs "pushHistory: ..." (two tests) - not repeated here
+  // cap / eviction loops: admin-status.test.mjs "pushHistory: ..." (two tests). The page's own "5 shown" literal
+  // (admin.js renderer) and the Load button (fills the form, writes nothing until Save) are pinned by the browser test
+  // worker/test-browser/admin-page.mjs, not here.
 });
 
-test("pin: save / reset / from_history push the replaced EFFECTIVE profile with their reason; an unchanged save adds nothing; Load (GET) writes nothing", async () => {
+test("pin: save / reset / from_history push the replaced EFFECTIVE profile with their reason; a successful unchanged save adds nothing", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
   await raw(env, "/admin/api/state", { method: "GET", cookie });
   const seeded = profileFor(stored(env), id);
   assert.equal(seeded.tier, "full", "existing keys are seeded once at full");
-  await raw(env, "/admin/api/connection", { body: { id, profile: { ...seeded, label: "one" } }, cookie });
+  let { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...seeded, label: "one" } }, cookie });
+  assertSaved(s, d);
   let h = stored(env).history[id];
   assert.equal(h.length, 1);
   assert.equal(h[0].reason, "before save");
   assert.equal(h[0].stored, true);
   assert.deepEqual(h[0].profile, seeded);
   assert.ok(Number.isFinite(Date.parse(h[0].at)));
-  // same profile again: no new entry
-  await raw(env, "/admin/api/connection", { body: { id, profile: profileFor(stored(env), id) }, cookie });
-  assert.equal(stored(env).history[id].length, 1);
+  // same profile again: the save SUCCEEDS, the row and the history are unchanged
+  const rowBefore = stored(env).connections[id], histBefore = JSON.stringify(stored(env).history);
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: profileFor(stored(env), id) }, cookie }));
+  assertSaved(s, d, rowBefore);
+  assert.deepEqual(stored(env).connections[id], rowBefore);
+  assert.equal(JSON.stringify(stored(env).history), histBefore);
   // from_history reason (24 chars of the version id)
-  await raw(env, "/admin/api/connection", { body: { id, profile: { ...seeded }, from_history: "2026-12-16T00:00:00.000Z-extra" }, cookie });
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...seeded }, from_history: "2026-12-16T00:00:00.000Z-extra" }, cookie }));
+  assertSaved(s, d);
   h = stored(env).history[id];
   assert.equal(h[0].reason, "before loading the version of 2026-12-16T00:00:00.000Z");
   // reset of a non-OAuth row deletes the stored override; the entry records the replaced profile
   await raw(env, "/admin/api/connection", { body: { id, profile: { ...seeded, label: "before reset" } }, cookie });
-  await raw(env, "/admin/api/connection", { body: { id, reset: true }, cookie });
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, reset: true }, cookie }));
+  assertSaved(s, d, null);
   const after = stored(env);
   assert.equal(after.connections[id], undefined, "reset removes the stored row");
   assert.equal(after.history[id][0].reason, "before reset");
@@ -177,47 +243,52 @@ test("pin: save / reset / from_history push the replaced EFFECTIVE profile with 
   // a later save of a row that was NOT stored records stored:false
   await raw(env, "/admin/api/connection", { body: { id, profile: { tier: "read-write" } }, cookie });
   assert.equal(stored(env).history[id][0].stored, false);
-  // GET state shows history and never writes
-  const snap = env.STATE.m.get("profiles");
-  const row = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id);
-  assert.equal(row.history.length, stored(env).history[id].length);
-  assert.equal(env.STATE.m.get("profiles"), snap);
+  // GET state lists the history and never writes
+  const { r: { d: st }, seen } = await ops(env, () => raw(env, "/admin/api/state", { method: "GET", cookie }));
+  assert.equal(st.rows.find((x) => x.id === id).history.length, stored(env).history[id].length);
+  assert.deepEqual(seen.filter((x) => x.endsWith(" profiles")), []);
 });
 
 // ---------- OAuth restore / reset ----------
+const T = "cccccccccccccccc", LIVE_OLD = "aaaaaaaaaaaaaaaa", LIVE_NEW = "dddddddddddddddd", ENDED = "eeeeeeeeeeeeeeee";
 const oauthData = () => ({
   version: 1, seeded: "x",
   connections: {
-    aaaaaaaaaaaaaaaa: normalizeProfile({ tier: "full", label: OAUTH_LABEL + "Claude", repos: ["o/r"] }),
-    bbbbbbbbbbbbbbbb: normalizeProfile({ tier: "read-only", label: OAUTH_LABEL + "claude" }),
+    [LIVE_OLD]: normalizeProfile({ tier: "read-write", label: OAUTH_LABEL + "Claude", repos: ["o/old"] }),
+    [LIVE_NEW]: normalizeProfile({ tier: "full", label: OAUTH_LABEL + "CLAUDE", repos: ["o/new"], deny_tools: ["delete_*"] }),
+    [T]: normalizeProfile({ tier: "read-only", label: OAUTH_LABEL + "claude" }),
   },
-  oauth: { aaaaaaaaaaaaaaaa: { name: "Claude", at: "2026-12-01T00:00:00Z", via: "claude.ai" }, bbbbbbbbbbbbbbbb: { name: "claude", at: "2026-12-02T00:00:00Z", via: "claude.ai" } },
+  oauth: {
+    [LIVE_OLD]: { name: "Claude", at: "2026-12-01T00:00:00Z", via: "claude.ai" },
+    [LIVE_NEW]: { name: "CLAUDE", at: "2026-12-05T00:00:00Z", via: "claude.ai/new" },
+    [T]: { name: "claude", at: "2026-12-10T00:00:00Z", via: "claude.ai" },
+  },
+  oauth_prev: { claude: { profile: { tier: "read-write", repos: ["o/ended"] }, from: ENDED, name: "Claude", via: "ended.example", ended: "2026-12-08T00:00:00Z" } },
 });
+const perms = (p) => { const { label, ...rest } = p; return rest; };
 
-test("pin: restoreFor offers a same-app raised LIVE row first, else oauth_prev[app]; applyRestore copies permissions and keeps the row's own label", () => {
+test("pin: restore precedence - newest raised LIVE same-app row wins over an older live one AND over oauth_prev; ended record only when no live one qualifies", () => {
   const d = oauthData();
-  assert.equal(isRaised(d.connections.aaaaaaaaaaaaaaaa), true);
-  assert.equal(isRaised(d.connections.bbbbbbbbbbbbbbbb), false);
-  assert.equal(restoreFor(d, "aaaaaaaaaaaaaaaa"), null, "a raised row is never offered anything");
-  const r = restoreFor(d, "bbbbbbbbbbbbbbbb");
-  assert.deepEqual(Object.keys(r).sort(), ["from", "from_label", "live", "profile", "via"]);
-  assert.equal(r.live, true);
-  assert.equal(r.from, "aaaaaaaaaaaaaaaa");
-  assert.equal("label" in r.profile, false, "the offer carries permissions, not a label");
-  const a = applyRestore(d, "bbbbbbbbbbbbbbbb");
-  assert.equal(a.restored.from, "aaaaaaaaaaaaaaaa");
-  assert.deepEqual(d.connections.bbbbbbbbbbbbbbbb, { ...d.connections.aaaaaaaaaaaaaaaa, label: OAUTH_LABEL + "claude" });
-  assert.equal(restoreFor(d, "bbbbbbbbbbbbbbbb"), null, "after restore it is raised -> no offer");
-  // ended sign-in: offered from oauth_prev, live:false, with ended
+  assert.equal(restoreFor(d, LIVE_NEW), null, "a raised row is never offered anything");
+  const r = restoreFor(d, T);
+  assert.deepEqual(r, { profile: perms(d.connections[LIVE_NEW]), from: LIVE_NEW, from_label: OAUTH_LABEL + "CLAUDE", via: "claude.ai/new", live: true });
+  const a = applyRestore(d, T);
+  assert.equal(a.restored.from, LIVE_NEW);
+  assert.deepEqual(d.connections[T], { ...d.connections[LIVE_NEW], label: OAUTH_LABEL + "claude" }, "permissions copied, own label kept");
+  assert.equal(restoreFor(d, T), null, "after restore it is raised -> no offer");
+  // live candidates gone (or no longer raised) -> fallback to the ended record
   const e = oauthData();
-  delete e.connections.aaaaaaaaaaaaaaaa; delete e.oauth.aaaaaaaaaaaaaaaa;
-  e.oauth_prev = { claude: { profile: { tier: "read-write" }, from: "aaaaaaaaaaaaaaaa", name: "Claude", via: "claude.ai", ended: "2026-12-03T00:00:00Z" } };
-  assert.deepEqual(restoreFor(e, "bbbbbbbbbbbbbbbb"), { profile: { tier: "read-write" }, from: "aaaaaaaaaaaaaaaa", from_label: OAUTH_LABEL + "Claude", via: "claude.ai", ended: "2026-12-03T00:00:00Z", live: false });
+  e.connections[LIVE_NEW] = normalizeProfile({ label: OAUTH_LABEL + "CLAUDE" }); // still listed but not raised
+  delete e.connections[LIVE_OLD];
+  assert.deepEqual(restoreFor(e, T), { profile: { tier: "read-write", repos: ["o/ended"] }, from: ENDED, from_label: OAUTH_LABEL + "Claude", via: "ended.example", ended: "2026-12-08T00:00:00Z", live: false });
+  applyRestore(e, T);
+  assert.deepEqual(e.connections[T], normalizeProfile({ tier: "read-write", repos: ["o/ended"], label: OAUTH_LABEL + "claude" }));
   // dismiss stops the offer; non-OAuth rows never get one; nothing -> error object
-  assert.deepEqual(dismissRestore(e, "bbbbbbbbbbbbbbbb"), { dismissed: true });
-  assert.equal(restoreFor(e, "bbbbbbbbbbbbbbbb"), null);
-  assert.deepEqual(applyRestore(e, "bbbbbbbbbbbbbbbb"), { error: "nothing to restore for this connection" });
-  assert.deepEqual(dismissRestore(e, "cccccccccccccccc"), { error: "unknown connection" });
+  const f = oauthData();
+  assert.deepEqual(dismissRestore(f, T), { dismissed: true });
+  assert.equal(restoreFor(f, T), null);
+  assert.deepEqual(applyRestore(f, T), { error: "nothing to restore for this connection" });
+  assert.deepEqual(dismissRestore(f, "ffffffffffffffff"), { error: "unknown connection" });
   assert.equal(restoreFor({ connections: { x: normalizeProfile({ label: "plain" }) } }, "x"), null);
   // more cases: oauth-restore.test.mjs (8 tests)
 });
@@ -225,38 +296,46 @@ test("pin: restoreFor offers a same-app raised LIVE row first, else oauth_prev[a
 test("pin: resetRow -> null (delete) for non-OAuth or ended sign-ins; a live OAuth row keeps its label at the default tier", async () => {
   const d = oauthData();
   assert.equal(await resetRow({}, { connections: { x: normalizeProfile({ label: "plain" }) } }, "x"), null);
-  assert.deepEqual(await resetRow({}, d, "aaaaaaaaaaaaaaaa"), normalizeProfile({ tier: "read-only", label: OAUTH_LABEL + "Claude" }));
-  assert.deepEqual(await resetRow({ DEFAULT_TIER: "read-write" }, d, "aaaaaaaaaaaaaaaa"), normalizeProfile({ tier: "read-write", label: OAUTH_LABEL + "Claude" }));
+  assert.deepEqual(await resetRow({}, d, LIVE_OLD), normalizeProfile({ tier: "read-only", label: OAUTH_LABEL + "Claude" }));
+  assert.deepEqual(await resetRow({ DEFAULT_TIER: "read-write" }, d, LIVE_OLD), normalizeProfile({ tier: "read-write", label: OAUTH_LABEL + "Claude" }));
   // indexed grant that no longer exists in KV = ended -> delete
-  d.oauth.aaaaaaaaaaaaaaaa.g = "gone";
-  assert.equal(await resetRow({ STATE: kv() }, d, "aaaaaaaaaaaaaaaa"), null);
+  d.oauth[LIVE_OLD].g = "gone";
+  assert.equal(await resetRow({ STATE: kv() }, d, LIVE_OLD), null);
   const live = kv(); live.m.set("oauth_grant:gone", "{}");
-  assert.equal((await resetRow({ STATE: live }, d, "aaaaaaaaaaaaaaaa")).label, OAUTH_LABEL + "Claude");
+  assert.equal((await resetRow({ STATE: live }, d, LIVE_OLD)).label, OAUTH_LABEL + "Claude");
 });
 
 test("pin: POST connection {restore} runs BEFORE the base check (a stale base does not block it); nothing to restore = 409", async () => {
   const { env, cookie } = await setup();
   env.STATE.m.set("profiles", JSON.stringify(oauthData()));
   const stale = normalizeProfile({ tier: "full", label: "something else" });
-  let { s, d } = await raw(env, "/admin/api/connection", { body: { id: "bbbbbbbbbbbbbbbb", restore: true, base: stale }, cookie });
+  let { s, d } = await raw(env, "/admin/api/connection", { body: { id: T, restore: true, base: stale }, cookie });
   assert.equal(s, 200, JSON.stringify(d));
   assert.equal(d.profile.tier, "full");
+  assert.deepEqual(d.profile.repos, ["o/new"]);
   assert.equal(d.profile.label, OAUTH_LABEL + "claude");
-  const h = stored(env).history.bbbbbbbbbbbbbbbb;
+  const h = stored(env).history[T];
   assert.equal(h[0].reason, "before restore");
   assert.equal(h[0].profile.tier, "read-only");
-  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id: "bbbbbbbbbbbbbbbb", restore: true }, cookie }));
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id: T, restore: true }, cookie }));
   assert.equal(s, 409);
   assert.equal(d.error, "nothing to restore for this connection");
 });
 
 // ---------- Stop / Resume ----------
-test("pin: stop writes paused = {at, ids} only (no tier/profile/timer); repeat stop 409; resume skips ids no longer stored and deletes paused; resume without stop 409", async () => {
+test("pin: stop writes paused = {at, ids} only; a restricted, dated row keeps EVERYTHING but enabled through stop, a paused edit and resume", async () => {
   const { env, cookie } = await setup();
   const [a, b] = [await keyId(KEY), await keyId(KEY2)];
+  const OFF = "ffffffffffffffff";
   assert.equal((await raw(env, "/admin/api/stop", { body: { action: "resume" }, cookie })).s, 409, "resume without a stop");
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const policy = { tier: "read-write", label: "restricted", expires_at: future, repos: ["o/a"], deny_tools: ["delete_*"], write_branches: ["agent/*"], calls_per_minute: 7, workflow_writes: "on", full_app: { max_risk: 2, allow: [], deny: [] } };
+  { const r0 = await raw(env, "/admin/api/connection", { body: { id: a, profile: policy }, cookie }); assertSaved(r0.s, r0.d); }
   // an expired but enabled row is still stopped (stop filters on .enabled, not on expiry)
   await raw(env, "/admin/api/connection", { body: { id: b, profile: { tier: "full", expires_at: "2020-01-01T00:00:00Z" } }, cookie });
+  // a row that was already off before the stop stays off after resume
+  await raw(env, "/admin/api/connection", { body: { id: OFF, profile: { tier: "full", enabled: false, label: "was off" } }, cookie });
+  const beforeStop = stored(env).connections[a];
   const t0 = Date.now();
   let { s, d } = await raw(env, "/admin/api/stop", { body: { action: "stop", confirm: "stop" }, cookie });
   assert.equal(s, 200, JSON.stringify(d));
@@ -264,20 +343,30 @@ test("pin: stop writes paused = {at, ids} only (no tier/profile/timer); repeat s
   assert.deepEqual(Object.keys(p), ["at", "ids"]);
   assert.deepEqual(p.ids.sort(), [a, b].sort());
   assert.ok(Date.parse(p.at) >= t0 - 1000 && Date.parse(p.at) <= Date.now() + 1000);
-  assert.equal(stored(env).connections[b].expires_at, "2020-01-01T00:00:00Z", "stop only flips enabled");
+  assert.deepEqual(stored(env).connections[a], { ...beforeStop, enabled: false }, "stop only flips enabled");
+  assert.equal(stored(env).connections[b].expires_at, "2020-01-01T00:00:00Z");
   ({ s, d } = await raw(env, "/admin/api/stop", { body: { action: "stop", confirm: "stop" }, cookie }));
   assert.equal(s, 409);
   assert.match(d.error, /already stopped since /);
+  // edit a known field while paused (still off)
+  const paused = profileFor(stored(env), a);
+  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id: a, profile: { ...paused, label: "edited while paused", repos: ["o/a", "o/b"] }, base: paused }, cookie }));
+  assertSaved(s, d);
+  const edited = stored(env).connections[a];
+  assert.equal(edited.enabled, false);
   // a paused row that is reset (stored row deleted) is not switched back on by resume
   await raw(env, "/admin/api/connection", { body: { id: b, reset: true }, cookie });
   ({ s, d } = await raw(env, "/admin/api/stop", { body: { action: "resume" }, cookie }));
   assert.equal(s, 200);
   assert.deepEqual(d.resumed, [a]);
+  assert.deepEqual(stored(env).connections[a], { ...edited, enabled: true }, "resume flips ONLY enabled, from the then-current policy");
+  assert.equal(stored(env).connections[a].expires_at, future);
+  assert.equal(stored(env).connections[OFF].enabled, false, "previously disabled stays off");
+  assert.equal(stored(env).connections[b], undefined);
   assert.equal(stored(env).paused, undefined);
-  assert.equal(stored(env).connections[a].enabled, true);
   assert.equal((await raw(env, "/admin/api/stop", { body: { action: "resume" }, cookie })).s, 409);
-  // stop without confirm: 400 (admin-status.test.mjs "emergency stop ..." pins one-write, page off/on, default rows)
-  assert.equal((await raw(env, "/admin/api/stop", { body: { action: "stop" }, cookie })).s, 400);
+  assert.equal((await raw(env, "/admin/api/stop", { body: { action: "stop" }, cookie })).s, 400, "stop without confirm");
+  // admin-status.test.mjs "emergency stop ..." pins one-write, page off/on and default rows
 });
 
 // ---------- profiles KV parse memo ----------
@@ -313,20 +402,9 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
   assert.equal(connectionOff(p, now - 1), false);
   const bad = normalizeProfile({ tier: "full", expires_at: "garbage" });
   assert.equal(checkCall(bad, "get_me", {}, now).code, "connection_expired");
+  assert.deepEqual(filterTools(bad, tools, now), []);
   assert.equal(connectionOff(bad, now), true);
   // off wins over expired
   assert.equal(checkCall(normalizeProfile({ tier: "full", enabled: false, expires_at: at }), "get_me", {}, now).code, "connection_disabled");
   assert.equal(connectionOff(null), false);
-});
-
-// ---------- #432 lock-free boundary (already pinned: reference only) ----------
-test("pin: #432 lock-free boundary stays pinned in state-lock.test.mjs (sign-in < 1000 ms while GitHub stalls; closed table; snapshot after release)", () => {
-  const src = fs.readFileSync(new URL("./state-lock.test.mjs", import.meta.url), "utf8");
-  for (const name of [
-    "Phase 0b (gaOA01 R2): an admin repo save stalled on GitHub does not hold the lock an agent sign-in needs",
-    "Phase 0b (gaAA01 S1/S5): which requests may skip the state lock - a closed table",
-    "Phase 0b (gaAA01 S4): a locked save queues its snapshot start until AFTER the lock is released",
-    "wiring: every profile/admin save path takes the lock",
-  ]) assert.ok(src.includes(`test("${name}"`), "missing pinned test: " + name);
-  assert.match(src, /< ?1000/, "the sign-in latency bound");
 });
