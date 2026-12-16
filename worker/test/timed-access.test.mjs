@@ -474,14 +474,14 @@ test("stop (M2): ends ALL active grants with unique ids; blocks Start AND admiss
   assert.equal(admit(forged, ID, T0 + 2 * MIN).elevated, false);
   assert.equal(applyTimed(state, { type: "stop", request_id: "r-stop-2" }, { now: T0 + 4 * MIN }).receipt.code, "already_stopped");
   // explicit Resume: epoch moves on again; nothing is reissued; a Start prepared during the stop is stale
-  const res = run(state, [[{ type: "resume", request_id: "r-res" }, T0 + 5 * MIN]]);
+  const res = run(state, [[{ type: "resume", request_id: "r-res", expected_epoch: 1 }, T0 + 5 * MIN]]);
   assert.equal(res.receipts[0].stop_epoch, 2);
   assert.equal(res.state.stop_active, false);
   assert.deepEqual(res.events.map((e) => e.event_id), ["resume:2"], "only the resume itself - no grant event");
   for (const id of [ID, ID2]) assert.equal(admit(res.state, id, T0 + 6 * MIN).elevated, false, "no grant comes back");
   assert.equal(applyTimed(res.state, start({ request_id: "r-frozen", stop_epoch: 1 }), { now: T0 + 6 * MIN }).receipt.code, "stale_stop");
   assert.equal(applyTimed(res.state, start({ request_id: "r-fresh", stop_epoch: 2 }), { now: T0 + 6 * MIN }).receipt.ok, true);
-  assert.equal(applyTimed(res.state, { type: "resume", request_id: "r-res-2" }, { now: T0 + 7 * MIN }).receipt.code, "not_stopped");
+  assert.equal(applyTimed(res.state, { type: "resume", request_id: "r-res-2", expected_epoch: 2 }, { now: T0 + 7 * MIN }).receipt.code, "not_stopped");
   // a state that does not say whether a stop is active is treated as stopped
   const unknown = structuredClone(s1); delete unknown.stop_active;
   assert.equal(admit(unknown, ID, T0 + MIN).elevated, false);
@@ -499,7 +499,7 @@ test("feature off (M2): ends all, blocks Start and admission, delayed Starts sta
   const forged = structuredClone(off.state); Object.assign(forged.grants[r0.grant_id], { state: "active", stop_epoch: 1 }); forged.active_ids.push(r0.grant_id);
   assert.equal(loadState(forged).ok, true);
   assert.equal(admit(forged, ID, T0 + 2 * MIN).elevated, false);
-  const on = run(off.state, [[{ type: "enable_feature", request_id: "on" }, T0 + 3 * MIN]]);
+  const on = run(off.state, [[{ type: "enable_feature", request_id: "on", expected_epoch: 1 }, T0 + 3 * MIN]]);
   assert.equal(on.state.stop_epoch, 2);
   assert.deepEqual(on.events.map((e) => e.event_id), ["feature-on:2"], "no grant event");
   assert.equal(admit(on.state, ID, T0 + 4 * MIN).elevated, false, "nothing reissued");
@@ -523,10 +523,37 @@ test("reset / delete / revoke: generation-scoped (M3), end with their reason, an
       assert.equal(applyTimed(state, start({ request_id: "y" }), { now: T0 + 2 * MIN }).receipt.code, "stale_generation");
     } else assert.deepEqual(state.rows[ID], { generation: 2, deleted: true });
   }
-  const oauth = run(s1, [[{ type: "reset", request_id: "x", id: ID, generation: 1, keep_label: "OAuth: Claude" }, T0]]).state.rows[ID];
-  assert.deepEqual(oauth, { generation: 2, policy_rev: 2, row_rev: 2, stored: true, raw_base: { tier: "read-only", label: "OAuth: Claude" }, profile: normalizeProfile({ tier: "read-only", label: "OAuth: Claude" }) });
   assert.equal(applyTimed(s1, { type: "reset", request_id: "x", id: ID, generation: 1, profile: { tier: "full" } }, { now: T0 }).receipt.code, "bad_reset");
-  assert.equal(applyTimed(s1, { type: "reset", request_id: "x", id: ID, generation: 1, keep_label: "Not OAuth" }, { now: T0 }).receipt.code, "bad_reset");
+  assert.equal(applyTimed(s1, { type: "reset", request_id: "x", id: ID, generation: 1, keep_label: "OAuth: Claude" }, { now: T0 }).receipt.code, "bad_reset", "R1: labels are not identity");
+});
+
+// ---------- round C: R1 reset of a live OAuth row ----------
+test("R1: reset uses a TRUSTED directory decision - renamed live sign-in keeps its actual label at the current default tier; revoked and ordinary keys become inherited", () => {
+  const dir = (live, o = {}) => ({ source: "oauth_directory", connection_id: ID, generation: 1, live, ...o });
+  const reset = (o = {}) => ({ type: "reset", request_id: "x", id: ID, generation: 1, ...o });
+  const renamed = normalizeProfile({ tier: "full", label: "Ana's laptop", repos: ["team/docs"] }); // owner renamed it: no "OAuth: " prefix
+  for (const [name, defTier, label] of [["renamed live", "read-only", "Ana's laptop"], ["renamed live, other default", "read-write", "Ana's laptop"]]) {
+    const s = world({ [ID]: renamed }, { default_tier: defTier });
+    const { state, events } = run(s, [[reset({ directory: dir(true) }), T0]]);
+    assert.deepEqual(state.rows[ID], { generation: 2, policy_rev: 2, row_rev: 2, stored: true, raw_base: { tier: defTier, label }, profile: normalizeProfile({ tier: defTier, label }) }, name);
+    assert.deepEqual(events.map((e) => e.type), ["row-reset"], name);
+  }
+  const prefixed = world({ [ID]: normalizeProfile({ tier: "full", label: "OAuth: Claude" }) });
+  assert.equal(run(prefixed, [[reset({ directory: dir(true) }), T0]]).state.rows[ID].raw_base.label, "OAuth: Claude");
+  // revoked sign-in and ordinary key: inherited default, whatever the label says
+  const revoked = run(world({ [ID]: renamed }), [[reset({ directory: dir(false) }), T0]]).state.rows[ID];
+  const ordinary = run(world({ [ID]: normalizeProfile({ tier: "full", label: "OAuth: looks like one" }) }), [[reset(), T0]]).state.rows[ID];
+  for (const [name, r] of [["revoked", revoked], ["ordinary key with an OAuth-looking label", ordinary]]) {
+    assert.deepEqual(r, { generation: 2, policy_rev: 2, row_rev: 2, stored: false, raw_base: null, profile: normalizeProfile({}) }, name);
+  }
+  // the decision must be the trusted one for THIS connection and generation
+  const s = world({ [ID]: renamed });
+  for (const [name, d] of [["other connection", dir(true, { connection_id: ID2 })], ["old generation", dir(true, { generation: 0 })], ["future generation", dir(true, { generation: 2 })],
+    ["untrusted source", dir(true, { source: "client" })], ["live as string", dir("yes")], ["not an object", "live"]]) {
+    const r = applyTimed(s, reset({ directory: d }), { now: T0 });
+    assert.equal(r.receipt.code, "bad_reset", name);
+    assert.equal(core(r.state), core(s), name + ": nothing changed");
+  }
 });
 
 // ---------- receipts (M5) ----------
@@ -569,7 +596,7 @@ test("receipts (A3, provisional 7 days): an old receipt becomes a tombstone; a l
   assert.equal(state.receipts["r-start"].tombstone, true);
   assert.equal(receipts[1].code, "request_expired");
   // a receipt of a still-active grant's start is kept
-  const keep = run(started(T0, { duration_minutes: 1440 }).state, [[{ type: "resume", request_id: "noop" }, T0 + 86400000 + 1]], { receipt_days: 1 });
+  const keep = run(started(T0, { duration_minutes: 1440 }).state, [[{ type: "resume", request_id: "noop", expected_epoch: 0 }, T0 + 86400000 + 1]], { receipt_days: 1 });
   assert.equal(keep.state.receipts["r-start"].tombstone, undefined, "active grant keeps its start receipt");
 });
 
@@ -588,7 +615,7 @@ test("M6: two edits at the SAME instant get distinct stable ids, before/after ve
   const term = events.find((e) => e.type === "grant-ended");
   assert.deepEqual([term.event_id, term.reason, term.operation_id, term.effective_end_at, term.recorded_at, term.before_rev], [`grant-ended:${r0.grant_id}`, "permanent_edit", "e2", new Date(t).toISOString(), new Date(t).toISOString(), 1]);
   // reset / delete / stop / resume ids are distinct and stable too
-  const more = run(state, [[{ type: "reset", request_id: "e3", id: ID, generation: 1 }, t], [{ type: "delete", request_id: "e4", id: ID, generation: 2 }, t], [{ type: "stop", request_id: "e5" }, t], [{ type: "resume", request_id: "e6" }, t]]);
+  const more = run(state, [[{ type: "reset", request_id: "e3", id: ID, generation: 1 }, t], [{ type: "delete", request_id: "e4", id: ID, generation: 2 }, t], [{ type: "stop", request_id: "e5" }, t], [{ type: "resume", request_id: "e6", expected_epoch: 1 }, t]]);
   assert.deepEqual(more.events.map((e) => e.event_id), [`row-reset:${ID}:1:3`, `row-deleted:${ID}:2:4`, "stop:1", "resume:2"]);
   assert.deepEqual(more.events.map((e) => e.history_id), [`hist:${ID}:1:3`, `hist:${ID}:2:4`, undefined, undefined]);
   const all = [...events, ...more.events].map((e) => e.event_id);
@@ -727,6 +754,96 @@ test("M10: damaged state is refused UNCHANGED (no event, no id reuse); legacy st
   assert.equal(loadState(emptyState()).ok, true);
   // clock: finite but unrepresentable, wrong type -> bad_clock, never a throw
   for (const now of [8.64e15, 9e15, -9e15, Infinity, -Infinity, NaN, "123", null]) assert.equal(applyTimed(good, start({ request_id: "c" }), { now }).receipt.code, "bad_clock", String(now));
+});
+
+// ---------- round C: R2 reopen bound to the reviewed interval ----------
+test("R2: two tabs - a delayed Resume / Enable for an earlier closed interval leaves the LATER gate closed; exact replay kept", () => {
+  for (const [close, open, flag] of [["stop", "resume", "stop_active"], ["disable_feature", "enable_feature", "feature_enabled"]]) {
+    const closedVal = flag === "stop_active" ? true : false;
+    // epoch 0 -> close (1). Tab A and tab B both review epoch 1.
+    const s1 = run(started().state, [[{ type: close, request_id: "c1" }, T0 + MIN]]).state;
+    assert.equal(s1.stop_epoch, 1);
+    const tabA = { type: open, request_id: "tab-a", expected_epoch: 1 };
+    const tabB = { type: open, request_id: "tab-b", expected_epoch: 1 };
+    // tab B reopens (2), then someone closes again (3)
+    const { state: s3, receipts: rb } = run(s1, [[tabB, T0 + 2 * MIN], [{ type: close, request_id: "c2" }, T0 + 3 * MIN]]);
+    assert.equal(rb[0].ok, true, close);
+    assert.equal(s3.stop_epoch, 3);
+    assert.equal(s3[flag], closedVal);
+    // tab A's undelivered command arrives now: stale, no change to the gate or epoch, no events
+    const late = applyTimed(s3, tabA, { now: T0 + 4 * MIN });
+    assert.equal(late.receipt.code, "stale_stop", close);
+    assert.deepEqual(late.events, [], close);
+    assert.equal(late.state[flag], closedVal, close + ": the later gate stays closed");
+    assert.equal(late.state.stop_epoch, 3);
+    assert.equal(core(late.state), core(s3), close + ": nothing but its receipt");
+    // tab B's exact replay returns its original receipt (no second reopen, no events)
+    const replay = applyTimed(s3, tabB, { now: T0 + 5 * MIN });
+    assert.deepEqual(replay.receipt, rb[0], close);
+    assert.deepEqual(replay.events, []);
+    assert.equal(replay.state[flag], closedVal);
+    // a reopen for the CURRENT interval works; a missing expected_epoch is refused
+    assert.equal(applyTimed(s3, { type: open, request_id: "fresh", expected_epoch: 3 }, { now: T0 + 6 * MIN }).receipt.ok, true);
+    assert.equal(applyTimed(s3, { type: open, request_id: "bare" }, { now: T0 + 6 * MIN }).receipt.code, "stale_stop");
+  }
+  // conservative: a feature-off during a Stop makes a Resume prepared before it stale
+  const st = run(world(), [[{ type: "stop", request_id: "s" }, T0], [{ type: "disable_feature", request_id: "d" }, T0 + 1]]).state;
+  assert.equal(applyTimed(st, { type: "resume", request_id: "r", expected_epoch: 1 }, { now: T0 + 2 }).receipt.code, "stale_stop");
+  assert.equal(applyTimed(st, { type: "resume", request_id: "r", expected_epoch: 2 }, { now: T0 + 2 }).receipt.ok, true);
+});
+
+// ---------- round C: R3 derived admission baseline ----------
+test("R3: the baseline is derived from stored/raw_base/default; a default change without an edit applies to inherited rows only", () => {
+  const s = world({ [ID]: normalizeProfile({ tier: "full", label: "stored full" }) });
+  s.rows[ID2] = rowFrom(null); // inherited, cached tier read-only
+  // the applicable default changes (e.g. DEFAULT_TIER) with no edit to either row
+  s.default_tier = "read-write";
+  assert.equal(loadState(s).ok, true, "a cached inherited tier that differs only by the default is not a contradiction");
+  assert.equal(admit(s, ID2, T0).profile.tier, "read-write", "inherited row follows the new default");
+  assert.equal(admit(s, ID, T0).profile.tier, "full", "stored row keeps its own tier");
+  // Start uses the derived baseline too: raising the inherited row to read-write is no longer a raise
+  assert.equal(applyTimed(s, start({ id: ID2, request_id: "a" }), { now: T0 }).receipt.code, "not_a_raise");
+  assert.equal(applyTimed(s, start({ id: ID2, request_id: "b", patch: { tier: "full" } }), { now: T0 }).receipt.ok, true);
+  // an existing grant whose raise is no longer a raise after a default change never elevates
+  const g = run(world({ [ID2]: normalizeProfile({}) }), [[start({ id: ID2 }), T0]]).state;
+  g.rows[ID2] = rowFrom(null); g.default_tier = "read-write";
+  assert.equal(admit(g, ID2, T0 + MIN).elevated, false);
+  // a raw row without a tier follows the default as well
+  const sparse = world(); sparse.rows[ID] = rowFrom({ label: "no tier", repos: ["team/docs"] }); sparse.default_tier = "read-write";
+  assert.equal(admit(sparse, ID, T0).profile.tier, "read-write");
+});
+
+test("R3: contradictory row copies and two active records for one (connection, generation) are refused (fail closed)", () => {
+  const good = started().state;
+  const gid = Object.keys(good.grants)[0];
+  const mut = (f) => { const s = structuredClone(good); f(s); return s; };
+  for (const [name, f] of [
+    ["stored row: cached restrictions differ from raw", (s) => { s.rows[ID].profile.repos = []; }],
+    ["stored row: cached tier differs from raw tier", (s) => { s.rows[ID].profile.tier = "full"; }],
+    ["stored row: cached enabled differs", (s) => { s.rows[ID].profile.enabled = false; }],
+    ["inherited row: cached copy has restrictions the default lacks", (s) => { s.rows[ID2].stored = false; s.rows[ID2].raw_base = null; s.rows[ID2].profile = normalizeProfile({ repos: ["x/y"] }); }],
+    ["two active grants for one connection generation", (s) => {
+      const g2 = { ...structuredClone(s.grants[gid]), grant_id: `tg_${ID}_1_2`, request_id: "other" };
+      s.grants[g2.grant_id] = g2; s.active_ids.push(g2.grant_id); s.seq = 2;
+    }],
+  ]) {
+    const bad = mut(f);
+    const snap = JSON.stringify(bad);
+    assert.equal(loadState(bad).ok, false, name);
+    const r = applyTimed(bad, start({ id: ID2, request_id: "z" }), { now: T0 + MIN });
+    assert.equal(r.receipt.code, "corrupt_state", name);
+    assert.equal(JSON.stringify(r.state), snap, name);
+    assert.deepEqual(admit(bad, ID, T0 + MIN), { available: false, profile: null, elevated: false, reason: "corrupt_state" }, name);
+  }
+  // supported old-generation cleanup: one active record of an OLD generation next to the current one is allowed
+  const reset = run(good, [[{ type: "reset", request_id: "r", id: ID, generation: 1 }, T0 + MIN]]).state;
+  const cleanup = structuredClone(reset);
+  Object.assign(cleanup.grants[gid], { state: "active" }); delete cleanup.grants[gid].reason; delete cleanup.grants[gid].ended_at; delete cleanup.grants[gid].recorded_at;
+  cleanup.active_ids = [gid];
+  const s2 = run(cleanup, [[{ type: "start", request_id: "n", id: ID, generation: 2, base_rev: 2, stop_epoch: 0, patch: { tier: "read-write" } }, T0 + 2 * MIN]]);
+  assert.equal(s2.receipts[0].ok, true, "a new grant for generation 2 next to an orphan of generation 1");
+  assert.equal(loadState(s2.state).ok, true);
+  assert.equal(run(s2.state, [[{ type: "reconcile" }, T0 + 3 * MIN]]).state.grants[gid].reason, "revoked", "the orphan is cleaned up");
 });
 
 // ---------- purity ----------

@@ -171,13 +171,23 @@ export function loadState(raw) {
   if (typeof raw.feature_enabled !== "boolean") return bad("feature_enabled");
   if (!TIERS.includes(raw.default_tier)) return bad("default_tier");
   for (const k of ["rows", "grants", "receipts"]) if (!isObj(raw[k]) || Object.getPrototypeOf(raw[k]) !== Object.prototype) return bad(k);
+  const derivedProfiles = {};
   for (const [id, row] of Object.entries(raw.rows)) {
     if (!validConnectionId(id) || !isObj(row) || !isVer(row.generation, 1)) return bad("row " + (validConnectionId(id) ? id : "id"));
     if (row.deleted === true) { if (Object.keys(row).length !== 2) return bad("tombstone " + id); continue; }
     if (!isVer(row.policy_rev, 1) || !isVer(row.row_rev, 1) || typeof row.stored !== "boolean" || !isObj(row.profile)) return bad("row " + id);
     if (row.stored ? !isObj(row.raw_base) : row.raw_base !== null) return bad("row raw " + id);
+    // R3: the admission baseline is DERIVED from the authoritative raw row (or nothing, when inherited) and the
+    // applicable default. The cached copy may differ only in a tier the default supplies; anything else is a
+    // contradiction and the snapshot is refused (fail closed).
+    const derived = normalizeProfile(row.stored ? row.raw_base : {}, raw.default_tier);
+    const tierFromDefault = !(row.stored && TIERS.includes(row.raw_base.tier));
+    const { tier: ct, ...cachedRest } = row.profile, { tier: dt, ...derivedRest } = derived;
+    if (stable(cachedRest) !== stable(derivedRest) || (!tierFromDefault && ct !== dt)) return bad("row projection " + id);
+    derivedProfiles[id] = derived;
   }
   const active = [];
+  const activeFor = new Set(); // R3: at most one active record per (connection_id, generation)
   for (const [gid, g] of Object.entries(raw.grants)) {
     const m = GRANT_ID_RE.exec(gid);
     if (!m || !isObj(g) || g.grant_id !== gid || g.connection_id !== m[1] || g.generation !== Number(m[2])) return bad("grant id");
@@ -190,8 +200,11 @@ export function loadState(raw) {
     const s = Date.parse(g.start_at), e = Date.parse(g.end_at);
     if (!(e > s) || e - s > DEFAULT_LIMITS.ceiling_minutes * MIN) return bad("grant interval " + gid);
     if (!isObj(g.patch) || !isObj(g.before)) return bad("grant body " + gid);
-    if (g.state === "active") active.push(gid);
-    else if (g.state === "ended") { if (!TERMINAL_REASONS.includes(g.reason) || !isIso(g.ended_at) || !isIso(g.recorded_at)) return bad("grant end " + gid); }
+    if (g.state === "active") {
+      const key = g.connection_id + ":" + g.generation;
+      if (activeFor.has(key)) return bad("two active grants for one connection generation");
+      activeFor.add(key); active.push(gid);
+    } else if (g.state === "ended") { if (!TERMINAL_REASONS.includes(g.reason) || !isIso(g.ended_at) || !isIso(g.recorded_at)) return bad("grant end " + gid); }
     else return bad("grant state " + gid);
   }
   let ids = raw.active_ids;
@@ -204,6 +217,7 @@ export function loadState(raw) {
   }
   const state = clone(raw);
   state.active_ids = clone(ids);
+  for (const [id, p] of Object.entries(derivedProfiles)) state.rows[id].profile = p; // the derived baseline is used
   return { ok: true, state };
 }
 
@@ -260,7 +274,7 @@ export function admit(stateIn, connection_id, now) {
     now, connection_id, generation: row.generation, policy_rev: row.policy_rev, stop_epoch: state.stop_epoch,
     stop_active: state.stop_active, feature_enabled: state.feature_enabled,
   });
-  return { available: true, ...d, profile: d.elevated ? d.profile : stateIn.rows[connection_id].profile };
+  return { available: true, ...d }; // R3: the derived baseline, never the cached copy
 }
 
 // ---------- state ----------
@@ -506,12 +520,21 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       return done({ ok: true, permission, changed_fields: changed, stored: row.stored, policy_rev: row.policy_rev, row_rev: row.row_rev, ...(ended ? { ended_grant: ended } : {}), ...(active && !permission ? { kept_grant: active.grant_id } : {}) });
     }
     case "reset": {
-      if (action.keep_label !== undefined && (typeof action.keep_label !== "string" || !action.keep_label.startsWith("OAuth: ") || action.keep_label.length > 120)) return done(refuse("bad_reset", "keep_label must be the OAuth row's own label"));
-      if (own(action, "profile")) return done(refuse("bad_reset", "reset takes no profile; it returns the connection to the default"));
+      // R1: identity comes from a TRUSTED directory decision for this connection and generation (the adapter derives
+      // it server-side from the OAuth index + live grant, like oauth.js resetRow), never from display text.
+      //   no `directory`        = an ordinary key: back to the inherited default
+      //   directory.live false  = an ended / revoked sign-in: back to the inherited default
+      //   directory.live true   = a live sign-in: stays listed with its ACTUAL current label (renamed or not) at the
+      //                           current default tier
+      if (own(action, "profile") || own(action, "keep_label")) return done(refuse("bad_reset", "reset takes no profile or label; it returns the connection to the default"));
+      const dir = action.directory;
+      if (dir !== undefined && (!isObj(dir) || dir.source !== "oauth_directory" || dir.connection_id !== action.id || dir.generation !== row.generation || typeof dir.live !== "boolean"))
+        return done(refuse("bad_reset", "directory must be the trusted OAuth directory decision for this connection and generation"));
       let ended = null;
       if (active) { endGrant(active, "reset"); ended = active.grant_id; }
       const before = { generation: row.generation, row_rev: row.row_rev, policy_rev: row.policy_rev };
-      const raw = action.keep_label ? { tier: defTier, label: action.keep_label } : null;
+      const label = (row.profile.label || "OAuth: sign-in").slice(0, 120);
+      const raw = dir && dir.live ? { tier: defTier, label } : null;
       Object.assign(row, { generation: row.generation + 1, policy_rev: row.policy_rev + 1, row_rev: row.row_rev + 1, stored: !!raw, raw_base: raw, profile: normalizeProfile(raw || {}, defTier) });
       rowEvent("row-reset", action.id, row, before, { new_generation: row.generation });
       return done({ ok: true, generation: row.generation, ...(ended ? { ended_grant: ended } : {}) });
@@ -547,6 +570,11 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     case "resume":
     case "enable_feature": {
       const isResume = type === "resume";
+      // R2: a reopening command is bound to the closed interval the owner reviewed: expected_epoch must equal the
+      // epoch the Stop / switch-off produced (it stays the same while that interval is closed). A command prepared for
+      // an earlier interval (another tab resumed and someone stopped again) is stale: no change, no events.
+      // Conservative: any other fence change during the interval (e.g. feature-off while stopped) also makes it stale.
+      if (!isVer(action.expected_epoch, 1) || action.expected_epoch !== state.stop_epoch) return done(refuse("stale_stop", "the stop / switch state changed since this was reviewed; reload and confirm again", { stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled }));
       if (isResume && state.stop_active !== true) return done(refuse("not_stopped", "no emergency stop is active"));
       if (!isResume && state.feature_enabled === true) return done(refuse("already_enabled", "timed access is already switched on"));
       if (isResume) state.stop_active = false; else state.feature_enabled = true;
