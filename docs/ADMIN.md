@@ -291,7 +291,8 @@ workflow edits, deletes and admin calls stay off unless you need them.
   they survive turning the page off and are in every permission snapshot. Your presets are also listed under the
   connection list.
 
-**Save** stores the connection; it applies on the next call. **Reset to default** returns it to the default.
+**Save** stores the connection; it applies on the next call. **Reset to default** returns it to the default (the
+page asks first: removing stored limits can give the connection MORE access; earlier versions stay in its history).
 
 When a save gives **more** access, the page first lists those changes and asks you to confirm. A save counts as giving
 more access when it:
@@ -489,7 +490,8 @@ commands (112 repository, organization, user and enterprise permissions) with th
 full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, `CREATE-FULL-APP-BY-HAND.md`).
 
 - **On / off for the server** + **which App**: off = the tool is hidden and refused for EVERY connection from the next
-  call, whatever a connection may do. **Switch off now** is also on the Overview page.
+  call, whatever a connection may do. Switching it ON asks first (Cancel unticks the box and changes nothing);
+  switching off never asks. **Switch off now** is also on the Overview page.
 - **Per connection** (table on the page, or the side panel field "App commands"): `off` (default) or the highest risk
   1-5, then optional `+pattern` (allow only these) and `-pattern` (never these). Patterns: command names with `*`,
   `perm:issues`, `kind:R|O|U|E`, `cat:repos`. Example: `3 +perm:issues +perm:pull_requests -delete-*`. Add the word
@@ -502,7 +504,10 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   protected paths, workflow files, code guard, API rules. Read-only connections get a read-only App token.
 - **Find and run a command**: search by words / permission / kind / risk, **Use** fills a form (path parameters,
   account, query, body), **Dry run** shows the request, **Run** runs it as you (risk 4 and 5 ask first). Every GUI run
-  is in Recent admin events with its result. Risk 5 needs the command name typed. GUI runs work even while the server
+  is in Recent admin events with its result. The result line says **done**, **refused / failed**, **preview ready
+  (nothing was sent)** for a dry run, **not run: ...** when nothing reached GitHub (e.g. runner asleep), or
+  **outcome unknown - check before you run it again: ...** when the runner was asked but no clear answer came back
+  (the command may have run). Risk 5 needs the command name typed. GUI runs work even while the server
   switch is off (the switch is for connections), and never write workflow files.
 - **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
@@ -608,7 +613,8 @@ default, the allowed range and what it means.
 ## Auto-off timer
 
 Enter N minutes and click **Set** to turn the page off after that time. **No timer** keeps the page on until you run
-"admin: turn admin page OFF".
+"admin: turn admin page OFF". **Set** with an empty box does nothing (it says so); **Set** with 0 asks before it
+removes the timer.
 
 When the timer runs out, the page is off at once. Within about 5 minutes the Worker also starts the OFF workflow
 itself, which deletes the passcode file.
