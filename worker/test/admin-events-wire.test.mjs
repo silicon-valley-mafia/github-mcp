@@ -693,11 +693,12 @@ test("cron: eventsTick / eventsFlush never throw; scheduled() runs the flush and
   const g = github();
   globalThis.fetch = g.fetch;
   // S8: while a cron job cannot have its calls counted, what is left for the event files is not known: nothing is written from the cron
+  _setCronUncounted(["someLaterJob"]);
   const z = await run();
   assert.ok(z.done.every((d) => d.status === "fulfilled"));
   assert.equal(g.calls.filter((c) => c.includes("/contents/")).length, 0, "no call for the event files");
   assert.equal(queue(env).items.length, 1); assert.equal(queue(env).claim, null);
-  _setCronUncounted([]); // from here: as when every job takes the counting fetch
+  _setCronUncounted(null); // from here: as shipped - every job takes the counting fetch
   const a = await run();
   assert.ok(a.done.every((d) => d.status === "fulfilled"));
   assert.equal(g.text(REPO, "events/2026/W51.jsonl"), '{"at":"2026-12-16T10:00:00.000Z","text":"from the cron test","seq":1,"id":"cron-test-1"}\n');

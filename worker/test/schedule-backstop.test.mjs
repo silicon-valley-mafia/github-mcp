@@ -83,5 +83,5 @@ test("every backstop matches its workflow's cron (due = one hour after the slot)
 test("Worker cron calls the schedule backstop", () => {
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   assert.match(src, /import \{ scheduleBackstopTick \} from "\.\/schedule-backstop\.js";/);
-  assert.match(src, /ctx\.waitUntil\(scheduleBackstopTick\(env\)\.catch\(\(\) => \{\}\)\);/);
+  assert.match(src, /ctx\.waitUntil\(scheduleBackstopTick\(env, undefined, net\.fetch\)\.catch\(\(\) => \{\}\)\);/);
 });

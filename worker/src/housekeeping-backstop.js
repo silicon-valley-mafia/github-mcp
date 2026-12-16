@@ -14,8 +14,9 @@ export function weekStartUTC(now) {
   return d.getTime() - d.getUTCDay() * 24 * HOUR; // getUTCDay(): 0 = Sunday
 }
 
-function gh(env, path, init = {}) {
-  return fetch(`https://api.github.com/repos/${env.GH_REPO}${path}`, {
+// f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
+function gh(env, path, init = {}, f = fetch) {
+  return f(`https://api.github.com/repos/${env.GH_REPO}${path}`, {
     ...init,
     headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp",
@@ -30,7 +31,7 @@ export function scheduleTargets(value) {
 }
 
 // Returns "off" | "not due" | "done" | "wait" | "no schedule" | "ran" | "dispatched" | "error: ..".
-export async function housekeepingTick(env, now = new Date()) {
+export async function housekeepingTick(env, now = new Date(), f = fetch) {
   if (String(env.HOUSEKEEPING_BACKSTOP || "on").toLowerCase() === "off") return "off";
   const ws = weekStartUTC(now);
   if (now.getTime() < ws + DUE_AFTER) return "not due";
@@ -45,19 +46,19 @@ export async function housekeepingTick(env, now = new Date()) {
   const wf = env.HOUSEKEEPING_WORKFLOW || "housekeeping.yml";
   try {
     // 1. Anything to do at all?
-    const v = await gh(env, "/actions/variables/HOUSEKEEPING_SCHEDULE");
+    const v = await gh(env, "/actions/variables/HOUSEKEEPING_SCHEDULE", {}, f);
     if (v.status === 404) { try { await v.body?.cancel(); } catch {} await save({ done: true, result: "no schedule", at: now.toISOString() }); return "no schedule"; }
     if (v.status !== 200) { try { await v.body?.cancel(); } catch {} return fail(`variable: GitHub answered ${v.status}`); }
     const vd = await v.json().catch(() => ({}));
     if (!scheduleTargets(vd && vd.value).length) { await save({ done: true, result: "no schedule", at: now.toISOString() }); return "no schedule"; }
     // 2. Did this week's run already happen (schedule, or a manual run)?
-    const r = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/runs?per_page=1&created=${encodeURIComponent(">=" + new Date(ws).toISOString())}`);
+    const r = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/runs?per_page=1&created=${encodeURIComponent(">=" + new Date(ws).toISOString())}`, {}, f);
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return fail(`runs: GitHub answered ${r.status}`); }
     const rd = await r.json().catch(() => ({}));
     if (rd && Number(rd.total_count) > 0) { await save({ done: true, result: "ran", at: now.toISOString() }); return "ran"; }
     // 3. Start it.
     const d = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/dispatches`, { method: "POST",
-      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "" } }) });
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "" } }) }, f);
     try { await d.body?.cancel(); } catch {}
     if (d.status === 204 || d.status === 200) { await save({ done: true, result: "dispatched", at: now.toISOString() }); return "dispatched"; }
     return fail(`dispatch: GitHub answered ${d.status}`);

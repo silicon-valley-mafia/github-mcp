@@ -327,41 +327,60 @@ test("S8: cronCalls counts only the calls made through ITS fetch - nothing globa
   assert.equal(/globalThis\.fetch\s*=/.test(src), false);
 });
 
-test("S8: scheduled() hands the counting fetch to its jobs as a parameter; what is left unknown -> only the event files are skipped; a live request at the same time changes nothing", async () => {
+test("S8: scheduled() hands the counting fetch to every job that calls out; the event files get what they left - written when there is room, skipped when the jobs used the run's calls; a live request at the same time changes nothing", async () => {
   const idx = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   const sch = idx.slice(idx.indexOf("async scheduled(event, rawEnv, ctx)"), idx.indexOf("eventsTick(env, { maxCalls:"));
-  assert.ok(sch.includes("ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));"));
-  assert.ok(sch.includes("ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));"));
-  assert.deepEqual(CRON_UNCOUNTED, ["housekeepingTick", "scheduleBackstopTick", "scheduleWatchTick", "rerunDroppedTick"], "the jobs that cannot be counted yet are named");
-  for (const j of CRON_UNCOUNTED) assert.ok(sch.includes(`ctx.waitUntil(${j}(env).catch(() => {}));`), j + " is started as before");
+  for (const line of ["adminCleanupTick(env, net.fetch)", "snapshotTick(env, net.fetch)", "housekeepingTick(env, undefined, net.fetch)", "scheduleBackstopTick(env, undefined, net.fetch)", "scheduleWatchTick(env, undefined, net.fetch)", "rerunDroppedTick(env, undefined, net.fetch)"])
+    assert.ok(sch.includes(`ctx.waitUntil(${line}.catch(() => {}));`), line);
   assert.equal(sch.split("\n").filter((l) => /^\s*ctx\.waitUntil\(/.test(l)).length, 7, "the seven older jobs, each through ctx.waitUntil as before");
+  assert.deepEqual(CRON_UNCOUNTED, [], "no job is left whose calls cannot be counted");
 
   const { env, cookie } = await setup();
   const g = github();
-  let total = 0, dispatches = 0;
-  const counted = async (u, init) => { total++; if (/\/dispatches$/.test(String(u))) { dispatches++; return new Response(null, { status: 204 }); } return g.fetch(u, init); };
+  let total = 0, heavy = false;
+  const res = (code, obj) => new Response(obj === null ? null : JSON.stringify(obj), { status: code, headers: { "content-type": "application/json" } });
+  // 45 CI runs that each need a look at their jobs: the "re-run dropped jobs" job makes 46 calls for them
+  const runs = Array.from({ length: 45 }, (_, i) => ({ id: 1000 + i, workflow_id: i + 1, name: "ci", head_branch: "b" + i, head_sha: "s" + i, event: "pull_request", status: "completed", conclusion: "failure", run_attempt: 1,
+    pull_requests: [{ number: i }], created_at: new Date(Date.now() - 3600000).toISOString(), updated_at: new Date(Date.now() - 3000000).toISOString() }));
+  const counted = async (u, init = {}) => {
+    total++;
+    const p = new URL(String(u)).pathname;
+    if (heavy && p === "/repos/o/r/actions/runs") return res(200, { workflow_runs: runs });
+    if (heavy && /^\/repos\/o\/r\/actions\/runs\/\d+\/jobs$/.test(p)) return res(200, { jobs: [{ conclusion: "failure", steps: [{}], runner_name: "x" }] });
+    return g.fetch(u, init);
+  };
   globalThis.fetch = counted;
   assert.equal((await save(env, cookie)).s, 200);
   await eventsIdle();
   const waiting = queue(env).items.length;
   assert.ok(waiting > 0);
+  const filesCalls = () => g.calls.filter((c) => c.includes("/repos/" + REPO + "/")).length;
   const sched = async (extra) => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); if (extra) jobs.push(extra()); await Promise.allSettled(jobs); assert.equal(globalThis.fetch, counted, "the global fetch is the same function before, during and after"); };
-  // (1) as shipped: four jobs cannot be counted -> the cron writes no event file, everything else runs
-  total = 0;
+  // (1) the other jobs use the calls of this run -> the event files are not started; everything else ran
+  heavy = true; total = 0;
   await sched();
-  assert.equal(puts(g).length, 0, "no write: " + g.calls.join(", "));
-  assert.equal(g.calls.filter((c) => c.includes("/contents/")).length, 0);
-  assert.equal(queue(env).items.length, waiting); assert.equal(queue(env).claim, null);
-  // (2) every job counted (as after the follow-up): two of them start a workflow (2 calls), a live request makes 40 calls meanwhile
-  _setCronUncounted([]);
-  env.STATE.m.set("admin_cleanup", JSON.stringify({ at: "2026-12-16T00:00:00Z", tries: 0 }));
-  total = 0; dispatches = 0;
+  assert.ok(total >= CRON_EXTERNAL_MAX - CRON_KEEP_FREE - CRON_MIN_CALLS, "the jobs really were busy: " + total + " calls");
+  assert.equal(filesCalls(), 0, "no call for the event files: " + g.calls.filter((c) => c.includes(REPO)).join(", "));
+  assert.equal(queue(env).items.length, waiting); assert.equal(queue(env).claim, null, "nothing claimed, the 10 minutes not used");
+  // (2) the jobs are quiet; a live request makes 40 calls in the same isolate meanwhile -> the events are written
+  heavy = false; total = 0;
+  env.STATE.m.delete("rerun_dropped"); for (const k of [...env.STATE.m.keys()]) if (/^(rerun|schedule_|housekeeping|hk_|backstop)/.test(k)) env.STATE.m.delete(k);
   await sched(() => Promise.all(Array.from({ length: 40 }, () => fetch("https://example.com/live-request"))));
-  assert.equal(dispatches, 1, "the clean-up job ran, through the counting fetch");
   assert.equal(queue(env).items.length, 0, "the event files were written although 40 other calls happened in the isolate");
   assert.ok(puts(g).length >= 1);
   assert.ok(total - 40 <= CRON_EXTERNAL_MAX - CRON_KEEP_FREE, "calls of this cron run: " + (total - 40));
+  // (3) the mechanism stays: a job named as not counted -> only the event files are skipped
+  await save(env, cookie); await raw(env, "/admin/api/timer", { body: { minutes: 30 }, cookie });
+  await eventsIdle();
+  env.AUTH_GUARD.storage.get("ev").start.cron = 0;
+  const n = queue(env).items.length, before = filesCalls();
+  assert.ok(n > 0);
+  _setCronUncounted(["someLaterJob"]);
+  await sched();
+  assert.equal(filesCalls(), before); assert.equal(queue(env).items.length, n);
   _setCronUncounted(null);
+  await sched();
+  assert.equal(queue(env).items.length, 0, "and written again once every job is counted");
 });
 
 test("S8: eventsTick with an unknown allowance writes nothing and claims nothing", async () => {

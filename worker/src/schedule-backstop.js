@@ -25,8 +25,9 @@ export function slotStart(b, now) {
   return d - back * DAY;
 }
 
-function gh(env, path, init = {}) {
-  return fetch(`https://api.github.com/repos/${env.GH_REPO}${path}`, {
+// f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
+function gh(env, path, init = {}, f = fetch) {
+  return f(`https://api.github.com/repos/${env.GH_REPO}${path}`, {
     ...init,
     headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp",
@@ -36,7 +37,7 @@ function gh(env, path, init = {}) {
 }
 
 // -> "off" | "skip" | "not due" | "done" | "wait" | "ran" | "dispatched" | "error: .."
-export async function backstopOne(env, b, now = new Date()) {
+export async function backstopOne(env, b, now = new Date(), f = fetch) {
   if (String(env.SCHEDULE_BACKSTOP || "on").toLowerCase() === "off") return "off";
   const skip = String(env.SCHEDULE_BACKSTOP_SKIP || "").split(/[\s,]+/).filter(Boolean);
   if (skip.includes(b.file)) return "skip";
@@ -54,12 +55,12 @@ export async function backstopOne(env, b, now = new Date()) {
     return `error: ${msg}`;
   };
   try {
-    const r = await gh(env, `/actions/workflows/${encodeURIComponent(b.file)}/runs?per_page=1&created=${encodeURIComponent(">=" + new Date(ws).toISOString())}`);
+    const r = await gh(env, `/actions/workflows/${encodeURIComponent(b.file)}/runs?per_page=1&created=${encodeURIComponent(">=" + new Date(ws).toISOString())}`, {}, f);
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return fail(`runs: GitHub answered ${r.status}`); }
     const rd = await r.json().catch(() => ({}));
     if (rd && Number(rd.total_count) > 0) { await save({ done: true, result: "ran", at: now.toISOString() }); return "ran"; }
     const d = await gh(env, `/actions/workflows/${encodeURIComponent(b.file)}/dispatches`, { method: "POST",
-      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: b.inputs || {} }) });
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: b.inputs || {} }) }, f);
     try { await d.body?.cancel(); } catch {}
     if (d.status === 204 || d.status === 200) { await save({ done: true, result: "dispatched", at: now.toISOString() }); return "dispatched"; }
     return fail(`dispatch: GitHub answered ${d.status}`);
@@ -69,8 +70,8 @@ export async function backstopOne(env, b, now = new Date()) {
 }
 
 /** All backstops, one after the other (cheap: only a KV read until a slot is due). -> { file: result } */
-export async function scheduleBackstopTick(env, now = new Date()) {
+export async function scheduleBackstopTick(env, now = new Date(), f = fetch) {
   const out = {};
-  for (const b of BACKSTOPS) out[b.file] = await backstopOne(env, b, now);
+  for (const b of BACKSTOPS) out[b.file] = await backstopOne(env, b, now, f);
   return out;
 }

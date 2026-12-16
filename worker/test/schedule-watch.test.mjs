@@ -136,5 +136,5 @@ test("Worker cron calls the schedule watch", async () => {
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   assert.match(src, /import \{ scheduleWatchTick \} from "\.\/schedule-watch\.js"/);
-  assert.match(src, /async scheduled\([\s\S]*?ctx\.waitUntil\(scheduleWatchTick\(env\)/);
+  assert.match(src, /async scheduled\([\s\S]*?ctx\.waitUntil\(scheduleWatchTick\(env, undefined, net\.fetch\)/);
 });

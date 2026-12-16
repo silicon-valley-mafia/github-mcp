@@ -1403,10 +1403,12 @@ async function withSettings(env) {
   return out;
 }
 
-// S8: cron jobs whose calls to other servers cannot be counted yet (they call the global fetch and take no fetch
-// parameter). Take a name out of this list when its job takes one and scheduled() hands it net.fetch.
+// S8: cron jobs whose calls to other servers cannot be counted (they call the global fetch and take no fetch
+// parameter). While this list is not empty, what a cron run has left is not known and the event files are not
+// written from the cron.
 // (oauthSweep only reads and writes KV: no call to another server, nothing to count.)
-export const CRON_UNCOUNTED = ["housekeepingTick", "scheduleBackstopTick", "scheduleWatchTick", "rerunDroppedTick"];
+// Today: none - every job that calls out takes net.fetch. A job added later that does not must be named here.
+export const CRON_UNCOUNTED = [];
 let cronUncounted = CRON_UNCOUNTED;
 export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CRON_UNCOUNTED; } // tests only
 export default {
@@ -1494,13 +1496,13 @@ export default {
     ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
-    ctx.waitUntil(housekeepingTick(env).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
-    ctx.waitUntil(scheduleBackstopTick(env).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
-    ctx.waitUntil(scheduleWatchTick(env).catch(() => {})); // other repos: admin page > Repos > Schedule watch
-    ctx.waitUntil(rerunDroppedTick(env).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
+    ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
+    ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
+    ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
+    ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
     // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
-    // with the calls they left. CRON_UNCOUNTED: jobs that do not take the counting fetch yet - while there are
-    // any, what is left is not known and the event files are NOT written from the cron (maxCalls: null).
+    // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while
+    // there are any, what is left is not known and the event files are NOT written from the cron (maxCalls: null).
     ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: cronUncounted.length ? null : net.left() })).catch(() => {}));
   },
 };
