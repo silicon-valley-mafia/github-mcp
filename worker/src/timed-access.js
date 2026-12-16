@@ -28,7 +28,9 @@
 //   Grant = { grant_id, connection_id, generation, grant_rev, start_at, end_at, stop_epoch, base_policy_rev, patch,
 //             before: { stored, raw_base, normalized_base }, actor_ref, request_id, state, ended_at?, recorded_at?, reason? }
 //   active_ids = grant ids whose record is still `active` (live, overdue or orphaned) - the only grants Stop looks at.
-import { normalizeProfile, TIERS, DEFAULT_TIER, glob } from "./profiles.js";
+import { normalizeProfile, TIERS, DEFAULT_TIER, glob, parseIdleDays, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem } from "./profiles.js";
+// R4: classic's own App-policy parser (pure; profiles.js already depends on it)
+import { parseFullAppPolicy } from "./full-app.js";
 
 export const DEFAULT_LIMITS = Object.freeze({
   default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50,
@@ -40,7 +42,22 @@ export const TERMINAL_REASONS = Object.freeze(["expired", "owner_ended", "perman
 export const PATCH_KEYS = Object.freeze(["tier", "add_repos", "full_app_max_risk"]);
 export const ACTOR_CLASSES = Object.freeze(["admin", "system/cron", "import", "restore"]); // M5: trusted classes, no free text
 export const ACTIONS = Object.freeze(["start", "extend", "end", "expire", "reconcile", "permanent_edit", "reset", "delete", "revoke", "stop", "resume", "disable_feature", "enable_feature"]);
-export const CLASSIC_OWNED = Object.freeze(Object.keys(normalizeProfile({})));
+// R4: the classic editor's schema, pinned explicitly (worker/src/admin.js connection form, rf()). NOT derived from
+// normalizeProfile: a field a future normalizer adds is not classic-owned until it is added here on purpose.
+export const CLASSIC_OWNED = Object.freeze(["tier", "enabled", "label", "expires_at", "allow_tools", "deny_tools", "repos", "write_branches", "deny_paths", "api_rules",
+  "listing", "calls_per_minute", "oauth_idle_days", "workflow_writes", "extra_tokens", "token_choice", "token_access", "full_app", "copy_needs_workflows"]);
+// R4: owned-input validators, the same rules classic applies before normalizing (admin.js /admin/api/connection).
+// A value they refuse is refused here too (never silently normalized to a default).
+const OWNED_VALIDATORS = {
+  tier: (v) => v === undefined || TIERS.includes(v),
+  expires_at: (v) => !v || Number.isFinite(Date.parse(v)), // exactly classic: empty, or a parseable date
+  oauth_idle_days: (v) => parseIdleDays(v) !== undefined,
+  workflow_writes: (v) => parseWorkflowWrites(v) !== undefined,
+  extra_tokens: (v) => parseExtraTokens(v) !== undefined,
+  token_choice: (v) => parseTokenChoice(v) !== undefined,
+  token_access: (v) => parseTokenAccess(v) !== undefined,
+  full_app: (v) => parseFullAppPolicy(v) !== undefined,
+};
 // M8: lists enforcement matches with "any entry matches" (glob, case-insensitive): order, case and duplicates don't
 // change meaning. deny_paths is NOT here (sent to the runner as an ordered list; equivalence not proven).
 export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
@@ -50,7 +67,28 @@ const REPO_NAME_MAX = 140;
 const MIN = 60000;
 const MAX_MS = 8.64e15;
 const ID_RE = /^[a-f0-9]{16}$/;
-const RID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+// R5: canonical opaque request-ID format: starts with a letter or digit (so never "__proto__"-style), 1..128 of
+// A-Z a-z 0-9 . _ : -, and never an Object.prototype member name ("constructor", "toString", ...). Receipts are
+// written with defineProperty, so even a key that slipped through could not change a prototype.
+const RID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const validRid = (s) => typeof s === "string" && RID_RE.test(s) && !(s in Object.prototype);
+const putReceipt = (map, rid, v) => Object.defineProperty(map, rid, { value: v, writable: true, enumerable: true, configurable: true });
+// R5: a persisted receipt is data; only JSON-safe, bounded values of the known safe keys are accepted on load
+const jsonSafe = (v, d = 2) => v === null || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v)) || (typeof v === "string" && v.length <= 2000)
+  || (d > 0 && Array.isArray(v) && v.length <= 100 && v.every((x) => jsonSafe(x, d - 1)))
+  || (d > 0 && isObj(v) && Object.getPrototypeOf(v) === Object.prototype && Object.keys(v).length <= 50 && Object.values(v).every((x) => jsonSafe(x, d - 1)));
+function receiptProblem(rid, e) {
+  if (!isObj(e) || !FP_RE.test(e.fp) || !isIso(e.at)) return "receipt";
+  const keys = Object.keys(e).sort().join(",");
+  if (e.tombstone !== undefined) return e.tombstone === true && keys === "at,fp,tombstone" ? null : "receipt tombstone";
+  if (keys !== "at,fp,receipt") return "receipt keys";
+  const r = e.receipt;
+  if (!isObj(r) || Object.getPrototypeOf(r) !== Object.prototype) return "receipt body";
+  if (!Object.keys(r).every((k) => SAFE_RECEIPT_KEYS.includes(k))) return "receipt field";
+  if (typeof r.ok !== "boolean" || !ACTIONS.includes(r.action) || r.request_id !== rid || r.at !== e.at) return "receipt identity";
+  if (!Object.values(r).every((v) => jsonSafe(v))) return "receipt value";
+  return null;
+}
 const REPO_RE = /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/;
 const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const FP_RE = /^[0-9a-f]{32}$/;
@@ -188,6 +226,7 @@ export function loadState(raw) {
   }
   const active = [];
   const activeFor = new Set(); // R3: at most one active record per (connection_id, generation)
+  const derivedCutoffs = {};
   for (const [gid, g] of Object.entries(raw.grants)) {
     const m = GRANT_ID_RE.exec(gid);
     if (!m || !isObj(g) || g.grant_id !== gid || g.connection_id !== m[1] || g.generation !== Number(m[2])) return bad("grant id");
@@ -199,7 +238,12 @@ export function loadState(raw) {
     if (!isIso(g.start_at) || !isIso(g.end_at)) return bad("grant times " + gid);
     const s = Date.parse(g.start_at), e = Date.parse(g.end_at);
     if (!(e > s) || e - s > DEFAULT_LIMITS.ceiling_minutes * MIN) return bad("grant interval " + gid);
-    if (!isObj(g.patch) || !isObj(g.before)) return bad("grant body " + gid);
+    if (!isObj(g.patch) || !isObj(g.before) || !isObj(g.before.normalized_base)) return bad("grant body " + gid);
+    // R6: a stored cutoff must be exactly the one its own before-image implies (absent = derived for older states)
+    const cut = effectiveEndMs(g, g.before.normalized_base);
+    if (!Number.isFinite(cut)) return bad("grant cutoff " + gid);
+    if (g.effective_end_at !== undefined && (!isIso(g.effective_end_at) || Date.parse(g.effective_end_at) !== cut)) return bad("grant cutoff " + gid);
+    derivedCutoffs[gid] = iso(cut);
     if (g.state === "active") {
       const key = g.connection_id + ":" + g.generation;
       if (activeFor.has(key)) return bad("two active grants for one connection generation");
@@ -212,10 +256,16 @@ export function loadState(raw) {
   else if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.length !== active.length || !ids.every((x) => active.includes(x))) return bad("active_ids");
   if (ids.length > DEFAULT_LIMITS.hard_max_active) return bad("active_ids over the hard limit");
   for (const [rid, r] of Object.entries(raw.receipts)) {
-    if (!RID_RE.test(rid) || !isObj(r) || !FP_RE.test(r.fp) || !isIso(r.at)) return bad("receipt");
-    if (r.tombstone === true ? Object.keys(r).length !== 3 : !isObj(r.receipt)) return bad("receipt " + rid);
+    if (!validRid(rid)) return bad("receipt id");
+    const p = receiptProblem(rid, r);
+    if (p) return bad(p);
   }
   const state = clone(raw);
+  // R5: re-project every persisted receipt into a fresh map (exact safe shape), never trust the stored object
+  const receipts = {};
+  for (const [rid, r] of Object.entries(raw.receipts)) putReceipt(receipts, rid, r.tombstone ? { fp: r.fp, at: r.at, tombstone: true } : { fp: r.fp, at: r.at, receipt: safeReceipt(r.receipt) });
+  state.receipts = receipts;
+  for (const [gid, c] of Object.entries(derivedCutoffs)) state.grants[gid].effective_end_at = c; // R6
   state.active_ids = clone(ids);
   for (const [id, p] of Object.entries(derivedProfiles)) state.rows[id].profile = p; // the derived baseline is used
   return { ok: true, state };
@@ -226,6 +276,14 @@ export function effectiveEndMs(grant, base) {
   const end = instant(grant && grant.end_at);
   const exp = base && base.expires_at ? instant(base.expires_at) : Infinity;
   return Math.min(end, Number.isNaN(exp) ? -Infinity : exp);
+}
+// R6: the grant generation's own effective cutoff = earlier of its end_at and the expiry of the policy it was
+// granted on (before.normalized_base). Stored as effective_end_at at start/extend; derived for older records.
+// Due ordering and terminal classification use this, never the (possibly replaced) current row's policy.
+export function grantCutoffMs(grant) {
+  if (!isObj(grant)) return -Infinity;
+  if (grant.effective_end_at !== undefined) return isIso(grant.effective_end_at) ? Date.parse(grant.effective_end_at) : -Infinity;
+  return effectiveEndMs(grant, isObj(grant.before) ? grant.before.normalized_base : null);
 }
 export function timedDecision(base, grant, ctx = {}) {
   const baseOnly = (reason) => ({ profile: base, elevated: false, reason });
@@ -248,7 +306,7 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!isVer(grant.grant_rev, 1)) return baseOnly("grant_rev");
     if (base.enabled !== true) return baseOnly("disabled");
     if (!unexpired(base, now)) return baseOnly("connection_expired");
-    const start = instant(grant.start_at), end = instant(grant.end_at), endMs = effectiveEndMs(grant, base);
+    const start = instant(grant.start_at), end = instant(grant.end_at), endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
     if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return baseOnly("bad_interval");
     if (end - start > DEFAULT_LIMITS.ceiling_minutes * MIN) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
@@ -305,24 +363,57 @@ export function permissionKey(p) {
 }
 const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => (SET_LIKE.includes(k) ? permissionKey({ [k]: a[k] }) !== permissionKey({ [k]: b[k] }) : stable(a[k]) !== stable(b[k])));
 
+// R4: three distinct owned-edit shapes (never inferred from which keys happen to be present):
+//   fields: {k: v}                    explicit replacement of whole classic fields k (others kept as stored)
+//   paths:  {"full_app.max_risk": 2}  partial nested edit: only that member changes (allow/deny/tokens kept)
+//   form: true (with fields)          the whole classic form: an omitted classic field means its default
+// Every supplied owned value is validated with classic's parsers BEFORE normalizing; refused = nothing changes.
+const NESTED_OWNED = { full_app: FULL_APP_OWNED };
+const ownedProblem = (k, v) => (own(OWNED_VALIDATORS, k) && !OWNED_VALIDATORS[k](v) ? k : null);
+const safeField = (k) => String(k).replace(/[^A-Za-z0-9_.]/g, "").slice(0, 60);
 function mergeEdit(row, edit, defTier) {
   if (!isObj(edit)) return { error: "bad_edit" };
   if (edit.kind === "replace") {
     if (edit.provenance !== "server_merge" || !isObj(edit.raw)) return { error: "untrusted_replace" };
+    for (const k of CLASSIC_OWNED) if (own(edit.raw, k)) { const bad = ownedProblem(k, edit.raw[k]); if (bad) return { error: "invalid_field", field: bad }; }
     return { raw: clone(edit.raw), profile: normalizeProfile(edit.raw, defTier), stored: true, replace: true };
   }
-  if (edit.kind !== "owned" || !isObj(edit.fields)) return { error: "bad_edit" };
+  if (edit.kind !== "owned") return { error: "bad_edit" };
+  const hasFields = edit.fields !== undefined, hasPaths = edit.paths !== undefined;
+  if ((hasFields && !isObj(edit.fields)) || (hasPaths && !isObj(edit.paths)) || (!hasFields && !hasPaths)) return { error: "bad_edit" };
+  if (edit.form === true && hasPaths) return { error: "bad_edit" }; // a whole form has no partial paths
   const fields = {};
-  for (const k of CLASSIC_OWNED) if (own(edit.fields, k)) fields[k] = edit.fields[k];
+  for (const k of Object.keys(edit.fields || {})) {
+    if (!CLASSIC_OWNED.includes(k)) continue; // M4: client-supplied non-owned fields are ignored (never written)
+    const bad = ownedProblem(k, edit.fields[k]);
+    if (bad) return { error: "invalid_field", field: bad };
+    fields[k] = edit.fields[k];
+  }
   const current = row.profile;
-  const next = edit.form === true ? normalizeProfile(fields, defTier) : normalizeProfile({ ...current, ...fields }, defTier);
   const oldRaw = row.stored && isObj(row.raw_base) ? row.raw_base : {};
-  const keys = edit.form === true ? CLASSIC_OWNED : Object.keys(fields);
   const raw = clone(oldRaw);
+  const keys = edit.form === true ? [...CLASSIC_OWNED] : Object.keys(fields);
+  const next = edit.form === true ? normalizeProfile(fields, defTier) : normalizeProfile({ ...current, ...fields }, defTier);
   for (const k of keys) raw[k] = clone(next[k]);
+  // whole-field replacement of full_app keeps opaque (non-owned) members of the stored object
   if (keys.includes("full_app") && isObj(raw.full_app) && isObj(oldRaw.full_app)) {
     for (const [k, v] of Object.entries(oldRaw.full_app)) if (!FULL_APP_OWNED.includes(k)) raw.full_app[k] = clone(v);
   }
+  // partial nested paths: only the named owned member changes; owned siblings come from the current policy,
+  // opaque members of the stored object are kept
+  for (const path of Object.keys(edit.paths || {})) {
+    const m = /^([a-z_]+)\.([a-z_]+)$/.exec(path);
+    if (!m || !own(NESTED_OWNED, m[1]) || !NESTED_OWNED[m[1]].includes(m[2]) || own(fields, m[1])) return { error: "not_owned", field: safeField(path) };
+    const top = m[1], cur = next[top];
+    const obj = isObj(raw[top]) ? clone(raw[top]) : {};
+    if (isObj(cur)) for (const k of NESTED_OWNED[top]) { if (own(cur, k)) obj[k] = clone(cur[k]); else delete obj[k]; }
+    else { obj.allow = []; obj.deny = []; delete obj.tokens; } // was off: start from an empty policy
+    obj[m[2]] = clone(edit.paths[path]);
+    if (ownedProblem(top, obj)) return { error: "invalid_field", field: path };
+    raw[top] = obj;
+    if (!keys.includes(top)) keys.push(top);
+  }
+  if (tokenAccessProblem(raw)) return { error: "invalid_field", field: "token_choice" };
   const profile = normalizeProfile(raw, defTier);
   if (!row.stored && stable(profile) === stable(current) && edit.create_override !== true) return { noop: true, raw: null, profile: current, stored: false };
   return { raw, profile, stored: true };
@@ -355,13 +446,13 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     if (!r || r.tombstone || !(Date.parse(r.at) < horizon)) continue;
     const g = r.receipt && r.receipt.grant_id && state.grants[r.receipt.grant_id];
     if (g && g.state === "active") continue;
-    state.receipts[k] = { fp: r.fp, at: r.at, tombstone: true };
+    putReceipt(state.receipts, k, { fp: r.fp, at: r.at, tombstone: true });
   }
 
   const rid = action.request_id;
   const unkeyed = type === "expire" || type === "reconcile";
-  if (!unkeyed && (typeof rid !== "string" || !RID_RE.test(rid))) return { state, receipt: refuse("request_id_required", "request_id (1..128 of A-Z a-z 0-9 . _ : -) is required"), events };
-  if (rid !== undefined && (typeof rid !== "string" || !RID_RE.test(rid))) return { state, receipt: refuse("request_id_required", "request_id must be 1..128 of A-Z a-z 0-9 . _ : -"), events };
+  if (!unkeyed && !validRid(rid)) return { state, receipt: refuse("request_id_required", "request_id (1..128 of A-Z a-z 0-9 . _ : -, starting with a letter or digit) is required"), events };
+  if (rid !== undefined && !validRid(rid)) return { state, receipt: refuse("request_id_required", "request_id must be 1..128 of A-Z a-z 0-9 . _ : -, starting with a letter or digit"), events };
   const fp = fingerprint(action);
   if (rid && own(state.receipts, rid)) {
     const r = state.receipts[rid];
@@ -376,7 +467,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
   const emit = (ev) => events.push({ ...ev, operation: type, operation_id: op, actor, source: actor, recorded_at: at });
   const done = (receipt, { cache = true } = {}) => {
     const rc = safeReceipt({ ...receipt, action: type, ...(rid ? { request_id: rid } : {}), at });
-    if (rid && cache) state.receipts[rid] = { fp, at, receipt: rc };
+    if (rid && cache) putReceipt(state.receipts, rid, { fp, at, receipt: rc });
     return { state, receipt: clone(rc), events };
   };
 
@@ -389,14 +480,12 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
   };
   // live = active record of an existing current-generation row, before its effective end
   const rowOf = (g) => (own(state.rows, g.connection_id) ? state.rows[g.connection_id] : null);
-  const isLive = (g) => { const r = rowOf(g); return g.state === "active" && !!r && !r.deleted && r.generation === g.generation && now < effectiveEndMs(g, r.profile); };
-  // settle one non-live active record: deadline passed -> expired at the effective deadline; orphan -> keep a known
-  // earlier deadline (A6), else revoked. Returns true when it settled.
+  const isLive = (g) => { const r = rowOf(g); return g.state === "active" && !!r && !r.deleted && r.generation === g.generation && now < grantCutoffMs(g); };
+  // settle one non-live active record: its own cutoff passed -> expired AT that cutoff (recorded_at = now);
+  // orphan before its cutoff -> revoked (A6). Returns true when it settled. R6: never the replacement row's policy.
   const settle = (g) => {
     if (!g || g.state !== "active" || isLive(g)) return false;
-    const r = rowOf(g);
-    const orphan = !r || r.deleted || r.generation !== g.generation;
-    const endMs = orphan ? instant(g.end_at) : effectiveEndMs(g, r.profile);
+    const endMs = grantCutoffMs(g);
     if (!(now < endMs)) endGrant(g, "expired", Number.isFinite(endMs) ? Math.min(endMs, now) : now);
     else endGrant(g, "revoked");
     return true;
@@ -447,9 +536,10 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
         before: { stored: row.stored, raw_base: clone(row.raw_base), normalized_base: clone(row.profile) },
         actor_ref: actor, request_id: rid, state: "active",
       };
+      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
       state.grants[gid] = g;
       state.active_ids.push(gid);
-      const eff = iso(effectiveEndMs(g, row.profile));
+      const eff = g.effective_end_at;
       emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch) });
       return done({ ok: true, grant_id: gid, grant_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff });
     }
@@ -467,11 +557,12 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const oldEnd = instant(g.end_at), startMs = instant(g.start_at);
       const cap = Math.min(startMs + L.max_total_minutes * MIN, row.profile.expires_at ? instant(row.profile.expires_at) : Infinity);
       const newEnd = Math.min(oldEnd + add * MIN, cap);
-      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: iso(effectiveEndMs(g, row.profile)) });
+      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: iso(grantCutoffMs(g)) });
       const old_end_at = g.end_at;
       g.end_at = iso(newEnd); g.grant_rev += 1;
+      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
       emit({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev: g.grant_rev - 1, after_rev: g.grant_rev, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at });
-      return done({ ok: true, changed: true, capped: newEnd < oldEnd + add * MIN, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: iso(effectiveEndMs(g, row.profile)) });
+      return done({ ok: true, changed: true, capped: newEnd < oldEnd + add * MIN, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
     }
     case "end": {
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
@@ -496,7 +587,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     case "reconcile": {
       // M7: bounded pass over overdue / orphaned active records, soonest deadline first. Nothing due = no change.
       const due = state.active_ids.map((gid) => state.grants[gid]).filter((g) => !isLive(g))
-        .sort((a, b) => (instant(a.end_at) - instant(b.end_at)) || a.grant_id.localeCompare(b.grant_id));
+        .sort((a, b) => (grantCutoffMs(a) - grantCutoffMs(b)) || a.grant_id.localeCompare(b.grant_id)); // R6: effective cutoff
       const batch = due.slice(0, L.reconcile_batch);
       for (const g of batch) settle(g);
       return done({ ok: true, settled: batch.map((g) => g.grant_id), remaining: due.length - batch.length, changed: batch.length > 0 }, { cache: false });
@@ -505,7 +596,9 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (action.expected_row_rev !== undefined && action.expected_row_rev !== row.row_rev) return done(refuse("stale_row", "the connection changed since the request was made", { row_rev: row.row_rev }));
       if (action.base_rev !== undefined && action.base_rev !== row.policy_rev) return done(refuse("stale_policy", "the permanent policy changed since the request was made", { policy_rev: row.policy_rev }));
       const m = mergeEdit(row, action.edit, defTier);
-      if (m.error) return done(refuse(m.error, m.error === "untrusted_replace" ? "a full replacement needs a trusted server merge" : "edit must be {kind:\"owned\", fields} or {kind:\"replace\", raw, provenance}"));
+      if (m.error) return done(refuse(m.error, m.error === "untrusted_replace" ? "a full replacement needs a trusted server merge"
+        : m.error === "invalid_field" ? "a value classic would refuse; nothing was changed" : m.error === "not_owned" ? "not a classic-owned field or path"
+        : "edit must be {kind:\"owned\", fields | paths, form?} or {kind:\"replace\", raw, provenance}", m.field ? { field: m.field } : {}));
       if (m.noop) return done({ ok: true, noop: true, permission: false, stored: false, policy_rev: row.policy_rev, row_rev: row.row_rev, ...(active ? { kept_grant: active.grant_id } : {}) });
       const changed = changedFields(row.profile, m.profile);
       const permission = permissionKey(m.profile) !== permissionKey(row.profile); // M8
