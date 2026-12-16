@@ -1304,15 +1304,18 @@ export async function runnerFullApp(env, args, cfg) {
   if (!runner) { await wake(env).catch(() => {}); return { error: "runner asleep: started it, try again in about a minute" }; }
   const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [], tokens: true }, false);
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "full_app", arguments: args } });
+  // admin Phase 1 (gaAA01 review F1/F2, 2026-12-16): every error after the request went to the runner carries
+  // outcome_unknown: true (additive field; the command may have run), and a reply with no result is an error, not "done".
   try {
     const r = await forward(env, runner, body, "2025-06-18", { "x-mcp-full-app": h, "x-mcp-conn": "admin", "x-mcp-tokens": "-", "x-mcp-token-access": "-" });
     const t = await r.text();
     const line = t.trim().startsWith("{") ? t : (t.split("\n").find((l) => l.startsWith("data:")) || "").slice(5);
     const m = JSON.parse(line || "{}");
-    if (m.error) return { error: String(m.error.message || "runner error").slice(0, 300) };
-    const res = m.result || {};
+    if (m.error) return { error: String(m.error.message || "runner error").slice(0, 300), outcome_unknown: true };
+    if (!m.result || typeof m.result !== "object") return { error: "no result from the runner (HTTP " + r.status + ")", outcome_unknown: true };
+    const res = m.result;
     return { isError: !!res.isError, text: (res.content || []).map((c) => c.text || "").join("\n").slice(0, 200000) };
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 200) }; }
+  } catch (e) { return { error: String((e && e.message) || e).slice(0, 200), outcome_unknown: true }; }
 }
 export async function runnerUsage(env, period, tests = false, extra = {}) {
   // usage batch 2: one agent only (conn) and the period before (compare)
