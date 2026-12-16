@@ -17,7 +17,7 @@ import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek,
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { loadExtra, openToken } from "./extra-tokens.js";
 import { appJwtWeb } from "./app-key.js";
-import { evCall, _resetEvMemory, freshDoc } from "./auth-guard.js";
+import { evCall, _resetEvMemory, freshDoc, DOC_FRESH_MS } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
@@ -40,7 +40,6 @@ export function _resetEventsMemory() { appTokens.clear(); queued = new Set(); ru
 const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e || "")).slice(0, 160)); } catch {} };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const destOf = (cfg) => `${cfg.repo}@${cfg.branch}`;
 // what leaves this module towards the page is scrubbed once more (a week file can hold anything; so can an error)
 const clean = (v, max = 300) => scrubEvent(v).slice(0, max);
 
@@ -99,12 +98,21 @@ export function normEventsCfg(d) {
   if (!v.ok) return { ...EMPTY_CFG, rev };
   return { on: src.on === true, ...v.value, rev };
 }
-// -> the settings; `unavailable: true` when they could not be READ (that is not the same as "off": callers must
-// not show or save defaults over settings they could not see).
-export async function loadEventsCfg(env) {
-  try { return normEventsCfg(await env.STATE.get(EVENTS_CFG_KEY, "json")); } catch { return { ...EMPTY_CFG, unavailable: true }; }
+// -> the settings. They live in the queue object (it gives out the revision, which only goes up); KV
+// "events_cfg" is a copy, read only when the object has none yet (first run) and then handed to it - never the
+// other way round for an older copy.
+//   unavailable: true   they could not be READ at all (not the same as "off": callers must not show or save
+//                       defaults over settings they could not see)
+//   copy_only: true     the object did not answer; this is the KV copy, good for showing, not for changing or writing
+export async function loadEventsCfg(env, testNow) {
+  const got = await evCall(env, { op: "cfg_get" }, testNow).catch(() => null);
+  if (got && got.cfg) return normEventsCfg(got.cfg);
+  let kv;
+  try { kv = normEventsCfg(await env.STATE.get(EVENTS_CFG_KEY, "json")); } catch { return { ...EMPTY_CFG, unavailable: true }; }
+  if (!got) return { ...kv, copy_only: true };
+  const seeded = await evCall(env, { op: "cfg", cfg: { on: kv.on, repo: kv.repo, branch: kv.branch, identity: kv.identity, rev: kv.rev } }, testNow).catch(() => null);
+  return seeded && seeded.cfg ? normEventsCfg(seeded.cfg) : { ...kv, copy_only: true };
 }
-const mirror = (env, cfg, testNow) => evCall(env, { op: "cfg", on: cfg.on, dest: destOf(cfg), rev: cfg.rev }, testNow);
 
 // ---------------------------------------------------------------- identity
 
@@ -112,15 +120,23 @@ const mirror = (env, cfg, testNow) => evCall(env, { op: "cfg", on: cfg.on, dest:
 //   PAT -> { token, scope }            App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
 // null when there is none of that name. The limits are checked in resolveIdentity at every use.
 // The token page as it is NOW. A change there (a token removed, an approval taken back, a repository list made
-// smaller) must count at once, and KV can lag behind for up to a minute. Every save of the token page also goes to
-// the lock object (auth-guard.js DOC_KEYS), so its copy is asked first; KV is used when the object says nothing
-// changed lately. When the object cannot be asked, nobody can tell whether KV is current: this throws, and the
-// caller uses no token ("could not be checked"). One call to the object; the sign-in lock is NOT taken.
+// smaller) must count at once, and KV can lag behind for up to a minute. Every save of the token page is recorded
+// in the lock object FIRST, with its version number (auth-guard.js DOC_VERSIONED), and is only reported as saved
+// when that worked. So: the object is asked for the newest version it knows, KV is read, and the NEWER of the two
+// is used (KV can only be newer when something wrote it without the object). When the object holds no text (page
+// too big to keep there) KV is used only if it shows at least that version. When the object cannot be asked, or
+// KV is behind and the object has no text, nobody can tell what is current: this throws, and the caller uses no
+// token ("could not be checked"). One call to the object; the sign-in lock is NOT taken.
 export async function tokenPageNow(env) {
   const d = await freshDoc(env, "extra_tokens");
-  if (!d) throw new Error("token page: the newest copy could not be checked");
-  if (d.has) { const doc = d.gone ? null : JSON.parse(d.text); return loadExtra({ STATE: { get: async () => doc } }); }
-  return loadExtra(env);
+  if (!d) throw new Error("token page: the newest version could not be checked");
+  const kv = await loadExtra(env);
+  if (d.local || !d.known) return kv;
+  if (d.gone) return d.age < DOC_FRESH_MS || kv.version === 0 ? loadExtra({ STATE: { get: async () => null } }) : kv;
+  if (kv.version > d.ver) return kv;
+  if (typeof d.text === "string") return loadExtra({ STATE: { get: async () => JSON.parse(d.text) } });
+  if (kv.version === d.ver) return kv;
+  throw new Error("token page: the newest version is not readable yet");
 }
 // What decides whether a token may be used, as one short value: a change of any of it is a new revision. The
 // page's own version number is left out on purpose - it also counts saves that have nothing to do with this token.
@@ -217,39 +233,61 @@ export async function eventsFlush(env, opts = {}) {
   const done = [];
   const out = { ok: false, wrote: [], left: null, errors: [], stopped: false, more: false };
   try {
-    const cfg = opts.cfg || (await loadEventsCfg(env));
-    if (cfg.unavailable) return { error: "event files: the settings could not be read just now; nothing was written", status: 503 };
-    if (!cfg.repo) return { error: "event files: no repository is set", status: 400 };
-    const ask = { op: "claim", dest: destOf(cfg), rev: cfg.rev, by, max_weeks: DRAIN_MAX_WEEKS, ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
+    // The job is made for the settings the QUEUE holds (they come back with the claim); a caller's own copy of
+    // the settings is never used and never handed to the queue here. opts.rev = the revision the owner saw.
+    const ask = { op: "claim", by, max_weeks: DRAIN_MAX_WEEKS, ...(Number.isSafeInteger(opts.rev) ? { rev: opts.rev } : {}), ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
     let c = await evCall(env, ask, t);
-    if (c && c.stale) { await mirror(env, cfg, t); c = await evCall(env, ask, t); } // the queue had older settings: tell it, ask again
-    if (!c || c.error || c.stale) return { error: "event files: the queue could not be reached just now; nothing was written", status: 503 };
+    if (c && c.nocfg) { // the queue has never been told any settings (first run): it takes them from KV, once
+      const first = await loadEventsCfg(env, t);
+      if (first.unavailable || first.copy_only) return { error: "event files: the settings could not be read just now; nothing was written", status: 503 };
+      c = await evCall(env, ask, t);
+    }
+    if (!c || c.error || c.nocfg) return { error: "event files: the queue could not be reached just now; nothing was written", status: 503 };
+    if (c.stale) return { error: "The saved settings changed since this page loaded them. Nothing was written; reload and check where the events go.", status: 400, rev: c.rev };
+    if (c.norepo) return { error: "event files: no repository is set", status: 400 };
+    if (c.off) return { skipped: "off" };
     if (c.wait) return { skipped: "wait" };
     if (c.empty) return { ok: true, wrote: [], left: 0, errors: [], stopped: false, more: false };
     if (c.busy) {
       if (by === "cron") return { skipped: "busy" };
-      // a write is already running: join it (no second writer, no error) and report what it did
+      // a write is already running: join THAT job (no second writer, no error) and report what that job did -
+      // never the result of another one
       const until = Date.now() + (Number.isFinite(opts.joinMs) ? opts.joinMs : JOIN_WAIT_MS);
       let info = null;
-      do { await sleep(Number.isFinite(opts.pollMs) ? opts.pollMs : 500); info = await evCall(env, { op: "info" }, t); } while (info && info.busy && Date.now() < until);
-      if (!info) return { error: "event files: the queue could not be reached just now", status: 503 };
-      if (info.busy) return { ok: true, joined: true, running: true, wrote: [], left: info.count, errors: [], stopped: false, more: info.count > 0 };
-      const l = lastResult(info.last) || { ok: false, wrote: [], error: null };
-      return { ok: l.ok === true, joined: true, wrote: l.wrote, left: info.count, errors: l.error ? [{ path: null, status: 0, error: l.error }] : [], stopped: !l.ok, more: info.count > 0 };
+      do { await sleep(Number.isFinite(opts.pollMs) ? opts.pollMs : 500); info = await evCall(env, { op: "info", job: c.job }, t); } while (info && info.job && info.job.state === "running" && Date.now() < until);
+      if (!info || !info.job) return { error: "event files: the queue could not be reached just now", status: 503 };
+      if (info.job.state === "running") return { ok: true, joined: true, running: true, job: c.job, wrote: [], left: info.count, errors: [], stopped: false, more: info.count > 0 };
+      if (info.job.state !== "done") return { ok: false, joined: true, job: c.job, wrote: [], left: info.count, stopped: true, more: info.count > 0,
+        errors: [{ path: null, status: 0, error: "event files: the write that was running did not finish; the events it had not confirmed are still waiting - try again" }] };
+      const l = lastResult(info.job.result);
+      return { ok: l.ok === true, joined: true, job: c.job, wrote: l.wrote, left: info.count, errors: l.error ? [{ path: null, status: 0, error: l.error }] : [], stopped: !l.ok, more: info.count > 0 };
     }
     claim = c.claim;
+    out.job = c.job;
     out.left = c.total;
+    const cfg = normEventsCfg(c.cfg);
+    // Asked right before every write: is this still the job that may write (same job, settings not changed since,
+    // lease not run out, only its own events)? Also for the main token. null = yes.
+    const jobGuard = (ids) => async () => {
+      const ok = await evCall(env, { op: "check", claim, ids }, t).catch(() => null);
+      if (ok && ok.ok) return null;
+      out.superseded = !!(ok && ok.why === "superseded");
+      return { status: 409, error: ok && ok.why === "superseded" ? "event files: the settings were changed while this write ran; writing stopped, the events stay waiting for the saved settings"
+        : ok && ok.why === "expired" ? "event files: this write took too long and was given up; writing stopped, the events stay waiting"
+        : "event files: this write could not be confirmed with the queue; writing stopped, the events stay waiting" };
+    };
     const h = helpersFor(env, "write");
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, h);
     if (id.error) { const e = identityError(id); out.errors.push({ path: null, status: e.status, error: e.error }); out.stopped = true; out.identity = e; }
     else {
-      const guard = writeGuard(h, cfg, id);
-      if (guard) deps.guard = guard;
+      const tokenGuard = writeGuard(h, cfg, id);
       const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
       for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
       for (const path of [...weeks.keys()].sort()) {
         if (deps.calls >= DRAIN_SOFT_CALLS || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
         const items = weeks.get(path);
+        const jg = jobGuard(items.map((e) => e.id));
+        deps.guard = async () => (await jg()) || (tokenGuard ? tokenGuard() : null);
         const r = await flushOutbox(cfg, id, { seq: 0, items, dropped: 0 }, deps);
         const left = new Set(r.outbox.items.map((e) => e.id));
         const ids = items.filter((e) => !left.has(e.id)).map((e) => e.id);
@@ -257,7 +295,11 @@ export async function eventsFlush(env, opts = {}) {
         for (const e of r.errors) out.errors.push({ path: e.path, status: e.status, error: clean(e.error) });
         if (ids.length) {
           const pr = await evCall(env, { op: "progress", claim, ids }, t); // checkpoint: these are in their file
-          if (!pr || pr.stale) { out.stopped = true; out.superseded = !!(pr && pr.revoked); break; }
+          if (!pr || pr.stale) { // written, but not taken out of the queue: the lines are in the file, a later job finds them there (by id) and does not write them twice
+            out.stopped = true; out.superseded = !!(pr && pr.revoked);
+            out.errors.push({ path, status: 409, error: pr && pr.why === "expired" ? "event files: this write took too long and was given up; the events stay waiting" : pr && pr.revoked ? "event files: the settings were changed while this write ran; the events stay waiting for the saved settings" : "event files: the queue could not confirm this write; the events stay waiting" });
+            break;
+          }
           done.push(...ids);
           out.left = pr.left;
         }
@@ -271,6 +313,7 @@ export async function eventsFlush(env, opts = {}) {
     const fin = await evCall(env, { op: "done", claim, ids: [], result: { ok: out.ok, wrote: out.wrote, error: out.errors[0] ? out.errors[0].error : null } }, t).catch(() => null);
     if (fin && Number.isFinite(fin.left)) out.left = fin.left;
     if (fin && fin.revoked) { out.ok = false; out.superseded = true; }
+    if (!fin || fin.stale) out.ok = false; // not confirmed by the queue: not reported as done
   }
   out.calls = deps.calls;
   return out;
@@ -284,11 +327,9 @@ export async function eventsTick(env, opts = {}) {
     const t = opts.testNow;
     let d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS }, t);
     if (!d) return "unavailable";
-    let cfg = null;
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once
-      cfg = await loadEventsCfg(env);
-      if (cfg.unavailable) return "unavailable";
-      await mirror(env, cfg, t);
+      const cfg = await loadEventsCfg(env, t);
+      if (cfg.unavailable || cfg.copy_only) return "unavailable";
       d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS }, t);
       if (!d) return "unavailable";
     }
@@ -296,10 +337,7 @@ export async function eventsTick(env, opts = {}) {
     if (!d.due) return "wait";
     if (!d.count) return "empty";
     if (d.busy) return "busy";
-    cfg = cfg || (await loadEventsCfg(env));
-    if (cfg.unavailable) return "unavailable";
-    if (!cfg.on || !cfg.repo) { await mirror(env, cfg, t); return "off"; }
-    const r = await eventsFlush(env, { ...opts, cfg, by: "cron" });
+    const r = await eventsFlush(env, { ...opts, by: "cron" }); // the settings come from the queue: no KV read
     if (r.skipped) return r.skipped;
     return r.ok ? "flushed" : "error";
   } catch (e) { warn("cron flush failed", e); return "error"; }
@@ -348,6 +386,7 @@ export async function eventsGet(env, url, opts = {}) {
     last: info ? lastResult(info.last) : null,
     identities: ["main", ...(extra ? extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string") : [])],
     weeks: [], limits: { week_file_bytes: WEEK_FILE_MAX, waiting_max: 500 } };
+  if (cfg.copy_only) body.cfg_unconfirmed = true; // the queue did not answer: this is the stored copy; saving and writing are refused until it does
   if (!info) body.outbox_error = "The number of waiting events is not known just now (the queue did not answer).";
   if (!extra) body.identities_error = "The token page could not be read just now.";
   if (cfg.repo) {
@@ -371,19 +410,17 @@ export async function eventsPost(env, b, opts = {}) {
     if (typeof body.on !== "boolean") return { status: 400, body: { error: "on is required: true or false" } };
     if (!has(body, "repo") || typeof body.repo !== "string") return { status: 400, body: { error: 'repo is required: "owner/name" ("" only with on: false)' } };
   }
-  const old = await loadEventsCfg(env);
-  if (old.unavailable) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
-
   if (body.action === "flush") {
-    if (has(body, "rev") && body.rev !== old.rev) return { status: 400, body: { error: "The saved settings changed since this page loaded them. Nothing was written; reload and check where the events go.", rev: old.rev } };
     if (opts.s) await offer(env, opts.s, { tries: [0] });
-    const r = await eventsFlush(env, { ...opts, cfg: old, by: "page" });
-    if (r.error) return { status: r.status || 502, body: { error: clean(r.error) } };
-    const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
+    const r = await eventsFlush(env, { ...opts, by: "page", ...(has(body, "rev") ? { rev: body.rev } : {}) });
+    if (r.error) return { status: r.status || 502, body: { error: clean(r.error), ...(Number.isSafeInteger(r.rev) ? { rev: r.rev } : {}) } };
+    const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(Number.isFinite(r.job) ? { job: r.job } : {}), ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
     if (!r.ok) return { status: r.identity && r.identity.status === 403 ? 403 : 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the write did not finish", ...answer, errors: r.errors, stopped: r.stopped, ...(r.superseded ? { superseded: true } : {}) } };
     return { status: 200, body: { ok: true, ...answer } };
   }
 
+  const old = await loadEventsCfg(env);
+  if (old.unavailable || old.copy_only) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
   let cfg;
   if (!body.repo.trim()) {
     if (body.on) return { status: 400, body: { error: "repo is required (owner/name) to turn the event files on" } };
@@ -400,12 +437,16 @@ export async function eventsPost(env, b, opts = {}) {
     if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: 'identity: choose "main" or a name from the token page' } };
   }
   const same = old.on === cfg.on && old.repo === cfg.repo && old.branch === cfg.branch && old.identity === cfg.identity;
-  if (same) { await mirror(env, old).catch(() => null); return { status: 200, body: { ok: true, unchanged: true, cfg: { ...cfg, rev: old.rev } } }; } // nothing to store: no KV write, no log line
-  cfg.rev = old.rev + 1;
-  await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg));
-  // tell the queue: a job still writing to the old place can no longer take events out of the queue
-  const m = await mirror(env, cfg).catch(() => null);
+  if (same) return { status: 200, body: { ok: true, unchanged: true, cfg: { ...cfg, rev: old.rev } } }; // nothing to store: no KV write, no log line
+  // The queue object takes the change first and gives it its revision (one higher than before). Only then is it
+  // saved: a job made for the settings before can no longer write or take events out of the queue. If the object
+  // does not take it, nothing is changed anywhere.
+  const m = await evCall(env, { op: "cfg_set", cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity }, base: old.rev }).catch(() => null);
+  if (!m || !m.ok || !m.cfg) return { status: 503, body: { error: m && m.conflict ? "The settings of the event files were changed by another save just now. Nothing was changed; reload and try again." : "The settings of the event files could not be saved just now. Nothing was changed; try again.", unavailable: true } };
+  cfg.rev = m.cfg.rev;
+  let copied = true;
+  try { await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg)); } catch (e) { copied = false; warn("settings copy to KV failed (the queue has them)", e); }
   const moved = old.repo && cfg.repo && (old.repo !== cfg.repo || old.branch !== cfg.branch);
-  return { status: 200, body: { ok: true, cfg, ...(m && m.revoked ? { note: "A write to the old place was still running. What it wrote stays there; the waiting events go to the new place." } : {}) },
+  return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && m.revoked ? { note: "A write to the old place was still running. What it wrote stays there; the waiting events go to the new place." } : {}) },
     log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}${moved ? ` (was ${old.repo}, branch ${old.branch}; waiting events go to the new place)` : ""}` };
 }

@@ -388,11 +388,17 @@ export function validateEventsSettings(input) {
 //   "add"      { events: [{ id, at, text }] }  an event is taken once (by id; `seen` remembers the last 600 ids, so
 //              sending the same events again - a retry, an older copy of the admin log - adds nothing). Text is
 //              scrubbed and cut. Only id, at and text are kept (nothing else from the caller is stored).
-//   "cfg"      { on, dest, rev }               where the files go now. A job that is writing somewhere else is
-//              marked: nothing it writes from then on is taken out of the queue.
+//   "cfg_set"  { cfg, base }                   a save of the settings { on, repo, branch, identity }: the revision
+//              goes up by one HERE (base = the revision the save started from; another one is refused). A job made
+//              for an older revision is marked: it may not write any more and takes nothing out of the queue.
+//   "cfg"      { cfg }                         settings read from KV, taken only when their rev is HIGHER than the
+//              one here (first run). A lower or equal one changes nothing: old settings never come back.
+//   "cfg_get"  {}                              the settings
+//   "check"    { claim, ids? }                 before every write: same job, not superseded, same settings
+//              revision, lease not run out, only events of its own batch. progress / done check the same.
 //   "due"      { gap }                         for the cron: one call, no KV read
-//   "claim"    { dest, rev, by, lease, gap?, max_weeks?, new_id }   hand the oldest events to ONE writer, for this
-//              destination and settings revision only. While a claim is alive nobody else gets one ({ busy }).
+//   "claim"    { rev?, by, lease, gap?, max_weeks?, new_id }   hand the oldest events to ONE writer, for the
+//              settings kept here (the answer carries them; rev, when given, must be their revision). While a claim is alive nobody else gets one ({ busy }).
 //   "progress" { claim, ids, lease }           these events are in their file: take them out, keep the claim
 //   "done"     { claim, ids, result }          the writer is finished (result: { ok, wrote, error })
 //   "info"     { ids? }                        numbers for the page; `unknown` = how many of `ids` were never seen
@@ -401,6 +407,14 @@ export const EV_TEXT_BUDGET = 600000; // characters of event text kept in the qu
 export const EV_LEASE_MS = 120000;
 export const EV_LEASE_MAX_MS = 300000;
 
+export const EV_JOBS_MAX = 8; // results of the last jobs kept (for the page and for callers that joined one)
+// The settings as the queue keeps them: all five fields, each of its own form, or null.
+function evCfg(v) {
+  if (!v || typeof v !== "object" || typeof v.repo !== "string" || typeof v.branch !== "string" || typeof v.identity !== "string") return null;
+  if (!Number.isSafeInteger(v.rev) || v.rev < 0) return null;
+  if (v.repo.length > 200 || v.branch.length > 300 || v.identity.length > 100) return null;
+  return { on: v.on === true, repo: v.repo, branch: v.branch, identity: v.identity, rev: v.rev };
+}
 export function evInit(state) {
   const s = state && typeof state === "object" && !Array.isArray(state) ? state : {};
   const o = normOutbox({ seq: s.seq, items: Array.isArray(s.items) ? s.items.filter((e) => e && isId(e.id)) : [], dropped: s.dropped });
@@ -408,10 +422,13 @@ export function evInit(state) {
   return {
     v: 1, seq: o.seq, dropped: o.dropped, items: o.items,
     seen: Array.isArray(s.seen) ? s.seen.filter(isId).slice(-EV_SEEN_MAX) : [],
-    claim: c ? { id: c.id, dest: String(c.dest || ""), rev: Number(c.rev) || 0, by: String(c.by || ""), at: Number(c.at) || 0, until: Number(c.until) || 0, ...(c.revoked ? { revoked: true } : {}) } : null,
+    claim: c ? { id: c.id, job: Number(c.job) || 0, dest: String(c.dest || ""), rev: Number(c.rev) || 0, by: String(c.by || ""), at: Number(c.at) || 0, until: Number(c.until) || 0,
+      ids: Array.isArray(c.ids) ? c.ids.filter(isId) : [], ...(c.revoked ? { revoked: true } : {}) } : null,
+    jobseq: Number.isSafeInteger(s.jobseq) && s.jobseq > 0 ? s.jobseq : 0,
+    jobs: Array.isArray(s.jobs) ? s.jobs.filter((x) => x && typeof x === "object" && Number.isFinite(x.job)).slice(-EV_JOBS_MAX) : [],
     last: s.last && typeof s.last === "object" ? s.last : null,
     start: { cron: Number(s.start && s.start.cron) || 0 },
-    cfg: s.cfg && typeof s.cfg === "object" && typeof s.cfg.dest === "string" ? { on: s.cfg.on === true, dest: s.cfg.dest, rev: Number(s.cfg.rev) || 0 } : null,
+    cfg: evCfg(s.cfg),
   };
 }
 const evNumbers = (st) => ({ count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
@@ -451,28 +468,71 @@ export function evApply(state, op) {
     return keep({ ok: true, added, ...evNumbers(st) });
   }
 
+  // The settings live HERE ({ on, repo, branch, identity, rev }); KV "events_cfg" is a copy for reading back when
+  // this object has none. rev only ever goes up: a caller with an older copy cannot bring old settings back.
+  const destOf = (c) => `${c.repo}@${c.branch}`;
+  const supersede = () => { if (st.claim && st.cfg && st.claim.rev !== st.cfg.rev) st.claim.revoked = true; };
+  // "cfg" { cfg }: take settings read from KV, only when they are NEWER than what is here (first run, lost storage)
   if (o.op === "cfg") {
-    if (typeof o.dest !== "string") return keep({ error: "bad cfg" }, false);
-    const cfg = { on: o.on === true, dest: o.dest, rev: Number(o.rev) || 0 };
-    const same = st.cfg && st.cfg.on === cfg.on && st.cfg.dest === cfg.dest && st.cfg.rev === cfg.rev;
-    if (same) return keep({ ok: true }, false);
-    st.cfg = cfg;
-    if (st.claim && st.claim.dest !== cfg.dest) st.claim.revoked = true;
-    return keep({ ok: true, revoked: !!(st.claim && st.claim.revoked) });
+    const c = evCfg(o.cfg);
+    if (!c) return keep({ error: "bad cfg", cfg: st.cfg }, false);
+    if (st.cfg && c.rev <= st.cfg.rev) return keep({ ok: false, stale: true, cfg: st.cfg }, false);
+    st.cfg = c;
+    supersede();
+    return keep({ ok: true, cfg: st.cfg });
   }
+  // "cfg_set" { cfg, base }: a save from the page. base = the revision the save started from; another one -> refused.
+  if (o.op === "cfg_set") {
+    const c = evCfg({ ...(o.cfg && typeof o.cfg === "object" ? o.cfg : {}), rev: 0 });
+    if (!c) return keep({ error: "bad cfg", cfg: st.cfg }, false);
+    const base = Number.isSafeInteger(o.base) && o.base >= 0 ? o.base : 0;
+    if (st.cfg && st.cfg.rev !== base) return keep({ ok: false, conflict: true, cfg: st.cfg }, false);
+    st.cfg = { ...c, rev: (st.cfg ? st.cfg.rev : base) + 1 };
+    const running = !!alive && !alive.revoked;
+    supersede();
+    return keep({ ok: true, cfg: st.cfg, revoked: running });
+  }
+  if (o.op === "cfg_get") return keep({ cfg: st.cfg }, false);
 
   if (o.op === "due") {
     const gap = Number(o.gap) || 0;
-    return keep({ known: !!st.cfg, on: !!(st.cfg && st.cfg.on), dest: st.cfg ? st.cfg.dest : "", rev: st.cfg ? st.cfg.rev : 0,
+    return keep({ known: !!st.cfg, on: !!(st.cfg && st.cfg.on && st.cfg.repo), rev: st.cfg ? st.cfg.rev : 0,
       count: st.items.length, due: now - st.start.cron >= gap || now < st.start.cron, busy: !!alive }, false);
   }
 
+  // One finished (or given up) job, kept for the page and for callers that joined it.
+  const jobDone = (c, r) => {
+    const rec = { job: c.job, at: new Date(now).toISOString(), ms: now, by: c.by, dest: c.dest, rev: c.rev, ok: r.ok === true,
+      wrote: (Array.isArray(r.wrote) ? r.wrote : []).filter((x) => typeof x === "string").slice(0, 60), left: st.items.length,
+      error: r.error ? cutText(scrubEvent(r.error), 300) : null, ...(r.superseded ? { superseded: true } : {}), ...(r.expired ? { expired: true } : {}) };
+    st.jobs = [...st.jobs, rec].slice(-EV_JOBS_MAX);
+    st.last = rec;
+  };
+  // Is this claim still the one that may write and take events out? -> null (yes) or the reason it may not.
+  //   the same job id · not marked superseded · the settings revision it was made for · its lease not run out ·
+  //   only events of its own batch
+  const refuse = (c, ids) => {
+    if (!c) return "gone";
+    if (c.revoked || !st.cfg || st.cfg.rev !== c.rev) return "superseded";
+    if (!(now < c.until)) return "expired";
+    if (ids) { const mine = new Set(c.ids); for (const id of ids) if (!mine.has(id)) return "batch"; }
+    return null;
+  };
+
   if (o.op === "claim") {
-    if (!st.cfg || st.cfg.dest !== o.dest || st.cfg.rev !== (Number(o.rev) || 0)) return keep({ stale: true, rev: st.cfg ? st.cfg.rev : null }, false);
-    if (alive) return keep({ busy: true, by: alive.by, at: alive.at }, false);
+    if (!st.cfg) return keep({ nocfg: true }, false);
+    if (o.rev !== undefined && o.rev !== null && Number(o.rev) !== st.cfg.rev) return keep({ stale: true, rev: st.cfg.rev }, false);
+    if (!st.cfg.repo) return keep({ norepo: true }, false);
+    if (o.by === "cron" && !st.cfg.on) return keep({ off: true }, false);
+    if (alive) return keep({ busy: true, by: alive.by, at: alive.at, job: alive.job }, false);
     if (o.by === "cron" && Number(o.gap) > 0 && now - st.start.cron < Number(o.gap) && now >= st.start.cron) return keep({ wait: true }, false);
-    if (!st.items.length) return keep({ empty: true }, false);
-    if (!isId(o.new_id)) return keep({ error: "bad claim id" }, false);
+    let changed = false;
+    if (st.claim) { // a job whose lease ran out without a word: it is over, and it is recorded as not finished
+      jobDone(st.claim, { ok: false, expired: true, error: "the write did not finish in time; the events it had not confirmed are still waiting" });
+      st.claim = null; changed = true;
+    }
+    if (!st.items.length) return keep({ empty: true }, changed);
+    if (!isId(o.new_id)) return keep({ error: "bad claim id" }, changed);
     const weeks = new Set();
     const max = Number.isInteger(o.max_weeks) && o.max_weeks > 0 ? o.max_weeks : 4;
     const items = [];
@@ -483,36 +543,49 @@ export function evApply(state, op) {
       weeks.add(w.key);
       items.push(e);
     }
-    st.claim = { id: o.new_id, dest: st.cfg.dest, rev: st.cfg.rev, by: String(o.by || "page"), at: now, until: now + leaseOf(o.lease) };
+    st.jobseq += 1;
+    st.claim = { id: o.new_id, job: st.jobseq, dest: destOf(st.cfg), rev: st.cfg.rev, by: o.by === "cron" ? "cron" : "page", at: now, until: now + leaseOf(o.lease), ids: items.map((e) => e.id) };
     if (o.by === "cron") st.start.cron = now;
-    return keep({ claim: st.claim.id, items, total: st.items.length });
+    return keep({ claim: st.claim.id, job: st.claim.job, items, total: st.items.length, cfg: st.cfg });
+  }
+
+  // "check" { claim, ids? }: asked right before every write to GitHub
+  if (o.op === "check") {
+    const why = refuse(st.claim && st.claim.id === o.claim ? st.claim : null, [...idList(o.ids)]);
+    return keep(why ? { stale: true, why } : { ok: true }, false);
   }
 
   if (o.op === "progress" || o.op === "done") {
     const mine = st.claim && st.claim.id === o.claim ? st.claim : null;
-    if (!mine) return keep({ stale: true }, false);
+    if (!mine) return keep({ stale: true, why: "gone" }, false);
     const gone = idList(o.ids);
-    const revoked = !!mine.revoked;
-    if (!revoked && gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
+    const why = refuse(mine, [...gone]);
     if (o.op === "progress") {
-      if (revoked) return keep({ stale: true, revoked: true }, false);
+      if (why) return keep({ stale: true, why, ...(why === "superseded" ? { revoked: true } : {}) }, false);
+      if (gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
       mine.until = now + leaseOf(o.lease);
       return keep({ ok: true, left: st.items.length });
     }
+    if (!why && gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
     const r = o.result && typeof o.result === "object" ? o.result : {};
-    st.last = { at: new Date(now).toISOString(), ms: now, by: mine.by, dest: mine.dest, ok: r.ok === true && !revoked,
-      wrote: (Array.isArray(r.wrote) ? r.wrote : []).filter((x) => typeof x === "string").slice(0, 60), left: st.items.length,
-      error: r.error ? cutText(scrubEvent(r.error), 300) : revoked ? "the destination was changed while this write ran; what it wrote stays where it was written, and the events are kept for the new destination" : null,
-      ...(revoked ? { superseded: true } : {}) };
+    const text = why === "superseded" ? "the settings were changed while this write ran; what it wrote stays where it was written, and the events are kept for the saved settings"
+      : why === "expired" ? "the write took too long and was given up; the events it had not confirmed are still waiting" : why ? "the write was not confirmed; the events are still waiting" : null;
+    jobDone(mine, { ok: r.ok === true && !why, wrote: r.wrote, error: r.error || text, superseded: why === "superseded", expired: why === "expired" });
     st.claim = null;
-    return keep({ ok: true, left: st.items.length, ...(revoked ? { revoked: true } : {}) });
+    return keep({ ok: true, left: st.items.length, ...(why ? { stale: true, why } : {}), ...(why === "superseded" ? { revoked: true } : {}) });
   }
 
   if (o.op === "info") {
     const known = new Set(st.seen);
     let unknown = 0;
     for (const id of idList(o.ids)) if (!known.has(id)) unknown += 1;
-    return keep({ ...evNumbers(st), unknown, last: st.last, busy: !!alive, cfg: st.cfg }, false);
+    const out = { ...evNumbers(st), unknown, last: st.last, busy: !!alive, cfg: st.cfg };
+    if (o.job !== undefined) { // one job, for a caller that joined it
+      const j = Number(o.job);
+      const rec = st.jobs.find((x) => x.job === j) || null;
+      out.job = rec ? { state: "done", result: rec } : st.claim && st.claim.job === j ? { state: alive ? "running" : "expired" } : { state: "unknown" };
+    }
+    return keep(out, false);
   }
   return keep({ error: "bad op" }, false);
 }

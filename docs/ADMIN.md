@@ -678,6 +678,16 @@ The card **Keep the events for good** sits under the event list on the Overview 
   page also goes to the lock object, so a slow KV copy cannot be used by mistake). Removed, limited to other
   repositories, approval taken back, App key replaced: the write stops before it writes, the events stay waiting.
   If the newest copy cannot be asked, no token of the token page is used (the main token still is).
+- **Where the settings live.** The queue object holds the settings and gives every change a revision that only
+  goes up; KV `events_cfg` is a copy (read once, when the object has none yet). A save is done when the object took
+  it (otherwise 503 and nothing changed). A job is made for one revision: before every write and before events are
+  taken out of the queue the object checks that it is still the same job, the settings were not changed since (also
+  off / another token), its time has not run out and the events are its own. A second "Write now" joins the running
+  job and gets that job's result (`job` in the answer). If the object cannot be asked, the page shows the stored
+  copy (`cfg_unconfirmed`) and saving / writing answer 503.
+- **Token page saves** are recorded in the lock object first, with the page's version number, and fail (nothing
+  written) when that does not work; an older version arriving late is refused. For the event files the newer of the
+  object's record and KV is used; when it cannot be told which is current, no token of the token page is used.
 - The line that is written is cleaned of secrets once more at the moment of writing, so events queued by an older
   version are written with the current rules. Files already in the repository are never rewritten.
 - "settings applied (…)" names who applied them with one of a few fixed labels (`admin page`, `deploy`,

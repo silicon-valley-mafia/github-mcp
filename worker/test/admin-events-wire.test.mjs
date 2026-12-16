@@ -168,8 +168,8 @@ test("queue: an event is taken once by its id, scrubbed, built from id / at / te
   assert.equal(again.out.added, 0); assert.equal(again.changed, false, "the same id again: nothing stored");
   for (const bad of [null, 1, { id: "short" }, { id: "ok-id-123", at: "not a time" }, { at: "2026-12-16T10:00:00Z", text: "no id" }, { id: "bad id !!", at: "2026-12-16T10:00:00Z" }]) assert.equal(step({ op: "add", events: [bad] }).out.added, 0, JSON.stringify(bad));
   // taken out by a flush, offered again later (an older copy of the admin log): still not added
-  step({ op: "cfg", on: true, dest: "a/b@main", rev: 1 });
-  const c = step({ op: "claim", dest: "a/b@main", rev: 1, by: "page" });
+  step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
+  const c = step({ op: "claim", rev: 1, by: "page" });
   step({ op: "done", claim: c.out.claim, ids: ["abcdef-1"], result: { ok: true } });
   assert.equal(st.items.length, 0);
   assert.equal(step({ op: "add", events: [{ id: "abcdef-1", at: "2026-12-16T10:00:00Z", text: "x" }] }).out.added, 0, "remembered after it left the queue");
@@ -262,8 +262,13 @@ test("settings: default is off; a broken stored value reads as off; a READ ERROR
   for (const bad of [null, 1, "x", [], { on: true }, { on: true, repo: "not a repo" }, { on: true, repo: "a/b", branch: "../x" }]) assert.equal(normEventsCfg(bad).on, false, JSON.stringify(bad));
   assert.deepEqual(normEventsCfg({ on: true, repo: "a/b", rev: 3 }), { on: true, repo: "a/b", branch: "main", identity: "main", rev: 3 });
   assert.equal(normEventsCfg({ on: "yes", repo: "a/b" }).on, false, "on must be exactly true");
+  // once the queue knows the settings, KV is not asked again (the queue is where they live)
   env.STATE.fail = () => true;
-  const c = await loadEventsCfg(env);
+  assert.equal((await loadEventsCfg(env)).unavailable, undefined);
+  // a queue that has none + KV that cannot be read: unavailable, never "off"
+  const env2 = { STATE: kv() };
+  env2.STATE.fail = () => true;
+  const c = await loadEventsCfg(env2);
   assert.equal(c.unavailable, true);
 });
 
@@ -271,17 +276,31 @@ test("S12: settings that cannot be read -> 503 for GET, save and flush; the stor
   const { env, cookie } = await setup();
   assert.equal((await save(env, cookie)).s, 200);
   const stored = env.STATE.m.get(EVENTS_CFG_KEY);
+  // KV alone unreadable: the settings live in the queue, everything still works from there
   env.STATE.fail = (k, op) => k === EVENTS_CFG_KEY && op === "get";
+  const ok = await raw(env, "/admin/api/events", { method: "GET", cookie });
+  assert.equal(ok.s, 200); assert.equal(ok.d.cfg.repo, REPO);
+  // the queue does not answer AND KV cannot be read: nothing is known
+  env.AUTH_GUARD.down = true;
   const g = await raw(env, "/admin/api/events", { method: "GET", cookie });
   assert.equal(g.s, 503); assert.equal(g.d.unavailable, true); assert.equal("cfg" in g.d, false, "no default settings are shown");
   for (const body of [{ action: "config", on: false, repo: "" }, { action: "config", on: true, repo: "other/repo" }, { action: "flush", rev: 1 }]) {
     const r = await raw(env, "/admin/api/events", { body, cookie });
     assert.equal(r.s, 503, JSON.stringify(body));
   }
-  assert.equal(env.STATE.m.get(EVENTS_CFG_KEY), stored, "the good settings are still there");
-  assert.equal(await eventsTick(env), "unavailable", "cron: settings unreadable -> it writes nowhere");
-  assert.ok(queue(env).items.length > 0 && queue(env).claim === null, "nothing claimed, nothing lost");
+  assert.equal(await eventsTick(env), "unavailable", "cron: it writes nowhere");
+  // the queue does not answer, KV can be read: the copy is shown (marked), but nothing can be changed or written
   env.STATE.fail = () => false;
+  const copy = await raw(env, "/admin/api/events", { method: "GET", cookie });
+  assert.equal(copy.s, 200); assert.equal(copy.d.cfg.repo, REPO); assert.equal(copy.d.cfg_unconfirmed, true); assert.equal(copy.d.outbox, null);
+  for (const body of [{ action: "config", on: false, repo: "" }, { action: "config", on: true, repo: "other/repo" }, { action: "flush", rev: 1 }]) {
+    const r = await raw(env, "/admin/api/events", { body, cookie });
+    assert.equal(r.s, 503, JSON.stringify(body));
+  }
+  assert.equal(env.STATE.m.get(EVENTS_CFG_KEY), stored, "the good settings are still there");
+  env.AUTH_GUARD.down = false;
+  assert.ok(queue(env).items.length > 0 && queue(env).claim === null, "nothing claimed, nothing lost");
+  assert.equal(queue(env).cfg.repo, REPO); assert.equal(queue(env).cfg.rev, 1);
 });
 
 test("contract: /admin/api/events needs a session (401), POST needs x-admin + JSON (400), page off -> 404", async () => {
@@ -381,7 +400,7 @@ test("flush: writes the waiting events to the week file (lines carry the id), ta
   env.STATE.puts.length = 0;
   const r = await flush(env, cookie);
   assert.equal(r.s, 200, r.text);
-  assert.deepEqual(Object.keys(r.d).sort(), ["left", "more", "ok", "wrote"]);
+  assert.deepEqual(Object.keys(r.d).sort(), ["job", "left", "more", "ok", "wrote"]);
   assert.equal(r.d.left, 0);
   assert.equal(r.d.wrote.length, 1);
   assert.deepEqual(env.STATE.puts, [], "S7: a flush writes nothing to KV");
@@ -592,51 +611,57 @@ test("B1: a token removed from the token page -> refused, events kept; the name 
 
 // ---------------------------------------------------------------- 5. one writer at a time, bound to the destination (B5)
 
-test("B5: the queue steps - one claim at a time, bound to destination + revision; events leave only by id through that claim", () => {
+test("B5: the queue steps - one claim at a time, bound to the settings revision; events leave only by id through that claim", () => {
   let st = evInit(null), n = 0;
   const step = (op) => { const r = evApply(st, { now: 1000, new_id: "claim-id-" + (++n), ...op }); st = r.state; return r.out; };
+  const A = { on: true, repo: "a/b", branch: "main", identity: "main" }, NEW = { on: true, repo: "new/place", branch: "main", identity: "main" };
   step({ op: "add", events: [ev(1), ev(2), ev(3)] });
-  assert.equal(step({ op: "claim", dest: "a/b@main", rev: 1, by: "page" }).stale, true, "the queue has not been told any settings");
-  step({ op: "cfg", on: true, dest: "a/b@main", rev: 1 });
-  assert.equal(step({ op: "claim", dest: "x/y@main", rev: 1, by: "page" }).stale, true, "another destination");
-  assert.equal(step({ op: "claim", dest: "a/b@main", rev: 2, by: "page" }).stale, true, "another revision");
-  const c1 = step({ op: "claim", dest: "a/b@main", rev: 1, by: "cron", gap: 500 });
+  assert.equal(step({ op: "claim", by: "page" }).nocfg, true, "the queue has not been told any settings");
+  assert.equal(step({ op: "cfg_set", cfg: A, base: 0 }).cfg.rev, 1);
+  assert.equal(step({ op: "claim", rev: 2, by: "page" }).stale, true, "another revision than the caller saw");
+  const c1 = step({ op: "claim", rev: 1, by: "cron", gap: 500 });
   assert.equal(c1.items.length, 3);
+  assert.deepEqual(c1.cfg, { ...A, rev: 1 }, "the claim carries the settings it is for");
   assert.equal(st.start.cron, 1000, "the cron start time is taken with the claim, before any I/O");
-  assert.equal(step({ op: "claim", dest: "a/b@main", rev: 1, by: "page" }).busy, true, "a second writer gets nothing");
+  assert.equal(step({ op: "claim", by: "page" }).busy, true, "a second writer gets nothing");
+  assert.equal(step({ op: "claim", by: "page" }).job, c1.job, "... but the number of the job that is running");
   assert.equal(step({ op: "progress", claim: "not-the-claim", ids: [ev(1).id] }).stale, true);
   assert.equal(st.items.length, 3, "an ack without the claim removes nothing");
-  assert.equal(step({ op: "progress", claim: c1.claim, ids: [ev(1).id, "unknown-id-1"] }).left, 2);
+  assert.equal(step({ op: "progress", claim: c1.claim, ids: [ev(1).id] }).left, 2);
   step({ op: "add", events: [ev(4)] });
+  assert.equal(step({ op: "progress", claim: c1.claim, ids: [ev(4).id] }).why, "batch", "an event that was not handed to this job cannot be acked by it");
+  assert.equal(step({ op: "check", claim: c1.claim, ids: [ev(4).id] }).why, "batch");
+  assert.equal(st.items.length, 3);
   assert.equal(step({ op: "done", claim: c1.claim, ids: [ev(2).id], result: { ok: true, wrote: ["events/2026/W51.jsonl"] } }).left, 2);
   assert.deepEqual(st.items.map((e) => e.id), [ev(3).id, ev(4).id]);
   assert.equal(st.claim, null);
-  assert.equal(st.last.ok, true); assert.equal(st.last.dest, "a/b@main"); assert.equal(st.last.by, "cron");
+  assert.equal(st.last.ok, true); assert.equal(st.last.dest, "a/b@main"); assert.equal(st.last.by, "cron"); assert.equal(st.last.job, c1.job);
   assert.equal(step({ op: "done", claim: c1.claim, ids: [ev(3).id], result: { ok: true } }).stale, true, "a finished claim cannot ack again");
   assert.equal(st.items.length, 2);
   // the cron's 10 minutes count from the claimed start; a page write is not held back by them
-  assert.equal(step({ op: "claim", dest: "a/b@main", rev: 1, by: "cron", gap: 600000, now: 1000 + 599999 }).wait, true);
-  const c2 = step({ op: "claim", dest: "a/b@main", rev: 1, by: "page", now: 2000 });
+  assert.equal(step({ op: "claim", by: "cron", gap: 600000, now: 1000 + 599999 }).wait, true);
+  const c2 = step({ op: "claim", by: "page", now: 2000 });
   assert.ok(c2.claim);
-  // the destination changes while c2 writes: what it acks afterwards is NOT taken out (it wrote to the old place)
-  assert.equal(step({ op: "cfg", on: true, dest: "new/place@main", rev: 2, now: 2500 }).revoked, true);
+  // the settings change while c2 writes: it may not write any more, and what it acks is NOT taken out
+  assert.equal(step({ op: "cfg_set", cfg: NEW, base: 1, now: 2500 }).revoked, true);
+  assert.equal(step({ op: "check", claim: c2.claim, ids: [ev(3).id], now: 2550 }).why, "superseded");
   assert.equal(step({ op: "progress", claim: c2.claim, ids: [ev(3).id], now: 2600 }).stale, true);
   const fin = step({ op: "done", claim: c2.claim, ids: [ev(3).id, ev(4).id], result: { ok: true, wrote: ["events/2026/W51.jsonl"] }, now: 2700 });
   assert.equal(fin.revoked, true);
-  assert.equal(st.items.length, 2, "both events are kept for the new destination");
+  assert.equal(st.items.length, 2, "both events are kept for the new settings");
   assert.equal(st.last.ok, false); assert.equal(st.last.superseded, true); assert.equal(st.last.dest, "a/b@main", "the write to the old place is named");
   assert.deepEqual(st.last.wrote, ["events/2026/W51.jsonl"]);
   // a writer that died: its claim ends by itself and the next one gets the events
-  const c3 = step({ op: "claim", dest: "new/place@main", rev: 2, by: "page", lease: 1000, now: 3000 });
-  assert.equal(step({ op: "claim", dest: "new/place@main", rev: 2, by: "page", now: 3999 }).busy, true);
-  const c4 = step({ op: "claim", dest: "new/place@main", rev: 2, by: "page", now: 4001 });
+  const c3 = step({ op: "claim", by: "page", lease: 1000, now: 3000 });
+  assert.equal(step({ op: "claim", by: "page", now: 3999 }).busy, true);
+  const c4 = step({ op: "claim", by: "page", now: 4001 });
   assert.ok(c4.claim && c4.claim !== c3.claim);
   assert.equal(step({ op: "done", claim: c3.claim, ids: [ev(3).id], result: { ok: true }, now: 4100 }).stale, true, "the dead writer's late ack is refused");
   assert.equal(st.items.length, 2);
   // at most max_weeks week files per claim, oldest events first
   step({ op: "done", claim: c4.claim, ids: [], result: { ok: true }, now: 4200 });
   step({ op: "add", events: [1, 2, 3, 4, 5, 6].map((w) => ev(100 + w, new Date(Date.UTC(2026, 0, 5 + 7 * w)).toISOString())) });
-  const c5 = step({ op: "claim", dest: "new/place@main", rev: 2, by: "page", max_weeks: 2, now: 5000 });
+  const c5 = step({ op: "claim", by: "page", max_weeks: 2, now: 5000 });
   assert.equal(c5.items.length, 3, "two weeks: the first January one (1 event) and the December one (2 events)");
   assert.equal(c5.total, 8);
 });
@@ -717,9 +742,9 @@ test("cron: off / waiting / empty cost no KV read and no KV write (one call to t
   assert.deepEqual([c.gets, c.puts, c.ops, c.gh], [[], [], ["ev:due"], 0], "off: 0 KV reads, 0 KV writes, 1 call to the queue, 0 GitHub calls");
   assert.equal(queue(env).items.length, 1, "off: the event is kept");
   STATE.m.set(EVENTS_CFG_KEY, JSON.stringify({ on: true, repo: REPO, branch: "main", identity: "main", rev: 1 }));
-  await evCall(env, { op: "cfg", on: true, dest: REPO + "@main", rev: 1 }, now); // what a settings save does
+  await evCall(env, { op: "cfg_set", cfg: { on: true, repo: REPO, branch: "main", identity: "main" }, base: 0 }, now); // what a settings save does
   c = await cost("flushed", "on, due, one event");
-  assert.deepEqual(c.gets, [EVENTS_CFG_KEY], "a flush reads the settings once");
+  assert.deepEqual(c.gets, [], "a flush takes the settings from the queue: no KV read");
   assert.deepEqual(c.puts, [], "and writes nothing to KV");
   assert.equal(g.commits.length, 1);
   assert.equal(queue(env).last.by, "cron");

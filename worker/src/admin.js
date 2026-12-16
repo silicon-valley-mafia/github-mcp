@@ -552,6 +552,12 @@ export async function adminLockFree(request, path) {
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
   try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
 }
+async function eventsFlushRequest(request, path) {
+  if (path !== "/admin/api/events" || !(await adminLockFree(request, path))) return false;
+  const cl = request.headers.get("content-length");
+  if (cl !== null && !(Number(cl) > 0 && Number(cl) <= 2000)) return false; // a flush request is a few bytes
+  try { const t = await request.clone().text(); if (t.length > 2000) return false; const b = JSON.parse(t); return !!b && b.action === "flush"; } catch { return false; }
+}
 async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");
@@ -562,6 +568,10 @@ export async function handleAdmin(request, env, path, deps) {
   // G9-G12 step 2: every changing admin request (login, saves, restore, control) runs under the state lock
   if (request.method === "GET" || request.method === "HEAD") return handleAdminLocked(request, env, path, deps);
   // Phase 0b: slow page saves skip the state lock but stay in order with each other (lock "admin-slow", S3)
+  // B5 (re-review of PR #435): "Write now" for the event files does not wait in line behind another slow save. Only
+  // one write runs at a time anyway (the queue hands out one job); a second request joins that job and gets ITS
+  // result. The login is checked against the newest admin doc as for every lock-free request.
+  if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));

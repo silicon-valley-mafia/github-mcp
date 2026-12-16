@@ -154,7 +154,7 @@ test("R1: when the newest copy cannot be asked, no token of the token page is us
   await eventsIdle();
   const before = Q(env);
   const real = env.AUTH_GUARD.get;
-  env.AUTH_GUARD.get = () => { const s = real(); return { fetch: (u, init) => (JSON.parse(init.body).op === "doc_get" && JSON.parse(init.body).name === "extra_tokens" ? Promise.reject(new Error("down")) : s.fetch(u, init)) }; };
+  env.AUTH_GUARD.get = () => { const s = real(); return { fetch: (u, init) => (JSON.parse(init.body).op === "doc_now" && JSON.parse(init.body).name === "extra_tokens" ? Promise.reject(new Error("down")) : s.fetch(u, init)) }; };
   const f = await flush(env, cookie);
   assert.equal(f.s, 502, f.text);
   assert.match(f.d.error, /could not be read or checked/);
@@ -193,7 +193,6 @@ test("R1: a token taken away while a flush is running stops the flush BEFORE the
   await obj(env, { op: "doc_put", name: "extra_tokens", gone: false, text: await page([{ name: "cfgbot", secret: EXTRA }], 5) });
   env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA }], 5));
   globalThis.fetch = async (u, init = {}) => { if (!init.method || init.method === "GET") env.STATE.m.set("extra_tokens", await page([{ name: "cfgbot", secret: EXTRA }, { name: "other", secret: "other-pat-000000000000" }], 6)); return g.fetch(u, init); };
-  await obj(env, { op: "doc_put", name: "extra_tokens", text: "x".repeat(1600000) }); // too big for the object: it forgets its copy, KV counts
   const f3 = await flush(env, cookie);
   assert.equal(f3.s, 200, f3.text);
   assert.ok(puts(g) > 0);
