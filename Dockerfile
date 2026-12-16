@@ -6,7 +6,10 @@
 #     -e MCP_GH_PAT=... -e MCP_KEY=... -e ALLOWED_OWNERS=you -v github-mcp-data:/data github-mcp
 #
 # Then put HTTPS in front (Caddy / nginx / your platform) and point the client at https://<host>/mcp.
-FROM node:22-slim
+# BASE_IMAGE: the default is Docker Hub's official image. The same official image is mirrored at
+# public.ecr.aws/docker/library/node:22-slim (used by CI when Docker Hub refuses with 429).
+ARG BASE_IMAGE=node:22-slim
+FROM ${BASE_IMAGE}
 
 # git: git sessions, git_branch_transfer and big-file pushes. (gh is not included; gh_run then says it is missing.)
 RUN apt-get update \

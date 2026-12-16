@@ -95,6 +95,9 @@ Then the client address is `https://<your host>/mcp` with header `Authorization:
   Publish the port only to the proxy (`127.0.0.1:8080`), or pass variables with `--env-file` (mode 600) so they stay
   out of your shell history. `gh` is not in the image (`gh_run` reports it missing); add it in your own layer if needed.
   The workflow "dev: test - container image" (`container.yml`) builds this image on every change and runs the smoke check below against it.
+  If Docker Hub refuses the base image (429 rate limit), build from the mirror of the same official image:
+  `docker build --build-arg BASE_IMAGE=public.ecr.aws/docker/library/node:22-slim -t github-mcp .` (CI does this
+  automatically and also tests the mirror build on every run).
   **Red Hat / OpenShift:** [`Dockerfile.ubi9`](../Dockerfile.ubi9) builds the same server on UBI 9
   (`ubi9/nodejs-22-minimal` + git-core, uid 1001 / group 0, group-writable `/app` and `/data`):
   `docker build -f Dockerfile.ubi9 -t github-mcp:ubi9 .` (or `podman build`); run it like above. The same workflow tests
