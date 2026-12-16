@@ -130,7 +130,9 @@ export class Locks {
 }
 export const LOCK_TTL_MS = 15000; // a save sequence (a few KV reads + writes) takes well under a second
 export const LOCK_WAIT_MS = 12000;
-export const DOC_KEYS = ["profiles", "admin"]; // KV keys that are loaded, changed and saved again
+// KV keys that are loaded, changed and saved again. "extra_tokens" (the token page) joined them 2026-12-16: an
+// approval or a token taken away must count at once, not when KV has caught up (see freshDoc).
+export const DOC_KEYS = ["profiles", "admin", "extra_tokens"];
 export const DOC_FRESH_MS = 120000; // KV is consistent everywhere after ~60 s; the object's copy is only used before that
 const DOC_MAX = 1500000; // SQLite object values may be 2 MB
 
@@ -321,6 +323,19 @@ export async function withNamedLock(env, name, fn, ttl_ms = 60000, wait_ms = 250
   finally { if (token) await call(env, { op: "unlock", name, token }); }
 }
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
+
+// The newest copy of a DOC_KEYS document, read WITHOUT the state lock (one call to the object).
+// -> { ok: true, has: true, text | gone }   the object holds a copy newer than KV can be trusted to be
+//    { ok: true, has: false }               no recent write: KV is up to date (older than DOC_FRESH_MS)
+//    { ok: true, local: true }              no AUTH_GUARD binding (local mode): there is only KV
+//    null                                   the object did not answer: freshness cannot be told (callers that
+//                                           decide about credentials must refuse)
+export async function freshDoc(env, name) {
+  if (!env || !env.AUTH_GUARD) return { ok: true, local: true };
+  const d = await call(env, { op: "doc_get", name });
+  if (!d || typeof d.has !== "boolean") return null;
+  return d.has ? { ok: true, has: true, gone: !!d.gone, text: d.text } : { ok: true, has: false };
+}
 
 // ---- weekly admin-event files: the queue ----
 // evCall(env, args) -> the step's answer, or null when the queue could not be reached (the caller tries again

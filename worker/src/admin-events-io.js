@@ -19,6 +19,7 @@ export const GH_API_VERSION = "2022-11-28";
 export const GH_USER_AGENT = "custom-github-mcp";
 export const GH_TIMEOUT_MS = 15000;
 export const APP_TOKEN_SKEW_MS = 5 * 60 * 1000; // a cached App token is not used in its last 5 minutes
+export const APP_CACHE_MAX = 40; // cached App tokens kept at most
 export const FLUSH_RETRIES = 3; // after a sha conflict: read again and try again, this many times
 const ACCEPT_JSON = "application/vnd.github+json";
 const ACCEPT_RAW = "application/vnd.github.raw+json";
@@ -145,22 +146,29 @@ export async function resolveIdentity(env, identity, repo, deps, helpers) {
     return token ? { token, who: "main" } : { error: "event files: the main token (MCP_GH_PAT) is not set" };
   }
   const h = helpers || {};
-  if (typeof h.loadToken !== "function") return { error: `event files: no token named "${safeText(name)}"` };
+  if (typeof h.loadToken !== "function") return { error: `event files: no token named "${safeText(name)}"`, gone: true };
+  const cache0 = h.cache instanceof Map ? h.cache : null;
+  // every cached token of this identity (any repository, any permission) goes when the identity may not be used
+  // any more, or when the token page moved on
+  const purge = (keepRev) => { if (cache0) for (const k of [...cache0.keys()]) { const p = k.split("|"); if (p[0] === name && (keepRev === undefined || p.length !== 5 || p[4] !== keepRev)) cache0.delete(k); } };
   let rec;
-  try { rec = await h.loadToken(name); } catch { return { error: `event files: the token "${safeText(name)}" could not be read` }; }
-  if (!rec || typeof rec !== "object") return { error: `event files: no token named "${safeText(name)}" (it may have been removed from the token page)` };
+  try { rec = await h.loadToken(name); } catch { purge(); return { error: `event files: the token "${safeText(name)}" could not be read`, unreadable: true }; }
+  if (!rec || typeof rec !== "object") { purge(); return { error: `event files: no token named "${safeText(name)}" (it may have been removed from the token page)`, gone: true }; }
+  if (rec.rev !== undefined) purge(String(rec.rev));
   // The token page's own limits hold here too, checked at every use (also when a cached App token is at hand):
   // a token "only for" some repositories is not used outside them, and an App only through an installation the
   // owner approved (id AND account). rec.scope / rec.approved come from helpers.loadToken; without them there is
   // nothing to check (a caller that has no token page).
   if (Array.isArray(rec.scope) && rec.scope.length && !(typeof repo === "string" && inScope(rec.scope, repo.toLowerCase()))) {
+    purge();
     return { error: `event files: the token "${safeText(name)}" is limited to other repositories on the token page (its "only for" list)`, status: 403, policy: true };
   }
   if (rec.kind !== "app") {
     const token = typeof rec.token === "string" ? rec.token.trim() : "";
-    return token ? { token, who: name } : { error: `event files: the token "${safeText(name)}" is empty` };
+    return token ? { token, who: name, ...(rec.rev !== undefined ? { rev: String(rec.rev) } : {}) } : { error: `event files: the token "${safeText(name)}" is empty` };
   }
   const approved = Array.isArray(rec.approved) ? rec.approved.filter((a) => a && /^\d{1,20}$/.test(String(a.id)) && a.account).map((a) => `${a.id}:${String(a.account).toLowerCase()}`) : null;
+  if (approved && !approved.length) purge();
   if (approved && !approved.length) return { error: `event files: the App "${safeText(name)}" has no approved installation (admin page -> GitHub Apps -> Approve)`, status: 403, policy: true };
   const perm = h.permission === "read" ? "read" : "write";
   if (typeof repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repo)) return { error: "event files: repo (owner/name) is not set" };
@@ -171,8 +179,9 @@ export async function resolveIdentity(env, identity, repo, deps, helpers) {
   // the same name, for writing, or before the token page changed is never handed out again.
   const cacheKey = approved || perm === "read" || rec.rev !== undefined ? `${name}|${repo.toLowerCase()}|${String(rec.app_id)}|${perm}|${rec.rev === undefined ? "" : String(rec.rev)}` : `${name}|${repo.toLowerCase()}`;
   const hit = cache ? cache.get(cacheKey) : null;
-  if (hit && typeof hit.token === "string" && Number.isFinite(hit.exp) && now < hit.exp - APP_TOKEN_SKEW_MS && (!approved || approved.includes(hit.inst))) return { token: hit.token, who: name, expires_at: hit.expires_at, cached: true };
-  if (cache && cacheKey.split("|").length === 5) for (const k of [...cache.keys()]) { const p5 = k.split("|"); if (k !== cacheKey && p5.length === 5 && p5[0] === name && p5[1] === repo.toLowerCase() && p5[3] === perm) cache.delete(k); } // the same name under an older revision or another App: gone
+  if (hit && typeof hit.token === "string" && Number.isFinite(hit.exp) && now < hit.exp - APP_TOKEN_SKEW_MS && (!approved || approved.includes(hit.inst))) return { token: hit.token, who: name, expires_at: hit.expires_at, cached: true, ...(rec.rev !== undefined ? { rev: String(rec.rev) } : {}) };
+  if (cache && cacheKey.split("|").length === 5) for (const k of [...cache.keys()]) { const p5 = k.split("|"); if (k !== cacheKey && p5.length === 5 && p5[0] === name && p5[2] !== String(rec.app_id)) cache.delete(k); } // the same name, another App: gone
+  while (cache && cache.size >= APP_CACHE_MAX) cache.delete(cache.keys().next().value); // bounded (room for the one about to be added): the oldest entries go first
   if (typeof h.appJwt !== "function") return { error: `event files: the App "${safeText(name)}" cannot sign in here` };
   let jwt;
   try { jwt = await h.appJwt(rec.app_id, rec.key, Math.floor(now / 1000)); } catch { jwt = ""; }
@@ -186,16 +195,25 @@ export async function resolveIdentity(env, identity, repo, deps, helpers) {
     return { ...p, error: safeText(p.error, secrets) };
   }
   const instKey = `${inst.json.id}:${String((inst.json.account && inst.json.account.login) || "").toLowerCase()}`;
+  if (approved && !approved.includes(instKey)) purge();
   if (approved && !approved.includes(instKey)) return { error: `event files: the installation of the App "${safeText(name)}" on ${repo.split("/")[0]} is not approved on the admin page (GitHub Apps -> Approve)`, status: 403, policy: true };
   const made = await gh(deps, jwt, "POST", `/app/installations/${encodeURIComponent(String(inst.json.id))}/access_tokens`, { body: { repositories: [repo.split("/")[1]], permissions: { contents: perm } } });
   if (!made.ok || !made.json || typeof made.json.token !== "string" || !made.json.token) {
     const p = problem(made.ok ? { ...made, status: 502, message: "no token in the answer" } : made, `get a token for the App "${name}"`, cfg, jwt);
-    if (made.status === 422) p.error = `get a token for the App "${name}": GitHub refused (422) - the App needs the permission "Contents: read and write" on ${repo}`;
+    if (made.status === 422) p.error = `get a token for the App "${name}": GitHub refused (422) - the App needs the permission "Contents: ${perm === "read" ? "read" : "read and write"}" on ${repo}`;
     return { ...p, error: safeText(p.error, secrets) };
+  }
+  // The token page may have changed while GitHub was asked (an approval taken back, the App replaced): the new
+  // token is handed out only when the page still says the same. h.revision(name) -> the revision now, or null
+  // when that cannot be told for sure (then: no token).
+  if (typeof h.revision === "function") {
+    let nowRev = null;
+    try { nowRev = await h.revision(name); } catch { nowRev = null; }
+    if (nowRev === null || String(nowRev) !== String(rec.rev)) { purge(); return { error: "event files: the token page changed (or could not be checked) while the App was signing in; nothing was done - try again", status: 409, policy: true, changed: true }; }
   }
   const exp = Date.parse(made.json.expires_at);
   if (cache && Number.isFinite(exp)) cache.set(cacheKey, { token: made.json.token, exp, expires_at: made.json.expires_at, inst: instKey });
-  return { token: made.json.token, who: name, expires_at: made.json.expires_at || null, cached: false };
+  return { token: made.json.token, who: name, expires_at: made.json.expires_at || null, cached: false, ...(rec.rev !== undefined ? { rev: String(rec.rev) } : {}) };
 }
 
 // ---------------------------------------------------------------- listWeeks
@@ -299,6 +317,13 @@ export async function flushOutbox(cfg, tok, outbox, deps) {
       const step = planFlush(part, { [path]: old.missing ? "" : old.text })[0];
       if (!step) { done = true; break; }
       if (step.append.length) {
+        // deps.guard: asked right before EVERY write. It answers null (go on) or { error, status } (stop: the
+        // events stay queued). The routes use it to check that the token page still allows this identity.
+        if (deps && typeof deps.guard === "function") {
+          let stop = null;
+          try { stop = await deps.guard(); } catch { stop = { error: `write ${path}: the check before writing failed; nothing was written`, status: 0 }; }
+          if (stop) { fail(path, { status: stop.status || 0, error: safeText(stop.error, [token]) }, true); break; }
+        }
         const body = { message: `admin events ${key}`, content: utf8ToBase64(mergeFile(old.missing ? "" : old.text, step.append)), branch: cfg.branch, ...(old.missing ? {} : { sha: old.sha }) };
         const put = await gh(deps, token, "PUT", `/repos/${cfg.repo}/contents/${encPath(path)}`, { body });
         // 409 = the sha is no longer the newest; 422 about the sha = the file was created in between. Those two are

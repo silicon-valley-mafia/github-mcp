@@ -17,7 +17,7 @@ import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek,
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { loadExtra, openToken } from "./extra-tokens.js";
 import { appJwtWeb } from "./app-key.js";
-import { evCall, _resetEvMemory } from "./auth-guard.js";
+import { evCall, _resetEvMemory, freshDoc } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
@@ -111,22 +111,56 @@ const mirror = (env, cfg, testNow) => evCall(env, { op: "cfg", on: cfg.on, dest:
 // A token of the token page with the limits the owner set there:
 //   PAT -> { token, scope }            App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
 // null when there is none of that name. The limits are checked in resolveIdentity at every use.
+// The token page as it is NOW. A change there (a token removed, an approval taken back, a repository list made
+// smaller) must count at once, and KV can lag behind for up to a minute. Every save of the token page also goes to
+// the lock object (auth-guard.js DOC_KEYS), so its copy is asked first; KV is used when the object says nothing
+// changed lately. When the object cannot be asked, nobody can tell whether KV is current: this throws, and the
+// caller uses no token ("could not be checked"). One call to the object; the sign-in lock is NOT taken.
+export async function tokenPageNow(env) {
+  const d = await freshDoc(env, "extra_tokens");
+  if (!d) throw new Error("token page: the newest copy could not be checked");
+  if (d.has) { const doc = d.gone ? null : JSON.parse(d.text); return loadExtra({ STATE: { get: async () => doc } }); }
+  return loadExtra(env);
+}
+// What decides whether a token may be used, as one short value: a change of any of it is a new revision. The
+// page's own version number is left out on purpose - it also counts saves that have nothing to do with this token.
+function tokenRev(t) {
+  const approved = Object.entries(t.approved && typeof t.approved === "object" ? t.approved : {}).map(([id, a]) => `${id}=${String((a && a.account) || "").toLowerCase()}`).sort();
+  const scope = (Array.isArray(t.scope) ? t.scope.filter((x) => typeof x === "string") : []).map((x) => x.toLowerCase()).sort();
+  const text = JSON.stringify([t.kind || "", t.app_id || "", t.added_at || "", scope, approved, t.kind === "app" ? [t.enc || "", t.iv || ""] : []]);
+  let a = 0x811c9dc5, b = 0x01000193; // two 32-bit runs (FNV-1a and a shifted sum): a label, not a secret
+  for (let i = 0; i < text.length; i += 1) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 0x01000193) >>> 0; b = (Math.imul(b, 31) + c) >>> 0; }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
 function helpersFor(env, permission) {
+  const find = async (name) => { const d = await tokenPageNow(env); return d.tokens.find((x) => x && x.name === name) || null; };
   return {
     cache: appTokens,
     appJwt: appJwtWeb,
     permission,
+    // the revision of one token right now; null = gone, or it cannot be told
+    revision: async (name) => { try { const t = await find(name); return t ? tokenRev(t) : null; } catch { return null; } },
     loadToken: async (name) => {
-      const d = await loadExtra(env);
-      const t = d.tokens.find((x) => x && x.name === name);
+      const t = await find(name);
       if (!t) return null;
       const scope = Array.isArray(t.scope) ? t.scope.filter((x) => typeof x === "string") : [];
       const secret = await openToken(env.RUNNER_KEY, t);
-      if (t.kind !== "app") return { token: secret, scope };
+      if (t.kind !== "app") return { token: secret, scope, rev: tokenRev(t) };
       const approved = Object.entries(t.approved && typeof t.approved === "object" ? t.approved : {})
         .filter(([id, a]) => /^\d{1,20}$/.test(id) && a && a.account).map(([id, a]) => ({ id, account: String(a.account).toLowerCase() }));
-      return { kind: "app", app_id: t.app_id, key: secret, scope, approved, rev: `${d.version}:${t.added_at || ""}` };
+      return { kind: "app", app_id: t.app_id, key: secret, scope, approved, rev: tokenRev(t) };
     },
+  };
+}
+// Asked right before every write (deps.guard in flushOutbox): is the token page still the one the token was
+// taken from? null = yes. The main token has no entry on the token page: nothing to ask.
+function writeGuard(h, cfg, id) {
+  if (cfg.identity === "main" || !cfg.identity || id.rev === undefined) return null;
+  return async () => {
+    const now = await h.revision(cfg.identity);
+    if (now !== null && now === id.rev) return null;
+    for (const k of [...appTokens.keys()]) if (k.split("|")[0] === cfg.identity) appTokens.delete(k);
+    return { status: 403, error: "event files: the chosen token was changed or removed on the token page (or the page could not be checked); writing stopped, the events stay waiting" };
   };
 }
 // deps for one request / one flush: a clock and a fetch that counts (and stops at `max` calls)
@@ -136,7 +170,37 @@ function depsFor(opts, max = 0) {
   d.fetch = (...a) => { if (max && d.calls >= max) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
   return d;
 }
-const identityError = (id) => ({ error: clean(id.error), status: id.policy ? 403 : 502 });
+// The reason an identity cannot be used, for the page. A name that is no longer on the token page is NOT repeated
+// (it is whatever was typed there once); the settings on the page still show which one is chosen.
+const identityError = (id) => {
+  if (id.gone) return { error: "event files: the chosen token is not on the token page any more; choose another one and save", status: 502 };
+  if (id.unreadable) return { error: "event files: the chosen token could not be read or checked just now; nothing was done - try again", status: 502 };
+  return { error: clean(id.error), status: id.policy ? 403 : 502 };
+};
+// The result of the last write as the page gets it: built from known fields only, each of a known form.
+const WEEK_PATH_RE = /^events\/\d{4}\/W\d{2}\.jsonl$/;
+function lastResult(l) {
+  if (!l || typeof l !== "object") return null;
+  const ms = typeof l.at === "string" ? Date.parse(l.at) : NaN;
+  return {
+    at: Number.isFinite(ms) ? new Date(ms).toISOString() : null,
+    by: l.by === "cron" ? "cron" : "page",
+    ok: l.ok === true,
+    wrote: (Array.isArray(l.wrote) ? l.wrote : []).filter((p) => typeof p === "string" && WEEK_PATH_RE.test(p)).slice(0, 60),
+    error: typeof l.error === "string" && l.error ? clean(l.error) : null,
+  };
+}
+// The page cursor of the viewer: "<time>", "<time>|<seq>" or "<time>|<seq>|<id>" -> the same in one fixed form, or
+// null when it is not one. (A plain seq number is also taken, as before.)
+function cursor(v) {
+  if (/^\d{1,15}$/.test(v)) return Number(v);
+  const p = String(v).split("|");
+  const ms = p[0].length <= 40 ? Date.parse(p[0]) : NaN;
+  if (!Number.isFinite(ms) || p.length > 3) return null;
+  if (p.length > 1 && !/^\d{1,15}$/.test(p[1])) return null;
+  if (p.length > 2 && !isId(p[2])) return null;
+  return [new Date(ms).toISOString(), ...p.slice(1)].join("|");
+}
 
 // ---------------------------------------------------------------- flush
 
@@ -170,14 +234,17 @@ export async function eventsFlush(env, opts = {}) {
       do { await sleep(Number.isFinite(opts.pollMs) ? opts.pollMs : 500); info = await evCall(env, { op: "info" }, t); } while (info && info.busy && Date.now() < until);
       if (!info) return { error: "event files: the queue could not be reached just now", status: 503 };
       if (info.busy) return { ok: true, joined: true, running: true, wrote: [], left: info.count, errors: [], stopped: false, more: info.count > 0 };
-      const l = info.last || {};
-      return { ok: l.ok === true, joined: true, wrote: l.wrote || [], left: info.count, errors: l.error ? [{ path: null, status: 0, error: clean(l.error) }] : [], stopped: !l.ok, more: info.count > 0 };
+      const l = lastResult(info.last) || { ok: false, wrote: [], error: null };
+      return { ok: l.ok === true, joined: true, wrote: l.wrote, left: info.count, errors: l.error ? [{ path: null, status: 0, error: l.error }] : [], stopped: !l.ok, more: info.count > 0 };
     }
     claim = c.claim;
     out.left = c.total;
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "write"));
+    const h = helpersFor(env, "write");
+    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, h);
     if (id.error) { const e = identityError(id); out.errors.push({ path: null, status: e.status, error: e.error }); out.stopped = true; out.identity = e; }
     else {
+      const guard = writeGuard(h, cfg, id);
+      if (guard) deps.guard = guard;
       const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
       for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
       for (const path of [...weeks.keys()].sort()) {
@@ -257,6 +324,8 @@ export async function eventsGet(env, url, opts = {}) {
     if (!cfg.repo) return { status: 400, body: { error: "event files: no repository is set" } };
     let limit = PARSE_LIMIT;
     if (sp.has("limit")) { limit = Number(sp.get("limit")); if (!Number.isInteger(limit) || limit < 1) return { status: 400, body: { error: "limit must be a whole number, 1 or more" } }; }
+    let before;
+    if (sp.has("before") && sp.get("before") !== "") { before = cursor(sp.get("before")); if (before === null) return { status: 400, body: { error: "before must be the `next` value of the page before" } }; }
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
     if (id.error) { const e = identityError(id); return { status: e.status, body: { error: e.error } }; }
     let r = await readWeek(cfg, id, path, deps);
@@ -264,26 +333,26 @@ export async function eventsGet(env, url, opts = {}) {
     if (r.changed) return { status: 502, body: { error: `read ${path}: the file is being changed right now; try again` } };
     if (r.error) return { status: 502, body: { error: clean(r.error), ...(r.too_big ? { too_big: true, size: r.size, max: WEEK_FILE_MAX } : {}) } };
     if (r.missing) return { status: 404, body: { error: `no such week file: ${path}` } };
-    const page = parseWeek(r.text, { limit, before: sp.get("before") || undefined });
+    const page = parseWeek(r.text, { limit, before, canonical: true });
     return { status: 200, body: { path, key: week.key, size: r.size, rev: cfg.rev, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };
   }
   if (sp.has("years_before") && !/^\d{4}$/.test(sp.get("years_before") || "")) return { status: 400, body: { error: "years_before must be a year (YYYY)" } };
   const s = opts.s || null;
   const offered = s ? await offer(env, s, { tries: [0] }) : { ok: true };
   const info = await evCall(env, { op: "info", ids: receiptsOf(s).map((e) => e.id) }).catch(() => null);
-  const extra = await loadExtra(env).catch(() => null);
+  const extra = await tokenPageNow(env).catch(() => null);
   const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
     // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
     // but not yet taken by the queue
     outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy } : null,
-    last: info && info.last ? { ...info.last, error: info.last.error ? clean(info.last.error) : null } : null,
+    last: info ? lastResult(info.last) : null,
     identities: ["main", ...(extra ? extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string") : [])],
     weeks: [], limits: { week_file_bytes: WEEK_FILE_MAX, waiting_max: 500 } };
   if (!info) body.outbox_error = "The number of waiting events is not known just now (the queue did not answer).";
   if (!extra) body.identities_error = "The token page could not be read just now.";
   if (cfg.repo) {
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
-    const r = id.error ? id : await listWeeks(cfg, id, deps, { maxYears: LIST_MAX_YEARS, beforeYear: sp.get("years_before") || undefined });
+    const r = id.error ? identityError(id) : await listWeeks(cfg, id, deps, { maxYears: LIST_MAX_YEARS, beforeYear: sp.get("years_before") || undefined });
     if (r.error) body.weeks_error = clean(r.error); else { body.weeks = r.weeks; if (r.more_before) body.weeks_more = r.more_before; }
   }
   return { status: 200, body };
@@ -326,7 +395,7 @@ export async function eventsPost(env, b, opts = {}) {
   }
   if (cfg.identity !== "main") {
     let extra;
-    try { extra = await loadExtra(env); } catch { return { status: 503, body: { error: "The token page could not be read just now. Nothing was changed; try again.", unavailable: true } }; }
+    try { extra = await tokenPageNow(env); } catch { return { status: 503, body: { error: "The token page could not be read just now. Nothing was changed; try again.", unavailable: true } }; }
     // the name that was sent is never repeated in the answer
     if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: 'identity: choose "main" or a name from the token page' } };
   }

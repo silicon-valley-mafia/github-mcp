@@ -29,7 +29,7 @@ export const ADMIN_VIEWS = [["overview", "Overview"], ["connections", "Connectio
 const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
-import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
+import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
 import { queueEvents, eventsGet, eventsPost, newEventId } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -224,6 +224,18 @@ export const SETTING_RULES = {
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
+// Who applied settings: one of a few known labels, never the caller's own words. The label goes into the stored
+// settings, the snapshot reason, Recent admin events and the event files, so free text (an address, a credential)
+// must not get in. Callers in this repository: the admin page, the workflows deploy / worker-settings /
+// e2e-layout (through /admin/control), and a restore ("restore latest", "restore save:<name>", "restore commit:<sha>").
+export const SETTINGS_SOURCES = ["admin page", "workflow", "deploy", "worker-settings workflow", "layout test", "layout test restore"];
+export function settingsSource(source) {
+  const s = typeof source === "string" ? source.trim() : "";
+  if (SETTINGS_SOURCES.includes(s)) return s;
+  const m = /^restore (latest|save:(.+)|commit:[a-f0-9]{40})$/.exec(s);
+  if (m && (!m[2] || validSaveName(m[2]))) return s;
+  return "workflow (other)";
+}
 export async function applySettings(env, values, source, onSettings, opts = {}) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
   if (!v) return { error: "values (object) required" };
@@ -240,12 +252,11 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const prev = await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
   for (const k of Object.keys(SETTING_RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
-  const doc = { values: out, updated_at: new Date().toISOString(), source: String(source || "workflow").slice(0, 80) };
+  const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   const s = await env.STATE.get("admin", "json");
-  const srcText = /^[A-Za-z0-9 _.,:@\/()#-]{1,80}$/.test(doc.source) ? doc.source : "other source"; // free text from the caller is not copied into the event log as it is
-  if (s) { logEvent(s, `settings applied (${srcText}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+  if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);

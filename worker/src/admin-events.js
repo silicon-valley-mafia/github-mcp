@@ -51,6 +51,10 @@ function cutText(text, max) {
 }
 
 function dedupeKey(seq, at) { return `${seq}|${at}`; }
+// A line with an id is the same event as another one only when id AND time are the same: our own lines always
+// are (both are given once, when the event is logged). A file from somewhere else that happens to repeat an "id"
+// on lines with different times keeps all its lines.
+function idKey(id, at) { return `id:${id}|${toIso(at) || at}`; }
 
 function pad2(n) { return String(n).padStart(2, "0"); }
 
@@ -95,18 +99,25 @@ const GH_TOKEN_RE = /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+\/=-]+/gi;
 const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passcode|secret|token))=(?:"[^"]*"|'[^']*'|\S+)/gi;
 // a runner's quick-tunnel address (whoever knows it can reach the runner) - any path after it goes too
-const TUNNEL_URL_RE = /\bhttps?:\/\/[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com[^\s"'<>)]*/gi;
+const TUNNEL_URL_RE = /(?:\bhttps?:\/\/)?\b[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com(?::\d+)?[^\s"'<>),;]*/gi; // with or without https://
 // session cookies: the admin cookie by name, and whatever follows "cookie:" / "set-cookie:" up to the end of the line
 const COOKIE_PAIR_RE = /\b(gm_admin|__Host-[A-Za-z0-9_-]+|__Secure-[A-Za-z0-9_-]+|session(?:id|_id)?|sid)=[^;\s"',]+/gi;
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie)[ \t]*:[ \t]*[^\r\n]+/gi;
 // a credential in a JSON (or JS object) field: "token": "...", 'client_secret': '...', pass_hash: "..."
 const CRED_NAMES = "(?:[A-Za-z0-9_.-]*(?:password|passcode|passwd|secret|token|credential|private_key|privatekey|api_?key|pass_hash|authorization|cookie|salt|pem)|key|auth|jwt)";
-const CRED_VALUE = "(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*')";
+// the value: a string, a one-level object or list, or a bare value (number, true, null, a word) up to , } ] or space
+const CRED_VALUE = "(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|[^\\s,}\\]\"']+)";
 // the field name is in quotes ("token": "..."), or stands right after { or , (an object written without quotes).
 // Plain words such as: extra token: "reserve" prefers this   are left alone.
 const JSON_CRED_RE = new RegExp("([\"'])(" + CRED_NAMES + ")\\1(\\s*:\\s*)" + CRED_VALUE, "gi");
-const OBJ_CRED_RE = new RegExp("([{,]\\s*)(" + CRED_NAMES + ")(\\s*:\\s*)" + CRED_VALUE, "gi");
-const BASIC_RE = /\b(Basic)\s+[A-Za-z0-9+\/=]{8,}/g;
+// without quotes round the name (a JS-style object) a bare word is not taken for a value: "..., password : colon"
+// is plain talk. Strings, objects, lists, numbers and true/false/null are.
+const OBJ_VALUE = "(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|\\{[^{}]*\\}|\\[[^\\[\\]]*\\]|-?\\d[\\w.+-]*|true\\b|false\\b|null\\b)";
+const OBJ_CRED_RE = new RegExp("([{,]\\s*)(" + CRED_NAMES + ")(\\s*:\\s*)" + OBJ_VALUE, "gi");
+// "Basic <base64>" in any case. After "authorization" every value goes; on its own the value must look like
+// base64 (16+ characters with a digit or = in it), so plain words after "basic" stay.
+const AUTH_BASIC_RE = /\b(authorization\s*[:=]\s*basic)\s+[A-Za-z0-9+\/=_-]+/gi;
+const BASIC_RE = /\b(basic)\s+(?=[A-Za-z0-9+\/]*[0-9=])[A-Za-z0-9+\/]{14,}={0,2}/gi;
 // user:password@ inside a URL
 const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:]+:[^\s\/@]+@/gi;
 
@@ -129,6 +140,7 @@ export function scrubEvent(text) {
     .replace(PEM_RE, REDACTED)
     .replace(GH_TOKEN_RE, REDACTED)
     .replace(BEARER_RE, `$1 ${REDACTED}`)
+    .replace(AUTH_BASIC_RE, `$1 ${REDACTED}`)
     .replace(BASIC_RE, `$1 ${REDACTED}`)
     .replace(COOKIE_HEADER_RE, `$1: ${REDACTED}`)
     .replace(COOKIE_PAIR_RE, `$1=${REDACTED}`)
@@ -216,7 +228,7 @@ export function planFlush(outbox, existingByPath) {
       const line = noBom(raw, i);
       if (line.length < 2) return;
       const got = readLine(line);
-      if (got) { have.add(dedupeKey(got.seq, got.at)); have.add(dedupeKey(got.seq, toIso(got.at))); if (got.id) have.add("id:" + got.id); }
+      if (got) { have.add(dedupeKey(got.seq, got.at)); have.add(dedupeKey(got.seq, toIso(got.at))); if (got.id) have.add(idKey(got.id, got.at)); }
     });
     const items = groups.get(path).sort((a, b) => a.seq - b.seq || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
     const append = [];
@@ -225,10 +237,13 @@ export function planFlush(outbox, existingByPath) {
       acked.add(e.seq);
       // an event with an id is the same event only by that id (a queue that started again may reuse a seq);
       // one without is known by seq + time, as before
-      const key = e.id ? "id:" + e.id : dedupeKey(e.seq, e.at);
+      const key = e.id ? idKey(e.id, e.at) : dedupeKey(e.seq, e.at);
       if (have.has(key)) continue;
       have.add(key);
-      append.push(JSON.stringify(e.id ? { at: e.at, text: e.text, seq: e.seq, id: e.id } : { at: e.at, text: e.text, seq: e.seq }));
+      // the text is scrubbed HERE, right before it becomes a line of the file: an event that was queued by an
+      // older version (with fewer rules) is written with today's rules. Files already written are never rewritten.
+      const text = cutText(scrubEvent(e.text), TEXT_MAX);
+      append.push(JSON.stringify(e.id ? { at: e.at, text, seq: e.seq, id: e.id } : { at: e.at, text, seq: e.seq }));
     }
     plan.push({ path, append, ackSeqs: [...acked] });
   }
@@ -276,22 +291,30 @@ export function parseWeek(text, opts = {}) {
     if (line.trim() === "") continue;
     const e = readLine(line);
     if (!e) { bad += 1; continue; }
-    const key = e.id ? "id:" + e.id : dedupeKey(e.seq, e.at);
+    const key = e.id ? idKey(e.id, e.at) : dedupeKey(e.seq, e.at);
     if (seen.has(key)) continue;
     seen.add(key);
-    all.push({ at: e.at, text: e.text, seq: e.seq, ms: toMs(e.at) });
+    // the time is given back in ONE form (what Date prints), never as the text the file holds: a date may carry
+    // anything Date.parse puts up with. With opts.canonical the same goes for the page cursor.
+    const ms = toMs(e.at);
+    all.push({ at: o.canonical ? new Date(ms).toISOString() : e.at, text: e.text, seq: e.seq, ms, id: e.id || "" });
   }
-  all.sort((a, b) => b.ms - a.ms || b.seq - a.seq);
+  // newest first: time, then seq, then id - a full order, so two events with the same time and seq are both
+  // reachable, each on exactly one page
+  const byId = (a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+  all.sort((a, b) => b.ms - a.ms || b.seq - a.seq || byId(a, b));
   let limit = Number.isFinite(o.limit) ? Math.floor(o.limit) : PARSE_LIMIT;
   limit = Math.min(Math.max(limit, 1), PARSE_LIMIT_MAX);
   const before = o.before;
   let rows = all;
   if (typeof before === "number" && Number.isFinite(before)) rows = all.filter((e) => e.seq < before);
   else if (typeof before === "string" && before !== "") {
-    const cut = before.lastIndexOf("|");
-    const ms = toMs(cut === -1 ? before : before.slice(0, cut));
-    const seq = cut === -1 ? NaN : Number(before.slice(cut + 1));
-    if (!Number.isNaN(ms)) rows = all.filter((e) => e.ms < ms || (e.ms === ms && Number.isFinite(seq) && e.seq < seq));
+    // "<at>", "<at>|<seq>" or "<at>|<seq>|<id>" (the id part only when the last event of the page before had one)
+    const parts = before.split("|");
+    const ms = toMs(parts[0]);
+    const seq = parts.length > 1 ? Number(parts[1]) : NaN;
+    const id = parts.length > 2 ? parts[2] : null;
+    if (!Number.isNaN(ms)) rows = all.filter((e) => e.ms < ms || (e.ms === ms && Number.isFinite(seq) && (e.seq < seq || (e.seq === seq && id !== null && e.id < id))));
   }
   const page = rows.slice(0, limit);
   const more = rows.length > page.length;
@@ -301,7 +324,7 @@ export function parseWeek(text, opts = {}) {
     total: all.length,
     bad,
     more,
-    next: more && last ? `${last.at}|${last.seq}` : null,
+    next: more && last ? `${last.at}|${last.seq}${last.id ? "|" + last.id : ""}` : null,
   };
 }
 

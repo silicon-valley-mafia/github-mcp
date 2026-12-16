@@ -671,7 +671,18 @@ The card **Keep the events for good** sits under the event list on the Overview 
   not yet in the queue, `busy`; `null` + `outbox_error` when the numbers are not known), `last` (the last write try),
   `identities` and `weeks` (newest first; `weeks_error` if GitHub refused). `GET /admin/api/events?path=events/2026/W51.jsonl`
   reads one week, newest first: `events`, `total`, `more`, `next`; pass `&before=<next>` for the older page and
-  `&limit=N` (default 100). No answer ever holds a token value.
+  `&limit=N` (default 100). Times come back in one form (`2026-12-16T10:00:00.000Z`), whatever the file holds;
+  `before` takes only a `next` value (anything else: 400). No answer ever holds a token value.
+- **A change on the token page counts at once.** Before a token or App named under "Written with" is used, after an
+  App signed in, and again right before every write, the newest copy of the token page is asked (every save of that
+  page also goes to the lock object, so a slow KV copy cannot be used by mistake). Removed, limited to other
+  repositories, approval taken back, App key replaced: the write stops before it writes, the events stay waiting.
+  If the newest copy cannot be asked, no token of the token page is used (the main token still is).
+- The line that is written is cleaned of secrets once more at the moment of writing, so events queued by an older
+  version are written with the current rules. Files already in the repository are never rewritten.
+- "settings applied (…)" names who applied them with one of a few fixed labels (`admin page`, `deploy`,
+  `worker-settings workflow`, `layout test`, `layout test restore`, `workflow`, `restore …`); any other `source`
+  sent to `/admin/control` is recorded as `workflow (other)`.
 
 ## Common tasks
 

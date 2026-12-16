@@ -203,7 +203,7 @@ test("B1: resolveIdentity - the cache key holds the App, the permission and the 
   assert.equal((await run(rec(), "read")).cached, false, "a write token is not handed out for reading");
   assert.equal(cache.size, 2);
   assert.equal((await run(rec({ rev: "2:a" }))).cached, false, "the token page changed: a new token");
-  assert.equal(cache.size, 2, "the entry of the older revision is gone");
+  assert.equal(cache.size, 1, "every entry of the older revision is gone (any permission)");
   assert.equal((await run(rec({ rev: "2:a", app_id: "777" }))).cached, false, "another App under the same name: a new token");
   const no = await run(rec({ rev: "2:a", app_id: "777", approved: [{ id: "77", account: "other" }] }));
   assert.equal(no.status, 403); assert.equal(no.policy, true); assert.equal(no.token, undefined, "a cached token is not returned when the approval is gone");
@@ -270,10 +270,10 @@ test("B4: a settings source given by the caller is not copied into the event log
   const send = (source) => worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify({ action: "settings", values: {}, source }) }), env, ctx);
   assert.equal((await send(`run ${TUNNEL}/x {"token":"SENTINEL-OPAQUE-1"}`)).status, 200);
   await eventsIdle();
-  assert.match(JSON.parse(env.STATE.m.get("admin")).log[0].what, /^settings applied \(other source\): /);
-  assert.equal((await send("ops: apply Worker settings (run 123)")).status, 200);
+  assert.match(JSON.parse(env.STATE.m.get("admin")).log[0].what, /^settings applied \(workflow \(other\)\): /);
+  assert.equal((await send("worker-settings workflow")).status, 200);
   await eventsIdle();
-  assert.match(JSON.parse(env.STATE.m.get("admin")).log[0].what, /^settings applied \(ops: apply Worker settings \(run 123\)\): /, "an ordinary source reads as before");
+  assert.match(JSON.parse(env.STATE.m.get("admin")).log[0].what, /^settings applied \(worker-settings workflow\): /, "a known source reads as before");
   for (const leak of LEAKS) { assert.equal(env.STATE.m.get("admin").includes(leak), false, leak); assert.equal(Q(env).includes(leak), false, leak); }
 });
 
