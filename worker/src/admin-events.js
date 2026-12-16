@@ -431,6 +431,7 @@ export function validateEventsSettings(input) {
 //   "done"     { claim, ids, result }          the writer is finished (result: { ok, wrote, error })
 //   "info"     { ids? }                        numbers for the page; `unknown` = how many of `ids` were never seen
 export const EV_SEEN_MAX = 600;
+export const EV_LOST_KEYS = 100; // keys of counted losses remembered
 export const EV_ADD_MAX = 200; // events looked at in one "add"
 export const EV_TEXT_BUDGET = 600000; // characters of event text kept in the queue (the queue is one stored value)
 export const EV_LEASE_MS = 120000;
@@ -457,6 +458,7 @@ export function evInit(state) {
     jobs: Array.isArray(s.jobs) ? s.jobs.filter((x) => x && typeof x === "object" && Number.isFinite(x.job)).slice(-EV_JOBS_MAX) : [],
     last: s.last && typeof s.last === "object" ? s.last : null,
     start: { cron: Number(s.start && s.start.cron) || 0, replay: Number(s.start && s.start.replay) || 0 },
+    lost: Array.isArray(s.lost) ? s.lost.filter(isId).slice(-EV_LOST_KEYS) : [],
     cfg: evCfg(s.cfg),
   };
 }
@@ -502,11 +504,15 @@ export function evApply(state, op) {
     evTrim(st);
     return keep({ ok: true, added, known: took, rejected, ...evNumbers(st) });
   }
-  // "lost" { n }: receipts that were lost before they could be offered (counted by the caller) join the count here
+  // "lost" { n, key }: receipts that were lost before they could be offered (counted by the caller) join the
+  // count here - ONCE per key (the name of the kept-aside set they belong to): asking again with the same key
+  // changes nothing, so a retry after a failed clean-up cannot count them twice.
   if (o.op === "lost") {
     const n = Number.isSafeInteger(o.n) && o.n > 0 ? Math.min(o.n, 1000000) : 0;
-    if (!n) return keep({ ok: true, dropped: st.dropped }, false);
+    if (!isId(o.key)) return keep({ error: "bad key" }, false);
+    if (!n || st.lost.includes(o.key)) return keep({ ok: true, dropped: st.dropped, again: st.lost.includes(o.key) }, false);
     st.dropped += n;
+    st.lost = [...st.lost, o.key].slice(-EV_LOST_KEYS);
     return keep({ ok: true, dropped: st.dropped });
   }
 

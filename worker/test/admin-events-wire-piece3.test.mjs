@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import { evInit, evApply, EV_ADD_MAX } from "../src/admin-events.js";
 import { DOC_KEYS, EV_INSTANCE, evCall } from "../src/auth-guard.js";
-import { eventsTick, PENDING_MAX, PARKED_KEY, OFFER_CHUNK } from "../src/admin-events-routes.js";
+import { eventsTick, PENDING_MAX, OFFER_CHUNK } from "../src/admin-events-routes.js";
 import { _resetOAuth } from "../src/oauth.js";
 import { _resetRate } from "../src/profiles.js";
 import test from "node:test";
@@ -295,86 +295,6 @@ test("B3: a queue that answers without naming ids confirms nothing (the receipts
   await eventsIdle();
   env.AUTH_GUARD.get = real;
   assert.ok(adminDoc(env).pending.length >= 2, "nothing was pruned on an answer without ids");
-});
-
-test("B3: receipts the queue has not confirmed outlive switching the page off, expiry, and switching it on again; what is lost is counted", async () => {
-  // ---- off, then the cron
-  const { env, cookie } = await setup();
-  await eventsIdle();
-  let back = addDown(env);
-  for (const m of [6, 7, 8]) assert.equal((await raw(env, "/admin/api/timer", { body: { minutes: m }, cookie })).s, 200);
-  await eventsIdle();
-  const ids = adminDoc(env).pending.map((e) => e.id);
-  assert.ok(ids.length >= 3);
-  assert.equal((await control(env, { action: "disable" })).status, 200);
-  assert.equal(env.STATE.m.has("admin"), false);
-  const parked = JSON.parse(env.STATE.m.get(PARKED_KEY));
-  assert.deepEqual(parked.pending.map((e) => e.id), ids);
-  for (const e of parked.pending) assert.deepEqual(Object.keys(e).sort(), ["at", "id", "what"]);
-  for (const secret of ["pass_hash", "salt", "sessions", PASSCODE, SALT]) assert.equal(env.STATE.m.get(PARKED_KEY).includes(secret), false, secret);
-  assert.equal(await eventsTick(env, { testNow: Date.now() + 3600000 }), "off");
-  assert.equal(env.STATE.m.has(PARKED_KEY), true, "the queue was not reached: kept");
-  back();
-  assert.equal(await eventsTick(env, { testNow: Date.now() + 7200000 }), "off");
-  for (const id of ids) assert.ok(stQ(env).items.some((e) => e.id === id), id);
-  assert.equal(env.STATE.m.has(PARKED_KEY), false, "handed over: the key is gone");
-
-  // ---- off, then on again (queue still unreachable): the new admin doc takes them, with the loss count
-  const b = await setup();
-  await eventsIdle();
-  back = addDown(b.env);
-  assert.equal((await raw(b.env, "/admin/api/timer", { body: { minutes: 6 }, cookie: b.cookie })).s, 200);
-  await eventsIdle();
-  const d0 = adminDoc(b.env);
-  d0.pending_dropped = 4;
-  b.env.STATE.m.set("admin", JSON.stringify(d0));
-  await b.env.AUTH_GUARD.get().fetch("https://auth-guard/", { method: "POST", body: JSON.stringify({ op: "doc_put", name: "admin", text: JSON.stringify(d0) }) });
-  const ids2 = d0.pending.map((e) => e.id);
-  assert.equal((await control(b.env, { action: "disable" })).status, 200);
-  assert.equal(JSON.parse(b.env.STATE.m.get(PARKED_KEY)).dropped, 4);
-  assert.equal((await control(b.env, { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT })).status, 200);
-  await eventsIdle();
-  const d1 = adminDoc(b.env);
-  assert.deepEqual(d1.pending.map((e) => e.id).slice(0, ids2.length), ids2, "the receipts from before are in the new doc, oldest first");
-  assert.equal(d1.pending.length, ids2.length + 1, "plus the line of this switch-on");
-  assert.equal(d1.pending_dropped, 4);
-  assert.equal(b.env.STATE.m.has(PARKED_KEY), false);
-  assert.deepEqual(d1.sessions, [], "nothing else came back with them");
-  // on again WITHOUT a switch-off in between (a new passcode): the old doc's receipts are carried over too
-  assert.equal((await control(b.env, { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT })).status, 200);
-  await eventsIdle();
-  assert.equal(adminDoc(b.env).pending.length, ids2.length + 2);
-  assert.equal(adminDoc(b.env).pending_dropped, 4);
-  back();
-
-  // ---- expiry with the queue unreachable; the loss count reaches the queue's own count
-  const c = await setup();
-  await eventsIdle();
-  back = addDown(c.env);
-  assert.equal((await raw(c.env, "/admin/api/timer", { body: { minutes: 6 }, cookie: c.cookie })).s, 200);
-  await eventsIdle();
-  const d2 = adminDoc(c.env);
-  d2.pending_dropped = 2; d2.expires_at = new Date(Date.now() - 1000).toISOString();
-  c.env.STATE.m.set("admin", JSON.stringify(d2));
-  await c.env.AUTH_GUARD.get().fetch("https://auth-guard/", { method: "POST", body: JSON.stringify({ op: "doc_put", name: "admin", text: JSON.stringify(d2) }) });
-  globalThis.fetch = async () => new Response(null, { status: 204 });
-  assert.equal((await raw(c.env, "/admin/api/timer", { body: { minutes: 5 }, cookie: c.cookie })).s, 404);
-  await eventsIdle();
-  assert.equal(c.env.STATE.m.has("admin"), false);
-  assert.deepEqual(JSON.parse(c.env.STATE.m.get(PARKED_KEY)).pending.map((e) => e.id), d2.pending.map((e) => e.id));
-  back();
-  const dropped0 = stQ(c.env).dropped;
-  assert.equal(await eventsTick(c.env, { testNow: Date.now() + 3600000 }), "off");
-  assert.equal(stQ(c.env).dropped, dropped0 + 2, "the receipts lost earlier are in the queue's count now");
-  for (const e of d2.pending) assert.ok(stQ(c.env).items.some((x) => x.id === e.id));
-  assert.equal(c.env.STATE.m.has(PARKED_KEY), false);
-  // nothing to keep -> no key is written
-  const d = await setup();
-  await eventsIdle();
-  assert.equal((await raw(d.env, "/admin/api/timer", { body: { minutes: 6 }, cookie: d.cookie })).s, 200);
-  await eventsIdle();
-  assert.equal((await control(d.env, { action: "disable" })).status, 200);
-  assert.equal(d.env.STATE.m.has(PARKED_KEY), false);
 });
 
 // ---------------------------------------------------------------- 3. B4

@@ -248,7 +248,7 @@ test("without the AuthGuard object (local mode): the queue is in memory, the rou
 
 test("source pins: logEvent writes s.log (LOG_MAX) with an id; saveState saves the doc before the queue is offered", () => {
   const adm = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
-  assert.ok(adm.includes('function logEvent(s, what) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }'));
+  assert.ok(adm.includes('function logEvent(s, what, arch) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, typeof arch === "string" ? { ...e, arch: scrubEvent(arch) } : e); }'));
   assert.ok(adm.includes('async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }'));
   assert.match(adm, /const LOG_MAX = 50;/);
   assert.ok(isId(newEventId()) && newEventId() !== newEventId());

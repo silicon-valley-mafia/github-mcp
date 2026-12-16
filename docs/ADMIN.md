@@ -685,10 +685,18 @@ The card **Keep the events for good** sits under the event list on the Overview 
   anywhere else.
 - The queue lives in an object instance of its own (`admin-events`), not in the one that sign-in and the save lock
   use, so queue work never makes a sign-in wait.
-- **Switching the page off, on again, or the timer running out** does not lose receipts: the ones the queue has not
-  confirmed are kept in KV `admin_events_pending` (ids, times and texts only) and are handed over by the cron, or
-  taken into the new admin doc when the page is switched on again. What was lost because too many were waiting is
-  counted (`receipts.dropped`, and the queue's `dropped`).
+- **Switching the page off, on again, or the timer running out** does under the save lock exactly what it did
+  before this feature (the same KV writes, nothing more), so a sign-in never waits for receipts. Receipts the queue
+  has not confirmed are handed over afterwards, in the background: first offered to the queue; what is left is kept
+  in a KV key of its own, `admin_events_pending:<id>` (ids, times and texts only), written once and never rewritten.
+  The cron offers those sets again and removes a key only when the queue named every id in it. Switching the page
+  on again while it is still on carries the unconfirmed receipts into the new admin doc. What is lost (too many
+  waiting, or KV and the queue both unreachable at that moment) is counted once (`receipts.dropped`, the queue's
+  `dropped`).
+- A timer that ran out deletes the page only if it is still the same page: one that was switched on again, or
+  whose timer was extended, in the meantime is left alone.
+- A saved preset is written to the event files as tier + number of repo patterns; Recent admin events shows the
+  line as before.
 - "extra token: repository rules: N rule(s) saved" - the log names the operation and a count, not the text of the
   rules box (it keeps your comments). Event text is cleaned of secrets when it is logged and again when it is shown.
 - **Receipts.** Every logged event is also kept in the admin doc's own list (`pending`: id, time, text), saved in

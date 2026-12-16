@@ -34,7 +34,10 @@ const EMPTY_CFG = { on: false, repo: "", branch: "main", identity: "main", rev: 
 let queued = new Set();
 let refused = new Set(); // ids the queue will never take // ids the queue has confirmed (this isolate): a save with nothing new makes no call
 let running = new Set(); // background offers that are not finished
-export function _resetEventsMemory() { queued = new Set(); refused = new Set(); running = new Set(); _resetEvMemory(); }
+// tests: shorter waits between tries (back to the real ones with _resetEventsMemory)
+let addTries = ADD_TRIES_MS, parkTries = [0, 500, 2000];
+export function _setEventsTimings({ add, park } = {}) { if (Array.isArray(add)) addTries = add; if (Array.isArray(park)) parkTries = park; }
+export function _resetEventsMemory() { addTries = ADD_TRIES_MS; parkTries = [0, 500, 2000]; queued = new Set(); refused = new Set(); running = new Set(); _resetEvMemory(); }
 
 const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e || "")).slice(0, 160)); } catch {} };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
@@ -62,7 +65,7 @@ export function notePending(s, entry) {
     if (!s || !entry || !isId(entry.id)) return;
     prunePending(s); // confirmed receipts go first, so the limit below only ever cuts receipts that are really still waiting
     // a doc from before this list existed: start it from the log lines that carry an id (the new line is among them)
-    const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, 2000) }])
+    const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, 2000), ...(typeof entry.arch === "string" ? { arch: entry.arch.slice(0, 2000) } : {}) }])
       : (Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) })).reverse();
     let chars = 0;
     for (const e of list) chars += e.what.length;
@@ -82,57 +85,97 @@ export function prunePending(s) {
     if (lost) s.pending_dropped = (Number(s.pending_dropped) || 0) + lost;
   } catch {}
 }
-// The admin doc is about to be deleted (page switched off, timer ran out) or replaced (switched on again): its
-// receipts that the queue has not confirmed are kept in a KV key of their own - ids, times and texts only, no
-// session, no passcode. One KV read + write, only at that moment and only when there is something to keep. The
-// cron offers them to the queue; switching the page on again takes them back into the new admin doc.
-export const PARKED_KEY = "admin_events_pending";
-function joinReceipts(a, b) {
-  const seen = new Set(), list = [];
-  for (const e of [...a, ...b]) if (e && typeof e.id === "string" && typeof e.at === "string" && !seen.has(e.id)) { seen.add(e.id); list.push({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) }); }
-  list.sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
-  let chars = 0, cut = 0;
-  for (const e of list) chars += e.what.length;
-  while (list.length - cut > PENDING_MAX || (chars > PENDING_CHARS && list.length - cut > 1)) { chars -= list[cut].what.length; cut += 1; }
-  return { list: cut ? list.slice(cut) : list, cut };
-}
-const listOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && !queued.has(e.id));
-export async function parkReceipts(env, s) {
+// The admin doc is deleted (page switched off, timer ran out): its receipts that the queue has not confirmed
+// must not go with it. handOver() is called with the doc as it was; it returns AT ONCE and does its work in the
+// background (index.js waits for it with ctx.waitUntil), so the caller - which may hold the sign-in lock - never
+// waits for it and does no KV work for it:
+//   1. offer them to the queue (the usual tries). All taken -> done, no KV at all.
+//   2. what is left is kept aside in a KV key of ITS OWN, "admin_events_pending:<new id>" - ids, times and texts
+//      only (no session, no passcode). A key is written once and never read-and-rewritten, so nothing that is
+//      already kept aside can be overwritten, and a failed read can never be taken for "empty".
+//   3. the cron lists those keys and offers each one; a key is deleted only after the queue named all its ids, and
+//      because every set has its own key that delete can never remove a newer set.
+// Losses (receipts cut by the limit, or refused for good) are told to the queue once per key ("lost").
+export const PARKED_PREFIX = "admin_events_pending:";
+const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && typeof e.id === "string" && typeof e.at === "string" && !settled(e.id))
+  .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
+export function handOver(env, s) {
   try {
-    const mine = listOf(s), lost = Number(s && s.pending_dropped) || 0;
-    if (!mine.length && !lost) return false;
+    if (!env || !env.STATE || !s) return;
+    const all = Array.isArray(s.pending) ? { pending: s.pending.slice() } : { log: (s.log || []).slice() };
+    const lost0 = Number(s.pending_dropped) || 0;
+    if (!receiptsOf(all).length && !lost0) return;
     const raw = env.__rawState || env.STATE;
-    const old = await raw.get(PARKED_KEY, "json").catch(() => null);
-    const j = joinReceipts(old && Array.isArray(old.pending) ? old.pending : [], mine);
-    await raw.put(PARKED_KEY, JSON.stringify({ pending: j.list, dropped: (Number(old && old.dropped) || 0) + lost + j.cut }));
-    return true;
-  } catch (e) { warn("receipts could not be kept aside", e); return false; }
+    const e2 = { STATE: raw, AUTH_GUARD: env.AUTH_GUARD };
+    const gen = newEventId();
+    const p = (async () => {
+      await offer(e2, all).catch(() => null);
+      const src = Array.isArray(all.pending) ? all : { pending: receiptsOf(all).map((e) => ({ id: e.id, at: e.at, what: e.text })) };
+      const left = unsettledOf(src);
+      const lost = lost0 + src.pending.filter((e) => e && refused.has(e.id)).length;
+      if (!left.length) {
+        if (!lost) return;
+        const told = await evCall(e2, { op: "lost", n: lost, key: gen }).catch(() => null);
+        if (told && told.ok) return;
+      }
+      for (const wait of parkTries) {
+        if (wait) await sleep(wait);
+        try { await raw.put(PARKED_PREFIX + gen, JSON.stringify({ pending: left, dropped: lost })); return; } catch (e) { warn("receipts could not be kept aside (trying again)", e); }
+      }
+      // KV did not take them and the queue did not either: they are gone, and that is counted when the queue answers
+      const told = await evCall(e2, { op: "lost", n: left.length + lost, key: gen }).catch(() => null);
+      warn(`receipts lost: ${left.length} (KV and the queue could not be reached)${told && told.ok ? "; counted" : "; NOT counted"}`);
+    })().catch((e) => warn("receipts could not be handed over", e)).finally(() => running.delete(p));
+    running.add(p);
+  } catch (e) { warn("receipts could not be handed over", e); }
 }
-// The page is switched on again: the new admin doc `s` takes the receipts of the doc before it (`old`, when there
-// still is one) and the ones kept aside. -> true when there is a kept-aside key to delete AFTER `s` is saved.
-export async function takeReceipts(env, s, old) {
+// The page is switched on again while an admin doc is still there: the new doc `s` keeps that doc's unconfirmed
+// receipts and its loss count. No KV work, nothing awaited (the caller read `old` anyway, as it always did).
+export function carryReceipts(s, old) {
   try {
-    const raw = env.__rawState || env.STATE;
-    const parked = await raw.get(PARKED_KEY, "json").catch(() => null);
-    const j = joinReceipts(parked && Array.isArray(parked.pending) ? parked.pending : [], listOf(old));
-    s.pending = j.list;
-    const lost = (Number(parked && parked.dropped) || 0) + (Number(old && old.pending_dropped) || 0) + j.cut;
+    const list = unsettledOf(old);
+    if (list.length) s.pending = list;
+    const lost = Number(old && old.pending_dropped) || 0;
     if (lost) s.pending_dropped = lost;
-    return !!parked;
-  } catch (e) { warn("receipts could not be taken back", e); return false; }
+  } catch (e) { warn("receipts could not be carried over", e); }
 }
-export async function dropParked(env) { try { await (env.__rawState || env.STATE).delete(PARKED_KEY); } catch (e) { warn("the kept-aside receipts could not be removed", e); } }
+// The cron: offer the kept-aside sets (at most PARKED_PER_TICK a run). -> the queue's count after it, or null.
+export const PARKED_PER_TICK = 3;
+async function replayParked(env, e2, raw, t) {
+  if (typeof raw.list !== "function") return null;
+  let count = null;
+  const l = await raw.list({ prefix: PARKED_PREFIX, limit: 20 });
+  for (const k of (l && Array.isArray(l.keys) ? l.keys : []).slice(0, PARKED_PER_TICK)) {
+    const name = k && k.name;
+    if (typeof name !== "string" || !name.startsWith(PARKED_PREFIX)) continue;
+    const key = name.slice(PARKED_PREFIX.length);
+    let set;
+    try { set = await raw.get(name, "json"); } catch { continue; } // not readable now: it stays, the next run tries again
+    if (!set || typeof set !== "object") continue; // not there (any more), or not ours: never deleted on a guess
+    const r = await offer(e2, set, { tries: [0] });
+    if (!r) continue; // not every receipt is settled: the key stays
+    if (r.added && Number.isFinite(r.count)) count = r.count;
+    const lost = (Number(set.dropped) || 0) + (Array.isArray(set.pending) ? set.pending.filter((e) => e && refused.has(e.id)).length : 0);
+    if (lost) { const told = isId(key) ? await evCall(env, { op: "lost", n: lost, key }, t) : null; if (!told || !told.ok) continue; } // counted once per key, also when this run is repeated
+    try { await raw.delete(name); } catch (e) { warn("a handed-over set could not be removed (the next run does)", e); }
+  }
+  return count;
+}
+// The text that goes to the event files for one receipt: its own typed summary when the line has one (`arch`),
+// else the line. An older line of a saved preset (it listed what was typed into the repos box) is shortened.
+const OLD_PRESET_RE = /^(preset "[^"]*" saved: [a-z-]+), repos [\s\S]*$/;
+const archText = (e) => (typeof e.arch === "string" && e.arch ? e.arch : typeof e.what === "string" ? e.what.replace(OLD_PRESET_RE, "$1 (repo patterns not copied)") : "");
 // The archive record of one receipt: built from these three fields only, whatever else the entry holds.
 const receiptsOf = (s) => (s && Array.isArray(s.pending) ? s.pending
   : (s && Array.isArray(s.log) ? s.log : []).slice().reverse()) // a doc without the list: its log lines, oldest first
-  .filter((e) => e && typeof e.id === "string" && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" }));
+  .filter((e) => e && typeof e.id === "string" && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: archText(e) }));
 const settled = (id) => queued.has(id) || refused.has(id);
 
 // Offer the doc's receipts to the queue, OFFER_CHUNK at a time. A receipt counts as handed over only when the
 // queue's answer names its id (taken now or earlier); one it refuses for good is remembered as refused.
 // -> { ok: true, added, count? } when every receipt is settled, or null when some are not (queue not reached).
 export const OFFER_CHUNK = 100;
-async function offer(env, s, { tries = ADD_TRIES_MS } = {}) {
+async function offer(env, s, { tries = addTries } = {}) {
   let added = 0, last = null;
   if (!receiptsOf(s).some((e) => !settled(e.id))) return { ok: true, added: 0, skipped: true };
   for (const wait of tries) {
@@ -346,20 +389,10 @@ export async function eventsTick(env, opts = {}) {
         const raw = env.__rawState || env.STATE;
         const e2 = { STATE: raw, AUTH_GUARD: env.AUTH_GUARD };
         const doc = await raw.get("admin", "json");
-        let r = doc ? await offer(e2, doc, { tries: [0] }) : null;
+        const r = doc ? await offer(e2, doc, { tries: [0] }) : null;
         if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
-        if (!doc) { // the page is off: receipts kept aside when its doc went (one more KV read; the key is removed once the queue has them all)
-          const parked = await raw.get(PARKED_KEY, "json");
-          if (parked) {
-            r = await offer(e2, parked, { tries: [0] });
-            if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
-            if (r) {
-              const lost = (Number(parked.dropped) || 0) + (Array.isArray(parked.pending) ? parked.pending.filter((e) => e && refused.has(e.id)).length : 0);
-              const told = lost ? await evCall(env, { op: "lost", n: lost }, t) : { ok: true };
-              if (told && told.ok) await raw.delete(PARKED_KEY);
-            }
-          }
-        }
+        const c = await replayParked(env, e2, raw, t); // sets kept aside when an admin doc went (one KV list; reads only when there are any)
+        if (Number.isFinite(c)) d.count = c;
       } catch (e) { warn("receipts could not be offered again", e); }
     }
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once

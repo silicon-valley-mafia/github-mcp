@@ -30,7 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
-import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, parkReceipts, takeReceipts, dropParked } from "./admin-events-routes.js";
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, handOver, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -50,7 +50,14 @@ const notFound = () => j({ error: "not found" }, 404);
 async function loadState(env) {
   const s = await env.STATE.get("admin", "json");
   if (!s || !s.enabled) return null;
-  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await expireAdmin(env, s); return null; }
+  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
+    await expireAdmin(env, s);
+    if (env.__stateLocked) return null;
+    // read without the lock, `s` may have been an old copy of a page that was switched on again or whose timer
+    // was extended: then nothing was deleted, and the newest doc decides
+    const now = await withStateLock(env, (e) => e.STATE.get("admin", "json"));
+    return now && now.enabled && !(now.expires_at && Date.parse(now.expires_at) <= Date.now()) ? now : null;
+  }
   return s;
 }
 
@@ -59,11 +66,25 @@ async function loadState(env) {
 // GitHub), so it starts the workflow "admin page - DISABLE", which deletes the file. A KV mark "admin_cleanup" keeps
 // the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
 // run out while nobody opens the page.
+// The SAME admin doc (not one that was switched on again in the meantime)?
+const sameAdmin = (a, b) => !!a && !!b && a.enabled_at === b.enabled_at && a.expires_at === b.expires_at && a.pass_hash === b.pass_hash;
+// Delete the admin doc `s` because its timer ran out - only if it is still that doc. Under the state lock `s` was
+// read in this same locked step, so nothing can have changed: exactly main's two KV writes. Without the lock (a
+// GET, the cron) `s` may be an older copy: the doc is looked at again UNDER the lock, and a page that was switched
+// on again in between is left alone. -> true when it was deleted.
+async function deleteExpired(env, s) {
+  const go = async (e, check) => {
+    if (check && !sameAdmin(await e.STATE.get("admin", "json"), s)) return false;
+    await e.STATE.delete("admin");
+    await e.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+    return true;
+  };
+  const done = env.__stateLocked ? await go(env, false) : await withStateLock(env, (e) => go(e, true));
+  if (done) handOver(env, s); // B3: its unconfirmed receipts - in the background, never waited for
+  return done;
+}
 async function expireAdmin(env, s) {
-  await parkReceipts(env, s); // B3: the doc goes; receipts the queue has not confirmed are kept aside first
-  queueEvents(env, s);
-  await env.STATE.delete("admin");
-  await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  if (!(await deleteExpired(env, s))) return;
   // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
   // it must not be waited for - every other sign-in and save would wait behind it. The page is off already and the
   // mark is stored, so the call runs right after the lock is given back, or (no such list) at the next cron run.
@@ -77,12 +98,7 @@ async function expireAdmin(env, s) {
 // Returns "none" | "dispatched" | "error: ..". Safe to call often: does nothing without a mark.
 export async function adminCleanupTick(env) {
   const s = await env.STATE.get("admin", "json");
-  if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
-    await parkReceipts(env, s);
-    queueEvents(env, s);
-    await env.STATE.delete("admin");
-    await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
-  }
+  if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) await deleteExpired(env, s);
   const mark = await env.STATE.get("admin_cleanup", "json");
   if (!mark) return "none";
   const repo = env.GH_REPO;
@@ -408,7 +424,8 @@ async function suggestions(env) {
 // log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
 // (admin-events-routes.js).
 async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
-function logEvent(s, what) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }
+// arch (optional): what goes to the event files instead of `what` - a typed summary, for lines that show text the owner typed
+function logEvent(s, what, arch) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, typeof arch === "string" ? { ...e, arch: scrubEvent(arch) } : e); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -468,7 +485,6 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
-    await parkReceipts(env, await env.STATE.get("admin", "json").catch(() => null)); // B3: receipts not yet in the queue outlive the doc
     await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
@@ -484,10 +500,9 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     // A pending clean-up from an earlier expiry must not run now: it would delete the passcode this run just wrote.
     await env.STATE.delete("admin_cleanup");
     const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: wanted || (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
-    const parked = await takeReceipts(env, s, old); // B3: receipts of the doc before and the ones kept aside
+    carryReceipts(s, old); // B3: the unconfirmed receipts of the doc before (no KV work, nothing awaited)
     logEvent(s, `enabled by workflow (new passcode; earlier sessions ended; login mode: ${loginMode(s, env)})`);
     await saveState(env, s);
-    if (parked) await dropParked(env);
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
   }
@@ -562,6 +577,18 @@ export async function adminLockFree(request, path) {
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
   try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
 }
+async function docBeforeDisable(request, env, path, deps) {
+  try {
+    if (path !== "/admin/control" || !env.STATE) return null;
+    const len = Number(request.headers.get("content-length"));
+    if (Number.isFinite(len) && len > 2000) return null; // a disable request is a few bytes
+    const t = await request.clone().text();
+    if (t.length > 2000) return null;
+    const b = JSON.parse(t);
+    if (!b || b.action !== "disable" || !(await deps.runnerKeyOk(request, env))) return null;
+    return await env.STATE.get("admin", "json");
+  } catch { return null; }
+}
 async function eventsFlushRequest(request, path) {
   if (path !== "/admin/api/events" || !(await adminLockFree(request, path))) return false;
   const cl = request.headers.get("content-length");
@@ -584,8 +611,13 @@ export async function handleAdmin(request, env, path, deps) {
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
+  // B3 / B6: switching the page off deletes the admin doc. Under the lock that is exactly what it is on main (three
+  // deletes, no read). The doc's unconfirmed receipts are read HERE, before the lock is asked for, and handed over
+  // after it was given back - in the background.
+  const before = await docBeforeDisable(request, env, path, deps);
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
+  if (before && res.status === 200) handOver(env, before);
   return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
@@ -1082,7 +1114,8 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!all[name] && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
       const n = normalizeProfile(f, "read-only");
       all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
-      logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`);
+      // B4: Recent admin events shows the line as before; the event files get the tier and a COUNT of the repo patterns, not what was typed
+      logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`, `preset "${name}" saved: ${n.tier}, ${n.repos.length} repo pattern(s)`);
     } else if (b.action === "delete") {
       if (!all[name]) return j({ error: `no preset "${name}"` }, 404);
       delete all[name];
