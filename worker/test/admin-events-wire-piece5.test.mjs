@@ -1,15 +1,18 @@
-// Weekly admin-event files, piece 5 (first review S8, S9, S12 server side; B5 permit).
+// Weekly admin-event files, pieces 5 and 6 (first review S8, S9, S12 server side; B5 permit).
 //   S8  one budget of calls to other servers for a whole cron run: the older jobs come first, the event files use
-//       what is left (Cloudflare Free: 50 per run).
+//       what is left (Cloudflare Free: 50 per run). Counted through a fetch that is handed to the jobs - nothing
+//       global; unknown -> only the event files are skipped.
 //   S9  the size of the file as it would be is checked BEFORE the PUT; the raw read is cut at the limit; a week
-//       that is full waits while the other weeks are written; nothing is ever deleted.
-//   B5  the queue records a permit when it clears a write; a settings change after that says how many writes to
-//       the old place may still start.
+//       that is full is set aside while the other weeks are written; nothing is ever deleted.
+//   B5  the queue records a permit when it clears a write, apart from the claim; a settings change after that says
+//       how many writes to the old place may still start.
 //   S12 Save carries the settings revision the page showed.
 // Sentinels are inert test values, never real secrets.
-import { evInit, evApply } from "../src/admin-events.js";
+import fs from "node:fs";
+import { evInit, evApply, isoWeek, EV_PERMIT_MS, EV_PERMIT_USE_MS, EV_FULL_RETRY_MS } from "../src/admin-events.js";
 import { evCall } from "../src/auth-guard.js";
-import { eventsTick, eventsFlush, cronBudget, CRON_EXTERNAL_MAX, CRON_KEEP_FREE, CRON_MIN_CALLS } from "../src/admin-events-routes.js";
+import { _setCronUncounted, CRON_UNCOUNTED } from "../src/index.js";
+import { eventsTick, eventsFlush, cronCalls, CRON_EXTERNAL_MAX, CRON_KEEP_FREE, CRON_MIN_CALLS } from "../src/admin-events-routes.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createHash } from "node:crypto";
@@ -122,33 +125,6 @@ const bigLine = (bytes) => { const head = '{"at":"2026-01-05T00:00:00.000Z","tex
 
 // ---------------------------------------------------------------- S8
 
-test("S8: cronBudget counts every call to another server while a cron run is on and puts fetch back afterwards", async () => {
-  let n = 0;
-  const stub = async () => { n++; return new Response("{}"); };
-  globalThis.fetch = stub;
-  const b = cronBudget();
-  assert.notEqual(globalThis.fetch, stub, "a counting pass-through is in place");
-  await fetch("https://api.github.com/a"); await fetch("https://api.github.com/b"); await fetch("https://api.github.com/c");
-  assert.equal(n, 3, "the calls go through unchanged");
-  assert.equal(b.used(), 3);
-  assert.equal(b.left(), CRON_EXTERNAL_MAX - CRON_KEEP_FREE - 3);
-  // two runs at once (two cron invocations in one isolate): both count, the first to end does not take the counter away
-  const b2 = cronBudget();
-  await fetch("https://api.github.com/d");
-  assert.equal(b.used(), 4); assert.equal(b2.used(), 1);
-  b.end();
-  await fetch("https://api.github.com/e");
-  assert.equal(b2.used(), 2);
-  b2.end();
-  assert.equal(globalThis.fetch, stub, "put back");
-  for (let i = 0; i < 60; i++) { /* nothing */ }
-  const b3 = cronBudget();
-  for (let i = 0; i < 60; i++) await fetch("https://api.github.com/x");
-  assert.equal(b3.left(), 0, "never below zero");
-  b3.end();
-  assert.equal(CRON_EXTERNAL_MAX, 50, "Cloudflare Free: 50 calls to other servers per run");
-});
-
 test("S8: the cron starts no write when the run has too few calls left - and does not use up its 10 minutes; a write never makes more calls than it was given", async () => {
   const { env, cookie } = await setup();
   const g = github();
@@ -172,44 +148,6 @@ test("S8: the cron starts no write when the run has too few calls left - and doe
   const st = env.AUTH_GUARD.storage.get("ev"); st.start.cron = 0;
   assert.equal(await eventsTick(env, { maxCalls: 40 }), "flushed");
   assert.equal(queue(env).items.length, 0);
-});
-
-test("S8: scheduled() runs the event files after the other jobs, with the calls they left - other jobs that used the run's calls leave none for it", async () => {
-  const src = (await import("node:fs")).readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-  const sch = src.slice(src.indexOf("async scheduled(event, rawEnv, ctx)"), src.indexOf("budget.end()"));
-  const lines = sch.split("\n").filter((l) => /^\s*ctx\.waitUntil\(/.test(l));
-  assert.equal(lines.length, 7, "the seven older jobs are started as before, through ctx.waitUntil");
-  assert.ok(sch.includes("ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } };"), "every one of them is also remembered");
-  assert.ok(sch.includes("ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: budget.left() }))"), "the event files wait for them and get what is left");
-
-  const { env, cookie } = await setup();
-  const g = github();
-  let total = 0;
-  const counted = async (...a) => { total++; return g.fetch(...a); };
-  globalThis.fetch = counted;
-  assert.equal((await save(env, cookie)).s, 200);
-  await eventsIdle();
-  const waiting = queue(env).items.length;
-  assert.ok(waiting > 0);
-  // run 1: another job of the same run makes 40 calls (here: started with the first job) -> the event files do nothing
-  total = 0;
-  let burned = false;
-  const jobs = [];
-  await worker.scheduled({}, env, { waitUntil: (p) => { jobs.push(p); if (!burned) { burned = true; jobs.push(Promise.all(Array.from({ length: 40 }, () => fetch("https://example.com/other-job")))); } } });
-  await Promise.allSettled(jobs);
-  assert.equal(puts(g).length, 0, "no write: " + g.calls.join(", "));
-  assert.equal(queue(env).items.length, waiting, "the events wait for the next run");
-  assert.ok(total <= CRON_EXTERNAL_MAX, "calls in this run: " + total);
-  assert.equal(globalThis.fetch, counted, "the counter is gone after the run");
-  // run 2: the other jobs are quiet -> the events are written, and the whole run stays under the limit
-  total = 0;
-  const jobs2 = [];
-  await worker.scheduled({}, env, { waitUntil: (p) => jobs2.push(p) });
-  await Promise.allSettled(jobs2);
-  assert.equal(queue(env).items.length, 0, "written now");
-  assert.ok(puts(g).length >= 1);
-  assert.ok(total <= CRON_EXTERNAL_MAX - CRON_KEEP_FREE, "calls in this run: " + total);
-  assert.equal(globalThis.fetch, counted);
 });
 
 // ---------------------------------------------------------------- S9
@@ -288,44 +226,6 @@ test("S9: a week file that turns out bigger than announced is not read to its en
 
 // ---------------------------------------------------------------- B5 permit
 
-test("B5: the queue writes down a permit when it says yes to a write; a settings change after that names how many writes may still start (0 or 1)", () => {
-  const mk = () => {
-    let st = evInit(null);
-    const step = (op) => { const r = evApply(st, { now: 1000, new_id: "claim-id-5", ...op }); st = evInit(JSON.parse(JSON.stringify(r.state))); return r.out; }; // through storage every time
-    step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
-    step({ op: "add", events: [{ id: "evt_p5_000001", at: "2026-12-16T10:00:00.000Z", text: "x" }, { id: "evt_p5_000002", at: "2026-01-07T10:00:00.000Z", text: "y" }] });
-    return { step, c: step({ op: "claim", by: "page", lease: 60000 }), state: () => st };
-  };
-  const off = { op: "cfg_set", cfg: { on: false, repo: "a/b", branch: "main", identity: "main" }, base: 1 };
-  // no write was cleared yet: none can start
-  let q = mk();
-  let r = q.step(off);
-  assert.equal(r.revoked, true); assert.equal(r.may_start, 0);
-  assert.equal(q.step({ op: "check", claim: q.c.claim, ids: ["evt_p5_000001"] }).why, "superseded", "and the next question is answered no");
-  // one write was cleared: exactly one may still start, no second one
-  q = mk();
-  assert.deepEqual(q.step({ op: "check", claim: q.c.claim, ids: ["evt_p5_000002"] }), { ok: true });
-  assert.equal(q.state().claim.permit, true, "the permit is stored with the claim");
-  r = q.step(off);
-  assert.equal(r.revoked, true); assert.equal(r.may_start, 1);
-  assert.equal(q.step({ op: "check", claim: q.c.claim, ids: ["evt_p5_000001"] }).why, "superseded");
-  // that write was done and checked in: none is open
-  q = mk();
-  q.step({ op: "check", claim: q.c.claim, ids: ["evt_p5_000002"] });
-  assert.equal(q.step({ op: "progress", claim: q.c.claim, ids: ["evt_p5_000002"] }).stale, undefined);
-  assert.notEqual(q.state().claim.permit, true);
-  r = q.step(off);
-  assert.equal(r.may_start, 0);
-  // a refused question gives no permit
-  q = mk();
-  assert.equal(q.step({ op: "check", claim: q.c.claim, ids: ["evt_p5_other1"] }).why, "batch");
-  assert.notEqual(q.state().claim.permit, true);
-  // no write running at all: nothing to say
-  let st = evInit(null);
-  const a = evApply(st, { now: 1, op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
-  assert.equal(a.out.revoked, false); assert.equal(a.out.may_start, 0);
-});
-
 test("B5: switching off / another repository while a write runs tells the owner in the answer how many writes to the old place may still start", async () => {
   // (a) the save lands while a PUT is on its way: that one write was cleared before
   {
@@ -400,4 +300,239 @@ test("S12: Save sends the settings revision the page showed; the server compares
   assert.equal(ok.s, 200); assert.equal(ok.d.cfg.rev, 2); assert.equal(ok.d.cfg.on, false);
   // without rev (older page, scripts): as before
   assert.equal((await raw(env, "/admin/api/events", { body: cfg, cookie })).s, 200);
+});
+
+// ---------------------------------------------------------------- piece 6: S8 without anything global
+
+test("S8: cronCalls counts only the calls made through ITS fetch - nothing global is replaced, a request served at the same time is not counted", async () => {
+  let n = 0;
+  const stub = async () => { n++; return new Response("{}"); };
+  globalThis.fetch = stub;
+  const a = cronCalls(), b = cronCalls();
+  assert.equal(globalThis.fetch, stub, "the global fetch is left alone");
+  await a.fetch("https://api.github.com/a"); await a.fetch("https://api.github.com/b");
+  await fetch("https://example.com/a-live-request"); // e.g. an MCP call served by the same isolate
+  await b.fetch("https://api.github.com/c");
+  assert.equal(n, 4, "every call goes through unchanged");
+  assert.equal(a.used(), 2); assert.equal(b.used(), 1);
+  assert.equal(a.left(), CRON_EXTERNAL_MAX - CRON_KEEP_FREE - 2);
+  for (let i = 0; i < 60; i++) await a.fetch("https://api.github.com/x");
+  assert.equal(a.left(), 0, "never below zero");
+  assert.equal(b.left(), CRON_EXTERNAL_MAX - CRON_KEEP_FREE - 1);
+  assert.equal(CRON_EXTERNAL_MAX, 50, "Cloudflare Free: 50 calls to other servers per run");
+  // errors of the real fetch reach the caller as they are
+  globalThis.fetch = async () => { throw new Error("network down"); };
+  await assert.rejects(() => cronCalls().fetch("https://api.github.com/a"), /network down/);
+  const src = fs.readFileSync(new URL("../src/admin-events-routes.js", import.meta.url), "utf8") + fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  assert.equal(/globalThis\.fetch\s*=/.test(src), false);
+});
+
+test("S8: scheduled() hands the counting fetch to its jobs as a parameter; what is left unknown -> only the event files are skipped; a live request at the same time changes nothing", async () => {
+  const idx = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  const sch = idx.slice(idx.indexOf("async scheduled(event, rawEnv, ctx)"), idx.indexOf("eventsTick(env, { maxCalls:"));
+  assert.ok(sch.includes("ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));"));
+  assert.ok(sch.includes("ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));"));
+  assert.deepEqual(CRON_UNCOUNTED, ["housekeepingTick", "scheduleBackstopTick", "scheduleWatchTick", "rerunDroppedTick"], "the jobs that cannot be counted yet are named");
+  for (const j of CRON_UNCOUNTED) assert.ok(sch.includes(`ctx.waitUntil(${j}(env).catch(() => {}));`), j + " is started as before");
+  assert.equal(sch.split("\n").filter((l) => /^\s*ctx\.waitUntil\(/.test(l)).length, 7, "the seven older jobs, each through ctx.waitUntil as before");
+
+  const { env, cookie } = await setup();
+  const g = github();
+  let total = 0, dispatches = 0;
+  const counted = async (u, init) => { total++; if (/\/dispatches$/.test(String(u))) { dispatches++; return new Response(null, { status: 204 }); } return g.fetch(u, init); };
+  globalThis.fetch = counted;
+  assert.equal((await save(env, cookie)).s, 200);
+  await eventsIdle();
+  const waiting = queue(env).items.length;
+  assert.ok(waiting > 0);
+  const sched = async (extra) => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); if (extra) jobs.push(extra()); await Promise.allSettled(jobs); assert.equal(globalThis.fetch, counted, "the global fetch is the same function before, during and after"); };
+  // (1) as shipped: four jobs cannot be counted -> the cron writes no event file, everything else runs
+  total = 0;
+  await sched();
+  assert.equal(puts(g).length, 0, "no write: " + g.calls.join(", "));
+  assert.equal(g.calls.filter((c) => c.includes("/contents/")).length, 0);
+  assert.equal(queue(env).items.length, waiting); assert.equal(queue(env).claim, null);
+  // (2) every job counted (as after the follow-up): two of them start a workflow (2 calls), a live request makes 40 calls meanwhile
+  _setCronUncounted([]);
+  env.STATE.m.set("admin_cleanup", JSON.stringify({ at: "2026-12-16T00:00:00Z", tries: 0 }));
+  total = 0; dispatches = 0;
+  await sched(() => Promise.all(Array.from({ length: 40 }, () => fetch("https://example.com/live-request"))));
+  assert.equal(dispatches, 1, "the clean-up job ran, through the counting fetch");
+  assert.equal(queue(env).items.length, 0, "the event files were written although 40 other calls happened in the isolate");
+  assert.ok(puts(g).length >= 1);
+  assert.ok(total - 40 <= CRON_EXTERNAL_MAX - CRON_KEEP_FREE, "calls of this cron run: " + (total - 40));
+  _setCronUncounted(null);
+});
+
+test("S8: eventsTick with an unknown allowance writes nothing and claims nothing", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  assert.equal((await save(env, cookie)).s, 200);
+  await eventsIdle();
+  const before = Q(env);
+  for (const maxCalls of [null, undefined, NaN, "40"]) assert.equal(await eventsTick(env, { maxCalls }), "budget_unknown");
+  assert.equal(g.calls.length, 0); assert.equal(Q(env), before); assert.equal(queue(env).claim, null);
+  assert.equal(await eventsTick(env, { maxCalls: 40 }), "flushed");
+});
+
+// ---------------------------------------------------------------- piece 6: B5 permits apart from the claim
+
+test("B5: a permit outlives its claim - no second one while it is open, and a settings change counts every open one (never too low)", () => {
+  let st = evInit(null);
+  const step = (op) => { const r = evApply(st, { now: 1000, ...op }); st = evInit(JSON.parse(JSON.stringify(r.state))); return r.out; };
+  const off = (base, now) => step({ op: "cfg_set", cfg: { on: false, repo: "a/b", branch: "main", identity: "main" }, base, now });
+  step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
+  step({ op: "add", events: [{ id: "evt_p6_000001", at: "2026-12-16T10:00:00.000Z", text: "x" }] });
+  // writer A gets its go-ahead; the answer is on its way; A's lease runs out
+  const a = step({ op: "claim", by: "page", lease: 1000, new_id: "claim-A-0001" });
+  assert.deepEqual(step({ op: "check", claim: a.claim, ids: ["evt_p6_000001"] }), { ok: true });
+  assert.equal(st.permits.length, 1);
+  const b = step({ op: "claim", by: "page", lease: 60000, new_id: "claim-B-0001", now: 5000 });
+  assert.equal(b.claim, "claim-B-0001", "A's lease ran out: B has the job");
+  assert.equal(st.permits.length, 1, "A's permit is still on record");
+  // B asks while A's permit is open: no second go-ahead
+  assert.deepEqual(step({ op: "check", claim: b.claim, ids: ["evt_p6_000001"], now: 6000 }), { stale: true, why: "permit" });
+  assert.equal(st.permits.length, 1);
+  // the owner switches off now: one write may still start (A's) - not zero, and not two
+  let st0 = st;
+  assert.equal(off(1, 7000).may_start, 1);
+  st = st0;
+  // A reports (its claim is gone, but its report settles its permit) -> B may get one
+  assert.equal(step({ op: "done", claim: a.claim, ids: [], result: { ok: false }, now: 8000 }).why, "gone");
+  assert.equal(st.permits.length, 0);
+  assert.deepEqual(step({ op: "check", claim: b.claim, ids: ["evt_p6_000001"], now: 9000 }), { ok: true });
+  st0 = st;
+  assert.equal(off(1, 9500).may_start, 1);
+  st = st0;
+  // or: A never reports. Its permit runs out after EV_PERMIT_MS (A may not use a go-ahead older than EV_PERMIT_USE_MS)
+  st = evInit(null);
+  step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
+  step({ op: "add", events: [{ id: "evt_p6_000001", at: "2026-12-16T10:00:00.000Z", text: "x" }] });
+  const a2 = step({ op: "claim", by: "page", lease: 1000, new_id: "claim-A-0002" });
+  step({ op: "check", claim: a2.claim, ids: [] });
+  const b2 = step({ op: "claim", by: "page", lease: 300000, new_id: "claim-B-0002", now: 3000 });
+  assert.equal(step({ op: "check", claim: b2.claim, ids: [], now: 1000 + EV_PERMIT_MS - 1 }).why, "permit");
+  assert.deepEqual(step({ op: "check", claim: b2.claim, ids: [], now: 1000 + EV_PERMIT_MS }), { ok: true });
+  assert.equal(off(1, 1000 + EV_PERMIT_MS + 5).may_start, 1, "only B's is open now");
+  assert.ok(EV_PERMIT_USE_MS * 2 <= EV_PERMIT_MS, "a go-ahead is usable for much less time than the queue keeps it open");
+  // the same writer asking for its next file replaces its own permit (one file at a time)
+  st = evInit(null);
+  step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
+  step({ op: "add", events: [{ id: "evt_p6_000001", at: "2026-12-16T10:00:00.000Z", text: "x" }] });
+  const c = step({ op: "claim", by: "page", lease: 60000, new_id: "claim-C-0001" });
+  step({ op: "check", claim: c.claim, ids: [] }); step({ op: "check", claim: c.claim, ids: [], now: 1500 });
+  assert.equal(st.permits.length, 1);
+  assert.equal(step({ op: "progress", claim: c.claim, ids: [], now: 1600 }).ok, true);
+  assert.equal(st.permits.length, 0);
+  assert.equal(off(1, 1700).may_start, 0);
+});
+
+test("B5: a go-ahead that arrives late is not used by the writer - no PUT, the events stay; an open permit of an earlier writer stops the next one", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  assert.equal((await save(env, cookie)).s, 200);
+  await eventsIdle();
+  const n = queue(env).items.length;
+  const r = await eventsFlush(env, { by: "page", permitUseMs: -1 }); // every answer counts as "too late"
+  assert.equal(r.ok, false);
+  assert.match(r.errors[0].error, /go-ahead for this write arrived too late to be used/);
+  assert.equal(puts(g).length, 0, "nothing was sent");
+  assert.equal(queue(env).items.length, n);
+  assert.equal(queue(env).permits.length, 0, "the writer's report settled the permit it did not use");
+  // an earlier writer's permit is open (its claim is long gone)
+  const st = env.AUTH_GUARD.storage.get("ev");
+  st.permits = [{ claim: "claim-old-0001", job: 1, at: Date.now(), until: Date.now() + 20000 }];
+  const f = await flush(env, cookie);
+  assert.equal(f.s, 502, f.text);
+  assert.match(f.d.error, /an earlier write may still be sending its last file/);
+  assert.equal(puts(g).length, 0);
+  const off = await raw(env, "/admin/api/events", { body: { action: "config", on: false, repo: REPO, branch: "main", identity: "main" }, cookie });
+  assert.equal(off.s, 200); assert.equal(off.d.may_start, 1, "said although no write is running right now");
+  assert.match(off.d.note, /^An earlier write to the old place may not be over, and one file had already been cleared for writing: at most 1 more write to the old place may still start\./);
+});
+
+// ---------------------------------------------------------------- piece 6: S9 full weeks never hold up the others
+
+test("S9: the queue hands out the weeks that can be written first; full weeks are set aside and come after them, the one tried longest ago first", () => {
+  let st = evInit(null);
+  const step = (op) => { const r = evApply(st, { now: 1000, ...op }); st = evInit(JSON.parse(JSON.stringify(r.state))); return r.out; };
+  const wk = (i) => `events/2026/W${String(i).padStart(2, "0")}.jsonl`;
+  step({ op: "cfg_set", cfg: { on: true, repo: "a/b", branch: "main", identity: "main" }, base: 0 });
+  // one event in each of the weeks 2..7 of 2026
+  step({ op: "add", events: [2, 3, 4, 5, 6, 7].map((w) => ({ id: "evt_p6_w" + String(w).padStart(5, "0"), at: new Date(Date.UTC(2026, 0, 7 + (w - 2) * 7, 10)).toISOString(), text: "w" + w })) });
+  const weeksOf = (c) => [...new Set(c.items.map((e) => isoWeek(e.at).path))];
+  let c = step({ op: "claim", by: "page", lease: 60000, new_id: "claim-s9-001", max_weeks: 4 });
+  assert.deepEqual(weeksOf(c), [wk(2), wk(3), wk(4), wk(5)]);
+  step({ op: "progress", claim: c.claim, ids: [], full: [wk(2)], now: 1100 });
+  step({ op: "progress", claim: c.claim, ids: [], full: [wk(3), "not/a/week", wk(4)], now: 1200 });
+  step({ op: "progress", claim: c.claim, ids: [], full: [wk(5)], now: 1300 });
+  step({ op: "done", claim: c.claim, ids: [], result: { ok: false }, now: 1400 });
+  assert.deepEqual(Object.keys(st.full).sort(), [wk(2), wk(3), wk(4), wk(5)]);
+  // the cron: only the weeks that are not set aside
+  c = step({ op: "claim", by: "cron", lease: 60000, new_id: "claim-s9-002", max_weeks: 4, now: 2000 });
+  assert.deepEqual(weeksOf(c), [wk(6), wk(7)], "the full ones are not handed out again so soon");
+  step({ op: "done", claim: c.claim, ids: c.items.map((e) => e.id), result: { ok: true }, now: 2100 });
+  assert.equal(step({ op: "claim", by: "cron", lease: 60000, new_id: "claim-s9-003", now: 2200 }).full_only, true, "only full weeks wait: the cron has nothing to do");
+  assert.equal(st.claim, null);
+  // "Write now" (the owner asked): the full ones too, the one tried longest ago first
+  c = step({ op: "claim", by: "page", retry_full: true, lease: 60000, new_id: "claim-s9-004", max_weeks: 2, now: 2300 });
+  assert.deepEqual(weeksOf(c), [wk(2), wk(3)]);
+  step({ op: "progress", claim: c.claim, ids: [], full: [wk(2), wk(3)], now: 2400 });
+  step({ op: "done", claim: c.claim, ids: [], result: { ok: false }, now: 2500 });
+  c = step({ op: "claim", by: "page", retry_full: true, lease: 60000, new_id: "claim-s9-005", max_weeks: 2, now: 2600 });
+  assert.deepEqual(weeksOf(c), [wk(4), wk(5)], "the next two - not the same two again");
+  step({ op: "done", claim: c.claim, ids: [], result: { ok: false }, now: 2700 });
+  // the cron after the waiting time
+  c = step({ op: "claim", by: "cron", lease: 60000, new_id: "claim-s9-006", max_weeks: 4, now: 1300 + EV_FULL_RETRY_MS });
+  assert.deepEqual(weeksOf(c).sort(), [wk(4), wk(5)], "due again: those whose 6 hours are over");
+  // a week whose events are gone is no longer listed
+  step({ op: "done", claim: c.claim, ids: c.items.map((e) => e.id), result: { ok: true }, now: 1400 + EV_FULL_RETRY_MS });
+  step({ op: "claim", by: "page", retry_full: true, lease: 60000, new_id: "claim-s9-007", now: 1500 + EV_FULL_RETRY_MS });
+  assert.deepEqual(Object.keys(st.full).sort(), [wk(2), wk(3)]);
+  assert.deepEqual(evApply(st, { op: "info", now: 1 }).out.full, [wk(2), wk(3)]);
+});
+
+test("S9: four full weeks ahead of a writable one - the writable week is written by the next write; the full ones keep their events and files", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  assert.equal((await save(env, cookie)).s, 200);
+  await eventsIdle();
+  assert.equal((await flush(env, cookie)).s, 200); // this week's events are out of the way
+  const wk = (i) => `events/2026/W${String(i).padStart(2, "0")}.jsonl`;
+  const big = bigLine(1999990);
+  for (const w of [2, 3, 4, 5]) g.files.set(wk(w), { text: big, sha: "seed" });
+  await evCall(env, { op: "add", events: [2, 3, 4, 5, 6].map((w) => ({ id: "evt_p6_w" + String(w).padStart(5, "0"), at: new Date(Date.UTC(2026, 0, 7 + (w - 2) * 7, 10)).toISOString(), text: "w" + w })) });
+  const f1 = await flush(env, cookie);
+  assert.equal(f1.s, 502, f1.text);
+  assert.ok(f1.d.blocked.length >= 3, "blocked: " + f1.d.blocked.join(", "));
+  assert.equal(puts(g).length, 1, "nothing was written to a full file");
+  const f2 = await flush(env, cookie);
+  assert.ok(f2.d.wrote.includes(wk(6)), "the writable week is written now: " + f2.text);
+  assert.match(g.files.get(wk(6)).text, /evt_p6_w00006/);
+  for (const w of [2, 3, 4, 5]) assert.equal(g.files.get(wk(w)).text, big, "the full file is as it was");
+  assert.equal(g.calls.some((c) => c.startsWith("DELETE ")), false);
+  await flush(env, cookie);
+  assert.deepEqual(queue(env).items.map((e) => e.id), [2, 3, 4, 5].map((w) => "evt_p6_w" + String(w).padStart(5, "0")), "the events of the full weeks are all still waiting");
+  assert.deepEqual(Object.keys(queue(env).full).sort(), [2, 3, 4, 5].map(wk));
+  // the page says so
+  const get = await raw(env, "/admin/api/events", { method: "GET", cookie });
+  assert.deepEqual(get.d.outbox.full, [2, 3, 4, 5].map(wk));
+  // the cron leaves them alone for 6 hours (no call to GitHub), then tries again
+  const calls = g.calls.length;
+  await raw(env, "/admin/api/events", { body: { action: "config", on: true, repo: REPO, branch: "main", identity: "main" }, cookie });
+  await eventsIdle();
+  await flush(env, cookie);
+  const calls2 = g.calls.length;
+  env.AUTH_GUARD.storage.get("ev").start.cron = 0;
+  assert.equal(await eventsTick(env, { maxCalls: 40 }), "full");
+  assert.equal(g.calls.length, calls2, "no call for weeks that are set aside");
+  assert.ok(calls2 >= calls);
+  // the owner moved one file away: the next "Write now" writes that week
+  g.files.delete(wk(3));
+  const f3 = await flush(env, cookie);
+  assert.ok(f3.d.wrote.includes(wk(3)), f3.text);
+  assert.equal(queue(env).items.some((e) => e.id === "evt_p6_w00003"), false);
 });

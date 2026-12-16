@@ -189,6 +189,11 @@ test("B3: the receipt list is bounded and what falls out is counted; an older do
   globalThis.fetch = async () => new Response(null, { status: 204 });
   assert.equal((await raw(env, "/admin/api/timer", { body: { minutes: 5 }, cookie })).s, 404);
   await eventsIdle();
+  const rec = JSON.parse(env.STATE.m.get("admin"));
+  assert.equal(rec.enabled, false, "the page is off; what is left in the key is only the receipts");
+  assert.equal(rec.pending.some((e) => e.id === mine), true);
+  env.AUTH_GUARD.storage.get("ev").start.replay = 0; // the cron's next look at the receipts
+  await eventsTick(env);
   assert.equal(env.STATE.m.has("admin"), false);
   assert.equal(stQ(env).items.some((e) => e.id === mine), true);
 });

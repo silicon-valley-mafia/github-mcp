@@ -13,7 +13,7 @@
 
 export const VERSION = "0.42.0";
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
-import { eventsTick, eventsIdle, cronBudget } from "./admin-events-routes.js"; // weekly admin-event files
+import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
 import { rerunDroppedTick } from "./rerun-dropped.js";
@@ -77,7 +77,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -1403,6 +1403,12 @@ async function withSettings(env) {
   return out;
 }
 
+// S8: cron jobs whose calls to other servers cannot be counted yet (they call the global fetch and take no fetch
+// parameter). Take a name out of this list when its job takes one and scheduled() hands it net.fetch.
+// (oauthSweep only reads and writes KV: no call to another server, nothing to count.)
+export const CRON_UNCOUNTED = ["housekeepingTick", "scheduleBackstopTick", "scheduleWatchTick", "rerunDroppedTick"];
+let cronUncounted = CRON_UNCOUNTED;
+export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CRON_UNCOUNTED; } // tests only
 export default {
   async fetch(request, rawEnv, ctx) {
     const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
@@ -1478,20 +1484,23 @@ export default {
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
   async scheduled(event, rawEnv, ctx) {
     const env = wrapState(await withSettings(rawEnv)); // low list: cron jobs see the runtime settings like fetch does
-    // S8: every job below is started exactly as before; its promise is also kept, and its calls to other servers
-    // are counted, so that the event files (last line) only use what this run has left under the plan's limit.
-    const budget = cronBudget();
+    // S8: ONE counter of calls to other servers for this run. Its fetch is handed to the jobs as a parameter -
+    // nothing global is changed, and requests served at the same time are not counted. The event files run last
+    // and use only what the jobs before them left (Cloudflare Free: 50 per run).
+    const net = cronCalls();
     const jobs = [];
     const ctx0 = ctx;
-    ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are
-    ctx.waitUntil(adminCleanupTick(env).catch(() => {}));
-    ctx.waitUntil(snapshotTick(env).catch(() => {}));
+    ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are; their promises are also kept
+    ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
+    ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     ctx.waitUntil(scheduleBackstopTick(env).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
-    // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs, with the calls they left.
-    ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: budget.left() })).catch(() => {}).finally(() => budget.end()));
+    // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
+    // with the calls they left. CRON_UNCOUNTED: jobs that do not take the counting fetch yet - while there are
+    // any, what is left is not known and the event files are NOT written from the cron (maxCalls: null).
+    ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: cronUncounted.length ? null : net.left() })).catch(() => {}));
   },
 };

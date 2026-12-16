@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import worker, { _resetMemory } from "../src/index.js";
+import worker, { _resetMemory, _setCronUncounted } from "../src/index.js";
 import { sha256hex, adminLockFree } from "../src/admin.js";
 import { EVENTS_CFG_KEY, FLUSH_GAP_MS, DRAIN_MAX_CALLS, DRAIN_MAX_WEEKS, WEEK_FILE_MAX, queueEvents, eventsIdle, eventsTick, eventsFlush, loadEventsCfg, normEventsCfg, newEventId, _resetEventsMemory, REPLAY_GAP_MS } from "../src/admin-events-routes.js";
 import { evApply, evInit, isId, scrubEvent, OUTBOX_MAX } from "../src/admin-events.js";
@@ -692,6 +692,12 @@ test("cron: eventsTick / eventsFlush never throw; scheduled() runs the flush and
   const run = async () => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); return { jobs, done: await Promise.allSettled(jobs) }; };
   const g = github();
   globalThis.fetch = g.fetch;
+  // S8: while a cron job cannot have its calls counted, what is left for the event files is not known: nothing is written from the cron
+  const z = await run();
+  assert.ok(z.done.every((d) => d.status === "fulfilled"));
+  assert.equal(g.calls.filter((c) => c.includes("/contents/")).length, 0, "no call for the event files");
+  assert.equal(queue(env).items.length, 1); assert.equal(queue(env).claim, null);
+  _setCronUncounted([]); // from here: as when every job takes the counting fetch
   const a = await run();
   assert.ok(a.done.every((d) => d.status === "fulfilled"));
   assert.equal(g.text(REPO, "events/2026/W51.jsonl"), '{"at":"2026-12-16T10:00:00.000Z","text":"from the cron test","seq":1,"id":"cron-test-1"}\n');
@@ -710,7 +716,8 @@ test("cron: eventsTick / eventsFlush never throw; scheduled() runs the flush and
   const r = await eventsFlush(env, { cfg: { on: true, repo: REPO, branch: "main", identity: "main", rev: 1 } });
   assert.equal(r.status, 503);
   const idx = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-  assert.ok(idx.includes("ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: budget.left() })).catch(() => {}).finally(() => budget.end()));"), "own waitUntil, own catch, after the other jobs");
+  assert.ok(idx.includes("ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: cronUncounted.length ? null : net.left() })).catch(() => {}));"), "own waitUntil, own catch, after the other jobs");
+  assert.equal(/globalThis\.fetch\s*=/.test(idx + fs.readFileSync(new URL("../src/admin-events-routes.js", import.meta.url), "utf8")), false, "nothing replaces the global fetch");
   assert.match(idx, /try \{ ctx\.waitUntil\(eventsIdle\(\)\); \} catch \{\}/);
 });
 

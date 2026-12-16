@@ -13,39 +13,25 @@
 // KV cost: an admin save adds 0 KV reads and 0 KV writes. A cron run that is off / waiting / empty: 0 reads, 0
 // writes (one call to the object). A flush: 1 KV read (the settings), 0 writes. A settings save: 1 write.
 // Nothing here may break an admin save: noteEvent / queueEvents never throw and are never awaited by the save.
-import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT } from "./admin-events.js";
+import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT, EV_PERMIT_USE_MS } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
-import { evCall, _resetEvMemory } from "./auth-guard.js";
+import { evCall, _resetEvMemory, withStateLock } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
 // S8: one budget of calls to other servers for a whole cron run. Cloudflare's Free plan allows 50 per run, and
 // the other scheduled jobs (schedule watch, re-runs ...) were there first: they run, their calls are counted, and
 // the event files get what is left (minus CRON_KEEP_FREE), never more than DRAIN_MAX_CALLS. Fewer than
 // CRON_MIN_CALLS left -> nothing is started in this run (and the 10 minutes are not used up).
+// Counting: scheduled() makes ONE counter per run (cronCalls) and hands its fetch to each job as a parameter.
+// Nothing global is touched and no request served by the same isolate is counted. A job that does not take the
+// parameter cannot be counted: then what is left is NOT KNOWN, and only the event files are skipped in that run
+// (eventsTick: maxCalls null -> "budget_unknown").
 export const CRON_EXTERNAL_MAX = 50;
 export const CRON_KEEP_FREE = 4;
 export const CRON_MIN_CALLS = 4;
-// Counting: while a cron run is on, the global fetch is a pass-through that counts (KV and the lock object are
-// not fetch calls and are not counted). Calls of requests served by the same isolate at that moment are counted
-// too - that only makes the event files more careful. Put back when the last run ends.
-const cronRuns = new Set();
-let cronReal = null, cronWrapped = null;
-export function cronBudget() {
-  const c = { used: 0 };
-  try {
-    if (!cronRuns.size) {
-      cronReal = globalThis.fetch;
-      const real = cronReal;
-      cronWrapped = function countedFetch(...a) { for (const x of cronRuns) x.used += 1; return real(...a); };
-      globalThis.fetch = cronWrapped;
-    }
-    cronRuns.add(c);
-  } catch (e) { warn("the cron's call counter could not be set up", e); }
-  return {
-    used: () => c.used,
-    left: () => Math.max(0, CRON_EXTERNAL_MAX - CRON_KEEP_FREE - c.used),
-    end: () => { cronRuns.delete(c); if (!cronRuns.size && cronWrapped && globalThis.fetch === cronWrapped) globalThis.fetch = cronReal; },
-  };
+export function cronCalls() {
+  let used = 0;
+  return { fetch: (...a) => { used += 1; return fetch(...a); }, used: () => used, left: () => Math.max(0, CRON_EXTERNAL_MAX - CRON_KEEP_FREE - used) };
 }
 export const REPLAY_GAP_MS = 900000; // the cron offers the saved receipts again at most this often
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
@@ -64,9 +50,9 @@ let queued = new Set();
 let refused = new Set(); // ids the queue will never take // ids the queue has confirmed (this isolate): a save with nothing new makes no call
 let running = new Set(); // background offers that are not finished
 // tests: shorter waits between tries (back to the real ones with _resetEventsMemory)
-let addTries = ADD_TRIES_MS, parkTries = [0, 500, 2000];
-export function _setEventsTimings({ add, park } = {}) { if (Array.isArray(add)) addTries = add; if (Array.isArray(park)) parkTries = park; }
-export function _resetEventsMemory() { addTries = ADD_TRIES_MS; parkTries = [0, 500, 2000]; queued = new Set(); refused = new Set(); running = new Set(); _resetEvMemory(); }
+let addTries = ADD_TRIES_MS;
+export function _setEventsTimings({ add } = {}) { if (Array.isArray(add)) addTries = add; }
+export function _resetEventsMemory() { addTries = ADD_TRIES_MS; queued = new Set(); refused = new Set(); running = new Set(); _resetEvMemory(); }
 
 const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e || "")).slice(0, 160)); } catch {} };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
@@ -114,49 +100,37 @@ export function prunePending(s) {
     if (lost) s.pending_dropped = (Number(s.pending_dropped) || 0) + lost;
   } catch {}
 }
-// The admin doc is deleted (page switched off, timer ran out): its receipts that the queue has not confirmed
-// must not go with it. handOver() is called with the doc as it was; it returns AT ONCE and does its work in the
-// background (index.js waits for it with ctx.waitUntil), so the caller - which may hold the sign-in lock - never
-// waits for it and does no KV work for it:
-//   1. offer them to the queue (the usual tries). All taken -> done, no KV at all.
-//   2. what is left is kept aside in a KV key of ITS OWN, "admin_events_pending:<new id>" - ids, times and texts
-//      only (no session, no passcode). A key is written once and never read-and-rewritten, so nothing that is
-//      already kept aside can be overwritten, and a failed read can never be taken for "empty".
-//   3. the cron lists those keys and offers each one; a key is deleted only after the queue named all its ids, and
-//      because every set has its own key that delete can never remove a newer set.
-// Losses (receipts cut by the limit, or refused for good) are told to the queue once per key ("lost").
-export const PARKED_PREFIX = "admin_events_pending:";
+// The page goes off (switched off, timer ran out): on main the admin doc is deleted. Its receipts that the queue
+// has not confirmed must not go with it, and "handing them over afterwards" is not safe (the doc can change
+// between a read and the delete; work started after the delete may never finish). So the SAME step that takes the
+// page off keeps them: instead of deleting the key, the caller writes offDoc(doc) into it - a record with
+// `enabled: false` and nothing but the receipts (ids, times, texts) and the loss count: no passcode, no session,
+// no log. Everything that reads the admin key treats `enabled: false` as "no page". No receipts and no losses ->
+// offDoc() is null and the key is deleted exactly as on main. Nothing here waits for the queue or for GitHub.
+//   - switched on again: carryReceipts() moves them into the new doc (one write, as always).
+//   - the cron (every 15 minutes) offers them to the queue; when the queue named every id, retireOffDoc() counts
+//     the losses once (key = the record's own id) and deletes the record - under the save lock, and only if it is
+//     still that record (two KV calls; no call to the queue or to GitHub inside the lock).
 const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && typeof e.id === "string" && typeof e.at === "string" && !settled(e.id))
   .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
-export function handOver(env, s) {
+export function offDoc(s) {
   try {
-    if (!env || !env.STATE || !s) return;
-    const all = Array.isArray(s.pending) ? { pending: s.pending.slice() } : { log: (s.log || []).slice() };
-    const lost0 = Number(s.pending_dropped) || 0;
-    if (!receiptsOf(all).length && !lost0) return;
-    const raw = env.__rawState || env.STATE;
-    const e2 = { STATE: raw, AUTH_GUARD: env.AUTH_GUARD };
-    const gen = newEventId();
-    const p = (async () => {
-      await offer(e2, all).catch(() => null);
-      const src = Array.isArray(all.pending) ? all : { pending: receiptsOf(all).map((e) => ({ id: e.id, at: e.at, what: e.text })) };
-      const left = unsettledOf(src);
-      const lost = lost0 + src.pending.filter((e) => e && refused.has(e.id)).length;
-      if (!left.length) {
-        if (!lost) return;
-        const told = await evCall(e2, { op: "lost", n: lost, key: gen }).catch(() => null);
-        if (told && told.ok) return;
-      }
-      for (const wait of parkTries) {
-        if (wait) await sleep(wait);
-        try { await raw.put(PARKED_PREFIX + gen, JSON.stringify({ pending: left, dropped: lost })); return; } catch (e) { warn("receipts could not be kept aside (trying again)", e); }
-      }
-      // KV did not take them and the queue did not either: they are gone, and that is counted when the queue answers
-      const told = await evCall(e2, { op: "lost", n: left.length + lost, key: gen }).catch(() => null);
-      warn(`receipts lost: ${left.length} (KV and the queue could not be reached)${told && told.ok ? "; counted" : "; NOT counted"}`);
-    })().catch((e) => warn("receipts could not be handed over", e)).finally(() => running.delete(p));
-    running.add(p);
-  } catch (e) { warn("receipts could not be handed over", e); }
+    if (!s || typeof s !== "object") return null;
+    const src = Array.isArray(s.pending) ? s : { pending: receiptsOf(s).map((e) => ({ id: e.id, at: e.at, what: e.text })) }; // a doc from before the list: its log lines
+    const pending = unsettledOf(src);
+    const lost = (Number(s.pending_dropped) || 0) + src.pending.filter((e) => e && refused.has(e.id)).length;
+    if (!pending.length && !lost) return null;
+    return { enabled: false, off_at: new Date().toISOString(), tomb: isId(s.tomb) ? s.tomb : newEventId(), pending, ...(lost ? { pending_dropped: lost } : {}) };
+  } catch (e) { warn("the receipts of the page that went off could not be kept", e); return null; }
+}
+async function retireOffDoc(env, doc, t) {
+  if (!isId(doc.tomb)) return;
+  const lost = (Number(doc.pending_dropped) || 0) + (Array.isArray(doc.pending) ? doc.pending.filter((e) => e && refused.has(e.id)).length : 0);
+  if (lost) { const told = await evCall(env, { op: "lost", n: lost, key: doc.tomb }, t).catch(() => null); if (!told || !told.ok) return; } // counted once, also when this is repeated
+  await withStateLock(env, async (e) => {
+    const cur = await e.STATE.get("admin", "json");
+    if (cur && cur.enabled === false && cur.tomb === doc.tomb) await e.STATE.delete("admin"); // a page that was switched on again is never touched
+  });
 }
 // The page is switched on again while an admin doc is still there: the new doc `s` keeps that doc's unconfirmed
 // receipts and its loss count. No KV work, nothing awaited (the caller read `old` anyway, as it always did).
@@ -167,28 +141,6 @@ export function carryReceipts(s, old) {
     const lost = Number(old && old.pending_dropped) || 0;
     if (lost) s.pending_dropped = lost;
   } catch (e) { warn("receipts could not be carried over", e); }
-}
-// The cron: offer the kept-aside sets (at most PARKED_PER_TICK a run). -> the queue's count after it, or null.
-export const PARKED_PER_TICK = 3;
-async function replayParked(env, e2, raw, t) {
-  if (typeof raw.list !== "function") return null;
-  let count = null;
-  const l = await raw.list({ prefix: PARKED_PREFIX, limit: 20 });
-  for (const k of (l && Array.isArray(l.keys) ? l.keys : []).slice(0, PARKED_PER_TICK)) {
-    const name = k && k.name;
-    if (typeof name !== "string" || !name.startsWith(PARKED_PREFIX)) continue;
-    const key = name.slice(PARKED_PREFIX.length);
-    let set;
-    try { set = await raw.get(name, "json"); } catch { continue; } // not readable now: it stays, the next run tries again
-    if (!set || typeof set !== "object") continue; // not there (any more), or not ours: never deleted on a guess
-    const r = await offer(e2, set, { tries: [0] });
-    if (!r) continue; // not every receipt is settled: the key stays
-    if (r.added && Number.isFinite(r.count)) count = r.count;
-    const lost = (Number(set.dropped) || 0) + (Array.isArray(set.pending) ? set.pending.filter((e) => e && refused.has(e.id)).length : 0);
-    if (lost) { const told = isId(key) ? await evCall(env, { op: "lost", n: lost, key }, t) : null; if (!told || !told.ok) continue; } // counted once per key, also when this run is repeated
-    try { await raw.delete(name); } catch (e) { warn("a handed-over set could not be removed (the next run does)", e); }
-  }
-  return count;
 }
 // The text that goes to the event files for one receipt: its own typed summary when the line has one (`arch`),
 // else the line. An older line of a saved preset (it listed what was typed into the repos box) is shortened.
@@ -323,7 +275,7 @@ export async function eventsFlush(env, opts = {}) {
   try {
     // The job is made for the settings the QUEUE holds (they come back with the claim); a caller's own copy of
     // the settings is never used and never handed to the queue here. opts.rev = the revision the owner saw.
-    const ask = { op: "claim", by, max_weeks: DRAIN_MAX_WEEKS, ...(Number.isSafeInteger(opts.rev) ? { rev: opts.rev } : {}), ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
+    const ask = { op: "claim", by, max_weeks: DRAIN_MAX_WEEKS, ...(by === "page" ? { retry_full: true } : {}), ...(Number.isSafeInteger(opts.rev) ? { rev: opts.rev } : {}), ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
     let c = await evCall(env, ask, t);
     if (c && c.nocfg) { // the queue has never been told any settings (first run): it takes them from KV, once
       const first = await loadEventsCfg(env, t);
@@ -335,6 +287,7 @@ export async function eventsFlush(env, opts = {}) {
     if (c.norepo) return { error: "event files: no repository is set", status: 400 };
     if (c.off) return { skipped: "off" };
     if (c.wait) return { skipped: "wait" };
+    if (c.full_only) return { skipped: "full" }; // S9: only full weeks are waiting and it is not yet time to try them again
     if (c.empty) return { ok: true, wrote: [], left: 0, errors: [], stopped: false, more: false };
     if (c.busy) {
       if (by === "cron") return { skipped: "busy" };
@@ -357,8 +310,13 @@ export async function eventsFlush(env, opts = {}) {
     // Asked right before every write: is this still the job that may write (same job, settings not changed since,
     // lease not run out, only its own events)? Also for the main token. null = yes.
     const jobGuard = (ids) => async () => {
+      const asked = Date.now();
       const ok = await evCall(env, { op: "check", claim, ids }, t).catch(() => null);
+      // B5: the queue keeps this permit open for EV_PERMIT_MS. A "yes" that took longer than EV_PERMIT_USE_MS to
+      // arrive is not used: so once the queue has let a permit run out, the write it was for cannot start any more.
+      if (ok && ok.ok && Date.now() - asked > (Number.isFinite(opts.permitUseMs) ? opts.permitUseMs : EV_PERMIT_USE_MS)) return { status: 409, error: "event files: the queue's go-ahead for this write arrived too late to be used; writing stopped, the events stay waiting" };
       if (ok && ok.ok) return null;
+      if (ok && ok.why === "permit") return { status: 409, error: "event files: an earlier write may still be sending its last file; writing stopped, the events stay waiting - try again in half a minute" };
       out.superseded = !!(ok && ok.why === "superseded");
       return { status: 409, error: ok && ok.why === "superseded" ? "event files: the settings were changed while this write ran; writing stopped, the events stay waiting for the saved settings"
         : ok && ok.why === "expired" ? "event files: this write took too long and was given up; writing stopped, the events stay waiting"
@@ -392,7 +350,12 @@ export async function eventsFlush(env, opts = {}) {
           done.push(...ids);
           out.left = pr.left;
         }
-        if (r.errors.length && r.errors.every((e) => e.too_big)) { out.blocked.push(path); continue; } // S9: that week waits; the next ones go on
+        if (r.errors.length && r.errors.every((e) => e.too_big)) { // S9: that week is set aside in the queue (the cron tries it again in 6 hours, "Write now" every time - after the weeks that can be written); the next ones go on
+          out.blocked.push(path);
+          const pr = await evCall(env, { op: "progress", claim, ids: [], full: [path] }, t);
+          if (!pr || pr.stale) { out.stopped = true; out.superseded = !!(pr && pr.revoked); break; }
+          continue;
+        }
         if (r.stopped) { out.stopped = true; break; }
       }
       if (!out.more && c.items.length < c.total) out.more = true;
@@ -424,8 +387,7 @@ export async function eventsTick(env, opts = {}) {
         const doc = await raw.get("admin", "json");
         const r = doc ? await offer(e2, doc, { tries: [0] }) : null;
         if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
-        const c = await replayParked(env, e2, raw, t); // sets kept aside when an admin doc went (one KV list; reads only when there are any)
-        if (Number.isFinite(c)) d.count = c;
+        if (doc && doc.enabled === false && r) await retireOffDoc(env, doc, t); // every receipt of a page that is off is in the queue: its record can go
       } catch (e) { warn("receipts could not be offered again", e); }
     }
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once
@@ -438,6 +400,7 @@ export async function eventsTick(env, opts = {}) {
     if (!d.due) return "wait";
     if (!d.count) return "empty";
     if (d.busy) return "busy";
+    if (has(opts, "maxCalls") && !Number.isFinite(opts.maxCalls)) return "budget_unknown"; // S8: how many calls this run has left is not known: nothing is written from the cron
     if (Number.isFinite(opts.maxCalls) && opts.maxCalls < CRON_MIN_CALLS) return "budget"; // S8: the other cron jobs used the calls of this run; next run
     const r = await eventsFlush(env, { ...opts, by: "cron" }); // the settings come from the queue: no KV read
     if (r.skipped) return r.skipped;
@@ -486,7 +449,7 @@ export async function eventsGet(env, url, opts = {}) {
   const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
     // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
     // but not yet taken by the queue
-    outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy } : null,
+    outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy, ...(Array.isArray(info.full) && info.full.length ? { full: info.full.filter((p) => WEEK_PATH_RE.test(p)) } : {}) } : null,
     // receipts: kept with the admin doc until the queue confirmed them; dropped = lost because more than the limit waited there
     receipts: { kept: receiptsOf(s).length, dropped: Number(s && s.pending_dropped) || 0, max: PENDING_MAX },
     last: info ? lastResult(info.last) : null,
@@ -550,8 +513,8 @@ export async function eventsPost(env, b, opts = {}) {
   let copied = true;
   try { await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg)); } catch (e) { copied = false; warn("settings copy to KV failed (the queue has them)", e); }
   const moved = old.repo && cfg.repo && (old.repo !== cfg.repo || old.branch !== cfg.branch);
-  return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && m.revoked ? { may_start: m.may_start ? 1 : 0, note: m.may_start
-      ? "A write to the old place was still running, and one file had already been cleared for writing: at most 1 more write to the old place may still start. Nothing after that. What it wrote stays there; the waiting events go to the new place."
+  return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && (m.revoked || m.may_start) ? { may_start: Number(m.may_start) || 0, note: m.may_start
+      ? `${m.revoked ? "A write to the old place was still running" : "An earlier write to the old place may not be over"}, and ${m.may_start === 1 ? "one file" : m.may_start + " files"} had already been cleared for writing: at most ${m.may_start} more write${m.may_start === 1 ? "" : "s"} to the old place may still start. Nothing after that. What it wrote stays there; the waiting events go to the new place.`
       : "A write to the old place was still running. It starts no further write. What it wrote stays there; the waiting events go to the new place." } : {}) },
     log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}${moved ? ` (was ${old.repo}, branch ${old.branch}; waiting events go to the new place)` : ""}` };
 }

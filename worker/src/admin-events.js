@@ -437,6 +437,26 @@ export const EV_TEXT_BUDGET = 600000; // characters of event text kept in the qu
 export const EV_LEASE_MS = 120000;
 export const EV_LEASE_MAX_MS = 300000;
 
+// B5: a permit = the queue's "yes" to ONE write. It is kept in a list of its own, not on the claim, so a claim
+// that ran out or was replaced does not make it forgotten. It stays until its writer reports (progress / done), the
+// same writer asks for the next one, or EV_PERMIT_MS passed. The writer only uses a "yes" that arrived within
+// EV_PERMIT_USE_MS of asking (admin-events-routes.js), so after EV_PERMIT_MS that write can no longer start.
+// While another writer's permit is open no new one is given.
+export const EV_PERMIT_MS = 30000;
+export const EV_PERMIT_USE_MS = 10000;
+// S9: a week file that is full is set aside for a while, so the weeks that can be written always come first.
+export const EV_FULL_RETRY_MS = 21600000; // the cron tries a full week again after 6 hours
+export const EV_FULL_MAX = 60;
+const WEEK_PATH = /^events\/\d{4}\/W\d{2}\.jsonl$/;
+function evFull(v) {
+  const out = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const k of Object.keys(v).filter((p) => WEEK_PATH.test(p)).slice(0, EV_FULL_MAX)) {
+    const x = v[k];
+    if (x && typeof x === "object" && Number.isFinite(x.at)) out[k] = { at: x.at, until: Number.isFinite(x.until) ? x.until : x.at, n: Number.isSafeInteger(x.n) && x.n > 0 ? x.n : 1 };
+  }
+  return out;
+}
 export const EV_JOBS_MAX = 8; // results of the last jobs kept (for the page and for callers that joined one)
 // The settings as the queue keeps them: all five fields, each of its own form, or null.
 function evCfg(v) {
@@ -453,7 +473,10 @@ export function evInit(state) {
     v: 1, seq: o.seq, dropped: o.dropped, items: o.items,
     seen: Array.isArray(s.seen) ? s.seen.filter(isId).slice(-EV_SEEN_MAX) : [],
     claim: c ? { id: c.id, job: Number(c.job) || 0, dest: String(c.dest || ""), rev: Number(c.rev) || 0, by: String(c.by || ""), at: Number(c.at) || 0, until: Number(c.until) || 0,
-      ids: Array.isArray(c.ids) ? c.ids.filter(isId) : [], ...(c.revoked ? { revoked: true } : {}), ...(c.permit === true ? { permit: true } : {}) } : null,
+      ids: Array.isArray(c.ids) ? c.ids.filter(isId) : [], ...(c.revoked ? { revoked: true } : {}) } : null,
+    permits: (Array.isArray(s.permits) ? s.permits : []).filter((p) => p && typeof p === "object" && isId(p.claim) && Number.isFinite(p.until)).slice(-4)
+      .map((p) => ({ claim: p.claim, job: Number(p.job) || 0, at: Number(p.at) || 0, until: p.until })),
+    full: evFull(s.full),
     jobseq: Number.isSafeInteger(s.jobseq) && s.jobseq > 0 ? s.jobseq : 0,
     jobs: Array.isArray(s.jobs) ? s.jobs.filter((x) => x && typeof x === "object" && Number.isFinite(x.job)).slice(-EV_JOBS_MAX) : [],
     last: s.last && typeof s.last === "object" ? s.last : null,
@@ -462,7 +485,7 @@ export function evInit(state) {
     cfg: evCfg(s.cfg),
   };
 }
-const evNumbers = (st) => ({ count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
+const evNumbers = (st) => ({ ...(Object.keys(st.full).length ? { full: Object.keys(st.full).sort() } : {}), count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
 function evTrim(st) {
   let cut = Math.max(0, st.items.length - OUTBOX_MAX);
   let chars = 0;
@@ -519,6 +542,8 @@ export function evApply(state, op) {
   // The settings live HERE ({ on, repo, branch, identity, rev }); KV "events_cfg" is a copy for reading back when
   // this object has none. rev only ever goes up: a caller with an older copy cannot bring old settings back.
   const destOf = (c) => `${c.repo}@${c.branch}`;
+  const openPermits = () => st.permits.filter((p) => p.until > now);
+  const settle = (claim) => { const n = st.permits.length; st.permits = st.permits.filter((p) => p.claim !== claim && p.until > now); return st.permits.length !== n; };
   const supersede = () => { if (st.claim && st.cfg && st.claim.rev !== st.cfg.rev) st.claim.revoked = true; };
   // "cfg" { cfg }: take settings read from KV, only when they are NEWER than what is here (first run, lost storage)
   if (o.op === "cfg") {
@@ -537,7 +562,9 @@ export function evApply(state, op) {
     if (st.cfg && st.cfg.rev !== base) return keep({ ok: false, conflict: true, cfg: st.cfg }, false);
     st.cfg = { ...c, rev: (st.cfg ? st.cfg.rev : base) + 1 };
     const running = !!alive && !alive.revoked;
-    const mayStart = running && alive.permit === true ? 1 : 0; // writes to the old place that were already permitted
+    // B5: every permit that is still open is a write to the old place that may still start - whichever job it
+    // was given to, also one whose time ran out or that was replaced since.
+    const mayStart = openPermits().length;
     supersede();
     return keep({ ok: true, cfg: st.cfg, revoked: running, may_start: mayStart });
   }
@@ -587,16 +614,18 @@ export function evApply(state, op) {
     }
     if (!st.items.length) return keep({ empty: true }, changed);
     if (!isId(o.new_id)) return keep({ error: "bad claim id" }, changed);
-    const weeks = new Set();
     const max = Number.isInteger(o.max_weeks) && o.max_weeks > 0 ? o.max_weeks : 4;
-    const items = [];
-    for (const e of st.items) {
-      const w = isoWeek(e.at);
-      if (!w) continue;
-      if (!weeks.has(w.key) && weeks.size >= max) continue;
-      weeks.add(w.key);
-      items.push(e);
-    }
+    // S9: which weeks this job gets. First the weeks that are not set aside as full, oldest first; only then,
+    // if there is room, full weeks whose waiting time is over (o.retry_full: all of them - the owner asked), the
+    // one tried longest ago first. So a full week can never keep a writable one from being written.
+    const order = [], seenW = new Set();
+    for (const e of st.items) { const w = isoWeek(e.at); if (w && !seenW.has(w.path)) { seenW.add(w.path); order.push(w.path); } }
+    for (const p of Object.keys(st.full)) if (!seenW.has(p)) { delete st.full[p]; changed = true; } // nothing waits for that week any more
+    const open = order.filter((p) => !st.full[p]);
+    const again = order.filter((p) => st.full[p] && (o.retry_full === true || st.full[p].until <= now || now < st.full[p].at)).sort((a, b) => st.full[a].at - st.full[b].at);
+    const weeks = new Set([...open, ...again].slice(0, max));
+    if (!weeks.size) return keep({ full_only: true, full: Object.keys(st.full).length, total: st.items.length }, changed);
+    const items = st.items.filter((e) => { const w = isoWeek(e.at); return !!w && weeks.has(w.path); });
     st.jobseq += 1;
     st.claim = { id: o.new_id, job: st.jobseq, dest: destOf(st.cfg), rev: st.cfg.rev, by: o.by === "cron" ? "cron" : "page", at: now, until: now + leaseOf(o.lease), ids: items.map((e) => e.id) };
     if (o.by === "cron") st.start.cron = now;
@@ -610,21 +639,27 @@ export function evApply(state, op) {
     if (why) return keep({ stale: true, why }, false);
     // B5: "yes" is a PERMIT for one write, and it is written down here before the writer hears it. A change of the
     // settings that comes after this cannot take it back (the writer may already be sending); it is told that one
-    // more write to the old place may still start. The writer works on one file at a time, so one permit at most.
-    mine.permit = true;
+    // more write to the old place may still start. The permit is kept apart from the claim (see EV_PERMIT_MS).
+    if (openPermits().some((p) => p.claim !== mine.id)) return keep({ stale: true, why: "permit" }, false); // an earlier writer's permit is still open: no second one
+    st.permits = [{ claim: mine.id, job: mine.job, at: now, until: now + EV_PERMIT_MS }]; // (its own earlier one is over: a writer does one file at a time)
     return keep({ ok: true });
   }
 
   if (o.op === "progress" || o.op === "done") {
     const mine = st.claim && st.claim.id === o.claim ? st.claim : null;
-    if (!mine) return keep({ stale: true, why: "gone" }, false);
+    const settled = isId(o.claim) ? settle(o.claim) : false; // B5: this writer's write is over, whatever became of its claim
+    if (!mine) return keep({ stale: true, why: "gone" }, settled);
     const gone = idList(o.ids);
     const why = refuse(mine, [...gone]);
     if (o.op === "progress") {
-      if (why) return keep({ stale: true, why, ...(why === "superseded" ? { revoked: true } : {}) }, false);
+      if (why) return keep({ stale: true, why, ...(why === "superseded" ? { revoked: true } : {}) }, settled);
       if (gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
       mine.until = now + leaseOf(o.lease);
-      mine.permit = false; // the write it was for is done
+      // S9: weeks the writer found full are set aside (their events stay)
+      for (const p of (Array.isArray(o.full) ? o.full : []).filter((x) => typeof x === "string" && WEEK_PATH.test(x)).slice(0, 8)) {
+        if (!st.full[p] && Object.keys(st.full).length >= EV_FULL_MAX) continue;
+        st.full[p] = { at: now, until: now + EV_FULL_RETRY_MS, n: (st.full[p] ? st.full[p].n : 0) + 1 };
+      }
       return keep({ ok: true, left: st.items.length });
     }
     if (!why && gone.size) st.items = st.items.filter((e) => !gone.has(e.id));

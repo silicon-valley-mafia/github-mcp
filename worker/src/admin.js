@@ -30,7 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
-import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, handOver, carryReceipts } from "./admin-events-routes.js";
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, offDoc, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -69,19 +69,21 @@ async function loadState(env) {
 // The SAME admin doc (not one that was switched on again in the meantime)?
 const sameAdmin = (a, b) => !!a && !!b && a.enabled_at === b.enabled_at && a.expires_at === b.expires_at && a.pass_hash === b.pass_hash;
 // Delete the admin doc `s` because its timer ran out - only if it is still that doc. Under the state lock `s` was
-// read in this same locked step, so nothing can have changed: exactly main's two KV writes. Without the lock (a
+// read in this same locked step, so nothing can have changed: main's two KV writes. Without the lock (a
 // GET, the cron) `s` may be an older copy: the doc is looked at again UNDER the lock, and a page that was switched
 // on again in between is left alone. -> true when it was deleted.
 async function deleteExpired(env, s) {
   const go = async (e, check) => {
-    if (check && !sameAdmin(await e.STATE.get("admin", "json"), s)) return false;
-    await e.STATE.delete("admin");
+    let doc = s;
+    if (check) { doc = await e.STATE.get("admin", "json"); if (!sameAdmin(doc, s)) return false; }
+    // B3: receipts the event queue has not confirmed stay in this key, in the same step that takes the page off
+    // (a record with enabled: false and nothing but those receipts). None -> the key is deleted, as always.
+    const rest = offDoc(doc);
+    if (rest) await e.STATE.put("admin", JSON.stringify(rest)); else await e.STATE.delete("admin");
     await e.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
     return true;
   };
-  const done = env.__stateLocked ? await go(env, false) : await withStateLock(env, (e) => go(e, true));
-  if (done) handOver(env, s); // B3: its unconfirmed receipts - in the background, never waited for
-  return done;
+  return env.__stateLocked ? await go(env, false) : await withStateLock(env, (e) => go(e, true));
 }
 async function expireAdmin(env, s) {
   if (!(await deleteExpired(env, s))) return;
@@ -96,7 +98,7 @@ async function expireAdmin(env, s) {
 }
 
 // Returns "none" | "dispatched" | "error: ..". Safe to call often: does nothing without a mark.
-export async function adminCleanupTick(env) {
+export async function adminCleanupTick(env, f = fetch) { // f: the cron hands in a fetch that counts its calls (S8)
   const s = await env.STATE.get("admin", "json");
   if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) await deleteExpired(env, s);
   const mark = await env.STATE.get("admin_cleanup", "json");
@@ -105,7 +107,7 @@ export async function adminCleanupTick(env) {
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
   let status = 0;
   try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${env.ADMIN_DISABLE_WORKFLOW || "admin-disable.yml"}/dispatches`, {
+    const r = await f(`https://api.github.com/repos/${repo}/actions/workflows/${env.ADMIN_DISABLE_WORKFLOW || "admin-disable.yml"}/dispatches`, {
       method: "POST",
       headers: { authorization: `Bearer ${env.MCP_GH_PAT}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28",
         "user-agent": "custom-github-mcp", "content-type": "application/json" },
@@ -132,11 +134,11 @@ export async function adminCleanupTick(env) {
 // the request until the dispatch succeeded; the cron trigger retries it. Many saves in a row = one pending run
 // (concurrency group in the workflow).
 export const SNAPSHOT_KEY = "profiles_snapshot";
-async function dispatchWorkflow(env, file, inputs = null) {
+async function dispatchWorkflow(env, file, inputs = null, f = fetch) {
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return -1;
   try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
+    const r = await f(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
       method: "POST",
       headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp", "content-type": "application/json" },
@@ -202,11 +204,11 @@ export async function requestSnapshot(env, reason) {
   return snapshotTick(env);
 }
 // Returns "none" | "off" | "dispatched" | "error: ..". Safe to call often (cron): does nothing without a mark.
-export async function snapshotTick(env) {
+export async function snapshotTick(env, f = fetch) { // f: the cron hands in a fetch that counts its calls (S8)
   const mark = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
   if (!mark) return "none";
   if (String(env.PROFILE_SNAPSHOTS || "on").toLowerCase() === "off") { await env.STATE.delete(SNAPSHOT_KEY); return "off"; }
-  const status = await dispatchWorkflow(env, env.SNAPSHOT_WORKFLOW || "profiles-snapshot.yml");
+  const status = await dispatchWorkflow(env, env.SNAPSHOT_WORKFLOW || "profiles-snapshot.yml", null, f);
   if (status < 0) return "error: GH_REPO / MCP_GH_PAT not set";
   if (status === 204 || status === 200) { await env.STATE.delete(SNAPSHOT_KEY); return "dispatched"; }
   mark.tries = (Number(mark.tries) || 0) + 1;
@@ -284,7 +286,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   const s = await env.STATE.get("admin", "json");
-  if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+  if (s && s.enabled !== false) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
@@ -485,7 +487,11 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
-    await env.STATE.delete("admin");
+    // B3: receipts the event queue has not confirmed stay in this key - read and written in this one locked step,
+    // so no save can slip in between (one KV read more than before; nothing here waits for the queue or GitHub).
+    // No such receipts -> the key is deleted, as always.
+    const rest = offDoc(await env.STATE.get("admin", "json").catch(() => null));
+    if (rest) await env.STATE.put("admin", JSON.stringify(rest)); else await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
     return j({ ok: true, enabled: false });
@@ -529,7 +535,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     data.imported_at = new Date().toISOString();
     await saveProfiles(env, data);
     const s = await env.STATE.get("admin", "json");
-    if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
+    if (s && s.enabled !== false) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
     const snapshot = await requestSnapshot(env, `PROFILES_CONFIG import (${ids.length})`);
     return j({ ok: true, imported: ids.length, snapshot });
   }
@@ -552,7 +558,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     if (r.error) return j({ error: r.error }, r.status || 400);
     if (r.dry_run) return j(r); // G15b preview: nothing changed, no snapshot
     const s = await env.STATE.get("admin", "json");
-    if (s) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
+    if (s && s.enabled !== false) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
     const snapshot = await requestSnapshot(env, `restore ${r.from}`);
     return j({ ...r, snapshot });
   }
@@ -577,18 +583,6 @@ export async function adminLockFree(request, path) {
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
   try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
 }
-async function docBeforeDisable(request, env, path, deps) {
-  try {
-    if (path !== "/admin/control" || !env.STATE) return null;
-    const len = Number(request.headers.get("content-length"));
-    if (Number.isFinite(len) && len > 2000) return null; // a disable request is a few bytes
-    const t = await request.clone().text();
-    if (t.length > 2000) return null;
-    const b = JSON.parse(t);
-    if (!b || b.action !== "disable" || !(await deps.runnerKeyOk(request, env))) return null;
-    return await env.STATE.get("admin", "json");
-  } catch { return null; }
-}
 async function eventsFlushRequest(request, path) {
   if (path !== "/admin/api/events" || !(await adminLockFree(request, path))) return false;
   const cl = request.headers.get("content-length");
@@ -611,13 +605,8 @@ export async function handleAdmin(request, env, path, deps) {
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
-  // B3 / B6: switching the page off deletes the admin doc. Under the lock that is exactly what it is on main (three
-  // deletes, no read). The doc's unconfirmed receipts are read HERE, before the lock is asked for, and handed over
-  // after it was given back - in the background.
-  const before = await docBeforeDisable(request, env, path, deps);
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
-  if (before && res.status === 200) handOver(env, before);
   return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
@@ -1695,31 +1684,45 @@ $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
 /* events card */
-let evD=null,evW=null,evOk=false,evBusy=false;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+let evD=null,evW=null,evOk=false,evBusy=false,evUnk=false;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+const evSay=(t,ok)=>{$("evmsg").innerHTML='<span class="'+(ok?"ok":"err")+'">'+esc(t)+"</span>"};
+const evApi=async(p,b,ms)=>{try{return await api(p,b,ms)}catch(e){return {s:0,d:null,lost:true}}};
 const evForm=()=>({on:$("evon").checked,repo:$("evrepo").value.trim(),branch:$("evbranch").value.trim()});
 const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!==!!c.on||f.repo!==c.repo||(f.branch||"main")!==(c.branch||"main")};
-function evGate(){const ok=evOk&&!evBusy&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
+function evGate(){const ok=evOk&&!evBusy&&!evUnk&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
 $("evnote").textContent=!evOk?"":(evD.cfg.repo?"Saved: "+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:"Saved: "+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
-async function evLoad(fill){if(!onPage("overview"))return false;const {s,d}=await api("/admin/api/events");
-if(s!==200||!d||!d.cfg){if(s!==401){$("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
-const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;$("evretry").hidden=true;const c=d.cfg,o=d.outbox,l=d.last,rc=d.receipts;
+async function evLoad(fill){if(!onPage("overview"))return false;const r=await evApi("/admin/api/events"),s=r.s,d=r.d;
+if(s!==200||!d||!d.cfg){if(s!==401){if(r.lost)evSay("The server could not be reached. Nothing was loaded; what you typed is still here.");else $("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
+const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;evUnk=false;$("evretry").hidden=true;const c=d.cfg,o=d.outbox,l=d.last,rc=d.receipts;
 if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
-const n=o?o.count+(o.unqueued||0):0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
+const n=o?o.count+(o.unqueued||0):0,nf=o&&o.full?o.full.length:0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",nf?nf+(nf===1?" week file is":" week files are")+" full; "+(nf===1?"its":"their")+" events wait":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
 evGate();
 $("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
 sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
 for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
 $("evretry").onclick=async()=>{$("evmsg").textContent="loading…";if(await evLoad())$("evmsg").textContent=""};
-$("evsave").onclick=async()=>{if(!evOk||evBusy||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
+$("evsave").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
 if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
-evBusy=true;evGate();$("evmsg").textContent="saving…";const {s,d}=await api("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev});evBusy=false;
-if(s!==200){await evLoad();$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
-await evLoad(true);$("evmsg").innerHTML='<span class="ok">saved</span>';if(d.note)alert(d.note);load()};
-$("evflush").onclick=async()=>{if(!evOk||evBusy||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null;
+let r;evBusy=true;evGate();$("evmsg").textContent="saving…";try{r=await evApi("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev})}finally{evBusy=false;evGate()}
+if(r.lost){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Checking what is saved…");
+if(!(await evLoad())){evSay("Outcome unknown: the answer did not arrive, and what is saved could not be read. It may or may not be saved. Press Try again before you save again.");return}
+const n=evD.cfg;if(n.rev===c.rev)evSay("The answer did not arrive, and nothing is saved so far: the saved settings are unchanged. What you typed is still here; you can save again.");
+else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
+else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
+const {s,d}=r;if(s!==200){await evLoad();$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
+if(d.cfg&&Number.isFinite(d.cfg.rev))evD.cfg=d.cfg;evGate();evSay("saved",true);if(d.note)alert(d.note);
+if(!(await evLoad(true)))evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
+$("evflush").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null,was=evD.last?evD.last.at:"";
 if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
-evBusy=true;evGate();$("evmsg").textContent="writing…";const {s,d}=await api("/admin/api/events",{action:"flush",rev:c.rev},60000);evBusy=false;await evLoad();
+let r;evBusy=true;evGate();$("evmsg").textContent="writing…";try{r=await evApi("/admin/api/events",{action:"flush",rev:c.rev},60000)}finally{evBusy=false;evGate()}
+if(r.lost){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Checking…");
+if(!(await evLoad())){evSay("Outcome unknown: the answer did not arrive, and the state could not be read. The write may or may not have happened. Press Try again before you write again.");return}
+const o2=evD.outbox,l2=evD.last;if(o2&&o2.busy){evUnk=true;evGate();$("evretry").hidden=false;evSay("Outcome unknown so far: the answer did not arrive, and a write is running right now. Wait a moment, then press Try again.")}
+else if(l2&&l2.at!==was)evSay("The answer did not arrive, but the write ran (read back from the server): it "+(l2.ok?"worked":"failed"+(l2.error?" ("+l2.error+")":""))+".",!!l2.ok);
+else evSay("The answer did not arrive, and no write is on record since: nothing was written. You can press Write now again.");return}
+const {s,d}=r;await evLoad();
 $("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
 evGate();
 async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;

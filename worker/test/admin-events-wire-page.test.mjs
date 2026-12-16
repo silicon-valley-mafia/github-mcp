@@ -471,3 +471,130 @@ test("card S12: the status line says what is not known, what is running, unconfi
   assert.equal(await show({ ...base, cfg: { ...base.cfg, on: false }, last: { at: "2026-12-16T10:00:00.000Z", by: "page", ok: false, wrote: [], error: "no access" } }), "Off · 3 events are waiting to be written · last write 2026-12-16 10:00 UTC: failed (no access)");
   assert.equal(c.$("evsave").disabled, false, "confirmed again -> on again");
 });
+
+// ---------------------------------------------------------------- piece 6: S12 - requests that fail on the way
+
+// `how`: what happens to the card's requests - "lost-after" = the server gets and handles it, the answer never arrives
+const net = (c, how) => c.run(`if (typeof api0 === "undefined") { var api0 = api; } api = async (p, b, ms) => { const h = (${how})(p, b); if (h === "down") throw new Error("network"); if (h === "lost-after") { await api0(p, b, ms); throw new Error("network"); } return api0(p, b, ms); }`);
+const isPost = (action) => `(p, b) => (b && b.action === "${action}" ? "@" : "ok")`;
+
+test("card S12: a first load that fails on the way leaves the card off with 'Try again'; nothing stays stuck", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  net(c, `() => "down"`);
+  assert.equal(await c.run("evLoad()"), false, "no exception leaves the card");
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true);
+  assert.equal(c.$("evretry").hidden, false);
+  assert.match(c.$("evmsg").textContent, /^The server could not be reached\. Nothing was loaded/);
+  assert.match(c.$("evstat").textContent, /^The settings could not be loaded\./);
+  net(c, `() => "ok"`);
+  await c.$("evretry").onclick();
+  assert.equal(c.$("evsave").disabled, false); assert.equal(c.$("evretry").hidden, true);
+});
+
+test("card S12: Save whose answer is lost - the card is not left busy, says 'outcome unknown', reads back what is saved and then says which it was", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  // (a) the server saved, the answer was lost
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  net(c, isPost("config").replace('"@"', '"lost-after"'));
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).repo, "me/site", "it WAS saved");
+  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved (the answer was lost on the way; this was read back from the server)</span>');
+  assert.equal(c.$("evsave").disabled, false, "not stuck"); assert.equal(c.$("evflush").disabled, false);
+  assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch main$/);
+  assert.equal(c.t.loads, 1);
+  assert.doesNotMatch(c.$("evmsg").textContent, /did not save|not saved/i);
+  // (b) the request never got there
+  c.$("evbranch").value = "history"; c.$("evbranch").on.input();
+  c.t.answer = true;
+  net(c, isPost("config").replace('"@"', '"down"'));
+  const stored = env.STATE.m.get(EVENTS_CFG_KEY);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(env.STATE.m.get(EVENTS_CFG_KEY), stored);
+  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and nothing is saved so far: the saved settings are unchanged\. What you typed is still here; you can save again\.$/);
+  assert.equal(c.$("evbranch").value, "history", "the typed value is kept");
+  assert.equal(c.$("evsave").disabled, false);
+  // (c) the answer is lost AND what is saved cannot be read: unknown, both buttons off until a reload works
+  net(c, `() => "down"`);
+  const posts = c.t.posts.length;
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^Outcome unknown: the answer did not arrive, and what is saved could not be read\. It may or may not be saved\. Press Try again before you save again\.$/);
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true);
+  assert.equal(c.$("evretry").hidden, false);
+  await c.$("evsave").onclick(); await c.$("evflush").onclick();
+  assert.equal(c.t.posts.length, posts, "nothing can be sent while the outcome is unknown");
+  assert.equal(c.$("evbranch").value, "history");
+  net(c, `() => "ok"`);
+  await c.$("evretry").onclick();
+  assert.equal(c.$("evsave").disabled, false, "a reload that works settles it");
+  assert.equal(c.$("evbranch").value, "history", "still what was typed");
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).branch, "history");
+  assert.equal(c.t.posts.at(-1)[1].rev, 1, "with the revision that was read back");
+});
+
+test("card S12: a note in the save's answer (a write may still start) is shown before the card is refreshed, also when that refresh fails", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  c.run(`var api1 = api; api = async (p, b, ms) => { if (b && b.action === "config") return { s: 200, d: { ok: true, cfg: { on: true, repo: "me/site", branch: "main", identity: "main", rev: 5 }, may_start: 1, note: "at most 1 more write to the old place may still start" } }; throw new Error("network"); }`);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(c.t.told.at(-1), "at most 1 more write to the old place may still start");
+  assert.match(c.$("evmsg").textContent, /^saved - but the card could not be refreshed\. Press Try again\.$/);
+  assert.equal(c.run("evD.cfg.rev"), 5, "the revision of the answer is the one the next save sends");
+  assert.equal(c.$("evsave").disabled, false);
+});
+
+test("card S12: Write now whose answer is lost - not left busy; the card reads back whether the write ran", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick();
+  await c.settle();
+  await c.run("evLoad()");
+  // (a) the request never got there
+  net(c, isPost("flush").replace('"@"', '"down"'));
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and no write is on record since: nothing was written\. You can press Write now again\.$/);
+  assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 0);
+  assert.equal(c.$("evflush").disabled, false, "not stuck");
+  // (b) the write ran, the answer was lost
+  net(c, isPost("flush").replace('"@"', '"lost-after"'));
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 1);
+  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">The answer did not arrive, but the write ran (read back from the server): it worked.</span>');
+  assert.match(c.$("evstat").textContent, /nothing is waiting/);
+  assert.equal(c.$("evflush").disabled, false);
+  // (c) nothing can be read back: unknown, off until a reload works
+  net(c, `() => "down"`);
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^Outcome unknown: the answer did not arrive, and the state could not be read\. The write may or may not have happened\. Press Try again before you write again\.$/);
+  assert.equal(c.$("evflush").disabled, true); assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evretry").hidden, false);
+  net(c, `() => "ok"`);
+  await c.$("evretry").onclick();
+  assert.equal(c.$("evflush").disabled, false);
+  // (d) read back: a write is running right now -> wait, then Try again
+  c.run(`api = async (p, b, ms) => { if (b) throw new Error("network"); const r = await api0(p); r.d.outbox.busy = true; return r; }`);
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^Outcome unknown so far: the answer did not arrive, and a write is running right now\. Wait a moment, then press Try again\.$/);
+  assert.equal(c.$("evflush").disabled, true); assert.equal(c.$("evretry").hidden, false);
+  // the status line names full weeks
+  c.run(`api = async (p) => { const r = await api0(p); r.d.outbox.full = ["events/2026/W02.jsonl", "events/2026/W03.jsonl"]; return r; }`);
+  await c.run("evLoad(true)");
+  assert.match(c.$("evstat").textContent, / · 2 week files are full; their events wait/);
+});

@@ -657,34 +657,49 @@ The card **Keep the events for good** sits under the event list on the Overview 
   (tokens, keys, `password=`, cookies, runner tunnel addresses …). The queue is kept in the server's own lock object
   (a Durable Object), not in KV: **an admin save costs no extra KV write**. The event is saved with the change it
   describes (a line of the admin log); if the queue cannot be reached at that moment, the next save, page load or
-  "Write now" hands it over again - an event of a successful save is not lost.
+  "Write now" hands it over again. An event of a successful save is kept until the queue has it; the only ways to
+  lose one are the limits named below (too many waiting), and those are counted.
 - The cron trigger writes the queue to the repo when the feature is on and something is waiting, at most once per
-  10 minutes (also after a failed try); off / waiting / nothing to do costs no KV read and no KV write.
+  10 minutes (also after a failed try). Off / waiting / nothing to do costs no KV write; the only KV read is the
+  look at the receipts every 15 minutes (96 a day).
   `POST /admin/api/events {action:"flush"}` does it at once (needs `repo` set; works while `on` is false).
 - Only ONE write runs at a time. A second "Write now" (or the cron) during a write joins it instead of failing. A
   write is bound to the saved repository, branch and settings revision: if you change them while it runs, what it
   wrote stays where it was written (the last-write line names it) and the waiting events go to the new place.
 - One write handles at most 4 week files and 20 GitHub calls; the rest waits for the next one (`more: true`).
 - **The cron's calls are shared.** Cloudflare's Free plan allows 50 calls to other servers per cron run. The older
-  cron jobs (clean-up, schedule watch, re-runs ...) run first and their calls are counted; the event files start
-  only after them and use what is left (4 are kept spare, never more than 20). With fewer than 4 left nothing is
-  started in that run and the 10 minutes are not used up - the next run (5 minutes later) tries again.
+  cron jobs run first; the event files start only after them and use what is left (4 are kept spare, never more than
+  20). With fewer than 4 left nothing is started in that run and the 10 minutes are not used up. The calls are
+  counted by a fetch that the cron hands to each of its jobs - nothing global, and requests served at the same time
+  are not counted. **Limit of this version:** four older jobs (housekeeping, schedule backstop, schedule watch,
+  re-run of dropped jobs) do not take that fetch yet, so what is left is not known and **the cron does not write
+  event files at all** until they do (list `CRON_UNCOUNTED` in `worker/src/index.js`). Until then the events wait
+  in the queue and "Write now" writes them.
 - **A week file never grows past 2,000,000 bytes.** Before a write the size of the file as it would be (UTF-8
   bytes) is worked out; over the limit nothing is sent. Reading stops at the limit too (the announced size is
   looked at first, then the body is read in pieces and given up as soon as it is too long). That week's events stay
-  waiting, the other weeks are written all the same (`blocked` in the answer names the full week), and no file is
-  ever deleted or shortened. To free a full week, move its file away in the repository yourself.
+  waiting and no file is ever deleted or shortened. A full week is set aside in the queue (`outbox.full` in GET,
+  `blocked` in the answer of the write that found it): every write takes the weeks that can be written first, so a
+  full week never holds up another one. The cron tries a full week again after 6 hours; "Write now" tries the full
+  ones every time, after the others, the one tried longest ago first. To free a full week you can move its file
+  away in the repository; the next write then starts a new file for it.
 - **Changing the settings while a write runs.** The queue notes a permit each time it clears one file for writing.
-  If you switch off or choose another place after that, the answer of your save says so: `may_start: 1` and a note
-  "at most 1 more write to the old place may still start" (the cleared one - it may already be on its way), or
-  `may_start: 0` when nothing was cleared. Nothing further is written with the old settings.
+  A permit is kept apart from the job: it stays open until its writer reports back, or 30 seconds passed (a writer
+  does not use a go-ahead that took more than 10 seconds to arrive), also when the job's time ran out or another
+  job took over. While one is open no other writer gets one. If you switch off or choose another place, the answer
+  of your save says how many are open: `may_start: 1` and a note "at most 1 more write to the old place may still
+  start", or `may_start: 0`. Nothing further is written with the old settings.
 - **The card.** Save and "Write now" are off until the settings were loaded once (and while they cannot be
   confirmed). If loading fails, what you typed and what was loaded before stay; "Try again" reloads. Save sends
   the revision the card showed (`rev`); if another one was saved meanwhile the server changes nothing (400,
   `changed: true`) and a pop-up says so. "Write now" is off while the fields differ from what is saved, and asks
   in a pop-up that names the saved repository, branch, how many events wait (or "not known") and that what is
   written is kept forever; Cancel sends nothing. No password is asked. The status line also says when the number
-  waiting is not known, when a write is running, when the settings are unconfirmed and how many receipts were lost.
+  waiting is not known, when a write is running, when the settings are unconfirmed, how many week files are full
+  and how many receipts were lost. If the answer to Save or "Write now" does not arrive (network), the card says
+  "outcome unknown", reads back what is saved / whether a write ran and then says which it was; if that cannot be
+  read either, both buttons stay off until "Try again" works. A note about a write that may still start is shown
+  before the card refreshes.
 - **Known limits of this version** (planned for the full-version PR): repositories that use SHA-256 object ids are
   not supported, and GitHub's 422 answers are told apart only roughly (about the sha = try again, anything else =
   stop) (review item S10); the
@@ -709,14 +724,15 @@ The card **Keep the events for good** sits under the event list on the Overview 
   anywhere else.
 - The queue lives in an object instance of its own (`admin-events`), not in the one that sign-in and the save lock
   use, so queue work never makes a sign-in wait.
-- **Switching the page off, on again, or the timer running out** does under the save lock exactly what it did
-  before this feature (the same KV writes, nothing more), so a sign-in never waits for receipts. Receipts the queue
-  has not confirmed are handed over afterwards, in the background: first offered to the queue; what is left is kept
-  in a KV key of its own, `admin_events_pending:<id>` (ids, times and texts only), written once and never rewritten.
-  The cron offers those sets again and removes a key only when the queue named every id in it. Switching the page
-  on again while it is still on carries the unconfirmed receipts into the new admin doc. What is lost (too many
-  waiting, or KV and the queue both unreachable at that moment) is counted once (`receipts.dropped`, the queue's
-  `dropped`).
+- **Switching the page off, or the timer running out.** Receipts the queue has not confirmed stay in the `admin`
+  key, in the same locked step that takes the page off: instead of deleting the key, a record
+  `{ enabled: false, off_at, tomb, pending }` is written - ids, times and texts only; no passcode, no session, no
+  log. Everything treats it as "no page". With nothing unconfirmed the key is deleted as before. DISABLE reads the
+  admin doc once under the save lock for this (one read more than before; nothing there waits for the queue or
+  for GitHub), and `/admin/control` checks the runner key first and reads its body once, as before. Switching the
+  page on again carries the receipts into the new admin doc. The cron (every 15 minutes) offers them to the queue
+  and removes the record only when the queue named every id - under the save lock, and only if it is still that
+  record. What is lost (too many waiting) is counted once (`receipts.dropped`, the queue's `dropped`).
 - A timer that ran out deletes the page only if it is still the same page: one that was switched on again, or
   whose timer was extended, in the meantime is left alone.
 - A saved preset is written to the event files as tier + number of repo patterns; Recent admin events shows the
