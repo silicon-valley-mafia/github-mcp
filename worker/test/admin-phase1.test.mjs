@@ -10,6 +10,8 @@ import { riskyChanges } from "../src/admin-status.js";
 import { TIERS } from "../src/profiles.js";
 import { catalog } from "../src/full-app.js";
 import { readFileSync } from "node:fs";
+import { sealToken } from "../src/extra-tokens.js";
+import { DEVICE_KV } from "../src/app-device.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx";
@@ -73,6 +75,25 @@ test("D8: device sign-in start no longer writes the pairing code into Recent adm
   const line = src.split("\n").find((l) => l.includes('b.action === "device_start"'));
   assert.ok(line && !/user_code/.test(line), line);
   assert.match(line, /await saveState\(env, s\); return j\(r\);/, "the rest of the handler still runs");
+});
+
+test("D8 (review F6): device_start via the admin route - the answer has the pairing code, the stored events do not", async () => {
+  const env = await env1();
+  const cookie = await login(env);
+  const pem = await sealToken(RUNNER_KEY, "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\n");
+  await env.STATE.put("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "full", kind: "app", app_id: "9", ...pem, prefer: "default", use: "off", client_id: "Iv23abc", user_signin: true }] }));
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => String(url).endsWith("/login/device/code")
+    ? new Response(JSON.stringify({ device_code: "DC1", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5 }), { status: 200, headers: { "content-type": "application/json" } })
+    : new Response("{}", { status: 404 });
+  try {
+    const { r, d } = await call(env, "/admin/api/tokens", { cookie, body: { action: "device_start", name: "full" } });
+    assert.equal(r.status, 200, JSON.stringify(d));
+    assert.equal(d.user_code, "ABCD-1234", "the sign-in step still shows it");
+  } finally { globalThis.fetch = real; }
+  const leaked = [...env.STATE.m.entries()].filter(([k, v]) => k !== DEVICE_KV("full") && String(v).includes("ABCD-1234")).map(([k]) => k);
+  assert.deepEqual(leaked, [], "no admin event / state entry holds the code");
+  assert.ok([...env.STATE.m.values()].some((v) => String(v).includes('App \\"full\\": user sign-in started')), "the event itself is still written");
 });
 
 test("D9: manifest callback keeps code+state in the address until the exchange is not a 401", async () => {

@@ -106,7 +106,12 @@ let expect409 = false; // the edit-conflict step provokes one 409 on purpose
 let expect400 = false; // the bad-rule step provokes one 400 on purpose
 page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t)) && !(expect400 && /status of 400/.test(t))) errors.push("console: " + t); });
 const dialogs = [];
-page.on("dialog", (d) => { dialogs.push(d.message()); d.accept(); });
+let dismiss = 0; // admin Phase 1 review F5: >0 = press Cancel on the next dialog(s)
+page.on("dialog", (d) => { dialogs.push(d.message()); if (dismiss > 0) { dismiss--; d.dismiss(); } else d.accept(); });
+const reqs = []; // every request the page sends (url + body), to prove a Cancel sends nothing
+page.on("request", (r) => reqs.push(r.url() + " " + (r.postData() || "")));
+const cancelled = async (fn, route, body = "") => { const r0 = reqs.length, d0 = dialogs.length; dismiss = 1; await fn(); await until(async () => dialogs.length > d0); await page.waitForTimeout(400); dismiss = 0;
+  return { asked: dialogs.length > d0 ? dialogs.at(-1) : "", sent: reqs.slice(r0).filter((u) => u.includes(route) && u.includes(body)) }; };
 const shot = (n) => page.screenshot({ path: `${SHOTS}/${n}.png`, fullPage: false });
 const P = (sel) => page.locator("#cpb " + sel);
 
@@ -201,6 +206,10 @@ try {
   expect409 = false;
   await P('[data-a="reload"]').click();
   step("Reload shows the other tab's label", await until(async () => (await P('[data-k="label"]').inputValue()) === "changed in another tab"));
+
+  // admin Phase 1 D11 (review F5): Reset asks first; Cancel sends nothing and keeps the stored settings.
+  const rsC = await cancelled(() => P('[data-a="reset"]').click(), "/admin/api/connection");
+  step("Reset asks first; Cancel sends nothing", /Reset this connection/.test(rsC.asked) && rsC.sent.length === 0 && !!stored().connections?.[id], rsC.asked + " | sent " + rsC.sent.length);
 
   // Unsaved-changes guard on close.
   await P('[data-k="calls_per_minute"]').fill("10");
@@ -301,6 +310,16 @@ try {
   step("auto-off timer set", await until(async () => /auto-off: 20\d\d-/.test(await page.locator("#info").innerText())), await page.locator("#info").innerText());
   await page.click("#tclr");
   step("auto-off timer cleared", await until(async () => /auto-off: none/.test(await page.locator("#info").innerText())), await page.locator("#info").innerText());
+  // admin Phase 1 D12 (review F5): empty box refused; 0 asks, and Cancel keeps the timer.
+  await page.fill("#mins", ""); await page.click("#tset");
+  step("timer: empty box refused", await until(async () => /type the minutes first/.test(await page.locator("#tmsg").innerText())), await page.locator("#tmsg").innerText());
+  await page.fill("#mins", "90"); await page.click("#tset");
+  await until(async () => /auto-off: 20\d\d-/.test(await page.locator("#info").innerText()));
+  await page.fill("#mins", "0");
+  const tmC = await cancelled(() => page.click("#tset"), "/admin/api/timer");
+  step("timer 0 asks; Cancel sends nothing and keeps the timer", /Remove the auto-off timer/.test(tmC.asked) && tmC.sent.length === 0 && /auto-off: 20\d\d-/.test(await page.locator("#info").innerText()), tmC.asked + " | sent " + tmC.sent.length);
+  await page.click("#tclr");
+  await until(async () => /auto-off: none/.test(await page.locator("#info").innerText()));
   await shot("07-settings");
 
   // Usage dashboard (2026-12-09): the runner is not part of this test, so the page's usage call gets sample data.
@@ -348,6 +367,12 @@ try {
   }
   await page.goto(base + "/admin/commands");
   step("App commands page fills after load (switch + finder)", await until(async () => (await page.locator("#faapp option").count()) >= 1));
+  // admin Phase 1 D13 (review F5): switching App commands ON server-wide asks; Cancel unticks and sends no "set".
+  if (!(await page.locator("#faon").isChecked())) {
+    await page.locator("#faon").check();
+    const faC = await cancelled(() => page.click("#fasave"), "/admin/api/fullapp", '"action":"set"');
+    step("App commands ON asks; Cancel unticks and sends nothing", /Switch App commands ON/.test(faC.asked) && faC.sent.length === 0 && !(await page.locator("#faon").isChecked()), faC.asked + " | sent " + faC.sent.length);
+  } else step("App commands ON asks; Cancel unticks and sends nothing", false, "switch was already on at the start");
   // chips + live count (second pass): type a policy, a deny chip appears and the count follows
   const fp = page.locator("#fapol tr[data-fc] [data-fp]").first();
   await fp.fill("3 -delete-*");
