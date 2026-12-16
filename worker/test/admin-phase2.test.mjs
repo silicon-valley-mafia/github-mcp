@@ -105,8 +105,10 @@ test("R8: approval on the red sheet is bound to the exact reviewed request (id +
   // Yes stores the reviewed body's JSON on the row; the next save only skips the questions when the rebuilt body
   // (fresh form values + fresh base from the last load) is byte-identical. Any edit, refresh or row switch = assess again.
   assert.match(js, /\$\("rwyes"\)\.onclick=\(\)=>\{const t=pend;pend=null;\$\("rwarn"\)\.style\.display="none";if\(t\)\{t\.tr\.dataset\.ok=t\.k;/);
-  assert.match(js, /const key=JSON\.stringify\(body\);const okd=tr\.dataset\.ok===key;delete tr\.dataset\.ok;if\(!okd\)\{/);
-  assert.ok(js.indexOf("const key=JSON.stringify(body)") > js.indexOf("from_history:tr.dataset.fh"), "the key covers from_history");
+  // the key also covers the assessment shown (a context refresh, e.g. App commands switched on, that adds an item
+  // while the sheet is open = asked again, gaOA01 final review)
+  assert.match(js, /const key=JSON\.stringify\(\[body,ac\.items\]\);const okd=tr\.dataset\.ok===key;delete tr\.dataset\.ok;if\(!okd\)\{/);
+  assert.ok(js.indexOf("const key=JSON.stringify([body,ac.items])") > js.indexOf("from_history:tr.dataset.fh"), "the key covers from_history");
   assert.doesNotMatch(js, /dataset\.ok="1"/, "no blanket approval flag any more");
   // Cancel sends nothing
   assert.match(js, /\$\("rwno"\)\.onclick=\(\)=>\{pend=null;\$\("rwarn"\)\.style\.display="none"\};/);
