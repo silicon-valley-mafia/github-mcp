@@ -5,7 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
@@ -155,11 +155,20 @@ async function scheduledRuns(env) {
   }));
 }
 
-export async function requestSnapshot(env, reason) {
-  // (PROFILE_SNAPSHOTS=off is handled by snapshotTick: the mark is dropped at once and "off" returned.)
+async function markSnapshot(env, reason) {
   const old = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
   await env.STATE.put(SNAPSHOT_KEY, JSON.stringify({ at: new Date().toISOString(), reason: String(reason).slice(0, 120),
     first_at: (old && old.first_at) || new Date().toISOString(), tries: 0 }));
+}
+export async function requestSnapshot(env, reason) {
+  // (PROFILE_SNAPSHOTS=off is handled by snapshotTick: the mark is dropped at once and "off" returned.)
+  await markSnapshot(env, reason);
+  // Phase 0b (gaAA01 S4): inside an admin request that holds the state lock, the workflow start (a GitHub call, up
+  // to 15 s) runs right AFTER the lock is released (handleAdmin), so an agent's sign-in never waits for it.
+  if (env.__stateLocked && Array.isArray(env.__afterLock)) {
+    if (!env.__afterLock.includes(snapshotTick)) env.__afterLock.push(snapshotTick);
+    return "queued";
+  }
   return snapshotTick(env);
 }
 // Returns "none" | "off" | "dispatched" | "error: ..". Safe to call often (cron): does nothing without a mark.
@@ -211,7 +220,9 @@ export const SETTING_RULES = {
   RUNNER_STUCK_MIN: (x) => !canonicalRunnerSetting("RUNNER_STUCK_MIN", x).error, // #194
   OAUTH: (x) => ["", "on", "off"].includes(x), // #76 A1 sign-in for chat apps; "" = off
 };
-export async function applySettings(env, values, source, onSettings) {
+// opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
+// it released the state lock (the start is a GitHub call).
+export async function applySettings(env, values, source, onSettings, opts = {}) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
   if (!v) return { error: "values (object) required" };
   const out = {};
@@ -233,7 +244,8 @@ export async function applySettings(env, values, source, onSettings) {
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
-  const snapshot = canon(out) !== canon(keep) ? await requestSnapshot(env, `settings (${doc.source})`) : "unchanged";
+  const changed = canon(out) !== canon(keep);
+  const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
   return { applied: out, updated_at: doc.updated_at, snapshot };
 }
 
@@ -498,17 +510,46 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   return j({ error: "action must be enable, disable, import_profiles, settings, export_profiles, restore_state or backups_catalog" }, 400);
 }
 
+// Phase 0b (gaOA01 review R2, 2026-12-16; owner: admin changes must never interrupt live work): routes that mostly
+// WAIT on GitHub or the runner do not hold the state lock for the whole request - a new agent's OAuth sign-in waits
+// on that lock (up to 12 s). Their own KV changes take the lock only around the read-modify-write (logLocked,
+// applySettings under withStateLock); the GitHub / runner calls run outside it.
+const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake"]);
+const LOCK_FREE_FULLAPP = new Set(["run", "graphql", "accounts", "find", "schema", "count"]);
+export async function adminLockFree(request, path) {
+  if (request.method !== "POST") return false;
+  // gaAA01 S1: only well-formed page requests can be lock-free (anything else takes the normal locked path, which
+  // refuses it); the body is peeked only when it is small enough, never before these checks.
+  if (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || "")) return false;
+  if (LOCK_FREE_PATHS.has(path)) return true;
+  if (path !== "/admin/api/fullapp") return false;
+  const len = Number(request.headers.get("content-length"));
+  if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
+  try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
+}
+async function logLocked(env, text) {
+  await withStateLock(env, async (e) => {
+    const s2 = await e.STATE.get("admin", "json");
+    if (s2 && s2.enabled) { logEvent(s2, text); await saveState(e, s2); }
+  });
+}
 export async function handleAdmin(request, env, path, deps) {
   // G9-G12 step 2: every changing admin request (login, saves, restore, control) runs under the state lock
-  if (request.method !== "GET" && request.method !== "HEAD") return withStateLock(env, (e) => handleAdminLocked(request, e, path, deps));
-  return handleAdminLocked(request, env, path, deps);
+  if (request.method === "GET" || request.method === "HEAD") return handleAdminLocked(request, env, path, deps);
+  // Phase 0b: slow page saves skip the state lock but stay in order with each other (lock "admin-slow", S3)
+  if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
+  const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
+  const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
+  for (const f of e2.__afterLock) { try { await f(env); } catch {} }
+  return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
   if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
-  const s = await loadState(env);
+  // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
+  const s = deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
@@ -577,12 +618,11 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!Object.prototype.hasOwnProperty.call(b || {}, "value")) return j({ error: 'value is required: "" (default), "none" or tool names' }, 400);
     const p = parseListed(b.value);
     if (p.error) return j({ error: p.error }, 400);
-    const r = await applySettings(env, { LISTED_TOOLS: p.value }, "admin page", deps.onSettings);
+    const r = await withStateLock(env, (e) => applySettings(e, { LISTED_TOOLS: p.value }, "admin page", deps.onSettings, { defer: true }));
     if (r.error) return j({ error: r.error }, 400);
+    if (r.snapshot === "pending") r.snapshot = await snapshotTick(env);
     const variable = await setRepoVariable(env, "LISTED_TOOLS", p.value);
-    const s2 = (await env.STATE.get("admin", "json")) || s;
-    logEvent(s2, `tools listed directly: ${p.value || "default"} (repo variable ${variable})`);
-    await saveState(env, s2);
+    await logLocked(env, `tools listed directly: ${p.value || "default"} (repo variable ${variable})`);
     return j({ ok: true, value: p.value, names: p.names, variable, snapshot: r.snapshot,
       ...(variable.startsWith("error") ? { warning: "applied now, but the repo variable LISTED_TOOLS was not updated: the next worker-settings run or deploy will put back its value" } : {}) });
   }
@@ -616,13 +656,12 @@ async function handleAdminLocked(request, env, path, deps) {
     const now = names.filter((n) => WORKER_SCOPED_SETTINGS.includes(n));
     let appliedNow = null;
     if (now.length) {
-      const a = await applySettings(env, Object.fromEntries(now.map((n) => [n, canon[n]])), "admin page", deps.onSettings);
+      const a = await withStateLock(env, (e) => applySettings(e, Object.fromEntries(now.map((n) => [n, canon[n]])), "admin page", deps.onSettings, { defer: true }));
+      if (a.snapshot === "pending") a.snapshot = await snapshotTick(env);
       appliedNow = a.error ? `error: ${a.error}` : now;
     }
     const failed = names.filter((n) => results[n].startsWith("error"));
-    const s2 = (await env.STATE.get("admin", "json")) || s;
-    logEvent(s2, `runner settings: ${names.map((n) => `${n}=${canon[n] || "default"} (${results[n]})`).join(", ")}`);
-    await saveState(env, s2);
+    await logLocked(env, `runner settings: ${names.map((n) => `${n}=${canon[n] || "default"} (${results[n]})`).join(", ")}`);
     return j({ ok: failed.length === 0, values: canon, variables: results,
       applied_now: appliedNow,
       note: "runner settings: the runner reads these when it starts (a running runner keeps its old values until it stops or is restarted); Worker settings (scope worker) apply at once",
@@ -650,6 +689,8 @@ async function handleAdminLocked(request, env, path, deps) {
     // main token. AUDIT_LOG_REPO: the one used until now moves to AUDIT_LOG_REPOS_OLD (still read by the Usage page).
     const b = await readBody(request);
     const name = String((b && b.name) || "");
+    // Phase 0b (gaOA01 R8): no "value" key = a mistake, not "back to default" (that deleted the repo variable)
+    if (!Object.prototype.hasOwnProperty.call(b || {}, "value")) return j({ error: 'value is required ("" = default)' }, 400);
     const c = canonicalRepoSetting(name, b && b.value);
     if (c.error) return j({ error: c.error }, 400);
     if (c.value && c.value !== "off" && !REPO_SETTINGS[name].list) {
@@ -682,9 +723,7 @@ async function handleAdminLocked(request, env, path, deps) {
       }
     }
     const failed = Object.keys(results).filter((k) => results[k].startsWith("error"));
-    const s2 = (await env.STATE.get("admin", "json")) || s;
-    logEvent(s2, `repos: ${Object.entries(results).map(([k, v]) => `${k}=${k === name ? (c.value || "default") : "rollover"} (${v})`).join(", ")}${dropped.length ? `; secret ${dropped.join(", ")}` : ""}`);
-    await saveState(env, s2);
+    await logLocked(env, `repos: ${Object.entries(results).map(([k, v]) => `${k}=${k === name ? (c.value || "default") : "rollover"} (${v})`).join(", ")}${dropped.length ? `; secret ${dropped.join(", ")}` : ""}`);
     return j({ ok: failed.length === 0, value: c.value, variables: results, ...(dropped.length ? { secret: dropped } : {}),
       note: "the runner reads these when it starts: press Hand over now (Status) to use the new repository at once",
       ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
@@ -693,6 +732,8 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    // gaAA01 N5: refuse a profile-less save BEFORE anything is written (seeding below can write)
+    if (!b.reset && !b.restore && !b.dismiss_restore && (!b.profile || typeof b.profile !== "object" || Array.isArray(b.profile))) return j({ error: "profile (object) is required; to reset send reset: true" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
     // #141: the version this request replaces (effective profile) goes into data.history when it really changes.
     const before = profileFor(data, b.id, env);
@@ -722,7 +763,10 @@ async function handleAdminLocked(request, env, path, deps) {
       else { delete data.connections[b.id]; logEvent(s, `connection ${b.id} reset to default`); }
     }
     else {
-      const p = b.profile || {};
+      // Phase 0b (gaOA01 R8): a save without a profile used to replace every stored field with the defaults;
+      // resetting is { reset: true } (above)
+      if (!b.profile || typeof b.profile !== "object" || Array.isArray(b.profile)) return j({ error: "profile (object) is required; to reset send reset: true" }, 400);
+      const p = b.profile;
       if (p.tier !== undefined && !TIERS.includes(p.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
       if (p.expires_at && !Number.isFinite(Date.parse(p.expires_at))) return j({ error: "expires_at must be an ISO date or empty" }, 400);
       if (parseIdleDays(p.oauth_idle_days) === undefined) return j({ error: `oauth_idle_days must be empty (default 30), off, or 1..${OAUTH_IDLE_DAYS_MAX}` }, 400);
@@ -805,8 +849,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
       const args = { action: "graphql", graphql: b.graphql, variables: b.variables && typeof b.variables === "object" ? b.variables : undefined, account: b.account ? String(b.account) : undefined, dry_run: b.dry_run === true };
       const out = deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" };
-      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} GraphQL ${graphqlIsWrite(b.graphql) ? "mutation (risk 5)" : "query (risk 2)"} -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
-      await saveState(env, s);
+      await logLocked(env, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} GraphQL ${graphqlIsWrite(b.graphql) ? "mutation (risk 5)" : "query (risk 2)"} -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
       return j(out);
     }
     // second pass (gaAA01 #20): how many commands a policy text allows, by risk (live count next to the chips)
@@ -830,8 +873,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
       const out = deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" };
       // the owner's own runs work even while the server switch is off (it switches the TOOL off for connections)
-      logEvent(s, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} ${c.name} (risk ${c.risk}) -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
-      await saveState(env, s);
+      await logLocked(env, `App commands GUI: ${args.dry_run ? "dry run" : "RUN"} ${c.name} (risk ${c.risk}) -> ${out.error ? "error" : out.isError ? "refused / failed" : "done"}`);
       return j(out);
     }
     return j({ error: "action: set, policy, count, find, schema, accounts, run or graphql" }, 400);

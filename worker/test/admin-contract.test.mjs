@@ -131,6 +131,20 @@ test("no-interrupt: everyday admin saves leave the runner, workflows, sessions a
   assert.equal((await raw(env, "/admin/api/state", { method: "GET", cookie })).s, 200, "owner still logged in");
 });
 
+test("Phase 0b fix (gaOA01 R8): repos without value and connection without profile are refused, stored values kept", async () => {
+  const { env, cookie } = await setup();
+  const st = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d;
+  const id = st.rows[0].id;
+  const base = st.rows[0].profile;
+  assert.equal((await raw(env, "/admin/api/connection", { body: { id, profile: { ...base, tier: "read-only", calls_per_minute: 7 }, base }, cookie })).s, 200);
+  const before = env.STATE.m.get("profiles");
+  const r = await raw(env, "/admin/api/connection", { body: { id }, cookie });
+  assert.equal(r.s, 400);
+  assert.match(r.d.error, /reset: true/);
+  assert.equal(env.STATE.m.get("profiles"), before, "stored profile unchanged");
+  assert.equal((await raw(env, "/admin/api/repos", { body: { name: "AUDIT_LOG_REPO" }, cookie })).s, 400);
+});
+
 test("contract: wake is idempotent and always 200 {ok}", async () => {
   const { env, cookie } = await setup();
   for (let i = 0; i < 2; i++) { const { s, d } = await raw(env, "/admin/api/wake", { body: {}, cookie }); assert.equal(s, 200); assert.equal(d.ok, true); }
