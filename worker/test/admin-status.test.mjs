@@ -618,12 +618,14 @@ test("self-check: GET shows the latest run per suite; POST starts one (sandbox i
   assert.match(html, /if\(!tLoaded\)\{tLoaded=true;tLoad\(\)\}/, "results fetched once per page load, not on every save");
 });
 
-test("the page carries the risky-change overlay and the same riskyChanges code", async () => {
+test("the page carries the risky-change overlay and the same assessChange code (Phase 2: replaces riskyChanges)", async () => {
   const env = setup();
   await loggedIn(env);
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
-  assert.ok(js.includes(riskyChanges.toString()));
+  const { assessChange } = await import("../src/assess-change.js");
+  assert.ok(js.includes(assessChange.toString()));
+  assert.ok(!js.includes("function riskyChanges(") && !js.includes("function wideningChanges("), "old helpers no longer pasted");
   for (const id of ["rwarn", "rwid", "rwlist", "rwother", "rwyes", "rwno"]) assert.match(html, new RegExp(` id="${id}"`), id);
   assert.ok(html.indexOf('id="rwarn"') < html.indexOf("<script"), "overlay exists before the script binds it");
 });
@@ -635,8 +637,8 @@ test("page script defines __name before the copied functions (bundled build adds
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
   const shim = js.indexOf("var __name=");
   assert.ok(shim >= 0, "shim present");
-  assert.ok(shim < js.indexOf(riskyChanges.toString()), "shim before riskyChanges");
-  assert.ok(shim < js.indexOf(wideningChanges.toString()), "shim before wideningChanges");
+  const { assessChange } = await import("../src/assess-change.js");
+  assert.ok(js.indexOf(assessChange.toString()) > 0 && shim < js.indexOf(assessChange.toString()), "shim before assessChange");
   // what esbuild keepNames emits: const f = __name(() => 1, "f")
   const line = js.slice(shim, js.indexOf("\n", shim));
   const run = new Function(line + "\nconst f=__name(()=>41,\"f\");return f()+1;");
@@ -649,7 +651,8 @@ test("the page carries the status section, the same wideningChanges code, parses
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
   assert.match(html, /<h2>Status<\/h2>/);
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
-  assert.ok(js.includes(wideningChanges.toString()), "page runs the tested function");
+  const { assessChange } = await import("../src/assess-change.js");
+  assert.ok(js.includes(assessChange.toString()), "page runs the tested function");
   assert.doesNotThrow(() => new Function(js));
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "duplicate element ids");

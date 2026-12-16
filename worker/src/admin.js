@@ -19,6 +19,7 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
+import { assessChange } from "./assess-change.js"; // admin Phase 2 (gaAA01 spec 2026-12-16): one shared change assessment
 import { parseFullAppPolicy, policyText, policyWidening, policyProblem as policyProblemOf, allCatalogPermissions, FULL_APP_CFG_KEY, normFullAppCfg, findCommands, schemaOf, catalog as faCatalog, permissionsList, commandCount, RISK_TEXT } from "./full-app.js";
 // 2026-12-15 (owner): the admin page split into pages (one HTML, sections hidden by page: every element id the page
 // script uses stays in the document, so nothing breaks; class A agent gaAA01 checked the dependencies).
@@ -788,7 +789,17 @@ async function handleAdminLocked(request, env, path, deps) {
     try { idle = await applyIdleLimit(env, data, b.id); } catch {}
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, b.reset ? "admin page: connection reset" : "admin page: connection saved");
-    return j({ ok: true, profile: b.reset ? (data.connections[b.id] || null) : data.connections[b.id], snapshot, ...(idle ? { oauth_idle_days_applied: idle.days } : {}) });
+    // Phase 2 (owner: never refuse, only inform): the same assessment the page showed, as an additive warnings list
+    let warnings = [];
+    try {
+      // R8 (gaOA01): the same context the page passes: OAuth row?, server App-commands switch, real default tier
+      let fullAppOn;
+      try { fullAppOn = !!normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null)).on; } catch {}
+      const actx = { tiers: TIERS, now: Date.now(), defaultTier: profileFor({ connections: {} }, "", env).tier, oauth: /^OAuth: /.test(String((before && before.label) || "")), fullAppOn };
+      const ac = b.reset ? assessChange("connection.reset", before, null, actx) : assessChange("connection.save", before, b.profile, actx);
+      warnings = ac.items.map((x) => ({ level: x.level, field: x.field, text: x.text }));
+    } catch {}
+    return j({ ok: true, profile: b.reset ? (data.connections[b.id] || null) : data.connections[b.id], snapshot, warnings, ...(idle ? { oauth_idle_days_applied: idle.days } : {}) });
   }
 
   // 2026-12-15 full_app (App commands page): switch + App, per-connection policies, command finder, GUI runner.
@@ -1290,12 +1301,11 @@ window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
-let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;
-${wideningChanges.toString()}
-${riskyChanges.toString()}
+let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;let defTier;const faOnNow=()=>(typeof faD!=="undefined"&&faD&&faD.cfg)?!!faD.cfg.on:undefined;
+${assessChange.toString()}
 ${usageView.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
-$("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.dataset.ok="1";t.querySelector('[data-a="save"]').click()}};
+$("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.tr.dataset.ok=t.k;t.tr.querySelector('[data-a="save"]').click()}};
 async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
@@ -1402,7 +1412,7 @@ $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;if(VIEW==="usage"){if(!uAuto){uAuto=true;uLoad().catch((e)=>pageErr(e&&e.message))}}else{sLoad();if(!tLoaded){tLoaded=true;tLoad()}}
-$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
+defTier=d.default_tier;$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
@@ -1451,13 +1461,12 @@ if((a==="restore"||a==="dismiss")&&!confirm(a==="restore"?"Give this sign-in the
 if(a==="noidle"){g("oauth_idle_days").value="off";return}
 if(a==="wfon"){g("workflow_writes").value="on";pkSync(tr);dirty=true;return}
 if(a==="wfoff"){g("workflow_writes").value="off";pkSync(tr);dirty=true;return}
-if(a==="reset"&&!confirm("Reset this connection to the server default? Its stored settings (limits, repos, end date, on/off) are removed - this can give it MORE access. Earlier versions stay in its history."))return;
+if(a==="reset"){const rr=rowsById[id]||{};const ac=assessChange("connection.reset",profs[id]||{},null,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const it=ac.items.map((x)=>(x.level==="danger"?"!! ":x.level==="warn"?"! ":"")+x.text);if(!confirm("Reset this connection to the server default? Its stored settings (limits, repos, end date, on/off) are removed - this can give it MORE access. Earlier versions stay in its history."+(it.length?"\\n\\nWhat changes:\\n- "+it.join("\\n- "):"")))return}
 if(a==="noexp"){g("expires_at").value="";return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
-if(a==="save"&&tr.dataset.ok!=="1"){const rk=riskyChanges(profs[id]||{},body.profile,tiers);if(rk.length){const w=wideningChanges(profs[id]||{},body.profile,tiers);pend=tr;$("rwid").textContent=id;$("rwlist").innerHTML=rk.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=w.length?"All changes that widen access: "+w.join("; "):"";$("rwarn").style.display="block";$("rwno").focus();return}}
-if(a==="save"&&tr.dataset.ok==="1"){delete tr.dataset.ok}else if(a==="save"){const w=wideningChanges(profs[id]||{},body.profile,tiers);if(w.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+w.join("\\n- ")+"\\n\\nSave anyway?"))return}
+let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",profs[id]||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
-const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>');return}
+const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
