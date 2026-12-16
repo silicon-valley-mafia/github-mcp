@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: "node-slim", file: "Dockerfile" }
+          - { name: "node-slim", file: "Dockerfile", mirror: "public.ecr.aws/docker/library/node:22-slim" }
           - { name: "ubi9", file: "Dockerfile.ubi9" }
     env:
       SMOKE_KEY: ci-container-key-0123456789abcdef
@@ -43,7 +43,15 @@ jobs:
         with:
           node-version: 22
       - name: Build
-        run: docker build -f "${{ matrix.file }}" -t github-mcp:ci .
+        env:
+          MIRROR: ${{ matrix.mirror }}
+        run: |
+          # Backup: Docker Hub sometimes refuses CI runners (429). Then build once more from a mirror of the SAME
+          # official base image. Images without a mirror (ubi9) fail as before.
+          if docker build -f "${{ matrix.file }}" -t github-mcp:ci .; then exit 0; fi
+          if [ -z "$MIRROR" ]; then exit 1; fi
+          echo "::warning::default base image failed; building from mirror $MIRROR"
+          docker build -f "${{ matrix.file }}" --build-arg BASE_IMAGE="$MIRROR" -t github-mcp:ci .
       - name: Image contents
         run: |
           uid=$(docker run --rm github-mcp:ci id -u)
