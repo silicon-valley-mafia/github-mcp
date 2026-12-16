@@ -36,23 +36,31 @@ async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want 
   const headers = { authorization: `Bearer ${token}`, accept, "x-github-api-version": GH_API_VERSION, "user-agent": GH_USER_AGENT };
   if (body !== undefined) headers["content-type"] = "application/json";
   const ms = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : GH_TIMEOUT_MS;
-  let res;
+  // Own timer (not AbortSignal.timeout): Node runs that one unref'd, so with nothing else pending the
+  // event loop could finish while a call hangs. This timer is always cleared; it covers the body read too.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    res = await deps.fetch(`${deps.apiBase || GH_API}${path}`, { method, headers, signal: AbortSignal.timeout(ms), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-  } catch (e) {
-    const name = e && e.name;
-    return { status: 0, ok: false, message: name === "TimeoutError" || name === "AbortError" ? `no answer from GitHub within ${Math.round(ms / 1000)} s` : "GitHub could not be reached" };
-  }
-  const out = { status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers };
-  try {
-    if (out.ok && want === "bytes") out.bytes = new Uint8Array(await res.arrayBuffer());
-    else if (out.ok && want === "none") { /* body not needed */ } else {
-      const text = await res.text();
-      try { out.json = text ? JSON.parse(text) : null; } catch { out.json = null; }
-      if (!out.ok) out.message = out.json && typeof out.json.message === "string" ? out.json.message : "";
+    let res;
+    try {
+      res = await deps.fetch(`${deps.apiBase || GH_API}${path}`, { method, headers, signal: ctrl.signal, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    } catch (e) {
+      const name = e && e.name;
+      return { status: 0, ok: false, message: ctrl.signal.aborted || name === "TimeoutError" || name === "AbortError" ? `no answer from GitHub within ${Math.round(ms / 1000)} s` : "GitHub could not be reached" };
     }
-  } catch { out.status = 0; out.ok = false; out.message = "the answer from GitHub broke off"; }
-  return out;
+    const out = { status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers };
+    try {
+      if (out.ok && want === "bytes") out.bytes = new Uint8Array(await res.arrayBuffer());
+      else if (out.ok && want === "none") { /* body not needed */ } else {
+        const text = await res.text();
+        try { out.json = text ? JSON.parse(text) : null; } catch { out.json = null; }
+        if (!out.ok) out.message = out.json && typeof out.json.message === "string" ? out.json.message : "";
+      }
+    } catch { out.status = 0; out.ok = false; out.message = "the answer from GitHub broke off"; }
+    return out;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function rateLimited(r) {
