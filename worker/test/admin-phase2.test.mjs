@@ -1,0 +1,91 @@
+// Admin rebuild Phase 2 (2026-12-16): assessChange (worker/src/assess-change.js, gaAA01 spec + implementation) wired
+// into the classic page's connection save, and the same assessment returned by the server as an additive `warnings`
+// list. Owner rule: never refuse, never re-ask the password - the server only informs.
+import test from "node:test";
+import assert from "node:assert/strict";
+import vm from "node:vm";
+import worker, { _resetMemory } from "../src/index.js";
+import { sha256hex } from "../src/admin.js";
+import { assessChange } from "../src/assess-change.js";
+
+const KEY = "client-key-aaaaaaaaaaaaaaaa", RUNNER_KEY = "runner-key-xxxxxxxxxxxxxxxx", PASSCODE = "one-time-passcode-123456";
+const SALT = "00112233445566778899aabbccddeeff", MASTER = "master-password-long-enough";
+const ctx = { waitUntil() {} };
+function kv() { const m = new Map(); return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } }; }
+async function call(env, path, { method = "POST", body, cookie, headers = {} } = {}) {
+  const h = { ...headers };
+  if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
+  if (cookie) h.cookie = cookie;
+  const r = await worker.fetch(new Request("https://x.workers.dev" + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }), env, ctx);
+  let d = null; try { d = await r.clone().json(); } catch {}
+  return { s: r.status, d, r };
+}
+async function setup() {
+  _resetMemory();
+  const env = { MCP_KEY: KEY, RUNNER_KEY, GH_REPO: "o/r", MCP_GH_PAT: "pat", STATE: kv(), ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off", DEFAULT_TIER: "read-only" };
+  await call(env, "/admin/control", { body: { action: "enable", pass_hash: await sha256hex(SALT + PASSCODE), salt: SALT }, headers: { "x-runner-key": RUNNER_KEY } });
+  const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
+  const cookie = (lg.r.headers.get("set-cookie") || "").split(";")[0];
+  const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
+  return { env, cookie, row: st.rows[0] };
+}
+
+test("server answers a widening save with warnings (additive, status 200, nothing refused)", async () => {
+  const { env, cookie, row } = await setup();
+  const base = { ...row.profile, tier: "read-only", repos: ["o/r"] };
+  assert.equal((await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } })).s, 200);
+  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...base, tier: "full", repos: [] }, base } });
+  assert.equal(r.s, 200, "never refused");
+  assert.ok(Array.isArray(r.d.warnings));
+  assert.ok(r.d.warnings.some((w) => w.level === "danger" && w.field === "tier"), JSON.stringify(r.d.warnings));
+  assert.ok(r.d.warnings.some((w) => w.level === "danger" && w.field === "repos"));
+  for (const w of r.d.warnings) assert.deepEqual(Object.keys(w).sort(), ["field", "level", "text"]);
+});
+
+test("server: a narrowing save has no warn / danger items", async () => {
+  const { env, cookie, row } = await setup();
+  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile } });
+  assert.equal(r.s, 200);
+  assert.deepEqual(r.d.warnings.filter((w) => w.level === "warn" || w.level === "danger"), []);
+});
+
+test("server: reset answers with the reset assessment (still 200)", async () => {
+  const { env, cookie, row } = await setup();
+  const base = { ...row.profile, tier: "read-only", repos: ["o/r"] };
+  await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } });
+  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, reset: true, base } });
+  assert.equal(r.s, 200);
+  assert.ok(Array.isArray(r.d.warnings));
+});
+
+test("page: the save flow uses assessChange (danger -> red sheet, warn -> one question, info -> next to 'saved')", async () => {
+  const { env, cookie } = await setup();
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  assert.match(js, /const ac=assessChange\("connection\.save",profs\[id\]\|\|\{\},body\.profile,\{tiers,now:Date\.now\(\)\}\);/);
+  assert.match(js, /const dg=by\("danger"\),wn=by\("warn"\);if\(dg\.length\)\{pend=tr;/);
+  assert.match(js, /if\(wn\.length&&!confirm\("This save gives connection "\+id\+" MORE access:/);
+  assert.match(js, /\(acInfo\?'<br><span class="muted">'\+esc\(acInfo\)\+'<\/span>':''\)/);
+  assert.doesNotThrow(() => new Function(js));
+});
+
+test("spec row 34: the function pasted into the page gives the same answer as the module", async () => {
+  const { env, cookie } = await setup();
+  const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, ctx)).text();
+  const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  const start = js.indexOf("function assessChange(");
+  const src = assessChange.toString();
+  assert.equal(js.slice(start, start + src.length), src, "exact text in the page");
+  const shim = js.slice(js.indexOf("var __name="), js.indexOf("\n", js.indexOf("var __name=")));
+  const pageFn = vm.runInNewContext(shim + "\n(" + src + ")", {});
+  const tiers = ["read-only", "read-write", "full"];
+  const cases = [
+    [{ tier: "read-only" }, { tier: "full" }],
+    [{ tier: "read-write", repos: ["o/r"] }, { tier: "read-write", repos: [] }],
+    [{ tier: "read-write", full_app: "off" }, { tier: "read-write", full_app: "5,-delete-*" }],
+    [{ tier: "full" }, { tier: "read-only" }],
+    [{ tier: "read-write", enabled: false }, { tier: "read-write", enabled: true }],
+  ];
+  const J = (x) => JSON.parse(JSON.stringify(x)); // results come from another vm realm
+  for (const [a, b] of cases) assert.deepEqual(J(pageFn("connection.save", a, b, { tiers, now: 1797390000000 })), J(assessChange("connection.save", a, b, { tiers, now: 1797390000000 })));
+});
