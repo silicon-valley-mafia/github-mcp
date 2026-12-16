@@ -573,6 +573,8 @@ async function handleAdminLocked(request, env, path, deps) {
     // "Tools listed directly" (prefix listing). Applied at once (KV) AND written to the repo variable LISTED_TOOLS so a
     // later worker-settings run / deploy keeps it. Body: { value: "" | "none" | "a,b,c" }.
     const b = await readBody(request);
+    // Phase 0 (2026-12-16): a body WITHOUT value is a mistake, not "back to default" (it used to reset LISTED_TOOLS + the repo variable)
+    if (!Object.prototype.hasOwnProperty.call(b || {}, "value")) return j({ error: 'value is required: "" (default), "none" or tool names' }, 400);
     const p = parseListed(b.value);
     if (p.error) return j({ error: p.error }, 400);
     const r = await applySettings(env, { LISTED_TOOLS: p.value }, "admin page", deps.onSettings);
@@ -889,6 +891,8 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path === "/admin/api/timer" && request.method === "POST") {
     const b = await readBody(request);
+    // Phase 0 (2026-12-16): a body without minutes is a mistake, not "remove the timer" (null / "" / 0 still remove it)
+    if (!Object.prototype.hasOwnProperty.call(b || {}, "minutes")) return j({ error: "minutes is required: 1..525600, or null for no timer" }, 400);
     if (b.minutes === null || b.minutes === undefined || b.minutes === "" || Number(b.minutes) === 0) s.expires_at = null;
     else {
       const m = Number(b.minutes);
