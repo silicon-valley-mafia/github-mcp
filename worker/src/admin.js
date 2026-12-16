@@ -5,7 +5,7 @@
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
@@ -163,6 +163,12 @@ async function markSnapshot(env, reason) {
 export async function requestSnapshot(env, reason) {
   // (PROFILE_SNAPSHOTS=off is handled by snapshotTick: the mark is dropped at once and "off" returned.)
   await markSnapshot(env, reason);
+  // Phase 0b (gaAA01 S4): inside an admin request that holds the state lock, the workflow start (a GitHub call, up
+  // to 15 s) runs right AFTER the lock is released (handleAdmin), so an agent's sign-in never waits for it.
+  if (env.__stateLocked && Array.isArray(env.__afterLock)) {
+    if (!env.__afterLock.includes(snapshotTick)) env.__afterLock.push(snapshotTick);
+    return "queued";
+  }
   return snapshotTick(env);
 }
 // Returns "none" | "off" | "dispatched" | "error: ..". Safe to call often (cron): does nothing without a mark.
@@ -512,9 +518,14 @@ const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-setting
 const LOCK_FREE_FULLAPP = new Set(["run", "graphql", "accounts", "find", "schema", "count"]);
 export async function adminLockFree(request, path) {
   if (request.method !== "POST") return false;
+  // gaAA01 S1: only well-formed page requests can be lock-free (anything else takes the normal locked path, which
+  // refuses it); the body is peeked only when it is small enough, never before these checks.
+  if (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || "")) return false;
   if (LOCK_FREE_PATHS.has(path)) return true;
   if (path !== "/admin/api/fullapp") return false;
-  try { const b = await request.clone().json(); return !!b && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
+  const len = Number(request.headers.get("content-length"));
+  if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
+  try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
 }
 async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
@@ -524,15 +535,21 @@ async function logLocked(env, text) {
 }
 export async function handleAdmin(request, env, path, deps) {
   // G9-G12 step 2: every changing admin request (login, saves, restore, control) runs under the state lock
-  if (request.method !== "GET" && request.method !== "HEAD" && !(await adminLockFree(request, path))) return withStateLock(env, (e) => handleAdminLocked(request, e, path, deps));
-  return handleAdminLocked(request, env, path, deps);
+  if (request.method === "GET" || request.method === "HEAD") return handleAdminLocked(request, env, path, deps);
+  // Phase 0b: slow page saves skip the state lock but stay in order with each other (lock "admin-slow", S3)
+  if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
+  const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
+  const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
+  for (const f of e2.__afterLock) { try { await f(env); } catch {} }
+  return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
   if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
-  const s = await loadState(env);
+  // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
+  const s = deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
@@ -715,6 +732,8 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    // gaAA01 N5: refuse a profile-less save BEFORE anything is written (seeding below can write)
+    if (!b.reset && !b.restore && !b.dismiss_restore && (!b.profile || typeof b.profile !== "object" || Array.isArray(b.profile))) return j({ error: "profile (object) is required; to reset send reset: true" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
     // #141: the version this request replaces (effective profile) goes into data.history when it really changes.
     const before = profileFor(data, b.id, env);

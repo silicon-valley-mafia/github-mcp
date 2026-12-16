@@ -296,4 +296,13 @@ export async function withStateLock(env, fn) {
   try { return await fn(derive(env, raw, true)); } // a timed-out wait runs anyway (as before step 2), reads still fresh
   finally { if (token) await call(env, { op: "unlock", name: "state", token }); }
 }
+// Phase 0b (gaAA01 review S3): a named lock OTHER than "state" (agent sign-ins never wait on it). Used to keep the
+// admin page's slow saves (GitHub variables, runner calls) in order with each other.
+export async function withNamedLock(env, name, fn, ttl_ms = 60000, wait_ms = 25000) {
+  if (!env || !env.AUTH_GUARD || name === "state") return fn(env);
+  const got = await call(env, { op: "lock", name, ttl_ms, wait_ms });
+  const token = got && got.token;
+  try { return await fn(env); }
+  finally { if (token) await call(env, { op: "unlock", name, token }); }
+}
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";

@@ -142,13 +142,63 @@ test("Phase 0b (gaOA01 R2): an admin repo save stalled on GitHub does not hold t
   } finally { globalThis.fetch = real; release(); }
 });
 
+test("Phase 0b (gaAA01 S1/S5): which requests may skip the state lock - a closed table", async () => {
+  const { adminLockFree } = await import("../src/admin.js");
+  const rq = (path, body, h = {}) => { const t = typeof body === "string" ? body : JSON.stringify(body);
+    return new Request("https://x" + path, { method: "POST", headers: { "content-type": "application/json", "x-admin": "1", "content-length": String(t.length), ...h }, body: t }); };
+  const yes = [["/admin/api/listed", { value: "" }], ["/admin/api/runner-settings", { values: {} }], ["/admin/api/repos", { name: "x", value: "" }], ["/admin/api/wake", {}],
+    ...["run", "graphql", "accounts", "find", "schema", "count"].map((a) => ["/admin/api/fullapp", { action: a }])];
+  for (const [p, b] of yes) assert.equal(await adminLockFree(rq(p, b), p), true, p + " " + JSON.stringify(b));
+  const no = [["/admin/api/fullapp", { action: "set", on: true }], ["/admin/api/fullapp", { action: "policy" }], ["/admin/api/fullapp", { action: ["run"] }],
+    ["/admin/api/fullapp", "not json"], ["/admin/api/fullapp", {}], ["/admin/api/connection", { id: "x" }], ["/admin/api/stop", {}], ["/admin/login", {}], ["/admin/control", {}], ["/admin/api/timer", { minutes: 1 }]];
+  for (const [p, b] of no) assert.equal(await adminLockFree(rq(p, b), p), false, p + " " + JSON.stringify(b));
+  assert.equal(await adminLockFree(rq("/admin/api/listed", { value: "" }, { "x-admin": "" }), "/admin/api/listed"), false, "no page header -> locked path (which refuses it)");
+  assert.equal(await adminLockFree(rq("/admin/api/fullapp", { action: "run" }, { "content-length": "5000000" }), "/admin/api/fullapp"), false, "big body is never peeked");
+  const g = new Request("https://x/admin/api/listed", { method: "GET" });
+  assert.equal(await adminLockFree(g, "/admin/api/listed"), false);
+});
+
+test("Phase 0b (gaAA01 S4): a locked save queues its snapshot start until AFTER the lock is released", async () => {
+  const { default: worker, _resetMemory } = await import("../src/index.js");
+  const { sha256hex } = await import("../src/admin.js");
+  const s = setup({ delay: 0 });
+  _resetMemory();
+  const RK = "runner-key-xxxxxxxxxxxxxxxx", PC = "one-time-passcode-123456", SALT = "00112233445566778899aabbccddeeff", PW = "master-password-long-enough";
+  const env = Object.assign(Object.create(s.env), { MCP_KEY: "client-key-aaaaaaaaaaaaaaaa", RUNNER_KEY: RK, GH_REPO: "o/r", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: PW, AUDIT: "off" });
+  const ctx = { waitUntil() {} };
+  const call = (p, body, h = {}, method = "POST") => worker.fetch(new Request("https://x.workers.dev" + p, { method, headers: { "content-type": "application/json", "x-admin": "1", ...h }, body: method === "GET" ? undefined : JSON.stringify(body) }), env, ctx);
+  await call("/admin/control", { action: "enable", pass_hash: await sha256hex(SALT + PC), salt: SALT }, { "x-runner-key": RK });
+  const cookie = ((await call("/admin/login", { passcode: PC, password: PW })).headers.get("set-cookie") || "").split(";")[0];
+  const st = await (await call("/admin/api/state", null, { cookie }, "GET")).json();
+  const row = st.rows[0];
+  let release; const stalled = new Promise((r) => { release = r; });
+  let dispatchSeen = false;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (u) => { if (/profiles-snapshot\.yml\/dispatches/.test(String(u))) { dispatchSeen = true; await stalled; return new Response(null, { status: 204 }); } return new Response("{}", { status: 404 }); };
+  try {
+    const save = call("/admin/api/connection", { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile }, { cookie });
+    for (let i = 0; i < 100 && !dispatchSeen; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(dispatchSeen, "the snapshot start was reached");
+    const t0 = Date.now();
+    await withStateLock(env, addConn("oauth-signin")); // a sign-in while the snapshot start hangs on GitHub
+    assert.ok(Date.now() - t0 < 1000, "sign-in did not wait for the snapshot start");
+    release();
+    const r = await save;
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).snapshot, "queued");
+    assert.equal(JSON.parse(s.kv.get("profiles")).connections[row.id].tier, "read-only", "the save itself is kept");
+  } finally { globalThis.fetch = real; release(); }
+});
+
 test("wiring: every profile/admin save path takes the lock", () => {
   const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
   const idx = src("index.js"), adm = src("admin.js"), oa = src("oauth.js");
   assert.match(idx, /const env = wrapState\(await withSettings\(rawEnv\)\)/);
   assert.equal((idx.match(/const env = wrapState\(await withSettings\(rawEnv\)\)/g) || []).length, 2, "fetch and scheduled");
   assert.match(idx, /withStateLock\(env, \(e\) => oauthSweep\(e\)\)/);
-  assert.match(adm, /request\.method !== "GET" && request\.method !== "HEAD" && !\(await adminLockFree\(request, path\)\)\) return withStateLock\(env, \(e\) => handleAdminLocked\(/);
+  assert.match(adm, /if \(await adminLockFree\(request, path\)\) return withNamedLock\(env, "admin-slow", \(\) => handleAdminLocked\(request, env, path, \{ \.\.\.deps, lockFree: true \}\)\);/);
+  assert.match(adm, /const res = await withStateLock\(e2, \(e\) => handleAdminLocked\(request, e, path, deps\)\);/);
+  assert.match(adm, /const s = deps\.lockFree \? await withStateLock\(env, \(e\) => loadState\(e\)\) : await loadState\(env\);/, "S2: fresh login check");
   // Phase 0b: only these named routes skip the request-wide lock (they wait on GitHub / the runner); their KV writes
   // take it themselves. A new route is locked unless it is added here on purpose.
   assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake"\]\);/);

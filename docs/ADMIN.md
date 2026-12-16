@@ -688,9 +688,11 @@ Required fields (2026-12-16): `value` for `listed` and `repos`, `minutes` for `t
 save (reset is `{id, reset:true}`). A request that leaves the field out gets 400 and changes nothing (it used to mean
 "default" / "no timer" / "all defaults").
 
-Admin changes never block live work: MCP tool calls never wait for the admin page. Saves that wait on GitHub or the
-runner (`listed`, `runner-settings`, `repos`, `wake`, and App command runs / searches) also leave a new agent's
-sign-in free; they take the state lock only for their own short KV write.
+Admin changes never block live work: MCP tool calls never wait for the admin page. A new agent's sign-in shares a
+short lock with admin saves; no save holds it while waiting on GitHub or the runner:
+- `listed`, `runner-settings`, `repos`, `wake` and App command runs / searches take it only for their own KV write
+  (they queue behind each other on a separate lock, and still check your login against the fresh state);
+- every other save starts its backup snapshot workflow right after releasing it (answer `snapshot: "queued"`).
 
 Other routes: `GET /admin` and `GET /admin/usage` (the two pages), `POST /admin/login` `{passcode, password}` and
 `POST /admin/logout`. `POST /admin/control` is not for the browser: the admin ON/OFF, snapshot, backups and
