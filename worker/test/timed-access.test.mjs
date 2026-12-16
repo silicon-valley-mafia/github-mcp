@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { normalizeProfile } from "../src/profiles.js";
 import {
   DEFAULT_LIMITS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
-  emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint,
+  emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
 const T0 = Date.parse("2026-12-16T09:00:00.000Z");
@@ -41,7 +41,9 @@ const core = (s) => JSON.stringify({ ...s, receipts: undefined });
 
 // ---------- limits ----------
 test("limits: defaults, configurable, and bounded by the code's ceilings", () => {
-  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50, receipt_days: 7 });
+  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50, receipt_days: 7, reconcile_batch: 20 });
+  assert.equal(resolveLimits({ reconcile_batch: 99 }).reconcile_batch, 50);
+  assert.equal(resolveLimits({ reconcile_batch: 35 }).reconcile_batch, 35);
   assert.deepEqual(resolveLimits(), DEFAULT_LIMITS);
   assert.deepEqual(resolveLimits({ max_total_minutes: 480, max_active: 5, default_minutes: 30 }), { ...DEFAULT_LIMITS, max_total_minutes: 480, max_active: 5, default_minutes: 30 });
   for (const [input, key, want] of [
@@ -303,10 +305,10 @@ test("extend refusals (M3): preconditions REQUIRED and checked against the grant
     assert.equal(core(r.state), core(s1), name + ": nothing changed");
   }
   // a grant whose captured epoch/policy no longer matches cannot be extended even with current request values
-  const skew = structuredClone(s1); skew.grants[r0.grant_id].base_policy_rev = 7;
-  assert.equal(applyTimed(skew, extOf(r0), { now: T0 + MIN }).receipt.code, "stale_policy");
-  const skew2 = structuredClone(s1); skew2.grants[r0.grant_id].stop_epoch = 7;
-  assert.equal(applyTimed(skew2, extOf(r0), { now: T0 + MIN }).receipt.code, "stale_stop");
+  const skew = structuredClone(s1); skew.rows[ID].policy_rev = 2; // row moved on, grant captured rev 1
+  assert.equal(applyTimed(skew, extOf(r0, { base_rev: 2 }), { now: T0 + MIN }).receipt.code, "stale_policy");
+  const skew2 = structuredClone(s1); skew2.stop_epoch = 1; // fence moved on, grant captured epoch 0
+  assert.equal(applyTimed(skew2, extOf(r0, { stop_epoch: 1 }), { now: T0 + MIN }).receipt.code, "stale_stop");
   for (const now of [T0 + 60 * MIN, T0 + 61 * MIN]) {
     const { state, receipts, events } = run(s1, [[extOf(r0), now]]);
     assert.equal(receipts[0].code, "not_active", String(now));
@@ -347,7 +349,9 @@ test("expire: only when due; == deadline is due; late cron records ended_at (dea
   const late = T0 + 75 * MIN;
   const { state, receipts, events } = run(s1, [[ex, late], [ex, late + MIN]]);
   assert.equal(receipts[0].reason, "expired");
-  assert.equal(receipts[1].code, "not_active");
+  assert.equal(receipts[1].ok, true, "M9: a replay of a completed expiry returns the recorded outcome");
+  assert.equal(receipts[1].replay, true);
+  assert.deepEqual([receipts[1].ended_at, receipts[1].recorded_at], [receipts[0].ended_at, receipts[0].recorded_at]);
   const g = state.grants[r0.grant_id];
   assert.equal(g.ended_at, new Date(T0 + 60 * MIN).toISOString());
   assert.equal(g.recorded_at, new Date(late).toISOString());
@@ -431,7 +435,6 @@ test("equal timestamps: a due deadline settles BEFORE a later admin action, and 
   for (const [name, action, offset, wantReason, check] of [
     ["permission edit at the deadline", form({ ...BASE, tier: "full" }, "e"), 0, "expired", (s) => s.rows[ID].profile.tier === "full"],
     ["end now at the deadline", { type: "end", request_id: "e", id: ID, generation: 1, grant_id: r0.grant_id, grant_rev: 1 }, 0, "expired", (s, r) => r.code === "not_active"],
-    ["stop at the deadline", { type: "stop", request_id: "e" }, 0, "expired", (s) => s.stop_active === true && s.stop_epoch === 1],
     ["stop 1 ms before", { type: "stop", request_id: "e" }, -1, "emergency_stop", (s) => s.stop_active === true],
     ["reset at the deadline", { type: "reset", request_id: "e", id: ID, generation: 1 }, 0, "expired", (s) => s.rows[ID].generation === 2],
     ["delete at the deadline", { type: "delete", request_id: "e", id: ID, generation: 1 }, 0, "expired", (s) => s.rows[ID].deleted === true],
@@ -443,6 +446,16 @@ test("equal timestamps: a due deadline settles BEFORE a later admin action, and 
     assert.equal(events[0].type, "grant-ended", name + ": settlement first");
     assert.ok(check(state, receipts[0]), name + ": the admin action took effect");
   }
+  // M7 + A10: Stop at the deadline touches only LIVE grants; the due one already grants nothing and is settled as
+  // `expired` (deadline wins) by the bounded reconcile step, with its effective deadline and the real recording time
+  const st = run(s1, [[{ type: "stop", request_id: "e" }, due]]);
+  assert.deepEqual(st.receipts[0].ended, []);
+  assert.equal(st.state.stop_active, true);
+  assert.equal(admit(st.state, ID, due).elevated, false);
+  const rc = run(st.state, [[{ type: "reconcile" }, due + 5 * MIN]]);
+  assert.equal(rc.state.grants[r0.grant_id].reason, "expired");
+  assert.equal(rc.state.grants[r0.grant_id].ended_at, new Date(due).toISOString());
+  assert.equal(rc.state.grants[r0.grant_id].recorded_at, new Date(due + 5 * MIN).toISOString());
 });
 
 // ---------- stop / resume / feature (M2) ----------
@@ -451,19 +464,20 @@ test("stop (M2): ends ALL active grants with unique ids; blocks Start AND admiss
   const { state, receipts: [rs], events } = run(s1, [[{ type: "stop", request_id: "r-stop" }, T0 + MIN]]);
   assert.equal(rs.stop_epoch, 1);
   assert.equal(rs.stop_active, true);
-  assert.deepEqual(events.map((e) => e.event_id).sort(), [receipts[0].grant_id, receipts[1].grant_id].map((g) => "grant-ended:" + g).sort());
-  assert.deepEqual(events.map((e) => e.reason), ["emergency_stop", "emergency_stop"]);
+  assert.deepEqual(events.map((e) => e.event_id), [...[receipts[0].grant_id, receipts[1].grant_id].map((g) => "grant-ended:" + g).sort(), "stop:1"]);
+  assert.deepEqual(events.map((e) => e.reason), ["emergency_stop", "emergency_stop", undefined]);
   // a Start with the NEW epoch is refused while stopped (the old test expected success here)
   assert.equal(applyTimed(state, start({ request_id: "r-new", stop_epoch: 1 }), { now: T0 + 3 * MIN }).receipt.code, "stopped");
   // a forged active grant at the current epoch still cannot elevate while stopped
-  const forged = structuredClone(state); Object.assign(forged.grants[receipts[0].grant_id], { state: "active", stop_epoch: 1 });
+  const forged = structuredClone(state); Object.assign(forged.grants[receipts[0].grant_id], { state: "active", stop_epoch: 1 }); forged.active_ids.push(receipts[0].grant_id);
+  assert.equal(loadState(forged).ok, true, "the forged state is structurally valid: the Stop gate must do the refusing");
   assert.equal(admit(forged, ID, T0 + 2 * MIN).elevated, false);
   assert.equal(applyTimed(state, { type: "stop", request_id: "r-stop-2" }, { now: T0 + 4 * MIN }).receipt.code, "already_stopped");
   // explicit Resume: epoch moves on again; nothing is reissued; a Start prepared during the stop is stale
   const res = run(state, [[{ type: "resume", request_id: "r-res" }, T0 + 5 * MIN]]);
   assert.equal(res.receipts[0].stop_epoch, 2);
   assert.equal(res.state.stop_active, false);
-  assert.deepEqual(res.events, []);
+  assert.deepEqual(res.events.map((e) => e.event_id), ["resume:2"], "only the resume itself - no grant event");
   for (const id of [ID, ID2]) assert.equal(admit(res.state, id, T0 + 6 * MIN).elevated, false, "no grant comes back");
   assert.equal(applyTimed(res.state, start({ request_id: "r-frozen", stop_epoch: 1 }), { now: T0 + 6 * MIN }).receipt.code, "stale_stop");
   assert.equal(applyTimed(res.state, start({ request_id: "r-fresh", stop_epoch: 2 }), { now: T0 + 6 * MIN }).receipt.ok, true);
@@ -471,22 +485,23 @@ test("stop (M2): ends ALL active grants with unique ids; blocks Start AND admiss
   // a state that does not say whether a stop is active is treated as stopped
   const unknown = structuredClone(s1); delete unknown.stop_active;
   assert.equal(admit(unknown, ID, T0 + MIN).elevated, false);
-  assert.equal(applyTimed(unknown, start({ request_id: "u", id: ID2 }), { now: T0 + MIN }).receipt.code, "stopped");
+  assert.equal(applyTimed(unknown, start({ request_id: "u", id: ID2 }), { now: T0 + MIN }).receipt.code, "corrupt_state", "M10: refused as damaged, never treated as not-stopped");
 });
 
 test("feature off (M2): ends all, blocks Start and admission, delayed Starts stay refused after re-enable; default state is OFF", () => {
   assert.equal(emptyState().feature_enabled, false, "unknown/new = off");
   const { state: s1, receipts: [r0] } = started();
   const off = run(s1, [[{ type: "disable_feature", request_id: "off" }, T0 + MIN]]);
-  assert.deepEqual(off.events.map((e) => [e.event_id, e.reason]), [[`grant-ended:${r0.grant_id}`, "feature_disabled"]]);
+  assert.deepEqual(off.events.map((e) => [e.event_id, e.reason]), [[`grant-ended:${r0.grant_id}`, "feature_disabled"], ["feature-off:1", undefined]]);
   assert.equal(off.state.feature_enabled, false);
   assert.equal(off.state.stop_epoch, 1);
   assert.equal(applyTimed(off.state, start({ request_id: "d", stop_epoch: 1 }), { now: T0 + 2 * MIN }).receipt.code, "feature_disabled");
-  const forged = structuredClone(off.state); Object.assign(forged.grants[r0.grant_id], { state: "active", stop_epoch: 1 });
+  const forged = structuredClone(off.state); Object.assign(forged.grants[r0.grant_id], { state: "active", stop_epoch: 1 }); forged.active_ids.push(r0.grant_id);
+  assert.equal(loadState(forged).ok, true);
   assert.equal(admit(forged, ID, T0 + 2 * MIN).elevated, false);
   const on = run(off.state, [[{ type: "enable_feature", request_id: "on" }, T0 + 3 * MIN]]);
   assert.equal(on.state.stop_epoch, 2);
-  assert.deepEqual(on.events, []);
+  assert.deepEqual(on.events.map((e) => e.event_id), ["feature-on:2"], "no grant event");
   assert.equal(admit(on.state, ID, T0 + 4 * MIN).elevated, false, "nothing reissued");
   assert.equal(applyTimed(on.state, start({ request_id: "delayed", stop_epoch: 1 }), { now: T0 + 4 * MIN }).receipt.code, "stale_stop", "a Start prepared while off stays refused");
   assert.equal(applyTimed(emptyState(), { type: "stop", request_id: "s" }, { now: T0 }).receipt.ok, true);
@@ -556,6 +571,162 @@ test("receipts (A3, provisional 7 days): an old receipt becomes a tombstone; a l
   // a receipt of a still-active grant's start is kept
   const keep = run(started(T0, { duration_minutes: 1440 }).state, [[{ type: "resume", request_id: "noop" }, T0 + 86400000 + 1]], { receipt_days: 1 });
   assert.equal(keep.state.receipts["r-start"].tombstone, undefined, "active grant keeps its start receipt");
+});
+
+// ---------- round B: M6 history / event ids ----------
+test("M6: two edits at the SAME instant get distinct stable ids, before/after versions, operation, actor/source, recorded time; replay adds none", () => {
+  const { state: s1, receipts: [r0] } = started();
+  const t = T0 + MIN;
+  const { state, events } = run(s1, [[partial({ label: "one" }, "e1"), t], [partial({ repos: ["team/docs", "team/x"] }, "e2", { actor_ref: "import" }), t], [partial({ repos: ["team/docs", "team/x"] }, "e2", { actor_ref: "import" }), t]]);
+  const rows = events.filter((e) => e.type === "row-edited");
+  assert.equal(rows.length, 2, "the replay emitted nothing");
+  assert.deepEqual(rows.map((e) => [e.event_id, e.history_id, e.before_rev, e.after_rev, e.before_policy_rev, e.after_policy_rev, e.operation_id, e.actor, e.source, e.recorded_at]), [
+    [`row-edited:${ID}:1:1`, `hist:${ID}:1:1`, 1, 2, 1, 1, "e1", "admin", "admin", new Date(t).toISOString()],
+    [`row-edited:${ID}:1:2`, `hist:${ID}:1:2`, 2, 3, 1, 2, "e2", "import", "import", new Date(t).toISOString()],
+  ]);
+  assert.deepEqual(rows.map((e) => e.changed_fields), [["label"], ["repos"]]);
+  const term = events.find((e) => e.type === "grant-ended");
+  assert.deepEqual([term.event_id, term.reason, term.operation_id, term.effective_end_at, term.recorded_at, term.before_rev], [`grant-ended:${r0.grant_id}`, "permanent_edit", "e2", new Date(t).toISOString(), new Date(t).toISOString(), 1]);
+  // reset / delete / stop / resume ids are distinct and stable too
+  const more = run(state, [[{ type: "reset", request_id: "e3", id: ID, generation: 1 }, t], [{ type: "delete", request_id: "e4", id: ID, generation: 2 }, t], [{ type: "stop", request_id: "e5" }, t], [{ type: "resume", request_id: "e6" }, t]]);
+  assert.deepEqual(more.events.map((e) => e.event_id), [`row-reset:${ID}:1:3`, `row-deleted:${ID}:2:4`, "stop:1", "resume:2"]);
+  assert.deepEqual(more.events.map((e) => e.history_id), [`hist:${ID}:1:3`, `hist:${ID}:2:4`, undefined, undefined]);
+  const all = [...events, ...more.events].map((e) => e.event_id);
+  assert.equal(new Set(all).size, all.length, "all ids unique");
+  for (const e of [...events, ...more.events]) for (const k of ["event_id", "operation", "operation_id", "actor", "source", "recorded_at"]) assert.ok(e[k] !== undefined, `${e.type}: ${k}`);
+});
+
+// ---------- round B: M7 live set vs overdue audit work ----------
+test("M7: a missed sweep cannot make Stop unbounded - records capped at 50, Stop ends only the live grant, reconcile settles 20 (or 50) per pass", () => {
+  const ids = Array.from({ length: 51 }, (_, i) => (i + 1).toString(16).padStart(16, "0"));
+  let s = world(Object.fromEntries(ids.map((id) => [id, BASE])));
+  const steps = ids.slice(0, 50).map((id, i) => [start({ id, request_id: "s" + i, duration_minutes: 1 }), T0 + i * MIN]);
+  const r = run(s, steps, { max_active: 1 });
+  assert.ok(r.receipts.every((x) => x.ok), "each start found 0 live grants");
+  assert.equal(r.state.active_ids.length, 50, "49 overdue + 1 live record, none reconciled");
+  assert.equal(applyTimed(r.state, start({ id: ids[50], request_id: "s50", duration_minutes: 1 }), { now: T0 + 49 * MIN + 1, limits: { max_active: 1 } }).receipt.code, "too_many_grants");
+  assert.equal(applyTimed(r.state, start({ id: ids[50], request_id: "s50", duration_minutes: 1 }), { now: T0 + 50 * MIN, limits: { max_active: 1 } }).receipt.code, "reconcile_pending", "hard record bound");
+  const st = run(r.state, [[{ type: "stop", request_id: "stop" }, T0 + 49 * MIN + 30000]]);
+  assert.deepEqual(st.receipts[0].ended, [r.receipts[49].grant_id], "only the live grant");
+  assert.deepEqual(st.events.map((e) => e.type), ["grant-ended", "stop"]);
+  assert.equal(st.state.active_ids.length, 49);
+  for (const id of ids.slice(0, 50)) assert.equal(admit(st.state, id, T0 + 49 * MIN + 30000).elevated, false, "overdue records grant nothing");
+  // bounded reconcile, soonest first, deadline kept
+  const p1 = run(st.state, [[{ type: "reconcile" }, T0 + 60 * MIN]]);
+  assert.equal(p1.receipts[0].settled.length, 20);
+  assert.equal(p1.receipts[0].remaining, 29);
+  assert.deepEqual(p1.receipts[0].settled, r.receipts.slice(0, 20).map((x) => x.grant_id));
+  assert.ok(p1.events.every((e) => e.reason === "expired"));
+  assert.equal(p1.state.grants[r.receipts[0].grant_id].ended_at, new Date(T0 + MIN).toISOString());
+  const p2 = run(p1.state, [[{ type: "reconcile" }, T0 + 61 * MIN]], { reconcile_batch: 50 });
+  assert.equal(p2.receipts[0].settled.length, 29);
+  assert.equal(p2.state.active_ids.length, 0);
+  const p3 = run(p2.state, [[{ type: "reconcile" }, T0 + 62 * MIN]]);
+  assert.deepEqual([p3.receipts[0].settled, p3.receipts[0].changed, p3.events], [[], false, []]);
+  assert.equal(core(p3.state), core(p2.state), "nothing due: no change");
+  // orphans: an earlier known deadline is kept as `expired`, otherwise `revoked`; they never hold a live slot
+  const o = structuredClone(started(T0, { duration_minutes: 60 }).state); o.rows[ID] = { generation: 2, deleted: true };
+  assert.equal(run(o, [[{ type: "reconcile" }, T0 + MIN]]).state.grants[`tg_${ID}_1_1`].reason, "revoked");
+  assert.equal(run(o, [[{ type: "reconcile" }, T0 + 61 * MIN]]).state.grants[`tg_${ID}_1_1`].reason, "expired");
+});
+
+// ---------- round B: M8 equivalent permissions ----------
+test("M8: reorder / case / duplicate of set-like lists is NOT a permission edit (grant kept, policy_rev same, raw order kept); order-sensitive lists still are", () => {
+  const base = normalizeProfile({ ...BASE, repos: ["team/docs", "team/web"], allow_tools: ["get_*", "list_*"], write_branches: ["agent/*", "fix/*"], api_rules: ["GET /repos/**", "POST /graphql"], deny_paths: ["a/**", "b/**"] });
+  const s0 = world({ [ID]: base });
+  const { state: s1, receipts: [r0] } = started(T0, {}, s0);
+  for (const [name, fields] of [
+    ["repos reversed", { repos: ["team/web", "team/docs"] }], ["repos case", { repos: ["Team/Docs", "TEAM/web"] }], ["repos duplicate", { repos: ["team/docs", "team/web", "team/docs"] }],
+    ["allow_tools reversed", { allow_tools: ["list_*", "get_*"] }], ["write_branches reversed", { write_branches: ["fix/*", "agent/*"] }], ["api_rules reversed", { api_rules: ["POST /graphql", "GET /repos/**"] }],
+  ]) {
+    const { state, receipts, events } = run(s1, [[partial(fields), T0 + MIN]]);
+    assert.equal(receipts[0].permission, false, name);
+    assert.deepEqual(receipts[0].changed_fields, [], name);
+    assert.equal(receipts[0].kept_grant, r0.grant_id, name);
+    assert.equal(state.rows[ID].policy_rev, 1, name);
+    assert.equal(state.rows[ID].row_rev, 2, name + ": presentation change still moves row_rev");
+    const k = Object.keys(fields)[0];
+    assert.deepEqual(state.rows[ID].raw_base[k], normalizeProfile({ ...base, ...fields })[k], name + ": raw keeps the new presentation");
+    assert.equal(admit(state, ID, T0 + 2 * MIN).elevated, true, name);
+    assert.deepEqual(events.map((e) => e.type), ["row-edited"], name);
+  }
+  for (const [name, fields, field] of [["repo added", { repos: ["team/docs", "team/web", "team/api"] }, "repos"], ["repo removed", { repos: ["team/docs"] }, "repos"], ["deny_paths reversed (order kept as meaningful)", { deny_paths: ["b/**", "a/**"] }, "deny_paths"]]) {
+    const { receipts } = run(s1, [[partial(fields), T0 + MIN]]);
+    assert.equal(receipts[0].permission, true, name);
+    assert.deepEqual(receipts[0].changed_fields, [field], name);
+    assert.equal(receipts[0].ended_grant, r0.grant_id, name);
+  }
+  assert.deepEqual(SET_LIKE, ["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
+  assert.equal(permissionKey({ ...base, label: "x", repos: ["TEAM/WEB", "team/docs"] }), permissionKey(base));
+  assert.notEqual(permissionKey({ ...base, repos: [] }), permissionKey(base), "empty list = no restriction is a real change");
+});
+
+// ---------- round B: M9 reconciliation receipts ----------
+test("M9: early keyed delivery -> extension -> old deadline -> real deadline -> retries: not_due never cached, one terminal event, access ends on time", () => {
+  const { state: s1, receipts: [r0] } = started(T0, { duration_minutes: 60 });
+  const ex = { type: "expire", grant_id: r0.grant_id, request_id: "cron-1" };
+  const { state, receipts, events } = run(s1, [
+    [ex, T0 + 30 * MIN], // early
+    [extOf(r0, { add_minutes: 30 }), T0 + 40 * MIN], // deadline 10:00 -> 10:30
+    [ex, T0 + 60 * MIN], // old deadline
+    [ex, T0 + 90 * MIN], // real deadline
+    [ex, T0 + 95 * MIN], // same keyed retry
+    [{ type: "expire", grant_id: r0.grant_id }, T0 + 96 * MIN], // fresh unkeyed delivery
+  ]);
+  assert.deepEqual(receipts.map((r) => r.code || (r.replay ? "replay" : r.reason)), ["not_due", undefined, "not_due", "expired", "expired", "replay"].map((x, i) => (i === 1 ? receipts[1].code || undefined : x)));
+  assert.equal(receipts[1].ok, true);
+  assert.deepEqual(receipts[4], receipts[3], "keyed retry = the recorded result");
+  assert.equal(receipts[5].ended_at, new Date(T0 + 90 * MIN).toISOString());
+  assert.equal(events.filter((e) => e.type === "grant-ended").length, 1);
+  assert.equal(state.grants[r0.grant_id].ended_at, new Date(T0 + 90 * MIN).toISOString());
+  // access ends at the real deadline even if no reconciliation ran at all
+  const ext = run(s1, [[extOf(r0, { add_minutes: 30 }), T0 + 40 * MIN]]).state;
+  assert.equal(admit(ext, ID, T0 + 90 * MIN - 1).elevated, true);
+  assert.equal(admit(ext, ID, T0 + 90 * MIN).elevated, false);
+  // a grant ended by the owner is not reported as an expiry
+  const ended = run(s1, [[{ type: "end", request_id: "o", id: ID, generation: 1, grant_id: r0.grant_id, grant_rev: 1 }, T0 + MIN]]).state;
+  const r = applyTimed(ended, { type: "expire", grant_id: r0.grant_id }, { now: T0 + 61 * MIN }).receipt;
+  assert.deepEqual([r.code, r.reason], ["not_active", "owner_ended"]);
+});
+
+// ---------- round B: M10 damaged state ----------
+test("M10: damaged state is refused UNCHANGED (no event, no id reuse); legacy state without active_ids is derived; init is separate from load", () => {
+  const good = started().state;
+  const gid = Object.keys(good.grants)[0];
+  const mut = (f) => { const s = structuredClone(good); f(s); return s; };
+  const cases = [
+    ["stop_epoch negative", (s) => { s.stop_epoch = -1; }], ["stop_epoch string", (s) => { s.stop_epoch = "0"; }], ["seq missing", (s) => { delete s.seq; }],
+    ["seq rewound below a grant id (would reuse it)", (s) => { s.seq = 0; }], ["stop_active missing", (s) => { delete s.stop_active; }],
+    ["feature_enabled string", (s) => { s.feature_enabled = "yes"; }], ["default_tier bogus", (s) => { s.default_tier = "god"; }], ["rows array", (s) => { s.rows = []; }],
+    ["row id not 16-hex", (s) => { s.rows.XYZ = s.rows[ID]; }], ["row generation 0", (s) => { s.rows[ID].generation = 0; }], ["row stored without raw", (s) => { s.rows[ID].raw_base = null; }],
+    ["row policy_rev unsafe", (s) => { s.rows[ID].policy_rev = 2 ** 53; }], ["grant key/id mismatch", (s) => { s.grants[gid].grant_id = "tg_x"; }],
+    ["grant end_at not canonical", (s) => { s.grants[gid].end_at = "2026-12-16T13:00:00Z"; }], ["grant interval beyond ceiling", (s) => { s.grants[gid].end_at = new Date(T0 + 10081 * MIN).toISOString(); }],
+    ["grant epoch from the future", (s) => { s.grants[gid].stop_epoch = 5; }], ["grant generation above row", (s) => { s.grants[gid].generation = 2; s.grants[`tg_${ID}_2_1`] = s.grants[gid]; delete s.grants[gid]; s.grants[`tg_${ID}_2_1`].grant_id = `tg_${ID}_2_1`; s.active_ids = [`tg_${ID}_2_1`]; }],
+    ["ended without reason", (s) => { s.grants[gid].state = "ended"; s.grants[gid].ended_at = s.grants[gid].start_at; s.grants[gid].recorded_at = s.grants[gid].start_at; s.active_ids = []; }],
+    ["grant state junk", (s) => { s.grants[gid].state = "paused"; }], ["active_ids missing an active grant", (s) => { s.active_ids = []; }], ["active_ids duplicate", (s) => { s.active_ids = [gid, gid]; }],
+    ["receipt fp not hex", (s) => { s.receipts["r-start"].fp = "zz"; }], ["receipt at not ISO", (s) => { s.receipts["r-start"].at = "yesterday"; }],
+    ["__proto__ row key (JSON)", (s) => { Object.defineProperty(s.rows, "__proto__", { value: s.rows[ID], enumerable: true, configurable: true, writable: true }); }],
+  ];
+  for (const [name, f] of cases) {
+    const bad = mut(f);
+    const snap = JSON.stringify(bad);
+    const r = applyTimed(bad, start({ request_id: "x", id: ID2 }), { now: T0 + MIN });
+    assert.equal(r.receipt.code, "corrupt_state", name + " -> " + r.receipt.code);
+    assert.deepEqual(r.events, [], name);
+    assert.equal(JSON.stringify(r.state), snap, name + ": returned unchanged");
+    assert.equal(loadState(bad).ok, false, name);
+    assert.deepEqual(admit(bad, ID, T0 + MIN), { available: false, profile: null, elevated: false, reason: "corrupt_state" }, name);
+  }
+  // legacy (round A) state without the index loads, with the index derived
+  const legacy = structuredClone(good); delete legacy.active_ids;
+  assert.deepEqual(loadState(legacy).state.active_ids, [gid]);
+  assert.equal(admit(legacy, ID, T0 + MIN).elevated, true);
+  // init vs load
+  assert.equal(applyTimed(undefined, start(), { now: T0 }).receipt.code, "no_state");
+  assert.equal(applyTimed(null, start(), { now: T0 }).receipt.code, "no_state");
+  assert.equal(loadState(emptyState()).ok, true);
+  // clock: finite but unrepresentable, wrong type -> bad_clock, never a throw
+  for (const now of [8.64e15, 9e15, -9e15, Infinity, -Infinity, NaN, "123", null]) assert.equal(applyTimed(good, start({ request_id: "c" }), { now }).receipt.code, "bad_clock", String(now));
 });
 
 // ---------- purity ----------

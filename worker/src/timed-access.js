@@ -6,41 +6,54 @@
 //   M1 admission needs a validated connection identity + a valid current grant record, read from ONE snapshot: admit().
 //   M2 Stop and feature-off are explicit, persistent gates (stop_active / feature_enabled), not just an epoch bump.
 //      Resume / feature-on are explicit, advance the epoch again (never decrement), and never reissue a grant.
-//   M3 extend / end / lifecycle intents REQUIRE generation (+ base_rev / stop_epoch where the design says so) and are
-//      checked against the grant's captured versions and the current row.
-//   M4 permanent edits are TYPED: owned classic fields are merged into the current raw record (opaque top-level and
-//      unknown nested members kept); a normalized no-op on an inherited row stays inherited; a full replacement must
-//      carry trusted provenance; reset takes only a trusted reset result (an optional kept OAuth label).
+//   M3 extend / end / lifecycle intents REQUIRE generation (+ base_rev / stop_epoch where the design says so).
+//   M4 permanent edits are TYPED and merge only classic-owned fields into the current raw record.
 //   M5 receipts keep only safe result metadata + a bounded, non-reversible fingerprint of the request; never the body.
+// Round B (M6-M10):
+//   M6 every emitted change has a stable, distinct event_id (row changes also a history_id), before/after versions,
+//      operation_id, trusted actor/source and the UTC recording time; terminal events keep effective and recorded time.
+//   M7 live grants are indexed (active_ids, bounded by hard_max_active records). Stop / feature-off end only LIVE
+//      grants; overdue or orphaned records are settled by the bounded `reconcile` step (20 per pass, max 50).
+//   M8 set-like permission lists (repos, tools, write branches, API rules - matched with any-of glob, case-insensitive)
+//      are compared by meaning: a reorder / case change / duplicate is not a permission edit (row_rev still moves).
+//   M9 a provisional `not_due` is never cached; at/after the deadline the recorded terminal outcome is returned.
+//   M10 initialisation (emptyState) is separate from loading (loadState validates); damaged state is refused unchanged,
+//      ids / counters / timestamps are validated, an unrepresentable clock is `bad_clock`, never a throw.
 //
-// Provisional defaults (gaOA01 recommendations A1-A10, owner answers O1-O7 pending; all marked PROVISIONAL below).
+// Provisional defaults (gaOA01 recommendations A1-A10; owner answers O1-O7 pending) are marked PROVISIONAL below.
 //
 // State (one document; the later PolicyBook stores the same records in SQLite):
-//   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, receipts }
+//   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, active_ids, receipts }
 //   Row   = { generation, policy_rev, row_rev, stored, raw_base, profile (normalized) } | { generation, deleted: true }
 //   Grant = { grant_id, connection_id, generation, grant_rev, start_at, end_at, stop_epoch, base_policy_rev, patch,
 //             before: { stored, raw_base, normalized_base }, actor_ref, request_id, state, ended_at?, recorded_at?, reason? }
+//   active_ids = grant ids whose record is still `active` (live, overdue or orphaned) - the only grants Stop looks at.
 import { normalizeProfile, TIERS, DEFAULT_TIER, glob } from "./profiles.js";
 
 export const DEFAULT_LIMITS = Object.freeze({
   default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50,
   receipt_days: 7, // PROVISIONAL (A3 / O6): retry window 1..30 days; afterwards a tombstone blocks re-execution
+  reconcile_batch: 20, // M7: overdue settlements per reconcile pass; configurable up to 50
 });
-const RECEIPT_DAYS_MAX = 30;
+const RECEIPT_DAYS_MAX = 30, RECONCILE_MAX = 50;
 export const TERMINAL_REASONS = Object.freeze(["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
 export const PATCH_KEYS = Object.freeze(["tier", "add_repos", "full_app_max_risk"]);
 export const ACTOR_CLASSES = Object.freeze(["admin", "system/cron", "import", "restore"]); // M5: trusted classes, no free text
-export const ACTIONS = Object.freeze(["start", "extend", "end", "expire", "permanent_edit", "reset", "delete", "revoke", "stop", "resume", "disable_feature", "enable_feature"]);
-// Fields the classic connection form owns (worker/src/profiles.js normalizeProfile). Anything else on a raw row is opaque.
+export const ACTIONS = Object.freeze(["start", "extend", "end", "expire", "reconcile", "permanent_edit", "reset", "delete", "revoke", "stop", "resume", "disable_feature", "enable_feature"]);
 export const CLASSIC_OWNED = Object.freeze(Object.keys(normalizeProfile({})));
+// M8: lists enforcement matches with "any entry matches" (glob, case-insensitive): order, case and duplicates don't
+// change meaning. deny_paths is NOT here (sent to the runner as an ordered list; equivalence not proven).
+export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
 const FULL_APP_OWNED = ["max_risk", "allow", "deny", "tokens"];
 export const ADD_REPOS_MAX = 50; // PROVISIONAL (A9 / O2): payload cap, not an approved spec limit
 const REPO_NAME_MAX = 140;
 const MIN = 60000;
-const MAX_MS = 8.64e15; // largest Date the ECMAScript clock can represent
+const MAX_MS = 8.64e15;
 const ID_RE = /^[a-f0-9]{16}$/;
 const RID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const REPO_RE = /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/;
+const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
+const FP_RE = /^[0-9a-f]{32}$/;
 const REFUSED_FIELDS = {
   expires_at: "connection_end_date", oauth_idle_days: "oauth_idle", enabled: "enable_row",
   token_access: "credentials", token_choice: "credentials", extra_tokens: "credentials", token: "credentials", tokens: "credentials",
@@ -55,13 +68,13 @@ const iso = (ms) => new Date(ms).toISOString();
 const clone = (v) => (v === undefined ? undefined : structuredClone(v));
 const tierRank = (t) => TIERS.indexOf(t);
 export const validConnectionId = (id) => typeof id === "string" && ID_RE.test(id);
+// canonical UTC instant: parses AND round-trips (rejects "2026-02-30", local-time forms, out-of-range years)
+const isIso = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && Math.abs(Date.parse(s)) <= MAX_MS && iso(Date.parse(s)) === s;
 function stable(v) {
   if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
   if (isObj(v)) return "{" + Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
   return JSON.stringify(v === undefined ? null : v);
 }
-// M5: bounded, non-reversible request fingerprint (4 x 32-bit FNV-1a lanes = 32 hex). Detects "same request_id, different
-// body" without keeping the body. Not a cryptographic MAC: the PolicyBook step may switch to SHA-256 (async WebCrypto).
 export function fingerprint(value) {
   const s = stable(value);
   let out = "";
@@ -87,11 +100,11 @@ export function resolveLimits(limits = {}) {
   l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
   l.default_minutes = Math.min(Math.max(l.default_minutes, l.min_minutes), l.max_total_minutes);
   l.receipt_days = Math.min(l.receipt_days, RECEIPT_DAYS_MAX);
+  l.reconcile_batch = Math.min(l.reconcile_batch, RECONCILE_MAX);
   return l;
 }
 
 // ---------- patch (V1 scope) ----------
-// M5: error texts never echo caller-supplied values; `field` is only ever a known field name.
 const no = (code, error, field) => ({ ok: false, code, error, ...(field ? { field } : {}) });
 export function validatePatch(patch, base, { now } = {}) {
   if (!isObj(patch)) return no("bad_patch", "patch must be an object");
@@ -102,7 +115,7 @@ export function validatePatch(patch, base, { now } = {}) {
     if (!PATCH_KEYS.includes(k)) return no("not_allowed", `a timed grant can only ${PATCH_KEYS.join(", ")}`);
   }
   if (!isObj(base)) return no("bad_base", "no baseline profile");
-  if (!validNow(now)) return no("bad_clock", "eligibility needs the current time"); // M10 (early): clock required
+  if (!validNow(now)) return no("bad_clock", "eligibility needs the current time");
   const b = normalizeProfile(base, TIERS.includes(base.tier) ? base.tier : DEFAULT_TIER);
   if (!b.enabled) return no("row_disabled", "a timed grant cannot switch on a disabled connection");
   if (!unexpired(b, now)) return no("row_expired", "the connection has expired; a timed grant cannot extend it");
@@ -118,7 +131,6 @@ export function validatePatch(patch, base, { now } = {}) {
     if (!b.repos.length) return no("not_restricted", "the connection already reaches every repository; nothing to add", "add_repos");
     const seen = new Set(), add = [];
     for (const r of a) {
-      // A9: explicit names only, bounded, no wildcard, no "." / ".." parts or double dots (never admissible)
       if (typeof r !== "string" || r.length > REPO_NAME_MAX || !REPO_RE.test(r) || r.includes("..") || r.split("/").some((p) => p === "." || p === ".."))
         return no("bad_repo", "explicit owner/repo names only (no wildcards)", "add_repos");
       const lc = r.toLowerCase();
@@ -138,14 +150,61 @@ export function validatePatch(patch, base, { now } = {}) {
   return { ok: true, patch: out };
 }
 
-// Unchecked transform (NOT an authorization API): the elevated normalized view of a validated patch.
 export function applyPatch(base, patch) {
   const b = normalizeProfile(base, base.tier);
   const p = {};
   if (patch.tier) p.tier = patch.tier;
   if (patch.add_repos) p.repos = [...b.repos, ...patch.add_repos];
-  if (patch.full_app_max_risk) p.full_app = { ...b.full_app, max_risk: patch.full_app_max_risk }; // allow/deny kept
+  if (patch.full_app_max_risk) p.full_app = { ...b.full_app, max_risk: patch.full_app_max_risk };
   return normalizeProfile({ ...b, ...p }, b.tier);
+}
+
+// ---------- state validation (M10) ----------
+// Separate from initialisation: loadState never invents a fence or a counter. Returns { ok, state } or
+// { ok:false, code:"corrupt_state", problem } without changing anything. A missing active_ids index is derived
+// (state written before round B); a present one must match the grants exactly.
+export function loadState(raw) {
+  const bad = (problem) => ({ ok: false, code: "corrupt_state", problem });
+  if (!isObj(raw)) return bad("state is not an object");
+  for (const k of ["stop_epoch", "seq"]) if (!isVer(raw[k], 0)) return bad(k);
+  if (typeof raw.stop_active !== "boolean") return bad("stop_active");
+  if (typeof raw.feature_enabled !== "boolean") return bad("feature_enabled");
+  if (!TIERS.includes(raw.default_tier)) return bad("default_tier");
+  for (const k of ["rows", "grants", "receipts"]) if (!isObj(raw[k]) || Object.getPrototypeOf(raw[k]) !== Object.prototype) return bad(k);
+  for (const [id, row] of Object.entries(raw.rows)) {
+    if (!validConnectionId(id) || !isObj(row) || !isVer(row.generation, 1)) return bad("row " + (validConnectionId(id) ? id : "id"));
+    if (row.deleted === true) { if (Object.keys(row).length !== 2) return bad("tombstone " + id); continue; }
+    if (!isVer(row.policy_rev, 1) || !isVer(row.row_rev, 1) || typeof row.stored !== "boolean" || !isObj(row.profile)) return bad("row " + id);
+    if (row.stored ? !isObj(row.raw_base) : row.raw_base !== null) return bad("row raw " + id);
+  }
+  const active = [];
+  for (const [gid, g] of Object.entries(raw.grants)) {
+    const m = GRANT_ID_RE.exec(gid);
+    if (!m || !isObj(g) || g.grant_id !== gid || g.connection_id !== m[1] || g.generation !== Number(m[2])) return bad("grant id");
+    if (Number(m[3]) > raw.seq || Number(m[3]) < 1) return bad("grant seq " + gid);
+    if (!isVer(g.generation, 1) || !isVer(g.grant_rev, 1) || !isVer(g.stop_epoch, 0) || !isVer(g.base_policy_rev, 1)) return bad("grant versions " + gid);
+    if (g.stop_epoch > raw.stop_epoch) return bad("grant epoch " + gid);
+    const row = own(raw.rows, g.connection_id) ? raw.rows[g.connection_id] : null;
+    if (row && g.generation > row.generation) return bad("grant generation " + gid);
+    if (!isIso(g.start_at) || !isIso(g.end_at)) return bad("grant times " + gid);
+    const s = Date.parse(g.start_at), e = Date.parse(g.end_at);
+    if (!(e > s) || e - s > DEFAULT_LIMITS.ceiling_minutes * MIN) return bad("grant interval " + gid);
+    if (!isObj(g.patch) || !isObj(g.before)) return bad("grant body " + gid);
+    if (g.state === "active") active.push(gid);
+    else if (g.state === "ended") { if (!TERMINAL_REASONS.includes(g.reason) || !isIso(g.ended_at) || !isIso(g.recorded_at)) return bad("grant end " + gid); }
+    else return bad("grant state " + gid);
+  }
+  let ids = raw.active_ids;
+  if (ids === undefined) ids = active.slice().sort();
+  else if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.length !== active.length || !ids.every((x) => active.includes(x))) return bad("active_ids");
+  if (ids.length > DEFAULT_LIMITS.hard_max_active) return bad("active_ids over the hard limit");
+  for (const [rid, r] of Object.entries(raw.receipts)) {
+    if (!RID_RE.test(rid) || !isObj(r) || !FP_RE.test(r.fp) || !isIso(r.at)) return bad("receipt");
+    if (r.tombstone === true ? Object.keys(r).length !== 3 : !isObj(r.receipt)) return bad("receipt " + rid);
+  }
+  const state = clone(raw);
+  state.active_ids = clone(ids);
+  return { ok: true, state };
 }
 
 // ---------- admission (call-time decision; zero writes) ----------
@@ -154,9 +213,6 @@ export function effectiveEndMs(grant, base) {
   const exp = base && base.expires_at ? instant(base.expires_at) : Infinity;
   return Math.min(end, Number.isNaN(exp) ? -Infinity : exp);
 }
-const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
-// ctx MUST carry: now, connection_id (16-hex), generation (>=1), policy_rev (>=1), stop_epoch (>=0),
-// stop_active === false and feature_enabled === true. Missing or malformed -> the exact permanent base.
 export function timedDecision(base, grant, ctx = {}) {
   const baseOnly = (reason) => ({ profile: base, elevated: false, reason });
   try {
@@ -164,9 +220,9 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!grant) return baseOnly("no_grant");
     if (!isObj(base) || !isObj(grant)) return baseOnly("invalid");
     if (!validNow(now)) return baseOnly("bad_clock");
-    if (!validConnectionId(connection_id)) return baseOnly("no_identity"); // M1: identity is required, not optional
-    if (feature_enabled !== true) return baseOnly("feature_off");          // M2
-    if (stop_active !== false) return baseOnly("stopped");                 // M2: unknown = stopped
+    if (!validConnectionId(connection_id)) return baseOnly("no_identity");
+    if (feature_enabled !== true) return baseOnly("feature_off");
+    if (stop_active !== false) return baseOnly("stopped");
     if (!isVer(generation, 1) || !isVer(policy_rev, 1) || !isVer(stop_epoch, 0)) return baseOnly("bad_context");
     if (grant.state !== "active") return baseOnly("not_active");
     const m = typeof grant.grant_id === "string" ? GRANT_ID_RE.exec(grant.grant_id) : null;
@@ -180,7 +236,7 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!unexpired(base, now)) return baseOnly("connection_expired");
     const start = instant(grant.start_at), end = instant(grant.end_at), endMs = effectiveEndMs(grant, base);
     if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return baseOnly("bad_interval");
-    if (end - start > DEFAULT_LIMITS.ceiling_minutes * MIN) return baseOnly("bad_interval"); // never trust > hard ceiling
+    if (end - start > DEFAULT_LIMITS.ceiling_minutes * MIN) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
     if (!(now < endMs)) return baseOnly("ended");
     const v = validatePatch(grant.patch, base, { now });
@@ -192,24 +248,25 @@ export function timedDecision(base, grant, ctx = {}) {
 }
 export function effectiveProfile(baseNormalized, grant, ctx = {}) { return timedDecision(baseNormalized, grant, ctx).profile; }
 
-// M1: the single-snapshot admission. A missing / deleted row is UNAVAILABLE (profile null), never "ordinary access".
-export function admit(state, connection_id, now) {
-  if (!isObj(state) || !validConnectionId(connection_id)) return { available: false, profile: null, elevated: false, reason: "no_identity" };
-  const row = isObj(state.rows) && own(state.rows, connection_id) ? state.rows[connection_id] : null;
-  if (!isObj(row) || row.deleted || !isObj(row.profile)) return { available: false, profile: null, elevated: false, reason: "no_row" };
+export function admit(stateIn, connection_id, now) {
+  const none = (reason) => ({ available: false, profile: null, elevated: false, reason });
+  if (!validConnectionId(connection_id)) return none("no_identity");
+  const L = loadState(stateIn);
+  if (!L.ok) return none("corrupt_state"); // M10: damaged state is unavailability, never ordinary access
+  const state = L.state;
+  const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
+  if (!row || row.deleted) return none("no_row");
   const d = timedDecision(row.profile, activeGrantOf(state, connection_id), {
     now, connection_id, generation: row.generation, policy_rev: row.policy_rev, stop_epoch: state.stop_epoch,
     stop_active: state.stop_active, feature_enabled: state.feature_enabled,
   });
-  return { available: true, ...d };
+  return { available: true, ...d, profile: d.elevated ? d.profile : stateIn.rows[connection_id].profile };
 }
 
 // ---------- state ----------
-// feature_enabled defaults to FALSE (M2: unknown = no elevation); the owner switch turns it on explicitly.
 export function emptyState({ feature_enabled = false, default_tier = DEFAULT_TIER } = {}) {
-  return { stop_epoch: 0, stop_active: false, feature_enabled: feature_enabled === true, default_tier: TIERS.includes(default_tier) ? default_tier : DEFAULT_TIER, seq: 0, rows: {}, grants: {}, receipts: {} };
+  return { stop_epoch: 0, stop_active: false, feature_enabled: feature_enabled === true, default_tier: TIERS.includes(default_tier) ? default_tier : DEFAULT_TIER, seq: 0, rows: {}, grants: {}, active_ids: [], receipts: {} };
 }
-// raw = the stored raw row (opaque fields included) or null/undefined for an inherited row (stored:false).
 export function rowFrom(raw, { generation = 1, default_tier = DEFAULT_TIER } = {}) {
   const stored = isObj(raw);
   const def = TIERS.includes(default_tier) ? default_tier : DEFAULT_TIER;
@@ -218,19 +275,22 @@ export function rowFrom(raw, { generation = 1, default_tier = DEFAULT_TIER } = {
 export function activeGrantOf(state, id) {
   const row = isObj(state.rows) && own(state.rows, id) ? state.rows[id] : null;
   if (!row || row.deleted) return null;
-  return Object.values(state.grants).find((g) => g.connection_id === id && g.generation === row.generation && g.state === "active") || null;
+  const ids = Array.isArray(state.active_ids) ? state.active_ids : Object.keys(state.grants || {});
+  for (const gid of ids) {
+    const g = own(state.grants, gid) ? state.grants[gid] : null;
+    if (g && g.connection_id === id && g.generation === row.generation && g.state === "active") return g;
+  }
+  return null;
 }
-const permView = (p) => { const { label, ...rest } = p; return stable(rest); };
-const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => stable(a[k]) !== stable(b[k]));
+// M8: canonical authorization view. Set-like lists: lower-case, unique, sorted (enforcement uses case-insensitive
+// any-of glob); everything else (and the cosmetic label, which is dropped) as is.
+export function permissionKey(p) {
+  const { label, ...rest } = p;
+  for (const k of SET_LIKE) if (Array.isArray(rest[k])) rest[k] = [...new Set(rest[k].map((x) => String(x).toLowerCase()))].sort();
+  return stable(rest);
+}
+const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => (SET_LIKE.includes(k) ? permissionKey({ [k]: a[k] }) !== permissionKey({ [k]: b[k] }) : stable(a[k]) !== stable(b[k])));
 
-// M4: merge a typed permanent edit into the current raw record.
-//   { kind: "owned", fields, form?: boolean, create_override?: boolean }
-//     form:true  = a whole classic form: every owned field is replaced (omitted owned fields -> their default)
-//     form:false = a partial edit: only the owned fields present are replaced (e.g. a rename)
-//     Non-owned keys in `fields` are ignored (never installed). Opaque top-level keys of the raw row and unknown
-//     nested members of a retained full_app object are kept. A normalized no-op on an inherited row stays inherited
-//     unless create_override:true (a deliberate legacy explicit save).
-//   { kind: "replace", raw, provenance: "server_merge" } = intentional full replacement by a trusted server merge.
 function mergeEdit(row, edit, defTier) {
   if (!isObj(edit)) return { error: "bad_edit" };
   if (edit.kind === "replace") {
@@ -247,7 +307,7 @@ function mergeEdit(row, edit, defTier) {
   const raw = clone(oldRaw);
   for (const k of keys) raw[k] = clone(next[k]);
   if (keys.includes("full_app") && isObj(raw.full_app) && isObj(oldRaw.full_app)) {
-    for (const [k, v] of Object.entries(oldRaw.full_app)) if (!FULL_APP_OWNED.includes(k)) raw.full_app[k] = clone(v); // unknown nested kept
+    for (const [k, v] of Object.entries(oldRaw.full_app)) if (!FULL_APP_OWNED.includes(k)) raw.full_app[k] = clone(v);
   }
   const profile = normalizeProfile(raw, defTier);
   if (!row.stored && stable(profile) === stable(current) && edit.create_override !== true) return { noop: true, raw: null, profile: current, stored: false };
@@ -256,25 +316,26 @@ function mergeEdit(row, edit, defTier) {
 
 // ---------- reducer ----------
 const ROW_ACTIONS = new Set(["start", "extend", "end", "permanent_edit", "reset", "delete", "revoke"]);
-const SAFE_RECEIPT_KEYS = ["ok", "action", "code", "error", "field", "request_id", "at", "grant_id", "grant_rev", "start_at", "end_at", "effective_end_at", "old_end_at",
-  "changed", "capped", "reason", "ended_at", "permission", "policy_rev", "row_rev", "generation", "stop_epoch", "stop_active", "feature_enabled", "ended", "ended_grant", "kept_grant", "stored", "noop", "changed_fields"];
+const SAFE_RECEIPT_KEYS = ["ok", "action", "code", "error", "field", "problem", "request_id", "at", "grant_id", "grant_rev", "start_at", "end_at", "effective_end_at", "old_end_at",
+  "changed", "capped", "reason", "ended_at", "recorded_at", "permission", "policy_rev", "row_rev", "generation", "stop_epoch", "stop_active", "feature_enabled", "ended", "ended_grant", "kept_grant",
+  "stored", "noop", "changed_fields", "settled", "remaining", "replay"];
 const safeReceipt = (r) => { const o = {}; for (const k of SAFE_RECEIPT_KEYS) if (own(r, k) && r[k] !== undefined) o[k] = clone(r[k]); return o; };
 
 export function applyTimed(stateIn, action, { now, limits } = {}) {
   const L = resolveLimits(limits);
   const events = [];
-  const type = isObj(action) && ACTIONS.includes(action.type) ? action.type : "unknown"; // M5: never echo caller text
+  const type = isObj(action) && ACTIONS.includes(action.type) ? action.type : "unknown";
   const refuse = (code, error, extra = {}) => ({ ok: false, action: type, code, error, ...extra });
-  if (!validNow(now)) return { state: clone(stateIn), receipt: refuse("bad_clock", "now must be a representable ms timestamp"), events };
-  const state = clone(isObj(stateIn) ? stateIn : emptyState());
-  for (const k of ["rows", "grants", "receipts"]) if (!isObj(state[k])) state[k] = {};
-  if (!isInt(state.stop_epoch)) state.stop_epoch = 0;
-  if (!isInt(state.seq)) state.seq = 0;
+  const unchanged = (receipt) => ({ state: clone(stateIn), receipt, events: [] });
+  // M10: clock first (no throw for finite-but-unrepresentable values), then the whole state, before any change
+  if (!validNow(now)) return unchanged(refuse("bad_clock", "now must be a representable ms timestamp"));
+  if (stateIn === undefined || stateIn === null) return unchanged(refuse("no_state", "initialise with emptyState() first"));
+  const loaded = loadState(stateIn);
+  if (!loaded.ok) return unchanged(refuse("corrupt_state", "the stored timed-access state is damaged; nothing was changed", { problem: loaded.problem.replace(/[^a-z_ ]/g, "").slice(0, 60) }));
+  const state = loaded.state;
   const at = iso(now);
   if (!isObj(action) || type === "unknown") return { state, receipt: refuse("unknown_action", "unknown action"), events };
 
-  // A3 (PROVISIONAL): receipts older than receipt_days become tombstones (fingerprint + time only). A late retry of a
-  // tombstoned request is refused, never re-executed. Receipts of a still-active grant's start are kept.
   const horizon = now - L.receipt_days * 86400000;
   for (const [k, r] of Object.entries(state.receipts)) {
     if (!r || r.tombstone || !(Date.parse(r.at) < horizon)) continue;
@@ -284,7 +345,9 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
   }
 
   const rid = action.request_id;
-  if (type !== "expire" && (typeof rid !== "string" || !RID_RE.test(rid))) return { state, receipt: refuse("request_id_required", "request_id (1..128 of A-Z a-z 0-9 . _ : -) is required"), events };
+  const unkeyed = type === "expire" || type === "reconcile";
+  if (!unkeyed && (typeof rid !== "string" || !RID_RE.test(rid))) return { state, receipt: refuse("request_id_required", "request_id (1..128 of A-Z a-z 0-9 . _ : -) is required"), events };
+  if (rid !== undefined && (typeof rid !== "string" || !RID_RE.test(rid))) return { state, receipt: refuse("request_id_required", "request_id must be 1..128 of A-Z a-z 0-9 . _ : -"), events };
   const fp = fingerprint(action);
   if (rid && own(state.receipts, rid)) {
     const r = state.receipts[rid];
@@ -292,38 +355,54 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     if (r.tombstone) return { state, receipt: refuse("request_expired", "this request is older than the retry window; it was not executed again"), events };
     return { state, receipt: clone(r.receipt), events };
   }
-  const actor = action.actor_ref === undefined ? (type === "expire" ? "system/cron" : "admin") : action.actor_ref;
+  const actor = action.actor_ref === undefined ? (unkeyed ? "system/cron" : "admin") : action.actor_ref;
   if (!ACTOR_CLASSES.includes(actor)) return { state, receipt: refuse("bad_actor", `actor_ref must be one of ${ACTOR_CLASSES.join(", ")}`), events };
-  const done = (receipt) => {
+  const op = rid || "system";
+  // M6: every event carries a stable id, the operation, trusted actor/source and the recording time
+  const emit = (ev) => events.push({ ...ev, operation: type, operation_id: op, actor, source: actor, recorded_at: at });
+  const done = (receipt, { cache = true } = {}) => {
     const rc = safeReceipt({ ...receipt, action: type, ...(rid ? { request_id: rid } : {}), at });
-    if (rid) state.receipts[rid] = { fp, at, receipt: rc };
+    if (rid && cache) state.receipts[rid] = { fp, at, receipt: rc };
     return { state, receipt: clone(rc), events };
   };
 
+  const dropActive = (gid) => { state.active_ids = state.active_ids.filter((x) => x !== gid); };
   const endGrant = (g, reason, endedMs = now, extra = {}) => {
+    const before_rev = g.grant_rev;
     g.state = "ended"; g.reason = reason; g.ended_at = iso(endedMs); g.recorded_at = at;
-    events.push({ type: "grant-ended", event_id: "grant-ended:" + g.grant_id, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, reason, ended_at: g.ended_at, recorded_at: at, actor, ...extra });
+    dropActive(g.grant_id);
+    emit({ type: "grant-ended", event_id: "grant-ended:" + g.grant_id, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev, after_rev: before_rev, reason, effective_end_at: g.ended_at, ended_at: g.ended_at, ...extra });
   };
+  // live = active record of an existing current-generation row, before its effective end
+  const rowOf = (g) => (own(state.rows, g.connection_id) ? state.rows[g.connection_id] : null);
+  const isLive = (g) => { const r = rowOf(g); return g.state === "active" && !!r && !r.deleted && r.generation === g.generation && now < effectiveEndMs(g, r.profile); };
+  // settle one non-live active record: deadline passed -> expired at the effective deadline; orphan -> keep a known
+  // earlier deadline (A6), else revoked. Returns true when it settled.
   const settle = (g) => {
-    if (!g || g.state !== "active") return false;
-    const row = own(state.rows, g.connection_id) ? state.rows[g.connection_id] : null;
-    if (!row || row.deleted || g.generation !== row.generation) { endGrant(g, "revoked"); return true; }
-    const endMs = effectiveEndMs(g, row.profile);
-    if (!(now < endMs)) { endGrant(g, "expired", Number.isFinite(endMs) ? Math.min(endMs, now) : now); return true; }
-    return false;
+    if (!g || g.state !== "active" || isLive(g)) return false;
+    const r = rowOf(g);
+    const orphan = !r || r.deleted || r.generation !== g.generation;
+    const endMs = orphan ? instant(g.end_at) : effectiveEndMs(g, r.profile);
+    if (!(now < endMs)) endGrant(g, "expired", Number.isFinite(endMs) ? Math.min(endMs, now) : now);
+    else endGrant(g, "revoked");
+    return true;
   };
   const gateRefusal = () => {
     if (state.feature_enabled !== true) return refuse("feature_disabled", "timed access is switched off");
     if (state.stop_active !== false) return refuse("stopped", "an emergency stop is active; resume first");
     return null;
   };
+  const rowEvent = (kind, id, row, before, extra = {}) => emit({
+    type: kind, event_id: `${kind}:${id}:${before.generation}:${before.row_rev}`, history_id: `hist:${id}:${before.generation}:${before.row_rev}`,
+    connection_id: id, generation: before.generation, before_rev: before.row_rev, after_rev: row.deleted ? null : row.row_rev,
+    before_policy_rev: before.policy_rev, after_policy_rev: row.deleted ? null : row.policy_rev, ...extra,
+  });
 
   let row = null, active = null;
   if (ROW_ACTIONS.has(type)) {
     if (!validConnectionId(action.id)) return done(refuse("bad_id", "id must be a 16-hex connection id"));
     row = own(state.rows, action.id) ? state.rows[action.id] : null;
     if (!row || row.deleted) return done(refuse("unknown_connection", "no such connection"));
-    // M3: every row intent is generation-scoped (a legacy adapter supplies the current one inside its transaction)
     if (!isVer(action.generation, 1) || action.generation !== row.generation) return done(refuse("stale_generation", "generation is required and must match the current connection", { generation: row.generation }));
     active = activeGrantOf(state, action.id);
     if (settle(active)) active = null; // a due deadline settles BEFORE the later action (equal timestamps too)
@@ -336,17 +415,15 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (action.base_rev !== row.policy_rev) return done(refuse("stale_policy", "the permanent policy changed since the request was made", { policy_rev: row.policy_rev }));
       if (action.stop_epoch !== state.stop_epoch) return done(refuse("stale_stop", "an emergency stop or switch change happened since the request was made", { stop_epoch: state.stop_epoch }));
       if (active) return done(refuse("active_grant", "this connection already has an active timed grant", { grant_id: active.grant_id, grant_rev: active.grant_rev, end_at: active.end_at }));
-      // A6: only current-generation live grants of existing rows hold a slot
-      const live = Object.values(state.grants).filter((g) => {
-        const r = own(state.rows, g.connection_id) ? state.rows[g.connection_id] : null;
-        return g.state === "active" && r && !r.deleted && r.generation === g.generation && now < effectiveEndMs(g, r.profile);
-      }).length;
+      const live = state.active_ids.filter((gid) => isLive(state.grants[gid])).length;
       if (live >= L.max_active) return done(refuse("too_many_grants", `at most ${L.max_active} timed grants at once`));
+      // M7: overdue records awaiting reconcile also count toward the hard record bound (keeps Stop bounded)
+      if (state.active_ids.length >= L.hard_max_active) return done(refuse("reconcile_pending", "overdue timed grants must be reconciled first"));
       const d = action.duration_minutes === undefined ? L.default_minutes : action.duration_minutes;
-      // A1 (PROVISIONAL): out-of-policy duration is REJECTED, never silently clamped
       if (!isInt(d) || d < L.min_minutes || d > L.max_total_minutes) return done(refuse("bad_duration", `duration: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
       const v = validatePatch(action.patch, row.profile, { now });
       if (!v.ok) return done(refuse(v.code, v.error, v.field ? { field: v.field } : {}));
+      if (!isVer(state.seq + 1, 1)) return done(refuse("corrupt_state", "sequence exhausted"));
       const gid = `tg_${action.id}_${row.generation}_${state.seq + 1}`;
       if (own(state.grants, gid)) return done(refuse("corrupt_state", "grant id already in use; state not changed"));
       state.seq += 1;
@@ -357,8 +434,9 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
         actor_ref: actor, request_id: rid, state: "active",
       };
       state.grants[gid] = g;
+      state.active_ids.push(gid);
       const eff = iso(effectiveEndMs(g, row.profile));
-      events.push({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch), actor, recorded_at: at });
+      emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch) });
       return done({ ok: true, grant_id: gid, grant_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff });
     }
     case "extend": {
@@ -366,7 +444,6 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
       if (!g || g.connection_id !== action.id) return done(refuse("unknown_grant", "no such grant for this connection"));
       if (g.state !== "active") return done(refuse("not_active", "this grant has ended; start a new grant", { reason: g.reason, ended_at: g.ended_at }));
-      // M3: the design's preconditions are REQUIRED, and the grant's captured versions must still be current
       if (action.base_rev !== row.policy_rev || g.base_policy_rev !== row.policy_rev) return done(refuse("stale_policy", "the permanent policy changed since the request was made", { policy_rev: row.policy_rev }));
       if (action.stop_epoch !== state.stop_epoch || g.stop_epoch !== state.stop_epoch) return done(refuse("stale_stop", "an emergency stop or switch change happened since the request was made", { stop_epoch: state.stop_epoch }));
       if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation }));
@@ -376,57 +453,67 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const oldEnd = instant(g.end_at), startMs = instant(g.start_at);
       const cap = Math.min(startMs + L.max_total_minutes * MIN, row.profile.expires_at ? instant(row.profile.expires_at) : Infinity);
       const newEnd = Math.min(oldEnd + add * MIN, cap);
-      // A2 (PROVISIONAL): already at the cap = successful no-op (changed:false, capped:true), same revision, no event
       if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: iso(effectiveEndMs(g, row.profile)) });
       const old_end_at = g.end_at;
       g.end_at = iso(newEnd); g.grant_rev += 1;
-      events.push({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at, actor, recorded_at: at });
+      emit({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev: g.grant_rev - 1, after_rev: g.grant_rev, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at });
       return done({ ok: true, changed: true, capped: newEnd < oldEnd + add * MIN, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: iso(effectiveEndMs(g, row.profile)) });
     }
     case "end": {
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
       if (!g || g.connection_id !== action.id) return done(refuse("unknown_grant", "no such grant for this connection"));
       if (g.state !== "active") return done(refuse("not_active", "this grant has already ended", { reason: g.reason, ended_at: g.ended_at }));
-      if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation })); // M3
+      if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation }));
       if (action.grant_rev !== g.grant_rev) return done(refuse("stale_grant", "the grant changed since the request was made", { grant_rev: g.grant_rev }));
       endGrant(g, "owner_ended");
       return done({ ok: true, grant_id: g.grant_id, reason: "owner_ended", ended_at: g.ended_at });
     }
     case "expire": {
+      // M9: keyed on the grant. not_due is provisional (never cached); a completed expiry replays its recorded outcome.
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
-      if (!g) return done(refuse("unknown_grant", "no such grant"));
-      if (g.state !== "active") return done(refuse("not_active", "already ended", { reason: g.reason }));
-      if (!settle(g)) return done(refuse("not_due", "the grant is not due yet", { end_at: g.end_at }));
-      return done({ ok: true, grant_id: g.grant_id, reason: g.reason, ended_at: g.ended_at });
+      if (!g) return done(refuse("unknown_grant", "no such grant"), { cache: false });
+      if (g.state !== "active") {
+        if (g.reason === "expired") return done({ ok: true, replay: true, grant_id: g.grant_id, reason: "expired", ended_at: g.ended_at, recorded_at: g.recorded_at });
+        return done(refuse("not_active", "ended by another action", { reason: g.reason, ended_at: g.ended_at }));
+      }
+      if (!settle(g)) return done(refuse("not_due", "the grant is not due yet", { end_at: g.end_at }), { cache: false });
+      return done({ ok: true, grant_id: g.grant_id, reason: g.reason, ended_at: g.ended_at, recorded_at: g.recorded_at });
+    }
+    case "reconcile": {
+      // M7: bounded pass over overdue / orphaned active records, soonest deadline first. Nothing due = no change.
+      const due = state.active_ids.map((gid) => state.grants[gid]).filter((g) => !isLive(g))
+        .sort((a, b) => (instant(a.end_at) - instant(b.end_at)) || a.grant_id.localeCompare(b.grant_id));
+      const batch = due.slice(0, L.reconcile_batch);
+      for (const g of batch) settle(g);
+      return done({ ok: true, settled: batch.map((g) => g.grant_id), remaining: due.length - batch.length, changed: batch.length > 0 }, { cache: false });
     }
     case "permanent_edit": {
-      // optional version-aware guard: an expected row/policy revision is honoured, never silently overwritten
       if (action.expected_row_rev !== undefined && action.expected_row_rev !== row.row_rev) return done(refuse("stale_row", "the connection changed since the request was made", { row_rev: row.row_rev }));
       if (action.base_rev !== undefined && action.base_rev !== row.policy_rev) return done(refuse("stale_policy", "the permanent policy changed since the request was made", { policy_rev: row.policy_rev }));
       const m = mergeEdit(row, action.edit, defTier);
       if (m.error) return done(refuse(m.error, m.error === "untrusted_replace" ? "a full replacement needs a trusted server merge" : "edit must be {kind:\"owned\", fields} or {kind:\"replace\", raw, provenance}"));
       if (m.noop) return done({ ok: true, noop: true, permission: false, stored: false, policy_rev: row.policy_rev, row_rev: row.row_rev, ...(active ? { kept_grant: active.grant_id } : {}) });
       const changed = changedFields(row.profile, m.profile);
-      const permission = permView(m.profile) !== permView(row.profile);
+      const permission = permissionKey(m.profile) !== permissionKey(row.profile); // M8
       const rawChanged = stable(m.raw) !== stable(row.raw_base) || m.stored !== row.stored;
+      const before = { generation: row.generation, row_rev: row.row_rev, policy_rev: row.policy_rev };
       let ended = null;
-      if (permission && active) { endGrant(active, "permanent_edit", now, { changed_fields: changed }); ended = active.grant_id; } // A7: typed change on the terminal event
+      if (permission && active) { endGrant(active, "permanent_edit", now, { changed_fields: changed }); ended = active.grant_id; }
       if (permission) row.policy_rev += 1;
       if (permission || rawChanged) row.row_rev += 1;
       row.stored = m.stored; row.raw_base = m.raw; row.profile = m.profile;
-      if (permission || rawChanged) events.push({ type: "row-edited", connection_id: action.id, generation: row.generation, permission, changed_fields: changed, policy_rev: row.policy_rev, row_rev: row.row_rev, actor, recorded_at: at, ...(m.replace ? { full_replace: true } : {}) });
+      if (permission || rawChanged) rowEvent("row-edited", action.id, row, before, { permission, changed_fields: changed, ...(m.replace ? { full_replace: true } : {}) });
       return done({ ok: true, permission, changed_fields: changed, stored: row.stored, policy_rev: row.policy_rev, row_rev: row.row_rev, ...(ended ? { ended_grant: ended } : {}), ...(active && !permission ? { kept_grant: active.grant_id } : {}) });
     }
     case "reset": {
-      // M4 / A4: only a trusted reset result: an optional kept OAuth label (resetRow keeps a live sign-in listed at
-      // the default tier). No caller-owned replacement profile. The generation always advances.
       if (action.keep_label !== undefined && (typeof action.keep_label !== "string" || !action.keep_label.startsWith("OAuth: ") || action.keep_label.length > 120)) return done(refuse("bad_reset", "keep_label must be the OAuth row's own label"));
       if (own(action, "profile")) return done(refuse("bad_reset", "reset takes no profile; it returns the connection to the default"));
       let ended = null;
       if (active) { endGrant(active, "reset"); ended = active.grant_id; }
+      const before = { generation: row.generation, row_rev: row.row_rev, policy_rev: row.policy_rev };
       const raw = action.keep_label ? { tier: defTier, label: action.keep_label } : null;
       Object.assign(row, { generation: row.generation + 1, policy_rev: row.policy_rev + 1, row_rev: row.row_rev + 1, stored: !!raw, raw_base: raw, profile: normalizeProfile(raw || {}, defTier) });
-      events.push({ type: "row-reset", connection_id: action.id, generation: row.generation, actor, recorded_at: at });
+      rowEvent("row-reset", action.id, row, before, { new_generation: row.generation });
       return done({ ok: true, generation: row.generation, ...(ended ? { ended_grant: ended } : {}) });
     }
     case "delete":
@@ -434,8 +521,9 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const reason = type === "revoke" ? "revoked" : "deleted";
       let ended = null;
       if (active) { endGrant(active, reason); ended = active.grant_id; }
-      state.rows[action.id] = { generation: row.generation + 1, deleted: true }; // A5: tombstone; only explicit adoption may reuse it (later step)
-      events.push({ type: "row-" + reason, connection_id: action.id, generation: row.generation + 1, actor, recorded_at: at });
+      const before = { generation: row.generation, row_rev: row.row_rev, policy_rev: row.policy_rev };
+      state.rows[action.id] = { generation: row.generation + 1, deleted: true };
+      rowEvent("row-" + reason, action.id, state.rows[action.id], before, { new_generation: row.generation + 1 });
       return done({ ok: true, ...(ended ? { ended_grant: ended } : {}) });
     }
     case "stop":
@@ -444,25 +532,26 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (isStop && state.stop_active === true) return done(refuse("already_stopped", "an emergency stop is already active"));
       if (!isStop && state.feature_enabled === false) return done(refuse("already_disabled", "timed access is already switched off"));
       const reason = isStop ? "emergency_stop" : "feature_disabled";
+      // M7: only LIVE grants (at most max_active of the <= hard_max_active indexed records); overdue/orphaned records
+      // are left for `reconcile` (they already grant nothing: the deadline / generation check stops them at admission).
       const ended = [];
-      for (const g of Object.values(state.grants).sort((a, b) => a.grant_id.localeCompare(b.grant_id))) {
-        if (g.state !== "active") continue;
-        if (!settle(g)) endGrant(g, reason); // A10: a due grant is recorded `expired` (deadline wins); Stop still applies
-        ended.push(g.grant_id);
+      for (const gid of state.active_ids.slice().sort()) {
+        const g = state.grants[gid];
+        if (isLive(g)) { endGrant(g, reason); ended.push(gid); }
       }
       if (isStop) state.stop_active = true; else state.feature_enabled = false;
-      state.stop_epoch += 1; // the timed-access fence: never decremented
-      return done({ ok: true, stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled, ended });
+      state.stop_epoch += 1;
+      emit({ type: isStop ? "stop" : "feature-off", event_id: `${isStop ? "stop" : "feature-off"}:${state.stop_epoch}`, before_rev: state.stop_epoch - 1, after_rev: state.stop_epoch, ended: ended.slice() });
+      return done({ ok: true, stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled, ended, remaining: state.active_ids.length });
     }
     case "resume":
     case "enable_feature": {
-      // A8 / M2: explicit; advances the fence again (anything prepared before is stale); never reissues a grant.
-      // Baseline enablement / resume membership stays with the permanent writer.
       const isResume = type === "resume";
       if (isResume && state.stop_active !== true) return done(refuse("not_stopped", "no emergency stop is active"));
       if (!isResume && state.feature_enabled === true) return done(refuse("already_enabled", "timed access is already switched on"));
       if (isResume) state.stop_active = false; else state.feature_enabled = true;
       state.stop_epoch += 1;
+      emit({ type: isResume ? "resume" : "feature-on", event_id: `${isResume ? "resume" : "feature-on"}:${state.stop_epoch}`, before_rev: state.stop_epoch - 1, after_rev: state.stop_epoch });
       return done({ ok: true, stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled });
     }
   }
