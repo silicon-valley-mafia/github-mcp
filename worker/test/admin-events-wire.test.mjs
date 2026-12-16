@@ -59,7 +59,7 @@ function github({ repo = REPO, branch = "main", status = 0 } = {}) {
     g.auth.push(hdr.get("authorization") || "");
     if (g.status) return res(g.status, { message: "refused by the test" });
     const p = decodeURIComponent(url.pathname);
-    if (p === `/repos/${repo}/installation`) return res(200, { id: 77 });
+    if (p === `/repos/${repo}/installation`) return res(200, { id: 77, account: { login: "Owner1" } });
     if (p === "/app/installations/77/access_tokens" && method === "POST") return res(201, { token: "ghs_installationtoken0123456789abcdef", expires_at: new Date(Date.now() + 3600000).toISOString() });
     if (p === `/repos/${repo}/branches/${branch}`) return res(200, { name: branch });
     if (p === `/repos/${repo}`) return res(200, { full_name: repo });
@@ -390,7 +390,7 @@ test("identity: a PAT and an App from the token page are used (opened with RUNNE
   globalThis.fetch = g.fetch;
   const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
   const EXTRA = "extra-pat-value-0123456789";
-  env.STATE.m.set("extra_tokens", JSON.stringify({ version: 1, tokens: [{ name: "cfgbot", ...(await sealToken(RUNNER_KEY, EXTRA)) }, { name: "histapp", kind: "app", app_id: "12345", ...(await sealToken(RUNNER_KEY, pem)) }] }));
+  env.STATE.m.set("extra_tokens", JSON.stringify({ version: 1, tokens: [{ name: "cfgbot", ...(await sealToken(RUNNER_KEY, EXTRA)) }, { name: "histapp", kind: "app", app_id: "12345", ...(await sealToken(RUNNER_KEY, pem)), approved: { 77: { account: "owner1" } } }] }));
   const seen = [];
   const say = (r) => { seen.push(r.text); return r; };
   assert.equal(say(await raw(env, "/admin/api/events", { body: { ...CFG, identity: "cfgbot" }, cookie })).s, 200);
@@ -407,7 +407,9 @@ test("identity: a PAT and an App from the token page are used (opened with RUNNE
   assert.equal(g.auth.some((a) => a === `Bearer ${PAT}` || a === `Bearer ${EXTRA}`), false);
   const list = say(await raw(env, "/admin/api/events", { method: "GET", cookie }));
   assert.deepEqual(list.d.identities, ["main", "cfgbot", "histapp"]);
-  assert.equal(g.calls.filter((c) => /access_tokens/.test(c)).length, 1, "the App token is taken from the cache");
+  assert.equal(g.calls.filter((c) => /access_tokens/.test(c)).length, 2, "reading uses a token of its own (read only), made once");
+  say(await raw(env, "/admin/api/events", { method: "GET", cookie }));
+  assert.equal(g.calls.filter((c) => /access_tokens/.test(c)).length, 2, "both App tokens are taken from the cache");
   const text = seen.join("\n") + env.STATE.m.get(FLUSH_KEY) + env.STATE.m.get(OUTBOX_KEY) + env.STATE.m.get("admin") + env.STATE.m.get(EVENTS_CFG_KEY);
   for (const secret of [PAT, EXTRA, "ghs_installationtoken", "PRIVATE KEY"]) assert.equal(text.includes(secret), false, secret);
   // a token that was removed from the token page

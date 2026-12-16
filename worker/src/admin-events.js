@@ -63,8 +63,12 @@ function readLine(line) {
   if (!o || typeof o !== "object" || Array.isArray(o)) return null;
   const text = typeof o.text === "string" ? o.text : typeof o.what === "string" ? o.what : null;
   if (text === null || !isSeq(o.seq) || typeof o.at !== "string" || Number.isNaN(toMs(o.at))) return null;
-  return { at: o.at, text, seq: o.seq };
+  return isId(o.id) ? { at: o.at, text, seq: o.seq, id: o.id } : { at: o.at, text, seq: o.seq };
 }
+// An event id: given once when the event is logged, never changed, never reused (see evApply).
+export function isId(v) { return typeof v === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(v); }
+// One leading byte-order mark is not part of the first line (the bytes of the file are never changed).
+function noBom(line, i) { return i === 0 && line.charCodeAt(0) === 0xfeff ? line.slice(1) : line; }
 
 function splitLines(text) { return typeof text === "string" && text !== "" ? text.split("\n") : []; }
 
@@ -75,7 +79,7 @@ function normOutbox(outbox) {
   for (const e of Array.isArray(src.items) ? src.items : []) {
     if (!e || typeof e !== "object" || !isSeq(e.seq)) continue;
     const text = typeof e.text === "string" ? e.text : typeof e.what === "string" ? e.what : "";
-    items.push({ at: e.at, text, seq: e.seq });
+    items.push(isId(e.id) ? { at: e.at, text, seq: e.seq, id: e.id } : { at: e.at, text, seq: e.seq });
     if (e.seq > top) top = e.seq;
   }
   const out = { seq: top, items, dropped: isSeq(src.dropped) ? src.dropped : 0 };
@@ -90,6 +94,21 @@ const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9
 const GH_TOKEN_RE = /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+\/=-]+/gi;
 const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passcode|secret|token))=(?:"[^"]*"|'[^']*'|\S+)/gi;
+// a runner's quick-tunnel address (whoever knows it can reach the runner) - any path after it goes too
+const TUNNEL_URL_RE = /\bhttps?:\/\/[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com[^\s"'<>)]*/gi;
+// session cookies: the admin cookie by name, and whatever follows "cookie:" / "set-cookie:" up to the end of the line
+const COOKIE_PAIR_RE = /\b(gm_admin|__Host-[A-Za-z0-9_-]+|__Secure-[A-Za-z0-9_-]+|session(?:id|_id)?|sid)=[^;\s"',]+/gi;
+const COOKIE_HEADER_RE = /\b((?:set-)?cookie)[ \t]*:[ \t]*[^\r\n]+/gi;
+// a credential in a JSON (or JS object) field: "token": "...", 'client_secret': '...', pass_hash: "..."
+const CRED_NAMES = "(?:[A-Za-z0-9_.-]*(?:password|passcode|passwd|secret|token|credential|private_key|privatekey|api_?key|pass_hash|authorization|cookie|salt|pem)|key|auth|jwt)";
+const CRED_VALUE = "(?:\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*')";
+// the field name is in quotes ("token": "..."), or stands right after { or , (an object written without quotes).
+// Plain words such as: extra token: "reserve" prefers this   are left alone.
+const JSON_CRED_RE = new RegExp("([\"'])(" + CRED_NAMES + ")\\1(\\s*:\\s*)" + CRED_VALUE, "gi");
+const OBJ_CRED_RE = new RegExp("([{,]\\s*)(" + CRED_NAMES + ")(\\s*:\\s*)" + CRED_VALUE, "gi");
+const BASIC_RE = /\b(Basic)\s+[A-Za-z0-9+\/=]{8,}/g;
+// user:password@ inside a URL
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:]+:[^\s\/@]+@/gi;
 
 // The weekly files are kept forever, so an event text is scrubbed before it enters the outbox:
 //   a private-key block (PEM)                         -> [redacted]
@@ -97,6 +116,10 @@ const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passcode|secret|token))=(?:"[^
 //   "Bearer xxx"                                      -> "Bearer [redacted]"
 //   password= passcode= secret= token= (also at the end of a longer name, such as client_secret=)
 //                                                     -> "name=[redacted]" up to the next white space
+//   a runner tunnel address (https://x-y-z.trycloudflare.com/...) -> [redacted]
+//   a session cookie (gm_admin=..., "cookie: ...")     -> name=[redacted] / "cookie: [redacted]"
+//   a credential in a JSON field ("token":"...", "client_secret":"...", "key":"...") -> "name":"[redacted]"
+//   "Basic xxx", user:password@ in a URL               -> [redacted]
 // A plain 40-hex commit id is NOT touched (event texts name commits). Scrubbing twice changes
 // nothing more. Anything that is not text is turned into text first; never throws.
 export function scrubEvent(text) {
@@ -106,6 +129,13 @@ export function scrubEvent(text) {
     .replace(PEM_RE, REDACTED)
     .replace(GH_TOKEN_RE, REDACTED)
     .replace(BEARER_RE, `$1 ${REDACTED}`)
+    .replace(BASIC_RE, `$1 ${REDACTED}`)
+    .replace(COOKIE_HEADER_RE, `$1: ${REDACTED}`)
+    .replace(COOKIE_PAIR_RE, `$1=${REDACTED}`)
+    .replace(JSON_CRED_RE, `$1$2$1$3"${REDACTED}"`)
+    .replace(OBJ_CRED_RE, `$1$2$3"${REDACTED}"`)
+    .replace(URL_USERINFO_RE, `$1${REDACTED}@`)
+    .replace(TUNNEL_URL_RE, REDACTED)
     .replace(KEY_VALUE_RE, `$1=${REDACTED}`);
 }
 
@@ -177,25 +207,28 @@ export function planFlush(outbox, existingByPath) {
     const w = at ? isoWeek(at) : null;
     if (!w) continue;
     if (!groups.has(w.path)) groups.set(w.path, []);
-    groups.get(w.path).push({ at, text: e.text, seq: e.seq });
+    groups.get(w.path).push({ at, text: e.text, seq: e.seq, id: e.id });
   }
   const plan = [];
   for (const path of [...groups.keys()].sort()) {
     const have = new Set();
-    for (const line of splitLines(fileOf(path))) {
-      if (line.length < 2) continue;
+    splitLines(fileOf(path)).forEach((raw, i) => {
+      const line = noBom(raw, i);
+      if (line.length < 2) return;
       const got = readLine(line);
-      if (got) { have.add(dedupeKey(got.seq, got.at)); have.add(dedupeKey(got.seq, toIso(got.at))); }
-    }
+      if (got) { have.add(dedupeKey(got.seq, got.at)); have.add(dedupeKey(got.seq, toIso(got.at))); if (got.id) have.add("id:" + got.id); }
+    });
     const items = groups.get(path).sort((a, b) => a.seq - b.seq || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
     const append = [];
     const acked = new Set();
     for (const e of items) {
       acked.add(e.seq);
-      const key = dedupeKey(e.seq, e.at);
+      // an event with an id is the same event only by that id (a queue that started again may reuse a seq);
+      // one without is known by seq + time, as before
+      const key = e.id ? "id:" + e.id : dedupeKey(e.seq, e.at);
       if (have.has(key)) continue;
       have.add(key);
-      append.push(JSON.stringify({ at: e.at, text: e.text, seq: e.seq }));
+      append.push(JSON.stringify(e.id ? { at: e.at, text: e.text, seq: e.seq, id: e.id } : { at: e.at, text: e.text, seq: e.seq }));
     }
     plan.push({ path, append, ackSeqs: [...acked] });
   }
@@ -237,11 +270,13 @@ export function parseWeek(text, opts = {}) {
   const all = [];
   const seen = new Set();
   let bad = 0;
-  for (const line of splitLines(text)) {
+  const lines = splitLines(text);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = noBom(lines[i], i);
     if (line.trim() === "") continue;
     const e = readLine(line);
     if (!e) { bad += 1; continue; }
-    const key = dedupeKey(e.seq, e.at);
+    const key = e.id ? "id:" + e.id : dedupeKey(e.seq, e.at);
     if (seen.has(key)) continue;
     seen.add(key);
     all.push({ at: e.at, text: e.text, seq: e.seq, ms: toMs(e.at) });
@@ -317,4 +352,144 @@ export function validateEventsSettings(input) {
   const who = identity || "main";
   if (!IDENTITY_RE.test(who)) return { error: "identity must be \"main\" or a token name (letters, digits, _ . -; at most 40)" };
   return { ok: true, value: { repo, branch, identity: who } };
+}
+
+// ---------------------------------------------------------------- 9. the queue (one authoritative place)
+
+// The events that are not yet in the repository, with everything that decides who may write them. ONE place
+// applies these steps one at a time (the AuthGuard Durable Object; see evCall in auth-guard.js), so two saves,
+// a cron run and a "Write now" can never work from different copies.
+//   state: { v, seq, dropped, items: [{ id, at, text, seq }], seen: [ids], claim, last, start: { cron }, cfg }
+//   evApply(state, op) -> { state, out, changed }      pure: time and new ids come in with the op
+// op.op:
+//   "add"      { events: [{ id, at, text }] }  an event is taken once (by id; `seen` remembers the last 600 ids, so
+//              sending the same events again - a retry, an older copy of the admin log - adds nothing). Text is
+//              scrubbed and cut. Only id, at and text are kept (nothing else from the caller is stored).
+//   "cfg"      { on, dest, rev }               where the files go now. A job that is writing somewhere else is
+//              marked: nothing it writes from then on is taken out of the queue.
+//   "due"      { gap }                         for the cron: one call, no KV read
+//   "claim"    { dest, rev, by, lease, gap?, max_weeks?, new_id }   hand the oldest events to ONE writer, for this
+//              destination and settings revision only. While a claim is alive nobody else gets one ({ busy }).
+//   "progress" { claim, ids, lease }           these events are in their file: take them out, keep the claim
+//   "done"     { claim, ids, result }          the writer is finished (result: { ok, wrote, error })
+//   "info"     { ids? }                        numbers for the page; `unknown` = how many of `ids` were never seen
+export const EV_SEEN_MAX = 600;
+export const EV_TEXT_BUDGET = 600000; // characters of event text kept in the queue (the queue is one stored value)
+export const EV_LEASE_MS = 120000;
+export const EV_LEASE_MAX_MS = 300000;
+
+export function evInit(state) {
+  const s = state && typeof state === "object" && !Array.isArray(state) ? state : {};
+  const o = normOutbox({ seq: s.seq, items: Array.isArray(s.items) ? s.items.filter((e) => e && isId(e.id)) : [], dropped: s.dropped });
+  const c = s.claim && typeof s.claim === "object" && isId(s.claim.id) ? s.claim : null;
+  return {
+    v: 1, seq: o.seq, dropped: o.dropped, items: o.items,
+    seen: Array.isArray(s.seen) ? s.seen.filter(isId).slice(-EV_SEEN_MAX) : [],
+    claim: c ? { id: c.id, dest: String(c.dest || ""), rev: Number(c.rev) || 0, by: String(c.by || ""), at: Number(c.at) || 0, until: Number(c.until) || 0, ...(c.revoked ? { revoked: true } : {}) } : null,
+    last: s.last && typeof s.last === "object" ? s.last : null,
+    start: { cron: Number(s.start && s.start.cron) || 0 },
+    cfg: s.cfg && typeof s.cfg === "object" && typeof s.cfg.dest === "string" ? { on: s.cfg.on === true, dest: s.cfg.dest, rev: Number(s.cfg.rev) || 0 } : null,
+  };
+}
+const evNumbers = (st) => ({ count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
+function evTrim(st) {
+  let cut = Math.max(0, st.items.length - OUTBOX_MAX);
+  let chars = 0;
+  for (let i = cut; i < st.items.length; i += 1) chars += st.items[i].text.length;
+  while (cut < st.items.length - 1 && chars > EV_TEXT_BUDGET) { chars -= st.items[cut].text.length; cut += 1; }
+  if (cut) { st.dropped += cut; st.items = st.items.slice(cut); }
+}
+
+export function evApply(state, op) {
+  const st = evInit(state);
+  const o = op && typeof op === "object" ? op : {};
+  const now = Number.isFinite(o.now) ? o.now : 0;
+  const alive = st.claim && st.claim.until > now ? st.claim : null;
+  const leaseOf = (v) => Math.min(Math.max(Number(v) || EV_LEASE_MS, 1000), EV_LEASE_MAX_MS);
+  const idList = (v) => new Set((Array.isArray(v) ? v : []).filter(isId));
+  const keep = (out, changed = true) => ({ state: st, out, changed });
+
+  if (o.op === "add") {
+    const known = new Set(st.seen);
+    let added = 0;
+    for (const ev of Array.isArray(o.events) ? o.events.slice(0, 200) : []) {
+      if (!ev || typeof ev !== "object" || !isId(ev.id) || known.has(ev.id)) continue;
+      const at = toIso(ev.at);
+      if (!at) continue;
+      const next = outboxAdd({ seq: st.seq, items: [], dropped: 0 }, { at, text: ev.text }, { max: 1 });
+      st.seq = next.seq;
+      st.items.push({ id: ev.id, at, text: next.items[0].text, seq: next.seq });
+      st.seen.push(ev.id); known.add(ev.id);
+      added += 1;
+    }
+    if (!added) return keep({ ok: true, added: 0, ...evNumbers(st) }, false);
+    st.seen = st.seen.slice(-EV_SEEN_MAX);
+    evTrim(st);
+    return keep({ ok: true, added, ...evNumbers(st) });
+  }
+
+  if (o.op === "cfg") {
+    if (typeof o.dest !== "string") return keep({ error: "bad cfg" }, false);
+    const cfg = { on: o.on === true, dest: o.dest, rev: Number(o.rev) || 0 };
+    const same = st.cfg && st.cfg.on === cfg.on && st.cfg.dest === cfg.dest && st.cfg.rev === cfg.rev;
+    if (same) return keep({ ok: true }, false);
+    st.cfg = cfg;
+    if (st.claim && st.claim.dest !== cfg.dest) st.claim.revoked = true;
+    return keep({ ok: true, revoked: !!(st.claim && st.claim.revoked) });
+  }
+
+  if (o.op === "due") {
+    const gap = Number(o.gap) || 0;
+    return keep({ known: !!st.cfg, on: !!(st.cfg && st.cfg.on), dest: st.cfg ? st.cfg.dest : "", rev: st.cfg ? st.cfg.rev : 0,
+      count: st.items.length, due: now - st.start.cron >= gap || now < st.start.cron, busy: !!alive }, false);
+  }
+
+  if (o.op === "claim") {
+    if (!st.cfg || st.cfg.dest !== o.dest || st.cfg.rev !== (Number(o.rev) || 0)) return keep({ stale: true, rev: st.cfg ? st.cfg.rev : null }, false);
+    if (alive) return keep({ busy: true, by: alive.by, at: alive.at }, false);
+    if (o.by === "cron" && Number(o.gap) > 0 && now - st.start.cron < Number(o.gap) && now >= st.start.cron) return keep({ wait: true }, false);
+    if (!st.items.length) return keep({ empty: true }, false);
+    if (!isId(o.new_id)) return keep({ error: "bad claim id" }, false);
+    const weeks = new Set();
+    const max = Number.isInteger(o.max_weeks) && o.max_weeks > 0 ? o.max_weeks : 4;
+    const items = [];
+    for (const e of st.items) {
+      const w = isoWeek(e.at);
+      if (!w) continue;
+      if (!weeks.has(w.key) && weeks.size >= max) continue;
+      weeks.add(w.key);
+      items.push(e);
+    }
+    st.claim = { id: o.new_id, dest: st.cfg.dest, rev: st.cfg.rev, by: String(o.by || "page"), at: now, until: now + leaseOf(o.lease) };
+    if (o.by === "cron") st.start.cron = now;
+    return keep({ claim: st.claim.id, items, total: st.items.length });
+  }
+
+  if (o.op === "progress" || o.op === "done") {
+    const mine = st.claim && st.claim.id === o.claim ? st.claim : null;
+    if (!mine) return keep({ stale: true }, false);
+    const gone = idList(o.ids);
+    const revoked = !!mine.revoked;
+    if (!revoked && gone.size) st.items = st.items.filter((e) => !gone.has(e.id));
+    if (o.op === "progress") {
+      if (revoked) return keep({ stale: true, revoked: true }, false);
+      mine.until = now + leaseOf(o.lease);
+      return keep({ ok: true, left: st.items.length });
+    }
+    const r = o.result && typeof o.result === "object" ? o.result : {};
+    st.last = { at: new Date(now).toISOString(), ms: now, by: mine.by, dest: mine.dest, ok: r.ok === true && !revoked,
+      wrote: (Array.isArray(r.wrote) ? r.wrote : []).filter((x) => typeof x === "string").slice(0, 60), left: st.items.length,
+      error: r.error ? cutText(scrubEvent(r.error), 300) : revoked ? "the destination was changed while this write ran; what it wrote stays where it was written, and the events are kept for the new destination" : null,
+      ...(revoked ? { superseded: true } : {}) };
+    st.claim = null;
+    return keep({ ok: true, left: st.items.length, ...(revoked ? { revoked: true } : {}) });
+  }
+
+  if (o.op === "info") {
+    const known = new Set(st.seen);
+    let unknown = 0;
+    for (const id of idList(o.ids)) if (!known.has(id)) unknown += 1;
+    return keep({ ...evNumbers(st), unknown, last: st.last, busy: !!alive, cfg: st.cfg }, false);
+  }
+  return keep({ error: "bad op" }, false);
 }

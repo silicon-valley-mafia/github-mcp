@@ -8,7 +8,7 @@
 //
 // Nothing here may break an admin save: noteEvent / queueEvents never throw, the outbox write runs after the admin
 // doc is saved and is not awaited by the save, and a KV problem is logged (console) and dropped.
-import { outboxAdd, ack, parseWeek, weekList, validateEventsSettings, PARSE_LIMIT } from "./admin-events.js";
+import { outboxAdd, ack, parseWeek, weekList, validateEventsSettings, scrubEvent, PARSE_LIMIT } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { loadExtra, openToken } from "./extra-tokens.js";
 import { appJwtWeb } from "./app-key.js";
@@ -24,7 +24,12 @@ const EMPTY_CFG = { on: false, repo: "", branch: "main", identity: "main" };
 const appTokens = new Map(); // App installation tokens for the event files (resolveIdentity keeps them until 5 min before they end)
 export function _resetEventsMemory() { appTokens.clear(); pending = new WeakMap(); idle = Promise.resolve(); }
 
-const warn = (what, e) => { try { console.error("admin events:", what, String((e && e.message) || e).slice(0, 160)); } catch {} };
+const warn = (what, e) => { try { console.error("admin events:", what, scrubEvent(String((e && e.message) || e)).slice(0, 160)); } catch {} };
+// What leaves this module towards the page or KV is scrubbed once more: a week file can hold anything (it is read
+// from the repository), and so can an error text.
+const clean = (v, max = 300) => scrubEvent(v).slice(0, max);
+// A refusal by the owner's own token-page limits is a 403; anything else about the identity a 502.
+const identityError = (id) => ({ status: id.policy ? 403 : 502, error: clean(id.error) });
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
 
 // ---------------------------------------------------------------- outbox (KV)
@@ -51,7 +56,7 @@ export function noteEvent(s, at, what) {
   try {
     if (!s || typeof s !== "object") return;
     const list = pending.get(s) || [];
-    list.push({ at, text: what });
+    list.push({ at: typeof at === "string" ? at : "", text: typeof what === "string" ? what : "" }); // the archive record: these two fields, nothing else from the caller
     pending.set(s, list);
   } catch {}
 }
@@ -83,17 +88,27 @@ export async function loadEventsCfg(env) {
 
 // ---------------------------------------------------------------- identity
 
-function helpersFor(env) {
+// A token of the token page WITH the limits the owner set there (the same rules as runner/extra-tokens.mjs):
+//   PAT -> { token, scope }      App -> { kind: "app", app_id, key, scope, approved: [{ id, account }], rev }
+// scope = its "only for" list; approved = the installations approved on the admin page; rev changes whenever the
+// token page changes or the name is given to another App. resolveIdentity checks all of it at every use, also when
+// a cached App token is at hand. permission: "write" for a flush, "read" for the viewer and the week list.
+// The token's class for default connections (use: full / read / off) plays no part: it is named here on purpose.
+function helpersFor(env, permission = "write") {
   return {
     cache: appTokens,
     appJwt: appJwtWeb,
-    // a token of the token page: { token } for a PAT, { kind: "app", app_id, key } for an App; null when there is none
+    permission,
     loadToken: async (name) => {
       const d = await loadExtra(env);
       const t = d.tokens.find((x) => x && x.name === name);
       if (!t) return null;
+      const scope = Array.isArray(t.scope) ? t.scope.filter((x) => typeof x === "string") : [];
       const secret = await openToken(env.RUNNER_KEY, t);
-      return t.kind === "app" ? { kind: "app", app_id: t.app_id, key: secret } : { token: secret };
+      if (t.kind !== "app") return { token: secret, scope };
+      const approved = Object.entries(t.approved && typeof t.approved === "object" ? t.approved : {})
+        .filter(([id, a]) => /^\d{1,20}$/.test(id) && a && a.account).map(([id, a]) => ({ id, account: String(a.account).toLowerCase() }));
+      return { kind: "app", app_id: t.app_id, key: secret, scope, approved, rev: `${d.version}:${t.added_at || ""}` };
     },
   };
 }
@@ -115,22 +130,22 @@ export async function eventsFlush(env, opts = {}) {
     const before = await readOutbox(env);
     if (!before.items.length) out = { ok: true, wrote: [], left: 0, errors: [], stopped: false };
     else {
-      const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env));
-      if (id.error) out = { error: id.error, status: 502 };
+      const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "write"));
+      if (id.error) out = identityError(id);
       else {
         const r = await flushOutbox(cfg, id, before, deps);
         const left = new Set(r.outbox.items.map((e) => e.seq));
         const done = before.items.filter((e) => !left.has(e.seq)).map((e) => e.seq);
         // only the events that were written leave the outbox; events logged meanwhile stay (the outbox is read again)
         const now = done.length ? await changeOutbox(env, (o) => ack(o, done)) : await readOutbox(env);
-        out = { ok: r.errors.length === 0, wrote: r.wrote, left: now.items.length, errors: r.errors, stopped: r.stopped };
+        out = { ok: r.errors.length === 0, wrote: r.wrote, left: now.items.length, errors: r.errors.map((e) => ({ path: e.path, status: e.status, error: clean(e.error) })), stopped: r.stopped };
       }
     }
   } catch (e) { warn("flush failed", e); out = { error: "event files: the flush failed in the Worker (logged)", status: 500 }; }
   try {
     const ms = deps.now();
     await env.STATE.put(FLUSH_KEY, JSON.stringify({ at: new Date(ms).toISOString(), ms, by, ok: out.ok === true, wrote: out.wrote || [], left: Number.isFinite(out.left) ? out.left : null,
-      error: out.error || (out.errors && out.errors[0] && out.errors[0].error) || null }));
+      error: clean(out.error || (out.errors && out.errors[0] && out.errors[0].error) || "") || null }));
   } catch (e) { warn("the flush time could not be stored", e); }
   return out;
 }
@@ -167,19 +182,21 @@ export async function eventsGet(env, url, opts = {}) {
     if (!cfg.repo) return { status: 400, body: { error: "event files: no repo is set" } };
     let limit = PARSE_LIMIT;
     if (sp.has("limit")) { limit = Number(sp.get("limit")); if (!Number.isInteger(limit) || limit < 1) return { status: 400, body: { error: "limit must be a whole number, 1 or more" } }; }
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env));
-    if (id.error) return { status: 502, body: { error: id.error } };
+    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
+    if (id.error) { const e = identityError(id); return { status: e.status, body: { error: e.error } }; }
     const r = await readWeek(cfg, id, path, deps);
-    if (r.error) return { status: 502, body: { error: r.error } };
+    if (r.error) return { status: 502, body: { error: clean(r.error) } };
     if (r.missing) return { status: 404, body: { error: `no such week file: ${path}` } };
-    return { status: 200, body: { path, key: week.key, size: r.size, ...parseWeek(r.text, { limit, before: sp.get("before") || undefined }) } };
+    // the file comes from the repository: every text is scrubbed again on its way to the page
+    const page = parseWeek(r.text, { limit, before: sp.get("before") || undefined });
+    return { status: 200, body: { path, key: week.key, size: r.size, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };
   }
   const [outbox, last, extra] = await Promise.all([readOutbox(env).catch(() => ack(null, [])), env.STATE.get(FLUSH_KEY, "json").catch(() => null), loadExtra(env).catch(() => ({ tokens: [] }))]);
-  const body = { cfg, outbox: outboxInfo(outbox), last: last || null, identities: ["main", ...extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string")], weeks: [] };
+  const body = { cfg, outbox: outboxInfo(outbox), last: last ? { ...last, error: last.error ? clean(last.error) : null } : null, identities: ["main", ...extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string")], weeks: [] };
   if (cfg.repo) {
-    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env));
+    const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
     const r = id.error ? id : await listWeeks(cfg, id, deps);
-    if (r.error) body.weeks_error = r.error; else body.weeks = r.weeks;
+    if (r.error) body.weeks_error = clean(r.error); else body.weeks = r.weeks;
   }
   return { status: 200, body };
 }
@@ -191,7 +208,7 @@ export async function eventsPost(env, b, opts = {}) {
   const body = b && typeof b === "object" && !Array.isArray(b) ? b : {};
   if (body.action === "flush") {
     const r = await eventsFlush(env, { ...opts, by: "page" });
-    if (r.error) return { status: r.status || 502, body: { error: r.error } };
+    if (r.error) return { status: r.status || 502, body: { error: clean(r.error) } };
     if (!r.ok) return { status: 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the flush did not finish", wrote: r.wrote, left: r.left, errors: r.errors, stopped: r.stopped } };
     return { status: 200, body: { ok: true, wrote: r.wrote, left: r.left } };
   }
@@ -209,7 +226,8 @@ export async function eventsPost(env, b, opts = {}) {
   }
   if (cfg.identity !== "main") {
     const extra = await loadExtra(env);
-    if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: `identity: no token named "${cfg.identity}" on the token page (use "main" for the main token)` } };
+    // the name that was sent is never repeated in the answer
+    if (!extra.tokens.some((t) => t && t.name === cfg.identity)) return { status: 400, body: { error: 'identity: choose "main" or a name from the token page' } };
   }
   await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg));
   return { status: 200, body: { ok: true, cfg }, log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""}` };

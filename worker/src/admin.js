@@ -244,7 +244,8 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   const s = await env.STATE.get("admin", "json");
-  if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+  const srcText = /^[A-Za-z0-9 _.,:@\/()#-]{1,80}$/.test(doc.source) ? doc.source : "other source"; // free text from the caller is not copied into the event log as it is
+  if (s) { logEvent(s, `settings applied (${srcText}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
