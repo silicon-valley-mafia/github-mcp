@@ -61,6 +61,13 @@ async function loadState(env) {
 async function expireAdmin(env, s) {
   await env.STATE.delete("admin");
   await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
+  // it must not be waited for - every other sign-in and save would wait behind it. The page is off already and the
+  // mark is stored, so the call runs right after the lock is given back, or (no such list) at the next cron run.
+  if (env.__stateLocked) {
+    if (Array.isArray(env.__afterLock) && !env.__afterLock.includes(adminCleanupTick)) env.__afterLock.push(adminCleanupTick);
+    return;
+  }
   await adminCleanupTick(env);
 }
 
@@ -569,6 +576,13 @@ async function handleAdminLocked(request, env, path, deps) {
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
   const s = deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
+  // B6: so does reading the event files (a GET that uses GitHub credentials): page still on and login still valid in
+  // the newest admin doc. The lock is held for the read of the admin doc only, never over a call to GitHub.
+  if (!deps.lockFree && path === "/admin/api/events" && request.method === "GET") {
+    const now = await withStateLock(env, (e) => loadState(e));
+    if (!now) return notFound();
+    if (!(await sessionOk(request, now))) return j({ error: "login required" }, 401);
+  }
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
