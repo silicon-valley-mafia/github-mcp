@@ -133,10 +133,34 @@ const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:]+:[^\s\/@]+@/gi;
 //   "Basic xxx", user:password@ in a URL               -> [redacted]
 // A plain 40-hex commit id is NOT touched (event texts name commits). Scrubbing twice changes
 // nothing more. Anything that is not text is turned into text first; never throws.
+// A credential field whose value is an object or a list: the WHOLE value goes, however deep it is nested
+// ({"secret":{"a":{"b":["x"]}}} -> {"secret":"[redacted]"}). Brackets are counted outside of strings; a value
+// that never closes is cut to the end of the text.
+const NEST_KEY_RE = new RegExp("(?:([\"'])" + CRED_NAMES + "\\1|[{,]\\s*" + CRED_NAMES + ")\\s*:\\s*(?=[\\[{])", "gi");
+function scrubNested(s) {
+  if (s.indexOf("{") === -1 && s.indexOf("[") === -1) return s;
+  let out = "", i = 0, m;
+  NEST_KEY_RE.lastIndex = 0;
+  while ((m = NEST_KEY_RE.exec(s))) {
+    const start = m.index + m[0].length;
+    let depth = 0, j = start, q = null;
+    for (; j < s.length; j += 1) {
+      const c = s[j];
+      if (q) { if (c === "\\") j += 1; else if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (c === "{" || c === "[") depth += 1;
+      else if (c === "}" || c === "]") { depth -= 1; if (depth === 0) { j += 1; break; } }
+    }
+    out += s.slice(i, start) + '"' + REDACTED + '"';
+    i = Math.min(j, s.length);
+    NEST_KEY_RE.lastIndex = i;
+  }
+  return out + s.slice(i);
+}
 export function scrubEvent(text) {
   let s = "";
   try { s = text === undefined || text === null ? "" : String(text); } catch { return ""; }
-  return s
+  return scrubNested(s)
     .replace(PEM_RE, REDACTED)
     .replace(GH_TOKEN_RE, REDACTED)
     .replace(BEARER_RE, `$1 ${REDACTED}`)
@@ -316,6 +340,9 @@ export function parseWeek(text, opts = {}) {
     const id = parts.length > 2 ? parts[2] : null;
     if (!Number.isNaN(ms)) rows = all.filter((e) => e.ms < ms || (e.ms === ms && Number.isFinite(seq) && (e.seq < seq || (e.seq === seq && id !== null && e.id < id))));
   }
+  // opts.tail = N: only the N OLDEST events (a position counted from the old end stays right when new events are
+  // appended to the file). Used by the page's cursor, which then holds nothing that came out of the file.
+  if (Number.isInteger(o.tail) && o.tail >= 0) rows = all.slice(Math.max(0, all.length - o.tail));
   const page = rows.slice(0, limit);
   const more = rows.length > page.length;
   const last = page[page.length - 1];
@@ -325,6 +352,7 @@ export function parseWeek(text, opts = {}) {
     bad,
     more,
     next: more && last ? `${last.at}|${last.seq}${last.id ? "|" + last.id : ""}` : null,
+    ...(o.canonical ? { left: rows.length - page.length } : {}),
   };
 }
 
@@ -427,7 +455,7 @@ export function evInit(state) {
     jobseq: Number.isSafeInteger(s.jobseq) && s.jobseq > 0 ? s.jobseq : 0,
     jobs: Array.isArray(s.jobs) ? s.jobs.filter((x) => x && typeof x === "object" && Number.isFinite(x.job)).slice(-EV_JOBS_MAX) : [],
     last: s.last && typeof s.last === "object" ? s.last : null,
-    start: { cron: Number(s.start && s.start.cron) || 0 },
+    start: { cron: Number(s.start && s.start.cron) || 0, replay: Number(s.start && s.start.replay) || 0 },
     cfg: evCfg(s.cfg),
   };
 }
@@ -496,8 +524,13 @@ export function evApply(state, op) {
 
   if (o.op === "due") {
     const gap = Number(o.gap) || 0;
-    return keep({ known: !!st.cfg, on: !!(st.cfg && st.cfg.on && st.cfg.repo), rev: st.cfg ? st.cfg.rev : 0,
-      count: st.items.length, due: now - st.start.cron >= gap || now < st.start.cron, busy: !!alive }, false);
+    // replay_gap: now and then the cron reads the receipts saved with the admin doc and offers them again (events
+    // of saves whose offer never reached this queue). The time of the last such read is kept here.
+    const rg = Number(o.replay_gap) || 0;
+    const replay = rg > 0 && (now - st.start.replay >= rg || now < st.start.replay);
+    if (replay) st.start.replay = now;
+    return keep({ replay, known: !!st.cfg, on: !!(st.cfg && st.cfg.on && st.cfg.repo), rev: st.cfg ? st.cfg.rev : 0,
+      count: st.items.length, due: now - st.start.cron >= gap || now < st.start.cron, busy: !!alive }, replay);
   }
 
   // One finished (or given up) job, kept for the page and for callers that joined it.

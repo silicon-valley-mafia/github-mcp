@@ -119,55 +119,6 @@ const kvFail = (env, pred) => { const put = env.STATE.put; env.STATE.put = async
 
 // ---------------------------------------------------------------- B1
 
-test("B1: a token-page save goes to the object first and fails (nothing written) when the object does not take it", async () => {
-  const { env } = await setup();
-  const e = wrapState(env);
-  const v1 = await page([{ name: "cfgbot", secret: EXTRA }], 1), v2 = await page([{ name: "cfgbot", secret: EXTRA, scope: ["friend/*"] }], 2);
-  await e.STATE.put("extra_tokens", v1);
-  assert.equal(rec(env).ver, 1); assert.equal(rec(env).text, v1); assert.equal(env.STATE.m.get("extra_tokens"), v1);
-  const back = blockObj(env, (b) => b.op === "doc_put");
-  await assert.rejects(() => e.STATE.put("extra_tokens", v2), /could not be recorded/);
-  back();
-  assert.equal(env.STATE.m.get("extra_tokens"), v1, "KV was not written: the save did not happen");
-  assert.equal(rec(env).ver, 1);
-  // KV fails after the object took it: the object forgets the text again and remembers the version before
-  const kvBack = kvFail(env, (k) => k === "extra_tokens");
-  await assert.rejects(() => e.STATE.put("extra_tokens", v2), /kv down/);
-  kvBack();
-  assert.equal(rec(env).ver, 1); assert.equal(rec(env).text, undefined);
-  assert.equal((await tokenPageNow(e)).version, 1, "KV shows exactly the version the object remembers: KV is used");
-  // and the real route: the owner removes a token while the object is down -> the answer is not "ok", nothing changed
-  const { env: env2, cookie } = await setup();
-  env2.STATE.m.set("extra_tokens", v1);
-  const back2 = blockObj(env2, (b) => b.op === "doc_put" && b.name === "extra_tokens");
-  let status = 0;
-  try { status = (await raw(env2, "/admin/api/tokens", { body: { action: "remove", name: "cfgbot" }, cookie })).s; } catch { status = 500; }
-  back2();
-  assert.notEqual(status, 200, "a save that is not recorded is not reported as saved");
-  assert.equal(env2.STATE.m.get("extra_tokens"), v1);
-  const ok = await raw(env2, "/admin/api/tokens", { body: { action: "remove", name: "cfgbot" }, cookie });
-  assert.equal(ok.s, 200, ok.text);
-  assert.equal(rec(env2).ver, 2); assert.equal(JSON.parse(env2.STATE.m.get("extra_tokens")).tokens.length, 0);
-});
-
-test("B1: the object never goes back to an older version (a late, older save is refused); under the state lock a save always counts", async () => {
-  const { env } = await setup();
-  const e = wrapState(env);
-  const mk = (v, scope) => page([{ name: "cfgbot", secret: EXTRA, ...(scope ? { scope } : {}) }], v);
-  const v3 = await mk(3, ["friend/*"]);
-  await e.STATE.put("extra_tokens", v3);
-  await assert.rejects(async () => e.STATE.put("extra_tokens", await mk(2)), /newer version is already saved/);
-  assert.equal(rec(env).ver, 3); assert.equal(env.STATE.m.get("extra_tokens"), v3, "neither the object nor KV took the older one");
-  assert.deepEqual(await obj(env, { op: "doc_put", name: "extra_tokens", text: await mk(1) }), { ok: false, stale: true, ver: 3 });
-  // kept for good, not only for two minutes
-  env.AUTH_GUARD.storage.set("doc:extra_tokens", { ...rec(env), at: Date.now() - 7 * 86400000 });
-  env.STATE.m.set("extra_tokens", await mk(2)); // this edge still reads an old KV copy
-  const now = await tokenPageNow(e);
-  assert.equal(now.version, 3); assert.deepEqual(now.tokens[0].scope, ["friend/*"]);
-  await withStateLock(e, async (le) => { await le.STATE.put("extra_tokens", await mk(1)); });
-  assert.equal(rec(env).ver, 1, "a writer that holds the lock started from the newest copy: it is taken");
-});
-
 test("B1: the archive uses the newer of object and KV, and no token at all when it cannot tell which is current", async () => {
   const { env, cookie } = await setup();
   const g = github();

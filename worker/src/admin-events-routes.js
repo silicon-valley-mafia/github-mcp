@@ -17,9 +17,10 @@ import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek,
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { loadExtra, openToken } from "./extra-tokens.js";
 import { appJwtWeb } from "./app-key.js";
-import { evCall, _resetEvMemory, freshDoc, DOC_FRESH_MS } from "./auth-guard.js";
+import { evCall, _resetEvMemory, freshDoc, confirmDoc, DOC_FRESH_MS } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
+export const REPLAY_GAP_MS = 900000; // the cron offers the saved receipts again at most this often
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
 export const DRAIN_MAX_CALLS = 20; // GitHub calls one flush may make at most (a cron run has 50 for ALL its jobs)
 export const DRAIN_SOFT_CALLS = 12; // no new week file is started after this many
@@ -51,9 +52,35 @@ export function newEventId() {
   crypto.getRandomValues(a);
   return Date.now().toString(36) + "-" + [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-// The archive record of one log line: built from these three fields only, whatever else the line holds.
-const receiptsOf = (s) => (s && Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string")
-  .map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" })).reverse(); // oldest first
+// Receipts: every logged event is ALSO kept in the admin doc's own list `pending` ({ id, at, what }), saved with
+// the change it describes (the same KV write). That list has nothing to do with the 50 lines shown on the page: an
+// entry stays until the queue has said it took it (then the next save leaves it out). The cron offers the list
+// again now and then, so nobody has to open the page. Bounded so the admin doc stays small: over the limit the
+// OLDEST receipt goes and is counted in `pending_dropped` (a save is never refused for it).
+export const PENDING_MAX = 300;
+export const PENDING_CHARS = 150000;
+export function notePending(s, entry) {
+  try {
+    if (!s || !entry || !isId(entry.id)) return;
+    // a doc from before this list existed: start it from the log lines that carry an id (the new line is among them)
+    const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, 2000) }])
+      : (Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) })).reverse();
+    let chars = 0;
+    for (const e of list) chars += e.what.length;
+    let cut = 0;
+    while (list.length - cut > PENDING_MAX || (chars > PENDING_CHARS && list.length - cut > 1)) { chars -= list[cut].what.length; cut += 1; }
+    if (cut) s.pending_dropped = (Number(s.pending_dropped) || 0) + cut;
+    s.pending = cut ? list.slice(cut) : list;
+  } catch (e) { warn("a receipt could not be noted", e); }
+}
+// Before the admin doc is saved: leave out the receipts the queue has confirmed (known in this isolate).
+export function prunePending(s) {
+  try { if (s && Array.isArray(s.pending) && s.pending.length) s.pending = s.pending.filter((e) => e && !queued.has(e.id)); } catch {}
+}
+// The archive record of one receipt: built from these three fields only, whatever else the entry holds.
+const receiptsOf = (s) => (s && Array.isArray(s.pending) ? s.pending
+  : (s && Array.isArray(s.log) ? s.log : []).slice().reverse()) // a doc without the list: its log lines, oldest first
+  .filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: typeof e.what === "string" ? e.what : "" }));
 
 // Offer the doc's log lines to the queue. -> the queue's answer, or null when it could not be reached.
 async function offer(env, s, { tries = ADD_TRIES_MS } = {}) {
@@ -80,7 +107,7 @@ export function queueEvents(env, s) {
   try {
     if (!env || !env.STATE || !receiptsOf(s).length) return;
     const e2 = { STATE: env.__rawState || env.STATE, AUTH_GUARD: env.AUTH_GUARD };
-    const copy = { log: s.log.slice() };
+    const copy = Array.isArray(s.pending) ? { pending: s.pending.slice() } : { log: (s.log || []).slice() };
     const p = offer(e2, copy).then((r) => { if (!r) warn("the queue could not be reached; the events stay in the admin log and are offered again with the next save"); })
       .catch((e) => warn("the queue could not be reached", e)).finally(() => running.delete(p));
     running.add(p);
@@ -130,7 +157,17 @@ export async function loadEventsCfg(env, testNow) {
 export async function tokenPageNow(env) {
   const d = await freshDoc(env, "extra_tokens");
   if (!d) throw new Error("token page: the newest version could not be checked");
-  const kv = await loadExtra(env);
+  const rawDoc = env.STATE ? await env.STATE.get("extra_tokens", "json") : null;
+  const from = (doc) => loadExtra({ STATE: { get: async () => doc } });
+  const kv = await from(rawDoc);
+  if (rawDoc && rawDoc.unconfirmed && !d.local) {
+    // saved while the object could not record it: usable only once the object knows exactly this version
+    if (d.known && !d.gone && d.ver === kv.version && typeof d.text === "string") return from(JSON.parse(d.text));
+    if (await confirmDoc(env, "extra_tokens", rawDoc)) return kv;
+    const e = new Error("token page: the last change is not confirmed yet");
+    e.unconfirmed = true;
+    throw e;
+  }
   if (d.local || !d.known) return kv;
   if (d.gone) return d.age < DOC_FRESH_MS || kv.version === 0 ? loadExtra({ STATE: { get: async () => null } }) : kv;
   if (kv.version > d.ver) return kv;
@@ -206,16 +243,11 @@ function lastResult(l) {
     error: typeof l.error === "string" && l.error ? clean(l.error) : null,
   };
 }
-// The page cursor of the viewer: "<time>", "<time>|<seq>" or "<time>|<seq>|<id>" -> the same in one fixed form, or
-// null when it is not one. (A plain seq number is also taken, as before.)
+// The page cursor of the viewer: "o<number>" = how many older events are left. It is made here and holds nothing
+// that came out of the file. -> that number, or null when it is not one.
 function cursor(v) {
-  if (/^\d{1,15}$/.test(v)) return Number(v);
-  const p = String(v).split("|");
-  const ms = p[0].length <= 40 ? Date.parse(p[0]) : NaN;
-  if (!Number.isFinite(ms) || p.length > 3) return null;
-  if (p.length > 1 && !/^\d{1,15}$/.test(p[1])) return null;
-  if (p.length > 2 && !isId(p[2])) return null;
-  return [new Date(ms).toISOString(), ...p.slice(1)].join("|");
+  const m = /^o(\d{1,7})$/.exec(String(v));
+  return m ? Number(m[1]) : null;
 }
 
 // ---------------------------------------------------------------- flush
@@ -325,8 +357,16 @@ export async function eventsTick(env, opts = {}) {
   try {
     if (!env || !env.STATE) return "off";
     const t = opts.testNow;
-    let d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS }, t);
+    let d = await evCall(env, { op: "due", gap: FLUSH_GAP_MS, replay_gap: REPLAY_GAP_MS }, t);
     if (!d) return "unavailable";
+    if (d.replay) { // B3: every 15 minutes, one KV read: receipts saved with the admin doc that never reached the queue
+      try {
+        const raw = env.__rawState || env.STATE;
+        const doc = await raw.get("admin", "json");
+        const r = doc ? await offer({ STATE: raw, AUTH_GUARD: env.AUTH_GUARD }, doc, { tries: [0] }) : null;
+        if (r && r.added) d.count = r.count;
+      } catch (e) { warn("receipts could not be offered again", e); }
+    }
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once
       const cfg = await loadEventsCfg(env, t);
       if (cfg.unavailable || cfg.copy_only) return "unavailable";
@@ -371,24 +411,30 @@ export async function eventsGet(env, url, opts = {}) {
     if (r.changed) return { status: 502, body: { error: `read ${path}: the file is being changed right now; try again` } };
     if (r.error) return { status: 502, body: { error: clean(r.error), ...(r.too_big ? { too_big: true, size: r.size, max: WEEK_FILE_MAX } : {}) } };
     if (r.missing) return { status: 404, body: { error: `no such week file: ${path}` } };
-    const page = parseWeek(r.text, { limit, before, canonical: true });
+    const page = parseWeek(r.text, { limit, canonical: true, ...(before === undefined ? {} : { tail: before }) });
+    page.next = page.more ? `o${page.left}` : null; // a position (how many older events are left), nothing from the file
+    delete page.left;
     return { status: 200, body: { path, key: week.key, size: r.size, rev: cfg.rev, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };
   }
   if (sp.has("years_before") && !/^\d{4}$/.test(sp.get("years_before") || "")) return { status: 400, body: { error: "years_before must be a year (YYYY)" } };
   const s = opts.s || null;
   const offered = s ? await offer(env, s, { tries: [0] }) : { ok: true };
   const info = await evCall(env, { op: "info", ids: receiptsOf(s).map((e) => e.id) }).catch(() => null);
-  const extra = await tokenPageNow(env).catch(() => null);
+  let extraErr = null;
+  const extra = await tokenPageNow(env).catch((e) => { extraErr = e; return null; });
   const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
     // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
     // but not yet taken by the queue
     outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy } : null,
+    // receipts: kept with the admin doc until the queue confirmed them; dropped = lost because more than the limit waited there
+    receipts: { kept: receiptsOf(s).length, dropped: Number(s && s.pending_dropped) || 0, max: PENDING_MAX },
     last: info ? lastResult(info.last) : null,
     identities: ["main", ...(extra ? extra.tokens.map((t) => t && t.name).filter((n) => typeof n === "string") : [])],
     weeks: [], limits: { week_file_bytes: WEEK_FILE_MAX, waiting_max: 500 } };
   if (cfg.copy_only) body.cfg_unconfirmed = true; // the queue did not answer: this is the stored copy; saving and writing are refused until it does
   if (!info) body.outbox_error = "The number of waiting events is not known just now (the queue did not answer).";
   if (!extra) body.identities_error = "The token page could not be read just now.";
+  if (extraErr && extraErr.unconfirmed) { body.token_page_unconfirmed = true; body.identities_error = "The last change of the token page is not confirmed yet. Until it is, the event files use no token from that page (the main token still works). Saving the token page again confirms it."; }
   if (cfg.repo) {
     const id = await resolveIdentity(env, cfg.identity, cfg.repo, deps, helpersFor(env, "read"));
     const r = id.error ? identityError(id) : await listWeeks(cfg, id, deps, { maxYears: LIST_MAX_YEARS, beforeYear: sp.get("years_before") || undefined });

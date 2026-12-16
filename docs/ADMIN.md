@@ -685,9 +685,21 @@ The card **Keep the events for good** sits under the event list on the Overview 
   off / another token), its time has not run out and the events are its own. A second "Write now" joins the running
   job and gets that job's result (`job` in the answer). If the object cannot be asked, the page shows the stored
   copy (`cfg_unconfirmed`) and saving / writing answer 503.
-- **Token page saves** are recorded in the lock object first, with the page's version number, and fail (nothing
-  written) when that does not work; an older version arriving late is refused. For the event files the newer of the
+- **Token page saves** are recorded in the lock object first, with the page's version number; the object never
+  goes back to an older version. For the event files the newer of the
   object's record and KV is used; when it cannot be told which is current, no token of the token page is used.
+- **Token page saved while the lock object is down:** the save still works (KV, as always). The page is then
+  marked "not confirmed" (`unconfirmed: true` in the answer of `/admin/api/tokens`, `token_page_unconfirmed` in
+  `GET /admin/api/events`), and the event files use no token of the token page until the object knows that version
+  (the next use or the next save of the token page does that by itself). The main token is not affected.
+- **Receipts.** Every logged event is also kept in the admin doc's own list (`pending`: id, time, text), saved in
+  the same write as the change - not tied to the 50 lines shown. A receipt stays until the queue confirmed it. The
+  cron offers the list again every 15 minutes (one KV read, no KV write), so nothing depends on someone opening the
+  page. At most 300 receipts / 150,000 characters are kept; beyond that the oldest goes and is counted
+  (`receipts.dropped` in GET, next to `receipts.kept` and `outbox.unqueued`).
+- The viewer's `next` is a position (`o<number>`: how many older events are left), made by the server; it holds
+  nothing from the file. A credential field (`token`, `secret`, `password`, `key` ...) whose value is an object or
+  a list is cut as a whole, however deep it goes. A `restore ...` label can only come from a real restore.
 - The line that is written is cleaned of secrets once more at the moment of writing, so events queued by an older
   version are written with the current rules. Files already in the repository are never rewritten.
 - "settings applied (…)" names who applied them with one of a few fixed labels (`admin page`, `deploy`,

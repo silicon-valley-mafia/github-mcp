@@ -367,11 +367,11 @@ test("R5: the viewer gives every time in one form, takes only its own cursor, an
   const one = await raw(env, `/admin/api/events?path=${P}&limit=2`, { method: "GET", cookie });
   assert.equal(one.s, 200, one.text);
   assert.deepEqual(one.d.events.map((e) => e.at), ["2026-12-16T12:00:00.000Z", "2026-12-16T11:00:00.000Z"]);
-  assert.equal(one.d.next, "2026-12-16T11:00:00.000Z|2");
+  assert.equal(one.d.next, "o1");
   for (const e of one.d.events) assert.deepEqual(Object.keys(e), ["at", "text", "seq"]);
   const two = await raw(env, `/admin/api/events?path=${P}&limit=2&before=${encodeURIComponent(one.d.next)}`, { method: "GET", cookie });
   assert.deepEqual(two.d.events.map((e) => [e.at, e.seq]), [["2026-12-16T10:00:00.000Z", 1]]);
-  for (const bad of ["x", "2026-12-16T11:00:00.000Z|x", "2026-12-16T11:00:00.000Z|2|bad id!", "2026-12-16T11:00:00.000Z|2|evt_aaaaaa|more", `${"9".repeat(60)}`]) {
+  for (const bad of ["x", "2026-12-16T11:00:00.000Z|x", "2026-12-16T11:00:00.000Z|2", "2026-12-16T11:00:00.000Z|2|evt_aaaaaa|more", `${"9".repeat(60)}`]) {
     const r = await raw(env, `/admin/api/events?path=${P}&before=${encodeURIComponent(bad)}`, { method: "GET", cookie });
     assert.equal(r.s, 400, bad);
   }

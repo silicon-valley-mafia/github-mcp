@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex, adminLockFree } from "../src/admin.js";
-import { EVENTS_CFG_KEY, FLUSH_GAP_MS, DRAIN_MAX_CALLS, DRAIN_MAX_WEEKS, WEEK_FILE_MAX, queueEvents, eventsIdle, eventsTick, eventsFlush, loadEventsCfg, normEventsCfg, newEventId, _resetEventsMemory } from "../src/admin-events-routes.js";
+import { EVENTS_CFG_KEY, FLUSH_GAP_MS, DRAIN_MAX_CALLS, DRAIN_MAX_WEEKS, WEEK_FILE_MAX, queueEvents, eventsIdle, eventsTick, eventsFlush, loadEventsCfg, normEventsCfg, newEventId, _resetEventsMemory, REPLAY_GAP_MS } from "../src/admin-events-routes.js";
 import { evApply, evInit, isId, scrubEvent, OUTBOX_MAX } from "../src/admin-events.js";
 import { AuthGuard, evCall } from "../src/auth-guard.js";
 import { sealToken } from "../src/extra-tokens.js";
@@ -248,8 +248,8 @@ test("without the AuthGuard object (local mode): the queue is in memory, the rou
 
 test("source pins: logEvent writes s.log (LOG_MAX) with an id; saveState saves the doc before the queue is offered", () => {
   const adm = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
-  assert.match(adm, /function logEvent\(s, what\) \{ s\.log = \[\{ at: new Date\(\)\.toISOString\(\), what, id: newEventId\(\) \}, \.\.\.\(s\.log \|\| \[\]\)\]\.slice\(0, LOG_MAX\); \}/);
-  assert.match(adm, /async function saveState\(env, s\) \{ await env\.STATE\.put\("admin", JSON\.stringify\(s\)\); queueEvents\(env, s\); \}/);
+  assert.ok(adm.includes('function logEvent(s, what) { const e = { at: new Date().toISOString(), what, id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }'));
+  assert.ok(adm.includes('async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }'));
   assert.match(adm, /const LOG_MAX = 50;/);
   assert.ok(isId(newEventId()) && newEventId() !== newEventId());
 });
@@ -733,12 +733,14 @@ test("cron: off / waiting / empty cost no KV read and no KV write (one call to t
   const opts = () => ({ fetch: g.fetch, now: () => now, testNow: now });
   const add = (i) => evCall(env, { op: "add", events: [ev(i, new Date(now).toISOString())] }, now);
   const cost = async (want, label) => { STATE.gets.length = 0; STATE.puts.length = 0; env.AUTH_GUARD.ops.length = 0; const calls = g.calls.length; const r = await eventsTick(env, opts());
-    assert.equal(r, want, label); return { gets: STATE.gets.slice(), puts: STATE.puts.slice(), ops: env.AUTH_GUARD.ops.slice(), gh: g.calls.length - calls }; };
+    assert.equal(r, want, label); return { admin: STATE.gets.filter((k) => k === "admin").length, gets: STATE.gets.filter((k) => k !== "admin"), puts: STATE.puts.slice(), ops: env.AUTH_GUARD.ops.slice(), gh: g.calls.length - calls }; };
   await add(1);
   // first run ever: the queue does not know the settings -> one KV read, once
   let c = await cost("off", "no settings saved");
   assert.deepEqual(c.gets, [EVENTS_CFG_KEY]); assert.deepEqual(c.puts, []);
+  assert.equal(c.admin, 1, "the saved receipts are looked at (one read of the admin doc), at most every 15 minutes");
   c = await cost("off", "off again");
+  assert.equal(c.admin, 0);
   assert.deepEqual([c.gets, c.puts, c.ops, c.gh], [[], [], ["ev:due"], 0], "off: 0 KV reads, 0 KV writes, 1 call to the queue, 0 GitHub calls");
   assert.equal(queue(env).items.length, 1, "off: the event is kept");
   STATE.m.set(EVENTS_CFG_KEY, JSON.stringify({ on: true, repo: REPO, branch: "main", identity: "main", rev: 1 }));
@@ -759,6 +761,7 @@ test("cron: off / waiting / empty cost no KV read and no KV write (one call to t
   now += FLUSH_GAP_MS;
   c = await cost("empty", "nothing waiting");
   assert.deepEqual([c.gets, c.puts, c.ops, c.gh], [[], [], ["ev:due"], 0]);
+  assert.equal(c.admin, 1, "20 minutes after the first look: once more"); assert.ok(REPLAY_GAP_MS >= FLUSH_GAP_MS);
   // a failed try also counts for the 10 minutes; the events stay
   await add(3);
   g.status = 500;

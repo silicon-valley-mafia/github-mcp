@@ -136,6 +136,7 @@ export const DOC_KEYS = ["profiles", "admin", "extra_tokens"];
 // Of those, the ones that carry a version number ("version", raised by every save). For them the object's record
 // is written FIRST and must succeed: a save is only reported as done when the newest version is known here.
 export const DOC_VERSIONED = ["extra_tokens"];
+export function docUnconfirmed(text) { try { const d = typeof text === "string" ? JSON.parse(text) : text; return !!(d && typeof d === "object" && d.unconfirmed); } catch { return false; } }
 export function docVersion(text) { try { const v = Number(JSON.parse(text).version); return Number.isFinite(v) && v >= 0 ? v : 0; } catch { return 0; } }
 export const DOC_FRESH_MS = 120000; // KV is consistent everywhere after ~60 s; the object's copy is only used before that
 const DOC_MAX = 1500000; // SQLite object values may be 2 MB
@@ -293,7 +294,7 @@ export const guard = {
 // Every write of "profiles" / "admin" also goes to the object (wrapState, set up once per request in index.js), and
 // inside withStateLock reads of those keys come from the object's copy while it is fresher than KV can be. So two saves
 // never interleave, and a save can't be undone by a later save that started from an older KV copy.
-function view(env, raw, locked) {
+function view(env, raw, locked, notes = []) {
   const typed = (text, o) => {
     if (text === null || text === undefined) return null;
     const t = typeof o === "string" ? o : o && o.type;
@@ -302,6 +303,17 @@ function view(env, raw, locked) {
   return new Proxy(raw, {
     get(t, p) {
       if (p === "get") return async (k, o) => {
+        if (locked && DOC_VERSIONED.includes(k)) {
+          // the newer of the object's copy and KV (KV is newer after a save the object could not record)
+          const d = await call(env, { op: "doc_get", name: k });
+          if (d && d.has && d.gone) return null;
+          const kvText = await t.get(k);
+          if (d && d.has && typeof d.text === "string") {
+            const kv = typeof kvText === "string" ? docVersion(kvText) : -1, ob = docVersion(d.text);
+            if (!(kv > ob || (kv === ob && docUnconfirmed(kvText)))) return typed(d.text, o);
+          }
+          return typed(kvText, o);
+        }
         if (locked && DOC_KEYS.includes(k)) {
           const d = await call(env, { op: "doc_get", name: k });
           if (d && d.has) return d.gone ? null : typed(d.text, o);
@@ -310,12 +322,22 @@ function view(env, raw, locked) {
       };
       if (p === "put") return async (k, v, o) => {
         if (DOC_VERSIONED.includes(k)) {
-          // B1 (re-review of PR #435): first the object, then KV. If the object does not take it, nothing is
-          // written and the save fails (the caller reports it; nothing changed). If KV then fails, the object is
-          // told to forget the text again. So "saved" always means: the object knows this version.
+          // B1 (re-review of PR #435): first the object, then KV: "saved" normally means the object knows this
+          // version. If KV then fails, the object is told to forget the text again.
           const r = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null, locked: !!locked });
-          if (!r || !r.ok) throw new Error(r && r.stale ? `${k}: a newer version is already saved; nothing was written - load it again` : `${k}: the change could not be recorded just now; nothing was written - try again`);
-          try { await t.put(k, v, o); } catch (e) { await call(env, { op: "doc_put", name: k, revert: true, ver: r.prev === null || r.prev === undefined ? 0 : r.prev }); throw e; }
+          if (r && r.ok) {
+            try { await t.put(k, v, o); } catch (e) { await call(env, { op: "doc_put", name: k, revert: true, ver: r.prev === null || r.prev === undefined ? 0 : r.prev }); throw e; }
+            return;
+          }
+          // The object did not take it (it cannot be reached, or it holds a newer version). The save is NOT
+          // refused - it goes to KV as it always did - but the document is marked "unconfirmed" inside itself
+          // (no extra KV key). Readers that decide about credentials for the event files use no token of the
+          // token page while that mark is there and the object does not know this version (tokenPageNow in
+          // admin-events-routes.js); the next save that reaches the object writes the document without the mark.
+          let text = v;
+          try { const d = JSON.parse(v); if (d && typeof d === "object" && !Array.isArray(d)) { d.unconfirmed = { at: new Date().toISOString(), why: r && r.stale ? "older" : "unreachable" }; text = JSON.stringify(d); } } catch {}
+          await t.put(k, text, o);
+          if (!notes.includes(k)) notes.push(k);
           return;
         }
         await t.put(k, v, o);
@@ -323,8 +345,7 @@ function view(env, raw, locked) {
       };
       if (p === "delete") return async (k) => {
         if (DOC_VERSIONED.includes(k)) {
-          const r = await call(env, { op: "doc_put", name: k, gone: true, locked: !!locked });
-          if (!r || !r.ok) throw new Error(`${k}: the change could not be recorded just now; nothing was written - try again`);
+          await call(env, { op: "doc_put", name: k, gone: true, locked: !!locked }); // not reached: the delete still happens, as before
           await t.delete(k);
           return;
         }
@@ -338,7 +359,8 @@ function view(env, raw, locked) {
 }
 function derive(env, raw, locked) {
   const e = Object.create(env); // bindings, secrets and settings stay on the prototype
-  e.STATE = view(env, raw, locked);
+  e.__docNotes = Array.isArray(env.__docNotes) ? env.__docNotes : []; // per request: documents saved "unconfirmed" (see the put below)
+  e.STATE = view(env, raw, locked, e.__docNotes);
   e.__rawState = raw;
   e.__stateLocked = locked;
   return e;
@@ -377,6 +399,15 @@ export async function freshDoc(env, name) {
   if (!env || !env.AUTH_GUARD) return { local: true };
   const d = await call(env, { op: "doc_now", name });
   return d && typeof d.known === "boolean" ? d : null;
+}
+
+// A document that was saved "unconfirmed" (the object could not record it): hand it to the object now, without
+// the mark. -> true when the object then knows this version (it refuses an older one than it has).
+export async function confirmDoc(env, name, doc) {
+  if (!env || !env.AUTH_GUARD || !DOC_VERSIONED.includes(name) || !doc || typeof doc !== "object") return false;
+  const { unconfirmed, ...rest } = doc;
+  const r = await call(env, { op: "doc_put", name, text: JSON.stringify(rest) });
+  return !!(r && r.ok);
 }
 
 // ---- weekly admin-event files: the queue ----

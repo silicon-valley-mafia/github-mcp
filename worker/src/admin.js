@@ -30,7 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
-import { queueEvents, eventsGet, eventsPost, newEventId } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending } from "./admin-events-routes.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -59,6 +59,7 @@ async function loadState(env) {
 // the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
 // run out while nobody opens the page.
 async function expireAdmin(env, s) {
+  queueEvents(env, s); // B3: the doc goes; its receipts are handed to the queue first (in the background)
   await env.STATE.delete("admin");
   await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
   // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
@@ -75,6 +76,7 @@ async function expireAdmin(env, s) {
 export async function adminCleanupTick(env) {
   const s = await env.STATE.get("admin", "json");
   if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
+    queueEvents(env, s);
     await env.STATE.delete("admin");
     await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
   }
@@ -402,8 +404,8 @@ async function suggestions(env) {
 // describes (this one KV write, as before); it is the receipt the event queue is filled from. saveState offers the
 // log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
 // (admin-events-routes.js).
-async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
-function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what, id: newEventId() }, ...(s.log || [])].slice(0, LOG_MAX); }
+async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
+function logEvent(s, what) { const e = { at: new Date().toISOString(), what, id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, e); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -512,7 +514,9 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   }
   if (b.action === "settings") {
     // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
-    const r = await applySettings(env, b.values, String(b.source || "workflow"), onSettings);
+    // B4: "restore ..." is the label of a real restore (backups.js makes it from the restore it runs); a caller
+    // of this route cannot give it
+    const r = await applySettings(env, b.values, /^\s*restore\b/i.test(String(b.source || "")) ? "workflow (other)" : String(b.source || "workflow"), onSettings);
     if (r.error) return j({ error: r.error }, 400);
     return j({ ok: true, applied: r.applied, updated_at: r.updated_at, snapshot: r.snapshot });
   }
@@ -576,6 +580,11 @@ export async function handleAdmin(request, env, path, deps) {
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
+  // The token page was saved while the lock object could not record it: the save is done (KV), and the answer says
+  // so, so the page can tell the owner that the event files use no extra token until it is confirmed.
+  if (path === "/admin/api/tokens" && res.status === 200 && Array.isArray(env.__docNotes) && env.__docNotes.includes("extra_tokens")) {
+    try { const d = await res.clone().json(); if (d && typeof d === "object" && !Array.isArray(d)) return j({ ...d, unconfirmed: true }, 200); } catch {}
+  }
   return res;
 }
 async function handleAdminLocked(request, env, path, deps) {
@@ -932,7 +941,10 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   // #131 extra GitHub tokens (other accounts' PATs). The page never receives a token back.
-  if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });
+  if (path === "/admin/api/tokens" && request.method === "GET") {
+    const rawTok = await env.STATE.get("extra_tokens", "json");
+    return j({ ...publicView(await loadExtra({ STATE: { get: async () => rawTok } })), runner: await loadRunnerStatus(env), ...(rawTok && rawTok.unconfirmed ? { unconfirmed: true } : {}) });
+  }
   if (path === "/admin/api/tokens" && request.method === "POST") {
     const b = await readBody(request);
     const r = await extraAdmin(env, b, { origin: new URL(request.url).origin });
