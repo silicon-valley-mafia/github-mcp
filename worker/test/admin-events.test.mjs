@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { isoWeek, outboxAdd, planFlush, mergeFile, ack, parseWeek, weekList, validateEventsSettings, OUTBOX_MAX, TEXT_MAX, PARSE_LIMIT, PARSE_LIMIT_MAX } from "../src/admin-events.js";
+import { isoWeek, outboxAdd, planFlush, mergeFile, ack, parseWeek, weekList, validateEventsSettings, scrubEvent, REDACTED, OUTBOX_MAX, TEXT_MAX, PARSE_LIMIT, PARSE_LIMIT_MAX } from "../src/admin-events.js";
 
 const ms = (iso) => Date.parse(iso);
 const freeze = (v) => { if (v && typeof v === "object") { Object.freeze(v); Object.values(v).forEach(freeze); } return v; };
@@ -193,15 +193,135 @@ test("outboxAdd: over max keeps the newest and counts `dropped`; never throws", 
   assert.equal(o.dropped, 12);
 });
 
-test("outboxAdd: the default max is 2000", () => {
-  assert.equal(OUTBOX_MAX, 2000);
+test("outboxAdd: the default max is 500", () => {
+  assert.equal(OUTBOX_MAX, 500);
   let o;
-  for (let i = 1; i <= 2003; i += 1) o = outboxAdd(o, { at: i, text: "x" });
-  assert.equal(o.items.length, 2000);
+  for (let i = 1; i <= 503; i += 1) o = outboxAdd(o, { at: i, text: "x" });
+  assert.equal(o.items.length, 500);
   assert.equal(o.dropped, 3);
   assert.equal(o.items[0].seq, 4);
-  assert.equal(o.items[1999].seq, 2003);
-  for (const max of [0, -1, 1.5, "9", null, NaN]) assert.equal(outboxAdd(o, { at: 1, text: "x" }, { max }).items.length, 2000, `max ${max} falls back to the default`);
+  assert.equal(o.items[499].seq, 503);
+  for (const max of [0, -1, 1.5, "9", null, NaN]) assert.equal(outboxAdd(o, { at: 1, text: "x" }, { max }).items.length, 500, `max ${max} falls back to the default`);
+  let big;
+  for (let i = 1; i <= 2001; i += 1) big = outboxAdd(big, { at: i, text: "x" }, { max: 2000 });
+  assert.equal(big.items.length, 2000, "a bigger max can still be asked for");
+  assert.equal(big.dropped, 1);
+});
+
+// ---------------------------------------------------------------- scrubEvent
+
+const R = REDACTED;
+const SHA40 = "16ab84ee8566fbd89042ee03bce8677a1afcbfec";
+const PEM = (label) => `-----BEGIN ${label}-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nq8n4/abc+DEF==\n-----END ${label}-----`;
+
+test("scrubEvent: GitHub tokens of every prefix are redacted", () => {
+  assert.equal(R, "[redacted]");
+  const body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  for (const p of ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]) {
+    assert.equal(scrubEvent(`extra token: added ${p}${body} for me`), `extra token: added ${R} for me`, p);
+    assert.equal(scrubEvent(`${p}${body}`), R);
+    assert.equal(scrubEvent(`(${p}${body}),"${p}${body}"`), `(${R}),"${R}"`);
+  }
+  const fine = "github_pat_11ABCDEFG0aBcDeFgHiJkL_mNoPqRsTuVwXyZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH";
+  assert.equal(scrubEvent(`saved ${fine}.`), `saved ${R}.`);
+  assert.equal(scrubEvent(`two: ghp_${body} and ${fine}`), `two: ${R} and ${R}`);
+  assert.ok(!scrubEvent(`x ghs_${body}_more_${body} y`).includes(body), "a longer token goes as a whole");
+});
+
+test("scrubEvent: private-key blocks are redacted, also several and unfinished ones", () => {
+  for (const label of ["RSA PRIVATE KEY", "PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"]) {
+    const out = scrubEvent(`App "x": key ${PEM(label)} stored`);
+    assert.equal(out, `App "x": key ${R} stored`, label);
+  }
+  assert.equal(scrubEvent(`${PEM("RSA PRIVATE KEY")} and ${PEM("PRIVATE KEY")} end`), `${R} and ${R} end`);
+  const cut = "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+  assert.equal(scrubEvent(cut), `key: ${R}`, "a block without its end line is redacted to the end of the text");
+  assert.equal(scrubEvent(PEM("RSA PRIVATE KEY").replace(/\n/g, "\\n")), R, "a key pasted with \\n in it");
+  const pub = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkq\n-----END PUBLIC KEY-----";
+  assert.equal(scrubEvent(pub), pub, "a public key is not a secret");
+});
+
+test("scrubEvent: Bearer xxx", () => {
+  assert.equal(scrubEvent("authorization: Bearer abc.def-ghi_jkl~mno+pqr/stu== next"), `authorization: Bearer ${R} next`);
+  assert.equal(scrubEvent("bearer eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjMifQ.sig"), `bearer ${R}`);
+  assert.equal(scrubEvent("BEARER   x1"), `BEARER ${R}`);
+  assert.equal(scrubEvent("the bearer of the news"), `the bearer ${R} the news`, "over-redacting plain words is accepted; a leak is not");
+  assert.equal(scrubEvent("Bearer"), "Bearer");
+  assert.equal(scrubEvent("forebearer tokens"), "forebearer tokens");
+});
+
+test("scrubEvent: password= passcode= secret= token= up to white space", () => {
+  assert.equal(scrubEvent("login with password=hunter2 ok"), `login with password=${R} ok`);
+  assert.equal(scrubEvent("passcode=123456"), `passcode=${R}`);
+  assert.equal(scrubEvent("secret=s3cr3t;x,y&z rest"), `secret=${R} rest`, "everything up to the next white space");
+  assert.equal(scrubEvent("token=abc\nnext line"), `token=${R}\nnext line`);
+  assert.equal(scrubEvent("PASSWORD=x Token=y SECRET=z PassCode=q"), `PASSWORD=${R} Token=${R} SECRET=${R} PassCode=${R}`);
+  assert.equal(scrubEvent("client_secret=abc access_token=def MCP_GH_PAT_TOKEN=ghi admin.master-password=jkl"), `client_secret=${R} access_token=${R} MCP_GH_PAT_TOKEN=${R} admin.master-password=${R}`, "also at the end of a longer name");
+  assert.equal(scrubEvent("https://x.example/cb?code=1&token=abc123&state=9 done"), `https://x.example/cb?code=1&token=${R} done`);
+  assert.equal(scrubEvent('password="two words" and secret=\'a b\' end'), `password=${R} and secret=${R} end`, "a quoted value goes as a whole");
+  assert.equal(scrubEvent("settings applied (page): ADMIN_SECRET=abc MCP_LISTED=core"), `settings applied (page): ADMIN_SECRET=${R} MCP_LISTED=core`);
+});
+
+test("scrubEvent: no false positives on real event texts and commit ids", () => {
+  const keep = [
+    `restored from commit:${SHA40}: profiles, tokens`,
+    `snapshot ${SHA40} (40 hex stays readable)`,
+    `${SHA40}`,
+    `two commits ${SHA40} ${SHA40.split("").reverse().join("")}`,
+    "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "connection 3fa9c2d1e0b74c55 set: tier=read-only, sign-in idle limit 30 d",
+    "extra token: \"reserve\" prefers this",
+    "extra token: client secret set",
+    "login ok (passcode + master password)",
+    "enabled by workflow (new passcode; earlier sessions ended; login mode: both)",
+    "login mode: both (WEAKENED from both: one of passcode / master password now logs in)",
+    "App commands (full_app) ON for the server, App 123456",
+    "settings applied (page): MCP_ALLOWED_ORIGINS=[set] MCP_LISTED=core",
+    "preset \"TDrive project\" saved: read-write, repos me/TDrive me/TDrive-docs",
+    "internal actions use: auto",
+    "token = spaced out, password : colon, secret- dash",
+    "ghp_short gho_ ghs_abc github_pat_x",
+    "the path a/ghp_file.txt and highp_resolution_images_are_fine_here_too",
+    "base64 blob QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5eg== stays",
+    "日本語 😀 ünïcödé \u2028 text",
+    "",
+  ];
+  for (const t of keep) assert.equal(scrubEvent(t), t, t);
+});
+
+test("scrubEvent: scrubbing twice changes nothing more; mixed text; not text; never throws", () => {
+  const dirty = `a ghp_${"x".repeat(36)} b Bearer abc.def c password=p token=ghs_${"y".repeat(36)} d ${PEM("RSA PRIVATE KEY")} e commit ${SHA40}`;
+  const once = scrubEvent(dirty);
+  assert.equal(once, `a ${R} b Bearer ${R} c password=${R} token=${R} d ${R} e commit ${SHA40}`);
+  assert.equal(scrubEvent(once), once);
+  assert.equal(scrubEvent(scrubEvent(once)), once);
+  assert.equal(scrubEvent(undefined), "");
+  assert.equal(scrubEvent(null), "");
+  assert.equal(scrubEvent(42), "42");
+  assert.equal(scrubEvent({ toString() { return "token=abc"; } }), `token=${R}`);
+  assert.equal(scrubEvent({ toString() { throw new Error("boom"); } }), "");
+  assert.doesNotThrow(() => scrubEvent(Symbol("x")));
+  const big = "password=".repeat(20000) + "x ".repeat(20000) + "-----BEGIN PRIVATE KEY-----".repeat(200);
+  assert.doesNotThrow(() => scrubEvent(big));
+  assert.ok(!/BEGIN PRIVATE KEY/.test(scrubEvent(big)));
+});
+
+test("outboxAdd scrubs the text itself, before it cuts, so nothing unsafe reaches a file", () => {
+  const key = PEM("RSA PRIVATE KEY") + "A".repeat(3000);
+  const o = fill([
+    { at: 1000, text: `extra token: ghp_${"z".repeat(36)} added` },
+    { at: 2000, what: "login password=hunter2 refused" },
+    { at: 3000, text: `${"a".repeat(1990)} ${PEM("RSA PRIVATE KEY")}` },
+    { at: 4000, text: `restored from commit:${SHA40}` },
+    { at: 5000, text: key },
+  ]);
+  assert.equal(o.items[0].text, `extra token: ${R} added`);
+  assert.equal(o.items[1].text, `login password=${R} refused`);
+  assert.equal(o.items[2].text, `${"a".repeat(1990)} ${R}`.slice(0, 2000), "the key that would have been cut in half is gone as a whole");
+  assert.equal(o.items[3].text, `restored from commit:${SHA40}`);
+  const all = planFlush(o, {}).flatMap((p) => p.append).join("\n");
+  for (const leak of ["ghp_", "hunter2", "BEGIN RSA", "MIIEvQ"]) assert.ok(!all.includes(leak), leak);
+  assert.ok(all.includes(SHA40));
 });
 
 test("outboxAdd: bad input never throws", () => {

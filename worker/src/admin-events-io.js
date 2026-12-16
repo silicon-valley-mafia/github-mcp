@@ -1,0 +1,266 @@
+// Weekly admin-event history: the I/O side (GitHub contents API). The rules live in
+// admin-events.js (pure); this file only reads and writes. Everything it needs is passed in:
+//   deps    = { fetch, now }        now() -> milliseconds. Optional: timeoutMs, apiBase.
+//   cfg     = { repo: "owner/name", branch: "main" }   (validateEventsSettings().value)
+//   tok     = the token text, or { token } as resolveIdentity returns it
+// No function here throws: a problem comes back as { error, status }. A token never appears in
+// an error text.
+import { planFlush, mergeFile, ack, weekList, scrubEvent, EVENTS_DIR } from "./admin-events.js";
+
+export const GH_API = "https://api.github.com";
+export const GH_API_VERSION = "2022-11-28";
+export const GH_USER_AGENT = "custom-github-mcp";
+export const GH_TIMEOUT_MS = 15000;
+export const APP_TOKEN_SKEW_MS = 5 * 60 * 1000; // a cached App token is not used in its last 5 minutes
+export const FLUSH_RETRIES = 3; // after a sha conflict: read again and try again, this many times
+const ACCEPT_JSON = "application/vnd.github+json";
+const ACCEPT_RAW = "application/vnd.github.raw+json";
+
+// ---------------------------------------------------------------- helpers
+
+const tokenOf = (tok) => (typeof tok === "string" ? tok : tok && typeof tok.token === "string" ? tok.token : "");
+const encPath = (path) => String(path).split("/").map(encodeURIComponent).join("/");
+const contentsUrl = (cfg, path) => `/repos/${cfg.repo}/contents/${encPath(path)}?ref=${encodeURIComponent(cfg.branch)}`;
+
+// An error text that is safe to show and to log: no token, no key, short.
+function safeText(text, secrets) {
+  let s = String(text === undefined || text === null ? "" : text);
+  for (const secret of secrets || []) if (typeof secret === "string" && secret.length >= 4) s = s.split(secret).join("[token]");
+  return scrubEvent(s).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+// One GitHub call. -> { status, ok, headers, json | text | bytes } ; status 0 = no answer (network, timeout).
+// want: "json" (default), "bytes" or "none".
+async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want = "json" } = {}) {
+  if (!deps || typeof deps.fetch !== "function") return { status: 0, ok: false, message: "no fetch was passed in" };
+  const headers = { authorization: `Bearer ${token}`, accept, "x-github-api-version": GH_API_VERSION, "user-agent": GH_USER_AGENT };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const ms = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : GH_TIMEOUT_MS;
+  let res;
+  try {
+    res = await deps.fetch(`${deps.apiBase || GH_API}${path}`, { method, headers, signal: AbortSignal.timeout(ms), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  } catch (e) {
+    const name = e && e.name;
+    return { status: 0, ok: false, message: name === "TimeoutError" || name === "AbortError" ? `no answer from GitHub within ${Math.round(ms / 1000)} s` : "GitHub could not be reached" };
+  }
+  const out = { status: res.status, ok: res.status >= 200 && res.status < 300, headers: res.headers };
+  try {
+    if (out.ok && want === "bytes") out.bytes = new Uint8Array(await res.arrayBuffer());
+    else if (out.ok && want === "none") { /* body not needed */ } else {
+      const text = await res.text();
+      try { out.json = text ? JSON.parse(text) : null; } catch { out.json = null; }
+      if (!out.ok) out.message = out.json && typeof out.json.message === "string" ? out.json.message : "";
+    }
+  } catch { out.status = 0; out.ok = false; out.message = "the answer from GitHub broke off"; }
+  return out;
+}
+
+function rateLimited(r) {
+  const h = r.headers && typeof r.headers.get === "function" ? r.headers : null;
+  if (r.status === 429) return true;
+  return r.status === 403 && !!h && (h.get("retry-after") !== null || h.get("x-ratelimit-remaining") === "0");
+}
+
+// A failed call -> { error, status }. `what` says what was being done ("read events/2026/W51.jsonl").
+function problem(r, what, cfg, token) {
+  const said = r.message ? ` (GitHub: ${safeText(r.message, [token])})` : "";
+  let error;
+  if (r.status === 0) error = `${what}: ${r.message || "GitHub could not be reached"}`;
+  else if (rateLimited(r)) error = `${what}: GitHub rate limit reached; try again later${said}`;
+  else if (r.status === 401) error = `${what}: GitHub refused the token (401) - the identity chosen for the event files is wrong or its token has expired`;
+  else if (r.status === 403) error = `${what}: GitHub refused (403) - the identity may not write contents of ${cfg.repo}${said}`;
+  else if (r.status === 404) error = `${what}: not found (404) - the repo ${cfg.repo} does not exist or the identity cannot see it`;
+  else error = `${what}: GitHub answered ${r.status}${said}`;
+  return { error: safeText(error, [token]), status: r.status, ...(rateLimited(r) ? { rate_limited: true } : {}) };
+}
+
+// After a 404: is it the file, the branch or the repo? -> null when the branch is there, else { error, status: 404 }.
+async function branchProblem(cfg, token, deps, memo) {
+  if (memo && memo.branchOk) return null;
+  const b = await gh(deps, token, "GET", `/repos/${cfg.repo}/branches/${encPath(cfg.branch)}`, { want: "none" });
+  if (b.ok) { if (memo) memo.branchOk = true; return null; }
+  if (b.status !== 404) return problem(b, `check branch ${cfg.branch}`, cfg, token);
+  const r = await gh(deps, token, "GET", `/repos/${cfg.repo}`, { want: "none" });
+  if (r.ok) return { error: `branch ${cfg.branch} does not exist in ${cfg.repo}; create it or choose another branch (event files are never written to a new branch by themselves)`, status: 404, missing_branch: true };
+  return problem(r, `open ${cfg.repo}`, cfg, token);
+}
+
+function checkArgs(cfg, tok) {
+  if (!cfg || typeof cfg.repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(cfg.repo) || typeof cfg.branch !== "string" || !cfg.branch) return { error: "event files: repo (owner/name) and branch are not set", status: 0 };
+  if (!tokenOf(tok)) return { error: "event files: no token for the chosen identity", status: 0 };
+  return null;
+}
+
+function utf8ToBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// List one directory. -> { entries: [...] } | { missing: true } | { error, status }
+async function listDir(cfg, token, dir, deps, memo) {
+  const r = await gh(deps, token, "GET", contentsUrl(cfg, dir));
+  if (r.status === 404) return (await branchProblem(cfg, token, deps, memo)) || { missing: true };
+  if (!r.ok) return problem(r, `list ${dir}`, cfg, token);
+  if (!Array.isArray(r.json)) return { error: `list ${dir}: it is a file, not a folder`, status: r.status };
+  return { entries: r.json };
+}
+
+// ---------------------------------------------------------------- resolveIdentity
+
+// Which token writes the event files.
+//   identity "main" (or empty) -> env.MCP_GH_PAT
+//   a name from the token page -> helpers.loadToken(name) gives { token } (a PAT) or
+//     { kind: "app", app_id, key } (an App: a token for just this repo, contents: write, is made with
+//     helpers.appJwt(appId, pem, nowSec) and kept in helpers.cache (a Map) until 5 minutes before it ends)
+// -> { token, who } (+ expires_at, cached for an App) | { error }
+export async function resolveIdentity(env, identity, repo, deps, helpers) {
+  const name = typeof identity === "string" && identity.trim() ? identity.trim() : "main";
+  if (name === "main") {
+    const token = env && typeof env.MCP_GH_PAT === "string" ? env.MCP_GH_PAT.trim() : "";
+    return token ? { token, who: "main" } : { error: "event files: the main token (MCP_GH_PAT) is not set" };
+  }
+  const h = helpers || {};
+  if (typeof h.loadToken !== "function") return { error: `event files: no token named "${safeText(name)}"` };
+  let rec;
+  try { rec = await h.loadToken(name); } catch { return { error: `event files: the token "${safeText(name)}" could not be read` }; }
+  if (!rec || typeof rec !== "object") return { error: `event files: no token named "${safeText(name)}" (it may have been removed from the token page)` };
+  if (rec.kind !== "app") {
+    const token = typeof rec.token === "string" ? rec.token.trim() : "";
+    return token ? { token, who: name } : { error: `event files: the token "${safeText(name)}" is empty` };
+  }
+  if (typeof repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repo)) return { error: "event files: repo (owner/name) is not set" };
+  if (!deps || typeof deps.now !== "function") return { error: "event files: no clock was passed in" };
+  const now = deps.now();
+  const cache = h.cache instanceof Map ? h.cache : null;
+  const cacheKey = `${name}|${repo.toLowerCase()}`;
+  const hit = cache ? cache.get(cacheKey) : null;
+  if (hit && typeof hit.token === "string" && Number.isFinite(hit.exp) && now < hit.exp - APP_TOKEN_SKEW_MS) return { token: hit.token, who: name, expires_at: hit.expires_at, cached: true };
+  if (typeof h.appJwt !== "function") return { error: `event files: the App "${safeText(name)}" cannot sign in here` };
+  let jwt;
+  try { jwt = await h.appJwt(rec.app_id, rec.key, Math.floor(now / 1000)); } catch { jwt = ""; }
+  if (typeof jwt !== "string" || !jwt) return { error: `event files: the private key of the App "${safeText(name)}" cannot be used` };
+  const secrets = [jwt, rec.key];
+  const cfg = { repo, branch: "" };
+  const inst = await gh(deps, jwt, "GET", `/repos/${repo}/installation`);
+  if (inst.status === 404) return { error: `event files: the App "${safeText(name)}" is not installed on ${repo}`, status: 404 };
+  if (!inst.ok || !inst.json || (typeof inst.json.id !== "number" && typeof inst.json.id !== "string")) {
+    const p = problem(inst.ok ? { ...inst, status: 502, message: "no installation id in the answer" } : inst, `find the installation of the App "${name}"`, cfg, jwt);
+    return { ...p, error: safeText(p.error, secrets) };
+  }
+  const made = await gh(deps, jwt, "POST", `/app/installations/${encodeURIComponent(String(inst.json.id))}/access_tokens`, { body: { repositories: [repo.split("/")[1]], permissions: { contents: "write" } } });
+  if (!made.ok || !made.json || typeof made.json.token !== "string" || !made.json.token) {
+    const p = problem(made.ok ? { ...made, status: 502, message: "no token in the answer" } : made, `get a token for the App "${name}"`, cfg, jwt);
+    if (made.status === 422) p.error = `get a token for the App "${name}": GitHub refused (422) - the App needs the permission "Contents: read and write" on ${repo}`;
+    return { ...p, error: safeText(p.error, secrets) };
+  }
+  const exp = Date.parse(made.json.expires_at);
+  if (cache && Number.isFinite(exp)) cache.set(cacheKey, { token: made.json.token, exp, expires_at: made.json.expires_at });
+  return { token: made.json.token, who: name, expires_at: made.json.expires_at || null, cached: false };
+}
+
+// ---------------------------------------------------------------- listWeeks
+
+// The week files in the repo, newest first.
+// -> { weeks: [{ key, path, sha, size }] } | { error, status }. No events folder yet -> { weeks: [] }.
+// One call for events/ and one per year folder.
+export async function listWeeks(cfg, tok, deps) {
+  const bad = checkArgs(cfg, tok);
+  if (bad) return bad;
+  const token = tokenOf(tok);
+  const memo = {};
+  const top = await listDir(cfg, token, EVENTS_DIR, deps, memo);
+  if (top.error) return top;
+  if (top.missing) return { weeks: [] };
+  const info = new Map();
+  const years = top.entries.filter((e) => e && e.type === "dir" && /^\d{4}$/.test(String(e.name))).map((e) => String(e.name)).sort();
+  for (const year of years) {
+    const dir = await listDir(cfg, token, `${EVENTS_DIR}/${year}`, deps, memo);
+    if (dir.error) return dir;
+    if (dir.missing) continue;
+    for (const e of dir.entries) if (e && e.type === "file" && typeof e.path === "string") info.set(e.path, { sha: typeof e.sha === "string" ? e.sha : null, size: Number.isFinite(e.size) ? e.size : null });
+  }
+  return { weeks: weekList([...info.keys()]).map((w) => ({ ...w, ...info.get(w.path) })) };
+}
+
+// ---------------------------------------------------------------- readWeek
+
+// One week file. -> { text, sha, size } | { missing: true } | { error, status }
+// The sha is asked first (the listing of the year folder; or pass opts.sha from listWeeks), the
+// text second, with the raw media type (works up to 100 MB). If the file changes in between, the
+// sha is the older one and a write with it is refused by GitHub - never the other way round.
+// The bytes must be valid UTF-8; if not, that is an error and the file is left as it is.
+export async function readWeek(cfg, tok, path, deps, opts = {}) {
+  const bad = checkArgs(cfg, tok);
+  if (bad) return bad;
+  const token = tokenOf(tok);
+  const memo = (opts && opts.memo) || {};
+  if (typeof path !== "string" || !weekList([path]).length) return { error: "read: not a week file path", status: 0 };
+  let sha = opts && typeof opts.sha === "string" && opts.sha ? opts.sha : null;
+  if (!sha) {
+    const dir = await listDir(cfg, token, path.slice(0, path.lastIndexOf("/")), deps, memo);
+    if (dir.error) return dir;
+    if (dir.missing) return { missing: true };
+    const entry = dir.entries.find((e) => e && e.type === "file" && e.path === path);
+    if (!entry || typeof entry.sha !== "string") return { missing: true };
+    sha = entry.sha;
+  }
+  const r = await gh(deps, token, "GET", contentsUrl(cfg, path), { accept: ACCEPT_RAW, want: "bytes" });
+  if (r.status === 404) return (await branchProblem(cfg, token, deps, memo)) || { missing: true };
+  if (!r.ok) return problem(r, `read ${path}`, cfg, token);
+  let text;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(r.bytes); } catch { return { error: `read ${path}: the file is not valid UTF-8; it is left as it is and nothing was written`, status: 0, invalid: true }; }
+  return { text, sha, size: r.bytes.length };
+}
+
+// ---------------------------------------------------------------- flushOutbox
+
+// Write the outbox to its week files, one commit per week ("admin events 2026-W51").
+// -> { outbox, wrote: [paths], errors: [{ path, status, error }], stopped }
+// Per week: read the file, add only the lines it does not hold yet, PUT with the file's sha; then,
+// and only then, ack that week in the outbox. All lines already there -> ack, no write.
+// 409 / 422 (someone else wrote in between): read again and try again, up to 3 times.
+// Anything else (401 / 403 / 404, a missing branch, a rate limit, a server error, no answer, a
+// file that is not UTF-8): stop there and keep the rest of the outbox (stopped: true).
+// Calling it again later is always safe.
+export async function flushOutbox(cfg, tok, outbox, deps) {
+  const out = { outbox: ack(outbox, []), wrote: [], errors: [], stopped: false };
+  const bad = checkArgs(cfg, tok);
+  if (bad) { out.errors.push({ path: null, ...bad }); out.stopped = true; return out; }
+  const token = tokenOf(tok);
+  const memo = {};
+  const fail = (path, p, stop) => { out.errors.push({ path, status: p.status, error: p.error }); if (stop) out.stopped = true; };
+  for (const week of planFlush(out.outbox, {})) {
+    const { path } = week;
+    const key = weekList([path])[0].key;
+    const mine = new Set(week.ackSeqs);
+    const part = { ...out.outbox, items: out.outbox.items.filter((e) => mine.has(e.seq)) };
+    let done = false;
+    for (let attempt = 0; attempt <= FLUSH_RETRIES && !done && !out.stopped; attempt += 1) {
+      const old = await readWeek(cfg, token, path, deps, { memo });
+      if (old.error) { fail(path, old, true); break; }
+      const step = planFlush(part, { [path]: old.missing ? "" : old.text })[0];
+      if (!step) { done = true; break; }
+      if (step.append.length) {
+        const body = { message: `admin events ${key}`, content: utf8ToBase64(mergeFile(old.missing ? "" : old.text, step.append)), branch: cfg.branch, ...(old.missing ? {} : { sha: old.sha }) };
+        const put = await gh(deps, token, "PUT", `/repos/${cfg.repo}/contents/${encPath(path)}`, { body });
+        if (put.status === 409 || put.status === 422) {
+          if (attempt === FLUSH_RETRIES) fail(path, { status: put.status, error: `write ${path}: the file kept changing (${FLUSH_RETRIES + 1} tries); the events stay queued` }, false);
+          continue;
+        }
+        if (!put.ok) {
+          let p = problem(put, `write ${path}`, cfg, token);
+          if (put.status === 404) p = (await branchProblem(cfg, token, deps, {})) || { status: 404, error: `write ${path}: GitHub answered 404 - the identity can read ${cfg.repo} but may not write to it` };
+          fail(path, p, true);
+          break;
+        }
+        out.wrote.push(path);
+      }
+      out.outbox = ack(out.outbox, step.ackSeqs);
+      done = true;
+    }
+    if (out.stopped) break;
+  }
+  return out;
+}

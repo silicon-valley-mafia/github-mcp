@@ -9,13 +9,13 @@
 //   line   : {"at":"2026-12-16T02:14:37.899Z","text":"...","seq":1234}
 //
 // How the caller uses it (the wiring lives elsewhere):
-//   outbox = outboxAdd(outbox, { at, text })                 // when an event is logged
+//   outbox = outboxAdd(outbox, { at, text })                 // when an event is logged (the text is scrubbed, see scrubEvent)
 //   plan   = planFlush(outbox, { [path]: <file text or null> })
 //   for each p of plan: if (p.append.length) write mergeFile(old, p.append); then outbox = ack(outbox, p.ackSeqs)
 // A step is acked only after its own file was written, so a flush that stops half way is simply
 // run again: planFlush drops every line the file already holds (same seq AND same at).
 
-export const OUTBOX_MAX = 2000; // default cap of the outbox
+export const OUTBOX_MAX = 500; // default cap of the outbox (it is stored in KV and parsed often, so it stays small)
 export const TEXT_MAX = 2000; // an event text is cut at this many characters
 export const PARSE_LIMIT = 100; // default page size of parseWeek
 export const PARSE_LIMIT_MAX = 5000;
@@ -83,6 +83,32 @@ function normOutbox(outbox) {
   return out;
 }
 
+// ---------------------------------------------------------------- scrubEvent
+
+export const REDACTED = "[redacted]";
+const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const GH_TOKEN_RE = /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g;
+const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+\/=-]+/gi;
+const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passcode|secret|token))=(?:"[^"]*"|'[^']*'|\S+)/gi;
+
+// The weekly files are kept forever, so an event text is scrubbed before it enters the outbox:
+//   a private-key block (PEM)                         -> [redacted]
+//   GitHub tokens ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ -> [redacted]
+//   "Bearer xxx"                                      -> "Bearer [redacted]"
+//   password= passcode= secret= token= (also at the end of a longer name, such as client_secret=)
+//                                                     -> "name=[redacted]" up to the next white space
+// A plain 40-hex commit id is NOT touched (event texts name commits). Scrubbing twice changes
+// nothing more. Anything that is not text is turned into text first; never throws.
+export function scrubEvent(text) {
+  let s = "";
+  try { s = text === undefined || text === null ? "" : String(text); } catch { return ""; }
+  return s
+    .replace(PEM_RE, REDACTED)
+    .replace(GH_TOKEN_RE, REDACTED)
+    .replace(BEARER_RE, `$1 ${REDACTED}`)
+    .replace(KEY_VALUE_RE, `$1=${REDACTED}`);
+}
+
 // ---------------------------------------------------------------- 1. isoWeek
 
 // ISO-8601 week of a time (milliseconds, a Date or an ISO string), in UTC.
@@ -106,7 +132,8 @@ export function isoWeek(ms) {
 // Add one event to the outbox. event: { at, text } (`what` is accepted for text; `at` may be an ISO
 // string, milliseconds or a Date; when it is missing or not valid, opts.now is used).
 // The event gets seq = last seq + 1 (never reused, also after acks and drops).
-// Over `max` (default 2000) the OLDEST are removed and counted in `dropped`.
+// The text goes through scrubEvent here as well, so a caller cannot forget it.
+// Over `max` (default 500) the OLDEST are removed and counted in `dropped`.
 // An event with no usable time (no valid `at` and no opts.now) is not added; `rejected` counts those.
 export function outboxAdd(outbox, event, opts = {}) {
   const out = normOutbox(outbox);
@@ -120,7 +147,7 @@ export function outboxAdd(outbox, event, opts = {}) {
   const textMax = Number.isInteger(o.textMax) && o.textMax > 0 ? o.textMax : TEXT_MAX;
   const max = Number.isInteger(o.max) && o.max > 0 ? o.max : OUTBOX_MAX;
   out.seq += 1;
-  out.items.push({ at, text: cutText(text, textMax), seq: out.seq });
+  out.items.push({ at, text: cutText(scrubEvent(text), textMax), seq: out.seq });
   if (out.items.length > max) {
     out.dropped += out.items.length - max;
     out.items = out.items.slice(out.items.length - max);
