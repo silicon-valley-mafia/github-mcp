@@ -437,7 +437,9 @@ test("card S11: Write now is off while the form differs from what is saved, and 
   c.t.answer = true;
   await c.$("evflush").onclick();
   await c.settle();
-  assert.deepEqual(JSON.parse(JSON.stringify(c.t.posts.at(-1))), ["/admin/api/events", { action: "flush", rev: 1 }]);
+  { const [path, body] = JSON.parse(JSON.stringify(c.t.posts.at(-1)));
+    assert.equal(path, "/admin/api/events"); assert.match(body.op, /^op-[0-9a-f]{24}$/, "an id for this click");
+    assert.deepEqual({ ...body, op: "" }, { action: "flush", rev: 1, op: "" }); }
   assert.match(c.$("evmsg").innerHTML, /^<span class="ok">written to events\//);
   assert.equal(JSON.parse(Q(env)).items.length, 0);
   // switched off: one write by hand, said so in the pop-up
@@ -475,7 +477,7 @@ test("card S12: the status line says what is not known, what is running, unconfi
 // ---------------------------------------------------------------- piece 6: S12 - requests that fail on the way
 
 // `how`: what happens to the card's requests - "lost-after" = the server gets and handles it, the answer never arrives
-const net = (c, how) => c.run(`if (typeof api0 === "undefined") { var api0 = api; } api = async (p, b, ms) => { const h = (${how})(p, b); if (h === "down") throw new Error("network"); if (h === "lost-after") { await api0(p, b, ms); throw new Error("network"); } return api0(p, b, ms); }`);
+const net = (c, how) => c.run(`if (typeof api0 === "undefined") { var api0 = api; var evSent = []; } api = async (p, b, ms) => { if (b) evSent.push(b); const h = (${how})(p, b); if (h === "down") throw new Error("network"); if (h === "lost-after") { await api0(p, b, ms); throw new Error("network"); } return api0(p, b, ms); }`);
 const isPost = (action) => `(p, b) => (b && b.action === "${action}" ? "@" : "ok")`;
 
 test("card S12: a first load that fails on the way leaves the card off with 'Try again'; nothing stays stuck", async () => {
@@ -553,7 +555,7 @@ test("card S12: a note in the save's answer (a write may still start) is shown b
   assert.equal(c.$("evsave").disabled, false);
 });
 
-test("card S12: Write now whose answer is lost - not left busy; the card reads back whether the write ran", async () => {
+test("card S12: Write now whose answer is lost - the card asks the server about THIS click (by its id) and says only what that answer says", async () => {
   const { env, cookie } = await setup();
   const g = github();
   globalThis.fetch = g.fetch;
@@ -563,38 +565,143 @@ test("card S12: Write now whose answer is lost - not left busy; the card reads b
   await c.$("evsave").onclick();
   await c.settle();
   await c.run("evLoad()");
+  const putCount = () => g.calls.filter((x) => x.startsWith("PUT ")).length;
+  let mins = 10;
+  const more = async () => { const r = await worker.fetch(new Request("https://x.workers.dev/admin/api/timer", { method: "POST", headers: { cookie, "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ minutes: ++mins }) }), env, ctx); assert.equal(r.status, 200); await eventsIdle(); };
+  const NONE = "The answer did not arrive, and the server has no record of this click: it did not start a write. You can press Write now again.";
   // (a) the request never got there
   net(c, isPost("flush").replace('"@"', '"down"'));
   await c.$("evflush").onclick();
   await c.settle();
-  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and no write is on record since: nothing was written\. You can press Write now again\.$/);
-  assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 0);
+  assert.equal(c.$("evmsg").textContent, NONE);
+  assert.match(c.run("evSent.at(-1).op"), /^op-[0-9a-f]{24}$/, "every click has an id of its own");
+  assert.equal(putCount(), 0);
   assert.equal(c.$("evflush").disabled, false, "not stuck");
-  // (b) the write ran, the answer was lost
+  // (b) another write (not this click's) is the last one on record; this click's request never arrives -> it must not borrow that result
+  net(c, `() => "ok"`);
+  const other = await worker.fetch(new Request("https://x.workers.dev/admin/api/events", { method: "POST", headers: { cookie, "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ action: "flush" }) }), env, ctx);
+  assert.equal(other.status, 200); assert.equal(putCount(), 1);
+  await more();
+  await c.run("evLoad()");
+  net(c, isPost("flush").replace('"@"', '"down"'));
+  const first = c.run("evSent.at(-1).op");
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.equal(c.$("evmsg").textContent, NONE, "0 writes belong to this click");
+  assert.doesNotMatch(c.$("evmsg").textContent, /worked|wrote|written to/);
+  assert.match(c.run("evSent.at(-1).op"), /^op-[0-9a-f]{24}$/); assert.notEqual(c.run("evSent.at(-1).op"), first, "a new id for the new click");
+  assert.equal(putCount(), 1);
+  // (c) the write ran, the answer was lost
   net(c, isPost("flush").replace('"@"', '"lost-after"'));
   await c.$("evflush").onclick();
   await c.settle();
-  assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 1);
-  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">The answer did not arrive, but the write ran (read back from the server): it worked.</span>');
+  assert.equal(putCount(), 2);
+  assert.match(c.$("evmsg").innerHTML, /^<span class="ok">The answer did not arrive, but this write is on record: it wrote events\/\d{4}\/W\d{2}\.jsonl\.<\/span>$/);
   assert.match(c.$("evstat").textContent, /nothing is waiting/);
-  assert.equal(c.$("evflush").disabled, false);
-  // (c) nothing can be read back: unknown, off until a reload works
-  net(c, `() => "down"`);
+  assert.equal(c.$("evflush").disabled, false); assert.equal(c.$("evretry").hidden, true);
+  // (d) a 200 whose body cannot be read ({}), after the write was done: no exception, same honest path
+  await more();
+  c.run(`api = async (p, b, ms) => { if (b && b.action === "flush") { await api0(p, b, ms); return { s: 200, d: {} }; } return api0(p, b, ms); }`);
   await c.$("evflush").onclick();
   await c.settle();
-  assert.match(c.$("evmsg").textContent, /^Outcome unknown: the answer did not arrive, and the state could not be read\. The write may or may not have happened\. Press Try again before you write again\.$/);
+  assert.equal(putCount(), 3);
+  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, but this write is on record: it wrote events\//);
+  // (e) the write ran, the answer was lost, and the server cannot say what became of it (the page's own numbers are unknown too)
+  await more();
+  c.run(`api = async (p, b, ms) => { if (b && b.action === "flush") { await api0(p, b, ms); throw new Error("network"); } if (String(p).includes("?op=")) return { s: 503, d: { error: "x", unavailable: true } }; const r = await api0(p, b, ms); if (!b && r.d && r.d.cfg) { r.d.outbox = null; r.d.last = null; r.d.outbox_error = "not known"; } return r; }`);
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.equal(putCount(), 4, "the write did happen");
+  assert.equal(c.$("evmsg").textContent, "Outcome unknown - check the week list below before you write again. Then press Try again.");
+  assert.doesNotMatch(c.$("evmsg").textContent, /nothing was written|worked|did not start/);
   assert.equal(c.$("evflush").disabled, true); assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evretry").hidden, false);
+  let posts = c.t.posts.length;
+  await c.$("evflush").onclick(); await c.$("evsave").onclick();
+  assert.equal(c.t.posts.length, posts, "nothing is sent again by itself or by a click while the outcome is unknown");
+  // a reload of the card that works does not settle it either - only an answer about this click does
+  c.run(`api = async (p, b, ms) => (String(p).includes("?op=") ? { s: 200, d: { op: "someone-else", state: "done", result: { ok: true, wrote: [] } } } : api0(p, b, ms))`);
+  await c.$("evretry").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^Outcome unknown - check the week list/, "an answer about another id is not an answer");
+  assert.equal(c.$("evflush").disabled, true);
+  // Try again when the server can be asked: now it is known
   net(c, `() => "ok"`);
   await c.$("evretry").onclick();
-  assert.equal(c.$("evflush").disabled, false);
-  // (d) read back: a write is running right now -> wait, then Try again
-  c.run(`api = async (p, b, ms) => { if (b) throw new Error("network"); const r = await api0(p); r.d.outbox.busy = true; return r; }`);
-  await c.$("evflush").onclick();
   await c.settle();
-  assert.match(c.$("evmsg").textContent, /^Outcome unknown so far: the answer did not arrive, and a write is running right now\. Wait a moment, then press Try again\.$/);
-  assert.equal(c.$("evflush").disabled, true); assert.equal(c.$("evretry").hidden, false);
+  assert.match(c.$("evmsg").innerHTML, /^<span class="ok">The answer did not arrive, but this write is on record: it wrote events\//);
+  assert.equal(c.$("evflush").disabled, false); assert.equal(c.$("evsave").disabled, false); assert.equal(c.$("evretry").hidden, true);
+  assert.equal(c.t.posts.length, posts, "and nothing was sent again");
+  // (f) still running / nothing was waiting / failed: each said as it is
+  for (const [reply, want, enabled] of [
+    [{ state: "running" }, /^This write is still running\. Wait a moment, then press Try again\.$/, false],
+    [{ state: "unknown" }, /^Outcome unknown - check the week list below/, false],
+    [{ state: "nothing" }, /^The answer did not arrive\. On record for this click: nothing was waiting, so nothing was written\.$/, true],
+    [{ state: "done", result: { ok: false, wrote: [], error: "no <access>" } }, /^The answer did not arrive, but this write is on record: it failed \(no &lt;access&gt;\)\.$/, true],
+    [{ state: "done" }, /^Outcome unknown - check the week list below/, false],
+  ]) {
+    c.run(`api = async (p, b, ms) => { if (b && b.action === "flush") throw new Error("network"); if (String(p).includes("?op=")) return { s: 200, d: { op: decodeURIComponent(String(p).split("op=")[1]), ...${JSON.stringify(reply)} } }; return api0(p, b, ms); }`);
+    await c.$("evflush").onclick();
+    await c.settle();
+    assert.match(c.$("evmsg").textContent, want, JSON.stringify(reply));
+    assert.equal(c.$("evflush").disabled, !enabled, JSON.stringify(reply));
+    assert.equal(c.$("evmsg").innerHTML.includes("<access>"), false, "escaped");
+    c.run("evPend = null; evUnk = false; evGate()");
+  }
   // the status line names full weeks
   c.run(`api = async (p) => { const r = await api0(p); r.d.outbox.full = ["events/2026/W02.jsonl", "events/2026/W03.jsonl"]; return r; }`);
   await c.run("evLoad(true)");
   assert.match(c.$("evstat").textContent, / · 2 week files are full; their events wait/);
+  const js = c.js.slice(c.js.indexOf("/* events card */"), c.js.indexOf("/* end events card */"));
+  assert.equal(/evD\.last|\.last\.at|l2/.test(js.slice(js.indexOf('$("evflush").onclick'))), false, "Write now never reads the last write of the page's own numbers to decide what happened");
+});
+
+test("card S12: after a Save whose answer is lost, a copy of the settings that could not be confirmed is never read as 'unchanged' - it says the saved state is unconfirmed", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).rev, 1);
+  // the save goes through on the server (revision 2); its answer is lost; the reload only gets the stored copy, still at revision 1
+  c.$("evbranch").value = "history"; c.$("evbranch").on.input();
+  c.t.answer = true;
+  c.run(`var api0 = api; api = async (p, b, ms) => { if (b && b.action === "config") { await api0(p, b, ms); throw new Error("network"); } const r = await api0(p, b, ms); if (!b && r.d && r.d.cfg) { r.d.cfg_unconfirmed = true; r.d.cfg = { on: true, repo: "me/site", branch: "main", identity: "main", rev: 1 }; } return r; }`);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).branch, "history", "it WAS saved");
+  assert.equal(c.$("evmsg").textContent, "Outcome unknown: the answer did not arrive, and the saved state is unconfirmed just now - reload (press Try again) before you save again.");
+  assert.doesNotMatch(c.$("evmsg").textContent + c.$("evnote").textContent, /unchanged|nothing is saved/);
+  assert.match(c.$("evnote").textContent, /^Saved state unconfirmed - reload \(Try again\)\. Last known: on, me\/site, branch main · You changed/);
+  assert.equal(c.$("evsave").disabled, true); assert.equal(c.$("evflush").disabled, true); assert.equal(c.$("evretry").hidden, false);
+  assert.equal(c.$("evbranch").value, "history", "what was typed is kept");
+  const posts = c.t.posts.length;
+  await c.$("evsave").onclick();
+  assert.equal(c.t.posts.length, posts, "nothing is sent while unconfirmed");
+  // Try again while it is still unconfirmed: still said so
+  await c.$("evretry").onclick();
+  assert.equal(c.$("evmsg").textContent, "The saved state is still unconfirmed.");
+  assert.equal(c.$("evsave").disabled, true);
+  // the server can confirm again: the card shows what IS saved
+  c.run("api = api0");
+  await c.$("evretry").onclick();
+  assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch history$/);
+  assert.equal(c.$("evsave").disabled, false); assert.equal(c.$("evretry").hidden, true);
+  // a Save that was answered: an unconfirmed, OLDER copy on the refresh never replaces the revision the answer gave
+  c.$("evbranch").value = "third"; c.$("evbranch").on.input();
+  c.run(`api = async (p, b, ms) => { const r = await api0(p, b, ms); if (!b && r.d && r.d.cfg) { r.d.cfg_unconfirmed = true; r.d.cfg = { on: true, repo: "me/site", branch: "history", identity: "main", rev: 2 }; } return r; }`);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
+  assert.equal(c.run("evD.cfg.rev"), 3); assert.equal(c.run("evD.cfg.branch"), "third");
+  assert.match(c.$("evnote").textContent, /^Saved state unconfirmed - reload \(Try again\)\. Last known: on, me\/site, branch third$/);
+  // a 200 without the saved settings in it is not taken as "saved"
+  c.run("api = api0");
+  await c.$("evretry").onclick();
+  c.$("evbranch").value = "fourth"; c.$("evbranch").on.input();
+  c.run(`api = async (p, b, ms) => { if (b && b.action === "config") return { s: 200, d: {} }; return api0(p, b, ms); }`);
+  await c.$("evsave").onclick();
+  await c.settle();
+  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and nothing is saved so far: the saved settings are unchanged\./, "read back from the confirmed settings: revision 3 still");
+  assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).branch, "third");
 });

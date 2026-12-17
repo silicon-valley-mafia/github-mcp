@@ -446,14 +446,19 @@ export const EV_PERMIT_MS = 30000;
 export const EV_PERMIT_USE_MS = 10000;
 // S9: a week file that is full is set aside for a while, so the weeks that can be written always come first.
 export const EV_FULL_RETRY_MS = 21600000; // the cron tries a full week again after 6 hours
-export const EV_FULL_MAX = 60;
+// One marker per week that still has events queued. The queue holds at most OUTBOX_MAX events, so there can never
+// be more such weeks than that: no full week is ever left without its marker. A marker belongs to the place
+// (repo@branch) the file was full in; for another place it means nothing and is dropped.
+export const EV_FULL_MAX = OUTBOX_MAX;
+// S12: what became of one "Write now" click, by the id the page sent with it (the last EV_OPS_MAX are kept)
+export const EV_OPS_MAX = 16;
 const WEEK_PATH = /^events\/\d{4}\/W\d{2}\.jsonl$/;
 function evFull(v) {
   const out = {};
   if (!v || typeof v !== "object" || Array.isArray(v)) return out;
   for (const k of Object.keys(v).filter((p) => WEEK_PATH.test(p)).slice(0, EV_FULL_MAX)) {
     const x = v[k];
-    if (x && typeof x === "object" && Number.isFinite(x.at)) out[k] = { at: x.at, until: Number.isFinite(x.until) ? x.until : x.at, n: Number.isSafeInteger(x.n) && x.n > 0 ? x.n : 1 };
+    if (x && typeof x === "object" && Number.isFinite(x.at) && typeof x.dest === "string" && x.dest.length <= 520) out[k] = { at: x.at, until: Number.isFinite(x.until) ? x.until : x.at, n: Number.isSafeInteger(x.n) && x.n > 0 ? x.n : 1, dest: x.dest };
   }
   return out;
 }
@@ -482,10 +487,13 @@ export function evInit(state) {
     last: s.last && typeof s.last === "object" ? s.last : null,
     start: { cron: Number(s.start && s.start.cron) || 0, replay: Number(s.start && s.start.replay) || 0 },
     lost: Array.isArray(s.lost) ? s.lost.filter(isId).slice(-EV_LOST_KEYS) : [],
+    ops: (Array.isArray(s.ops) ? s.ops : []).filter((x) => x && typeof x === "object" && isId(x.op)).slice(-EV_OPS_MAX)
+      .map((x) => ({ op: x.op, job: Number.isSafeInteger(x.job) && x.job > 0 ? x.job : null, kind: x.kind === "joined" ? "joined" : x.kind === "nothing" ? "nothing" : "job", at: Number(x.at) || 0 })),
     cfg: evCfg(s.cfg),
   };
 }
-const evNumbers = (st) => ({ ...(Object.keys(st.full).length ? { full: Object.keys(st.full).sort() } : {}), count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
+const fullHere = (st) => (st.cfg ? Object.keys(st.full).filter((p) => st.full[p].dest === `${st.cfg.repo}@${st.cfg.branch}`).sort() : []);
+const evNumbers = (st) => ({ ...(fullHere(st).length ? { full: fullHere(st) } : {}), count: st.items.length, dropped: st.dropped, oldest: st.items.length ? st.items[0].at : null, newest: st.items.length ? st.items[st.items.length - 1].at : null });
 function evTrim(st) {
   let cut = Math.max(0, st.items.length - OUTBOX_MAX);
   let chars = 0;
@@ -550,6 +558,7 @@ export function evApply(state, op) {
     const c = evCfg(o.cfg);
     if (!c) return keep({ error: "bad cfg", cfg: st.cfg }, false);
     if (st.cfg && c.rev <= st.cfg.rev) return keep({ ok: false, stale: true, cfg: st.cfg }, false);
+    if (!st.cfg || destOf(st.cfg) !== destOf(c)) st.full = {}; // another place: "full" was said about the files there
     st.cfg = c;
     supersede();
     return keep({ ok: true, cfg: st.cfg });
@@ -560,6 +569,7 @@ export function evApply(state, op) {
     if (!c) return keep({ error: "bad cfg", cfg: st.cfg }, false);
     const base = Number.isSafeInteger(o.base) && o.base >= 0 ? o.base : 0;
     if (st.cfg && st.cfg.rev !== base) return keep({ ok: false, conflict: true, cfg: st.cfg }, false);
+    if (!st.cfg || destOf(st.cfg) !== destOf(c)) st.full = {}; // another place: "full" was said about the files there
     st.cfg = { ...c, rev: (st.cfg ? st.cfg.rev : base) + 1 };
     const running = !!alive && !alive.revoked;
     // B5: every permit that is still open is a write to the old place that may still start - whichever job it
@@ -605,14 +615,16 @@ export function evApply(state, op) {
     if (o.rev !== undefined && o.rev !== null && Number(o.rev) !== st.cfg.rev) return keep({ stale: true, rev: st.cfg.rev }, false);
     if (!st.cfg.repo) return keep({ norepo: true }, false);
     if (o.by === "cron" && !st.cfg.on) return keep({ off: true }, false);
-    if (alive) return keep({ busy: true, by: alive.by, at: alive.at, job: alive.job }, false);
+    // S12: the page sends an id with every click (o.click); what the click led to is noted under it (see "info" { for })
+    const noteOp = (kind, job) => { if (!isId(o.click)) return false; st.ops = [...st.ops, { op: o.click, job: job || null, kind, at: now }].slice(-EV_OPS_MAX); return true; };
+    if (alive) return keep({ busy: true, by: alive.by, at: alive.at, job: alive.job }, noteOp("joined", alive.job));
     if (o.by === "cron" && Number(o.gap) > 0 && now - st.start.cron < Number(o.gap) && now >= st.start.cron) return keep({ wait: true }, false);
     let changed = false;
     if (st.claim) { // a job whose lease ran out without a word: it is over, and it is recorded as not finished
       jobDone(st.claim, { ok: false, expired: true, error: "the write did not finish in time; the events it had not confirmed are still waiting" });
       st.claim = null; changed = true;
     }
-    if (!st.items.length) return keep({ empty: true }, changed);
+    if (!st.items.length) return keep({ empty: true }, noteOp("nothing") || changed);
     if (!isId(o.new_id)) return keep({ error: "bad claim id" }, changed);
     const max = Number.isInteger(o.max_weeks) && o.max_weeks > 0 ? o.max_weeks : 4;
     // S9: which weeks this job gets. First the weeks that are not set aside as full, oldest first; only then,
@@ -620,16 +632,19 @@ export function evApply(state, op) {
     // one tried longest ago first. So a full week can never keep a writable one from being written.
     const order = [], seenW = new Set();
     for (const e of st.items) { const w = isoWeek(e.at); if (w && !seenW.has(w.path)) { seenW.add(w.path); order.push(w.path); } }
-    for (const p of Object.keys(st.full)) if (!seenW.has(p)) { delete st.full[p]; changed = true; } // nothing waits for that week any more
+    const here = destOf(st.cfg);
+    for (const p of Object.keys(st.full)) if (!seenW.has(p) || st.full[p].dest !== here) { delete st.full[p]; changed = true; } // nothing waits for that week any more, or it was full somewhere else
     const open = order.filter((p) => !st.full[p]);
     const again = order.filter((p) => st.full[p] && (o.retry_full === true || st.full[p].until <= now || now < st.full[p].at)).sort((a, b) => st.full[a].at - st.full[b].at);
-    const weeks = new Set([...open, ...again].slice(0, max));
-    if (!weeks.size) return keep({ full_only: true, full: Object.keys(st.full).length, total: st.items.length }, changed);
+    const picked = [...open, ...again].slice(0, max); // in THIS order the writer works: what can be written first
+    const weeks = new Set(picked);
+    if (!weeks.size) return keep({ full_only: true, full: Object.keys(st.full).length, total: st.items.length }, noteOp("nothing") || changed);
     const items = st.items.filter((e) => { const w = isoWeek(e.at); return !!w && weeks.has(w.path); });
     st.jobseq += 1;
     st.claim = { id: o.new_id, job: st.jobseq, dest: destOf(st.cfg), rev: st.cfg.rev, by: o.by === "cron" ? "cron" : "page", at: now, until: now + leaseOf(o.lease), ids: items.map((e) => e.id) };
     if (o.by === "cron") st.start.cron = now;
-    return keep({ claim: st.claim.id, job: st.claim.job, items, total: st.items.length, cfg: st.cfg });
+    noteOp("job", st.claim.job);
+    return keep({ claim: st.claim.id, job: st.claim.job, items, order: picked, total: st.items.length, cfg: st.cfg });
   }
 
   // "check" { claim, ids? }: asked right before every write to GitHub
@@ -657,8 +672,7 @@ export function evApply(state, op) {
       mine.until = now + leaseOf(o.lease);
       // S9: weeks the writer found full are set aside (their events stay)
       for (const p of (Array.isArray(o.full) ? o.full : []).filter((x) => typeof x === "string" && WEEK_PATH.test(x)).slice(0, 8)) {
-        if (!st.full[p] && Object.keys(st.full).length >= EV_FULL_MAX) continue;
-        st.full[p] = { at: now, until: now + EV_FULL_RETRY_MS, n: (st.full[p] ? st.full[p].n : 0) + 1 };
+        st.full[p] = { at: now, until: now + EV_FULL_RETRY_MS, n: (st.full[p] ? st.full[p].n : 0) + 1, dest: mine.dest };
       }
       return keep({ ok: true, left: st.items.length });
     }
@@ -680,6 +694,13 @@ export function evApply(state, op) {
       const j = Number(o.job);
       const rec = st.jobs.find((x) => x.job === j) || null;
       out.job = rec ? { state: "done", result: rec } : st.claim && st.claim.job === j ? { state: alive ? "running" : "expired" } : { state: "unknown" };
+    }
+    if (o.for !== undefined) { // S12: what one click led to. "none" = this queue never saw that id: it started nothing.
+      const e = isId(o.for) ? [...st.ops].reverse().find((x) => x.op === o.for) : null;
+      const rec = e && e.job ? st.jobs.find((x) => x.job === e.job) || null : null;
+      out.click = !e ? { state: "none" } : e.kind === "nothing" ? { state: "nothing" }
+        : rec ? { state: "done", result: rec, ...(e.kind === "joined" ? { joined: true } : {}) }
+          : st.claim && st.claim.job === e.job ? { state: alive ? "running" : "expired" } : { state: "unknown" };
     }
     return keep(out, false);
   }

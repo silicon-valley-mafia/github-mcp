@@ -285,7 +285,7 @@ export async function eventsFlush(env, opts = {}) {
   try {
     // The job is made for the settings the QUEUE holds (they come back with the claim); a caller's own copy of
     // the settings is never used and never handed to the queue here. opts.rev = the revision the owner saw.
-    const ask = { op: "claim", by, max_weeks: DRAIN_MAX_WEEKS, ...(by === "page" ? { retry_full: true } : {}), ...(Number.isSafeInteger(opts.rev) ? { rev: opts.rev } : {}), ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
+    const ask = { op: "claim", by, max_weeks: DRAIN_MAX_WEEKS, ...(by === "page" ? { retry_full: true } : {}), ...(isId(opts.op) ? { click: opts.op } : {}), ...(Number.isSafeInteger(opts.rev) ? { rev: opts.rev } : {}), ...(by === "cron" ? { gap: FLUSH_GAP_MS } : {}) };
     let c = await evCall(env, ask, t);
     if (c && c.nocfg) { // the queue has never been told any settings (first run): it takes them from KV, once
       const first = await loadEventsCfg(env, t);
@@ -335,9 +335,13 @@ export async function eventsFlush(env, opts = {}) {
     const id = cfg.identity === "main" ? await resolveIdentity(env, "main", cfg.repo, deps, { permission: "write" }) : { error: MAIN_ONLY, policy: true };
     if (id.error) { const e = identityError(id); out.errors.push({ path: null, status: e.status, error: e.error }); out.stopped = true; out.identity = e; }
     else {
-      const weeks = new Map(); // oldest week first (the queue is in time order of logging; group by the event's own week)
+      const weeks = new Map(); // group by the event's own week
       for (const e of c.items) { const w = isoWeek(e.at); if (!w) continue; if (!weeks.has(w.path)) weeks.set(w.path, []); weeks.get(w.path).push(e); }
-      for (const path of [...weeks.keys()].sort()) {
+      // S9: in the order the QUEUE chose (weeks that can be written first, full ones after them). It is not sorted
+      // again here, so when the calls run out it is a full week's retry that waits, never a writable week.
+      const order = (Array.isArray(c.order) ? c.order : []).filter((p) => weeks.has(p));
+      for (const p of weeks.keys()) if (!order.includes(p)) order.push(p);
+      for (const path of order) {
         if (deps.calls >= soft || deps.now() - started > DRAIN_MAX_MS) { out.more = true; break; }
         const items = weeks.get(path);
         const jg = jobGuard(items.map((e) => e.id));
@@ -429,6 +433,20 @@ export async function eventsTick(env, opts = {}) {
 export async function eventsGet(env, url, opts = {}) {
   const deps = depsFor(opts, DRAIN_MAX_CALLS);
   const sp = new URL(url).searchParams;
+  if (sp.has("op")) { // S12: what did THIS "Write now" click lead to? Answered by the queue alone (no KV, no GitHub).
+    const op = sp.get("op") || "";
+    if (!isId(op)) return { status: 400, body: { error: "op must be the id that was sent with the write" } };
+    const info = await evCall(env, { op: "info", for: op }).catch(() => null);
+    if (!info || !info.click) return { status: 503, body: { error: "The queue could not be asked just now, so what became of that write is not known.", unavailable: true } };
+    const k = info.click;
+    //   none     the queue never saw this id: the click started no write
+    //   nothing  nothing was waiting: nothing was written
+    //   running  the write it started (or joined) has not finished
+    //   done     finished: `result` (of the job it started or joined)
+    //   unknown  it started or joined a write, but that job's result is no longer kept / the job never reported
+    const state = k.state === "none" || k.state === "nothing" || k.state === "running" || k.state === "done" ? k.state : "unknown";
+    return { status: 200, body: { op, state, ...(k.joined ? { joined: true } : {}), ...(state === "done" ? { result: lastResult(k.result) } : {}) } };
+  }
   const cfg = await loadEventsCfg(env);
   if (cfg.unavailable) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
   if (sp.has("path")) {
@@ -491,7 +509,10 @@ export async function eventsPost(env, b, opts = {}) {
   }
   if (body.action === "flush") {
     if (opts.s) await offer(env, opts.s, { tries: [0] });
-    const r = await eventsFlush(env, { ...opts, by: "page", ...(has(body, "rev") ? { rev: body.rev } : {}) });
+    // op (optional): an id the page makes for this click. What the click led to is kept under it in the queue
+    // (no KV write), so the page can ask afterwards when the answer to this request got lost (GET ?op=).
+    if (has(body, "op") && !isId(body.op)) return { status: 400, body: { error: "op must be an id made by the page (6 to 64 letters, digits, - or _)" } };
+    const r = await eventsFlush(env, { ...opts, by: "page", ...(has(body, "rev") ? { rev: body.rev } : {}), ...(has(body, "op") ? { op: body.op } : {}) });
     if (r.error) return { status: r.status || 502, body: { error: clean(r.error), ...(Number.isSafeInteger(r.rev) ? { rev: r.rev } : {}) } };
     const answer = { wrote: r.wrote, left: r.left, more: !!r.more, ...(r.blocked && r.blocked.length ? { blocked: r.blocked } : {}), ...(Number.isFinite(r.job) ? { job: r.job } : {}), ...(r.joined ? { joined: true } : {}), ...(r.running ? { running: true } : {}) };
     if (!r.ok) return { status: r.identity && r.identity.status === 403 ? 403 : 502, body: { error: (r.errors[0] && r.errors[0].error) || "event files: the write did not finish", ...answer, errors: r.errors, stopped: r.stopped, ...(r.superseded ? { superseded: true } : {}) } };

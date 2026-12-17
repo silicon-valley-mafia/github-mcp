@@ -684,10 +684,16 @@ The card **Keep the events for good** sits under the event list on the Overview 
   bytes) is worked out; over the limit nothing is sent. Reading stops at the limit too (the announced size is
   looked at first, then the body is read in pieces and given up as soon as it is too long). That week's events stay
   waiting and no file is ever deleted or shortened. A full week is set aside in the queue (`outbox.full` in GET,
-  `blocked` in the answer of the write that found it): every write takes the weeks that can be written first, so a
-  full week never holds up another one. The cron tries a full week again after 6 hours; "Write now" tries the full
-  ones every time, after the others, the one tried longest ago first. To free a full week you can move its file
-  away in the repository; the next write then starts a new file for it.
+  `blocked` in the answer of the write that found it). Every week that still has events waiting can be set aside
+  (there is no smaller limit than the queue's own 500 events), and the mark belongs to the repository and branch
+  the file was full in: choose another place and the week is an ordinary week again. Every write works in the
+  order the queue gives: the weeks that can be written first, full ones only after them - so a full week never
+  holds up another one, also when a cron run has only a few calls left. The cron tries a full week again after 6
+  hours; "Write now" tries the full ones every time, after the others, the one tried longest ago first. To free a
+  full week you can move its file away in the repository; the next write then starts a new file for it.
+  Not measured yet: whether reading, merging and measuring a file close to 2,000,000 bytes fits the Free plan's
+  10 ms of CPU time per run on Cloudflare itself (a local Node check of that work alone took about 20 ms). If it
+  does not, such a write fails, the events stay queued, and the limit has to come down.
 - **Changing the settings while a write runs.** The queue notes a permit each time it clears one file for writing.
   A permit is kept apart from the job: it stays open until its writer reports back, or 30 seconds passed (a writer
   does not use a go-ahead that took more than 10 seconds to arrive), also when the job's time ran out or another
@@ -701,10 +707,18 @@ The card **Keep the events for good** sits under the event list on the Overview 
   in a pop-up that names the saved repository, branch, how many events wait (or "not known") and that what is
   written is kept forever; Cancel sends nothing. No password is asked. The status line also says when the number
   waiting is not known, when a write is running, when the settings are unconfirmed, how many week files are full
-  and how many receipts were lost. If the answer to Save or "Write now" does not arrive (network), the card says
-  "outcome unknown", reads back what is saved / whether a write ran and then says which it was; if that cannot be
-  read either, both buttons stay off until "Try again" works. A note about a write that may still start is shown
-  before the card refreshes.
+  and how many receipts were lost. A note about a write that may still start is shown before the card refreshes.
+- **When an answer does not arrive** (network, or a reply that cannot be read): nothing is sent again by itself.
+  *Write now:* every click carries an id of its own (`op`); the queue keeps what that click led to (the last 16
+  clicks, no KV write) and the card asks for exactly that (`GET /admin/api/events?op=<id>`): "this write is on
+  record: it wrote ... / failed (...)", "nothing was waiting", "still running", or "the server has no record of
+  this click: it did not start a write". If the server cannot say, the card shows **"Outcome unknown - check the
+  week list below before you write again"**, keeps both buttons off and offers "Try again" (which asks again; it
+  does not write). The card never concludes anything from the last write shown on the page - that may be someone
+  else's. *Save:* the card reads the settings back; a revision that moved to what you sent = saved, the same
+  revision = not saved. If the settings can only be shown from the stored copy (not confirmed), it says "the
+  saved state is unconfirmed - reload" instead, and the line under the fields says "Saved state unconfirmed"
+  rather than "Saved".
 - **Known limits of this version** (planned for the full-version PR): receipts are not kept when the page is
   switched off or its timer runs out (they need a place of their own, apart from the page's key, with a
   generation and an acknowledged retirement); repositories that use SHA-256 object ids are
@@ -811,7 +825,7 @@ GitHub instead:
 | `GET/POST /admin/api/runner-settings` | list · `{values:{NAME:"value"}}` |
 | `GET/POST /admin/api/repos` | the server's own repositories (`settings`, `choices`, `audit_in_use`, `audit_secret`) · `{name, value, drop_secret?}` — see [Repos](#repos) |
 | `POST /admin/api/timer` | `{minutes: N}` · `{minutes: null}` (no timer) |
-| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `{action:"config", on, repo, branch?, identity?, rev?}` · `{action:"flush", rev?}` — see [Weekly event files](#weekly-event-files) |
+| `GET/POST /admin/api/events` | weekly event files: settings, outbox, week list (`?path=events/YYYY/Www.jsonl` reads one week, `&before=` pages) · `?op=<id>` what one "Write now" click led to · `{action:"config", on, repo, branch?, identity?, rev?}` · `{action:"flush", rev?, op?}` — see [Weekly event files](#weekly-event-files) |
 | `POST /admin/api/mode` | `{mode, passcode?, password?}` |
 
 Required fields (2026-12-16): `value` for `listed` and `repos`, `minutes` for `timer`, `profile` for a `connection`
