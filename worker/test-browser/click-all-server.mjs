@@ -74,7 +74,10 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   };
   globalThis.fetch = async (url, init) => {
     const u = String(url instanceof Request ? url.url : url);
-    if (u.startsWith("http://localhost")) return realFetch(url, init);
+    // Only this server's own exact origin is reached for real (parsed origin, not a string prefix), and a redirect is
+    // not followed (it could point anywhere). Everything else is answered by the stub and recorded.
+    let own = false; try { own = new URL(u).origin === base; } catch { own = false; }
+    if (own) return realFetch(url, { ...(init || {}), redirect: "manual" });
     const r = await stub(u, init || (url instanceof Request ? { method: url.method, headers: url.headers } : undefined));
     outbound.push(`${(init && init.method) || "GET"} ${u.slice(0, 160)} -> ${r.status}`);
     return r;
