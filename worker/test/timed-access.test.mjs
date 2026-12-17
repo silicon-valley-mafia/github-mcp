@@ -2103,7 +2103,10 @@ function wiringProblems(inputs, entry = "src/worker-entry.js") {
   }
   const idx = inputs["src/index.js"];
   if (!idx) bad.push("index.js missing from the bundle");
-  else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)))) bad.push("index.js imports a timed module");
+  // 3d: the ONE sanctioned timed import of index.js is timed-mirror.js (post-commit mirror, off by default)
+  else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)) && base(e.path) !== "timed-mirror.js")) bad.push("index.js imports a timed module");
+  // ... and timed-mirror.js imports nothing, so it cannot reach the model, the classic translation or the object
+  for (const f of find("timed-mirror.js")) if ((inputs[f].imports || []).length) bad.push("timed-mirror.js imports " + JSON.stringify(inputs[f].imports.map((e) => e.path)));
   return bad;
 }
 
@@ -2117,13 +2120,16 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   assert.deepEqual(wiringProblems(inputs), []);
   // the Worker module itself (what the Node tests and admin-browser bundle) contains no timed module at all
   const idxNames = Object.keys(await bundleInputs("src/index.js")).map(base);
-  assert.equal(idxNames.some((n) => /^timed-/.test(n)), false, idxNames.filter((n) => /^timed-/.test(n)).join(","));
+  // (3d: except timed-mirror.js, the sanctioned post-commit mirror that imports nothing)
+  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js");
+  assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
   // no source touches the binding (no call site yet); only the chain files name a timed module
   const srcDir = nodePath.join(WORKER_DIR, "src");
   const codeOnly = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).join("\n");
   for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
     const t = codeOnly(fs.readFileSync(nodePath.join(srcDir, f), "utf8"));
-    assert.doesNotMatch(t, /TIMED_SHADOW/, f);
+    // 3d: the binding is named only by timed-mirror.js (the one call site); settings TIMED_SHADOW_* are not the binding
+    if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
   }
   // negative controls: the same check SEES an extra route to the model or to the classic translation
@@ -2163,6 +2169,11 @@ test("3b-2 wiringProblems (pure): accepts only the one allowed chain", () => {
     indexImportsEntry: (x) => x["src/index.js"].imports.push(st("src/timed-shadow-entry.js")),
     noDo: (x) => { delete x["src/timed-shadow-do.js"]; x["src/timed-shadow-entry.js"].imports.pop(); },
     indexMissing: (x) => { delete x["src/index.js"]; x["src/worker-entry.js"].imports.shift(); },
+    mirrorImports: (x) => { x["src/index.js"].imports.push(st("src/timed-mirror.js")); x["src/timed-mirror.js"] = { imports: [st("src/profiles.js")] }; },
+    indexImportsOtherTimed: (x) => { x["src/index.js"].imports.push(st("src/timed-mirror.js"), st("src/timed-other.js")); x["src/timed-mirror.js"] = { imports: [] }; x["src/timed-other.js"] = { imports: [] }; },
   };
+  // 3d: index.js importing the import-free timed-mirror.js is the sanctioned shape
+  const withMirror = clone(); withMirror["src/index.js"].imports.push(st("src/timed-mirror.js")); withMirror["src/timed-mirror.js"] = { imports: [] };
+  assert.deepEqual(wiringProblems(withMirror), []);
   for (const [n, f] of Object.entries(m)) { const x = clone(); f(x); assert.notDeepEqual(wiringProblems(x), [], n); }
 });
