@@ -139,13 +139,25 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
       determined = signedIn instanceof Set;
       gone = determined ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
     }
-    if (remembered) { // remember: shown as a sign-in now, or (when the OAuth store was read anyway) alive there; forget rows that are gone
-      const keep = new Set(remembered.filter((x) => rowOf(x) && !keys.has(x)));
+    // Round 3 item 3: provenance is forgotten only on POSITIVE evidence that nothing is outstanding. One profile
+    // snapshot without the row proves nothing (KV may serve an older document): an id is kept while it has a row, OR
+    // an outstanding shadow grant (listed), OR is live in the OAuth store - and also while the listing or the OAuth
+    // store could not be read. Forgotten only when none of them holds.
+    let tracked = new Set(); // the ids whose provenance IS recorded when this run seeds
+    if (remembered) {
+      const listed = new Set(ids);
+      if (listedOk && remembered.some((x) => !keys.has(x) && !rowOf(x) && !listed.has(x))) await askOAuth();
+      const known3 = signedIn instanceof Set;
+      const keep = new Set(remembered.filter((x) => !keys.has(x) && (rowOf(x) || !listedOk || listed.has(x) || !known3 || signedIn.has(x))));
       for (const x of seenNow) if (rowOf(x) && !keys.has(x)) keep.add(x);
-      if (signedIn instanceof Set) for (const x of signedIn) if (rowOf(x) && !keys.has(x)) keep.add(x);
+      if (known3) for (const x of signedIn) if (rowOf(x) && !keys.has(x)) keep.add(x);
       const nextIds = [...keep].sort();
-      if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); } catch { /* best effort: tried again next run */ } }
+      tracked = new Set(remembered);
+      if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); tracked = keep; } catch { /* not recorded: tried again next run */ } }
     }
+    // A sign-in whose provenance is not recorded (first write refused, or the list could not be read) is NOT seeded in
+    // this run: without the record a later rename + revoke would go unnoticed. Classic's document is not touched.
+    const untracked = (x) => !keys.has(x) && (seenNow.has(x) || (oauth instanceof Set && oauth.has(x))) && !tracked.has(x);
     // Review item 5: classic's gate (data.paused, read with the permissions) against the shadow gate from the
     // listing. Different, or the shadow marked a gap (a missed Stop / Resume) -> ONE gate snapshot observation; the
     // object orders it against newer Stop / Resume observations and never revives an ended grant.
@@ -157,7 +169,11 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     const docAt = data && typeof data === "object" && ISO(data.updated_at) && Date.parse(data.updated_at) <= now ? data.updated_at : null;
     if (g && docAt && (!p || (pausedAt && Date.parse(pausedAt) <= Date.parse(docAt)))) { // a `paused` that cannot be read = unknown: nothing sent
       const want = pausedAt !== null;
-      if (g.state === "gap" || g.stop_active !== want || (want && g.stop_at !== pausedAt)) {
+      // Round 3 item 5a: also when both AGREE but the document is newer than the newest gate version the shadow holds:
+      // the object then only records that version (no epoch change, no grant ended), so an OLDER contrary document
+      // delivered later is refused.
+      const newer = !(typeof g.seen === "string" && ISO(g.seen) && Date.parse(g.seen) >= Date.parse(docAt));
+      if (g.state === "gap" || g.stop_active !== want || (want && g.stop_at !== pausedAt) || newer) {
         const o = { kind: "gate", paused: want, stop_at: pausedAt, source_at: docAt, observed_at: at };
         let r = null;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { r = null; }
@@ -192,7 +208,7 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     }
     // an ended sign-in whose row classic has not removed yet is not re-read in the run that ends it
     const ended = new Set(gone);
-    const all = [...known].filter((x) => CONN.test(x) && !ended.has(x)).sort();
+    const all = [...known].filter((x) => CONN.test(x) && !ended.has(x) && !untracked(x)).sort();
     if (all.length) {
       const run = Math.floor(now / 300000), start = (run * batch) % all.length;
       const pick = [...new Set(Array.from({ length: Math.min(batch, all.length) }, (_, i) => all[(start + i) % all.length]))];

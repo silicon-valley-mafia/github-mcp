@@ -1774,11 +1774,18 @@ for (const [name, make] of BACKENDS) {
       assert.equal(endedAll(storage, [g.receipt.grant_id]), true);
       assert.equal(d.read(ID).available, true);
       assert.equal(startNow(d, storage, "g-after").receipt.ok, true, "a new grant can be issued again");
-      // in step now: the next run sends no gate observation
+      // in step now: the next run reads the SAME document version and sends no gate observation
+      const sameDoc = ISOAT(clock.t);
       clock.t += 5 * MIN; log.length = 0;
-      const r2 = await tick(env, d, clock, classicData(null));
+      const r2 = await tick(env, d, clock, { ...classicData(null), updated_at: sameDoc });
       assert.equal(own(r2, "gate"), false);
       assert.equal(log.filter((c) => c.type === "mirror").length, 0);
+      // round 3 item 5a: a NEWER document that agrees is only noted - no epoch change, the grant stays
+      const epochB = gateOf(storage).stop_epoch;
+      clock.t += 5 * MIN;
+      const r3 = await tick(env, d, clock, classicData(null));
+      assert.equal(r3.gate, "noted", JSON.stringify(r3));
+      assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).seen, activeOn(storage, ID).length], [false, epochB, ISOAT(clock.t), 1]);
     }
     { // (c) the STOP was missed and only its Resume arrives: gap (unsynchronized); classic is open -> the reconcile
       //     applies the missed Stop and the Resume together: the grant from before the Stop ends, none comes back
@@ -2007,7 +2014,7 @@ for (const [name, make] of BACKENDS) {
     const before = () => dump(storage);
     const r = await run(new Set());
     assert.notEqual(B, null, "the interleaving happened");
-    const sent = log.filter((c) => c.type === "mirror");
+    const sent = log.filter((c) => c.type === "mirror" && c.observation.kind === "delete");
     assert.equal(sent.length, 1, "the pending delete was delivered");
     const keyB = d.command({ type: "active_connections" }).grants[ID];
     assert.equal(sent[0].observation.grant, keyA, "it names grant A");
@@ -2028,13 +2035,13 @@ for (const [name, make] of BACKENDS) {
     clock.t = T0 + 15 * MIN; log.length = 0;
     const r2 = await run(new Set([ID]));
     assert.equal(r2.deleted, 0); assert.equal(own(r2, "stale_grant"), false);
-    assert.equal(log.filter((c) => c.type === "mirror").length, 0);
+    assert.equal(log.filter((c) => c.type === "mirror" && c.observation.kind === "delete").length, 0);
     assert.equal(activeOn(storage, ID).length, 1);
     // and when B's connection really is gone later, the delete names B and ends B
     clock.t = T0 + 20 * MIN;
     const r3 = await run(new Set());
     assert.equal(r3.deleted, 1, JSON.stringify(r3));
-    assert.equal(log.filter((c) => c.type === "mirror")[0].observation.grant, keyB);
+    assert.equal(log.filter((c) => c.type === "mirror" && c.observation.kind === "delete")[0].observation.grant, keyB);
     assert.equal(grantsOf(storage).find((g) => g.grant_id === B.receipt.grant_id).state, "ended");
     assert.equal(rowOf(storage, ID).deleted, true);
   });
@@ -2297,5 +2304,58 @@ for (const [name, make] of BACKENDS) {
     clock.t += 8 * DAY;
     const late = d.command(reset);
     assert.deepEqual([late.ok, late.receipt.code], [false, "request_expired"], JSON.stringify(late));
+  });
+}
+
+// ---------- round 3 (gaOA01 2026-12-17, second re-review) item 5a ----------
+// A newer document that AGREES with the shadow gate must still move the gate version, so that an older contrary
+// document arriving later is refused. End to end: hooks + reconcile against the real object.
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] round 3 item 5a: open@10 (hook), missed pause@15 / reopen@20, reconcile reads open@21 (agreeing) -> grant@22 -> the paused document of @15 arrives @26 -> refused, the grant stays`, async () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+    enable(d);
+    const b = clock.t, at = (min) => ISOAT(b + min * MIN);
+    const { env, log } = reconEnv(d);
+    const doc = (updated_at, pausedAt) => ({ version: 1, connections: { [ID]: { tier: "read-only" } }, updated_at, ...(pausedAt ? { paused: { at: pausedAt, ids: [ID] } } : {}) });
+    const tick = (data) => reconcileTick(env, { data, known: new Set([ID]), oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    // the last hooks the shadow saw: Stop @5, Resume @10 -> open at 10
+    clock.t = b + 5 * MIN;
+    assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: at(5) }, at(5)))).mirror, "applied");
+    clock.t = b + 10 * MIN;
+    assert.equal(d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(5) }, at(10)))).mirror, "applied");
+    assert.equal(syncOf(storage, STOP_MARK).seen, at(10));
+    const epoch = gateOf(storage).stop_epoch;
+    // classic paused @15 and reopened @20: both hooks are lost. @21 the reconcile reads the open document of @20.
+    clock.t = b + 21 * MIN;
+    const r1 = await tick(doc(at(20), null));
+    assert.equal(r1.gate, "noted", JSON.stringify(r1));
+    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state, syncOf(storage, STOP_MARK).seen], [false, epoch, "resumed", at(20)], "only the version moved");
+    // @22 a grant starts on the open gate
+    clock.t = b + 22 * MIN;
+    const row = rowOf(storage, ID);
+    const g = d.command({ type: "start", request_id: "g22", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: epoch, duration_minutes: 60, patch: { tier: "read-write" } });
+    assert.equal(g.receipt.ok, true, JSON.stringify(g));
+    // @26 KV serves the paused document of @15
+    clock.t = b + 26 * MIN;
+    const before = JSON.stringify([gateOf(storage), syncOf(storage, STOP_MARK), grantsOf(storage)]);
+    const r2 = await tick(doc(at(15), at(15)));
+    assert.equal(r2.gate, "stale", JSON.stringify(r2));
+    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch], [false, epoch], "the gate stays open (was: closed)");
+    assert.equal(activeOn(storage, ID).length, 1, "the grant of @22 stays (was: ended)");
+    assert.equal(grantsOf(storage).find((x) => x.grant_id === g.receipt.grant_id).state, "active");
+    assert.equal(JSON.stringify([gateOf(storage), syncOf(storage, STOP_MARK), grantsOf(storage)]), before, "gate, gate version and grants untouched by the refused document");
+    // the same agreeing version again: nothing is sent
+    log.length = 0;
+    clock.t = b + 31 * MIN;
+    const r3 = await tick(doc(at(20), null));
+    assert.equal(own(r3, "gate"), false);
+    assert.equal(log.filter((c) => c.type === "mirror").length, 0);
+    // a real, NEWER pause is still applied
+    clock.t = b + 36 * MIN;
+    const r4 = await tick(doc(at(35), at(35)));
+    assert.equal(r4.gate, "applied", JSON.stringify(r4));
+    assert.equal(gateOf(storage).stop_active, true);
   });
 }

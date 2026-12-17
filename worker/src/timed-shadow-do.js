@@ -397,7 +397,7 @@ export class TimedShadowCore {
         if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {}, gate: null };
         // review item 5: the shadow gate, so the reconcile can compare it with classic's `paused`
         const gm = this.#syncMark(STOP_MARK);
-        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null };
+        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null, seen: gm ? (own(gm, "seen") ? gm.seen : gm.stop_at) : null }; // seen = the newest gate version held (round 3 item 5a)
         const by = new Map();
         for (const gid of L.raw.active_ids) {
           const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
@@ -715,10 +715,14 @@ export class TimedShadowCore {
           } else if (Date.parse(o.source_at) < seenMs) outcome = "stale";
           else if (o.paused) {
             if (!raw.stop_active) action = stopAct(a.request_id);
-            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) outcome = "in_sync";
+            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) { if (Date.parse(o.source_at) > seenMs) { outcome = "noted"; mark(sm.stop_at, "stopped", o.source_at); } else outcome = "in_sync"; }
             else { outcome = "adopted"; mark(o.stop_at, "stopped", o.source_at); }
           } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
           else if (sm && sm.state === "gap") recover = true;
+          // Round 3 item 5a: classic and the shadow AGREE, and the document is newer than the newest gate version held:
+          // only that version is recorded ("noted": the epoch does not move, no grant is ended, the reducer is not
+          // asked). An older contrary document arriving later is then "stale".
+          else if (Date.parse(o.source_at) > seenMs) { outcome = "noted"; mark(sm ? sm.stop_at : o.source_at, "resumed", o.source_at); }
           else outcome = "in_sync";
         } else {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;

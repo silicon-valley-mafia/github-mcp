@@ -162,3 +162,94 @@ test("re-review item 3: a renamed, revoked sign-in is not ended while classic's 
   assert.equal(JSON.stringify([...env.STATE.m]), before);
   assert.equal(s.log.length, 0);
 });
+
+// ---------- round 3 (gaOA01 2026-12-17, second re-review) item 3 ----------
+const seeded = (s) => s.log.filter((c) => c.type === "seed").flatMap((c) => c.rows.map((r) => r.id));
+
+test("round 3 item 3: ONE stale profile read (the snapshot from before the sign-ins) while the OAuth store lists them -> provenance kept -> rename + real /oauth/revoke -> ended in the next run", async () => {
+  const { env, s, ctx, settle } = setup();
+  const cookie = await login(env, ctx);
+  const plain = "9".repeat(16);
+  assert.equal((await rename(env, ctx, cookie, plain, "Plain")).status, 200);
+  const stale = env.STATE.m.get("profiles"); // classic's document before any sign-in
+  assert.equal(typeof stale, "string");
+  const x1 = await signIn(env, ctx, "First");
+  const x2 = await signIn(env, ctx, "Second");
+  s.live.add(x2.conn); // a shadow grant on the second sign-in only
+  let now = Date.now() + 11 * MIN;
+  const tick = async () => { _resetMemory(); const r = await _timedReconcile(env, now); now += 5 * MIN; return r; };
+  assert.equal((await tick()).deleted, 0);
+  assert.deepEqual(remembered(env), [x1.conn, x2.conn].sort());
+  // one reconcile read gets the OLD document; the OAuth store still lists both sign-ins
+  const get0 = env.STATE.get;
+  let served = 0;
+  env.STATE.get = async (k, t) => { if (k === "profiles" && served === 0) { served += 1; return t === "json" ? JSON.parse(stale) : stale; } return get0(k, t); };
+  const r = await tick();
+  env.STATE.get = get0;
+  assert.equal(served, 1, "the stale document was the one read");
+  assert.equal(r.deleted, 0, JSON.stringify(r));
+  assert.deepEqual(remembered(env), [x1.conn, x2.conn].sort(), "nothing forgotten: one is granted + live, the other live (was: both dropped)");
+  // rename + real revoke of the second sign-in
+  assert.equal((await rename(env, ctx, cookie, x2.conn, "Work laptop")).status, 200);
+  assert.equal((await revoke(env, ctx, x2)).status, 200);
+  await settle();
+  const r2 = await tick();
+  assert.equal(r2.deleted, 1, JSON.stringify(r2));
+  assert.deepEqual(dels(s), [x2.conn]);
+  assert.equal(s.live.has(x2.conn), false, "ended in the next run (was: 4 runs, 0 deletes)");
+  assert.equal(remembered(env).includes(x1.conn), true, "the other sign-in is still remembered");
+});
+
+test("round 3 item 3: forgotten only when the row is gone AND no shadow grant is outstanding AND the OAuth store does not list it; an unreadable OAuth store forgets nothing", async () => {
+  const { env, s, ctx, settle } = setup();
+  const cookie = await login(env, ctx);
+  const x = await signIn(env, ctx);
+  let now = Date.now() + 11 * MIN;
+  const tick = async () => { _resetMemory(); const r = await _timedReconcile(env, now); now += 5 * MIN; return r; };
+  await tick();
+  assert.deepEqual(remembered(env), [x.conn]);
+  assert.equal((await revoke(env, ctx, x)).status, 200);
+  await settle();
+  const p = P(env); delete p.connections[x.conn]; if (p.oauth) delete p.oauth[x.conn]; env.STATE.m.set("profiles", JSON.stringify(p));
+  // row gone, not live, no grant - but the OAuth store cannot be listed: kept
+  const list0 = env.STATE.list;
+  env.STATE.list = async () => { throw new Error("kv down"); };
+  await tick();
+  env.STATE.list = list0;
+  assert.deepEqual(remembered(env), [x.conn], "unknown is not evidence");
+  // readable again: all three say gone -> forgotten
+  await tick();
+  assert.deepEqual(remembered(env), []);
+  void cookie;
+});
+
+test("round 3 item 3: the FIRST provenance write of a new sign-in is refused -> that sign-in is not seeded in this run (others are); recorded and seeded in the next", async () => {
+  const { env, s, ctx } = setup();
+  const cookie = await login(env, ctx);
+  const plain = "9".repeat(16);
+  assert.equal((await rename(env, ctx, cookie, plain, "Plain")).status, 200);
+  const x = await signIn(env, ctx);
+  let now = Date.now() + 11 * MIN;
+  const tick = async () => { _resetMemory(); const r = await _timedReconcile(env, now); now += 5 * MIN; return r; };
+  const put0 = env.STATE.put;
+  let refused = 0;
+  env.STATE.put = async (k, v) => { if (k === RECON_OAUTH_KEY) { refused += 1; throw new Error("kv write refused"); } return put0(k, v); };
+  await tick();
+  env.STATE.put = put0;
+  assert.equal(refused, 1, "the first addition was refused");
+  assert.deepEqual(remembered(env), []);
+  assert.equal(seeded(s).includes(x.conn), false, "not seeded: its provenance is not recorded (was: seeded)");
+  assert.equal(seeded(s).includes(plain), true, "an ordinary profile is seeded as before");
+  s.log.length = 0;
+  await tick();
+  assert.deepEqual(remembered(env), [x.conn]);
+  assert.equal(seeded(s).includes(x.conn), true, "recorded -> seeded");
+  // the list cannot be READ: a sign-in is not seeded in that run either
+  const get0 = env.STATE.get;
+  env.STATE.get = async (k, t) => { if (k === RECON_OAUTH_KEY) throw new Error("kv read refused"); return get0(k, t); };
+  s.log.length = 0;
+  await tick();
+  env.STATE.get = get0;
+  assert.equal(seeded(s).includes(x.conn), false);
+  assert.equal(seeded(s).includes(plain), true);
+});
