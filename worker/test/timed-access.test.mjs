@@ -2123,7 +2123,8 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   // (3d: except timed-mirror.js, the sanctioned post-commit mirror that imports nothing)
   const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js");
   assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
-  // no source touches the binding (no call site yet); only the chain files name a timed module
+  // only timed-mirror.js (the one 3d call site, imports nothing) names the binding; only the chain files name the model /
+  // classic translation / object modules
   const srcDir = nodePath.join(WORKER_DIR, "src");
   const codeOnly = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).join("\n");
   for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
