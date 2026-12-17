@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH } from "../src/timed-shadow-do.js";
+import { TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH, parseGrantId } from "../src/timed-shadow-do.js";
 import { emptyState, rowFrom, applyTimed } from "../src/timed-access.js";
 import { normalizeProfile } from "../src/profiles.js";
 
@@ -27,15 +27,13 @@ function shimStorage() {
   }
   H.set(SQL.createGrants, () => { if (!tables.has("grants")) tables.set("grants", new Map()); return []; });
   H.set(SQL.createReceipts, () => { if (!tables.has("receipts")) tables.set("receipts", new Map()); return []; });
-  H.set(SQL.indexActive, () => []); H.set(SQL.indexConn, () => []); H.set(SQL.indexReceipts, () => []);
+  H.set(SQL.indexActive, () => []); H.set(SQL.indexConn, () => []); H.set(SQL.indexReceipts, () => []); H.set(SQL.indexReceiptGrant, () => []);
   H.set(SQL.byId("receipts"), (id) => (tbl("receipts").has(id) ? [{ id, body: tbl("receipts").get(id).body }] : []));
   H.set(SQL.anyRow("receipts"), () => [...tbl("receipts").keys()].slice(0, 1).map((id) => ({ id })));
-  H.set(SQL.upsertReceipt, (id, at_ms, tombstone, grant_id, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms)) throw new Error("NOT NULL"); tbl("receipts").set(id, { id, at_ms, tombstone, grant_id, body }); return []; });
-  H.set(SQL.expiredReceipts, (h, lim) => {
-    const activeIds = new Set([...tbl("grants").values()].filter((g) => g.state === "active").map((g) => g.id));
-    return [...tbl("receipts").values()].filter((r) => r.tombstone === 0 && r.at_ms < h && (r.grant_id == null || !activeIds.has(r.grant_id)))
-      .sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body }));
-  });
+  H.set(SQL.upsertReceipt, (id, at_ms, tombstone, prot, grant_id, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms) || !Number.isInteger(prot)) throw new Error("NOT NULL"); tbl("receipts").set(id, { id, at_ms, tombstone, protected: prot, grant_id, body }); return []; });
+  H.set(SQL.expiredReceipts, (h, lim) => [...tbl("receipts").values()].filter((r) => r.protected === 0 && r.tombstone === 0 && r.at_ms < h)
+    .sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, protected: r.protected, grant_id: r.grant_id ?? null, body: r.body })));
+  H.set(SQL.protectFor, (p, gid) => { for (const r of tbl("receipts").values()) if (r.grant_id === gid && r.tombstone === 0) r.protected = p; return []; });
   H.set(SQL.anyRow("grants"), () => [...tbl("grants").keys()].slice(0, 1).map((id) => ({ id })));
   H.set(SQL.gate, () => out([...tbl("epochs").values()]));
   const g4 = (r) => ({ id: r.id, connection_id: r.connection_id, state: r.state, body: r.body });
@@ -105,7 +103,10 @@ function writeState(storage, state) {
   const { rows, grants, receipts, ...gate } = state;
   for (const [id, r] of Object.entries(rows)) storage.sql.exec(SQL.upsertKV("rows"), id, JSON.stringify(r));
   for (const [id, g] of Object.entries(grants)) storage.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, null, JSON.stringify(g));
-  for (const [id, r] of Object.entries(receipts)) storage.sql.exec(SQL.upsertReceipt, id, Date.parse(r.at), r.tombstone ? 1 : 0, r.receipt && r.receipt.grant_id ? r.receipt.grant_id : null, JSON.stringify(r));
+  for (const [id, r] of Object.entries(receipts)) {
+    const gid = r.receipt && r.receipt.grant_id ? r.receipt.grant_id : null;
+    storage.sql.exec(SQL.upsertReceipt, id, Date.parse(r.at), r.tombstone ? 1 : 0, gid && grants[gid] && grants[gid].state === "active" ? 1 : 0, gid, JSON.stringify(r));
+  }
   storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
 }
 const world = () => {
@@ -313,7 +314,7 @@ for (const [name, make] of BACKENDS) {
     for (const [what, fill] of [
       ["events only", (s) => s.sql.exec(SQL.insertEvent, "grant-started:x", "{}")],
       ["rows only", (s) => s.sql.exec(SQL.upsertKV("rows"), ID, JSON.stringify(rowFrom(normalizeProfile({}))))],
-      ["receipts only", (s) => s.sql.exec(SQL.upsertReceipt, "r1", T0, 0, null, JSON.stringify({ fp: "0".repeat(32), at: new Date(T0).toISOString(), tombstone: true }))],
+      ["receipts only", (s) => s.sql.exec(SQL.upsertReceipt, "r1", T0, 0, 0, null, JSON.stringify({ fp: "0".repeat(32), at: new Date(T0).toISOString(), tombstone: true }))],
     ]) {
       const storage = make(), clock = { t: T0 };
       const d = mk(storage, clock);
@@ -486,7 +487,7 @@ for (const [name, make] of BACKENDS) {
     assert.equal(d.command(label(0, ID2)).ok, true);
     const body = storage._tables().get("receipts").get("lbl-bb-0");
     // (1) stale index: the age column claims 30 days old, the body says 1 minute
-    storage.sql.exec(SQL.upsertReceipt, "lbl-bb-0", T0 - 30 * DAY, 0, null, body);
+    storage.sql.exec(SQL.upsertReceipt, "lbl-bb-0", T0 - 30 * DAY, 0, 0, null, body);
     clock.t = T0 + MIN;
     const c1 = d.command({ type: "reconcile" });
     assert.equal(c1.compacted, 0, JSON.stringify(c1));
@@ -520,7 +521,7 @@ for (const [name, make] of BACKENDS) {
     for (let i = 1; i <= COMPACT_BATCH + 3; i++) assert.equal(d.command(label(i, ID2)).ok, true); // fresh receipts ...
     for (let i = 1; i <= COMPACT_BATCH + 3; i++) { // ... whose age index wrongly says "30 days old"
       const id = "lbl-bb-" + i;
-      storage.sql.exec(SQL.upsertReceipt, id, T0 - 30 * DAY, 0, null, storage._tables().get("receipts").get(id));
+      storage.sql.exec(SQL.upsertReceipt, id, T0 - 30 * DAY, 0, 0, null, storage._tables().get("receipts").get(id));
     }
     clock.t = T0 + 7 * DAY + 2 * HOUR();
     const runs = [];
@@ -528,6 +529,97 @@ for (const [name, make] of BACKENDS) {
     assert.equal(runs.reduce((a, b) => a + b, 0), 1, "the one real expired receipt is compacted within a few passes: " + runs);
     assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-aa-0")).tombstone, true);
     for (let i = 1; i <= COMPACT_BATCH + 3; i++) assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-bb-" + i)).tombstone, undefined, "fresh " + i + " kept");
+  });
+
+  test(`[${name}] fix 4 b: one canonical grant-id parser - zero-padded / signed / non-decimal ids refused by read, command AND reconcile`, () => {
+    for (const bad of [`tg_${ID}_01_1`, `tg_${ID}_1_01`, `tg_${ID}_+1_1`, `tg_${ID}_1_0x1`, `tg_${ID}_1_1e0`, `tg_${ID}_1_1.0`]) {
+      const storage = make(), clock = { t: T0 };
+      writeState(storage, world());
+      const d = mk(storage, clock);
+      const gid = d.command(start()).receipt.grant_id;
+      assert.equal(gid, `tg_${ID}_1_1`);
+      const gate = JSON.parse(storage._tables().get("epochs").get("gate"));
+      gate.active_ids = gate.active_ids.map((x) => (x === gid ? bad : x)); // the reviewer's repro: padded id in place of _1_1
+      storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
+      clock.t = T0 + MIN;
+      for (const id of [ID, ID2]) assert.equal(d.read(id).detail, "bad_gate_ids", `${bad} read ${id}`);
+      assert.equal(d.command({ type: "end", request_id: "e1", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }).detail, "bad_gate_ids", bad + " command");
+      assert.equal(d.command({ type: "reconcile" }).detail, "bad_gate_ids", bad + " reconcile");
+    }
+    for (const bad of ["tg_" + ID + "_01_1", "tg_" + ID + "_1_01", "tg_" + ID + "_0_1", "tg_" + ID + "_1_0", "tg_" + ID.toUpperCase() + "_1_1", `tg_${ID}_1_1 `]) assert.equal(parseGrantId(bad), null, bad);
+    assert.deepEqual(parseGrantId(`tg_${ID}_12_340`), { connection_id: ID, generation: 12, seq: 340 });
+  });
+
+  test(`[${name}] fix 4 d: cleanup work does not grow with protected receipts (1 vs 501 protected, same rows read)`, () => {
+    const cost = (extends_) => {
+      const storage = make(), clock = { t: T0 };
+      writeState(storage, world());
+      const d = mk(storage, clock);
+      const g = d.command(start({ duration_minutes: 60 * 24 * 30 })); // live for 30 days: all its receipts protected
+      let rev = 1;
+      for (let i = 0; i < extends_; i++) {
+        clock.t = T0 + (i + 1) * 10;
+        const e = d.command({ type: "extend", request_id: "x" + i, id: ID, generation: 1, grant_id: g.receipt.grant_id, grant_rev: rev, base_rev: 1, stop_epoch: 0, add_minutes: 1 });
+        assert.equal(e.receipt.ok, true, JSON.stringify(e.receipt)); rev = e.receipt.grant_rev;
+      }
+      clock.t = T0 + 600000;
+      assert.equal(d.command(label(0, ID2)).ok, true); // the one eligible receipt
+      clock.t = T0 + 8 * DAY;
+      const m = meter(storage);
+      const c = d.command({ type: "reconcile" });
+      m.off();
+      return { compacted: c.compacted, rows: m.rowsRead, protectedCount: [...storage._tables().get("receipts").keys()].length - 1 };
+    };
+    const one = cost(0), many = cost(500);
+    assert.ok(many.protectedCount >= 500, JSON.stringify(many));
+    assert.equal(one.compacted, 1); assert.equal(many.compacted, 1);
+    assert.equal(many.rows, one.rows, "rows read are identical: " + JSON.stringify({ one, many }));
+  });
+
+  test(`[${name}] fix 4 NEW: a stale grant link never hides an expired receipt - the decision re-reads the linked grant from the body`, () => {
+    const storage = make(), clock = { t: T0 };
+    writeState(storage, world());
+    const d = mk(storage, clock);
+    assert.equal(d.command(label(0, ID2)).ok, true); // an edit: its body links no grant
+    const live = d.command(start({ duration_minutes: null })); // an unrelated until-ended grant
+    // the reviewer's repro: the index column names the unrelated live grant
+    const body = storage._tables().get("receipts").get("lbl-bb-0");
+    storage.sql.exec(SQL.upsertReceipt, "lbl-bb-0", T0, 0, 0, live.receipt.grant_id, body);
+    clock.t = T0 + 8 * DAY;
+    const runs = [0, 1, 2].map(() => d.command({ type: "reconcile" }).compacted);
+    assert.equal(runs.reduce((a, b) => a + b, 0), 1, "compacted within 3 passes: " + runs);
+    assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-bb-0")).tombstone, true);
+    assert.equal(JSON.parse(storage._tables().get("receipts").get("r-start")).tombstone, undefined, "the live grant's own receipt stays");
+    // the opposite stale flag: a live grant's own receipt with protected wrongly 0 is re-checked and kept (re-flagged)
+    const s4 = make(), c4 = { t: T0 };
+    writeState(s4, world());
+    const d4 = mk(s4, c4);
+    const g4 = d4.command(start({ duration_minutes: null }));
+    s4.sql.exec(SQL.upsertReceipt, "r-start", T0, 0, 0, g4.receipt.grant_id, s4._tables().get("receipts").get("r-start"));
+    c4.t = T0 + 8 * DAY;
+    assert.equal(d4.command({ type: "reconcile" }).compacted, 0, "live grant's receipt kept despite protected=0");
+    assert.equal(JSON.parse(s4._tables().get("receipts").get("r-start")).tombstone, undefined);
+    assert.equal(d4.read(ID).available, true);
+    // a body that links a grant that does not exist protects nothing
+    const s2 = make(), c2 = { t: T0 };
+    writeState(s2, world());
+    const d2 = mk(s2, c2);
+    d2.command(label(0, ID2));
+    const rec = JSON.parse(s2._tables().get("receipts").get("lbl-bb-0")); rec.receipt.grant_id = `tg_${ID}_1_9`;
+    s2.sql.exec(SQL.upsertReceipt, "lbl-bb-0", T0, 0, 0, `tg_${ID}_1_9`, JSON.stringify(rec));
+    c2.t = T0 + 8 * DAY;
+    assert.equal(d2.command({ type: "reconcile" }).compacted, 1);
+    // ending a grant releases its receipts in the same transaction (protected flag cleared)
+    const s3 = make(), c3 = { t: T0 };
+    writeState(s3, world());
+    const d3 = mk(s3, c3);
+    const g3 = d3.command(start({ duration_minutes: null }));
+    c3.t = T0 + 8 * DAY;
+    assert.equal(d3.command({ type: "reconcile" }).compacted, 0, "protected while live");
+    const e3 = d3.command({ type: "end", request_id: "e3", id: ID, generation: 1, grant_id: g3.receipt.grant_id, grant_rev: 1 });
+    assert.equal(e3.ok, true);
+    assert.equal(e3.compacted, 1, "released in the same transaction that ended the grant");
+    assert.equal(JSON.parse(s3._tables().get("receipts").get("r-start")).tombstone, true);
   });
 
   test(`[${name}] Stop ends the grant in the same transaction; restart keeps the epoch; Resume never reissues`, () => {
@@ -561,6 +653,16 @@ test("shim covers exactly the statements the object declares (unknown SQL throws
   for (const q of seen) assert.ok(ALL_STATEMENTS.includes(q), q);
   const src = fs.readFileSync(new URL("../src/timed-shadow-do.js", import.meta.url), "utf8");
   assert.doesNotMatch(src, /SELECT[^`"]*FROM events/, "the event log is never read");
+});
+
+test("fix 4 d: real SQLite - the cleanup query SEARCHes the (protected, tombstone, at_ms) index; no table scan, no temp sort", { skip: DatabaseSync ? false : "node:sqlite not available in this Node" }, () => {
+  const s = realStorage();
+  new TimedShadow({ storage: s }, {}, { now: () => T0 });
+  const plan = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.expiredReceipts).all(T0, 20).map((r) => r.detail).join(" | ");
+  assert.match(plan, /SEARCH receipts USING INDEX receipts_age \(protected=\? AND tombstone=\? AND at_ms<\?\)/, plan);
+  assert.doesNotMatch(plan, /SCAN receipts|TEMP B-TREE/, plan);
+  const p2 = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.protectFor).all(0, "x").map((r) => r.detail).join(" | ");
+  assert.match(p2, /USING INDEX receipts_grant/, p2);
 });
 
 test("node:sqlite run (when available) - reported, not required", { skip: DatabaseSync ? false : "node:sqlite not available in this Node" }, () => {

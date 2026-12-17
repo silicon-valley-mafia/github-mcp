@@ -2044,196 +2044,51 @@ test("purity: never mutates input; same input -> same output; deep-independent o
   assert.deepEqual([...src.matchAll(/^import .* from "(.*)";$/gm)].map((m) => m[1]), ["./profiles.js", "./full-app.js"]); // both pure parsers
 });
 
-// ---------- import-graph isolation (step 3b-1 fixes, gaOA01 blocker 4) ----------
-// Fail closed. Every edge is resolved RELATIVE TO ITS IMPORTER. Edge kinds: `from "x"` (import / export * / export *
-// as / export {x}), side-effect `import "x"`, dynamic import(<arg>), and new URL(<arg>, import.meta.url).
-// For EVERY `import(` and every `new URL(` that mentions import.meta in a reachable file, the argument is read with a
-// paren/string/comment-aware scanner; comments are dropped; it must be a plain literal (quotes, or a template without
-// ${}), else the occurrence is UNRESOLVED. Any other `import.meta` use is UNRESOLVED too. A local target that does not
-// exist is UNRESOLVED. Unresolved occurrences fail the test unless listed in a reviewed allow-list keyed by file name
-// + the exact source line text.
-function argAt(src, open) { // src[open] === "(" -> text up to the matching ")" (comments removed), or null
-  let depth = 1, out = "", i = open + 1;
-  while (i < src.length) {
-    const c = src[i];
-    if (c === "/" && src[i + 1] === "*") { const e = src.indexOf("*/", i + 2); if (e < 0) return null; i = e + 2; out += " "; continue; }
-    if (c === "/" && src[i + 1] === "/") { const e = src.indexOf("\n", i); i = e < 0 ? src.length : e; continue; }
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < src.length && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
-      out += src.slice(i, j + 1); i = j + 1; continue;
-    }
-    if (c === "(") depth += 1;
-    if (c === ")" && --depth === 0) return out.trim();
-    out += c; i += 1;
+// ---------- not wired: what wrangler actually ships (step 3b-1 fix 4, coordinator decision) ----------
+// The Worker is bundled with esbuild exactly as wrangler does (bundle, esm, platform neutral, cloudflare:* and node:*
+// external) with a metafile; metafile.inputs is the authoritative list of every module the deployed Worker contains.
+// esbuild comes from worker/package.json (devDependency, pinned to wrangler 4.169.1's esbuild 0.28.2) when installed,
+// else from `npx --yes esbuild@0.28.2`. If neither works the test FAILS (no skip).
+import { spawnSync } from "node:child_process";
+const ESBUILD_VERSION = "0.28.2"; // = wrangler@4.169.1 dependencies.esbuild (deploy.yml pins wrangler 4.169.1)
+const WORKER_DIR = fileURLToPath(new URL("../", import.meta.url));
+async function bundleInputs(entry) {
+  const opts = { entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", metafile: true, write: false, external: ["cloudflare:*", "node:*"], logLevel: "silent", absWorkingDir: WORKER_DIR };
+  let esbuild = null;
+  try { esbuild = await import("esbuild"); } catch { esbuild = null; }
+  if (esbuild && esbuild.build) {
+    assert.equal(esbuild.version, ESBUILD_VERSION, "installed esbuild matches wrangler's");
+    const r = await esbuild.build(opts);
+    return Object.keys(r.metafile.inputs);
   }
-  return null;
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "esb-"));
+  const meta = nodePath.join(dir, "meta.json"), out = nodePath.join(dir, "out.mjs");
+  const args = ["--yes", `esbuild@${ESBUILD_VERSION}`, entry, "--bundle", "--format=esm", "--platform=neutral", "--external:cloudflare:*", "--external:node:*", `--metafile=${meta}`, `--outfile=${out}`, "--log-level=error"];
+  const win = process.platform === "win32";
+  const r = spawnSync(win ? "npx.cmd" : "npx", win ? args.map((a) => `"${a}"`) : args, { cwd: WORKER_DIR, encoding: "utf8", shell: win, timeout: 170000 });
+  assert.equal(r.status, 0, "esbuild must run (devDependency or npx): " + String(r.error || r.stderr || "").slice(0, 400));
+  const inputs = Object.keys(JSON.parse(fs.readFileSync(meta, "utf8")).inputs);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return inputs;
 }
-function splitTop(s) { // split by top-level commas (no nesting expected in accepted forms)
-  const parts = []; let depth = 0, cur = "", q = null;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) { cur += c; if (c === "\\") { cur += s[++i] ?? ""; continue; } if (c === q) q = null; continue; }
-    if (c === '"' || c === "'" || c === "`") { q = c; cur += c; continue; }
-    if ("([{".includes(c)) depth += 1;
-    if (")]}".includes(c)) depth -= 1;
-    if (c === "," && depth === 0) { parts.push(cur.trim()); cur = ""; continue; }
-    cur += c;
-  }
-  parts.push(cur.trim());
-  return parts;
-}
-const LIT = /^(["'])([^"'\n\\]*)\1$|^`([^`$\\]*)`$/;
-// Comment stripper: a small JS tokenizer that knows strings, templates (with nested ${...} code), regex literals
-// (by the usual "previous significant token" rule) and both comment forms. Comments become spaces (newlines kept).
-const REGEX_AFTER_WORD = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
-function stripComments(src) {
-  const out = [];
-  let i = 0, last = "", word = "";
-  const sig = (kind, w = "") => { last = kind; word = w; };
-  const regexOk = () => last === "" || (last === "p") || ((last === "w" || last === "W") && REGEX_AFTER_WORD.test(word));
-  const code = (stopAtBrace) => { // returns when a top-level "}" is met (template expression) or at the end
-    let depth = 0;
-    while (i < src.length) {
-      const c = src[i], n = src[i + 1];
-      if (c === "/" && n === "*") { const e = src.indexOf("*/", i + 2); const end = e < 0 ? src.length : e + 2; for (let k = i; k < end; k++) out.push(src[k] === "\n" ? "\n" : " "); i = end; continue; }
-      if (c === "/" && n === "/") { while (i < src.length && src[i] !== "\n") { out.push(" "); i++; } continue; }
-      if (c === '"' || c === "'") { const s = i; i++; while (i < src.length && src[i] !== c && src[i] !== "\n") i += src[i] === "\\" ? 2 : 1; i++; out.push(src.slice(s, i)); sig("v"); continue; }
-      if (c === "`") { template(); sig("v"); continue; }
-      if (c === "/" && regexOk()) {
-        const s = i; i++; let cls = false;
-        while (i < src.length && src[i] !== "\n") { if (src[i] === "\\") { i += 2; continue; } if (src[i] === "[") cls = true; else if (src[i] === "]") cls = false; else if (src[i] === "/" && !cls) break; i++; }
-        i++; while (i < src.length && /[a-z]/i.test(src[i])) i++;
-        out.push(src.slice(s, i)); sig("v"); continue;
-      }
-      if (stopAtBrace) { if (c === "{") depth++; else if (c === "}") { if (depth === 0) return; depth--; } }
-      out.push(c); i++;
-      if (/\s/.test(c)) { if (last === "w") last = "W"; continue; } // a word ended
-      if (/[\w$]/.test(c)) sig("w", (last === "w" ? word : "") + c);
-      else if (c === ")" || c === "]" || c === "}") sig("v");
-      else sig("p");
-    }
-  };
-  const template = () => {
-    out.push(src[i]); i++;
-    while (i < src.length) {
-      const c = src[i];
-      if (c === "\\") { out.push(src.slice(i, i + 2)); i += 2; continue; }
-      if (c === "`") { out.push(c); i++; return; }
-      if (c === "$" && src[i + 1] === "{") { out.push("${"); i += 2; sig("p"); code(true); if (i < src.length) { out.push("}"); i++; } continue; }
-      out.push(c); i++;
-    }
-  };
-  code(false);
-  return out.join("");
-}
-function walkImports(entryPath) {
-  const path = nodePath;
-  const seen = new Set(), unresolved = [], edges = [];
-  const todo = [path.resolve(entryPath)];
-  while (todo.length) {
-    const file = todo.pop();
-    if (seen.has(file)) continue;
-    seen.add(file);
-    if (!/\.(m?js)$/.test(file)) continue; // assets (new URL targets) are leaves
-    const orig = fs.readFileSync(file, "utf8");
-    // fix 3: comments are removed by a string / template / regex-aware tokenizer FIRST (same length, newlines kept,
-    // so every index still maps to the original line); then the edge patterns scan comment-free text
-    const src = stripComments(orig);
-    assert.equal(src.length, orig.length, "tokenizer keeps positions");
-    const lineOf = (idx) => orig.slice(orig.lastIndexOf("\n", idx) + 1, (orig.indexOf("\n", idx) + 1 || orig.length + 1) - 1).trim();
-    const bad = (idx) => unresolved.push(path.basename(file) + "| " + lineOf(idx));
-    const specs = []; // [spec, kind]
-    for (const m of src.matchAll(/\bfrom\s*(["'])([^"'\n]+)\1/g)) specs.push([m[2], "module"]);
-    for (const m of src.matchAll(/\bimport\s*(["'])([^"'\n]+)\1/g)) specs.push([m[2], "module"]);
-    for (const m of src.matchAll(/\bimport\s*\(/g)) {
-      const arg = argAt(src, m.index + m[0].length - 1);
-      const l = arg === null ? null : LIT.exec(arg);
-      if (l) specs.push([l[2] ?? l[3], "module"]); else bad(m.index);
-    }
-    let urlMeta = 0;
-    for (const m of src.matchAll(/\bnew\s+URL\s*\(/g)) {
-      const arg = argAt(src, m.index + m[0].length - 1);
-      if (arg === null) { bad(m.index); continue; }
-      if (!/import\s*\.\s*meta/.test(arg)) continue; // a runtime URL (e.g. new URL(request.url)), not a module asset
-      const parts = splitTop(arg);
-      const l = parts.length === 2 && /^import\.meta\.url$/.test(parts[1]) ? LIT.exec(parts[0]) : null;
-      if (l) { specs.push([l[2] ?? l[3], "asset"]); urlMeta += 1; } else bad(m.index);
-    }
-    const metas = [...src.matchAll(/\bimport\s*\.\s*meta\b/g)];
-    if (metas.length > urlMeta) bad(metas[0].index); // any other import.meta use (resolve(), computed URLs ...)
-    for (const [spec, kind] of specs) {
-      const relative = /^\.\.?\//.test(spec) || (kind === "asset" && !/^[a-z][a-z0-9+.-]*:/i.test(spec) && !spec.startsWith("/"));
-      if (!relative) { if (spec.startsWith("/")) unresolved.push(path.basename(file) + "| absolute " + spec); continue; } // node:, cloudflare:, packages
-      const target = path.resolve(path.dirname(file), spec);
-      edges.push([file, target]);
-      if (!fs.existsSync(target)) { unresolved.push(path.basename(file) + "| missing " + spec); continue; }
-      todo.push(target);
-    }
-  }
-  return { seen, unresolved, edges };
-}
+const SHADOW_ONLY = ["timed-access.js", "timed-shadow-do.js", "timed-classic.js"]; // none of them is needed by the Worker yet
 
-test("not wired: the Worker's import graph (from index.js, resolved per importer, all edge kinds, fail closed) never reaches a timed-* module", () => {
-  const srcDir = fileURLToPath(new URL("../src/", import.meta.url));
-  const g = walkImports(nodePath.join(srcDir, "index.js"));
-  // Reviewed allow-list: file name + EXACT source line. Only text that looks like a dynamic import but is not one.
-  const ALLOWED = new Set([
-    "admin.js| const snapshot = await requestSnapshot(env, `PROFILES_CONFIG import (${ids.length})`);", // log text in a template string
-  ]);
-  assert.deepEqual(g.unresolved.filter((u) => !ALLOWED.has(u)), [], "every reachable dynamic edge resolves to a literal path");
-  assert.ok(g.seen.size > 10, "the walk followed the real graph: " + g.seen.size);
-  for (const f of g.seen) assert.doesNotMatch(nodePath.basename(f), /^timed-/, "the Worker path reaches " + f);
+test("not wired: the bundle wrangler ships (esbuild metafile of src/index.js) contains no timed-* module", { timeout: 180000 }, async () => {
+  const inputs = await bundleInputs("src/index.js");
+  const names = inputs.map((p) => nodePath.basename(p));
+  assert.ok(names.includes("index.js") && names.includes("profiles.js") && inputs.length > 10, "the bundle is the real Worker: " + inputs.length + " inputs");
+  for (const f of SHADOW_ONLY) assert.equal(names.includes(f), false, f + " is in the deployed bundle");
+  assert.equal(names.some((n) => /^timed-/.test(n)), false);
+  // negative control: the same check SEES a timed module when something imports it
+  const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));
+  try {
+    fs.writeFileSync(nodePath.join(dir, "entry.js"), 'export * from "../../src/index.js";\nconst m = await import(/* c */ "../../src/timed-shadow-do.js");\nexport { m };\n');
+    const ctl = (await bundleInputs(nodePath.relative(WORKER_DIR, nodePath.join(dir, "entry.js")).split(nodePath.sep).join("/"))).map((p) => nodePath.basename(p));
+    assert.ok(ctl.includes("timed-shadow-do.js") && ctl.includes("timed-access.js"), "control bundle must contain the timed modules: " + ctl.join(","));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   // belt and braces: no non-timed source anywhere under src/ names a timed module
-  const all = fs.readdirSync(srcDir, { recursive: true }).filter((f) => /\.m?js$/.test(f));
-  for (const f of all) if (!/^timed-/.test(nodePath.basename(f))) assert.doesNotMatch(fs.readFileSync(nodePath.join(srcDir, f), "utf8"), /timed-(access|classic|shadow)/, f);
-});
-
-test("not wired: the walker follows every valid edge form and fails closed on anything it cannot resolve to a literal path", () => {
-  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "walk-"));
-  const w = (f, s) => { fs.mkdirSync(nodePath.dirname(nodePath.join(root, f)), { recursive: true }); fs.writeFileSync(nodePath.join(root, f), s); };
-  w("src/index.js", 'import {\n  a,\n  b,\n} from "./lib/a.js";\nimport "./side.js";\nexport * from "./lib/star.js";\n');
-  w("src/lib/a.js", 'export { x } from "../nested/parent.js";\nexport const a = 1, b = 2;\n');
-  w("src/nested/parent.js", 'export * as ns from "./deeper/timed-reexport.js";\n');
-  w("src/nested/deeper/timed-reexport.js", "export const x = 1;\n");
-  w("src/side.js", [
-    "const m = await import(`./timed-template.js`);",
-    'const u = new URL("./timed-asset.wasm", import.meta.url);',
-    'const c = await import(/* webpackChunkName: "x" */ "./timed-comment.js");',
-    "const c2 = await import(\n  // why\n  './timed-multiline.js'\n);",
-    'const bare = new URL("timed-bare.wasm", import.meta.url);',
-    'const runtime = new URL(request.url); // not an asset: ignored',
-    // fix 3: the reviewer's repros - a comment before a dynamic import's "(" and after a re-export's "from"
-    'const k = await import /* why */ ("./timed-cparen.js");',
-    'export { z } from /* note */ "./timed-cfrom.js";',
-    'export /* a */ * /* b */ from // c\n  "./timed-cstar.js";',
-    'import /* side */ "./timed-cside.js";',
-    // comment-looking text inside strings / templates / regex literals does not hide the next edge
-    'const s1 = "/* not a comment"; const s2 = `// nor ${"/*"} this`; const re = /[/*]/; const t = await import("./timed-after-regex.js"); // */',
-    'const q = 4 / 2 / 1; const u2 = await import("./timed-after-division.js");',
-    'const q2 = f(x) / 2; const u3 = await import("./timed-after-paren.js"); // a computed import(name) in a comment is ignored',
-  ].join("\n") + "\n");
-  for (const f of ["src/timed-cparen.js", "src/timed-cfrom.js", "src/timed-cstar.js", "src/timed-cside.js", "src/timed-after-regex.js", "src/timed-after-division.js", "src/timed-after-paren.js"]) w(f, "export const z = 1;\n");
-  for (const f of ["src/timed-template.js", "src/timed-comment.js", "src/timed-multiline.js"]) w(f, "export {};\n");
-  w("src/timed-asset.wasm", ""); w("src/timed-bare.wasm", "");
-  w("src/lib/star.js", 'export * from "./timed-star.js";\n'); w("src/lib/timed-star.js", "export {};\n");
-  const g = walkImports(nodePath.join(root, "src/index.js"));
-  assert.deepEqual(g.unresolved, []);
-  const names = [...g.seen].map((f) => nodePath.relative(root, f).split(nodePath.sep).join("/")).sort();
-  for (const f of ["src/nested/deeper/timed-reexport.js", "src/timed-template.js", "src/timed-asset.wasm", "src/lib/timed-star.js", "src/timed-comment.js", "src/timed-multiline.js", "src/timed-bare.wasm",
-    "src/timed-cparen.js", "src/timed-cfrom.js", "src/timed-cstar.js", "src/timed-cside.js", "src/timed-after-regex.js", "src/timed-after-division.js", "src/timed-after-paren.js"]) {
-    assert.ok(names.includes(f), "reaches " + f + " via " + names.join(","));
+  const srcDir = nodePath.join(WORKER_DIR, "src");
+  for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
+    if (!/^timed-/.test(nodePath.basename(f))) assert.doesNotMatch(fs.readFileSync(nodePath.join(srcDir, f), "utf8"), /timed-(access|classic|shadow)/, f);
   }
-  // anything not resolvable to a literal path fails closed (incl. the reviewer's repro forms)
-  for (const body of [
-    "await import(`./timed-${name}.js`);", "await import(name);", 'await import("./" + name);',
-    "await import(/* computed */ name);", "await import /* c */ (name);", 'const x = "a"; await import /* "./ok.js" */ (pick());', "await import(\n  // c\n  pick()\n);", "await import(cond ? './a.js' : './b.js');",
-    "new URL(name, import.meta.url);", "new URL(f(), import.meta.url);", "new URL(`./${x}.wasm`, import.meta.url);",
-    'import.meta.resolve("./timed-x.js");', "const base = import.meta.url;", 'new URL("/abs.wasm", import.meta.url);',
-    'import "./missing.js";', 'export { y } from "../outside/missing.js";', 'new URL("missing.wasm", import.meta.url);',
-  ]) {
-    w("src/side.js", body + "\n");
-    assert.notDeepEqual(walkImports(nodePath.join(root, "src/index.js")).unresolved, [], body);
-  }
-  fs.rmSync(root, { recursive: true, force: true });
 });

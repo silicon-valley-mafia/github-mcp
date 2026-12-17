@@ -23,7 +23,16 @@ import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision,
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
 export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
 const GATE = "gate";
-const GRANT_ID = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
+// fix 4 b: ONE canonical grant-id parser (decimal, no zero padding, no sign; generation >= 1, sequence >= 1), used by
+// read, every command and reconciliation (gate list, grant rows, receipt links)
+const GRANT_ID = /^tg_([a-f0-9]{16})_([1-9][0-9]{0,14})_([1-9][0-9]{0,14})$/;
+export function parseGrantId(x, maxSeq = Infinity) {
+  const m = typeof x === "string" ? GRANT_ID.exec(x) : null;
+  if (!m) return null;
+  const generation = Number(m[2]), seq = Number(m[3]);
+  if (!Number.isSafeInteger(generation) || !Number.isSafeInteger(seq) || seq > maxSeq) return null;
+  return { connection_id: m[1], generation, seq };
+}
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const put = (map, k, v) => Object.defineProperty(map, k, { value: v, writable: true, enumerable: true, configurable: true });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -36,27 +45,30 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
-  createReceipts: "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, grant_id TEXT, body TEXT NOT NULL)",
+  // fix 4 d: `protected` = 1 while the receipt's grant is active (kept in sync in the same transaction as the grant's
+  // state change); cleanup reads only the (protected = 0, tombstone = 0) prefix of the age index
+  createReceipts: "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, protected INTEGER NOT NULL, grant_id TEXT, body TEXT NOT NULL)",
   indexActive: "CREATE INDEX IF NOT EXISTS grants_active ON grants (state, due_ms)",
   indexConn: "CREATE INDEX IF NOT EXISTS grants_conn ON grants (connection_id, state)",
-  indexReceipts: "CREATE INDEX IF NOT EXISTS receipts_age ON receipts (tombstone, at_ms)",
+  indexReceipts: "CREATE INDEX IF NOT EXISTS receipts_age ON receipts (protected, tombstone, at_ms)",
+  indexReceiptGrant: "CREATE INDEX IF NOT EXISTS receipts_grant ON receipts (grant_id)",
   gate: "SELECT id, body FROM epochs",
   byId: (t) => `SELECT id, body FROM ${t} WHERE id = ?`,
   anyRow: (t) => `SELECT id FROM ${t} LIMIT 1`,
   grantById: "SELECT id, connection_id, state, body FROM grants WHERE id = ?",
   grantsActive: "SELECT id, connection_id, state, body FROM grants WHERE state = ? ORDER BY due_ms",
   grantsActiveFor: "SELECT id, connection_id, state, body FROM grants WHERE connection_id = ? AND state = ?",
-  // fix 3 d: receipts of ACTIVE grants are skipped IN the query (never fill the batch)
-  expiredReceipts: "SELECT id, at_ms, body FROM receipts WHERE tombstone = 0 AND at_ms < ? AND (grant_id IS NULL OR grant_id NOT IN (SELECT id FROM grants WHERE state = 'active')) ORDER BY at_ms LIMIT ?",
+  expiredReceipts: "SELECT id, at_ms, protected, grant_id, body FROM receipts WHERE protected = 0 AND tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  protectFor: "UPDATE receipts SET protected = ? WHERE grant_id = ? AND tombstone = 0",
   upsertKV: (t) => `INSERT INTO ${t} (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
-  upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, grant_id, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, grant_id = excluded.grant_id, body = excluded.body",
+  upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, protected, grant_id, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, protected = excluded.protected, grant_id = excluded.grant_id, body = excluded.body",
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
 });
 export const ALL_STATEMENTS = Object.freeze([
   ...["rows", "epochs", "events"].map(SQL.createKV), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
-  SQL.indexReceipts, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events"].map(SQL.anyRow),
-  SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
+  SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events"].map(SQL.anyRow),
+  SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, SQL.protectFor, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent,
 ]);
 
@@ -71,7 +83,7 @@ export class TimedShadow {
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
     for (const t of ["rows", "epochs", "events"]) this.sql.exec(SQL.createKV(t));
-    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts]) this.sql.exec(q);
+    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant]) this.sql.exec(q);
   }
 
   // No public surface: only the Worker-held binding's RPC methods (later) may reach the records.
@@ -96,22 +108,22 @@ export class TimedShadow {
     if (!isObj(gate) || ["rows", "grants", "receipts"].some((k) => own(gate, k))) throw new Corrupt("bad_gate");
     // the SHARED active list is validated whole (types, uniqueness, ceiling) before any per-connection slicing
     const ids = gate.active_ids;
-    // fix 3 b: the same strict grammar as the writer: generation >= 1, sequence 1..gate.seq
-    const okId = (x) => { const m = typeof x === "string" ? GRANT_ID.exec(x) : null; return !!m && Number(m[2]) >= 1 && Number(m[3]) >= 1 && Number(m[3]) <= gate.seq; };
     if (!Number.isSafeInteger(gate.seq) || gate.seq < 0) throw new Corrupt("bad_gate");
+    const okId = (x) => parseGrantId(x, gate.seq) !== null; // fix 4 b: the one canonical parser
     if (!Array.isArray(ids) || ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING || !ids.every(okId) || new Set(ids).size !== ids.length) throw new Corrupt("bad_gate_ids");
     bodies.epochs.set(GATE, gates[0].body);
     const raw = { ...gate, rows: {}, grants: {}, receipts: {} };
     const addGrant = (r) => {
       if (bodies.grants.has(r.id)) return;
       const g = this.#parse(r.body);
+      if (!okId(r.id)) throw new Corrupt("bad_grant_id");
       if (!isObj(g) || g.grant_id !== r.id || g.connection_id !== r.connection_id || g.state !== r.state) throw new Corrupt("grant_index");
       bodies.grants.set(r.id, r.body); put(raw.grants, r.id, g);
     };
     const active = scope.grants === "all" ? this.#rows(SQL.grantsActive, "active") : this.#rows(SQL.grantsActiveFor, scope.grants, "active");
     for (const r of active) addGrant(r);
-    if (typeof scope.grantId === "string") for (const r of this.#rows(SQL.grantById, scope.grantId)) addGrant(r);
-    const want = scope.grants === "all" ? ids : ids.filter((gid) => GRANT_ID.exec(gid)[1] === scope.grants);
+    if (typeof scope.grantId === "string" && okId(scope.grantId)) for (const r of this.#rows(SQL.grantById, scope.grantId)) addGrant(r);
+    const want = scope.grants === "all" ? ids : ids.filter((gid) => parseGrantId(gid).connection_id === scope.grants);
     const got = active.map((r) => r.id);
     if (want.length !== got.length || !want.every((x) => got.includes(x))) throw new Corrupt("active_index");
     raw.active_ids = want.slice();
@@ -122,11 +134,20 @@ export class TimedShadow {
     return { raw, bodies, fresh: false };
   }
 
-  #putReceipt(id, rec) {
+  // The grant a receipt protects is derived from its BODY; whether it is protected is the grant's CURRENT state
+  // (the reducer's new state when given, else the stored grant row); an unknown / missing grant protects nothing.
+  #linkOf(rec) { return rec && rec.tombstone !== true && isObj(rec.receipt) && typeof rec.receipt.grant_id === "string" ? rec.receipt.grant_id : null; }
+  #grantActive(gid, state) {
+    if (!gid) return false;
+    if (state && own(state.grants, gid)) return state.grants[gid].state === "active";
+    const r = this.#rows(SQL.grantById, gid);
+    return r.length === 1 && r[0].state === "active";
+  }
+  #putReceipt(id, rec, state) {
     const at = Date.parse(rec && rec.at);
     if (!Number.isFinite(at)) throw new Corrupt("bad_receipt");
-    const gid = rec.tombstone !== true && isObj(rec.receipt) && typeof rec.receipt.grant_id === "string" ? rec.receipt.grant_id : null;
-    this.sql.exec(SQL.upsertReceipt, id, at, rec.tombstone === true ? 1 : 0, gid, JSON.stringify(rec));
+    const gid = this.#linkOf(rec);
+    this.sql.exec(SQL.upsertReceipt, id, at, rec.tombstone === true ? 1 : 0, this.#grantActive(gid, state) ? 1 : 0, gid, JSON.stringify(rec));
   }
 
   // Write only what the reducer changed among the loaded records; insert the new events.
@@ -135,12 +156,14 @@ export class TimedShadow {
     const gateBody = JSON.stringify(gate);
     if (bodies.epochs.get(GATE) !== gateBody) this.sql.exec(SQL.upsertKV("epochs"), GATE, gateBody);
     for (const [id, rec] of Object.entries(rows)) { const b = JSON.stringify(rec); if (bodies.rows.get(id) !== b) this.sql.exec(SQL.upsertKV("rows"), id, b); }
-    for (const [id, rec] of Object.entries(receipts)) if (bodies.receipts.get(id) !== JSON.stringify(rec)) this.#putReceipt(id, rec);
+    for (const [id, rec] of Object.entries(receipts)) if (bodies.receipts.get(id) !== JSON.stringify(rec)) this.#putReceipt(id, rec, state);
     for (const [id, g] of Object.entries(grants)) {
       const b = JSON.stringify(g);
       if (bodies.grants.get(id) === b) continue;
       const due = g.state === "active" && typeof g.effective_end_at === "string" ? Date.parse(g.effective_end_at) : null;
       this.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, Number.isFinite(due) ? due : null, b);
+      const before = bodies.grants.has(id) ? JSON.parse(bodies.grants.get(id)).state : null;
+      if (before !== g.state) this.sql.exec(SQL.protectFor, g.state === "active" ? 1 : 0, id); // same transaction
     }
     for (const ev of events) {
       if (!ev || typeof ev.event_id !== "string" || !ev.event_id) throw new Error("event without id");
@@ -154,21 +177,24 @@ export class TimedShadow {
   // fix 3: the age comes from the receipt BODY's own creation time (the index column only selects candidates); a row
   // whose index disagrees with its body (age, tombstone or grant) is re-indexed from the body instead of compacted;
   // a receipt is tombstoned only if body time < horizon <= now; never with a clock the reducer refused.
+  // fix 4: the query reads only the (protected = 0, tombstone = 0, at_ms < horizon) range of the age index, so the
+  // work per command is <= COMPACT_BATCH rows however many receipts are protected. Every decision re-reads the truth:
+  // age from the body, the protecting grant from the body and its CURRENT state from the grants table (an index
+  // column or a stale link is never trusted; unknown / missing grant = not protected).
   #compact(state, now) {
     if (!validClock(now)) return 0;
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
-    const active = new Set(state.active_ids);
     let n = 0;
     for (const r of this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH)) {
       const rec = this.#parse(r.body);
       if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
       const born = Date.parse(rec.at);
       if (!Number.isFinite(born)) throw new Corrupt("bad_receipt");
-      const gid = isObj(rec.receipt) && typeof rec.receipt.grant_id === "string" ? rec.receipt.grant_id : null;
-      if (born !== r.at_ms || rec.tombstone === true) { this.#putReceipt(r.id, rec); continue; } // stale index: repair only
+      const gid = this.#linkOf(rec);
+      if (born !== r.at_ms || rec.tombstone === true || gid !== (r.grant_id ?? null)) { this.#putReceipt(r.id, rec, state); continue; } // stale index: repair
       if (!(born < horizon) || born > now) continue;
-      if (gid && active.has(gid)) { this.#putReceipt(r.id, rec); continue; } // index missed the grant link: repair
-      this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true });
+      if (this.#grantActive(gid, state)) { this.#putReceipt(r.id, rec, state); continue; } // protected now: flag it
+      this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true }, state);
       n += 1;
     }
     return n;
