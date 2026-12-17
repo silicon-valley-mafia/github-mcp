@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { normalizeProfile } from "../src/profiles.js";
 import {
-  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
+  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
   emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
@@ -140,6 +140,7 @@ test("admission: elevated ONLY when every condition holds; boundaries; any inval
   ];
   for (const [name, c, gpatch, want] of cases) {
     const gg = gpatch === null ? [g] : { ...g, ...gpatch };
+    if (want === elevated && gpatch) gg.terms_hash = termsHash(gg); // these cases are about the interval; terms re-bound
     const d = timedDecision(base, gg, ctx(c));
     assert.deepEqual(d.profile, want, name);
     assert.equal(d.elevated, want === elevated, name);
@@ -181,7 +182,7 @@ test("effective end = the EARLIER of grant end and the connection's expires_at",
 });
 
 // ---------- start ----------
-test("start: server-derived times; before-image = the real stored bit + raw row (inherited vs stored, opaque fields); no edit to the row", () => {
+test("start: server-derived times; before-image = stored bit + revision reference + permission fields only (no raw row); no edit to the row", () => {
   const raw = { tier: "read-only", label: "Ana", repos: ["team/docs"], future_ext: { k: 1 } };
   const s0 = emptyState({ feature_enabled: true });
   s0.rows[ID] = rowFrom(raw); // explicitly stored, sparse, opaque field
@@ -189,12 +190,14 @@ test("start: server-derived times; before-image = the real stored bit + raw row 
   s0.rows[ID2].profile = normalizeProfile({ repos: [] }); // same as default
   const { state, receipts, events } = run(s0, [[start(), T0], [start({ id: ID2, request_id: "r2", patch: { tier: "full" } }), T0]]);
   const g1 = state.grants[receipts[0].grant_id], g2 = state.grants[receipts[1].grant_id];
-  assert.deepEqual(Object.keys(g1).sort(), ["actor_ref", "base_policy_rev", "before", "connection_id", "effective_end_at", "end_at", "generation", "grant_id", "grant_rev", "patch", "request_id", "start_at", "state", "stop_epoch"].sort());
+  assert.deepEqual(Object.keys(g1).sort(), ["actor_ref", "base_policy_rev", "before", "connection_id", "effective_end_at", "end_at", "generation", "grant_id", "grant_rev", "patch", "request_id", "start_at", "state", "stop_epoch", "terms_hash"].sort());
   assert.equal(g1.start_at, "2026-12-16T09:00:00.000Z");
   assert.equal(g1.end_at, "2026-12-16T13:00:00.000Z");
-  assert.deepEqual(g1.before, { stored: true, raw_base: raw, normalized_base: normalizeProfile(raw) });
-  assert.deepEqual(g2.before, { stored: false, raw_base: null, normalized_base: normalizeProfile({}) });
-  assert.notEqual(g1.before.raw_base, s0.rows[ID].raw_base, "before is a copy");
+  const permOnly = (x) => { const { label, listing, ...r } = normalizeProfile(x); return r; }; // independent of the module's list
+  assert.deepEqual(g1.before, { stored: true, policy_rev: 1, row_rev: 1, normalized_base: permOnly(raw) });
+  assert.deepEqual(g2.before, { stored: false, policy_rev: 1, row_rev: 1, normalized_base: permOnly({}) });
+  assert.equal(JSON.stringify(g1).includes("future_ext"), false, "opaque row data is not copied into the grant");
+  assert.equal(g1.terms_hash, termsHash(g1));
   assert.deepEqual(state.rows, s0.rows, "permanent rows untouched by Start");
   assert.deepEqual(events.map((e) => e.event_id), [`grant-started:${g1.grant_id}`, `grant-started:${g2.grant_id}`]);
   // Ana's example: at 13:00 UTC the write tier is gone, the permanent read-only stays
@@ -1493,7 +1496,7 @@ test("2b-2 per-field revert: each raisable field returns to its permanent value 
       const st = step ? run(g.state, [step]).state : g.state;
       const down = admit(st, ID, at);
       assert.equal(down.elevated, false, field + " / " + how);
-      const want = how === "reset" ? st.rows[ID].profile : perm;
+      const want = how === "reset" ? normalizeProfile({}, "read-only") : perm; // reset: the inherited default
       assert.deepEqual(down.profile[field], want[field], field + " / " + how + ": reverted");
       if (how !== "reset") assert.deepEqual(st.rows[ID], s0.rows[ID], field + " / " + how + ": no copy-back");
     }
@@ -1560,13 +1563,15 @@ test("2b-2 add_repos: default 50; a setting of 1000 (the ceiling) accepts 1000 n
   assert.equal(wide(1000, { add_repos_max: 1000 }).ok, true);
   assert.equal(wide(1000, { add_repos_max: 999 }).code, "bad_repos");
   assert.equal(run(world(), [[start({ patch: { repos: [] } }), T0]]).receipts[0].ok, true);
-  // a stored step-2 grant still in add_repos form (200 names) stays valid at admission (checked against the ceiling)
+  // piece 2b-4: a stored patch in the add_repos SHORTHAND is not the canonical approved form -> declined, even if
+  // re-hashed (Start always stores the canonical repos list)
   const legacy = JSON.parse(JSON.stringify(g.state));
   const lg = legacy.grants[Object.keys(legacy.grants)[0]];
-  lg.patch = { add_repos: names(200) };
-  assert.equal(admit(legacy, ID, T0 + MIN).elevated, true);
-  lg.patch = { add_repos: names(1001) };
-  assert.equal(admit(legacy, ID, T0 + MIN).elevated, false, "over the ceiling never elevates");
+  for (const n of [200, 1001]) {
+    lg.patch = { add_repos: names(n) }; lg.terms_hash = termsHash(lg);
+    assert.equal(admit(legacy, ID, T0 + MIN).elevated, false, `shorthand ${n}`);
+    assert.equal(timedDecision(legacy.rows[ID].profile, lg, ctxOf(legacy, ID, T0 + MIN)).reason, n === 200 ? "not_canonical" : "bad_patch:bad_repos");
+  }
 });
 
 // ---------- piece 2b-3 (gaOA01 PR #439 review blockers 1, 3, 4, 6) ----------
@@ -1630,6 +1635,8 @@ test("2b-3 blocker 3: one canonical repo check at Start AND admission (setting a
   for (const [n, want] of [[1000, true], [1001, false]]) {
     const st = JSON.parse(JSON.stringify(s));
     st.grants[gid].patch = { repos: ["team/docs", ...names(n)] };
+    assert.equal(admit(st, ID, T0 + MIN).elevated, false, `${n}: a changed patch without re-bound terms never elevates`);
+    st.grants[gid].terms_hash = termsHash(st.grants[gid]); // isolate the repo rule
     assert.equal(admit(st, ID, T0 + MIN).elevated, want, `${n} stored additions`);
   }
   // a permanent list the canonical rule cannot carry (a 250-character entry) is refused AT START by the shorthand
@@ -1692,6 +1699,89 @@ test("2b-3 blocker 6: presentation-only fields (label, listing) never end a gran
   const p = run(g.state, [[partial({ listing: "full", calls_per_minute: 5 }, "pe-p"), T0 + MIN]]);
   assert.equal(p.state.grants[gid].reason, "permanent_edit");
   assert.equal(permissionKey(normalizeProfile({ listing: "full" })), permissionKey(normalizeProfile({ listing: "" })));
+});
+
+// ---------- piece 2b-4 (gaOA01 PR #439 review blockers 2 and 5) ----------
+test("2b-4 blocker 2: admission elevates only the approved canonical terms of this revision; eligibility checked at issuance", () => {
+  const g = started();
+  const gid = g.receipts[0].grant_id;
+  const base = g.state.rows[ID].profile;
+  const dec = (mut, now = T0 + MIN) => { const st = JSON.parse(JSON.stringify(g.state)); mut(st.grants[gid]); return timedDecision(base, st.grants[gid], ctxOf(st, ID, now)); };
+  assert.equal(dec(() => {}).elevated, true);
+  for (const [name, mut, reason] of [
+    ["another legal raise (tier full), not re-bound", (x) => { x.patch = { tier: "full" }; }, "terms_mismatch"],
+    ["legal raise + extra repo, not re-bound", (x) => { x.patch = { tier: "read-write", repos: ["team/docs", "team/x"] }; }, "terms_mismatch"],
+    ["later end, not re-bound", (x) => { x.end_at = isoAt(T0 + 999 * MIN); x.effective_end_at = x.end_at; }, "terms_mismatch"],
+    ["revision bumped, not re-bound", (x) => { x.grant_rev = 2; }, "terms_mismatch"],
+    ["hash missing", (x) => { delete x.terms_hash; }, "terms_mismatch"],
+    ["hash of other terms", (x) => { x.terms_hash = termsHash({ ...x, patch: { tier: "full" } }); }, "terms_mismatch"],
+    // control: the same canonical terms recomputed elevate. (The hash binds terms to the revision; it is not a
+    // secret - a writer that re-binds OTHER terms is the storage-authentication problem of step 3.)
+    ["control: same terms re-bound", (x) => { x.terms_hash = termsHash(x); }, null],
+  ]) {
+    const d = dec(mut);
+    if (reason === null) { assert.equal(d.elevated, true, name); continue; }
+    assert.equal(d.elevated, false, name);
+    assert.equal(d.reason, reason, name);
+    assert.equal(d.profile, base, name + ": the exact permanent base");
+  }
+  // extend re-binds the new revision: still elevated, new hash
+  const e = run(g.state, [[extOf(g.receipts[0]), T0 + MIN]]);
+  const ge = e.state.grants[gid];
+  assert.notEqual(ge.terms_hash, g.state.grants[gid].terms_hash);
+  assert.equal(ge.terms_hash, termsHash(ge));
+  assert.equal(admit(e.state, ID, T0 + 2 * MIN).elevated, true);
+  // load refuses a malformed hash (damaged), admission declines a well-formed wrong one
+  const bad = JSON.parse(JSON.stringify(g.state)); bad.grants[gid].terms_hash = "zz";
+  assert.equal(loadState(bad).ok, false);
+  // issuance eligibility: a raised expires_at never makes a grant whose connection was NOT live at start_at elevate
+  const exp = isoAt(T0 + 30 * MIN);
+  const r = run(world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) }), [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 240 * MIN) } }), T0]]);
+  const rg = r.receipts[0].grant_id;
+  assert.equal(admit(r.state, ID, T0 + 60 * MIN).elevated, true, "live at start: the raise carries it past the permanent date");
+  const late = JSON.parse(JSON.stringify(r.state));
+  const lg = late.grants[rg];
+  lg.start_at = isoAt(T0 + 31 * MIN); lg.terms_hash = termsHash(lg); // well-formed record issued after the connection ended
+  const d = timedDecision(late.rows[ID].profile, lg, ctxOf(late, ID, T0 + 60 * MIN));
+  assert.equal(d.elevated, false);
+  assert.equal(d.reason, "not_live_at_start");
+  lg.start_at = isoAt(T0 + 30 * MIN); lg.terms_hash = termsHash(lg); // == expiry: already expired at issuance
+  assert.equal(timedDecision(late.rows[ID].profile, lg, ctxOf(late, ID, T0 + 60 * MIN)).reason, "not_live_at_start");
+});
+
+test("2b-4 blocker 5: credentials / opaque row data are never copied into a grant, receipt or event", () => {
+  const SENT = "SENTINEL-7f3a";
+  const raw = {
+    ...RESTRICTED_RAW, label: "R",
+    x_vendor_ext: { secret: SENT + "-nested", token: "ghp_" + SENT }, api_token: "github_pat_" + SENT, private_key: "-----BEGIN " + SENT,
+    full_app: { ...RESTRICTED_RAW.full_app, client_secret: SENT + "-app" },
+  };
+  const s0 = world(); s0.rows[ID] = rowFrom(raw);
+  const steps = [
+    [start({ patch: { tier: "full", token_access: "default", extra_tokens: "all", full_app: { max_risk: 4, allow: ["perm:issues"], deny: [] } } }), T0],
+    [extOf({ grant_id: `tg_${ID}_1_1` }, { request_id: "x2" }), T0 + MIN],
+    [{ type: "end", request_id: "x3", id: ID, generation: 1, grant_id: `tg_${ID}_1_1`, grant_rev: 2 }, T0 + 2 * MIN],
+    [start({ request_id: "x4", patch: { calls_per_minute: 99 }, base_rev: 1 }), T0 + 3 * MIN],
+    [{ type: "stop", request_id: "x5" }, T0 + 4 * MIN],
+  ];
+  const { state, receipts, events } = run(s0, steps);
+  for (const r of receipts) assert.equal(r.ok, true, JSON.stringify(r));
+  const leak = (x) => /SENTINEL|ghp_|github_pat_|BEGIN /.test(JSON.stringify(x));
+  for (const [name, x] of [["grants", state.grants], ["receipts", receipts], ["stored receipts", state.receipts], ["events", events]]) assert.equal(leak(x), false, name);
+  for (const g of Object.values(state.grants)) {
+    assert.deepEqual(Object.keys(g.before).sort(), ["normalized_base", "policy_rev", "row_rev", "stored"]);
+    assert.deepEqual(Object.keys(g.before.normalized_base).sort(), [...PERMISSION_FIELDS].sort());
+  }
+  assert.deepEqual(PERMISSION_FIELDS, CLASSIC_OWNED.filter((k) => k !== "label" && k !== "listing"));
+  // the opaque data stays on the permanent revision (referenced, untouched)
+  assert.equal(state.rows[ID].raw_base.api_token, "github_pat_" + SENT);
+  assert.equal(state.rows[ID].raw_base.x_vendor_ext.secret, SENT + "-nested");
+  assert.equal(state.grants[`tg_${ID}_1_1`].before.row_rev, s0.rows[ID].row_rev);
+  // a record carrying raw row data (old shape) is damaged state
+  const old = JSON.parse(JSON.stringify(state)); old.grants[`tg_${ID}_1_1`].before.raw_base = raw;
+  assert.equal(loadState(old).ok, false);
+  const extra = JSON.parse(JSON.stringify(state)); extra.grants[`tg_${ID}_1_1`].before.normalized_base.api_token = "x";
+  assert.equal(loadState(extra).ok, false);
 });
 
 // ---------- purity ----------

@@ -39,7 +39,16 @@
 //   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, active_ids, receipts }
 //   Row   = { generation, policy_rev, row_rev, stored, raw_base, profile (normalized) } | { generation, deleted: true }
 //   Grant = { grant_id, connection_id, generation, grant_rev, start_at, end_at, stop_epoch, base_policy_rev, patch,
-//             before: { stored, raw_base, normalized_base }, actor_ref, request_id, state, ended_at?, recorded_at?, reason? }
+//             before: { stored, policy_rev, row_rev, normalized_base }, terms_hash, actor_ref, request_id, state, ended_at?,
+//             recorded_at?, reason? }
+//   Piece 2b-4 (gaOA01 PR #439 blockers 2 and 5):
+//   - before.normalized_base holds ONLY the validated permission fields (classic schema minus presentation); the raw
+//     row (opaque / unknown / possibly credential-bearing extensions) stays on the permanent revision and is
+//     referenced by (policy_rev, row_rev), never copied into a grant, receipt or event.
+//   - terms_hash binds the approved canonical patch to the grant revision (id, generation, grant_rev, stop epoch,
+//     base policy revision, start, end). Admission elevates only when the stored patch IS the canonical form of
+//     itself and its hash matches; any other patch - even a legal raise - gives the permanent profile. The hash is
+//     an integrity binding, not authentication: authenticating the storage read itself is step 3 (adapter).
 //   active_ids = grant ids whose record is still `active` (live, overdue or orphaned) - the only grants Stop looks at.
 import { normalizeProfile, TIERS, DEFAULT_TIER, glob, parseIdleDays, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem } from "./profiles.js";
 // R4: classic's own App-policy parser (pure; profiles.js already depends on it)
@@ -497,6 +506,11 @@ export function loadState(raw) {
     const s = Date.parse(g.start_at), e = g.end_at === null ? Infinity : Date.parse(g.end_at);
     if (!(e > s)) return bad("grant interval " + gid);
     if (!isObj(g.patch) || !isObj(g.before) || !isObj(g.before.normalized_base)) return bad("grant body " + gid);
+    // blocker 5: a before-image is exactly {stored, policy_rev, row_rev, normalized_base} with permission fields only
+    if (Object.keys(g.before).sort().join(",") !== "normalized_base,policy_rev,row_rev,stored" || typeof g.before.stored !== "boolean"
+      || !isVer(g.before.policy_rev, 1) || !isVer(g.before.row_rev, 1) || g.before.policy_rev !== g.base_policy_rev
+      || Object.keys(g.before.normalized_base).sort().join(",") !== [...PERMISSION_FIELDS].sort().join(",")) return bad("grant before " + gid);
+    if (!FP_RE.test(g.terms_hash)) return bad("grant terms " + gid);
     // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
     // derived for older states; null = no cutoff at all (until ended, no connection end date)
     const cut = effectiveEndMs(g, g.before.normalized_base);
@@ -577,9 +591,15 @@ export function timedDecision(base, grant, ctx = {}) {
     const endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
     if (!Number.isFinite(start) || Number.isNaN(end) || !(end > start)) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
+    // blocker 2: eligibility at ISSUANCE - the connection was live (unexpired) at start_at (a raised expires_at can
+    // only extend a live connection, never revive one)
+    if (!unexpired(base, start)) return baseOnly("not_live_at_start");
     if (!(now < endMs)) return baseOnly(now < end ? "connection_expired" : "ended");
     const v = validatePatch(grant.patch, base, { now, admit: true, max_repos: LIMIT_CEILINGS.ADD_REPOS_CEILING });
     if (!v.ok) return baseOnly("bad_patch:" + v.code);
+    // blocker 2: only the approved canonical terms of THIS revision elevate
+    if (stable(v.patch) !== stable(grant.patch)) return baseOnly("not_canonical");
+    if (grant.terms_hash !== termsHash(grant)) return baseOnly("terms_mismatch");
     return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: isoOrNull(endMs) };
   } catch {
     return baseOnly("invalid");
@@ -624,6 +644,14 @@ export function activeGrantOf(state, id) {
 // M8: canonical authorization view. Set-like lists: lower-case, unique, sorted (enforcement uses case-insensitive
 // any-of glob); everything else (and the cosmetic label, which is dropped) as is.
 export const PRESENTATION_ONLY = Object.freeze(["label", "listing"]);
+// the validated, non-secret permission fields of a normalized profile (what a grant may record about its base)
+export const PERMISSION_FIELDS = Object.freeze(CLASSIC_OWNED.filter((k) => !PRESENTATION_ONLY.includes(k)));
+export const permissionView = (p) => Object.fromEntries(PERMISSION_FIELDS.map((k) => [k, clone(p[k])]));
+// the approved terms of one grant revision -> 32-hex fingerprint
+export function termsHash(g) {
+  return fingerprint({ v: 1, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, grant_rev: g.grant_rev, stop_epoch: g.stop_epoch,
+    base_policy_rev: g.base_policy_rev, start_at: g.start_at, end_at: g.end_at, patch: g.patch });
+}
 export function permissionKey(p) {
   const rest = { ...p };
   for (const k of PRESENTATION_ONLY) delete rest[k];
@@ -814,10 +842,12 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const g = {
         grant_id: gid, connection_id: action.id, generation: row.generation, grant_rev: 1,
         start_at: at, end_at: isoOrNull(endMs), stop_epoch: state.stop_epoch, base_policy_rev: row.policy_rev, patch: v.patch,
-        before: { stored: row.stored, raw_base: clone(row.raw_base), normalized_base: clone(row.profile) },
+        // blocker 5: no raw row; the permanent revision is referenced, only validated permission fields are kept
+        before: { stored: row.stored, policy_rev: row.policy_rev, row_rev: row.row_rev, normalized_base: permissionView(row.profile) },
         actor_ref: actor, request_id: rid, state: "active",
       };
       g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6 (+ a raised end date)
+      g.terms_hash = termsHash(g); // blocker 2: the approved terms of revision 1
       state.grants[gid] = g;
       state.active_ids.push(gid);
       const eff = g.effective_end_at;
@@ -848,8 +878,11 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       const newEnd = Math.min(want, cap);
       if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: isoOrNull(grantCutoffMs(g)) });
       const old_end_at = g.end_at;
+      // add_minutes null on a connection with a finite expires_at: the cap makes the new end that expiry (a dated
+      // end_at), while start(null) keeps end_at null; the EFFECTIVE cutoff is the same expiry either way.
       g.end_at = isoOrNull(newEnd); g.grant_rev += 1;
       g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.terms_hash = termsHash(g); // blocker 2: the approved terms of the new revision
       emit({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev: g.grant_rev - 1, after_rev: g.grant_rev, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at });
       return done({ ok: true, changed: true, capped: newEnd < want, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
     }
