@@ -85,8 +85,9 @@ export function watchList(raw) {
 }
 
 // ---------- I/O ----------
-function gh(env, url, init = {}) {
-  return fetch(`https://api.github.com${url}`, {
+// f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
+function gh(env, url, init = {}, f = fetch) {
+  return f(`https://api.github.com${url}`, {
     ...init,
     headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp",
@@ -94,38 +95,38 @@ function gh(env, url, init = {}) {
     signal: AbortSignal.timeout(15000),
   });
 }
-async function ghJson(env, url) {
-  const r = await gh(env, url);
+async function ghJson(env, url, f = fetch) {
+  const r = await gh(env, url, {}, f);
   if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { status: r.status }; }
   return { status: 200, d: await r.json().catch(() => ({})) };
 }
 const getJ = (env, k) => env.STATE.get(k, "json").catch(() => null);
 const putJ = (env, k, v) => env.STATE.put(k, JSON.stringify(v)).catch(() => {});
 
-async function loadList(env, now) {
+async function loadList(env, now, f = fetch) {
   const k = "schedule_watch:list";
   const c = await getJ(env, k);
   if (c && now - Date.parse(c.at) < LIST_CACHE_MS) return c.list || [];
-  const r = await ghJson(env, `/repos/${env.GH_REPO}/actions/variables/${WATCH_VAR}`);
+  const r = await ghJson(env, `/repos/${env.GH_REPO}/actions/variables/${WATCH_VAR}`, f);
   if (r.status !== 200 && r.status !== 404) return (c && c.list) || []; // GitHub hiccup: keep the last known list
   const list = r.status === 200 ? watchList(r.d && r.d.value) : [];
   await putJ(env, k, { at: new Date(now).toISOString(), list });
   return list;
 }
 
-async function loadCrons(env, repo, now) {
+async function loadCrons(env, repo, now, f = fetch) {
   const k = `schedule_watch:crons:${repo}`;
   const c = await getJ(env, k);
   if (c && now - Date.parse(c.at) < CRON_CACHE_MS) return c;
-  const rr = await ghJson(env, `/repos/${repo}`);
+  const rr = await ghJson(env, `/repos/${repo}`, f);
   if (rr.status !== 200) return { error: `repo: GitHub answered ${rr.status}` };
-  const wr = await ghJson(env, `/repos/${repo}/actions/workflows?per_page=100`);
+  const wr = await ghJson(env, `/repos/${repo}/actions/workflows?per_page=100`, f);
   if (wr.status !== 200) return { error: `workflows: GitHub answered ${wr.status}` };
   const branch = (rr.d && rr.d.default_branch) || "main";
   const wf = [];
   for (const w of (wr.d && wr.d.workflows) || []) {
     if (!w || w.state !== "active" || !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(String(w.path))) continue;
-    const fr = await ghJson(env, `/repos/${repo}/contents/${w.path}?ref=${encodeURIComponent(branch)}`);
+    const fr = await ghJson(env, `/repos/${repo}/contents/${w.path}?ref=${encodeURIComponent(branch)}`, f);
     if (fr.status !== 200 || !fr.d || typeof fr.d.content !== "string") continue;
     let text = "";
     try { text = new TextDecoder().decode(Uint8Array.from(atob(fr.d.content.replace(/\s/g, "")), (ch) => ch.charCodeAt(0))); } catch { continue; }
@@ -138,12 +139,12 @@ async function loadCrons(env, repo, now) {
 }
 
 // -> "off" | "wait" | {file: result} | "error: .."
-export async function watchRepo(env, repo, now = Date.now()) {
+export async function watchRepo(env, repo, now = Date.now(), f = fetch) {
   const rk = `schedule_watch:repo:${repo}`;
   const rs = (await getJ(env, rk)) || {};
   if (rs.checked_at && now - Date.parse(rs.checked_at) < CHECK_MS) return "wait";
   await putJ(env, rk, { checked_at: new Date(now).toISOString() });
-  const cr = await loadCrons(env, repo, now);
+  const cr = await loadCrons(env, repo, now, f);
   if (cr.error) { await putJ(env, rk, { checked_at: new Date(now).toISOString(), last: cr.error }); return `error: ${cr.error}`; }
   const out = {};
   for (const w of cr.wf) {
@@ -157,11 +158,11 @@ export async function watchRepo(env, repo, now = Date.now()) {
     const st = (await getJ(env, wk)) || {};
     if (st.slot === slotIso && st.done) { out[w.file] = "done"; continue; }
     try {
-      const r = await ghJson(env, `/repos/${repo}/actions/workflows/${encodeURIComponent(w.file)}/runs?per_page=1&created=${encodeURIComponent(">=" + slotIso)}`);
+      const r = await ghJson(env, `/repos/${repo}/actions/workflows/${encodeURIComponent(w.file)}/runs?per_page=1&created=${encodeURIComponent(">=" + slotIso)}`, f);
       if (r.status !== 200) { out[w.file] = `error: runs: GitHub answered ${r.status}`; continue; }
       if (Number(r.d && r.d.total_count) > 0) { await putJ(env, wk, { slot: slotIso, done: true, result: "ran" }); out[w.file] = "ran"; continue; }
       const d = await gh(env, `/repos/${repo}/actions/workflows/${encodeURIComponent(w.file)}/dispatches`, { method: "POST",
-        body: JSON.stringify({ ref: cr.branch, inputs: { as_schedule: "true" } }) });
+        body: JSON.stringify({ ref: cr.branch, inputs: { as_schedule: "true" } }) }, f);
       try { await d.body?.cancel(); } catch {}
       if (d.status === 204 || d.status === 200) {
         await putJ(env, wk, { slot: slotIso, done: true, result: "dispatched", at: new Date(now).toISOString() });
@@ -174,11 +175,11 @@ export async function watchRepo(env, repo, now = Date.now()) {
 }
 
 /** Worker cron entry: every watched repository (cheap: KV reads until a check is due). -> { repo: result } */
-export async function scheduleWatchTick(env, now = Date.now()) {
+export async function scheduleWatchTick(env, now = Date.now(), f = fetch) {
   if (String(env.SCHEDULE_WATCH || "on").toLowerCase() === "off") return "off";
   if (!env.GH_REPO || !REPO_RE.test(env.GH_REPO) || !env.MCP_GH_PAT || !env.STATE) return "error: GH_REPO / MCP_GH_PAT / STATE not set";
-  const list = await loadList(env, now);
+  const list = await loadList(env, now, f);
   const out = {};
-  for (const repo of list) out[repo] = await watchRepo(env, repo, now);
+  for (const repo of list) out[repo] = await watchRepo(env, repo, now, f);
   return out;
 }

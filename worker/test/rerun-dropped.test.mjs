@@ -123,5 +123,5 @@ test("at most 5 re-runs per tick", async () => {
 test("wired into the Worker cron", () => {
   const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   assert.match(src, /import \{ rerunDroppedTick \} from "\.\/rerun-dropped\.js";/);
-  assert.match(src, /async scheduled\([\s\S]*ctx\.waitUntil\(rerunDroppedTick\(env\)\.catch\(\(\) => \{\}\)\)/);
+  assert.match(src, /async scheduled\([\s\S]*ctx\.waitUntil\(rerunDroppedTick\(env, undefined, net\.fetch\)\.catch\(\(\) => \{\}\)\)/);
 });

@@ -8,6 +8,7 @@
 import http from "node:http";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 // WORKER_MODULE=<bundle.mjs>: test the Worker as deployed (esbuild bundle with keepNames, see admin-browser.yml);
 // default: the source. 2026-12-08 the source passed while the bundled page failed ("__name is not defined").
@@ -36,6 +37,9 @@ const ctx = { waitUntil() {} };
 // GitHub and the runner are stubbed; only our own server is reached for real.
 const realFetch = globalThis.fetch;
 const vars = new Map();
+const evSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex"); // the sha GitHub lists for a file
+// an older week already in the repository: 120 events, so the week viewer has three pages
+const evFiles = new Map([["events/2026/W01.jsonl", Array.from({ length: 120 }, (_, i) => JSON.stringify({ at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), text: "old event " + i, seq: i + 1 })).join("\n") + "\n"]]);
 globalThis.fetch = async (url, init) => {
   const u = String(url instanceof Request ? url.url : url);
   if (u.startsWith("http://localhost")) return realFetch(url, init);
@@ -54,6 +58,20 @@ globalThis.fetch = async (url, init) => {
     if (!vm[1] && method === "POST") { vars.set(body.name, body.value); return new Response(null, { status: 201 }); }
     if (method === "PATCH") { if (!vars.has(vm[1])) return new Response(null, { status: 404 }); vars.set(vm[1], body.value); return new Response(null, { status: 204 }); }
     if (method === "DELETE") return new Response(null, { status: vars.delete(vm[1]) ? 204 : 404 });
+  }
+  // Weekly event files (the card under Recent admin events): the contents API of me/site, in memory.
+  const em = u.match(/^https:\/\/api\.github\.com\/repos\/me\/site(?:\/(contents|branches)\/([^?]*))?/);
+  if (em) {
+    const method = (init && init.method) || "GET";
+    const J = (code, obj) => new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json" } });
+    if (em[1] !== "contents") return J(200, { name: "main" });
+    const path = decodeURIComponent(em[2]);
+    if (method === "PUT") { const b = JSON.parse(init.body); evFiles.set(path, Buffer.from(b.content, "base64").toString("utf8")); return J(201, { content: { path } }); }
+    if (evFiles.has(path)) return /raw/.test(String((init && init.headers && init.headers.accept) || "")) ? new Response(evFiles.get(path), { status: 200 }) : J(200, { type: "file", path, sha: evSha(evFiles.get(path)) });
+    const kids = new Map();
+    for (const [fp, text] of evFiles) if (fp.startsWith(path + "/")) { const rest = fp.slice(path.length + 1), name = rest.split("/")[0];
+      kids.set(name, rest.includes("/") ? { type: "dir", name, path: path + "/" + name } : { type: "file", name, path: fp, sha: evSha(text), size: text.length }); }
+    return kids.size ? J(200, [...kids.values()]) : J(404, { message: "Not Found" });
   }
   return new Response(null, { status: 204 });
 };
@@ -321,6 +339,52 @@ try {
   await page.click("#tclr");
   await until(async () => /auto-off: none/.test(await page.locator("#info").innerText()));
   await shot("07-settings");
+
+  // Weekly event files (the card under Recent admin events): settings, Write now, older weeks, the week viewer.
+  await page.locator("#evcard").scrollIntoViewIfNeeded();
+  step("events card: shown, off, the main token first", await until(async () => /^Off/.test(await page.locator("#evstat").innerText())) && !(await page.locator("#evon").isChecked())
+    && (await page.locator("#evwith").innerText()) === "the main token" && (await page.locator("#evid").count()) === 0 && await page.locator("#evflush").isDisabled(), await page.locator("#evstat").innerText());
+  step("events card: repository choices from the page's list", await until(async () => (await page.locator('#evrepos option[value="me/site"]').count()) === 1) && (await page.locator('#evrepos option[value="me/*"]').count()) === 0);
+  await page.locator("#evon").check();
+  await page.fill("#evrepo", "me/site");
+  const evC = await cancelled(() => page.click("#evsave"), "/admin/api/events", '"action":"config"');
+  step("events card: switching on asks; Cancel sends nothing", /Write every admin event to me\/site/.test(evC.asked) && evC.sent.length === 0 && !m.has("events_cfg"), evC.asked + " | sent " + evC.sent.length);
+  await page.click("#evsave");
+  step("events card: settings saved", await until(async () => /saved/.test(await page.locator("#evmsg").innerText()) && JSON.parse(m.get("events_cfg") || "{}").on === true && JSON.parse(m.get("events_cfg")).repo === "me/site"), await page.locator("#evmsg").innerText());
+  step("events card: the save shows in Recent admin events", await until(async () => /event files: ON, repo me\/site/.test(await page.locator("#log").innerText())));
+  await page.fill("#evbranch", "other");
+  step("events card: Write now is off while the form has unsaved changes", await until(async () => await page.locator("#evflush").isDisabled()) && /Save first/.test(await page.locator("#evnote").innerText()), await page.locator("#evnote").innerText());
+  await page.fill("#evbranch", "main");
+  step("events card: Write now is on again when the form shows what is saved", await until(async () => !(await page.locator("#evflush").isDisabled())));
+  const evF = await cancelled(() => page.click("#evflush"), "/admin/api/events", '"action":"flush"');
+  step("events card: Write now asks first and names the saved place; Cancel sends nothing", /Repository: me\/site\nBranch: main\nWaiting: \d+ events?/.test(evF.asked) && /kept forever/.test(evF.asked) && !/password/i.test(evF.asked) && evF.sent.length === 0, evF.asked + " | sent " + evF.sent.length);
+  await page.click("#evflush");
+  step("events card: Write now writes this week's file", await until(async () => /written to events\/\d{4}\/W\d{2}\.jsonl/.test(await page.locator("#evmsg").innerText())) && evFiles.size === 2, await page.locator("#evmsg").innerText());
+  step("events card: nothing left waiting", await until(async () => /nothing is waiting/.test(await page.locator("#evstat").innerText())), await page.locator("#evstat").innerText());
+  step("events card: older weeks listed, newest first", await until(async () => (await page.locator("#evweeks button").count()) === 2) && (await page.locator("#evweeks button").last().innerText()) === "2026-W01");
+  await page.locator('#evweeks button[data-evw="events/2026/W01.jsonl"]').click();
+  step("events card: a week opens, newest first, 50 at a time", await until(async () => (await page.locator("#evvl li").count()) === 50 && /50 of 120/.test(await page.locator("#evvmsg").innerText()))
+    && await page.locator("#evview").isVisible() && /old event 119/.test(await page.locator("#evvl li").first().innerText()), await page.locator("#evvmsg").innerText());
+  await page.click("#evmore");
+  await until(async () => (await page.locator("#evvl li").count()) === 100);
+  await page.click("#evmore");
+  step("events card: Show older pages to the end", await until(async () => (await page.locator("#evvl li").count()) === 120 && !(await page.locator("#evmore").isVisible())), await page.locator("#evvmsg").innerText());
+  await page.locator("#evcard").screenshot({ path: `${SHOTS}/07b-events-card.png` });
+  await page.emulateMedia({ colorScheme: "dark" });
+  const evDark = await page.evaluate(() => { const c = getComputedStyle(document.getElementById("evcard")), i = getComputedStyle(document.getElementById("evrepo")); return [c.backgroundColor, c.color, i.backgroundColor, i.color]; });
+  step("events card: dark colours in dark mode", evDark[0] === "rgb(13, 17, 23)" && evDark[1] === "rgb(230, 237, 243)" && evDark[2] === "rgb(21, 27, 35)" && evDark[3] === "rgb(230, 237, 243)", evDark.join(" | "));
+  await page.locator("#evcard").screenshot({ path: `${SHOTS}/07c-events-card-dark.png` });
+  await page.emulateMedia({ colorScheme: "light" });
+  for (const [w, h, name] of [[360, 740, "a small phone"], [430, 932, "a big phone"], [820, 1180, "a tablet"], [1920, 1080, "1080p"], [2560, 1440, "2K"]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(150);
+    const fit = await page.evaluate(() => { const card = document.getElementById("evcard"), cr = card.getBoundingClientRect(), out = [];
+      for (const x of card.querySelectorAll("*")) { const r = x.getBoundingClientRect(); if (r.width && (r.right > cr.right + 1 || r.left < cr.left - 1)) out.push(x.id || x.tagName.toLowerCase()); }
+      return { out, right: Math.round(cr.right), screen: document.documentElement.clientWidth, width: Math.round(cr.width) }; });
+    step(`events card fits ${name} (${w} px)`, fit.out.length === 0 && fit.right <= fit.screen + 1 && fit.width <= 961, `card ${fit.width} px, right edge ${fit.right} of ${fit.screen}${fit.out.length ? "; sticking out: " + fit.out.join(", ") : ""}`);
+    if (w === 360) await page.locator("#evcard").screenshot({ path: `${SHOTS}/07d-events-card-phone.png` });
+  }
+  await page.setViewportSize({ width: 1400, height: 900 });
 
   // Usage dashboard (2026-12-09): the runner is not part of this test, so the page's usage call gets sample data.
   const U = { enabled: true, days: ["2026-12-07", "2026-12-08"], missing: ["2026-12-06"], test_calls: { calls: 4, errors: 2, included: false },

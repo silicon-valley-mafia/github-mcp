@@ -43,8 +43,9 @@ export function newestRuns(runs) {
   return out;
 }
 
-function gh(env, path, init = {}) {
-  return fetch(`https://api.github.com/repos/${path}`, {
+// f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
+function gh(env, path, init = {}, f = fetch) {
+  return f(`https://api.github.com/repos/${path}`, {
     ...init,
     headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
       "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp",
@@ -56,7 +57,7 @@ async function json(r) { try { return await r.json(); } catch { return {}; } }
 async function drain(r) { try { await r.body?.cancel(); } catch { /* nothing to free */ } }
 
 // -> { result: "off" | "wait" | "error: .." | "ok", reran: [...], skipped: [...] }
-export async function rerunDroppedTick(env, now = new Date()) {
+export async function rerunDroppedTick(env, now = new Date(), f = fetch) {
   const cfg = rerunConfig(env);
   if (!cfg.on) return { result: "off" };
   if (!cfg.repos.length || !env.MCP_GH_PAT) return { result: "error: GH_REPO / MCP_GH_PAT not set" };
@@ -68,14 +69,14 @@ export async function rerunDroppedTick(env, now = new Date()) {
   for (const repo of cfg.repos) {
     if (reran.length >= PER_TICK) break;
     try {
-      const r = await gh(env, `${repo}/actions/runs?per_page=100&created=${encodeURIComponent(">=" + since)}`);
+      const r = await gh(env, `${repo}/actions/runs?per_page=100&created=${encodeURIComponent(">=" + since)}`, {}, f);
       if (r.status !== 200) { await drain(r); errors.push(`${repo}: runs ${r.status}`); continue; }
       const runs = newestRuns((await json(r)).workflow_runs);
       for (const run of runs) {
         if (reran.length >= PER_TICK) break;
         if (run.status !== "completed" || run.conclusion !== "failure") continue;
         const attempt = Number(run.run_attempt) || 1;
-        const j = await gh(env, `${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
+        const j = await gh(env, `${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, {}, f);
         if (j.status !== 200) { await drain(j); errors.push(`${repo}#${run.id}: jobs ${j.status}`); continue; }
         const dropped = noRunnerOnly((await json(j)).jobs);
         if (!dropped) continue; // a real failure (or nothing dropped): never re-run
@@ -85,10 +86,10 @@ export async function rerunDroppedTick(env, now = new Date()) {
         // still be its branch's head (deleted branch / newer push / fork branch -> skip); a pull_request run must still
         // list its PR (GitHub fills pull_requests only for open same-repository PRs).
         if (run.event === "pull_request" && !(Array.isArray(run.pull_requests) && run.pull_requests.length)) { skipped.push({ ...item, reason: "pull request not open" }); continue; }
-        const b = await gh(env, `${repo}/branches/${encodeURIComponent(run.head_branch || "")}`);
+        const b = await gh(env, `${repo}/branches/${encodeURIComponent(run.head_branch || "")}`, {}, f);
         const head = b.status === 200 ? ((await json(b)).commit || {}).sha : (await drain(b), null);
         if (!run.head_branch || head !== run.head_sha) { skipped.push({ ...item, reason: head ? "branch moved on (newer commit)" : "branch gone" }); continue; }
-        const p = await gh(env, `${repo}/actions/runs/${run.id}/rerun-failed-jobs`, { method: "POST", body: "{}" });
+        const p = await gh(env, `${repo}/actions/runs/${run.id}/rerun-failed-jobs`, { method: "POST", body: "{}" }, f);
         await drain(p);
         if (p.status === 201 || p.status === 204 || p.status === 200) reran.push({ ...item, at: now.toISOString() });
         else errors.push(`${repo}#${run.id}: re-run refused ${p.status}`);

@@ -11,6 +11,8 @@
 //    sign-in ends (RFC 9700 2.2.2).
 // Without the AUTH_GUARD binding (local mode, old deploys) the same logic runs on KV as before (not serialized).
 
+import { evApply } from "./admin-events.js"; // the admin-event queue: pure steps, applied one at a time
+
 export const FAIL_WINDOW_MS = 15 * 60000;
 export const FAIL_MAX = 5; // per address
 export const FAIL_MAX_ALL = 50; // all addresses together (a wide attack still stops, but needs 10x more tries)
@@ -172,6 +174,20 @@ export class AuthGuard {
       else await this.state.storage.delete(`doc:${b.name}`); // too big / unknown: KV only
       return Response.json({ ok: true });
     }
+    // Weekly admin-event files: the queue of events not yet in the repository (one stored value, "ev"). It is used
+    // only on the object instance named EV_INSTANCE - NOT the "auth" instance that sign-in, refresh, revoke and the
+    // state lock use - so queue work can never make a sign-in wait. The steps are evApply (admin-events.js); the
+    // time and new ids are given here, not by the caller.
+    if (b.op === "ev") {
+      let out = { error: "bad op" };
+      await this.state.blockConcurrencyWhile(async () => {
+        const args = b.args && typeof b.args === "object" ? b.args : {};
+        const r = evApply(await this.state.storage.get("ev"), { ...args, now: Number.isFinite(b.test_now) ? b.test_now : now, new_id: crypto.randomUUID() });
+        if (r.changed) await this.state.storage.put("ev", r.state);
+        out = r.out;
+      });
+      return Response.json(out);
+    }
     return Response.json({ error: "bad op" }, { status: 400 });
   }
   async sweep(now) {
@@ -306,3 +322,30 @@ export async function withNamedLock(env, name, fn, ttl_ms = 60000, wait_ms = 250
   finally { if (token) await call(env, { op: "unlock", name, token }); }
 }
 export const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
+
+// ---- weekly admin-event files: the queue ----
+// evCall(env, args) -> the step's answer, or null when the queue could not be reached (the caller tries again
+// later; nothing is taken as done). With the AUTH_GUARD binding every step runs inside an object of the same
+// class but ANOTHER instance (EV_INSTANCE): its own storage, its own request line. Nothing here touches the "auth"
+// instance or the state lock. Without the binding (local mode, tests) the same steps run on a copy in this
+// isolate's memory: no KV key, not kept across restarts.
+export const EV_INSTANCE = "admin-events";
+let evMem = new WeakMap();
+export function _resetEvMemory() { evMem = new WeakMap(); }
+export async function evCall(env, args, testNow) {
+  if (!env) return null;
+  if (env.AUTH_GUARD) {
+    try {
+      const st = env.AUTH_GUARD.get(env.AUTH_GUARD.idFromName(EV_INSTANCE));
+      const r = await st.fetch("https://auth-guard/", { method: "POST", body: JSON.stringify({ op: "ev", args, ...(Number.isFinite(testNow) ? { test_now: testNow } : {}) }) });
+      return r.ok ? await r.json() : null;
+    } catch { return null; }
+  }
+  const key = env.__rawState || env.STATE;
+  if (!key || typeof key !== "object") return null;
+  try {
+    const r = evApply(evMem.get(key), { ...args, now: Number.isFinite(testNow) ? testNow : Date.now(), new_id: crypto.randomUUID() });
+    if (r.changed) evMem.set(key, r.state);
+    return JSON.parse(JSON.stringify(r.out));
+  } catch { return null; }
+}

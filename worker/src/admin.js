@@ -29,7 +29,9 @@ export const ADMIN_VIEWS = [["overview", "Overview"], ["connections", "Connectio
 const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
-import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW } from "./backups.js";
+import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
+import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -48,6 +50,18 @@ const notFound = () => j({ error: "not found" }, 404);
 async function loadState(env) {
   const s = await env.STATE.get("admin", "json");
   if (!s || !s.enabled) return null;
+  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
+    await expireAdmin(env, s);
+    return null;
+  }
+  return s;
+}
+
+// The newest admin doc decides (read under the state lock, where the lock object's copy is used); the lock is held
+// for that one read only. Expired -> no access, and the page is deleted as in loadState, WITHOUT the lock.
+async function loadStateFresh(env) {
+  const s = await withStateLock(env, (e) => e.STATE.get("admin", "json"));
+  if (!s || !s.enabled) return null;
   if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await expireAdmin(env, s); return null; }
   return s;
 }
@@ -57,26 +71,43 @@ async function loadState(env) {
 // GitHub), so it starts the workflow "admin page - DISABLE", which deletes the file. A KV mark "admin_cleanup" keeps
 // the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
 // run out while nobody opens the page.
-async function expireAdmin(env, s) {
+// The timer of the admin doc `s` ran out: main's two KV writes, in main's order, and nothing else - `delete admin`,
+// then `put admin_cleanup`. No state lock is taken here (piece 8d: exactly as on main 9db92a5d; a caller that
+// already holds the lock - a save - keeps it, as on main). A page that is switched on again while this delete is on
+// its way is not protected, as on main; that guard is on the list for the full version.
+// Event files: the page's receipts are not kept across this (smaller version). The copy this request had in hand
+// anyway is offered to the queue once more - AFTER main's two writes, never waited for, no KV call, no lock (with
+// the lock held: after it was given back; without an after-lock list it is left out). What does not get there is
+// counted as dropped when the queue can be told, else only logged.
+async function deleteExpired(env, s) {
   await env.STATE.delete("admin");
   await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  if (!env.__stateLocked) lastOffer(env, s);
+  else if (Array.isArray(env.__afterLock)) env.__afterLock.push((e) => lastOffer(e, s));
+}
+async function expireAdmin(env, s) {
+  await deleteExpired(env, s);
+  // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
+  // it must not be waited for - every other sign-in and save would wait behind it. The page is off already and the
+  // mark is stored, so the call runs right after the lock is given back, or (no such list) at the next cron run.
+  if (env.__stateLocked) {
+    if (Array.isArray(env.__afterLock) && !env.__afterLock.includes(adminCleanupTick)) env.__afterLock.push(adminCleanupTick);
+    return;
+  }
   await adminCleanupTick(env);
 }
 
 // Returns "none" | "dispatched" | "error: ..". Safe to call often: does nothing without a mark.
-export async function adminCleanupTick(env) {
+export async function adminCleanupTick(env, f = fetch) { // f: the cron hands in a fetch that counts its calls (S8)
   const s = await env.STATE.get("admin", "json");
-  if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
-    await env.STATE.delete("admin");
-    await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
-  }
+  if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) await deleteExpired(env, s);
   const mark = await env.STATE.get("admin_cleanup", "json");
   if (!mark) return "none";
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
   let status = 0;
   try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${env.ADMIN_DISABLE_WORKFLOW || "admin-disable.yml"}/dispatches`, {
+    const r = await f(`https://api.github.com/repos/${repo}/actions/workflows/${env.ADMIN_DISABLE_WORKFLOW || "admin-disable.yml"}/dispatches`, {
       method: "POST",
       headers: { authorization: `Bearer ${env.MCP_GH_PAT}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28",
         "user-agent": "custom-github-mcp", "content-type": "application/json" },
@@ -103,11 +134,11 @@ export async function adminCleanupTick(env) {
 // the request until the dispatch succeeded; the cron trigger retries it. Many saves in a row = one pending run
 // (concurrency group in the workflow).
 export const SNAPSHOT_KEY = "profiles_snapshot";
-async function dispatchWorkflow(env, file, inputs = null) {
+async function dispatchWorkflow(env, file, inputs = null, f = fetch) {
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return -1;
   try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
+    const r = await f(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
       method: "POST",
       headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp", "content-type": "application/json" },
@@ -173,11 +204,11 @@ export async function requestSnapshot(env, reason) {
   return snapshotTick(env);
 }
 // Returns "none" | "off" | "dispatched" | "error: ..". Safe to call often (cron): does nothing without a mark.
-export async function snapshotTick(env) {
+export async function snapshotTick(env, f = fetch) { // f: the cron hands in a fetch that counts its calls (S8)
   const mark = await env.STATE.get(SNAPSHOT_KEY, "json").catch(() => null);
   if (!mark) return "none";
   if (String(env.PROFILE_SNAPSHOTS || "on").toLowerCase() === "off") { await env.STATE.delete(SNAPSHOT_KEY); return "off"; }
-  const status = await dispatchWorkflow(env, env.SNAPSHOT_WORKFLOW || "profiles-snapshot.yml");
+  const status = await dispatchWorkflow(env, env.SNAPSHOT_WORKFLOW || "profiles-snapshot.yml", null, f);
   if (status < 0) return "error: GH_REPO / MCP_GH_PAT not set";
   if (status === 204 || status === 200) { await env.STATE.delete(SNAPSHOT_KEY); return "dispatched"; }
   mark.tries = (Number(mark.tries) || 0) + 1;
@@ -223,6 +254,18 @@ export const SETTING_RULES = {
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
+// Who applied settings: one of a few known labels, never the caller's own words. The label goes into the stored
+// settings, the snapshot reason, Recent admin events and the event files, so free text (an address, a credential)
+// must not get in. Callers in this repository: the admin page, the workflows deploy / worker-settings /
+// e2e-layout (through /admin/control), and a restore ("restore latest", "restore save:<name>", "restore commit:<sha>").
+export const SETTINGS_SOURCES = ["admin page", "workflow", "deploy", "worker-settings workflow", "layout test", "layout test restore"];
+export function settingsSource(source) {
+  const s = typeof source === "string" ? source.trim() : "";
+  if (SETTINGS_SOURCES.includes(s)) return s;
+  const m = /^restore (latest|save:(.+)|commit:[a-f0-9]{40})$/.exec(s);
+  if (m && (!m[2] || validSaveName(m[2]))) return s;
+  return "workflow (other)";
+}
 export async function applySettings(env, values, source, onSettings, opts = {}) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
   if (!v) return { error: "values (object) required" };
@@ -239,7 +282,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const prev = await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
   for (const k of Object.keys(SETTING_RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
-  const doc = { values: out, updated_at: new Date().toISOString(), source: String(source || "workflow").slice(0, 80) };
+  const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   const s = await env.STATE.get("admin", "json");
@@ -378,8 +421,13 @@ async function suggestions(env) {
   };
 }
 
-async function saveState(env, s) { await env.STATE.put("admin", JSON.stringify(s)); }
-function logEvent(s, what) { s.log = [{ at: new Date().toISOString(), what }, ...(s.log || [])].slice(0, LOG_MAX); }
+// Weekly admin-event files: every log line gets an id that never changes. The line is saved with the change it
+// describes (this one KV write, as before); it is the receipt the event queue is filled from. saveState offers the
+// log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
+// (admin-events-routes.js).
+async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
+// arch (optional): what goes to the event files instead of `what` - a typed summary, for lines that show text the owner typed
+function logEvent(s, what, arch) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, typeof arch === "string" ? { ...e, arch: scrubEvent(arch) } : e); }
 
 export function loginMode(s, env) {
   const m = (s && s.mode) || String(env.ADMIN_LOGIN_MODE || "both").toLowerCase();
@@ -439,6 +487,8 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
+    // Exactly as before the event files: three deletes, no read, no write. Receipts of this page that the event
+    // queue had not taken yet go with it (not kept across switching off in this version; docs/ADMIN.md).
     await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
@@ -454,6 +504,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     // A pending clean-up from an earlier expiry must not run now: it would delete the passcode this run just wrote.
     await env.STATE.delete("admin_cleanup");
     const s = { enabled: true, enabled_at: new Date().toISOString(), pass_hash: b.pass_hash, salt: b.salt, expires_at: null, mode: wanted || (old && old.mode) || null, sessions: [], log: (old && old.log) || [] };
+    carryReceipts(s, old); // B3: the unconfirmed receipts of the doc before (no KV work, nothing awaited)
     logEvent(s, `enabled by workflow (new passcode; earlier sessions ended; login mode: ${loginMode(s, env)})`);
     await saveState(env, s);
     await env.STATE.delete("admin_fail");
@@ -488,7 +539,9 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   }
   if (b.action === "settings") {
     // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
-    const r = await applySettings(env, b.values, String(b.source || "workflow"), onSettings);
+    // B4: "restore ..." is the label of a real restore (backups.js makes it from the restore it runs); a caller
+    // of this route cannot give it
+    const r = await applySettings(env, b.values, /^\s*restore\b/i.test(String(b.source || "")) ? "workflow (other)" : String(b.source || "workflow"), onSettings);
     if (r.error) return j({ error: r.error }, 400);
     return j({ ok: true, applied: r.applied, updated_at: r.updated_at, snapshot: r.snapshot });
   }
@@ -515,7 +568,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
 // WAIT on GitHub or the runner do not hold the state lock for the whole request - a new agent's OAuth sign-in waits
 // on that lock (up to 12 s). Their own KV changes take the lock only around the read-modify-write (logLocked,
 // applySettings under withStateLock); the GitHub / runner calls run outside it.
-const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake"]);
+const LOCK_FREE_PATHS = new Set(["/admin/api/listed", "/admin/api/runner-settings", "/admin/api/repos", "/admin/api/wake", "/admin/api/events"]);
 const LOCK_FREE_FULLAPP = new Set(["run", "graphql", "accounts", "find", "schema", "count"]);
 export async function adminLockFree(request, path) {
   if (request.method !== "POST") return false;
@@ -528,6 +581,12 @@ export async function adminLockFree(request, path) {
   if (!Number.isFinite(len) || len <= 0 || len > 200000) return false;
   try { const b = await request.clone().json(); return !!b && typeof b.action === "string" && LOCK_FREE_FULLAPP.has(b.action); } catch { return false; }
 }
+async function eventsFlushRequest(request, path) {
+  if (path !== "/admin/api/events" || !(await adminLockFree(request, path))) return false;
+  const cl = request.headers.get("content-length");
+  if (cl !== null && !(Number(cl) > 0 && Number(cl) <= 2000)) return false; // a flush request is a few bytes
+  try { const t = await request.clone().text(); if (t.length > 2000) return false; const b = JSON.parse(t); return !!b && b.action === "flush"; } catch { return false; }
+}
 async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");
@@ -538,6 +597,10 @@ export async function handleAdmin(request, env, path, deps) {
   // G9-G12 step 2: every changing admin request (login, saves, restore, control) runs under the state lock
   if (request.method === "GET" || request.method === "HEAD") return handleAdminLocked(request, env, path, deps);
   // Phase 0b: slow page saves skip the state lock but stay in order with each other (lock "admin-slow", S3)
+  // B5 (re-review of PR #435): "Write now" for the event files does not wait in line behind another slow save. Only
+  // one write runs at a time anyway (the queue hands out one job); a second request joins that job and gets ITS
+  // result. The login is checked against the newest admin doc as for every lock-free request.
+  if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
@@ -550,7 +613,12 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
-  const s = deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
+  // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
+  // decides (page on, timer, login) - no unlocked read before it. The lock is held for that read only.
+  const fresh = deps.lockFree || (path === "/admin/api/events" && request.method === "GET");
+  // piece 8d: for that GET only the READ is under the lock. A timer that ran out is handled after the lock was
+  // given back, by main's unlocked steps - on main a GET never holds the state lock while the page is deleted.
+  const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
@@ -603,7 +671,8 @@ async function handleAdminLocked(request, env, path, deps) {
       tiers: TIERS, default_tier: profileFor({ connections: {} }, "", env).tier,
       profiles_enforced: String(env.PROFILES || "on").toLowerCase() !== "off",
       listed: { value: parseListed(env.LISTED_TOOLS).value ?? "", names: listedExtras(env), defaults: DEFAULT_LISTED },
-      ...(await connectionsView(env, clientKeys)), log: s.log || [],
+      // B4: time and text only, cleaned again on the way out (lines logged by an older version); ids stay inside
+      ...(await connectionsView(env, clientKeys)), log: (s.log || []).map((e) => ({ at: e && e.at, what: scrubEvent(e && e.what) })),
     });
   }
 
@@ -911,7 +980,7 @@ async function handleAdminLocked(request, env, path, deps) {
       : b.action === "approve_install" ? `App "${r.approved.name}": approved installation ${r.approved.id} (${r.approved.account})`
       : b.action === "revoke_install" ? `App "${r.revoked.name}": revoked installation ${r.revoked.id} (${r.revoked.account})`
       : b.action === "remove" ? `removed "${String(b.name)}"` : b.action === "default" ? `default preference ${r.prefer_default}`
-      : b.action === "rules" ? `repository rules: ${r.repo_rules.length ? r.repo_rules_text.split("\n").join("; ") : "none"}`
+      : b.action === "rules" ? `repository rules: ${r.repo_rules.length} rule(s) saved` // B4: not the editor text (it keeps typed comments)
       : b.action === "internal" ? `internal actions use: ${r.internal_token || "auto"}` : `"${String(b.name)}" prefers ${String(b.prefer)}`;
     logEvent(s, `extra token: ${what}`);
     await saveState(env, s);
@@ -1034,7 +1103,8 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!all[name] && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
       const n = normalizeProfile(f, "read-only");
       all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
-      logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`);
+      // B4: Recent admin events shows the line as before; the event files get the tier and a COUNT of the repo patterns, not what was typed
+      logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`, `preset "${name}" saved: ${n.tier}, ${n.repos.length} repo pattern(s)`);
     } else if (b.action === "delete") {
       if (!all[name]) return j({ error: `no preset "${name}"` }, 404);
       delete all[name];
@@ -1061,6 +1131,16 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!deps.wake) return j({ error: "not available" }, 501);
     try { await deps.wake(env); } catch (e) { return j({ error: String((e && e.message) || e).slice(0, 160) }, 502); }
     return j({ ok: true, note: "runner starting: it is usually up in about a minute" });
+  }
+
+  // Weekly admin-event files (admin-events-routes.js). GET: config, outbox numbers and the week files, or one week
+  // with ?path=events/YYYY/Www.jsonl (&before= for older pages); reads only. POST {action:"config"|"flush"}: lock-free
+  // (GitHub I/O); its own KV writes are single keys of their own, the event line goes through logLocked.
+  if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url, { s }); return j(r.body, r.status); }
+  if (path === "/admin/api/events" && request.method === "POST") {
+    const r = await eventsPost(env, await readBody(request), { s });
+    if (r.log) await logLocked(env, r.log);
+    return j(r.body, r.status);
   }
 
   // #135 status panel + alerts. Reads only (no KV write): health record, the runner's live /status (if one is
@@ -1191,7 +1271,7 @@ body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 .warn{color:#9a6700}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.pk{margin:.2rem 0 .4rem}.chip{display:inline-block;margin:.1rem .2rem .1rem 0;padding:0 .1rem 0 .4rem;border:1px solid #8c959f;border-radius:10px;background:#f6f8fa}.chip button{border:0;background:none;padding:0 .3rem;cursor:pointer;color:#cf222e}.pkb{margin-top:.2rem;padding:.3rem;border:1px solid #d0d7de;border-radius:4px;max-height:220px;overflow:auto}.pkb input{width:100%;box-sizing:border-box;margin-bottom:.3rem}.pko button{margin:.1rem .2rem .1rem 0;border:1px solid #d0d7de;border-radius:10px;background:#fff;cursor:pointer}.pko button.on{background:#ddf4ff;border-color:#0969da}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}.evc{--evb:#fff;--evf:#1f2328;--evm:#656d76;--evl:#d0d7de;--evi:#fff;--eve:#cf222e;--evo:#1a7f37;color-scheme:light;margin-top:1rem;padding:.8rem 1rem;border:1px solid var(--evl);border-radius:8px;background:var(--evb);color:var(--evf);max-width:60rem;box-sizing:border-box}.evc h3{margin:.3rem 0 .5rem;font-size:1rem}.evc .muted{color:var(--evm)}.evc .err{color:var(--eve)}.evc .ok{color:var(--evo)}.evc input,.evc select,.evc button{min-height:2.2rem;box-sizing:border-box;max-width:100%;color:var(--evf);background:var(--evi);border:1px solid var(--evl);border-radius:4px}.evc button{cursor:pointer;padding:.25rem .8rem}.evc button:disabled{cursor:default;opacity:.55}.evc input[type=checkbox]{min-height:0;width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.3rem}.evg{display:grid;grid-template-columns:minmax(7rem,max-content) minmax(0,28rem);gap:.5rem .8rem;align-items:center}.evg .evchk{grid-column:1/-1}.evg input:not([type=checkbox]),.evg select{width:100%}.evw,.evl{list-style:none;padding:0;margin:.3rem 0}.evw li{display:inline-block;margin:.15rem .4rem .15rem 0}.evl{max-height:28rem;overflow:auto}.evl li{padding:.35rem 0;border-top:1px solid var(--evl);overflow-wrap:anywhere}.evl time{color:var(--evm);margin-right:.6rem}@media (max-width:600px){.evc{padding:.6rem}.evg{grid-template-columns:minmax(0,1fr)}.evc button{min-height:2.75rem}.evl time{display:block}}@media (prefers-color-scheme:dark){.evc{--evb:#0d1117;--evf:#e6edf3;--evm:#9198a1;--evl:#3d444d;--evi:#151b23;--eve:#ff7b72;--evo:#3fb950;color-scheme:dark}}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
@@ -1287,7 +1367,18 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p>variables (JSON, optional)<br><textarea id="fagv" rows="2" cols="60" spellcheck="false"></textarea></p>
 <p>account: <input id="faga" class="s9"> <button id="fagdry">Dry run</button> <button id="fagrun" class="danger">Run</button> <span id="fagmsg"></span></p><pre id="fagout" class="fout"></pre></details>
 </section><section data-v="overview"${hid("overview")}>
-<h2>Recent admin events</h2><ul id="log" class="muted"></ul></section></div>
+<h2>Recent admin events</h2><ul id="log" class="muted"></ul>
+<div class="evc" id="evcard"><h3>Keep the events for good</h3>
+<p class="muted">The list above shows only the last 50 events. Switch this on and every event is also written to a repository of yours, one file per week. Lines are only ever added, never changed.</p>
+<p id="evstat" class="muted" role="status"></p>
+<div class="evg"><label class="evchk" for="evon"><input type="checkbox" id="evon"> Write the events to a repository</label>
+<label for="evrepo">Repository</label><input id="evrepo" list="evrepos" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false"><datalist id="evrepos"></datalist>
+<label for="evbranch">Branch</label><input id="evbranch" placeholder="main" autocomplete="off" autocapitalize="off" spellcheck="false">
+<span>Written with</span><span id="evwith">the main token</span></div>
+<p id="evnote" class="muted"></p>
+<p><button type="button" id="evsave" disabled>Save</button> <button type="button" id="evflush" disabled>Write now</button> <button type="button" id="evretry" hidden>Try again</button> <button type="button" id="evack" hidden>I have checked the week list</button> <span id="evmsg" role="status"></span></p>
+<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
+<div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
 <script nonce="${nonce}">
 const VIEW=${JSON.stringify(view)};
@@ -1417,7 +1508,7 @@ $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.
 if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
-$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad()}}
+$("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad();evLoad()}}
 let rsLoaded=false;
 async function rpLoad(){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
 $("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
@@ -1592,6 +1683,73 @@ const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);re
 $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
+/* events card */
+/* piece 8e: evGen counts the actions of this card (Save, Write now, Try again, I have checked). Every reply is used only if no newer action has started since its request was sent; evSeq orders the card's own reads the same way. */
+let evD=null,evW=null,evOk=false,evBusy=false,evUnk=false,evPend=null,evGen=0,evSeq=0;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+const evSay=(t,ok)=>{$("evmsg").innerHTML='<span class="'+(ok?"ok":"err")+'">'+esc(t)+"</span>"};
+const evApi=async(p,b,ms)=>{try{return await api(p,b,ms)}catch(e){return {s:0,d:null,lost:true}}};
+const evId=()=>{const a=new Uint8Array(12);if(typeof crypto!=="undefined"&&crypto.getRandomValues)crypto.getRandomValues(a);else for(let i=0;i<a.length;i++)a[i]=Math.floor(Math.random()*256);return "op-"+Array.from(a,(b)=>b.toString(16).padStart(2,"0")).join("")};
+const evForm=()=>({on:$("evon").checked,repo:$("evrepo").value.trim(),branch:$("evbranch").value.trim()});
+const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!==!!c.on||f.repo!==c.repo||(f.branch||"main")!==(c.branch||"main")};
+function evGate(){const ok=evOk&&!evBusy&&!evUnk&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
+const pre=evD&&evD.cfg_unconfirmed?"Saved state unconfirmed - reload (Try again). Last known: ":"Saved: ";$("evnote").textContent=!evOk?"":(evD.cfg.repo?pre+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:pre+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
+/* -> true: shown; false: could not be loaded; null: the answer was overtaken (a newer action or a newer read) and was dropped untouched */
+async function evLoad(fill){if(!onPage("overview"))return false;const g=evGen,q=++evSeq,r=await evApi("/admin/api/events"),s=r.s,d=r.d;
+if(g!==evGen||q!==evSeq)return null;
+if(s!==200||!d||!d.cfg){if(s!==401){if(r.lost)evSay("The server could not be reached. Nothing was loaded; what you typed is still here.");else $("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
+if(d.cfg_unconfirmed&&evOk&&evD.cfg.rev>d.cfg.rev)d.cfg=evD.cfg;
+else if(evOk&&Number.isFinite(evD.cfg.rev)&&d.cfg.rev<evD.cfg.rev){/* settings older than the ones already shown never replace them */evSay("An older answer arrived late and was not used. Press Try again; if this stays, reload the page.");$("evretry").hidden=false;evGate();return false}
+const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;evUnk=!!evPend;$("evretry").hidden=!(d.cfg_unconfirmed||evPend);const c=d.cfg,o=d.outbox,l=d.last,rc=d.receipts;
+if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
+const n=o?o.count+(o.unqueued||0):0,nf=o&&o.full?o.full.length:0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",nf?nf+(nf===1?" week file is":" week files are")+" full; "+(nf===1?"its":"their")+" events wait":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
+evGate();
+$("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
+if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
+sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
+for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
+$("evretry").onclick=async()=>{if(evBusy)return;const g=++evGen;$("evmsg").textContent="loading…";const ok=await evLoad();if(g!==evGen)return;if(evPend)await evCheck();else if(ok)$("evmsg").textContent=evD.cfg_unconfirmed?"The saved state is still unconfirmed.":""};
+/* S12: what did THIS click lead to? Asked by the id that was sent with it; anything short of a clear answer is "unknown". */
+async function evCheck(){if(!evPend)return;const op=evPend.op,g=evGen;evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Asking the server about this write…");
+const r=await evApi("/admin/api/events?op="+encodeURIComponent(op)),d=r.d,st=r.s===200&&d&&d.op===op&&typeof d.state==="string"?d.state:"",res=d&&d.result;let t,ok=false;
+if(g!==evGen||!evPend||evPend.op!==op)return;/* piece 8d: meanwhile the owner acknowledged, or clicked again: this answer is about a click no longer shown - dropped, it changes nothing */
+if(st==="done"&&res&&Array.isArray(res.wrote)){ok=res.ok===true;t="The answer did not arrive, but this write is on record: it "+(ok?(res.wrote.length?"wrote "+res.wrote.join(", "):"had nothing new to write"):"failed"+(res.error?" ("+res.error+")":""))+"."}
+else if(st==="nothing"){ok=true;t="The answer did not arrive. On record for this click: nothing was waiting, so nothing was written."}
+else if(st==="running"){$("evretry").hidden=false;evSay("This write is still running. Wait a moment, then press Try again.");return}
+else if(st){/* the server answered, and has no record that settles it (none: not arrived yet, or no longer kept). Asking again can not settle it either. */
+$("evretry").hidden=false;$("evack").hidden=false;evSay("Outcome unknown - check the week list below. The server has no record that says what this click did: it may or may not have written. Try again asks the server once more. When you have looked at the files yourself, press I have checked the week list - nothing is sent again.");return}
+else{$("evretry").hidden=false;evSay("Outcome unknown - check the week list below before you write again. Then press Try again.");return}
+evPend=null;evUnk=false;$("evack").hidden=true;evGate();evSay(t,ok);await evLoad();if(g===evGen)evSay(t,ok)}
+/* the way back after an unknown outcome: the owner looked. Reads the card again (GET only); the click is NOT sent again. */
+$("evack").onclick=async()=>{if(evBusy)return;const g=++evGen;evPend=null;$("evack").hidden=true;$("evmsg").textContent="loading…";const ok=await evLoad();if(g===evGen&&ok)evSay("The outcome of that click stays unknown. The card shows what is saved and waiting now.")};
+$("evsave").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
+if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
+if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
+let r;const g=++evGen;evBusy=true;evGate();$("evmsg").textContent="saving…";try{r=await evApi("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev})}finally{evBusy=false;evGate()}
+if(r.lost||(r.d&&r.d.unknown===true)||(r.s===200&&!(r.d&&r.d.cfg&&Number.isFinite(r.d.cfg.rev)))){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Checking what is saved…");
+const l=await evLoad();if(g!==evGen)return;if(l===false){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive, and what is saved could not be read. It may or may not be saved. Press Try again before you save again.");return}
+if(evD.cfg_unconfirmed){evSay("Outcome unknown: the answer did not arrive, and the saved state is unconfirmed just now - reload (press Try again) before you save again.");return}
+const n=evD.cfg;if(n.rev===c.rev){evUnk=true;$("evretry").hidden=false;evGate();evSay("Outcome unknown - the save may still arrive. At the last read the saved settings were still the old ones. Reload in a moment (press Try again) before you save again. What you typed is still here; nothing is sent again by itself.")}
+else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
+else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
+const {s,d}=r;if(s!==200){$("evmsg").innerHTML=evErr(d,s);await evLoad();if(g!==evGen)return;$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
+if(d.cfg&&Number.isFinite(d.cfg.rev))evD.cfg=d.cfg;evGate();evSay("saved",true);if(d.note)alert(d.note);
+const l=await evLoad(true);if(g!==evGen)return;if(l===false)evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
+$("evflush").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null,op=evId();
+if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
+let r;const g=++evGen;evBusy=true;evGate();$("evmsg").textContent="writing…";try{r=await evApi("/admin/api/events",{action:"flush",rev:c.rev,op},60000)}finally{evBusy=false;evGate()}
+if(r.lost||(r.s===200&&!(r.d&&Array.isArray(r.d.wrote)))){evPend={op};await evCheck();return}
+const {s,d}=r,out=()=>{$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+out();await evLoad();if(g===evGen)out()};
+evGate();
+async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
+const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;
+if(s!==200){$("evvmsg").innerHTML=evErr(d,s);$("evmore").hidden=!evW.next;return}
+$("evvl").insertAdjacentHTML("beforeend",d.events.map((e)=>"<li><time>"+esc(evTime(e.at))+"</time>"+esc(e.text)+"</li>").join(""));evW.n+=d.events.length;evW.next=d.more?d.next:null;$("evmore").hidden=!d.more;
+$("evvmsg").textContent=evW.n+" of "+d.total+" events, newest first"+(d.bad?" · "+d.bad+" lines could not be read":"");if(!before)$("evview").scrollIntoView({block:"nearest"})}
+$("evweeks").addEventListener("click",(e)=>{const b=e.target.closest("button[data-evw]");if(b)evOpen(b.dataset.evw)});
+$("evmore").onclick=()=>{if(evW&&evW.next)evOpen(evW.path,evW.next)};
+$("evclose").onclick=()=>{evW=null;$("evview").hidden=true};
+/* end events card */
 load();
 </script></body></html>`;
   return new Response(html, {
