@@ -9,45 +9,53 @@
 //                                                    (connection_id, state): active grants and due times
 //   epochs(id, body)                                 exactly one record "gate": stop epoch/active, feature switch,
 //                                                    default tier, seq, active ids
-//   receipts(id, body)                               one idempotency receipt per request id (looked up by key)
-//   events(id, body)                                 append-only; never read here - the PRIMARY KEY makes an event
-//                                                    id unique for ever (a duplicate INSERT throws -> rollback)
-// Reads and commands load only the SCOPE they need (step 3b-1 fix, gaOA01 blocker 1): the gate, the target row, the
-// active grants (all of them for a command - bounded by the hard active ceiling - or the target's for a read), a
-// grant named by the command and the rows of loaded grants, and the ONE receipt of the request id. History (events,
-// ended grants, other receipts) is never loaded, so the cost does not grow with history.
-// A replay (the request id already has a receipt) is answered READ-ONLY: no reducer housekeeping is persisted.
-import { applyTimed, loadState, admit, activeGrantOf, emptyState } from "./timed-access.js";
+//   receipts(id, at_ms, tombstone, body)             one idempotency receipt per request id (looked up by key);
+//                                                    indexed by (tombstone, at_ms) for bounded compaction
+//   events(id, body)                                 append-only; never read except "is there any record" when the
+//                                                    gate is missing - the PRIMARY KEY makes an event id unique
+// Reads and commands load only the SCOPE they need: the gate, the target row, the active grants (all of them for a
+// command - bounded by the hard active ceiling - or the target's for a read), a grant named by the command and the
+// rows of loaded grants, and the ONE receipt of the request id. History is never loaded.
+// A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
+// COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
+import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS } from "./timed-access.js";
 
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
+export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
 const GATE = "gate";
+const GRANT_ID = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const put = (map, k, v) => Object.defineProperty(map, k, { value: v, writable: true, enumerable: true, configurable: true });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-const unavailable = (reason) => ({ ok: false, available: false, shadow_only: true, reason: "unavailable", detail: reason });
-// admission reasons that are VERIFIED baseline facts; anything else with a grant present is an integrity failure
-// (forged / inconsistent terms or versions) and is reported as unavailable, never as a comparable decision
+const code = (s) => String(s).replace(/[^a-z_]/g, "").slice(0, 40);
+const unavailable = (reason) => ({ ok: false, available: false, shadow_only: true, reason: "unavailable", detail: code(reason) });
+// admission reasons that are VERIFIED baseline facts (only after the grant itself was verified, see read())
 export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_off", "stopped", "ended", "not_started", "connection_expired", "disabled"]);
 
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
+  createReceipts: "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, body TEXT NOT NULL)",
   indexActive: "CREATE INDEX IF NOT EXISTS grants_active ON grants (state, due_ms)",
   indexConn: "CREATE INDEX IF NOT EXISTS grants_conn ON grants (connection_id, state)",
+  indexReceipts: "CREATE INDEX IF NOT EXISTS receipts_age ON receipts (tombstone, at_ms)",
   gate: "SELECT id, body FROM epochs",
   byId: (t) => `SELECT id, body FROM ${t} WHERE id = ?`,
   anyRow: (t) => `SELECT id FROM ${t} LIMIT 1`,
   grantById: "SELECT id, connection_id, state, body FROM grants WHERE id = ?",
   grantsActive: "SELECT id, connection_id, state, body FROM grants WHERE state = ? ORDER BY due_ms",
   grantsActiveFor: "SELECT id, connection_id, state, body FROM grants WHERE connection_id = ? AND state = ?",
+  expiredReceipts: "SELECT id, body FROM receipts WHERE tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
   upsertKV: (t) => `INSERT INTO ${t} (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
+  upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, body = excluded.body",
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
 });
 export const ALL_STATEMENTS = Object.freeze([
-  ...["rows", "epochs", "receipts", "events"].map(SQL.createKV), SQL.createGrants, SQL.indexActive, SQL.indexConn, SQL.gate,
-  ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts"].map(SQL.anyRow), SQL.grantById, SQL.grantsActive,
-  SQL.grantsActiveFor, ...["rows", "epochs", "receipts"].map(SQL.upsertKV), SQL.upsertGrant, SQL.insertEvent,
+  ...["rows", "epochs", "events"].map(SQL.createKV), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
+  SQL.indexReceipts, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events"].map(SQL.anyRow),
+  SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
+  SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent,
 ]);
 
 class Corrupt extends Error {}
@@ -60,8 +68,8 @@ export class TimedShadow {
     this.sql = ctx.storage.sql;
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
-    for (const t of ["rows", "epochs", "receipts", "events"]) this.sql.exec(SQL.createKV(t));
-    this.sql.exec(SQL.createGrants); this.sql.exec(SQL.indexActive); this.sql.exec(SQL.indexConn);
+    for (const t of ["rows", "epochs", "events"]) this.sql.exec(SQL.createKV(t));
+    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts]) this.sql.exec(q);
   }
 
   // No public surface: only the Worker-held binding's RPC methods (later) may reach the records.
@@ -73,18 +81,20 @@ export class TimedShadow {
     try { return JSON.parse(body); } catch { throw new Corrupt("bad_json"); }
   }
   // Scoped load. scope = { rowIds: [...], grants: "all" | connection_id, grantId?, receiptId? }.
-  // Returns { raw, bodies } where raw is a module state limited to the scope (active_ids filtered to the loaded
-  // grants for a per-connection read) and bodies holds the stored text of every loaded record (for the write delta).
   #load(scope) {
     const bodies = { rows: new Map(), grants: new Map(), receipts: new Map(), epochs: new Map() };
     const gates = this.#rows(SQL.gate);
     if (gates.length === 0) {
-      for (const t of ["rows", "grants", "receipts"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
+      // fresh only when EVERY table is empty (an events-only or rows-only database is damaged, never re-initialised)
+      for (const t of ["rows", "grants", "receipts", "events"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
       return { raw: emptyState(), bodies, fresh: true };
     }
     if (gates.length !== 1 || gates[0].id !== GATE) throw new Corrupt("bad_gate");
     const gate = this.#parse(gates[0].body);
-    if (!isObj(gate) || ["rows", "grants", "receipts"].some((k) => own(gate, k)) || !Array.isArray(gate.active_ids)) throw new Corrupt("bad_gate");
+    if (!isObj(gate) || ["rows", "grants", "receipts"].some((k) => own(gate, k))) throw new Corrupt("bad_gate");
+    // the SHARED active list is validated whole (types, uniqueness, ceiling) before any per-connection slicing
+    const ids = gate.active_ids;
+    if (!Array.isArray(ids) || ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING || !ids.every((x) => typeof x === "string" && GRANT_ID.test(x)) || new Set(ids).size !== ids.length) throw new Corrupt("bad_gate_ids");
     bodies.epochs.set(GATE, gates[0].body);
     const raw = { ...gate, rows: {}, grants: {}, receipts: {} };
     const addGrant = (r) => {
@@ -96,8 +106,7 @@ export class TimedShadow {
     const active = scope.grants === "all" ? this.#rows(SQL.grantsActive, "active") : this.#rows(SQL.grantsActiveFor, scope.grants, "active");
     for (const r of active) addGrant(r);
     if (typeof scope.grantId === "string") for (const r of this.#rows(SQL.grantById, scope.grantId)) addGrant(r);
-    // the gate's active list must match the indexed active records exactly (for the loaded scope)
-    const want = scope.grants === "all" ? gate.active_ids : gate.active_ids.filter((gid) => typeof gid === "string" && gid.startsWith(`tg_${scope.grants}_`));
+    const want = scope.grants === "all" ? ids : ids.filter((gid) => GRANT_ID.exec(gid)[1] === scope.grants);
     const got = active.map((r) => r.id);
     if (want.length !== got.length || !want.every((x) => got.includes(x))) throw new Corrupt("active_index");
     raw.active_ids = want.slice();
@@ -108,13 +117,19 @@ export class TimedShadow {
     return { raw, bodies, fresh: false };
   }
 
+  #putReceipt(id, rec) {
+    const at = Date.parse(rec && rec.at);
+    if (!Number.isFinite(at)) throw new Corrupt("bad_receipt");
+    this.sql.exec(SQL.upsertReceipt, id, at, rec.tombstone === true ? 1 : 0, JSON.stringify(rec));
+  }
+
   // Write only what the reducer changed among the loaded records; insert the new events.
   #persist(bodies, state, events) {
     const { rows, grants, receipts, ...gate } = state;
     const gateBody = JSON.stringify(gate);
     if (bodies.epochs.get(GATE) !== gateBody) this.sql.exec(SQL.upsertKV("epochs"), GATE, gateBody);
     for (const [id, rec] of Object.entries(rows)) { const b = JSON.stringify(rec); if (bodies.rows.get(id) !== b) this.sql.exec(SQL.upsertKV("rows"), id, b); }
-    for (const [id, rec] of Object.entries(receipts)) { const b = JSON.stringify(rec); if (bodies.receipts.get(id) !== b) this.sql.exec(SQL.upsertKV("receipts"), id, b); }
+    for (const [id, rec] of Object.entries(receipts)) if (bodies.receipts.get(id) !== JSON.stringify(rec)) this.#putReceipt(id, rec);
     for (const [id, g] of Object.entries(grants)) {
       const b = JSON.stringify(g);
       if (bodies.grants.get(id) === b) continue;
@@ -127,8 +142,27 @@ export class TimedShadow {
     }
   }
 
+  // Bounded receipt maintenance (fix 2 NEW d): at most COMPACT_BATCH expired receipts, oldest first, become
+  // tombstones {fp, at, tombstone} (the request id stays refused for ever); a receipt of a still-active grant is
+  // kept (same rule as the reducer). Never runs on a replay.
+  #compact(state, now) {
+    const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
+    const active = new Set(state.active_ids);
+    const rows = this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH + active.size);
+    let n = 0;
+    for (const r of rows) {
+      if (n >= COMPACT_BATCH) break;
+      const rec = this.#parse(r.body);
+      if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
+      if (rec.receipt && active.has(rec.receipt.grant_id)) continue;
+      this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true });
+      n += 1;
+    }
+    return n;
+  }
+
   // One shadow command (start / extend / end / expire / reconcile / permanent_edit / reset / delete / revoke / stop /
-  // resume / disable_feature / enable_feature) -> { ok, shadow_only, receipt, events } or unavailable.
+  // resume / disable_feature / enable_feature) -> { ok, shadow_only, receipt, events, compacted } or unavailable.
   command(action) {
     const now = this.clock();
     const a = isObj(action) ? action : {};
@@ -140,9 +174,12 @@ export class TimedShadow {
         const replay = typeof a.request_id === "string" && L.bodies.receipts.has(a.request_id);
         const r = applyTimed(L.raw, action, { now, limits: this.limits });
         if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
-        // blocker 2: a request id that already has a receipt is answered from it, READ-ONLY (no housekeeping write)
-        if (!replay) this.#persist(L.bodies, r.state, r.events);
-        out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: replay ? 0 : r.events.length };
+        let compacted = 0;
+        if (!replay) { // a replay is answered READ-ONLY
+          this.#persist(L.bodies, r.state, r.events);
+          if (!L.fresh) compacted = this.#compact(r.state, now);
+        }
+        out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: replay ? 0 : r.events.length, compacted };
       });
     } catch (e) {
       return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
@@ -151,23 +188,37 @@ export class TimedShadow {
   }
 
   // One consistent read for comparison. Never returns a profile to act on: only versions and the decision class.
-  // Unverified state (corrupt records, an integrity failure in the grant) -> unavailable, without grant metadata.
+  // The grant is VERIFIED FIRST, independent of the clock and gate: at its own start instant, with this row's versions,
+  // it must be a fully valid elevation (identity, versions, interval, liveness at issuance, canonical patch, terms
+  // hash). Any failure - or any error anywhere - is "unavailable" with no grant, row or decision fields, at every instant.
   read(connection_id) {
-    const now = this.clock();
-    let L;
-    try { L = this.#load({ rowIds: [connection_id], grants: String(connection_id) }); } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
-    const a = admit(L.raw, connection_id, now);
-    if (!a.available) return a.reason === "corrupt_state" ? unavailable("corrupt_state") : { ok: false, available: false, shadow_only: true, reason: a.reason };
-    if (!VERIFIED_REASONS.includes(a.reason)) return unavailable(String(a.reason).replace(/[^a-z_]/g, "").slice(0, 40)); // blocker 3
-    const state = loadState(L.raw).state;
-    const row = state.rows[connection_id];
-    const g = activeGrantOf(state, connection_id);
-    return {
-      ok: true, available: true, shadow_only: true,
-      row: { connection_id, generation: row.generation, policy_rev: row.policy_rev, row_rev: row.row_rev, stored: row.stored },
-      grant: g ? { grant_id: g.grant_id, grant_rev: g.grant_rev, generation: g.generation, stop_epoch: g.stop_epoch, end_at: g.end_at, terms_hash: g.terms_hash } : null,
-      gate: { stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled },
-      decision: { elevated: a.elevated === true, reason: a.reason },
-    };
+    try {
+      const now = this.clock();
+      const L = this.#load({ rowIds: [connection_id], grants: String(connection_id) });
+      const S = loadState(L.raw);
+      if (!S.ok) return unavailable("corrupt_state");
+      const state = S.state;
+      const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
+      const g = row && !row.deleted ? activeGrantOf(state, connection_id) : null;
+      if (g) {
+        const check = timedDecision({ ...row.profile, enabled: true }, g, {
+          now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev,
+          stop_epoch: g.stop_epoch, stop_active: false, feature_enabled: true,
+        });
+        if (check.reason !== "active") return unavailable(check.reason);
+      }
+      const a = admit(L.raw, connection_id, now);
+      if (!a.available) return a.reason === "corrupt_state" ? unavailable("corrupt_state") : { ok: false, available: false, shadow_only: true, reason: code(a.reason) };
+      if (!VERIFIED_REASONS.includes(a.reason)) return unavailable(a.reason);
+      return {
+        ok: true, available: true, shadow_only: true,
+        row: { connection_id, generation: row.generation, policy_rev: row.policy_rev, row_rev: row.row_rev, stored: row.stored },
+        grant: g ? { grant_id: g.grant_id, grant_rev: g.grant_rev, generation: g.generation, stop_epoch: g.stop_epoch, end_at: g.end_at, terms_hash: g.terms_hash } : null,
+        gate: { stop_epoch: state.stop_epoch, stop_active: state.stop_active, feature_enabled: state.feature_enabled },
+        decision: { elevated: a.elevated === true, reason: a.reason },
+      };
+    } catch (e) {
+      return unavailable(e instanceof Corrupt ? e.message : "read_error");
+    }
   }
 }
