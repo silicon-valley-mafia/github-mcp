@@ -2041,7 +2041,21 @@ test("purity: never mutates input; same input -> same output; deep-independent o
   assert.deepEqual([...src.matchAll(/^import .* from "(.*)";$/gm)].map((m) => m[1]), ["./profiles.js", "./full-app.js"]); // both pure parsers
 });
 
-test("not wired: no existing worker file imports timed-access.js (no live behaviour change)", () => {
+test("not wired: the Worker's import graph (from index.js) never reaches a timed-* module; only timed-* files may import timed-access.js", () => {
   const dir = new URL("../src/", import.meta.url);
-  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && f !== "timed-access.js") assert.doesNotMatch(fs.readFileSync(new URL(f, dir), "utf8"), /timed-access/, f);
+  const read = (f) => fs.readFileSync(new URL(f, dir), "utf8");
+  // every relative static or dynamic import, re-export included
+  const importsOf = (f) => [...read(f).matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']\.\/([^"']+)["']/g)].map((m) => m[1]);
+  const seen = new Set(), todo = ["index.js"];
+  while (todo.length) {
+    const f = todo.pop();
+    if (seen.has(f)) continue;
+    seen.add(f);
+    assert.ok(fs.existsSync(new URL(f, dir)), "import target exists: " + f);
+    todo.push(...importsOf(f));
+  }
+  assert.ok(seen.size > 10, "the walk followed the real graph");
+  for (const f of seen) assert.doesNotMatch(f, /^timed-/, "the Worker path reaches " + f);
+  // belt and braces: no non-timed source mentions a timed module by name (shadow modules live in timed-*.js only)
+  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && !f.startsWith("timed-")) assert.doesNotMatch(read(f), /timed-(access|classic|shadow)/, f);
 });
