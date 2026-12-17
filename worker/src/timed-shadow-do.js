@@ -681,7 +681,7 @@ export class TimedShadowCore {
         if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
         const at = new Date(now).toISOString();
         const marks = [];
-        let action = null, outcome = "applied", recover = false;
+        let action = null, outcome = "applied", recover = false, bind = false;
         const sm = this.#syncMark(STOP_MARK);
         if (o.kind === "stop" || o.kind === "resume" || o.kind === "gate") {
           // Review item 5: gate observations are ORDERED by the instant they describe, never by arrival:
@@ -746,6 +746,11 @@ export class TimedShadowCore {
             if (!cur) raw.rows[id] = { generation: 1, deleted: true };
             marks.push([id, stamp({ digest: fingerprint({ deleted: true }), state: "synced", generation: cur ? cur.generation : 1 })]);
             if (!(o.kind === "delete" && !cur)) outcome = "no_row";
+            // Re-review item 7: this ACCEPTED outcome changes the store (the mark) without the reducer, so no receipt
+            // would exist for it. It is bound to its observation here (a receipt under the same request id, written in
+            // this transaction): the identical delivery replays THIS result also after a later seed, and the same
+            // reset with the other live flag finds it and is refused (request_id_reused).
+            bind = true;
           } else if (o.kind === "reset") {
             action = { type: "reset", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin",
               ...(o.live ? { directory: { source: "oauth_directory", connection_id: id, generation: cur.generation, live: true, name: null } } : {}) };
@@ -796,6 +801,12 @@ export class TimedShadowCore {
               src: m0 && own(m0, "src") ? late(m0.src, o.observed_at) : o.observed_at, at }]);
           }
         } else if (action) outcome = "refused";
+        if (bind) {
+          // the reducer's own receipt shape for the action (a reset names the generation: here the unchanged one of the placeholder / deleted row)
+          const receipt = { ok: true, action: o.kind, request_id: a.request_id, at, ...(o.kind === "reset" ? { generation: r.state.rows[o.id].generation } : {}) };
+          Object.defineProperty(r.state.receipts, a.request_id, { value: { fp: fingerprint({ mirror: o, outcome }), at, receipt }, writable: true, enumerable: true, configurable: true });
+          r = { ...r, receipt };
+        }
         if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");
         let compacted = this.#release(r.state, now);
         this.#persist(L.bodies, r.state, r.events);

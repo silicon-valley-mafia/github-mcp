@@ -2223,3 +2223,79 @@ for (const [name, make] of BACKENDS) {
     assert.notEqual(w.d.command(seedCmd("r49", 49, [{ id: ID3, classic: { tier: "read-only" } }], { source_at: SNAP(10) })).results[ID3], "stale_snapshot", "same-commit seeds stay valid");
   });
 }
+
+// ---------- re-review (round 2) item 7: accepted NO-ROW lifecycle outcomes are bound to their observation ----------
+for (const [name, make] of BACKENDS) {
+  const UNSEEN = "eeeeeeeeeeeeeeee", UNSEEN2 = "ffffffffffffffff";
+  const nonempty = () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }]));
+    enable(d);
+    assert.equal(startOn(d).receipt.ok, true);
+    assert.equal(rowOf(storage, UNSEEN), null, "the id is unseen");
+    return { storage, clock, d };
+  };
+  const at = (min) => ISOAT(T0 + min * MIN);
+
+  test(`[${name}] re-review item 7: reset of an UNSEEN id, live:true then live:false at the same instant -> request_id_reused (zero writes); the identical one replays`, () => {
+    const { storage, d } = nonempty();
+    const live = mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: true }, at(20))), gone = mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: false }, at(20)));
+    const first = d.command(live);
+    assert.deepEqual([first.ok, first.mirror, first.receipt.ok, first.receipt.action, first.receipt.request_id], [true, "no_row", true, "reset", live.request_id], JSON.stringify(first));
+    const snap = dump(storage);
+    const other = d.command(gone); // was: ok:true, no_row
+    assert.deepEqual([other.ok, other.receipt.code, other.mirror], [false, "request_id_reused", undefined], JSON.stringify(other));
+    assert.equal(dump(storage), snap, "refused: zero writes");
+    for (let i = 0; i < 2; i++) {
+      const again = d.command(live);
+      assert.deepEqual([again.ok, again.mirror, again.events], [true, "replay", 0], JSON.stringify(again));
+      assert.deepEqual(again.receipt, first.receipt);
+      assert.equal(dump(storage), snap);
+    }
+    // the other order on another unseen id
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: UNSEEN2, live: false }, at(20)))).mirror, "no_row");
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: UNSEEN2, live: true }, at(20)))).receipt.code, "request_id_reused");
+    // another INSTANT is another observation, not a reuse
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: false }, at(21)))).mirror, "no_row");
+  });
+
+  test(`[${name}] re-review item 7: the identical retry after a RESEED returns the original result (not stale); also for no-row deletes; past the retry window = request_expired`, () => {
+    const { storage, clock, d } = nonempty();
+    const reset = mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: true }, at(20)));
+    const first = d.command(reset);
+    assert.equal(first.mirror, "no_row", JSON.stringify(first));
+    // classic writes the connection again later and the reconcile seeds it: the row exists now, with a newer version
+    clock.t = T0 + 50 * MIN;
+    const seeded = d.command(seedCmd("r45", 45, [{ id: UNSEEN, classic: { tier: "read-only" } }], { source_at: SNAP(44) }));
+    assert.equal(seeded.results[UNSEEN], "seeded", JSON.stringify(seeded));
+    const snap = dump(storage);
+    const again = d.command(reset); // was: "stale"
+    assert.deepEqual([again.ok, again.mirror], [true, "replay"], JSON.stringify(again));
+    assert.deepEqual(again.receipt, first.receipt, "the original result");
+    assert.equal(dump(storage), snap, "zero writes: the reseeded row is untouched");
+    assert.equal(rowOf(storage, UNSEEN).deleted, undefined);
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: false }, at(20)))).receipt.code, "request_id_reused", "still bound after the reseed");
+    // deletes: of an unseen id (applied: placeholder) and of an already deleted row (no_row) are bound too
+    const del1 = mirrorCmd(obs({ kind: "delete", id: UNSEEN2 }, at(20)));
+    const a1 = d.command(del1);
+    assert.deepEqual([a1.ok, a1.mirror, a1.receipt.action], [true, "applied", "delete"], JSON.stringify(a1));
+    const del2 = mirrorCmd(obs({ kind: "delete", id: UNSEEN2 }, at(25)));
+    const a2 = d.command(del2);
+    assert.equal(a2.mirror, "no_row", JSON.stringify(a2));
+    d.command(seedCmd("r46", 46, [{ id: UNSEEN2, classic: { tier: "read-only" } }], { source_at: SNAP(45) }));
+    assert.equal(rowOf(storage, UNSEEN2).deleted, undefined, "reseeded");
+    const snap2 = dump(storage);
+    for (const [cmd, orig] of [[del1, a1], [del2, a2]]) {
+      const r = d.command(cmd);
+      assert.equal(r.mirror, "replay", JSON.stringify(r));
+      assert.deepEqual(r.receipt, orig.receipt);
+    }
+    assert.equal(dump(storage), snap2);
+    assert.equal(rowOf(storage, UNSEEN2).deleted, undefined, "a retried old delete does not delete the reseeded row");
+    // 8 days later: not replayed, not executed
+    clock.t += 8 * DAY;
+    const late = d.command(reset);
+    assert.deepEqual([late.ok, late.receipt.code], [false, "request_expired"], JSON.stringify(late));
+  });
+}
