@@ -103,8 +103,13 @@ function realStorage() {
 }
 const BACKENDS = [["shim", shimStorage], ...(DatabaseSync ? [["node:sqlite", realStorage]] : [])];
 // 3e-3 guard: in CI the node:sqlite backend MUST run (every "[node:sqlite]" test of this file); a run without it fails
+// 3e-5: where node:sqlite is expected. Node 20 has no node:sqlite (its CI rows run the shim tests only), so the guard
+// applies in CI on Node >= 22.5, or anywhere when REQUIRE_NODE_SQLITE=1 is set.
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split(".").map(Number);
+const SQLITE_EXPECTED = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 5);
+const SQLITE_REQUIRED = process.env.REQUIRE_NODE_SQLITE === "1" || ((process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") && SQLITE_EXPECTED);
 test("3e-3 guard: the node:sqlite backend runs in CI (not skipped)", () => {
-  if (process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") assert.deepEqual(BACKENDS.map(([n]) => n), ["shim", "node:sqlite"], "node:sqlite is missing in CI (Node " + process.version + ")");
+  if (SQLITE_REQUIRED) assert.deepEqual(BACKENDS.map(([n]) => n), ["shim", "node:sqlite"], "node:sqlite is missing in CI (Node " + process.version + ")");
 });
 
 // count rows returned by SELECTs and every write statement (both backends): the Free plan meters rows read/written

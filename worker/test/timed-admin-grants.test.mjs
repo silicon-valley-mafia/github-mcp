@@ -61,7 +61,11 @@ function shadow(clock) {
 }
 // 3e-3 guard: these tests need node:sqlite. In CI it MUST be there - a run where the whole sqlite suite is skipped
 // fails here instead of passing quietly. (Locally, on a Node without node:sqlite, the tests below are skipped.)
-const IN_CI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
+// 3e-5: where node:sqlite is expected. Node 20 has no node:sqlite (its CI rows run the shim tests only), so the guard
+// applies in CI on Node >= 22.5, or anywhere when REQUIRE_NODE_SQLITE=1 is set.
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split(".").map(Number);
+const SQLITE_EXPECTED = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 5);
+const IN_CI = process.env.REQUIRE_NODE_SQLITE === "1" || ((process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") && SQLITE_EXPECTED);
 let sqliteTestsRun = 0;
 test("3e-3 guard: node:sqlite is available in CI, so the real-object tests of this file run (not skipped)", () => {
   if (IN_CI) assert.ok(DatabaseSync, "node:sqlite is missing in CI (Node " + process.version + "): the real-object tests would all be skipped");
