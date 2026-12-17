@@ -1443,3 +1443,150 @@ for (const [name, make] of BACKENDS) {
     assert.equal(again.ok, false); assert.equal(again.code, "snapshot_expired", "the dropped id's input still cannot run");
   });
 }
+
+// ---------- 3d review (gaOA01 2026-12-17) items 2 + 4: the cron reconcile (timed-mirror.js) against the REAL object ----------
+import { reconcileTick, RECON_DELETES_KEY } from "../src/timed-mirror.js";
+import { DEFAULT_LIMITS } from "../src/timed-access.js";
+// the TIMED_SHADOW namespace over a real TimedShadowCore (no always-ok stand-in) + a KV stand-in for env.STATE
+function reconEnv(d, { hideLimit = false } = {}) {
+  const log = [], m = new Map();
+  const stub = { async command(c) {
+    log.push(c);
+    const r = d.command(c);
+    if (hideLimit && c.type === "active_connections" && r && r.ok) { const { bulk_rows, ...rest } = r; return rest; } // an object that does not state its limit
+    return r;
+  } };
+  const env = { TIMED_SHADOW_MIRROR: "on", TIMED_SHADOW: { idFromName: (n) => "id:" + n, get: () => stub },
+    STATE: { async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); } } };
+  return { env, log, m };
+}
+
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3d review item 2: reconcile batches 51 and 120 (and 1000 rows of work) are seeded in chunks <= the object's own bulk_rows, unique request ids, nothing refused`, async () => {
+    for (const [batch, limits] of [[51, undefined], [120, undefined], [120, { bulk_rows: 7 }], [1000, { bulk_rows: 1000 }], [50, undefined]]) {
+      const storage = make(), clock = { t: T0 + 30 * MIN };
+      const d = new TimedShadow({ storage }, {}, { now: () => clock.t, ...(limits ? { limits } : {}) });
+      const lim = limits ? limits.bulk_rows : DEFAULT_LIMITS.bulk_rows; // what THIS object accepts per seed
+      assert.equal(d.command({ type: "active_connections" }).bulk_rows, lim, "the listing states the object's real limit");
+      const n = Math.min(batch, 130);
+      const ids = Array.from({ length: n }, (_, i) => hexId(i));
+      // classic: stored rows, and every 5th connection known without a row (a client key = inherits)
+      const connections = Object.fromEntries(ids.filter((_, i) => i % 5 !== 4).map((id) => [id, { tier: "read-only", label: "x" }]));
+      const { env, log } = reconEnv(d);
+      const r = await reconcileTick(env, { data: { version: 1, connections }, known: new Set(ids), defaultTier: "read-only", batch, now: clock.t, liveOAuth: () => new Set() });
+      assert.deepEqual(r, { deleted: 0, seeded: n, skipped: 0, seed_refused: 0 }, `batch ${batch}, limit ${lim}`);
+      const seeds = log.filter((c) => c.type === "seed");
+      assert.equal(seeds.length, Math.ceil(n / lim), `batch ${batch}: ceil(${n} / ${lim}) seed commands`);
+      assert.ok(seeds.every((c) => c.rows.length >= 1 && c.rows.length <= lim), "no chunk above the object's limit");
+      assert.equal(new Set(seeds.map((c) => c.request_id)).size, seeds.length, "one request id per chunk");
+      assert.deepEqual(seeds.flatMap((c) => c.rows.map((x) => x.id)).sort(), ids.slice().sort(), "every selected connection exactly once");
+      // the RESULT in the real store: every selected connection has its row (stored or inheriting), none is a grant
+      for (const id of ids) {
+        const row = rowOf(storage, id);
+        assert.ok(row && !row.deleted, `batch ${batch}: ${id} seeded`);
+        assert.equal(row.stored, own(connections, id), id);
+      }
+      assert.equal(grantsOf(storage).length, 0);
+      // the same run again (a retried cron): the same request ids -> replays, still counted as seeded, no new rows
+      const before = dumpState(storage);
+      const again = await reconcileTick(env, { data: { version: 1, connections }, known: new Set(ids), defaultTier: "read-only", batch, now: clock.t, liveOAuth: () => new Set() });
+      assert.equal(again.seeded, n); assert.equal(again.seed_refused, 0);
+      assert.equal(dumpState(storage), before);
+    }
+  });
+
+  test(`[${name}] 3d review item 2: a refused seed is counted (seed_refused), never reported as seeded`, async () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const ids = Array.from({ length: 51 }, (_, i) => hexId(i));
+    const connections = Object.fromEntries(ids.map((id) => [id, { tier: "read-only" }]));
+    // an object that does not state its limit gets the window in one command: 51 rows > its 50 -> refused, and SAID so
+    const { env, log } = reconEnv(d, { hideLimit: true });
+    const r = await reconcileTick(env, { data: { version: 1, connections }, known: new Set(ids), defaultTier: "read-only", batch: 51, now: clock.t, liveOAuth: () => new Set() });
+    assert.deepEqual(r, { deleted: 0, seeded: 0, skipped: 0, seed_refused: 51 });
+    assert.equal(log.filter((c) => c.type === "seed").length, 1);
+    assert.equal(rowOf(storage, ids[0]), null, "nothing was seeded");
+    // a chunk the object refuses for its content (a bad default tier) is counted per chunk
+    const ok = reconEnv(d);
+    const r2 = await reconcileTick(ok.env, { data: { version: 1, connections }, known: new Set(ids), defaultTier: "no-such-tier", batch: 51, now: clock.t, liveOAuth: () => new Set() });
+    assert.deepEqual(r2, { deleted: 0, seeded: 0, skipped: 0, seed_refused: 51 });
+    assert.equal(ok.log.filter((c) => c.type === "seed").length, 2);
+  });
+
+  test(`[${name}] 3d review item 4: delete -> empty listing (memory pruned) -> the connection returns -> revoked again -> a NEW delete is sent and ends the new grant`, async () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const { env, log, m } = reconEnv(d);
+    const classic = { version: 1, connections: { [ID]: { tier: "read-only" }, [ID2]: { tier: "read-only" } } };
+    const without = { version: 1, connections: { [ID2]: { tier: "read-only" } } };
+    const tick = (data) => reconcileTick(env, { data, known: new Set(Object.keys(data.connections)), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    const dels = () => log.filter((c) => c.type === "mirror" && c.observation.kind === "delete" && c.observation.id === ID).length;
+    const memory = () => (m.has(RECON_DELETES_KEY) ? JSON.parse(m.get(RECON_DELETES_KEY)) : {});
+    const grant = (rid) => { const row = rowOf(storage, ID); return d.command({ type: "start", request_id: rid, id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } }); };
+    // classic knows ID; the reconcile seeds it; the owner starts a timed grant on it
+    assert.equal((await tick(classic)).seeded, 2);
+    enable(d);
+    const g1 = grant("g1");
+    assert.equal(g1.receipt.ok, true, JSON.stringify(g1));
+    const key1 = d.command({ type: "active_connections" }).grants[ID];
+    assert.match(key1, /^\d+\.\d+$/);
+    // 1. the sign-in is revoked in classic (row gone): the delete is sent and ends the grant
+    clock.t += 5 * MIN;
+    const r1 = await tick(without);
+    assert.equal(r1.deleted, 1, JSON.stringify(r1));
+    assert.equal(dels(), 1);
+    assert.equal(activeOn(storage, ID).length, 0);
+    assert.deepEqual(memory()[ID], { t: clock.t, g: key1 }, "remembered for THAT grant");
+    // 2. the next successful listing is EMPTY: the memory is pruned (the review saw 1 id left here)
+    clock.t += 5 * MIN;
+    const r2 = await tick(without);
+    assert.deepEqual([r2.deleted, r2.skipped], [0, 0]);
+    assert.deepEqual(d.command({ type: "active_connections" }).ids, []);
+    assert.deepEqual(memory(), {}, "an empty listing empties the memory");
+    // 3. the connection returns (classic row again -> seeded) and gets a new grant
+    clock.t += 5 * MIN;
+    assert.equal((await tick(classic)).seed_refused, 0);
+    assert.equal(rowOf(storage, ID).deleted, undefined, "the row is back");
+    const g2 = grant("g2");
+    assert.equal(g2.receipt.ok, true, JSON.stringify(g2));
+    assert.equal(activeOn(storage, ID).length, 1);
+    const key2 = d.command({ type: "active_connections" }).grants[ID];
+    assert.notEqual(key2, key1, "another grant");
+    // 4. revoked AGAIN, minutes (not 24 h) after the first delete: the new delete IS sent, the new grant ends
+    clock.t += 5 * MIN;
+    const r4 = await tick(without);
+    assert.deepEqual([r4.deleted, r4.skipped], [1, 0], JSON.stringify(r4));
+    assert.equal(dels(), 2);
+    assert.equal(activeOn(storage, ID).length, 0);
+    assert.deepEqual(memory()[ID], { t: clock.t, g: key2 });
+  });
+
+  test(`[${name}] 3d review item 4: a remembered delete of an OLDER grant (stale memory, also the pre-fix number format) never suppresses the delete of the current grant`, async () => {
+    for (const stale of [(t) => t, (t) => ({ t, g: "1.999" })]) {
+      const storage = make(), clock = { t: T0 + 30 * MIN };
+      const d = mk(storage, clock);
+      const { env, log, m } = reconEnv(d);
+      d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }]));
+      enable(d);
+      assert.equal(startOn(d).receipt.ok, true);
+      m.set(RECON_DELETES_KEY, JSON.stringify({ [ID]: stale(clock.t - 10 * MIN), ["f".repeat(16)]: stale(clock.t - 10 * MIN) })); // left by an earlier deletion
+      const r = await reconcileTick(env, { data: { version: 1, connections: {} }, known: new Set([ID2]), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+      assert.deepEqual([r.deleted, r.skipped], [1, 0], JSON.stringify(r));
+      assert.equal(log.filter((c) => c.type === "mirror").length, 1);
+      assert.equal(activeOn(storage, ID).length, 0);
+      assert.deepEqual(Object.keys(JSON.parse(m.get(RECON_DELETES_KEY))), [ID], "ids no longer listed are dropped");
+      // liveness unknown (classic's OAuth store unreadable): nothing is deleted and the memory is not thrown away
+      const before = m.get(RECON_DELETES_KEY);
+      const s2 = make(), d2 = mk(s2, clock), e2 = reconEnv(d2);
+      d2.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+      enable(d2); assert.equal(startOn(d2).receipt.ok, true);
+      const k = d2.command({ type: "active_connections" }).grants[ID];
+      e2.m.set(RECON_DELETES_KEY, JSON.stringify({ [ID]: { t: clock.t - 5 * MIN, g: k } }));
+      const r2 = await reconcileTick(e2.env, { data: { version: 1, connections: {} }, known: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => null });
+      assert.deepEqual([r2.deleted, r2.skipped], [0, 0]);
+      assert.equal(e2.log.filter((c) => c.type === "mirror").length, 0);
+      assert.deepEqual(JSON.parse(e2.m.get(RECON_DELETES_KEY)), { [ID]: { t: clock.t - 5 * MIN, g: k } }, "same grant, same outstanding deletion: kept");
+      assert.ok(before);
+    }
+  });
+}

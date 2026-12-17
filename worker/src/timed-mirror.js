@@ -73,12 +73,14 @@ export function mirrorRequestId(o) {
 // Worst-case lag: a revoke / ended sign-in = 1 run (5 min) while live grants <= batch, else ceil(live / batch) runs;
 // any other classic change = ceil(connections / batch) runs (x 5 min).
 // input: { data (classic profiles, read once), known (Set of ids classic knows: rows + client key ids), defaultTier,
-//          batch, now, liveOAuth }. Returns a summary (counts only) or null when off. Never throws.
+//          batch, now, liveOAuth }. Returns a summary (counts only: deleted, seeded, skipped, seed_refused) or null
+//          when off. Never throws.
 // 3b-3: liveOAuth() -> Set of connection ids whose OAuth sign-in is alive in classic's OAuth store (oauth_grant:*),
 //   or null when that store cannot be read completely. A live sign-in can exist without a profile row (a reset of a
 //   pre-index row, an import / restore / deploy that replaced the rows): it is NOT revoked. null -> no deletes this run.
-// 3b-3: deletes are idempotent per connection: an id a delete was delivered for is remembered (KV RECON_DELETES_KEY,
-//   bounded by the live shadow grants) and not sent again for RECON_RESEND_MS, even if the object keeps listing it.
+// 3b-3: deletes are idempotent per OUTSTANDING GRANT: a delivered delete is remembered (KV RECON_DELETES_KEY, bounded
+//   by the live shadow grants) and not sent again for RECON_RESEND_MS while the object keeps listing that same grant.
+//   Review item 4: the memory is pruned on every successful listing; a later grant of the same connection is new.
 export const RECON_DELETES_KEY = "timed_recon_deletes";
 export const RECON_RESEND_MS = 24 * 3600 * 1000;
 export async function reconcileTick(env, { data, known, defaultTier, batch, now = Date.now(), liveOAuth }) {
@@ -87,39 +89,61 @@ export async function reconcileTick(env, { data, known, defaultTier, batch, now 
     const ns = env.TIMED_SHADOW;
     const stub = ns.get(ns.idFromName("timed-shadow"));
     const at = new Date(now).toISOString();
-    const out = { deleted: 0, seeded: 0, skipped: 0 };
+    const out = { deleted: 0, seeded: 0, skipped: 0, seed_refused: 0 };
     const live = await stub.command({ type: "active_connections" });
-    const ids = live && live.ok === true && Array.isArray(live.ids) ? live.ids.filter((x) => CONN.test(x)) : [];
-    let gone = ids.filter((x) => !known.has(x));
+    const listedOk = !!live && live.ok === true && Array.isArray(live.ids);
+    const ids = listedOk ? live.ids.filter((x) => CONN.test(x)) : [];
+    // which grant is outstanding per listed connection (the object's "generation.seq"); "" = the listing does not say
+    const gkey = (id) => { const g = listedOk && live.grants && typeof live.grants === "object" ? live.grants[id] : null; return typeof g === "string" ? g : ""; };
+    let gone = ids.filter((x) => !known.has(x)), determined = true; // determined: `gone` is classic's real answer
     if (gone.length && typeof liveOAuth === "function") {
       let signedIn = null;
       try { signedIn = await liveOAuth(); } catch { signedIn = null; }
-      gone = signedIn instanceof Set ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
+      determined = signedIn instanceof Set;
+      gone = determined ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
     }
-    if (gone.length) {
+    if (listedOk) { // a failed listing changes nothing (no deletes, the memory is left alone)
       let sent = {};
       try { const v = env.STATE ? await env.STATE.get(RECON_DELETES_KEY, "json") : null; if (v && typeof v === "object" && !Array.isArray(v)) sent = v; } catch { /* none */ }
-      const listed = new Set(ids), next = {};
-      for (const [id, t] of Object.entries(sent)) if (listed.has(id) && Number.isFinite(t) && t <= now && now - t < RECON_RESEND_MS) next[id] = t;
+      // Pruned on EVERY successful listing, the empty one included: an entry lives only while its deletion is still
+      // outstanding = the id is still listed with the SAME grant, classic still does not know it, and it is fresh.
+      // A connection that left the listing (or came back to classic, or holds another grant) starts from nothing, so
+      // its next revocation is sent. Entries: { t: sent at (ms), g: grant key }; a bare number (older format) = g "".
+      const listed = new Set(ids), goneSet = new Set(gone), next = {};
+      for (const [id, e] of Object.entries(sent)) {
+        const t = typeof e === "number" ? e : e && typeof e === "object" ? e.t : NaN, g = e && typeof e === "object" && typeof e.g === "string" ? e.g : "";
+        if (listed.has(id) && g === gkey(id) && (!determined || goneSet.has(id)) && Number.isFinite(t) && t <= now && now - t < RECON_RESEND_MS) next[id] = { t, g };
+      }
       const todo = gone.filter((x) => !Object.prototype.hasOwnProperty.call(next, x));
       out.skipped = gone.length - todo.length;
       for (const id of todo.slice(0, batch)) {
         const o = { kind: "delete", id, observed_at: at };
         let r;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { continue; } // not delivered: retried next run
-        next[id] = now; // delivered (applied or refused by the object): not sent again within RECON_RESEND_MS
+        next[id] = { t: now, g: gkey(id) }; // delivered (applied or refused): not sent again for THIS grant within RECON_RESEND_MS
         if (r && r.ok) out.deleted += 1;
       }
-      if (env.STATE && JSON.stringify(next) !== JSON.stringify(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { /* best effort */ } }
+      const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+      if (env.STATE && canon(next) !== canon(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { /* best effort */ } }
     }
     const all = [...known].filter((x) => CONN.test(x)).sort();
     if (all.length) {
       const run = Math.floor(now / 300000), start = (run * batch) % all.length;
       const pick = [...new Set(Array.from({ length: Math.min(batch, all.length) }, (_, i) => all[(start + i) % all.length]))];
       const conns = (data && data.connections) || {};
-      const r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}`, snapshot_at: at, default_tier: defaultTier,
-        rows: pick.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
-      if (r && r.ok) out.seeded = pick.length;
+      // The object takes at most ITS bulk_rows rows per seed (stated by its listing; batch may be up to 1000): the
+      // window goes out in chunks of that size, each with its own request id. Limit not stated (listing failed or an
+      // older object) -> one command, as before. A refused or undelivered chunk is COUNTED, never taken for seeded.
+      const lim = listedOk && Number.isSafeInteger(live.bulk_rows) && live.bulk_rows >= 1 ? live.bulk_rows : pick.length;
+      for (let i = 0; i < pick.length; i += lim) {
+        const part = pick.slice(i, i + lim);
+        let r = null;
+        try {
+          r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}:${i}`, snapshot_at: at, default_tier: defaultTier,
+            rows: part.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
+        } catch { r = null; }
+        if (r && r.ok) out.seeded += part.length; else out.seed_refused += part.length;
+      }
     }
     return out;
   } catch { return null; }

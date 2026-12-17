@@ -372,9 +372,19 @@ export class TimedShadowCore {
       try {
         if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
         const L = this.#load({ rowIds: [], grants: "all" });
-        if (L.fresh) return { ok: true, shadow_only: true, ids: [] };
-        const ids = [...new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id))].sort();
-        return { ok: true, shadow_only: true, ids };
+        // 3d review items 2 + 4: the listing also states this object's seed limit (rows per seed command) and, per
+        // connection, which grant(s) are outstanding ("generation.seq", server-derived numbers only), so the reconcile
+        // can split its window and tell a NEW grant of a returned connection from the one it already asked to end
+        const bulk_rows = resolveLimits(this.limits).bulk_rows;
+        if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {} };
+        const by = new Map();
+        for (const gid of L.raw.active_ids) {
+          const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
+          if (!by.has(c)) by.set(c, []);
+          by.get(c).push(p ? `${p.generation}.${p.seq}` : "?");
+        }
+        const ids = [...by.keys()].sort();
+        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join(",")])) };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
     let out;
