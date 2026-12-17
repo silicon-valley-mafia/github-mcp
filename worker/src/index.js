@@ -43,7 +43,7 @@ import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, r
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
 import { mirrorOn, mirrorScope, flushMirror, reconcileTick } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
-import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
+import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
@@ -1396,7 +1396,8 @@ async function timedReconcile(env, now = Date.now()) {
   const known = new Set(Object.keys((data && data.connections) || {}));
   for (const k of clientKeys(env)) known.add(await keyId(k));
   const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH).value;
-  return reconcileTick(env, { data, known, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now });
+  // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
+  return reconcileTick(env, { data, known, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
 }
 export { timedReconcile as _timedReconcile }; // tests
 
@@ -1476,9 +1477,9 @@ export default {
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
-        mirrorScope(env); // 3d: per-request queue (nothing when the mirror is off)
-        const res = await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
-        flushMirror(env, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
+        const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;
       }

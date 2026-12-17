@@ -607,7 +607,7 @@ export async function forgetSignIn(env, conn) {
   });
 }
 
-async function liveConns(env) {
+export async function liveConns(env) { // also read by the timed-access shadow reconcile (index.js); unchanged
   if (typeof env.STATE.list !== "function") return null;
   const live = new Set();
   let cursor;

@@ -26,9 +26,18 @@ export function mirrorOn(env) {
   try { return !!env && env.TIMED_SHADOW_MIRROR === "on" && !!env.TIMED_SHADOW && typeof env.TIMED_SHADOW.idFromName === "function"; } catch { return false; }
 }
 
-// Called once per request by index.js before classic runs: gives this request its own (inherited) queue.
+// Called once per request by index.js before classic runs. Returns the env THIS request hands to classic and to
+// flushMirror: while the mirror is on, a fresh per-request object (Object.create(env), the same shape wrapState and
+// withSettings already give classic) that owns the queue; classic's own derived envs (state lock) inherit it. The
+// shared env is never written (3b-3: without AUTH_GUARD and saved settings env is the isolate-wide object, and two
+// overlapping requests swapped queues there). Off -> env itself, unchanged.
 export function mirrorScope(env) {
-  try { if (mirrorOn(env)) Object.defineProperty(env, QUEUE, { value: [], configurable: true }); } catch { /* never affects classic */ }
+  try {
+    if (!mirrorOn(env)) return env;
+    const scope = Object.create(env);
+    Object.defineProperty(scope, QUEUE, { value: [], configurable: true });
+    return scope;
+  } catch { return env; } // never affects classic
 }
 
 export function validObservation(o, now = Date.now()) {
@@ -64,20 +73,44 @@ export function mirrorRequestId(o) {
 // Worst-case lag: a revoke / ended sign-in = 1 run (5 min) while live grants <= batch, else ceil(live / batch) runs;
 // any other classic change = ceil(connections / batch) runs (x 5 min).
 // input: { data (classic profiles, read once), known (Set of ids classic knows: rows + client key ids), defaultTier,
-//          batch, now }. Returns a summary (counts only) or null when off. Never throws.
-export async function reconcileTick(env, { data, known, defaultTier, batch, now = Date.now() }) {
+//          batch, now, liveOAuth }. Returns a summary (counts only) or null when off. Never throws.
+// 3b-3: liveOAuth() -> Set of connection ids whose OAuth sign-in is alive in classic's OAuth store (oauth_grant:*),
+//   or null when that store cannot be read completely. A live sign-in can exist without a profile row (a reset of a
+//   pre-index row, an import / restore / deploy that replaced the rows): it is NOT revoked. null -> no deletes this run.
+// 3b-3: deletes are idempotent per connection: an id a delete was delivered for is remembered (KV RECON_DELETES_KEY,
+//   bounded by the live shadow grants) and not sent again for RECON_RESEND_MS, even if the object keeps listing it.
+export const RECON_DELETES_KEY = "timed_recon_deletes";
+export const RECON_RESEND_MS = 24 * 3600 * 1000;
+export async function reconcileTick(env, { data, known, defaultTier, batch, now = Date.now(), liveOAuth }) {
   try {
     if (!mirrorOn(env)) return null;
     const ns = env.TIMED_SHADOW;
     const stub = ns.get(ns.idFromName("timed-shadow"));
     const at = new Date(now).toISOString();
-    const out = { deleted: 0, seeded: 0 };
+    const out = { deleted: 0, seeded: 0, skipped: 0 };
     const live = await stub.command({ type: "active_connections" });
     const ids = live && live.ok === true && Array.isArray(live.ids) ? live.ids.filter((x) => CONN.test(x)) : [];
-    for (const id of ids.filter((x) => !known.has(x)).slice(0, batch)) {
-      const o = { kind: "delete", id, observed_at: at };
-      const r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o });
-      if (r && r.ok) out.deleted += 1;
+    let gone = ids.filter((x) => !known.has(x));
+    if (gone.length && typeof liveOAuth === "function") {
+      let signedIn = null;
+      try { signedIn = await liveOAuth(); } catch { signedIn = null; }
+      gone = signedIn instanceof Set ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
+    }
+    if (gone.length) {
+      let sent = {};
+      try { const v = env.STATE ? await env.STATE.get(RECON_DELETES_KEY, "json") : null; if (v && typeof v === "object" && !Array.isArray(v)) sent = v; } catch { /* none */ }
+      const listed = new Set(ids), next = {};
+      for (const [id, t] of Object.entries(sent)) if (listed.has(id) && Number.isFinite(t) && t <= now && now - t < RECON_RESEND_MS) next[id] = t;
+      const todo = gone.filter((x) => !Object.prototype.hasOwnProperty.call(next, x));
+      out.skipped = gone.length - todo.length;
+      for (const id of todo.slice(0, batch)) {
+        const o = { kind: "delete", id, observed_at: at };
+        let r;
+        try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { continue; } // not delivered: retried next run
+        next[id] = now; // delivered (applied or refused by the object): not sent again within RECON_RESEND_MS
+        if (r && r.ok) out.deleted += 1;
+      }
+      if (env.STATE && JSON.stringify(next) !== JSON.stringify(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { /* best effort */ } }
     }
     const all = [...known].filter((x) => CONN.test(x)).sort();
     if (all.length) {
