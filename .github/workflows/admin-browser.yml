@@ -71,8 +71,11 @@ jobs:
   # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
   # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
   # Time: one run over all pages with 900 s left 92 controls of /admin/all unused (run 50053627564). So the work is split
-  # into 4 parallel jobs: {source, bundle} x {pages = the 8 single pages + viewport/theme pass, all = /admin/all only}.
-  # Each job clicks for up to CLICK_ALL_BUDGET_S; coverage must still be complete in every job.
+  # into 4 parallel jobs: {source, bundle} x {pages = every single page + viewport/theme pass, all = /admin/all only}.
+  # Only the shard NAME is passed (CLICK_ALL_SHARD): the script derives both page lists from its own PAGES list, so a
+  # page is always clicked by exactly one shard; the shard also sets the click budget (pages 1500 s, all 2100 s) and
+  # which one runs the viewport pass. Coverage must still be complete in every job. Before the login the script runs a
+  # self-test of its click helper (a Save that is disabled once its box is filled must count as failed).
   click-all:
     name: click-all (${{ matrix.target }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -82,22 +85,11 @@ jobs:
       matrix:
         target: [source, bundle]
         shard: [pages, all]
-        include:
-          - shard: pages
-            pages: /admin,/admin/connections,/admin/tokens,/admin/apps,/admin/commands,/admin/server,/admin/maintenance,/admin/usage
-            budget: "1500"
-            no_views: ""
-          - shard: all
-            pages: /admin/all
-            budget: "2100"
-            no_views: "1"
     env:
       # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
       # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
       CLICK_ALL_FAIL_SILENT: "1"
-      CLICK_ALL_PAGES: ${{ matrix.pages }}
-      CLICK_ALL_BUDGET_S: ${{ matrix.budget }}
-      CLICK_ALL_NO_VIEWS: ${{ matrix.no_views }}
+      CLICK_ALL_SHARD: ${{ matrix.shard }}
       OUT: /tmp/click-all/${{ matrix.target }}-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -124,8 +116,6 @@ jobs:
         run: |
           mkdir -p "$OUT"
           if [ "${{ matrix.target }}" = bundle ]; then export WORKER_MODULE=/tmp/worker-bundle.mjs; fi
-          # CLICK_ALL_NO_VIEWS="" must count as unset for the script
-          [ -n "$CLICK_ALL_NO_VIEWS" ] || unset CLICK_ALL_NO_VIEWS
           PW_DIR=/tmp/pw OUT_DIR="$OUT" node test-browser/admin-click-all.mjs 2>&1 | tee "$OUT/log.txt"
       - name: No made-up secret in what gets uploaded
         if: always()

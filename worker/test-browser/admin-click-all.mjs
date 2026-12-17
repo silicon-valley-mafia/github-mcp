@@ -23,6 +23,13 @@
 // "not reached". After Cancel on a dialog nothing may be sent and nothing stored may change. For a 4xx answer the run
 // keeps what the server said and checks that this text is visible on the page. CLICK_ALL_PAGES=/admin,/admin/all picks pages.
 // CLICK_ALL_NO_CLICK=1 skips the clicking.
+// Shards (re-review): CI runs CLICK_ALL_SHARD=pages and CLICK_ALL_SHARD=all in parallel. Both lists are derived from PAGES
+// (pages = PAGES without /admin/all, all = /admin/all), so a new page is always clicked by exactly one shard. The shard
+// also sets the defaults for the time budget and for who runs the viewport pass (SHARDS below). CLICK_ALL_PAGES (local use)
+// still wins over the shard for the clicking; CLICK_ALL_BUDGET_S / CLICK_ALL_NO_VIEWS still win over the shard defaults.
+// Self-test (re-review): before the login, act() is run on three tiny made-up forms (selfTest below): a healthy Save, a Save
+// that is disabled as soon as its box is filled (must FAIL - an empty-form click may not be credited) and a picker choice
+// that the filling hides (must be recovered). CLICK_ALL_SELF_TEST_ONLY=1 stops after it.
 // Viewports + themes (piece 3a): after the clicking every page is opened again at 390x844 and 1400x900, each with
 // prefers-color-scheme light and dark: horizontal overflow, elements wider than the viewport, visible text with a contrast
 // below 4.5:1 (sampled: 4000 text nodes, 12 colour pairs per view; disabled controls and text on images are left out), and a
@@ -48,6 +55,17 @@ const scrub = (s) => { let t = String(s ?? ""); for (const v of Object.values(CA
 const OUT_DIR = process.env.OUT_DIR || process.env.SHOT_DIR || tmpdir();
 const OUT_FILE = join(OUT_DIR, "admin-click-all-inventory.json");
 const PAGES = ["/admin", "/admin/connections", "/admin/tokens", "/admin/apps", "/admin/commands", "/admin/server", "/admin/maintenance", "/admin/usage", "/admin/all"];
+// Shards: derived from PAGES, never listed a second time (the workflow passes only the name).
+const SHARDS = {
+  pages: { click: PAGES.filter((p) => p !== "/admin/all"), budget_s: 1500, views: true }, // the single pages + the viewport / theme pass
+  all: { click: PAGES.filter((p) => p === "/admin/all"), budget_s: 2100, views: false }, // /admin/all repeats every section
+};
+const SHARD = (process.env.CLICK_ALL_SHARD || "").trim();
+if (SHARD && !Object.hasOwn(SHARDS, SHARD)) { console.log(`FAIL CLICK_ALL_SHARD must be one of: ${Object.keys(SHARDS).join(", ")} (got "${SHARD}")`); process.exit(2); }
+{ const once = Object.values(SHARDS).flatMap((x) => x.click); // every page in exactly one shard
+  if (once.length !== PAGES.length || PAGES.some((p) => once.filter((q) => q === p).length !== 1)) { console.log("FAIL the shards do not hold every page of PAGES exactly once"); process.exit(2); } }
+const NO_VIEWS = process.env.CLICK_ALL_NO_VIEWS ? true : SHARD ? !SHARDS[SHARD].views : false;
+const TARGET = process.env.WORKER_MODULE ? "bundle" : "source";
 const SELECTOR = "tr[data-id], button, a, input, select, textarea, summary, dialog, [role=switch], [role=button], [role=tab], [role=checkbox], [role=menuitem], [role=link], [contenteditable=''], [contenteditable=true]";
 
 const RUN_T0 = Date.now();
@@ -197,9 +215,10 @@ const redact = scrub;
 const canariesIn = (s) => Object.entries(CANARY).filter(([, v]) => String(s).includes(v)).map(([k]) => k);
 const BAD_TEXT = /\bundefined\b|\bNaN\b|\[object Object\]/;
 const ENDS_SESSION = /log\s*out|sign\s*out|turn\b.*\boff\b|switch\b.*\boff\b|disable (the )?admin|admin (page )?off/i;
-const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || 900); // one run, all pages
-const CLICK_PAGES = (process.env.CLICK_ALL_PAGES || "").split(",").map((x) => x.trim()).filter(Boolean).length
-  ? process.env.CLICK_ALL_PAGES.split(",").map((x) => x.trim()).filter(Boolean) : PAGES; // /admin/all last: it repeats every section
+const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || (SHARD ? SHARDS[SHARD].budget_s : 900)); // one run, all its pages
+const PAGES_ENV = (process.env.CLICK_ALL_PAGES || "").split(",").map((x) => x.trim()).filter(Boolean); // local use; wins over the shard
+const CLICK_PAGES = PAGES_ENV.length ? PAGES_ENV : SHARD ? SHARDS[SHARD].click : PAGES; // /admin/all last: it repeats every section
+console.log(`shard: ${SHARD || "(none)"}; click pages: ${CLICK_PAGES.join(", ")}${PAGES_ENV.length ? " (from CLICK_ALL_PAGES" + (SHARD ? ", NOT the shard list" : "") + ")" : ""}; budget ${BUDGET_MS / 1000} s; viewport pass: ${NO_VIEWS ? "off" : "on"}`);
 let deadline = 0;
 const usedKeys = new Set(); // control keys already used on an earlier page
 const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
@@ -291,7 +310,11 @@ const act = async (key) => {
   if (!c) return { ok: false, why: "control not found after reload" };
   if (!usable(c)) return { ok: false, why: c.visible ? "control is disabled after reload" : "control is not visible after reload", c };
   let loc = page.locator(SELECTOR).nth(c.index);
-  const out = { ok: true, c, action: "click", filled: [] };
+  const out = { ok: true, c, action: "click", filled: [], emptied: [], populated_failure: "" };
+  // re-review: only a choice of a "choose…" picker ([data-pkv] inside a .pk) may be used again with the boxes emptied (see below).
+  const isChoice = !!(c.data && typeof c.data.pkv === "string");
+  const pickerOf = (l) => l.evaluate((el) => { const w = el.closest(".pk"); return w ? "pk:" + (w.dataset.for || "") : ""; }).catch(() => "");
+  const picker = isChoice ? await pickerOf(loc) : "";
   try {
     if (c.tag === "a" && (c.target === "_blank" || /^(https?:)?\/\//i.test(c.href) || /^(mailto|tel):/i.test(c.href))) { out.action = "skip (external link, not followed)"; out.skipped = true; return out; }
     if (c.tag === "select") {
@@ -324,30 +347,44 @@ const act = async (key) => {
     }
     // 3e: filling a box can add controls in front of the button (the editor draws a chip with a "×" button for every
     // value of a list box), so the position found before the filling may now be another element: find the button again by its key.
-    // 3f: the filling can also take the button away (a list of choices is drawn again, a key moves to a hidden twin). Then the
-    // boxes are emptied again and the button is used without them; it fails only if that does not bring it back either.
+    // Re-review of 3f: the filling can also take the button away or disable it. For a Save that IS the failure: the click
+    // with filled boxes is the operation under test, so it fails and nothing is emptied (an empty-form click proves nothing).
+    // The one exception is a picker choice: filling a box of its row only draws the list of choices again (or moves the key to
+    // a hidden twin). Then the boxes this click filled are emptied again - each one checked - and the SAME choice (same
+    // data-pkv, same picker) is clicked. filled[] keeps what was filled, emptied[] what was really emptied, populated_failure why.
     const findKey = async () => (await live()).find((x) => x.key === key);
-    const emptyAgain = async () => {
-      for (const k of [...out.filled].reverse()) { const f = (await live()).find((x) => x.key === k); if (f) await page.locator(SELECTOR).nth(f.index).fill("", { timeout: 2000 }).catch(() => {}); }
-      out.filled = []; out.action = "click (the boxes next to it were emptied again: filling them hid it)";
-      return findKey();
+    const recover = async (why) => {
+      out.populated_failure = why;
+      if (!isChoice || !picker || out.emptied.length) return null;
+      for (const k of [...out.filled].reverse()) {
+        const f = (await live()).find((x) => x.key === k);
+        let empty = false;
+        if (f) { const l = page.locator(SELECTOR).nth(f.index); await l.fill("", { timeout: 2000 }).catch(() => {}); empty = (await l.inputValue({ timeout: 2000 }).catch(() => "?")) === ""; }
+        if (!empty) { out.empty_failed = k; return null; }
+        out.emptied.push(k);
+      }
+      const again = await findKey();
+      if (!again || !usable(again) || !again.data || again.data.pkv !== c.data.pkv) return null;
+      const l = page.locator(SELECTOR).nth(again.index);
+      if ((await pickerOf(l)) !== picker) return null;
+      out.action = "click (picker choice; the boxes filled next to it were emptied again: filling them hid it)";
+      return l;
     };
+    const notBack = () => (isChoice ? ` (picker choice: emptying them again did not bring it back${out.empty_failed ? "; could not empty " + out.empty_failed : ""})` : "");
     if (out.filled.length) {
-      let again = await findKey();
-      if (!again || !usable(again)) again = await emptyAgain();
-      if (!again) { out.ok = false; out.why = "control not found again after filling the boxes next to it (also not after emptying them again)"; return out; }
-      if (!usable(again)) { out.ok = false; out.why = "control is not visible or disabled after filling the boxes next to it (also after emptying them again)"; return out; }
-      loc = page.locator(SELECTOR).nth(again.index);
+      const again = await findKey();
+      const why = !again ? "control not found again after filling the boxes next to it"
+        : !usable(again) ? (again.visible ? "control is disabled after filling the boxes next to it" : "control is not visible after filling the boxes next to it") : "";
+      if (!why) loc = page.locator(SELECTOR).nth(again.index);
+      else { const l = await recover(why); if (!l) { out.ok = false; out.why = why + notBack(); return out; } loc = l; }
     }
     await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
     try { await loc.click({ timeout: 3000 }); }
     catch (e) {
-      if (!out.filled.length) throw e;
-      const again = await emptyAgain();
-      if (!again || !usable(again)) throw e;
-      loc = page.locator(SELECTOR).nth(again.index);
-      await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-      await loc.click({ timeout: 3000 });
+      const l = out.filled.length ? await recover("could not be used: " + String(e.message).split("\n")[0].slice(0, 200)) : null;
+      if (!l) throw e;
+      await l.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await l.click({ timeout: 3000 });
     }
   } catch (e) { out.ok = false; out.why = "could not be used: " + String(e.message).split("\n")[0].slice(0, 200); }
   return out;
@@ -369,7 +406,7 @@ async function useOnce(path, item, mode, known, queue) {
   cur = rec; dialogMode = mode;
   const r = await act(item.key);
   if (r.c) { rec.kind = r.c.tag + (r.c.type ? `[${r.c.type}]` : ""); rec.section = r.c.section; rec.text = redact(r.c.text || r.c.label || r.c.aria_label || r.c.title || r.c.placeholder); }
-  rec.action = r.action || ""; rec.filled = r.filled || []; rec.skipped = !!r.skipped;
+  rec.action = r.action || ""; rec.filled = r.filled || []; rec.emptied = r.emptied || []; rec.populated_failure = r.populated_failure || ""; rec.skipped = !!r.skipped;
   if (!r.ok) rec.error = r.why;
   if (r.ok && !r.skipped) {
     let idle = await settle(5000);
@@ -616,7 +653,7 @@ function writeReport(ctx) {
   }
   const groups = new Map(); for (const f of sev("info")) { const k = f.what.replace(/\s*\((accepted|cancelled)\)/, ""); groups.set(k, (groups.get(k) || 0) + 1); }
   L.push(`### Info (${sev("info").length})`, "", groups.size ? table(["What", "Count"], [...groups].sort((a, b) => b[1] - a[1])) : "None.", "");
-  L.push("Full detail: `admin-click-all-inventory.json` (findings[], clicks[], views[], controls[]) and `shots/` in the artifact `admin-click-all`.", "");
+  L.push("Full detail: `admin-click-all-inventory.json` (findings[], clicks[], views[], controls[]) and `shots/` in the artifact " + (SHARD ? "`admin-click-all-" + TARGET + "-" + SHARD + "`" : "of this job (CI: `admin-click-all-<target>-<shard>`)") + ".", "");
   const md = redact(L.join("\n"));
   writeFileSync(join(OUT_DIR, "admin-click-all-report.md"), md);
   return md.length;
@@ -687,6 +724,46 @@ function buildFindings() {
     findings: findings.length, high: n("high"), medium: n("medium"), low: n("low"), info: n("info") };
 }
 
+// ---- self-test of act() (re-review): an empty-form click may not be credited ----
+// Three made-up forms, no server: (a) healthy Save: the box is filled, the click arrives once. (b) NEGATIVE CONTROL: Save is
+// disabled as soon as its box holds a value - act() must FAIL, must not click and must not empty the box. (c) picker choice
+// that is drawn away when a box of its row is filled - act() must empty that box again and click the same choice.
+async function selfTest() {
+  where = "(self-test)"; cur = null;
+  await page.setContent(`<!doctype html><html><body><h2>Self-test</h2>
+<form id="st-a" onsubmit="return false"><input id="st-a-name" name="st_a_name"><button type="button" id="st-a-save">Save</button></form>
+<form id="st-b" onsubmit="return false"><input id="st-b-name" name="st_b_name"><button type="button" id="st-b-save">Save</button></form>
+<form id="st-c" onsubmit="return false"><input id="st-c-list" name="st_c_list"><div class="pk" data-for="st"><div class="pko"></div></div></form>
+<script>
+window.__st = { a: 0, b: 0, c: 0 };
+const g = (i) => document.getElementById(i);
+g("st-a-save").addEventListener("click", () => { window.__st.a++; });
+g("st-b-save").addEventListener("click", () => { window.__st.b++; });
+g("st-b-name").addEventListener("input", () => { g("st-b-save").disabled = !!g("st-b-name").value; });
+const pko = document.querySelector("#st-c .pko");
+const draw = () => { pko.innerHTML = g("st-c-list").value ? "" : '<button type="button" data-pkv="me/site">me/site</button>'; };
+g("st-c-list").addEventListener("input", draw); draw();
+pko.addEventListener("click", (ev) => { if (ev.target.closest("[data-pkv]")) window.__st.c++; });
+</script></body></html>`);
+  const state = () => page.evaluate(() => ({ ...window.__st, a_box: document.getElementById("st-a-name").value.length, b_box: document.getElementById("st-b-name").value.length,
+    c_box: document.getElementById("st-c-list").value.length, b_disabled: document.getElementById("st-b-save").disabled }));
+  const a = await act("#st-a-save"), sa = await state();
+  step("self-test: a healthy Save is clicked once with its box filled", a.ok === true && sa.a === 1 && sa.a_box > 0 && a.filled.length === 1 && a.emptied.length === 0,
+    `ok=${a.ok} clicks=${sa.a} filled=${(a.filled || []).length} box=${sa.a_box} chars${a.why ? " why=" + a.why : ""}`);
+  const b = await act("#st-b-save"), sb = await state();
+  step("self-test (negative control): a Save that is disabled once its box is filled FAILS and is not clicked with the box emptied",
+    b.ok === false && sb.b === 0 && sb.b_box > 0 && sb.b_disabled === true && (b.emptied || []).length === 0 && /disabled after filling/.test(b.why || ""),
+    `ok=${b.ok} clicks=${sb.b} box=${sb.b_box} chars emptied=${(b.emptied || []).length} why=${b.why || "-"}`);
+  const choice = (await live()).find((x) => x.data && x.data.pkv === "me/site");
+  const c = choice ? await act(choice.key) : { ok: false, why: "the choice was not in the inventory", filled: [], emptied: [] }, sc = await state();
+  step("self-test: a picker choice hidden by the filling is clicked after the box is emptied again",
+    c.ok === true && sc.c === 1 && sc.c_box === 0 && (c.filled || []).length === 1 && (c.emptied || []).length === 1 && !!c.populated_failure,
+    `ok=${c.ok} clicks=${sc.c} filled=${(c.filled || []).length} emptied=${(c.emptied || []).length} first try: ${c.populated_failure || "-"}${c.why ? " why=" + c.why : ""}`);
+  await page.goto("about:blank").catch(() => {});
+}
+try { await selfTest(); } catch (e) { step("self-test of act() ran", false, String(e.message).split("\n")[0]); }
+if (process.env.CLICK_ALL_SELF_TEST_ONLY) { await browser.close(); admin.close(); console.log(`\n${results.length - failed}/${results.length} passed`); process.exit(failed ? 1 : 0); }
+
 try {
   // ---- login (as admin-page.mjs does) ----
   where = "/admin/all (login box)";
@@ -711,7 +788,7 @@ try {
     step(`${p} opens with the same login and has controls`, !!r && r.status() === 200 && open && list.length > 0, `HTTP ${r ? r.status() : "?"}, ${list.length} controls`);
   }
   if (!process.env.CLICK_ALL_NO_CLICK) for (const p of CLICK_PAGES) await clickPass(p);
-  if (!process.env.CLICK_ALL_NO_VIEWS) await viewPass();
+  if (!NO_VIEWS) await viewPass();
 } catch (e) {
   cur = null;
   step("visits finished", false, String(e.message).split("\n")[0]);
@@ -765,7 +842,14 @@ console.log(`skipped by design (${skippedList.length}): ${skippedList.join("; ")
 console.log(`UNTESTED required controls (${incomplete.length})${incomplete.length ? ":" : ""}`); for (const x of incomplete) console.log("  " + x);
 if (!process.env.CLICK_ALL_NO_CLICK && !process.env.CLICK_ALL_ALLOW_INCOMPLETE) step("every required control was used (none failed, none left when the time budget ended)", incomplete.length === 0, `${incomplete.length} untested`);
 if (withheld.length) console.log(`screenshots withheld (a made-up secret was visible): ${withheld.join(", ")}`);
-if (!process.env.CLICK_ALL_NO_VIEWS) step("viewport / theme pass ran", views.some((v) => v.opened && !v.error), `${views.filter((v) => v.opened && !v.error).length}/${views.length} page views (${VIEWPORTS.map((v) => v.width + "x" + v.height).join(", ")}; ${THEMES.join(", ")})`);
+if (!NO_VIEWS) { // re-review: EVERY expected page x viewport x theme view must have opened and been measured (1 of 36 was enough before)
+  const measured = (v) => v.opened && !v.error && typeof v.overflow_px === "number" && typeof v.contrast_checked === "number";
+  const expected = VIEWPORTS.flatMap((vp) => THEMES.flatMap((theme) => PAGES.map((p) => ({ page: p, viewport: `${vp.width}x${vp.height}`, theme }))));
+  const missing = expected.filter((x) => views.filter((v) => v.page === x.page && v.viewport === x.viewport && v.theme === x.theme && measured(v)).length !== 1);
+  step("viewport / theme pass: every page x viewport x theme view opened and was measured", expected.length > 0 && missing.length === 0 && views.length === expected.length,
+    `${expected.length - missing.length}/${expected.length} page views (${VIEWPORTS.map((v) => v.width + "x" + v.height).join(", ")}; ${THEMES.join(", ")})` +
+    (missing.length ? "; missing: " + missing.slice(0, 6).map((x) => `${x.page} ${x.viewport} ${x.theme}`).join(", ") : ""));
+}
 const silentOnes = findings.filter((f) => f.silent);
 if (process.env.CLICK_ALL_FAIL_SILENT) step("no silent refusal (every 4xx text of the server is shown on the page)", silentOnes.length === 0,
   silentOnes.length ? `${silentOnes.length}: ` + silentOnes.slice(0, 6).map((f) => `${f.page} ${f.control}`).join("; ") : "");
