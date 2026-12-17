@@ -287,7 +287,7 @@ const act = async (key) => {
   const c = list.find((x) => x.key === key);
   if (!c) return { ok: false, why: "control not found after reload" };
   if (!usable(c)) return { ok: false, why: c.visible ? "control is disabled after reload" : "control is not visible after reload", c };
-  const loc = page.locator(SELECTOR).nth(c.index);
+  let loc = page.locator(SELECTOR).nth(c.index);
   const out = { ok: true, c, action: "click", filled: [] };
   try {
     if (c.tag === "a" && (c.target === "_blank" || /^(https?:)?\/\//i.test(c.href) || /^(mailto|tel):/i.test(c.href))) { out.action = "skip (external link, not followed)"; out.skipped = true; return out; }
@@ -319,6 +319,10 @@ const act = async (key) => {
         try { await page.locator(SELECTOR).nth(i).fill(valueFor(f), { timeout: 2000 }); out.filled.push(f.key); } catch {}
       }
     }
+    // 3e: filling a box can add controls in front of the button (the editor draws a chip with a "×" button for every
+    // value of a list box), so the position found before the filling may now be another element: find the button again by its key.
+    if (out.filled.length) { const again = (await live()).find((x) => x.key === key); if (again) loc = page.locator(SELECTOR).nth(again.index); else { out.ok = false; out.why = "control not found again after filling the boxes next to it"; return out; } }
+    await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
     await loc.click({ timeout: 3000 });
   } catch (e) { out.ok = false; out.why = "could not be used: " + String(e.message).split("\n")[0].slice(0, 200); }
   return out;
@@ -378,7 +382,7 @@ async function useOnce(path, item, mode, known, queue) {
   if (rec.http.some((h) => h.status >= 400 && !h.said_visible) && !rec.message_shown) { // evidence for "page showed NO message"
     try { mkdirSync(SHOT_DIR, { recursive: true }); const file = `click-${String(rec.n).padStart(4, "0")}.jpg`; rec.screenshot = (await safeShot(file, { type: "jpeg", quality: 60 })) ? "shots/" + file : "(withheld: a made-up secret was visible)"; } catch {}
   }
-  if (queue && !rec.navigated && !rec.session_ended && item.path.length < MAX_DEPTH) { // controls this click made show
+  if (queue && r.ok && !r.skipped && !rec.navigated && !rec.session_ended && item.path.length < MAX_DEPTH) { // 3e: a click that failed shows nothing to follow // controls this click made show
     for (const c of await live().catch(() => [])) if (usable(c) && !known.has(c.key)) { known.add(c.key); queue.push({ key: c.key, path: [...item.path, item.key], last: ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`) }); rec.revealed++; }
   }
   if (rec.state_changed || rec.session_ended) await restart(`${rec.session_ended ? "session ended" : "stored state changed"} by ${item.key}`); // next click starts from the same state
@@ -702,7 +706,7 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const rawJson = JSON.stringify({ made_at: new Date().toISOString(), piece: "3d", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const rawJson = JSON.stringify({ made_at: new Date().toISOString(), piece: "3e", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
   blocked_requests: blocked, screenshots_withheld: withheld, click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => rawJson.includes(v)).map(([k]) => k); // detected (the step fails) ...
