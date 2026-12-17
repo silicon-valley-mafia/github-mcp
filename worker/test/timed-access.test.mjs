@@ -4,9 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { normalizeProfile } from "../src/profiles.js";
+import { normalizeProfile, glob } from "../src/profiles.js";
 import {
-  DEFAULT_LIMITS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
+  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, matchKey, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
   emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
@@ -40,29 +40,35 @@ const partial = (fields, rid = "r-edit", extra = {}) => ({ type: "permanent_edit
 const core = (s) => JSON.stringify({ ...s, receipts: undefined });
 
 // ---------- limits ----------
-test("limits: defaults, configurable, and bounded by the code's ceilings", () => {
-  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50, receipt_days: 7, reconcile_batch: 20 });
-  assert.equal(resolveLimits({ reconcile_batch: 99 }).reconcile_batch, 50);
-  assert.equal(resolveLimits({ reconcile_batch: 35 }).reconcile_batch, 35);
+test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high named code ceilings", () => {
+  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, add_repos_max: 50, bulk_rows: 50, receipt_days: 7, reconcile_batch: 20 });
+  assert.deepEqual(LIMIT_CEILINGS, { ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+  assert.ok(Object.isFrozen(LIMIT_CEILINGS));
   assert.deepEqual(resolveLimits(), DEFAULT_LIMITS);
   assert.deepEqual(resolveLimits({ max_total_minutes: 480, max_active: 5, default_minutes: 30 }), { ...DEFAULT_LIMITS, max_total_minutes: 480, max_active: 5, default_minutes: 30 });
+  assert.equal(resolveLimits({ max_total_minutes: 1440 }).max_total_minutes, 1440, "a configured maximum still works");
+  assert.equal(resolveLimits({ max_total_minutes: null }).max_total_minutes, null, "explicit no maximum");
   for (const [input, key, want] of [
-    [{ max_total_minutes: 99999 }, "max_total_minutes", 10080], [{ max_active: 500 }, "max_active", 50], [{ hard_max_active: 999, max_active: 999 }, "max_active", 50],
-    [{ ceiling_minutes: 99999, max_total_minutes: 20000 }, "max_total_minutes", 10080], [{ default_minutes: 5000 }, "default_minutes", 1440],
+    [{ max_total_minutes: 99999999 }, "max_total_minutes", 99999999], [{ default_minutes: 5000 }, "default_minutes", 5000], [{ default_minutes: 5000, max_total_minutes: 1440 }, "default_minutes", 1440],
+    [{ max_active: 500 }, "max_active", 50], [{ max_active: 500, hard_max_active: 800 }, "max_active", 500], [{ hard_max_active: 5000, max_active: 5000 }, "max_active", 1000],
+    [{ hard_max_active: 5000 }, "hard_max_active", 1000], [{ max_active: 51, hard_max_active: 51 }, "max_active", 51],
+    [{ bulk_rows: 51 }, "bulk_rows", 51], [{ bulk_rows: 1000 }, "bulk_rows", 1000], [{ bulk_rows: 1001 }, "bulk_rows", 1000],
+    [{ reconcile_batch: 99 }, "reconcile_batch", 99], [{ reconcile_batch: 5000 }, "reconcile_batch", 1000],
     [{ max_active: -1 }, "max_active", 20], [{ max_active: 2.5 }, "max_active", 20], [{ min_minutes: "5" }, "min_minutes", 1], [{ receipt_days: 99 }, "receipt_days", 30],
+    [{ max_total_minutes: 0 }, "max_total_minutes", null], [{ max_total_minutes: "60" }, "max_total_minutes", null], [{ bulk_rows: 2 ** 60 }, "bulk_rows", 50],
   ]) assert.equal(resolveLimits(input)[key], want, JSON.stringify(input));
   assert.deepEqual(TERMINAL_REASONS, ["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
 });
 
 // ---------- validatePatch ----------
-test("validatePatch: V1 scope table (raise tier, add explicit repos to a restricted list, raise App risk; refuse the rest)", () => {
+test("validatePatch: step-2 shorthands (tier, add_repos, App risk) still behave; the old V1-only refusals are now per-field raise rules", () => {
   const open = normalizeProfile({ tier: "read-only" });
   const off = normalizeProfile({ tier: "read-only", enabled: false, repos: ["a/b"] });
   const fifty = Array.from({ length: 50 }, (_, i) => "team/r" + i);
   const rows = [
     [{ tier: "read-write" }, BASE, true], [{ tier: "full" }, BASE, true], [{ tier: "read-only" }, BASE, "not_a_raise"], [{ tier: "admin" }, BASE, "bad_tier"],
     [{ add_repos: ["team/api"] }, BASE, true], [{ add_repos: ["team/api", "Team/Web"] }, BASE, true],
-    [{ add_repos: fifty }, BASE, true], [{ add_repos: [...fifty, "team/r50"] }, BASE, "bad_repos"],
+    [{ add_repos: fifty }, BASE, true], [{ add_repos: [...fifty, "team/r50"] }, BASE, "bad_repos"], // default add_repos_max 50
     [{ add_repos: ["team/*"] }, BASE, "bad_repo"], [{ add_repos: ["team/a?"] }, BASE, "bad_repo"], [{ add_repos: ["justname"] }, BASE, "bad_repo"],
     [{ add_repos: ["team/a..b"] }, BASE, "bad_repo"], [{ add_repos: ["team/.."] }, BASE, "bad_repo"], [{ add_repos: ["team/" + "x".repeat(101)] }, BASE, "bad_repo"],
     [{ add_repos: ["team/docs"] }, BASE, "already_allowed"], [{ add_repos: ["TEAM/DOCS"] }, BASE, "already_allowed"],
@@ -70,9 +76,11 @@ test("validatePatch: V1 scope table (raise tier, add explicit repos to a restric
     [{ add_repos: ["team/api"] }, open, "not_restricted"],
     [{ full_app_max_risk: 4 }, BASE, true], [{ full_app_max_risk: 2 }, BASE, "not_a_raise"], [{ full_app_max_risk: 6 }, BASE, "bad_risk"], [{ full_app_max_risk: 3 }, open, "app_off"],
     [{ tier: "full", add_repos: ["team/api"], full_app_max_risk: 5 }, BASE, true],
-    [{ expires_at: "2099-01-01T00:00:00Z" }, BASE, "connection_end_date"], [{ oauth_idle_days: 0 }, BASE, "oauth_idle"], [{ enabled: true }, off, "enable_row"],
-    [{ token_access: ["main"] }, BASE, "credentials"], [{ token_choice: "user" }, BASE, "credentials"], [{ extra_tokens: "all" }, BASE, "credentials"],
-    [{ deny_tools: [] }, BASE, "not_allowed"], [{ workflow_writes: "on" }, BASE, "not_allowed"], [{ tier: "full", label: "x" }, BASE, "not_allowed"],
+    // formerly V1 refusals, now owner Q2 raise rules
+    [{ expires_at: "2099-01-01T00:00:00.000Z" }, BASE, "not_a_raise"], [{ oauth_idle_days: 0 }, BASE, true], [{ enabled: true }, off, "enable_row"],
+    [{ token_access: ["main"] }, BASE, "not_a_raise"], [{ token_choice: "user" }, BASE, "not_a_raise"], [{ extra_tokens: "all" }, BASE, true],
+    [{ deny_tools: [] }, BASE, "not_restricted"], [{ workflow_writes: "on" }, BASE, true], [{ tier: "full", label: "x" }, BASE, "not_permission"],
+    [{ add_repos: ["team/api"], repos: ["team/docs", "team/x"] }, BASE, "duplicate_field"], [{ full_app_max_risk: 4, full_app: "4" }, BASE, "duplicate_field"],
     [{}, BASE, "empty_patch"], [null, BASE, "bad_patch"], [["tier"], BASE, "bad_patch"], [{ tier: "full" }, off, "row_disabled"], [{ tier: "full" }, null, "bad_base"],
     [{ toString: "x" }, BASE, "not_allowed"], [Object.create({ tier: "full" }), BASE, "empty_patch"], // own keys only
   ];
@@ -120,7 +128,10 @@ test("admission: elevated ONLY when every condition holds; boundaries; any inval
     ["grant_id missing", {}, { grant_id: undefined }, base], ["grant_id of another connection", {}, { grant_id: `tg_${ID2}_1_1` }, base],
     ["grant_id generation mismatch", {}, { grant_id: `tg_${ID}_2_1` }, base], ["grant connection_id missing", {}, { connection_id: undefined }, base],
     ["start_at garbage", {}, { start_at: "garbage" }, base], ["end_at garbage", {}, { end_at: "garbage" }, base], ["end_at missing", {}, { end_at: undefined }, base],
-    ["interval beyond hard ceiling", { now: T0 + MIN }, { end_at: new Date(T0 + 10081 * MIN).toISOString() }, base],
+    // owner Q1: no duration ceiling; null end = until ended
+    ["8 days (no hard ceiling)", { now: T0 + MIN }, { end_at: new Date(T0 + 11520 * MIN).toISOString(), effective_end_at: undefined }, elevated],
+    ["until ended (end_at null)", { now: T0 + 5e5 * MIN }, { end_at: null, effective_end_at: null }, elevated],
+    ["end_at empty string", {}, { end_at: "" }, base],
     ["end before start", { now: T0 + MIN }, { start_at: new Date(T0 + 2 * MIN).toISOString(), end_at: new Date(T0 + MIN).toISOString() }, base],
     ["generation as string", {}, { generation: "1" }, base], ["epoch missing", {}, { stop_epoch: undefined }, base], ["rev as float", {}, { base_policy_rev: 1.5 }, base],
     ["grant_rev 0", {}, { grant_rev: 0 }, base], ["patch tampered: credentials", {}, { patch: { token_access: ["main"] } }, base],
@@ -129,6 +140,7 @@ test("admission: elevated ONLY when every condition holds; boundaries; any inval
   ];
   for (const [name, c, gpatch, want] of cases) {
     const gg = gpatch === null ? [g] : { ...g, ...gpatch };
+    if (want === elevated && gpatch) gg.terms_hash = termsHash(gg); // these cases are about the interval; terms re-bound
     const d = timedDecision(base, gg, ctx(c));
     assert.deepEqual(d.profile, want, name);
     assert.equal(d.elevated, want === elevated, name);
@@ -170,7 +182,7 @@ test("effective end = the EARLIER of grant end and the connection's expires_at",
 });
 
 // ---------- start ----------
-test("start: server-derived times; before-image = the real stored bit + raw row (inherited vs stored, opaque fields); no edit to the row", () => {
+test("start: server-derived times; before-image = stored bit + revision reference + permission fields only (no raw row); no edit to the row", () => {
   const raw = { tier: "read-only", label: "Ana", repos: ["team/docs"], future_ext: { k: 1 } };
   const s0 = emptyState({ feature_enabled: true });
   s0.rows[ID] = rowFrom(raw); // explicitly stored, sparse, opaque field
@@ -178,12 +190,14 @@ test("start: server-derived times; before-image = the real stored bit + raw row 
   s0.rows[ID2].profile = normalizeProfile({ repos: [] }); // same as default
   const { state, receipts, events } = run(s0, [[start(), T0], [start({ id: ID2, request_id: "r2", patch: { tier: "full" } }), T0]]);
   const g1 = state.grants[receipts[0].grant_id], g2 = state.grants[receipts[1].grant_id];
-  assert.deepEqual(Object.keys(g1).sort(), ["actor_ref", "base_policy_rev", "before", "connection_id", "effective_end_at", "end_at", "generation", "grant_id", "grant_rev", "patch", "request_id", "start_at", "state", "stop_epoch"].sort());
+  assert.deepEqual(Object.keys(g1).sort(), ["actor_ref", "base_policy_rev", "before", "connection_id", "effective_end_at", "end_at", "generation", "grant_id", "grant_rev", "patch", "request_id", "start_at", "state", "stop_epoch", "terms_hash"].sort());
   assert.equal(g1.start_at, "2026-12-16T09:00:00.000Z");
   assert.equal(g1.end_at, "2026-12-16T13:00:00.000Z");
-  assert.deepEqual(g1.before, { stored: true, raw_base: raw, normalized_base: normalizeProfile(raw) });
-  assert.deepEqual(g2.before, { stored: false, raw_base: null, normalized_base: normalizeProfile({}) });
-  assert.notEqual(g1.before.raw_base, s0.rows[ID].raw_base, "before is a copy");
+  const permOnly = (x) => { const { label, listing, ...r } = normalizeProfile(x); return r; }; // independent of the module's list
+  assert.deepEqual(g1.before, { stored: true, policy_rev: 1, row_rev: 1, normalized_base: permOnly(raw) });
+  assert.deepEqual(g2.before, { stored: false, policy_rev: 1, row_rev: 1, normalized_base: permOnly({}) });
+  assert.equal(JSON.stringify(g1).includes("future_ext"), false, "opaque row data is not copied into the grant");
+  assert.equal(g1.terms_hash, termsHash(g1));
   assert.deepEqual(state.rows, s0.rows, "permanent rows untouched by Start");
   assert.deepEqual(events.map((e) => e.event_id), [`grant-started:${g1.grant_id}`, `grant-started:${g2.grant_id}`]);
   // Ana's example: at 13:00 UTC the write tier is gone, the permanent read-only stays
@@ -202,10 +216,12 @@ test("start refusals table; a refusal changes NOTHING but its own receipt (rows,
     ["stale base rev", world(), start({ base_rev: 0 }), "stale_policy"], ["missing base rev", world(), start({ base_rev: undefined }), "stale_policy"],
     ["stale stop epoch", world(), start({ stop_epoch: 1 }), "stale_stop"], ["missing stop epoch", world(), start({ stop_epoch: undefined }), "stale_stop"],
     ["duration 0", world(), start({ duration_minutes: 0 }), "bad_duration"], ["duration float", world(), start({ duration_minutes: 1.5 }), "bad_duration"],
-    ["duration over max (A1: rejected, not clamped)", world(), start({ duration_minutes: 1441 }), "bad_duration"],
+    ["duration over a configured max (rejected, not clamped)", world(), start({ duration_minutes: 1441 }), "bad_duration", { max_total_minutes: 1440 }],
     ["duration over owner max", world(), start({ duration_minutes: 61 }), "bad_duration", { max_total_minutes: 60 }],
+    ["until-ended while a max is configured", world(), start({ duration_minutes: null }), "bad_duration", { max_total_minutes: 60 }],
+    ["unrepresentable duration", world(), start({ duration_minutes: 2 ** 52 }), "bad_duration"], ["duration as string", world(), start({ duration_minutes: "60" }), "bad_duration"],
     ["expired row (== now)", expiredRow, start(), "row_expired"], ["disabled row", offRow, start(), "row_disabled"],
-    ["credential patch", world(), start({ patch: { token_access: ["main"] } }), "credentials"], ["unknown connection", world(), start({ id: "cccccccccccccccc" }), "unknown_connection"],
+    ["credential VALUE in patch", world(), start({ patch: { token: "ghp_x" } }), "credentials"], ["credential narrowing is not a raise", world(), start({ patch: { token_access: ["main"] } }), "not_a_raise"], ["unknown connection", world(), start({ id: "cccccccccccccccc" }), "unknown_connection"],
     ["bad id", world(), start({ id: "nope" }), "bad_id"], ["no request_id", world(), start({ request_id: undefined }), "request_id_required"],
     ["feature off (M2)", featureOff, start(), "feature_disabled"], ["stop active (M2)", stopped, start({ stop_epoch: 1 }), "stopped"],
     ["free-text actor (M5)", world(), start({ actor_ref: "Ana <ana@example.com>" }), "bad_actor"],
@@ -217,7 +233,8 @@ test("start refusals table; a refusal changes NOTHING but its own receipt (rows,
     assert.deepEqual(r.events, [], name);
   }
   assert.equal(run(world(), [[start({ duration_minutes: 1 }), T0]]).receipts[0].ok, true, "min 1 minute");
-  assert.equal(run(world(), [[start({ duration_minutes: 1440 }), T0]]).receipts[0].ok, true, "max 24 h");
+  assert.equal(run(world(), [[start({ duration_minutes: 1440 }), T0]], { max_total_minutes: 1440 }).receipts[0].ok, true, "a configured max is inclusive");
+  assert.equal(run(world(), [[start({ duration_minutes: 525600 }), T0]]).receipts[0].ok, true, "a year: no maximum by default");
 });
 
 test("start: one active grant per generation; identical retry = same receipt; reused request_id refused", () => {
@@ -266,9 +283,12 @@ test("extend: adds to the CURRENT deadline; caps; before is never rebuilt (renam
   // a second extension has its own id
   ({ events } = run(state, [[extOf(r0, { request_id: "r-ext-2", grant_rev: 2 }), T0 + 31 * MIN]]));
   assert.deepEqual(events.map((e) => e.event_id), [`grant-extended:${r0.grant_id}:3`]);
-  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]]));
+  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]], { max_total_minutes: 1440 }));
   assert.equal(receipts[0].end_at, new Date(T0 + 1440 * MIN).toISOString());
   assert.equal(receipts[0].capped, true);
+  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big2", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]]));
+  assert.equal(receipts[0].end_at, new Date(T0 + (120 + 1440) * MIN).toISOString(), "no maximum by default: the full addition");
+  assert.equal(receipts[0].capped, false);
   ({ receipts } = run(s1, [[extOf(r0, { add_minutes: 100 }), T0]], { max_total_minutes: 120 }));
   assert.equal(receipts[0].end_at, new Date(T0 + 120 * MIN).toISOString());
   const exp = new Date(T0 + 90 * MIN).toISOString();
@@ -278,9 +298,10 @@ test("extend: adds to the CURRENT deadline; caps; before is never rebuilt (renam
 
 test("extend at the cap (A2): ok, changed:false, capped:true, both deadlines, same revision, replay = same receipt, no events", () => {
   const { state: s1, receipts: [r0] } = started(T0, { duration_minutes: 60 });
-  const toCap = run(s1, [[extOf(r0, { add_minutes: 1440 }), T0]]);
+  const L = { max_total_minutes: 1440 }; // a configured maximum
+  const toCap = run(s1, [[extOf(r0, { add_minutes: 1440 }), T0]], L);
   const capEnd = new Date(T0 + 1440 * MIN).toISOString();
-  const { state, receipts, events } = run(toCap.state, [[extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 1], [extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 2]]);
+  const { state, receipts, events } = run(toCap.state, [[extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 1], [extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 2]], L);
   assert.equal(receipts[0].ok, true);
   assert.equal(receipts[0].changed, false);
   assert.equal(receipts[0].capped, true);
@@ -924,8 +945,8 @@ test("R4: owned inputs validated BEFORE normalization like classic; a refused va
     assert.equal(core(r.state), core(s0), "unchanged: " + JSON.stringify(action.edit));
     assert.equal(r.events.length, 0);
   }
-  // valid classic inputs still save (empty expires_at, default idle, "off")
-  const ok = run(s0, [[partial({ expires_at: "", oauth_idle_days: "", workflow_writes: "off" }), T0 + MIN]]);
+  // valid inputs still save (no expiry = null, default idle, "off"); 2b-7: "" for expires_at is refused (null only)
+  const ok = run(s0, [[partial({ expires_at: null, oauth_idle_days: "", workflow_writes: "off" }), T0 + MIN]]);
   assert.equal(ok.receipts[0].ok, true, JSON.stringify(ok.receipts[0]));
   const dated = run(s0, [[partial({ expires_at: "2027-01-01T00:00:00.000Z" }, "r-dated"), T0 + MIN]]);
   assert.equal(dated.receipts[0].ok, true);
@@ -1181,6 +1202,819 @@ test("R1e: reset of a live OAuth row keeps a non-empty label VERBATIM (no cut); 
   assert.equal(bad.receipts[0].code, "bad_reset");
   // the directory name never replaces an existing label
   assert.equal(run(world({ [ID]: normalizeProfile({ label: "Mine" }) }), [[rs(dir({ name: "Other" })), T0]]).state.rows[ID].profile.label, "Mine");
+});
+
+// ---------- step 2b (owner answers 2026-12-17) ----------
+const DAY = 1440 * MIN;
+const isoAt = (ms) => new Date(ms).toISOString();
+const RESTRICTED_RAW = {
+  tier: "read-only", label: "R", repos: ["team/docs"], allow_tools: ["get_*"], deny_tools: ["delete_*", "merge_*"], write_branches: ["dev"],
+  deny_paths: ["a/**", "b/**", "c/**"], api_rules: ["GET /repos/*"], calls_per_minute: 10, oauth_idle_days: 7, workflow_writes: ["team/docs"],
+  extra_tokens: "none", token_choice: "user", token_access: ["main"], full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"] },
+  copy_needs_workflows: true, expires_at: isoAt(T0 + 30 * DAY),
+};
+const RESTRICTED = normalizeProfile(RESTRICTED_RAW);
+
+test("2b scope: every classic permission field is raisable; enabled / label / listing are not; the schema split is explicit", () => {
+  assert.deepEqual([...RAISABLE].sort(), CLASSIC_OWNED.filter((k) => !["enabled", "label", "listing"].includes(k)).sort());
+  assert.deepEqual(CLASSIC_OWNED.filter((k) => !RAISABLE.includes(k)), ["enabled", "label", "listing"]);
+  assert.deepEqual(PATCH_KEYS.filter((k) => !RAISABLE.includes(k)), ["add_repos", "full_app_max_risk"]);
+});
+
+test("2b per-field raise rules (table): a strict raise is accepted; equal / lower / malformed values are refused", () => {
+  const open = normalizeProfile({ tier: "read-only" });
+  const NOX = normalizeProfile({ tier: "read-only", extra_tokens: "none" });
+  const off = normalizeProfile({ ...RESTRICTED_RAW, enabled: false });
+  const rows = [
+    // tier
+    [{ tier: "read-write" }, RESTRICTED, true], [{ tier: "read-only" }, RESTRICTED, "not_a_raise"],
+    // expires_at: later or removed while the grant runs; canonical instants only
+    [{ expires_at: isoAt(T0 + 60 * DAY) }, RESTRICTED, true], [{ expires_at: null }, RESTRICTED, true], [{ expires_at: isoAt(T0 + 10 * DAY) }, RESTRICTED, "not_a_raise"],
+    [{ expires_at: RESTRICTED.expires_at }, RESTRICTED, "not_a_raise"], [{ expires_at: "2027-06-01" }, RESTRICTED, "bad_value"], [{ expires_at: 5 }, RESTRICTED, "bad_value"],
+    [{ expires_at: isoAt(T0 + DAY) }, open, "not_a_raise"],
+    // open lists ([] = no restriction): superset or lift
+    [{ repos: ["team/docs", "team/api"] }, RESTRICTED, true], [{ repos: [] }, RESTRICTED, true], [{ repos: ["team/api"] }, RESTRICTED, "not_a_raise"],
+    [{ repos: ["TEAM/DOCS"] }, RESTRICTED, "not_a_raise"], [{ repos: "team/x" }, RESTRICTED, "bad_value"], [{ repos: ["a/../b"] }, RESTRICTED, "bad_value"],
+    [{ repos: ["team/docs", ""] }, RESTRICTED, "bad_value"], [{ repos: ["team/docs", "x\ny"] }, RESTRICTED, "bad_value"], [{ repos: ["x/y"] }, open, "not_restricted"],
+    [{ allow_tools: ["get_*", "list_*"] }, RESTRICTED, true], [{ allow_tools: [] }, RESTRICTED, true], [{ allow_tools: ["list_*"] }, RESTRICTED, "not_a_raise"],
+    [{ write_branches: [] }, RESTRICTED, true], [{ write_branches: ["dev", "main"] }, RESTRICTED, true], [{ write_branches: ["main"] }, RESTRICTED, "not_a_raise"],
+    [{ api_rules: [] }, RESTRICTED, true], [{ api_rules: ["POST /x"] }, RESTRICTED, "not_a_raise"],
+    // deny lists: only drop entries (deny_paths keeps its order)
+    [{ deny_tools: ["delete_*"] }, RESTRICTED, true], [{ deny_tools: [] }, RESTRICTED, true], [{ deny_tools: ["delete_*", "x"] }, RESTRICTED, "not_a_raise"],
+    [{ deny_tools: ["MERGE_*", "delete_*"] }, RESTRICTED, "not_a_raise"], [{ deny_tools: [] }, open, "not_restricted"],
+    [{ deny_paths: ["a/**", "c/**"] }, RESTRICTED, true], [{ deny_paths: [] }, RESTRICTED, true], [{ deny_paths: ["c/**", "a/**"] }, RESTRICTED, "not_a_raise"],
+    [{ deny_paths: ["a/**", "b/**", "c/**"] }, RESTRICTED, "not_a_raise"], [{ deny_paths: ["A/**"] }, RESTRICTED, "not_a_raise"],
+    // rate limit: higher or none
+    [{ calls_per_minute: 20 }, RESTRICTED, true], [{ calls_per_minute: null }, RESTRICTED, true], [{ calls_per_minute: 5 }, RESTRICTED, "not_a_raise"],
+    [{ calls_per_minute: 10 }, RESTRICTED, "not_a_raise"], [{ calls_per_minute: -1 }, RESTRICTED, "bad_value"], [{ calls_per_minute: "20" }, RESTRICTED, "bad_value"],
+    [{ calls_per_minute: 20 }, open, "not_restricted"],
+    // OAuth idle: longer (default = 30, off = never)
+    [{ oauth_idle_days: 30 }, RESTRICTED, true], [{ oauth_idle_days: "" }, RESTRICTED, true], [{ oauth_idle_days: "off" }, RESTRICTED, true],
+    [{ oauth_idle_days: 3 }, RESTRICTED, "not_a_raise"], [{ oauth_idle_days: 7 }, RESTRICTED, "not_a_raise"], [{ oauth_idle_days: "soon" }, RESTRICTED, "bad_value"],
+    [{ oauth_idle_days: 29 }, open, "not_a_raise"], [{ oauth_idle_days: 31 }, open, true],
+    // workflow writes: provably reaching more
+    [{ workflow_writes: "on" }, RESTRICTED, true], [{ workflow_writes: ["team/docs", "team/api"] }, RESTRICTED, true], [{ workflow_writes: "off" }, RESTRICTED, "not_a_raise"],
+    [{ workflow_writes: ["team/api"] }, RESTRICTED, "not_a_raise"], [{ workflow_writes: ["!team/x"] }, RESTRICTED, "not_a_raise"], [{ workflow_writes: "on, me/x" }, RESTRICTED, "bad_value"],
+    [{ workflow_writes: ["team/*"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), "not_a_raise"],
+    [{ workflow_writes: ["!team/a"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), true],
+    [{ workflow_writes: ["!team/c"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), "not_a_raise"],
+    // credential VISIBILITY (names / policy only)
+    [{ extra_tokens: "all" }, NOX, true], [{ extra_tokens: ["tok1"] }, NOX, true], [{ extra_tokens: "none" }, NOX, "not_a_raise"],
+    [{ extra_tokens: "default" }, NOX, "not_a_raise"], [{ extra_tokens: "default", tier: "read-write" }, NOX, true], [{ extra_tokens: ["BAD NAME!"] }, NOX, "bad_value"],
+    [{ extra_tokens: "all" }, RESTRICTED, "not_a_raise"], // token_access is an allow-list there: extra_tokens permits nothing more
+    [{ token_access: "default" }, RESTRICTED, true], [{ token_access: ["main", "reserve"] }, RESTRICTED, true], [{ token_access: ["reserve"] }, RESTRICTED, "not_a_raise"],
+    [{ token_access: ["main"] }, RESTRICTED, "not_a_raise"], [{ token_access: ["main", "none"] }, RESTRICTED, "bad_value"],
+    [{ token_choice: "auto" }, RESTRICTED, true], [{ token_choice: "reserve" }, RESTRICTED, "not_a_raise"], [{ token_choice: "nope" }, RESTRICTED, "bad_value"], [{ token_choice: "auto" }, open, "not_a_raise"],
+    // this connection's App policy (the server-wide App switch stays global)
+    [{ full_app: "3 +perm:issues -delete-*" }, RESTRICTED, true], [{ full_app: { max_risk: 2, allow: ["perm:issues", "perm:pulls"], deny: ["delete-*"] } }, RESTRICTED, true],
+    [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: [] } }, RESTRICTED, true], [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"], tokens: true } }, RESTRICTED, true],
+    [{ full_app: { max_risk: 2, allow: [], deny: ["delete-*"] } }, RESTRICTED, true], // restricted -> empty allow-list = every command: a raise [{ full_app: { max_risk: 3, allow: ["perm:issues"], deny: ["delete-*", "perm:admin"] } }, RESTRICTED, "not_a_raise"],
+    [{ full_app: { max_risk: 1, allow: ["perm:issues"], deny: ["delete-*"] } }, RESTRICTED, "not_a_raise"], [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"] } }, RESTRICTED, "not_a_raise"],
+    [{ full_app: "off" }, RESTRICTED, "not_a_raise"], [{ full_app: "off" }, open, "not_a_raise"], [{ full_app: { max_risk: 9 } }, RESTRICTED, "bad_value"], [{ full_app: "2" }, open, true],
+    [{ copy_needs_workflows: false }, RESTRICTED, true], [{ copy_needs_workflows: true }, RESTRICTED, "bad_value"], [{ copy_needs_workflows: "false" }, RESTRICTED, "bad_value"], [{ copy_needs_workflows: false }, open, "not_restricted"],
+    // never raisable (owner invariants)
+    [{ enabled: true }, off, "enable_row"], [{ enabled: true }, RESTRICTED, "enable_row"], [{ label: "x" }, RESTRICTED, "not_permission"], [{ listing: "full" }, RESTRICTED, "not_permission"],
+    [{ stop_active: false }, RESTRICTED, "global_switch"], [{ feature_enabled: true }, RESTRICTED, "global_switch"], [{ code_lock: false }, RESTRICTED, "global_switch"], [{ kill_switch: false }, RESTRICTED, "global_switch"],
+    [{ token: "ghp_abc" }, RESTRICTED, "credentials"], [{ secret: "s" }, RESTRICTED, "credentials"], [{ password: "p" }, RESTRICTED, "credentials"], [{ foo: 1 }, RESTRICTED, "not_allowed"],
+    [{ tier: "full" }, off, "row_disabled"],
+    // contradictory credential settings are never produced (classic's pin check on the elevated view)
+    [{ tier: "full" }, normalizeProfile({ token_choice: "reserve", token_access: ["main"] }), "token_conflict"],
+  ];
+  for (const [patch, base, want] of rows) {
+    const r = validatePatch(patch, base, { now: T0 });
+    if (want === true) assert.equal(r.ok, true, JSON.stringify(patch) + " " + JSON.stringify(r));
+    else { assert.equal(r.ok, false, JSON.stringify(patch)); assert.equal(r.code, want, JSON.stringify(patch) + " -> " + r.code); }
+  }
+  // refused values never echo text: the field reported is the schema key
+  assert.equal(validatePatch({ repos: ["team/api"] }, RESTRICTED, { now: T0 }).field, "repos");
+});
+
+test("2b raise everything at once: the elevated view carries each raise; ending reveals the CURRENT permanent base (no copy-back)", () => {
+  const s0 = world({ [ID]: RESTRICTED });
+  s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const patch = {
+    tier: "full", expires_at: isoAt(T0 + 60 * DAY), repos: [], allow_tools: [], deny_tools: [], write_branches: [], deny_paths: [], api_rules: [],
+    calls_per_minute: null, oauth_idle_days: 0, workflow_writes: "on", extra_tokens: "all", token_choice: "auto", token_access: "default",
+    full_app: { max_risk: 5, allow: ["perm:issues"], deny: [], tokens: true }, copy_needs_workflows: false,
+  };
+  const g = run(s0, [[start({ patch, duration_minutes: null }), T0]]);
+  assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+  const up = admit(g.state, ID, T0 + MIN);
+  assert.equal(up.elevated, true);
+  for (const [k, v] of Object.entries(patch)) assert.deepEqual(up.profile[k], v, k);
+  assert.equal(up.profile.label, "R");
+  assert.equal(up.profile.enabled, true);
+  assert.equal(JSON.stringify(up).includes("ghp_"), false);
+  // the permanent row was never touched by the grant
+  assert.deepEqual(g.state.rows[ID], s0.rows[ID]);
+  const end = run(g.state, [[{ type: "end", request_id: "e", id: ID, generation: 1, grant_id: g.receipts[0].grant_id, grant_rev: 1 }, T0 + 2 * MIN]]);
+  assert.equal(end.receipts[0].ok, true);
+  const down = admit(end.state, ID, T0 + 3 * MIN);
+  assert.equal(down.elevated, false);
+  assert.deepEqual(down.profile, RESTRICTED, "exactly the permanent base again");
+  assert.deepEqual(end.state.rows[ID], s0.rows[ID], "no copy-back into the row");
+});
+
+test("2b expires_at raise: works past the permanent end date, ends at the EARLIER of grant end and the raised date, reverts on end", () => {
+  const exp = isoAt(T0 + 30 * MIN);
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) });
+  // grant 120 min raising the date to +240: access past +30, but it ends at its OWN end (+120), never at +240
+  const a = run(s0, [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 240 * MIN) } }), T0]]);
+  const gid = a.receipts[0].grant_id;
+  assert.equal(a.receipts[0].effective_end_at, isoAt(T0 + 120 * MIN));
+  assert.equal(a.state.grants[gid].effective_end_at, isoAt(T0 + 120 * MIN));
+  assert.equal(admit(a.state, ID, T0 + 60 * MIN).elevated, true, "past the permanent date");
+  assert.equal(admit(a.state, ID, T0 + 60 * MIN).profile.expires_at, isoAt(T0 + 240 * MIN));
+  assert.equal(admit(a.state, ID, T0 + 120 * MIN - 1).elevated, true);
+  const after = admit(a.state, ID, T0 + 120 * MIN);
+  assert.equal(after.elevated, false, "ends at its own end, not at the raised date");
+  assert.equal(after.profile.expires_at, exp, "reverts to the permanent date");
+  // overdue settle records `expired` at the grant's own end
+  const rec = run(a.state, [[{ type: "reconcile" }, T0 + 200 * MIN]]);
+  assert.equal(rec.state.grants[gid].reason, "expired");
+  assert.equal(rec.state.grants[gid].ended_at, isoAt(T0 + 120 * MIN));
+  // raised date earlier than the grant end -> the raised date is the cutoff
+  const b = run(s0, [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 90 * MIN) } }), T0]]);
+  assert.equal(b.receipts[0].effective_end_at, isoAt(T0 + 90 * MIN));
+  assert.equal(admit(b.state, ID, T0 + 90 * MIN).elevated, false);
+  // extend: capped by the RAISED date (not the permanent one), never beyond it
+  const ext = run(b.state, [[extOf(b.receipts[0], { add_minutes: 60 }), T0 + MIN]]);
+  assert.equal(ext.receipts[0].changed, false);
+  assert.equal(ext.receipts[0].capped, true);
+  assert.equal(ext.receipts[0].effective_end_at, isoAt(T0 + 90 * MIN));
+  const d = run(s0, [[start({ duration_minutes: 60, patch: { expires_at: isoAt(T0 + 90 * MIN) } }), T0]]);
+  const ext2 = run(d.state, [[extOf(d.receipts[0], { add_minutes: 120 }), T0 + MIN]]);
+  assert.equal(ext2.receipts[0].end_at, isoAt(T0 + 90 * MIN), "capped at the RAISED date, beyond the permanent +30");
+  assert.equal(ext2.receipts[0].capped, true);
+  // without a raise the permanent date still caps it (step-2 behaviour kept)
+  const c = run(s0, [[start({ duration_minutes: 120 }), T0]]);
+  assert.equal(c.receipts[0].effective_end_at, exp);
+  assert.equal(admit(c.state, ID, T0 + 30 * MIN).elevated, false);
+  // no resurrection: an already-expired connection cannot be revived by raising its date
+  const dead = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0) }) });
+  const r = run(dead, [[start({ patch: { expires_at: isoAt(T0 + DAY) } }), T0]]);
+  assert.equal(r.receipts[0].code, "row_expired");
+  assert.equal(core(r.state), core(dead));
+  // a permanent edit of the date while the grant runs ends it (permission edit), and the edit is what remains
+  const pe = run(a.state, [[partial({ expires_at: isoAt(T0 + DAY) }), T0 + 10 * MIN]]);
+  assert.equal(pe.state.grants[gid].reason, "permanent_edit");
+  assert.equal(admit(pe.state, ID, T0 + 11 * MIN).profile.expires_at, isoAt(T0 + DAY));
+  // load: a stored cutoff that ignores the raise (or claims the raised date beyond the grant end) is damaged
+  for (const v of [exp, isoAt(T0 + 240 * MIN), null]) {
+    const bad = JSON.parse(JSON.stringify(a.state)); bad.grants[gid].effective_end_at = v;
+    assert.equal(loadState(bad).ok, false, String(v));
+  }
+});
+
+test("2b until-ended grants: no deadline; Stop / End / permanent edit / reset / delete end it; label edit keeps it; never 'due'", () => {
+  const ue = (extra = {}) => start({ duration_minutes: null, ...extra });
+  const a = run(world(), [[ue(), T0]]);
+  const gid = a.receipts[0].grant_id;
+  assert.equal(a.receipts[0].ok, true, JSON.stringify(a.receipts[0]));
+  assert.equal(a.receipts[0].end_at, null);
+  assert.equal(a.receipts[0].effective_end_at, null);
+  assert.equal(a.state.grants[gid].end_at, null);
+  assert.equal(a.events[0].end_at, null);
+  const far = T0 + 3650 * DAY;
+  assert.equal(admit(a.state, ID, far).elevated, true, "still elevated ten years later");
+  assert.equal(run(a.state, [[{ type: "expire", grant_id: gid }, far]]).receipts[0].code, "not_due");
+  assert.deepEqual(run(a.state, [[{ type: "reconcile" }, far]]).receipts[0].settled, []);
+  assert.equal(run(a.state, [[extOf(a.receipts[0]), T0 + MIN]]).receipts[0].code, "no_deadline");
+  // the four ways it ends, each final
+  const ends = [
+    ["stop", { type: "stop", request_id: "s" }, "emergency_stop"], ["feature off", { type: "disable_feature", request_id: "f" }, "feature_disabled"],
+    ["end", { type: "end", request_id: "e", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }, "owner_ended"],
+    ["permanent edit", partial({ tier: "read-write" }, "p"), "permanent_edit"], ["reset", { type: "reset", request_id: "r", id: ID, generation: 1 }, "reset"],
+    ["delete", { type: "delete", request_id: "d", id: ID, generation: 1 }, "deleted"], ["revoke", { type: "revoke", request_id: "v", id: ID, generation: 1 }, "revoked"],
+  ];
+  for (const [name, action, reason] of ends) {
+    const r = run(a.state, [[action, far]]);
+    assert.equal(r.state.grants[gid].state, "ended", name);
+    assert.equal(r.state.grants[gid].reason, reason, name);
+    assert.equal(r.state.grants[gid].ended_at, isoAt(far), name);
+    assert.equal(admit(r.state, ID, far + 1).elevated, false, name);
+    assert.equal(r.state.active_ids.includes(gid), false, name);
+  }
+  // Stop wins and Resume never reissues
+  const sr = run(a.state, [[{ type: "stop", request_id: "s" }, T0 + MIN], [{ type: "resume", request_id: "rs", expected_epoch: 1 }, T0 + 2 * MIN]]);
+  assert.equal(admit(sr.state, ID, T0 + 3 * MIN).elevated, false);
+  // a rename keeps it
+  const ren = run(a.state, [[partial({ label: "Ana 2" }, "l"), T0 + MIN]]);
+  assert.equal(ren.state.grants[gid].state, "active");
+  assert.equal(admit(ren.state, ID, far).elevated, true);
+  // with a connection end date: until-ended stops at that date (cutoff = expiry)
+  const exp = isoAt(T0 + 45 * MIN);
+  const b = run(world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) }), [[ue(), T0]]);
+  assert.equal(b.receipts[0].effective_end_at, exp);
+  assert.equal(admit(b.state, ID, T0 + 45 * MIN).elevated, false);
+  assert.equal(run(b.state, [[{ type: "reconcile" }, T0 + 50 * MIN]]).state.grants[b.receipts[0].grant_id].ended_at, exp);
+  // extend a dated grant into until-ended; refused while a maximum is configured
+  const c = started(T0, { duration_minutes: 60 });
+  const toUe = run(c.state, [[extOf(c.receipts[0], { add_minutes: null }), T0 + MIN]]);
+  assert.equal(toUe.receipts[0].ok, true, JSON.stringify(toUe.receipts[0]));
+  assert.equal(toUe.receipts[0].end_at, null);
+  assert.equal(admit(toUe.state, ID, far).elevated, true);
+  assert.equal(run(c.state, [[extOf(c.receipts[0], { add_minutes: null }), T0 + MIN]], { max_total_minutes: 600 }).receipts[0].code, "bad_duration");
+  // persisted: round trip keeps it; damaged forms refused
+  const rt = JSON.parse(JSON.stringify(a.state));
+  assert.equal(loadState(rt).ok, true);
+  assert.deepEqual(run(rt, [[ue(), T0 + MIN]]).receipts[0], a.receipts[0], "replay after reload");
+  const legacy = JSON.parse(JSON.stringify(a.state)); delete legacy.grants[gid].effective_end_at;
+  assert.equal(loadState(legacy).state.grants[gid].effective_end_at, null);
+  for (const [name, f] of [["finite cutoff on until-ended", (s) => { s.grants[gid].effective_end_at = isoAt(T0 + DAY); }], ["end_at empty", (s) => { s.grants[gid].end_at = ""; }],
+    ["null cutoff with a connection date", (s) => { s.rows[ID] = rowFrom(normalizeProfile({ ...BASE, expires_at: exp })); s.grants[gid].before.normalized_base.expires_at = exp; }]]) {
+    const st = JSON.parse(JSON.stringify(a.state)); f(st);
+    assert.equal(loadState(st).ok, false, name);
+  }
+});
+
+test("2b bulk (owner Q6): default 50 rows; a setting of 1000 (the code ceiling) is accepted, 1001 refused", () => {
+  assert.equal(DEFAULT_LIMITS.bulk_rows, 50);
+  assert.deepEqual(bulkCheck(50), { ok: true, max: 50 });
+  assert.equal(bulkCheck(51).code, "too_many_rows");
+  for (const n of [0, -1, 1.5, "10", null]) assert.equal(bulkCheck(n).code, "bad_count", String(n));
+  const ok = checkLimits({ bulk_rows: 1000 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.limits.bulk_rows, 1000);
+  assert.deepEqual(bulkCheck(1000, ok.limits), { ok: true, max: 1000 });
+  assert.equal(bulkCheck(1001, ok.limits).code, "too_many_rows");
+  assert.deepEqual(checkLimits({ bulk_rows: 1001 }), { ok: false, code: "over_ceiling", field: "bulk_rows", max: 1000 });
+  assert.equal(bulkCheck(1001, { bulk_rows: 1001 }).code, "too_many_rows", "an unchecked setting is still clamped to the ceiling");
+  assert.equal(checkLimits({ bulk_rows: 51 }).ok, true, "no 50 ceiling");
+  for (const [input, field] of [[{ max_active: 1001 }, "max_active"], [{ hard_max_active: 1001 }, "hard_max_active"], [{ bulk_rows: 0 }, "bulk_rows"], [{ bulk_rows: "60" }, "bulk_rows"],
+    [{ max_total_minutes: 0 }, "max_total_minutes"], [{ nope: 1 }, "limits"], [{ max_active: 30, hard_max_active: 20 }, "max_active"]]) assert.equal(checkLimits(input).field, field, JSON.stringify(input));
+  assert.equal(checkLimits({ max_total_minutes: null }).limits.max_total_minutes, null);
+  assert.equal(checkLimits({ max_total_minutes: 10 ** 9 }).ok, true, "no duration ceiling");
+});
+
+test("2b ceilings: more than 50 live grants when the owner sets it; settings clamp at the named code ceilings, not at 50", () => {
+  const ids = Array.from({ length: 62 }, (_, i) => (i + 1).toString(16).padStart(16, "0"));
+  const s = world(Object.fromEntries(ids.map((id) => [id, BASE])));
+  const steps = ids.slice(0, 61).map((id, i) => [start({ id, request_id: "c" + i }), T0]);
+  const { receipts, state } = run(s, steps, { max_active: 60, hard_max_active: 60 });
+  assert.equal(receipts.filter((r) => r.ok).length, 60, "60 > the old hard 50");
+  assert.equal(receipts[60].code, "too_many_grants");
+  assert.equal(loadState(state).ok, true, "60 active records load");
+  const stop = run(state, [[{ type: "stop", request_id: "s" }, T0 + MIN]]);
+  assert.equal(stop.receipts[0].ended.length, 60, "Stop ends every live grant");
+  // default 20 still applies when nothing is configured
+  assert.equal(run(s, steps.slice(0, 21)).receipts[20].code, "too_many_grants");
+  // a persisted index over the HARD ceiling is damaged
+  const big = emptyState({ feature_enabled: true });
+  big.active_ids = Array.from({ length: 1001 }, (_, i) => "x" + i);
+  assert.equal(loadState(big).ok, false);
+});
+
+test("2b-2 per-field revert: each raisable field returns to its permanent value at End, Stop, expiry and reset; `raised` records from/to", () => {
+  const RAISE_ONE = {
+    tier: "full", expires_at: isoAt(T0 + 60 * DAY), repos: [], allow_tools: [], deny_tools: [], write_branches: [], deny_paths: [], api_rules: [],
+    calls_per_minute: null, oauth_idle_days: 0, workflow_writes: "on", extra_tokens: "all", token_choice: "auto", token_access: "default",
+    full_app: { max_risk: 5, allow: ["perm:issues"], deny: [] }, copy_needs_workflows: false,
+  };
+  assert.deepEqual(Object.keys(RAISE_ONE).sort(), [...RAISABLE].sort(), "the table covers every raisable field");
+  // extra_tokens only widens while token_access is "default" (an allow-list names the tokens itself)
+  const BASE_FOR = { extra_tokens: { ...RESTRICTED_RAW, token_access: "default" } };
+  for (const [field, value] of Object.entries(RAISE_ONE)) {
+    const s0 = world(); s0.rows[ID] = rowFrom(BASE_FOR[field] || RESTRICTED_RAW);
+    const perm = s0.rows[ID].profile;
+    const g = run(s0, [[start({ patch: { [field]: value }, duration_minutes: 60 }), T0]]);
+    assert.equal(g.receipts[0].ok, true, field + " " + JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.deepEqual(g.events[0].raised, [{ field, from: perm[field], to: value }], field + ": raised records the permanent value");
+    assert.deepEqual(g.state.grants[gid].before.normalized_base[field], perm[field], field + ": before-image");
+    const up = admit(g.state, ID, T0 + MIN);
+    assert.equal(up.elevated, true, field);
+    assert.deepEqual(up.profile[field], value, field + ": raised");
+    for (const k of CLASSIC_OWNED) if (k !== field) assert.deepEqual(up.profile[k], perm[k], field + ": only that field moves (" + k + ")");
+    const endings = [
+      ["end", [{ type: "end", request_id: "e", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }, T0 + 2 * MIN], T0 + 3 * MIN],
+      ["stop", [{ type: "stop", request_id: "s" }, T0 + 2 * MIN], T0 + 3 * MIN],
+      ["expiry", null, T0 + 60 * MIN],
+      ["reset", [{ type: "reset", request_id: "r", id: ID, generation: 1 }, T0 + 2 * MIN], T0 + 3 * MIN],
+    ];
+    for (const [how, step, at] of endings) {
+      const st = step ? run(g.state, [step]).state : g.state;
+      const down = admit(st, ID, at);
+      assert.equal(down.elevated, false, field + " / " + how);
+      const want = how === "reset" ? normalizeProfile({}, "read-only") : perm; // reset: the inherited default
+      assert.deepEqual(down.profile[field], want[field], field + " / " + how + ": reverted");
+      if (how !== "reset") assert.deepEqual(st.rows[ID], s0.rows[ID], field + " / " + how + ": no copy-back");
+    }
+    // Stop wins; no resurrection after Resume
+    const sr = run(g.state, [[{ type: "stop", request_id: "s" }, T0 + MIN], [{ type: "resume", request_id: "rs", expected_epoch: 1 }, T0 + 2 * MIN]]);
+    assert.deepEqual(admit(sr.state, ID, T0 + 3 * MIN).profile[field], perm[field], field + ": no resurrection after Resume");
+  }
+});
+
+test("2b-2 permanent edit during a grant: a permission edit ENDS it and the edit is the new revert target; a rename keeps it", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const g = run(s0, [[start({ patch: { calls_per_minute: 50, deny_tools: ["delete_*"] } }), T0]]);
+  const gid = g.receipts[0].grant_id;
+  // edit the raised field itself: the edited permanent value is what remains (not the raised, not the old permanent)
+  const e = run(g.state, [[partial({ calls_per_minute: 30 }), T0 + MIN]]);
+  assert.equal(e.state.grants[gid].reason, "permanent_edit");
+  const after = admit(e.state, ID, T0 + 2 * MIN);
+  assert.equal(after.elevated, false);
+  assert.equal(after.profile.calls_per_minute, 30);
+  assert.deepEqual(after.profile.deny_tools, ["delete_*", "merge_*"], "the other raised field reverts to its permanent value");
+  // edit of a different permission field: also ends the grant; both fields show the permanent rows
+  const e2 = run(g.state, [[partial({ tier: "read-write" }), T0 + MIN]]);
+  assert.equal(e2.state.grants[gid].reason, "permanent_edit");
+  assert.equal(admit(e2.state, ID, T0 + 2 * MIN).profile.calls_per_minute, 10);
+  // a rename keeps the grant and its raises
+  const r = run(g.state, [[partial({ label: "R2" }), T0 + MIN]]);
+  assert.equal(r.state.grants[gid].state, "active");
+  assert.equal(admit(r.state, ID, T0 + 2 * MIN).profile.calls_per_minute, 50);
+});
+
+test("2b-2 unverified state never elevates: a grant whose raise is no longer valid, or a tampered patch, gives the permanent base", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const g = run(s0, [[start({ patch: { token_access: ["main", "reserve"] } }), T0]]);
+  const gid = g.receipts[0].grant_id;
+  for (const [name, f] of [["token value smuggled", (st) => { st.grants[gid].patch.token = "ghp_secret"; }], ["enable smuggled", (st) => { st.grants[gid].patch.enabled = true; }],
+    ["narrowing", (st) => { st.grants[gid].patch = { token_access: ["main"] }; }], ["global switch", (st) => { st.grants[gid].patch.stop_active = false; }]]) {
+    const st = JSON.parse(JSON.stringify(g.state)); f(st);
+    const d = admit(st, ID, T0 + MIN);
+    assert.equal(d.elevated, false, name);
+    assert.deepEqual(d.profile, st.rows[ID].profile, name);
+  }
+  assert.equal(JSON.stringify(g).includes("ghp_"), false);
+});
+
+test("2b-2 add_repos: default 50; a setting of 1000 (the ceiling) accepts 1000 names, 1001 refused; 1001 as a setting refused", () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => "team/x" + i);
+  const one = (n, limits) => run(world(), [[start({ patch: { add_repos: names(n) } }), T0]], limits).receipts[0];
+  assert.equal(one(50).ok, true);
+  assert.equal(one(51).code, "bad_repos");
+  assert.equal(one(1000, { add_repos_max: 1000 }).ok, true);
+  assert.equal(one(1001, { add_repos_max: 1000 }).code, "bad_repos");
+  assert.equal(one(1001, { add_repos_max: 5000 }).code, "bad_repos", "an unchecked setting is clamped to the ceiling");
+  assert.deepEqual(checkLimits({ add_repos_max: 1001 }), { ok: false, code: "over_ceiling", field: "add_repos_max", max: 1000 });
+  assert.equal(checkLimits({ add_repos_max: 1000 }).ok, true);
+  // a grant started under a 1000 setting stays valid at admission after the setting is lowered again
+  const g = run(world(), [[start({ patch: { add_repos: names(200) } }), T0]], { add_repos_max: 1000 });
+  assert.equal(admit(g.state, ID, T0 + MIN).elevated, true);
+  assert.equal(admit(g.state, ID, T0 + MIN).profile.repos.length, 201);
+  // the same setting applies to a widened repos list (no bypass); lifting the restriction is a separate raise
+  const wide = (n, limits) => run(world(), [[start({ patch: { repos: ["team/docs", ...names(n)] } }), T0]], limits).receipts[0];
+  assert.equal(wide(50).ok, true);
+  assert.equal(wide(51).code, "bad_repos");
+  assert.equal(wide(51).field, "repos");
+  assert.equal(wide(1000, { add_repos_max: 1000 }).ok, true);
+  assert.equal(wide(1000, { add_repos_max: 999 }).code, "bad_repos");
+  assert.equal(run(world(), [[start({ patch: { repos: [] } }), T0]]).receipts[0].ok, true);
+  // piece 2b-4: a stored patch in the add_repos SHORTHAND is not the canonical approved form -> declined, even if
+  // re-hashed (Start always stores the canonical repos list)
+  const legacy = JSON.parse(JSON.stringify(g.state));
+  const lg = legacy.grants[Object.keys(legacy.grants)[0]];
+  for (const n of [200, 1001]) {
+    lg.patch = { add_repos: names(n) }; lg.terms_hash = termsHash(lg);
+    assert.equal(admit(legacy, ID, T0 + MIN).elevated, false, `shorthand ${n}`);
+    assert.equal(timedDecision(legacy.rows[ID].profile, lg, ctxOf(legacy, ID, T0 + MIN)).reason, n === 200 ? "not_canonical" : "bad_patch:bad_repos");
+  }
+});
+
+// ---------- piece 2b-3 (gaOA01 PR #439 review blockers 1, 3, 4, 6) ----------
+// n live grants on n rows, built directly (one real Start cloned) so 1000 stays fast
+function fleet(n) {
+  const ids = Array.from({ length: n }, (_, i) => (i + 1).toString(16).padStart(16, "0"));
+  const s = world(Object.fromEntries(ids.map((id) => [id, BASE])));
+  const one = run(s, [[start({ id: ids[0], request_id: "f0" }), T0]]).state;
+  const g0 = one.grants[`tg_${ids[0]}_1_1`];
+  ids.forEach((id, i) => {
+    const gid = `tg_${id}_1_${i + 1}`;
+    one.grants[gid] = { ...structuredClone(g0), grant_id: gid, connection_id: id, request_id: "f" + i };
+    if (i) one.active_ids.push(gid);
+  });
+  one.seq = n;
+  return one;
+}
+test("2b-3 blocker 1: Stop / feature-off with 100, 101 and 1000 live grants -> reload, replay and reopen all work", () => {
+  for (const n of [100, 101, 1000]) {
+    const s = fleet(n);
+    assert.equal(loadState(s).ok, true, n + ": fleet loads");
+    for (const [close, reopen] of [["stop", "resume"], ["disable_feature", "enable_feature"]]) {
+      const c = applyTimed(s, { type: close, request_id: "c-" + n }, { now: T0 + MIN });
+      assert.equal(c.receipt.ok, true, `${n} ${close}`);
+      assert.equal(c.receipt.ended.length, n, `${n} ${close}: ended all`);
+      const reloaded = JSON.parse(JSON.stringify(c.state));
+      const l = loadState(reloaded);
+      assert.equal(l.ok, true, `${n} ${close}: reload (${l.problem})`);
+      const replay = applyTimed(reloaded, { type: close, request_id: "c-" + n }, { now: T0 + 2 * MIN });
+      assert.deepEqual(replay.receipt, c.receipt, `${n} ${close}: replay = same receipt`);
+      assert.equal(replay.events.length, 0);
+      const o = applyTimed(reloaded, { type: reopen, request_id: "o-" + n, expected_epoch: 1 }, { now: T0 + 3 * MIN });
+      assert.equal(o.receipt.ok, true, `${n} ${reopen}: ${o.receipt.code}`);
+      assert.equal(admit(o.state, `${(1).toString(16).padStart(16, "0")}`, T0 + 4 * MIN).elevated, false, `${n}: no resurrection`);
+    }
+  }
+  // the typed list is still bounded: 1001 ids, a duplicate or a non-id is damaged state
+  const c = applyTimed(fleet(3), { type: "stop", request_id: "c" }, { now: T0 + MIN }).state;
+  for (const [name, v] of [["1001 ids", Array.from({ length: 1001 }, (_, i) => `tg_${ID}_1_${i + 1}`)], ["duplicate", [`tg_${ID}_1_1`, `tg_${ID}_1_1`]], ["not an id", ["x"]]]) {
+    const st = JSON.parse(JSON.stringify(c)); st.receipts.c.receipt.ended = v;
+    assert.equal(loadState(st).ok, false, name);
+  }
+});
+
+test("2b-3 blocker 3: one canonical repo check at Start AND admission (setting at Start, ceiling at admission)", () => {
+  const names = (n, p = "team/x") => Array.from({ length: n }, (_, i) => p + i);
+  // 2000 existing + 1 added via the shorthand: Start ok and admission elevated (was: Start ok, admission refused)
+  const big = world({ [ID]: normalizeProfile({ tier: "read-only", repos: names(2000, "old/r") }) });
+  const g = run(big, [[start({ patch: { add_repos: ["team/new"] } }), T0]]);
+  assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+  const up = admit(g.state, ID, T0 + MIN);
+  assert.equal(up.elevated, true, up.reason);
+  assert.equal(up.profile.repos.length, 2001);
+  // the same through a widened canonical list
+  const g2 = run(big, [[start({ patch: { repos: [...names(2000, "old/r"), ...names(1000)] } }), T0]], { add_repos_max: 1000 });
+  assert.equal(g2.receipts[0].ok, true, JSON.stringify(g2.receipts[0]));
+  assert.equal(admit(g2.state, ID, T0 + MIN).elevated, true);
+  // a stored canonical repos patch adding more than the ceiling never elevates (was: delta skipped at admission)
+  const s = run(world(), [[start({ patch: { add_repos: names(10) } }), T0]]).state;
+  const gid = Object.keys(s.grants)[0];
+  for (const [n, want] of [[1000, true], [1001, false]]) {
+    const st = JSON.parse(JSON.stringify(s));
+    st.grants[gid].patch = { repos: ["team/docs", ...names(n)] };
+    assert.equal(admit(st, ID, T0 + MIN).elevated, false, `${n}: a changed patch without re-bound terms never elevates`);
+    st.grants[gid].terms_hash = termsHash(st.grants[gid]); // isolate the repo rule
+    assert.equal(admit(st, ID, T0 + MIN).elevated, want, `${n} stored additions`);
+  }
+  // a permanent list the canonical rule cannot carry (a 250-character entry) is refused AT START by the shorthand
+  // too - never "Start ok, then admission refuses"
+  const odd = world({ [ID]: normalizeProfile({ tier: "read-only", repos: ["team/" + "x".repeat(250)] }) });
+  const o = run(odd, [[start({ patch: { add_repos: ["team/new"] } }), T0]]);
+  assert.equal(o.receipts[0].ok, false);
+  assert.equal(o.receipts[0].code, "bad_value");
+  assert.equal(run(odd, [[start({ patch: { repos: ["team/" + "x".repeat(250), "team/new"] } }), T0]]).receipts[0].code, "bad_value", "same answer for the canonical route");
+  // a later LOWER setting never cuts a running grant (admission uses the ceiling)
+  const g3 = run(world(), [[start({ patch: { repos: ["team/docs", ...names(300)] } }), T0]], { add_repos_max: 1000 });
+  assert.equal(admit(g3.state, ID, T0 + MIN).elevated, true);
+});
+
+test("2b-3 blocker 4: raises compare what the policies PERMIT (App allow-list, GitHub identities)", () => {
+  const app = (fa) => normalizeProfile({ tier: "read-only", full_app: fa });
+  const rows = [
+    // full_app: empty allow-list = every command within risk / deny
+    [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: [] } }, app({ max_risk: 2, allow: [], deny: [] }), "not_a_raise"], // empty -> restricted narrows
+    [{ full_app: { max_risk: 3, allow: ["perm:issues"], deny: [] } }, app({ max_risk: 2, allow: [], deny: [] }), "not_a_raise"], // even with more risk
+    [{ full_app: { max_risk: 3, allow: [], deny: [] } }, app({ max_risk: 2, allow: [], deny: [] }), true],
+    [{ full_app: { max_risk: 2, allow: [], deny: [] } }, app({ max_risk: 2, allow: ["perm:issues"], deny: [] }), true], // restricted -> empty widens
+    [{ full_app: { max_risk: 2, allow: [], deny: [] } }, app({ max_risk: 2, allow: [], deny: [] }), "not_a_raise"],
+    [{ full_app_max_risk: 3 }, app({ max_risk: 2, allow: [], deny: ["delete-*"] }), true],
+    // identities: token_access default + extra_tokens none drops a named extra token -> refused
+    [{ token_access: "default" }, normalizeProfile({ token_access: ["main", "tok1"], extra_tokens: "none" }), "not_a_raise"],
+    [{ token_access: "default", extra_tokens: "all" }, normalizeProfile({ token_access: ["main", "tok1"], extra_tokens: "none" }), true],
+    [{ token_access: "default", extra_tokens: ["tok1"] }, normalizeProfile({ token_access: ["main", "tok1"], extra_tokens: "none" }), true], // + reserve
+    [{ token_access: ["main", "tok1", "tok2"] }, normalizeProfile({ token_access: ["main", "tok1"] }), true],
+    [{ token_access: ["main", "tok2"] }, normalizeProfile({ token_access: ["main", "tok1"] }), "not_a_raise"], // swaps one: not a widening
+    [{ token_access: "default" }, normalizeProfile({ tier: "full", extra_tokens: "default" }), "not_a_raise"], // already everything
+    [{ extra_tokens: "all" }, normalizeProfile({ tier: "full", extra_tokens: "default" }), "not_a_raise"], // default already = all when it can write
+    [{ extra_tokens: "default", tier: "read-write" }, normalizeProfile({ extra_tokens: "none" }), true],
+  ];
+  for (const [patch, base, want] of rows) {
+    const r = validatePatch(patch, base, { now: T0 });
+    if (want === true) assert.equal(r.ok, true, JSON.stringify(patch) + " " + JSON.stringify(r));
+    else { assert.equal(r.ok, false, JSON.stringify(patch)); assert.equal(r.code, want, JSON.stringify(patch) + " -> " + r.code); }
+  }
+  assert.deepEqual(tokenIdentities(normalizeProfile({ token_access: ["main", "tok1"] })), { main: true, reserve: false, extras: new Set(["tok1"]) });
+  assert.deepEqual(tokenIdentities(normalizeProfile({ extra_tokens: "none" })), { main: true, reserve: true, extras: new Set() });
+  assert.equal(tokenIdentities(normalizeProfile({ tier: "read-write" })).extras, "*");
+  // reorder-only workflow list is a no-op, not a raise
+  const wf = normalizeProfile({ workflow_writes: ["team/a", "team/b"] });
+  assert.equal(validatePatch({ workflow_writes: ["team/b", "team/a"] }, wf, { now: T0 }).code, "not_a_raise");
+  assert.equal(validatePatch({ workflow_writes: ["team/b", "team/a", "team/c"] }, wf, { now: T0 }).ok, true);
+});
+
+test("2b-3 blocker 6: presentation-only fields (label, listing) never end a grant; a permission edit still does", () => {
+  const g = started();
+  const gid = g.receipts[0].grant_id;
+  for (const [name, fields] of [["listing", { listing: "full" }], ["label", { label: "Ana 9" }], ["both", { listing: "compact", label: "Z" }]]) {
+    const r = run(g.state, [[partial(fields, "pe-" + name), T0 + MIN]]);
+    assert.equal(r.receipts[0].ok, true, name);
+    assert.equal(r.receipts[0].permission, false, name);
+    assert.equal(r.state.grants[gid].state, "active", name);
+    assert.equal(r.state.rows[ID].policy_rev, 1, name);
+    assert.equal(admit(r.state, ID, T0 + 2 * MIN).elevated, true, name);
+  }
+  const p = run(g.state, [[partial({ listing: "full", calls_per_minute: 5 }, "pe-p"), T0 + MIN]]);
+  assert.equal(p.state.grants[gid].reason, "permanent_edit");
+  assert.equal(permissionKey(normalizeProfile({ listing: "full" })), permissionKey(normalizeProfile({ listing: "" })));
+});
+
+// ---------- piece 2b-4 (gaOA01 PR #439 review blockers 2 and 5) ----------
+test("2b-4 blocker 2: admission elevates only the approved canonical terms of this revision; eligibility checked at issuance", () => {
+  const g = started();
+  const gid = g.receipts[0].grant_id;
+  const base = g.state.rows[ID].profile;
+  const dec = (mut, now = T0 + MIN) => { const st = JSON.parse(JSON.stringify(g.state)); mut(st.grants[gid]); return timedDecision(base, st.grants[gid], ctxOf(st, ID, now)); };
+  assert.equal(dec(() => {}).elevated, true);
+  for (const [name, mut, reason] of [
+    ["another legal raise (tier full), not re-bound", (x) => { x.patch = { tier: "full" }; }, "terms_mismatch"],
+    ["legal raise + extra repo, not re-bound", (x) => { x.patch = { tier: "read-write", repos: ["team/docs", "team/x"] }; }, "terms_mismatch"],
+    ["later end, not re-bound", (x) => { x.end_at = isoAt(T0 + 999 * MIN); x.effective_end_at = x.end_at; }, "terms_mismatch"],
+    ["revision bumped, not re-bound", (x) => { x.grant_rev = 2; }, "terms_mismatch"],
+    ["hash missing", (x) => { delete x.terms_hash; }, "terms_mismatch"],
+    ["hash of other terms", (x) => { x.terms_hash = termsHash({ ...x, patch: { tier: "full" } }); }, "terms_mismatch"],
+    // control: the same canonical terms recomputed elevate. (The hash binds terms to the revision; it is not a
+    // secret - a writer that re-binds OTHER terms is the storage-authentication problem of step 3.)
+    ["control: same terms re-bound", (x) => { x.terms_hash = termsHash(x); }, null],
+  ]) {
+    const d = dec(mut);
+    if (reason === null) { assert.equal(d.elevated, true, name); continue; }
+    assert.equal(d.elevated, false, name);
+    assert.equal(d.reason, reason, name);
+    assert.equal(d.profile, base, name + ": the exact permanent base");
+  }
+  // extend re-binds the new revision: still elevated, new hash
+  const e = run(g.state, [[extOf(g.receipts[0]), T0 + MIN]]);
+  const ge = e.state.grants[gid];
+  assert.notEqual(ge.terms_hash, g.state.grants[gid].terms_hash);
+  assert.equal(ge.terms_hash, termsHash(ge));
+  assert.equal(admit(e.state, ID, T0 + 2 * MIN).elevated, true);
+  // load refuses a malformed hash (damaged), admission declines a well-formed wrong one
+  const bad = JSON.parse(JSON.stringify(g.state)); bad.grants[gid].terms_hash = "zz";
+  assert.equal(loadState(bad).ok, false);
+  // issuance eligibility: a raised expires_at never makes a grant whose connection was NOT live at start_at elevate
+  const exp = isoAt(T0 + 30 * MIN);
+  const r = run(world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) }), [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 240 * MIN) } }), T0]]);
+  const rg = r.receipts[0].grant_id;
+  assert.equal(admit(r.state, ID, T0 + 60 * MIN).elevated, true, "live at start: the raise carries it past the permanent date");
+  const late = JSON.parse(JSON.stringify(r.state));
+  const lg = late.grants[rg];
+  lg.start_at = isoAt(T0 + 31 * MIN); lg.terms_hash = termsHash(lg); // well-formed record issued after the connection ended
+  const d = timedDecision(late.rows[ID].profile, lg, ctxOf(late, ID, T0 + 60 * MIN));
+  assert.equal(d.elevated, false);
+  assert.equal(d.reason, "not_live_at_start");
+  lg.start_at = isoAt(T0 + 30 * MIN); lg.terms_hash = termsHash(lg); // == expiry: already expired at issuance
+  assert.equal(timedDecision(late.rows[ID].profile, lg, ctxOf(late, ID, T0 + 60 * MIN)).reason, "not_live_at_start");
+});
+
+test("2b-4 blocker 5: credentials / opaque row data are never copied into a grant, receipt or event", () => {
+  const SENT = "SENTINEL-7f3a";
+  const raw = {
+    ...RESTRICTED_RAW, label: "R",
+    x_vendor_ext: { secret: SENT + "-nested", token: "ghp_" + SENT }, api_token: "github_pat_" + SENT, private_key: "-----BEGIN " + SENT,
+    full_app: { ...RESTRICTED_RAW.full_app, client_secret: SENT + "-app" },
+  };
+  const s0 = world(); s0.rows[ID] = rowFrom(raw);
+  const steps = [
+    [start({ patch: { tier: "full", token_access: "default", extra_tokens: "all", full_app: { max_risk: 4, allow: ["perm:issues"], deny: [] } } }), T0],
+    [extOf({ grant_id: `tg_${ID}_1_1` }, { request_id: "x2" }), T0 + MIN],
+    [{ type: "end", request_id: "x3", id: ID, generation: 1, grant_id: `tg_${ID}_1_1`, grant_rev: 2 }, T0 + 2 * MIN],
+    [start({ request_id: "x4", patch: { calls_per_minute: 99 }, base_rev: 1 }), T0 + 3 * MIN],
+    [{ type: "stop", request_id: "x5" }, T0 + 4 * MIN],
+  ];
+  const { state, receipts, events } = run(s0, steps);
+  for (const r of receipts) assert.equal(r.ok, true, JSON.stringify(r));
+  const leak = (x) => /SENTINEL|ghp_|github_pat_|BEGIN /.test(JSON.stringify(x));
+  for (const [name, x] of [["grants", state.grants], ["receipts", receipts], ["stored receipts", state.receipts], ["events", events]]) assert.equal(leak(x), false, name);
+  for (const g of Object.values(state.grants)) {
+    assert.deepEqual(Object.keys(g.before).sort(), ["normalized_base", "policy_rev", "row_rev", "stored"]);
+    assert.deepEqual(Object.keys(g.before.normalized_base).sort(), [...PERMISSION_FIELDS].sort());
+  }
+  assert.deepEqual(PERMISSION_FIELDS, CLASSIC_OWNED.filter((k) => k !== "label" && k !== "listing"));
+  // the opaque data stays on the permanent revision (referenced, untouched)
+  assert.equal(state.rows[ID].raw_base.api_token, "github_pat_" + SENT);
+  assert.equal(state.rows[ID].raw_base.x_vendor_ext.secret, SENT + "-nested");
+  assert.equal(state.grants[`tg_${ID}_1_1`].before.row_rev, s0.rows[ID].row_rev);
+  // a record carrying raw row data (old shape) is damaged state
+  const old = JSON.parse(JSON.stringify(state)); old.grants[`tg_${ID}_1_1`].before.raw_base = raw;
+  assert.equal(loadState(old).ok, false);
+  const extra = JSON.parse(JSON.stringify(state)); extra.grants[`tg_${ID}_1_1`].before.normalized_base.api_token = "x";
+  assert.equal(loadState(extra).ok, false);
+});
+
+// ---------- piece 2b-5 (gaOA01 re-review 62d57435) ----------
+test("2b-5 blocker 2: Extend verifies the current revision's terms; a mismatch is refused (no new hash, no elevation)", () => {
+  const g = started();
+  const gid = g.receipts[0].grant_id;
+  for (const [name, mut] of [
+    ["patch swapped for another legal raise", (x) => { x.patch = { tier: "full" }; }],
+    ["end moved", (x) => { x.end_at = isoAt(T0 + 600 * MIN); x.effective_end_at = x.end_at; }],
+    ["hash of other terms", (x) => { x.terms_hash = termsHash({ ...x, patch: { tier: "full" } }); }],
+    ["non-canonical patch re-hashed", (x) => { x.patch = { add_repos: ["team/x"] }; x.terms_hash = termsHash(x); }],
+  ]) {
+    const st = JSON.parse(JSON.stringify(g.state)); mut(st.grants[gid]);
+    const before = JSON.stringify(st.grants[gid]);
+    const r = applyTimed(st, extOf(g.receipts[0]), { now: T0 + MIN });
+    assert.equal(r.receipt.ok, false, name);
+    assert.equal(r.receipt.code, "terms_mismatch", name);
+    assert.equal(JSON.stringify(r.state.grants[gid]), before, name + ": no new hash, nothing changed");
+    assert.deepEqual(r.events, [], name);
+    assert.equal(admit(r.state, ID, T0 + 2 * MIN).elevated, false, name + ": no elevation");
+  }
+  // the untouched grant still extends (control)
+  assert.equal(run(g.state, [[extOf(g.receipts[0]), T0 + MIN]]).receipts[0].ok, true);
+});
+
+test("2b-5 blocker 5: reload deep-checks the before-image (unknown nested members / wrong types / non-canonical refused)", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const st = run(s0, [[start({ patch: { tier: "full" } }), T0]]).state;
+  const gid = Object.keys(st.grants)[0];
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true, "control");
+  for (const [name, mut] of [
+    ["unknown member inside full_app", (nb) => { nb.full_app.client_secret = "SENTINEL"; }],
+    ["unknown member inside a list entry", (nb) => { nb.repos = [{ name: "team/docs", token: "x" }]; }],
+    ["wrong type", (nb) => { nb.calls_per_minute = "10"; }],
+    ["non-canonical tier", (nb) => { nb.tier = "admin"; }],
+    ["non-canonical token list", (nb) => { nb.token_access = "main"; }],
+    ["nested object where a string belongs", (nb) => { nb.expires_at = { at: "x" }; }],
+  ]) {
+    const bad = JSON.parse(JSON.stringify(st)); mut(bad.grants[gid].before.normalized_base);
+    assert.equal(loadState(bad).ok, false, name);
+    const r = applyTimed(bad, { type: "stop", request_id: "z" }, { now: T0 + MIN });
+    assert.equal(r.receipt.code, "corrupt_state", name);
+    assert.deepEqual(r.state, bad, name + ": unchanged");
+    assert.equal(admit(bad, ID, T0 + MIN).available, false, name + ": damaged state never elevates");
+  }
+});
+
+test("2b-5 NEW: removing a duplicate permanent repo entry keeps the grant valid on BOTH repo routes (distinct counting)", () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => "team/x" + i);
+  const dup = { tier: "read-only", repos: ["team/docs", "team/docs"] };
+  for (const [route, patch] of [["add_repos", { add_repos: names(1000) }], ["repos", { repos: ["team/docs", "team/docs", ...names(1000)] }]]) {
+    const s0 = world(); s0.rows[ID] = rowFrom(dup);
+    const g = run(s0, [[start({ patch }), T0]], { add_repos_max: 1000 });
+    assert.equal(g.receipts[0].ok, true, route + " " + JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.equal(g.state.grants[gid].patch.repos.length, 1001, route + ": canonical list is de-duplicated");
+    assert.equal(admit(g.state, ID, T0 + MIN).elevated, true, route + ": elevated before");
+    // remove only the duplicate: same permission -> grant kept, policy_rev unchanged ...
+    const e = run(g.state, [[partial({ repos: ["team/docs"] }), T0 + 2 * MIN]]);
+    assert.equal(e.receipts[0].ok, true);
+    assert.equal(e.receipts[0].permission, false, route);
+    assert.equal(e.receipts[0].kept_grant, gid, route);
+    assert.equal(e.state.rows[ID].policy_rev, 1, route);
+    // ... and the next admission still elevates (was: bad_patch:bad_value)
+    const d = admit(e.state, ID, T0 + 3 * MIN);
+    assert.equal(d.elevated, true, route + ": " + d.reason);
+    assert.equal(d.profile.repos.length, 1001);
+    // adding the duplicate back is also not a permission change and keeps it
+    const back = run(e.state, [[partial({ repos: ["team/docs", "TEAM/DOCS"] }, "r-back"), T0 + 4 * MIN]]);
+    assert.equal(back.receipts[0].kept_grant, gid);
+    assert.equal(admit(back.state, ID, T0 + 5 * MIN).elevated, true, route + ": duplicate added back");
+  }
+  // 1001 DISTINCT additions are still refused, duplicates or not
+  const s1 = world(); s1.rows[ID] = rowFrom(dup);
+  assert.equal(run(s1, [[start({ patch: { repos: ["team/docs", ...names(1001)] } }), T0]], { add_repos_max: 1000 }).receipts[0].code, "bad_value");
+  assert.equal(run(s1, [[start({ patch: { repos: ["team/docs", ...names(1000), ...names(1000)] } }), T0]], { add_repos_max: 1000 }).receipts[0].ok, true, "a repeated addition counts once");
+  // de-duplication is case-insensitive (enforcement matches case-insensitively); the first spelling is kept
+  const ci = run(s1, [[start({ patch: { repos: ["team/docs", "TEAM/DOCS", "Team/New", "team/new"] } }), T0]]);
+  assert.deepEqual(ci.state.grants[ci.receipts[0].grant_id].patch.repos, ["team/docs", "Team/New"]);
+});
+
+// ---------- piece 2b-6 (gaOA01 re-review 64445c34) ----------
+test("2b-6 blocker 5: expires_at must be null or a date STRING in every state path (before-image, row, edit)", () => {
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0 + 30 * MIN) }) });
+  const st = run(s0, [[start({ patch: { expires_at: null } }), T0]]).state; // a grant that clears expiry
+  const gid = Object.keys(st.grants)[0];
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true, "control");
+  for (const v of [{ at: isoAt(T0 + DAY) }, [isoAt(T0 + DAY)], 5, true, "", "not-a-date"]) {
+    const bad = JSON.parse(JSON.stringify(st)); bad.grants[gid].before.normalized_base.expires_at = v;
+    assert.equal(loadState(bad).ok, false, "before-image " + JSON.stringify(v));
+    assert.equal(admit(bad, ID, T0 + MIN).available, false);
+    const row = JSON.parse(JSON.stringify(st)); row.rows[ID].raw_base = { ...row.rows[ID].raw_base, expires_at: v }; row.rows[ID].profile.expires_at = v;
+    assert.equal(loadState(row).ok, false, "row " + JSON.stringify(v)); // 2b-7: "" refused too (raw value checked)
+  }
+  // a permanent edit / trusted replace with a non-string date is refused like any malformed date
+  for (const v of [{ toString: () => "2027-01-01" }, ["2027-01-01"]]) {
+    assert.equal(run(st, [[partial({ expires_at: v }, "pe"), T0 + MIN]]).receipts[0].code, "invalid_field", JSON.stringify(v));
+  }
+});
+
+test("2b-6 NEW a: 2002 copies of one permanent repo + 1 addition: both Start routes give the same (distinct-count) answer", () => {
+  const copies = Array.from({ length: 2002 }, () => "team/docs");
+  for (const n of [1, 1000]) {
+    const add = Array.from({ length: n }, (_, i) => "team/new" + i);
+    const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", repos: copies }) });
+    const L = { add_repos_max: 1000 };
+    const a = run(s0, [[start({ patch: { add_repos: add } }), T0]], L).receipts[0];
+    const b = run(s0, [[start({ patch: { repos: [...copies, ...add] } }), T0]], L).receipts[0];
+    assert.equal(a.ok, true, `add_repos ${n}: ${JSON.stringify(a)}`);
+    assert.equal(b.ok, true, `repos ${n}: ${JSON.stringify(b)}`);
+  }
+  const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", repos: copies }) });
+  const add = Array.from({ length: 1001 }, (_, i) => "team/new" + i);
+  assert.equal(run(s0, [[start({ patch: { add_repos: add } }), T0]], { add_repos_max: 1000 }).receipts[0].code, "bad_repos");
+  assert.equal(run(s0, [[start({ patch: { repos: [...copies, ...add] } }), T0]], { add_repos_max: 1000 }).receipts[0].ok, false);
+  const g = run(s0, [[start({ patch: { add_repos: ["team/x"] } }), T0]]);
+  assert.deepEqual(g.state.grants[g.receipts[0].grant_id].patch.repos, ["team/docs", "team/x"]);
+  assert.equal(admit(g.state, ID, T0 + MIN).elevated, true);
+});
+
+test("2b-6 NEW b: de-duplication uses EXACTLY the Worker's matcher (Unicode look-alikes stay distinct; ASCII case folds)", () => {
+  const KELVIN = "\u212A", LONG_S = "\u017F", DOTLESS = "\u0131";
+  // the Worker's own glob is the oracle: matchKey equality <=> mutual glob match for literal entries
+  for (const [a, b] of [["release-K", "release-" + KELVIN], ["s", LONG_S], ["i", DOTLESS], ["release-k", "release-K"], ["Team/Docs", "team/docs"], ["\u00e9", "\u00c9"], ["a", "b"]]) {
+    assert.equal(matchKey(a) === matchKey(b), glob(a, b) && glob(b, a), `${a} vs ${b}`);
+  }
+  // reviewer repro: release-K + release-(Kelvin), add main -> all 3 kept
+  const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", write_branches: ["release-K", "release-" + KELVIN] }) });
+  const g = run(s0, [[start({ patch: { write_branches: ["release-K", "release-" + KELVIN, "main"] } }), T0]]);
+  assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+  assert.deepEqual(g.state.grants[g.receipts[0].grant_id].patch.write_branches, ["release-K", "release-" + KELVIN, "main"]);
+  assert.deepEqual(admit(g.state, ID, T0 + MIN).profile.write_branches, ["release-K", "release-" + KELVIN, "main"]);
+  // dropping the look-alike is NOT a raise (it removes access the Worker grants)
+  assert.equal(run(s0, [[start({ patch: { write_branches: ["release-K", "main"] } }), T0]]).receipts[0].code, "not_a_raise");
+  // ASCII case variants ARE one entry for the Worker (glob is case-insensitive), so they fold
+  const s1 = world({ [ID]: normalizeProfile({ tier: "read-only", write_branches: ["dev"] }) });
+  const c = run(s1, [[start({ patch: { write_branches: ["dev", "DEV", "main"] } }), T0]]);
+  assert.deepEqual(c.state.grants[c.receipts[0].grant_id].patch.write_branches, ["dev", "main"]);
+  // permanent edit: swapping a look-alike IS a permission edit (ends the grant); an ASCII case change is not
+  const pe = run(g.state, [[partial({ write_branches: ["release-K", "release-k"] }, "pe1"), T0 + MIN]]);
+  assert.equal(pe.receipts[0].permission, true);
+  const repos = world({ [ID]: normalizeProfile({ tier: "read-only", repos: ["team/docs"] }) });
+  const rg = run(repos, [[start(), T0]]);
+  assert.equal(run(rg.state, [[partial({ repos: ["Team/Docs"] }, "pe2"), T0 + MIN]]).receipts[0].permission, false);
+  assert.equal(run(rg.state, [[partial({ repos: ["team/doc" + LONG_S] }, "pe3"), T0 + MIN]]).receipts[0].permission, true);
+  // add_repos: a look-alike of an allowed repo is a NEW repo for the Worker (not "already_allowed")
+  assert.equal(run(repos, [[start({ patch: { add_repos: ["team/doc" + LONG_S] } }), T0]]).receipts[0].code, "bad_repo", "non-ASCII is not a valid repo name anyway");
+});
+
+// ---------- piece 2b-7 (gaOA01 re-review 4ce86727) ----------
+test("2b-7 blocker 5: expires_at is ONLY null or a date string - false / 0 / '' / numbers / booleans / objects / arrays refused on every path; existing expiry intact", () => {
+  const END = isoAt(T0 + 30 * MIN);
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: END }) });
+  const g = run(s0, [[start({ patch: { tier: "full" } }), T0]]);
+  const st = g.state, gid = g.receipts[0].grant_id;
+  assert.equal(st.rows[ID].profile.expires_at, END);
+  const BAD = [false, 0, "", 1, -1, true, NaN, {}, { at: END }, [END], undefined];
+  const rep = (raw, rid) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw } });
+  for (const v of BAD) {
+    const tag = String(v) + " " + typeof v;
+    // 1. edits: partial, whole form, trusted replace -> invalid_field, nothing changes, expiry kept, grant still runs
+    for (const action of [partial({ expires_at: v }, "e1"), form({ ...BASE, expires_at: v }, "e2"), rep({ ...BASE, expires_at: v }, "e3")]) {
+      const r = run(st, [[action, T0 + MIN]]);
+      assert.equal(r.receipts[0].code, "invalid_field", "edit " + tag);
+      assert.equal(r.receipts[0].field, "expires_at", "edit " + tag);
+      assert.equal(core(r.state), core(st), "unchanged " + tag);
+      assert.equal(r.events.length, 0);
+      assert.equal(r.state.rows[ID].profile.expires_at, END);
+      assert.equal(r.state.grants[gid].state, "active");
+      const a = admit(r.state, ID, T0 + 31 * MIN);
+      assert.equal(a.profile.expires_at, END, "expiry kept " + tag);
+      assert.equal(a.elevated, false, "no elevation past the kept expiry " + tag);
+      assert.equal(admit(r.state, ID, T0 + 2 * MIN).elevated, true);
+    }
+    // 2. raw-row reload (the cached profile keeps the real end date; only the stored raw value is bad)
+    const row = JSON.parse(JSON.stringify(st)); row.rows[ID].raw_base = { ...row.rows[ID].raw_base, expires_at: v };
+    if (v !== undefined) assert.equal(loadState(row).ok, false, "raw row " + tag);
+    // ... and also when the cached profile is made CONSISTENT with what the normalizer derives from the bad raw value
+    // (false / 0 / "" normalize to null = "no expiry"): the raw value itself must be refused, not silently cleared
+    const rowc = JSON.parse(JSON.stringify(st)); rowc.rows[ID].raw_base = { ...rowc.rows[ID].raw_base, expires_at: v };
+    rowc.rows[ID].profile = JSON.parse(JSON.stringify(normalizeProfile(rowc.rows[ID].raw_base, rowc.default_tier)));
+    if (v !== undefined) {
+      assert.equal(loadState(rowc).ok, false, "raw row (consistent cache) " + tag);
+      assert.equal(admit(rowc, ID, T0 + 31 * MIN).available, false, "damaged row never answers " + tag);
+    }
+    // 3. snapshot (before-image) reload
+    const snap = JSON.parse(JSON.stringify(st)); snap.grants[gid].before.normalized_base.expires_at = v;
+    if (v !== undefined) {
+      assert.equal(loadState(snap).ok, false, "before-image " + tag);
+      assert.equal(admit(snap, ID, T0 + MIN).elevated, false);
+    }
+    // 4. grant patch: refused at Start (nothing issued) and on reload of a stored patch
+    if (v !== undefined) {
+      const s = run(s0, [[start({ patch: { expires_at: v } }), T0]]);
+      assert.equal(s.receipts[0].ok, false, "start " + tag);
+      assert.equal(Object.keys(s.state.grants).length, 0);
+      assert.equal(s.state.rows[ID].profile.expires_at, END);
+      const gp = JSON.parse(JSON.stringify(st)); gp.grants[gid].patch = { ...gp.grants[gid].patch, expires_at: v };
+      assert.equal(loadState(gp).ok, false, "grant patch " + tag);
+      assert.equal(admit(gp, ID, T0 + MIN).elevated, false);
+    }
+  }
+  // control: null clears expiry (permission edit), a date string sets it, absent leaves it
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true);
+  const cleared = run(st, [[partial({ expires_at: null }, "ok1"), T0 + MIN]]);
+  assert.equal(cleared.receipts[0].ok, true); assert.equal(cleared.state.rows[ID].profile.expires_at, null);
+  const later = isoAt(T0 + DAY);
+  const moved = run(st, [[partial({ expires_at: later }, "ok2"), T0 + MIN]]);
+  assert.equal(moved.receipts[0].ok, true); assert.equal(moved.state.rows[ID].profile.expires_at, later);
+  const label = run(st, [[partial({ label: "x" }, "ok3"), T0 + MIN]]);
+  assert.equal(label.state.rows[ID].profile.expires_at, END);
+});
+
+// ---------- piece 2b-8 (gaOA01 re-review 5403edd7) ----------
+test("2b-8: loadState checks the STORED grant patch's expires_at raw (null or a date string only; '' / false / 0 refused)", () => {
+  // reviewer repro: 30-minute grant on a connection that expires in 120 minutes; stored patch gets expires_at ""
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0 + 120 * MIN) }) });
+  for (const patch of [{ tier: "full" }, { tier: "full", expires_at: isoAt(T0 + DAY) }]) {
+    const g = run(s0, [[start({ duration_minutes: 30, patch }), T0]]);
+    assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.equal(loadState(JSON.parse(JSON.stringify(g.state))).ok, true, "control");
+    for (const v of ["", false, 0, 5, true, {}, [isoAt(T0 + DAY)], "not-a-date"]) {
+      const bad = JSON.parse(JSON.stringify(g.state)); bad.grants[gid].patch.expires_at = v;
+      assert.equal(loadState(bad).ok, false, "stored patch expires_at " + JSON.stringify(v));
+      assert.equal(admit(bad, ID, T0 + MIN).available, false, "damaged state never answers");
+      assert.equal(applyTimed(bad, { type: "end", request_id: "r-end", id: ID, generation: 1, grant_id: gid }, { now: T0 + MIN }).receipt.code, "corrupt_state");
+    }
+    // null is a valid stored shape: it loads (admission then judges the terms: the hash no longer matches -> base)
+    const nul = JSON.parse(JSON.stringify(g.state)); nul.grants[gid].patch.expires_at = null;
+    assert.equal(loadState(nul).ok, true, "null loads");
+    assert.equal(admit(nul, ID, T0 + MIN).elevated, false, "tampered terms never elevate");
+  }
 });
 
 // ---------- purity ----------

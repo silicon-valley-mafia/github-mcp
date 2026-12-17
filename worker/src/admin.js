@@ -1510,19 +1510,19 @@ $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad();evLoad()}}
 let rsLoaded=false;
-async function rpLoad(){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
+async function rpLoad(keep){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
 $("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
 $("rprows").innerHTML=d.settings.map((x)=>{const now=x.value||(x.name==="AUDIT_LOG_REPO"&&d.audit_in_use?d.audit_in_use+" (from the secret)":"");
 const sec=x.name==="AUDIT_LOG_REPO"&&d.audit_secret.length?'<br><label class="muted"><input type="checkbox" data-rpsec> also delete the AUDIT_LOG_REPO secret ('+esc(d.audit_secret.join(", "))+') - it wins over the variable</label>':"";
 return '<tr><td>'+esc(x.label)+'</td><td><code>'+esc(x.name)+'</code></td><td>'+(now?esc(now):'<span class="muted">not set</span>')+'</td><td><input data-rp="'+esc(x.name)+'" list="rpchoices" class="s22" placeholder="'+(x.list?"owner/repo, owner/repo2":"owner/repo"+(x.off?" or off":""))+'" value="'+esc(x.list?x.value:"")+'">'+sec+'<div class="muted">'+esc(x.help)+'</div></td><td><button data-rpsave="'+esc(x.name)+'">Save</button></td></tr>'}).join("");
-$("rpmsg").innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':d.choices_error?'<span class="muted">repository list: '+esc(d.choices_error)+'</span>':""}
+if(!keep)$("rpmsg").innerHTML=d.error?'<span class="err">'+esc(d.error)+'</span>':d.choices_error?'<span class="muted">repository list: '+esc(d.choices_error)+'</span>':""}
 $("rprows").addEventListener("click",async(ev)=>{const b=ev.target.closest("button[data-rpsave]");if(!b)return;const name=b.dataset.rpsave;const tr=b.closest("tr");
 const value=tr.querySelector("[data-rp]").value.trim();const sec=tr.querySelector("[data-rpsec]");
 if(name==="AUDIT_LOG_REPO"&&value&&!confirm("Switch the audit log to "+value+"? New audit lines go there after the next runner start; the old repository stays readable for the Usage page."))return;
 if(!value&&!confirm("Remove "+name+" (back to the default)?"))return;
 b.disabled=true;const {s,d}=await api("/admin/api/repos",{name,value,drop_secret:!!(sec&&sec.checked)});b.disabled=false;
 $("rpmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+(d.secret?" - secret "+esc(d.secret.join(", ")):"")+" — "+esc(d.note)+'</span> <button id="rphand">Hand over now</button>':'<span class="err">'+esc(d.error||d.warning)+"</span>";
-const hb=$("rphand");if(hb)hb.onclick=()=>$("hand").click();rpLoad();load()});
+const hb=$("rphand");if(hb)hb.onclick=()=>$("hand").click();rpLoad(true);load()});
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
 $("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+(x.off_ok===false?'':', off')+'</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':x.scope==="workflow"?'<b>Scheduled workflow, read at each run.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
