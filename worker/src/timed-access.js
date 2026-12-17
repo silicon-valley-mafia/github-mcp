@@ -547,6 +547,10 @@ export function loadState(raw) {
       const nb = g.before.normalized_base;
       if (!TIERS.includes(nb.tier) || !validExpiry(nb.expires_at) || stable(permissionView(normalizeProfile(nb, nb.tier))) !== stable(nb)) return bad("grant before " + gid);
     }
+    // 2b-8: the stored patch's expires_at is checked RAW, before any normalization / cutoff derivation: strictly null
+    // or a parseable date string (false / 0 / "" would otherwise read as "no end date"). Other tampered-but-well-typed
+    // patch content is not damaged state: admission's canonical-terms check (2b-4) falls back to the permanent base.
+    if (own(g.patch, "expires_at") && !validExpiry(g.patch.expires_at)) return bad("grant patch " + gid);
     if (!FP_RE.test(g.terms_hash)) return bad("grant terms " + gid);
     // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
     // derived for older states; null = no cutoff at all (until ended, no connection end date)

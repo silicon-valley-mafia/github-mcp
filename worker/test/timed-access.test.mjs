@@ -1995,6 +1995,28 @@ test("2b-7 blocker 5: expires_at is ONLY null or a date string - false / 0 / '' 
   assert.equal(label.state.rows[ID].profile.expires_at, END);
 });
 
+// ---------- piece 2b-8 (gaOA01 re-review 5403edd7) ----------
+test("2b-8: loadState checks the STORED grant patch's expires_at raw (null or a date string only; '' / false / 0 refused)", () => {
+  // reviewer repro: 30-minute grant on a connection that expires in 120 minutes; stored patch gets expires_at ""
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0 + 120 * MIN) }) });
+  for (const patch of [{ tier: "full" }, { tier: "full", expires_at: isoAt(T0 + DAY) }]) {
+    const g = run(s0, [[start({ duration_minutes: 30, patch }), T0]]);
+    assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.equal(loadState(JSON.parse(JSON.stringify(g.state))).ok, true, "control");
+    for (const v of ["", false, 0, 5, true, {}, [isoAt(T0 + DAY)], "not-a-date"]) {
+      const bad = JSON.parse(JSON.stringify(g.state)); bad.grants[gid].patch.expires_at = v;
+      assert.equal(loadState(bad).ok, false, "stored patch expires_at " + JSON.stringify(v));
+      assert.equal(admit(bad, ID, T0 + MIN).available, false, "damaged state never answers");
+      assert.equal(applyTimed(bad, { type: "end", request_id: "r-end", id: ID, generation: 1, grant_id: gid }, { now: T0 + MIN }).receipt.code, "corrupt_state");
+    }
+    // null is a valid stored shape: it loads (admission then judges the terms: the hash no longer matches -> base)
+    const nul = JSON.parse(JSON.stringify(g.state)); nul.grants[gid].patch.expires_at = null;
+    assert.equal(loadState(nul).ok, true, "null loads");
+    assert.equal(admit(nul, ID, T0 + MIN).elevated, false, "tampered terms never elevate");
+  }
+});
+
 // ---------- purity ----------
 test("purity: never mutates input; same input -> same output; deep-independent output; no clock/env/network", () => {
   const s = deepFreeze(started().state);
