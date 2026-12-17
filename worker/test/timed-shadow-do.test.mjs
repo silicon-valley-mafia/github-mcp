@@ -120,6 +120,8 @@ function writeState(storage, state) {
   new TimedShadow({ storage }, {}, { now: () => T0 }); // creates the schema
   const { rows, grants, receipts, ...gate } = state;
   for (const [id, r] of Object.entries(rows)) storage.sql.exec(SQL.upsertKV("rows"), id, JSON.stringify(r));
+  // fix 2: a live row needs sync evidence (as if seeded at T0) to be compared
+  for (const [id, r] of Object.entries(rows)) storage.sql.exec(SQL.upsertKV("sync"), id, JSON.stringify({ snapshot_at: new Date(T0).toISOString(), digest: "0123456789abcdef0123456789abcdef", state: "synced", generation: r.generation, at: new Date(T0).toISOString() }));
   for (const [id, g] of Object.entries(grants)) storage.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, null, JSON.stringify(g));
   for (const [id, r] of Object.entries(receipts)) {
     const gid = r.receipt && r.receipt.grant_id ? r.receipt.grant_id : null;
@@ -136,6 +138,7 @@ const world = () => {
 const start = (extra = {}) => ({ type: "start", request_id: "r-start", id: ID, generation: 1, base_rev: 1, stop_epoch: 0, duration_minutes: 60, patch: { tier: "read-write" }, ...extra });
 const label = (i, id = ID) => ({ type: "permanent_edit", request_id: "lbl-" + id.slice(0, 2) + "-" + i, id, generation: 1, edit: { kind: "owned", fields: { label: "name " + i } } });
 const dump = (storage) => JSON.stringify([...storage._tables()].map(([t, m]) => [t, [...m].sort()]).sort());
+const dumpState = (storage) => JSON.stringify([...storage._tables()].filter(([t]) => t !== "seeds").map(([t, m]) => [t, [...m].sort()]).sort()); // all but the id-binding receipts
 const mk = (storage, clock) => new TimedShadow({ storage }, {}, { now: () => clock.t });
 const UNAVAILABLE_KEYS = ["available", "detail", "ok", "reason", "shadow_only"];
 
@@ -201,7 +204,7 @@ for (const [name, make] of BACKENDS) {
     assert.ok(big.events > 500, "history really grew: " + big.events);
     // a read does not depend on history OR on other connections' grants
     assert.equal(big.read, small.read, JSON.stringify({ small, big }));
-    assert.ok(big.read <= 3, JSON.stringify(big)); // gate + row + its active grant
+    assert.ok(big.read <= 5, JSON.stringify(big)); // gate + row + its active grant + its sync mark + the default mark (3c)
     // a command reads gate + its row + the request's receipt + ALL live grants and their rows (bounded by the hard
     // active ceiling), never history: cost grows only with the live grants, by exactly 2 rows each
     const live = (c) => c.others + 1;
@@ -1005,23 +1008,47 @@ for (const [name, make] of BACKENDS) {
     enable(d);
     const g = startOn(d);
     assert.equal(g.receipt.ok, true, JSON.stringify(g));
-    const before = dump(storage);
+    const before = dumpState(storage);
     const ID3 = "cccccccccccccccc";
     const old = d.command(seedCmd("s5", 5, [{ id: ID2, classic: { tier: "read-only" } }, { id: ID3, classic: null }], { default_tier: "full" }));
     assert.equal(old.ok, true); assert.equal(old.results[ID2], "stale_snapshot"); assert.equal(old.noop, true);
     assert.equal(old.results[ID3], "stale_snapshot", "older than the applied default: even a new row is judged stale");
-    assert.equal(dump(storage), before, "stale = zero writes (no receipt, no sync mark, no maintenance)");
+    assert.equal(dumpState(storage), before, "stale = no state written (only the request id is bound)");
     assert.equal(gateOf(storage).default_tier, "read-only", "the default is NOT changed by an older snapshot");
     assert.equal(activeOn(storage, ID).length, 1, "the other row's grant is untouched");
     assert.equal(d.read(ID).grant.grant_id, g.receipt.grant_id);
     // same snapshot time, same default, same content = duplicate: zero writes (the default mark is not rewritten)
     const dup = d.command(seedCmd("s10c", 10, [{ id: ID2, classic: { tier: "read-only" } }]));
     assert.equal(dup.results[ID2], "in_sync"); assert.equal(dup.noop, true);
-    assert.equal(dump(storage), before);
-    // same snapshot time, other default = ambiguous -> refused, zero writes
+    assert.equal(dumpState(storage), before);
+    // fix 2: same snapshot time, other default = AMBIGUOUS: inherited rows fenced + not comparable; pinned rows unaffected
     const amb = d.command(seedCmd("s10b", 10, [{ id: ID2, classic: { tier: "read-only" } }], { default_tier: "full" }));
-    assert.equal(amb.ok, false); assert.equal(amb.code, "ambiguous_default");
-    assert.equal(dump(storage), before);
+    assert.equal(amb.ok, true, JSON.stringify(amb)); assert.deepEqual(amb.settled, [g.receipt.grant_id]);
+    assert.equal(activeOn(storage, ID).length, 0);
+    assert.equal(d.read(ID).detail, "unsynchronized", "equal-time default conflict: the inherited row is not comparable");
+    assert.equal(d.read(ID2).available, true, "a pinned row is not affected");
+    assert.equal(syncOf(storage, DEFAULT_MARK).state, "ambiguous");
+    // a NEWER observation resolves it (the inherited row is re-seeded with it)
+    d.command(seedCmd("s11", 11, [{ id: ID, classic: null }], { default_tier: "full" }));
+    assert.equal(syncOf(storage, DEFAULT_MARK).state, "synced");
+    assert.equal(d.read(ID).available, true);
+  });
+
+  test(`[${name}] 3c fix 2 item 1: per-row ordering - a newer seed for B never hides A nor discards an older-but-newer-for-C change`, () => {
+    const ID3 = "cccccccccccccccc";
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: null }, { id: ID3, classic: { tier: "read-write" } }]));
+    enable(d);
+    const gc = d.command({ type: "start", request_id: "gc", id: ID3, generation: 1, base_rev: 1, stop_epoch: 1, duration_minutes: 60, patch: { tier: "full" } });
+    assert.equal(gc.receipt.ok, true, JSON.stringify(gc));
+    d.command(seedCmd("s10", 10, [{ id: ID2, classic: { tier: "read-only" } }])); // B only, no tier change
+    assert.equal(d.read(ID).available, true, "healthy inherited A stays comparable (the default did not CHANGE)");
+    const c = d.command(seedCmd("s5", 5, [{ id: ID3, classic: { tier: "read-only" } }])); // C changed at minute 5
+    assert.equal(c.results[ID3], "fenced", JSON.stringify(c));
+    assert.equal(activeOn(storage, ID3).length, 0, "the minute-5 change for C (last seen at minute 1) is applied");
+    assert.equal(d.read(ID3).grant, null);
+    assert.equal(rowOf(storage, ID).generation, 1, "a seed writes only the rows it carries");
   });
 
   test(`[${name}] 3c fix 1 item 1: a NEWER default fences grants whose tier inherits - incl. a STORED row with no pinned tier; the row needs a re-seed before compare/Start`, () => {
@@ -1066,7 +1093,7 @@ for (const [name, make] of BACKENDS) {
     assert.equal(dump(storage), before, "refusals write nothing");
     // a grant that slipped in during the gap (forced here by a temporarily 'synced' mark) is fenced by the re-seed
     const mark = syncOf(storage, ID);
-    storage.sql.exec(SQL.upsertKV("sync"), ID, JSON.stringify({ snapshot_at: mark.snapshot_at, digest: "0123456789abcdef", state: "synced", generation: 2, at: mark.at }));
+    storage.sql.exec(SQL.upsertKV("sync"), ID, JSON.stringify({ snapshot_at: mark.snapshot_at, digest: "0123456789abcdef0123456789abcdef", state: "synced", generation: 2, at: mark.at }));
     const slipped = startOn(d, 2, "g-slip", { base_rev: 2 });
     assert.equal(slipped.receipt.ok, true, JSON.stringify(slipped));
     storage.sql.exec(SQL.upsertKV("sync"), ID, JSON.stringify(mark));
@@ -1172,6 +1199,75 @@ for (const [name, make] of BACKENDS) {
     const before = dump(storage);
     assert.equal(d.command(seedCmd("old0", 2, [{ id: ID2, classic: null }])).code, "request_id_expired");
     assert.equal(d.command(seedCmd("old0", 3, [{ id: ID2, classic: null }])).code, "request_id_reused");
+    assert.equal(dump(storage), before);
+  });
+}
+
+// ---------- step 3c fix 2 (gaOA01 "Re-review 260843e1") ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3c fix 2 NEW: a seed settles fenced grants in full but unrelated overdue grants only within reconcile_batch (limit 1)`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = new TimedShadow({ storage }, {}, { now: () => clock.t, limits: { reconcile_batch: 1 } });
+    const ids = Array.from({ length: 6 }, (_, i) => hexId(i));
+    d.command(seedCmd("s1", 1, ids.map((id) => ({ id, classic: { tier: "read-only" } }))));
+    enable(d);
+    for (const [i, id] of ids.entries()) assert.equal(d.command({ type: "start", request_id: "g" + i, id, generation: 1, base_rev: 1, stop_epoch: 1, duration_minutes: i < 4 ? 5 : 120, patch: { tier: "read-write" } }).receipt.ok, true);
+    clock.t += 10 * MIN; // grants 0..3 overdue (unrelated)
+    const none = d.command(seedCmd("s2", 2, [{ id: ids[5], classic: { tier: "read-only" } }]));
+    assert.equal(none.ok, true, JSON.stringify(none));
+    assert.equal(none.settled.length, 1, "0 fences + limit 1 -> exactly 1 unrelated settled: " + JSON.stringify(none.settled));
+    const two = d.command(seedCmd("s3", 3, [{ id: ids[4], classic: { tier: "full" } }, { id: ids[5], classic: { tier: "full" } }]));
+    assert.equal(two.counts.fenced, 2);
+    assert.equal(two.settled.length, 3, "2 fenced (in full) + 1 unrelated (limit 1)");
+    for (const id of ids.slice(4)) assert.equal(activeOn(storage, id).length, 0);
+    assert.equal(gateOf(storage).active_ids.length, 2, "the other overdue grants wait for later passes");
+  });
+
+  test(`[${name}] 3c fix 2 item 4: damaged nested receipt data / sync evidence is refused; an id is bound to its full input, also after a no-op`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const body = [{ id: ID, classic: { tier: "read-only" } }];
+    d.command(seedCmd("s1", 1, body));
+    const b = seedBodyOf(storage, "s1");
+    for (const [what, r] of [["negative count", { ...b.result, counts: { seeded: -1 } }], ["count mismatch", { ...b.result, counts: { seeded: 2 } }],
+      ["null settled", { ...b.result, settled: [null] }], ["bad outcome", { ...b.result, results: { [ID]: "granted" } }], ["bad id", { ...b.result, results: { XYZ: "seeded" } }]]) {
+      storage.sql.exec(SQL.upsertSeed, "s1", Date.parse(b.at), 0, JSON.stringify({ ...b, result: r }));
+      const before = dump(storage);
+      const rp = d.command(seedCmd("s1", 1, body));
+      assert.equal(rp.available, false, what); assert.equal(rp.detail, "bad_seed_receipt", what);
+      assert.equal(dump(storage), before);
+    }
+    storage.sql.exec(SQL.upsertSeed, "s1", Date.parse(b.at), 0, JSON.stringify(b));
+    // a successful NO-OP binds its id: the identical retry replays it, a different seed under it is refused
+    d.command(seedCmd("s2", 2, body));
+    const noop = d.command(seedCmd("n1", 1, body));
+    assert.equal(noop.ok, true); assert.equal(noop.noop, true); assert.equal(noop.results[ID], "stale_snapshot");
+    const again = d.command(seedCmd("n1", 1, body));
+    assert.equal(again.replay, true); assert.deepEqual({ ...again, replay: undefined }, { ...noop, replay: undefined });
+    const other = d.command(seedCmd("n1", 3, [{ id: ID, classic: { tier: "full" } }]));
+    assert.equal(other.ok, false); assert.equal(other.code, "request_id_reused");
+    assert.equal(rowOf(storage, ID).raw_base.tier, "read-only", "nothing executed");
+    // missing or short sync evidence for a seeded row -> not comparable
+    const good = syncOf(storage, ID);
+    storage.sql.exec(SQL.upsertKV("sync"), ID, JSON.stringify({ ...good, digest: "0123abcd" }));
+    assert.equal(d.read(ID).detail, "bad_sync");
+    storage._drop("sync", ID);
+    assert.equal(d.read(ID).detail, "unsynchronized");
+    assert.equal(startOn(d, 1, "gx").ok, false);
+  });
+
+  test(`[${name}] 3c fix 2 item 5: replay checks the retry window from the stored creation time - 9 days > 7 -> request_id_expired, nothing executed, no write`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const body = [{ id: ID, classic: { tier: "read-only" } }];
+    assert.equal(d.command(seedCmd("s1", 1, body)).ok, true);
+    clock.t += 6 * DAY;
+    assert.equal(d.command(seedCmd("s1", 1, body)).replay, true, "inside the window");
+    clock.t += 3 * DAY;
+    enable(d); // ordinary traffic, no writing seed
+    const before = dump(storage);
+    const r = d.command(seedCmd("s1", 1, body));
+    assert.equal(r.ok, false); assert.equal(r.code, "request_id_expired");
     assert.equal(dump(storage), before);
   });
 }
