@@ -2084,6 +2084,49 @@ function splitTop(s) { // split by top-level commas (no nesting expected in acce
   return parts;
 }
 const LIT = /^(["'])([^"'\n\\]*)\1$|^`([^`$\\]*)`$/;
+// Comment stripper: a small JS tokenizer that knows strings, templates (with nested ${...} code), regex literals
+// (by the usual "previous significant token" rule) and both comment forms. Comments become spaces (newlines kept).
+const REGEX_AFTER_WORD = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+function stripComments(src) {
+  const out = [];
+  let i = 0, last = "", word = "";
+  const sig = (kind, w = "") => { last = kind; word = w; };
+  const regexOk = () => last === "" || (last === "p") || ((last === "w" || last === "W") && REGEX_AFTER_WORD.test(word));
+  const code = (stopAtBrace) => { // returns when a top-level "}" is met (template expression) or at the end
+    let depth = 0;
+    while (i < src.length) {
+      const c = src[i], n = src[i + 1];
+      if (c === "/" && n === "*") { const e = src.indexOf("*/", i + 2); const end = e < 0 ? src.length : e + 2; for (let k = i; k < end; k++) out.push(src[k] === "\n" ? "\n" : " "); i = end; continue; }
+      if (c === "/" && n === "/") { while (i < src.length && src[i] !== "\n") { out.push(" "); i++; } continue; }
+      if (c === '"' || c === "'") { const s = i; i++; while (i < src.length && src[i] !== c && src[i] !== "\n") i += src[i] === "\\" ? 2 : 1; i++; out.push(src.slice(s, i)); sig("v"); continue; }
+      if (c === "`") { template(); sig("v"); continue; }
+      if (c === "/" && regexOk()) {
+        const s = i; i++; let cls = false;
+        while (i < src.length && src[i] !== "\n") { if (src[i] === "\\") { i += 2; continue; } if (src[i] === "[") cls = true; else if (src[i] === "]") cls = false; else if (src[i] === "/" && !cls) break; i++; }
+        i++; while (i < src.length && /[a-z]/i.test(src[i])) i++;
+        out.push(src.slice(s, i)); sig("v"); continue;
+      }
+      if (stopAtBrace) { if (c === "{") depth++; else if (c === "}") { if (depth === 0) return; depth--; } }
+      out.push(c); i++;
+      if (/\s/.test(c)) { if (last === "w") last = "W"; continue; } // a word ended
+      if (/[\w$]/.test(c)) sig("w", (last === "w" ? word : "") + c);
+      else if (c === ")" || c === "]" || c === "}") sig("v");
+      else sig("p");
+    }
+  };
+  const template = () => {
+    out.push(src[i]); i++;
+    while (i < src.length) {
+      const c = src[i];
+      if (c === "\\") { out.push(src.slice(i, i + 2)); i += 2; continue; }
+      if (c === "`") { out.push(c); i++; return; }
+      if (c === "$" && src[i + 1] === "{") { out.push("${"); i += 2; sig("p"); code(true); if (i < src.length) { out.push("}"); i++; } continue; }
+      out.push(c); i++;
+    }
+  };
+  code(false);
+  return out.join("");
+}
 function walkImports(entryPath) {
   const path = nodePath;
   const seen = new Set(), unresolved = [], edges = [];
@@ -2093,8 +2136,12 @@ function walkImports(entryPath) {
     if (seen.has(file)) continue;
     seen.add(file);
     if (!/\.(m?js)$/.test(file)) continue; // assets (new URL targets) are leaves
-    const src = fs.readFileSync(file, "utf8");
-    const lineOf = (idx) => src.slice(src.lastIndexOf("\n", idx) + 1, (src.indexOf("\n", idx) + 1 || src.length + 1) - 1).trim();
+    const orig = fs.readFileSync(file, "utf8");
+    // fix 3: comments are removed by a string / template / regex-aware tokenizer FIRST (same length, newlines kept,
+    // so every index still maps to the original line); then the edge patterns scan comment-free text
+    const src = stripComments(orig);
+    assert.equal(src.length, orig.length, "tokenizer keeps positions");
+    const lineOf = (idx) => orig.slice(orig.lastIndexOf("\n", idx) + 1, (orig.indexOf("\n", idx) + 1 || orig.length + 1) - 1).trim();
     const bad = (idx) => unresolved.push(path.basename(file) + "| " + lineOf(idx));
     const specs = []; // [spec, kind]
     for (const m of src.matchAll(/\bfrom\s*(["'])([^"'\n]+)\1/g)) specs.push([m[2], "module"]);
@@ -2156,20 +2203,31 @@ test("not wired: the walker follows every valid edge form and fails closed on an
     "const c2 = await import(\n  // why\n  './timed-multiline.js'\n);",
     'const bare = new URL("timed-bare.wasm", import.meta.url);',
     'const runtime = new URL(request.url); // not an asset: ignored',
+    // fix 3: the reviewer's repros - a comment before a dynamic import's "(" and after a re-export's "from"
+    'const k = await import /* why */ ("./timed-cparen.js");',
+    'export { z } from /* note */ "./timed-cfrom.js";',
+    'export /* a */ * /* b */ from // c\n  "./timed-cstar.js";',
+    'import /* side */ "./timed-cside.js";',
+    // comment-looking text inside strings / templates / regex literals does not hide the next edge
+    'const s1 = "/* not a comment"; const s2 = `// nor ${"/*"} this`; const re = /[/*]/; const t = await import("./timed-after-regex.js"); // */',
+    'const q = 4 / 2 / 1; const u2 = await import("./timed-after-division.js");',
+    'const q2 = f(x) / 2; const u3 = await import("./timed-after-paren.js"); // a computed import(name) in a comment is ignored',
   ].join("\n") + "\n");
+  for (const f of ["src/timed-cparen.js", "src/timed-cfrom.js", "src/timed-cstar.js", "src/timed-cside.js", "src/timed-after-regex.js", "src/timed-after-division.js", "src/timed-after-paren.js"]) w(f, "export const z = 1;\n");
   for (const f of ["src/timed-template.js", "src/timed-comment.js", "src/timed-multiline.js"]) w(f, "export {};\n");
   w("src/timed-asset.wasm", ""); w("src/timed-bare.wasm", "");
   w("src/lib/star.js", 'export * from "./timed-star.js";\n'); w("src/lib/timed-star.js", "export {};\n");
   const g = walkImports(nodePath.join(root, "src/index.js"));
   assert.deepEqual(g.unresolved, []);
   const names = [...g.seen].map((f) => nodePath.relative(root, f).split(nodePath.sep).join("/")).sort();
-  for (const f of ["src/nested/deeper/timed-reexport.js", "src/timed-template.js", "src/timed-asset.wasm", "src/lib/timed-star.js", "src/timed-comment.js", "src/timed-multiline.js", "src/timed-bare.wasm"]) {
+  for (const f of ["src/nested/deeper/timed-reexport.js", "src/timed-template.js", "src/timed-asset.wasm", "src/lib/timed-star.js", "src/timed-comment.js", "src/timed-multiline.js", "src/timed-bare.wasm",
+    "src/timed-cparen.js", "src/timed-cfrom.js", "src/timed-cstar.js", "src/timed-cside.js", "src/timed-after-regex.js", "src/timed-after-division.js", "src/timed-after-paren.js"]) {
     assert.ok(names.includes(f), "reaches " + f + " via " + names.join(","));
   }
   // anything not resolvable to a literal path fails closed (incl. the reviewer's repro forms)
   for (const body of [
     "await import(`./timed-${name}.js`);", "await import(name);", 'await import("./" + name);',
-    "await import(/* computed */ name);", "await import(\n  // c\n  pick()\n);", "await import(cond ? './a.js' : './b.js');",
+    "await import(/* computed */ name);", "await import /* c */ (name);", 'const x = "a"; await import /* "./ok.js" */ (pick());', "await import(\n  // c\n  pick()\n);", "await import(cond ? './a.js' : './b.js');",
     "new URL(name, import.meta.url);", "new URL(f(), import.meta.url);", "new URL(`./${x}.wasm`, import.meta.url);",
     'import.meta.resolve("./timed-x.js");', "const base = import.meta.url;", 'new URL("/abs.wasm", import.meta.url);',
     'import "./missing.js";', 'export { y } from "../outside/missing.js";', 'new URL("missing.wasm", import.meta.url);',

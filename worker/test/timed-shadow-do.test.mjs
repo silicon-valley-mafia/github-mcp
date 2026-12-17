@@ -11,6 +11,7 @@ import { normalizeProfile } from "../src/profiles.js";
 const ID = "aaaaaaaaaaaaaaaa", ID2 = "bbbbbbbbbbbbbbbb";
 const T0 = Date.parse("2026-12-16T09:00:00.000Z"), MIN = 60000, DAY = 86400000;
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+const HOUR = () => 60 * MIN;
 
 // ---------- in-memory shim of ctx.storage (sql.exec + transactionSync); one handler per declared statement ----------
 function shimStorage() {
@@ -29,8 +30,12 @@ function shimStorage() {
   H.set(SQL.indexActive, () => []); H.set(SQL.indexConn, () => []); H.set(SQL.indexReceipts, () => []);
   H.set(SQL.byId("receipts"), (id) => (tbl("receipts").has(id) ? [{ id, body: tbl("receipts").get(id).body }] : []));
   H.set(SQL.anyRow("receipts"), () => [...tbl("receipts").keys()].slice(0, 1).map((id) => ({ id })));
-  H.set(SQL.upsertReceipt, (id, at_ms, tombstone, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms)) throw new Error("NOT NULL"); tbl("receipts").set(id, { id, at_ms, tombstone, body }); return []; });
-  H.set(SQL.expiredReceipts, (h, lim) => [...tbl("receipts").values()].filter((r) => r.tombstone === 0 && r.at_ms < h).sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, body: r.body })));
+  H.set(SQL.upsertReceipt, (id, at_ms, tombstone, grant_id, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms)) throw new Error("NOT NULL"); tbl("receipts").set(id, { id, at_ms, tombstone, grant_id, body }); return []; });
+  H.set(SQL.expiredReceipts, (h, lim) => {
+    const activeIds = new Set([...tbl("grants").values()].filter((g) => g.state === "active").map((g) => g.id));
+    return [...tbl("receipts").values()].filter((r) => r.tombstone === 0 && r.at_ms < h && (r.grant_id == null || !activeIds.has(r.grant_id)))
+      .sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body }));
+  });
   H.set(SQL.anyRow("grants"), () => [...tbl("grants").keys()].slice(0, 1).map((id) => ({ id })));
   H.set(SQL.gate, () => out([...tbl("epochs").values()]));
   const g4 = (r) => ({ id: r.id, connection_id: r.connection_id, state: r.state, body: r.body });
@@ -100,7 +105,7 @@ function writeState(storage, state) {
   const { rows, grants, receipts, ...gate } = state;
   for (const [id, r] of Object.entries(rows)) storage.sql.exec(SQL.upsertKV("rows"), id, JSON.stringify(r));
   for (const [id, g] of Object.entries(grants)) storage.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, null, JSON.stringify(g));
-  for (const [id, r] of Object.entries(receipts)) storage.sql.exec(SQL.upsertReceipt, id, Date.parse(r.at), r.tombstone ? 1 : 0, JSON.stringify(r));
+  for (const [id, r] of Object.entries(receipts)) storage.sql.exec(SQL.upsertReceipt, id, Date.parse(r.at), r.tombstone ? 1 : 0, r.receipt && r.receipt.grant_id ? r.receipt.grant_id : null, JSON.stringify(r));
   storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
 }
 const world = () => {
@@ -308,7 +313,7 @@ for (const [name, make] of BACKENDS) {
     for (const [what, fill] of [
       ["events only", (s) => s.sql.exec(SQL.insertEvent, "grant-started:x", "{}")],
       ["rows only", (s) => s.sql.exec(SQL.upsertKV("rows"), ID, JSON.stringify(rowFrom(normalizeProfile({}))))],
-      ["receipts only", (s) => s.sql.exec(SQL.upsertReceipt, "r1", T0, 0, JSON.stringify({ fp: "0".repeat(32), at: new Date(T0).toISOString(), tombstone: true }))],
+      ["receipts only", (s) => s.sql.exec(SQL.upsertReceipt, "r1", T0, 0, null, JSON.stringify({ fp: "0".repeat(32), at: new Date(T0).toISOString(), tombstone: true }))],
     ]) {
       const storage = make(), clock = { t: T0 };
       const d = mk(storage, clock);
@@ -334,6 +339,7 @@ for (const [name, make] of BACKENDS) {
       d.command(start());
       const gate = JSON.parse(storage._tables().get("epochs").get("gate"));
       gate.active_ids = ids(gate.active_ids);
+      if (what === "over the ceiling") gate.seq = 5000; // every id well-formed and within seq: only the ceiling is wrong
       storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
       clock.t = T0 + MIN;
       for (const id of [ID, ID2]) {
@@ -405,6 +411,123 @@ for (const [name, make] of BACKENDS) {
     assert.equal(all.length, N, "every old edit receipt compacted over a few commands");
     assert.ok(!all.includes("r-start"), "the live grant's receipt is kept");
     assert.equal(d.command(start({ duration_minutes: null })).receipt.grant_id, g.receipt.grant_id, "its replay still answers");
+  });
+
+  test(`[${name}] fix 3 item 3: a grant whose epoch differs from the STORED gate epoch -> unavailable in every state (incl. stopped)`, () => {
+    // reviewer repro: a mixed snapshot - Stop committed (gate epoch 1, stopped) but the grant record still says epoch 0
+    const storage = make(), clock = { t: T0 };
+    writeState(storage, world());
+    const d = mk(storage, clock);
+    const gid = d.command(start()).receipt.grant_id;
+    const liveBody = storage._tables().get("grants").get(gid);
+    clock.t = T0 + MIN;
+    assert.equal(d.command({ type: "stop", request_id: "s1" }).ok, true);
+    const g0 = JSON.parse(liveBody); // the pre-Stop grant record (epoch 0, active) put back under the epoch-1 gate
+    storage.sql.exec(SQL.upsertGrant, gid, g0.connection_id, "active", null, liveBody);
+    const gate = JSON.parse(storage._tables().get("epochs").get("gate"));
+    gate.active_ids = [gid]; storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
+    for (const [what, fix] of [["stopped", () => {}], ["resumed", () => { const g = JSON.parse(storage._tables().get("epochs").get("gate")); g.stop_active = false; storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(g)); }],
+      ["feature off", () => { const g = JSON.parse(storage._tables().get("epochs").get("gate")); g.feature_enabled = false; storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(g)); }]]) {
+      fix();
+      for (const t of [T0 + 2 * MIN, T0 + 60 * MIN, T0 + 2 * DAY]) {
+        clock.t = t;
+        const r = d.read(ID);
+        assert.deepEqual(Object.keys(r).sort(), UNAVAILABLE_KEYS, `${what} @${(t - T0) / MIN} ${JSON.stringify(r)}`);
+        assert.equal(r.detail, "stop_epoch");
+      }
+    }
+    // control: an intact Stop is a verified, comparable "stopped" with no grant
+    const s2 = make(); writeState(s2, world());
+    const d2 = mk(s2, { t: T0 }); d2.command(start()); d2.command({ type: "stop", request_id: "s1" });
+    const ok = d2.read(ID);
+    assert.equal(ok.available, true); assert.equal(ok.grant, null); assert.equal(ok.gate.stop_active, true); assert.equal(ok.gate.stop_epoch, 1);
+    assert.deepEqual(ok.decision, { elevated: false, reason: "no_grant" }); // Stop ended it: no active grant remains
+  });
+
+  test(`[${name}] fix 3 item b: reads use the writer's id grammar (generation >= 1, sequence 1..gate.seq)`, () => {
+    for (const bogus of [`tg_${ID2}_0_1`, `tg_${ID2}_1_0`, `tg_${ID2}_1_2`, `tg_${ID2}_1_999999`]) {
+      const storage = make(), clock = { t: T0 };
+      writeState(storage, world());
+      const d = mk(storage, clock);
+      d.command(start()); // gate seq 1
+      const gate = JSON.parse(storage._tables().get("epochs").get("gate"));
+      assert.equal(gate.seq, 1);
+      gate.active_ids = [...gate.active_ids, bogus];
+      storage.sql.exec(SQL.upsertKV("epochs"), "gate", JSON.stringify(gate));
+      for (const id of [ID, ID2]) assert.equal(d.read(id).detail, "bad_gate_ids", bogus + " read " + id);
+      assert.equal(d.command({ type: "reconcile" }).detail, "bad_gate_ids", bogus + " command");
+    }
+  });
+
+  test(`[${name}] fix 3 item d: protected receipts of a live grant never block compaction (reviewer repro: Start + 20 Extends)`, () => {
+    const storage = make(), clock = { t: T0 };
+    writeState(storage, world());
+    const d = mk(storage, clock);
+    const g = d.command(start({ duration_minutes: 60 }));
+    let rev = 1;
+    for (let i = 0; i < 20; i++) {
+      clock.t = T0 + (i + 1) * 1000;
+      const e = d.command({ type: "extend", request_id: "x" + i, id: ID, generation: 1, grant_id: g.receipt.grant_id, grant_rev: rev, base_rev: 1, stop_epoch: 0, add_minutes: 60 * 24 });
+      assert.equal(e.ok, true, JSON.stringify(e)); rev = e.receipt.grant_rev;
+    }
+    clock.t = T0 + 30000;
+    assert.equal(d.command(label(0, ID2)).ok, true); // an ordinary edit receipt right behind the 21 protected ones
+    clock.t = T0 + 8 * DAY; // the grant is still live (21 days)
+    const c = d.command({ type: "reconcile" });
+    assert.equal(c.compacted, 1, JSON.stringify(c));
+    assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-bb-0")).tombstone, true);
+    for (const k of ["r-start", ...Array.from({ length: 20 }, (_, i) => "x" + i)]) assert.equal(JSON.parse(storage._tables().get("receipts").get(k)).tombstone, undefined, k + " kept");
+  });
+
+  test(`[${name}] fix 3 NEW: a receipt's age comes from its own body; a stale index or a rejected clock never expires a fresh receipt`, () => {
+    const storage = make(), clock = { t: T0 };
+    writeState(storage, world());
+    const d = mk(storage, clock);
+    assert.equal(d.command(label(0, ID2)).ok, true);
+    const body = storage._tables().get("receipts").get("lbl-bb-0");
+    // (1) stale index: the age column claims 30 days old, the body says 1 minute
+    storage.sql.exec(SQL.upsertReceipt, "lbl-bb-0", T0 - 30 * DAY, 0, null, body);
+    clock.t = T0 + MIN;
+    const c1 = d.command({ type: "reconcile" });
+    assert.equal(c1.compacted, 0, JSON.stringify(c1));
+    assert.equal(storage._tables().get("receipts").get("lbl-bb-0"), body, "full receipt kept");
+    assert.equal(d.command(label(0, ID2)).receipt.ok, true, "replay still answers");
+    assert.equal(d.command({ type: "reconcile" }).compacted, 0, "index was repaired from the body");
+    // (2) a rejected clock (9e15 ms) performs no maintenance at all
+    for (const bad of [9e15, -9e15, NaN, Infinity]) {
+      clock.t = bad;
+      const r = d.command({ type: "reconcile" });
+      assert.equal(r.compacted ?? 0, 0, String(bad));
+    }
+    clock.t = T0 + 2 * MIN;
+    assert.equal(d.command(label(0, ID2)).receipt.ok, true, "still replayable after the bad-clock commands");
+    // (3) a receipt dated in the future relative to now is never compacted
+    clock.t = T0 - DAY;
+    assert.equal(d.command({ type: "reconcile" }).compacted ?? 0, 0);
+    clock.t = T0 + 2 * MIN;
+    assert.equal(d.command(label(0, ID2)).receipt.ok, true);
+    // control: genuinely old -> compacted
+    clock.t = T0 + 8 * DAY;
+    assert.equal(d.command({ type: "reconcile" }).compacted, 1);
+  });
+
+  test(`[${name}] fix 3 NEW: stale-index rows are repaired from their body, so they cannot starve compaction of real expired receipts`, () => {
+    const storage = make(), clock = { t: T0 };
+    writeState(storage, world());
+    const d = mk(storage, clock);
+    assert.equal(d.command(label(0, ID)).ok, true); // genuinely old (T0)
+    clock.t = T0 + 7 * DAY - HOUR(); // still inside the window: nothing is compacted while these are written
+    for (let i = 1; i <= COMPACT_BATCH + 3; i++) assert.equal(d.command(label(i, ID2)).ok, true); // fresh receipts ...
+    for (let i = 1; i <= COMPACT_BATCH + 3; i++) { // ... whose age index wrongly says "30 days old"
+      const id = "lbl-bb-" + i;
+      storage.sql.exec(SQL.upsertReceipt, id, T0 - 30 * DAY, 0, null, storage._tables().get("receipts").get(id));
+    }
+    clock.t = T0 + 7 * DAY + 2 * HOUR();
+    const runs = [];
+    for (let k = 0; k < 3; k++) runs.push(d.command({ type: "reconcile" }).compacted);
+    assert.equal(runs.reduce((a, b) => a + b, 0), 1, "the one real expired receipt is compacted within a few passes: " + runs);
+    assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-aa-0")).tombstone, true);
+    for (let i = 1; i <= COMPACT_BATCH + 3; i++) assert.equal(JSON.parse(storage._tables().get("receipts").get("lbl-bb-" + i)).tombstone, undefined, "fresh " + i + " kept");
   });
 
   test(`[${name}] Stop ends the grant in the same transaction; restart keeps the epoch; Resume never reissues`, () => {

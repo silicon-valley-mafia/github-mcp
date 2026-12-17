@@ -27,6 +27,7 @@ const GRANT_ID = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const put = (map, k, v) => Object.defineProperty(map, k, { value: v, writable: true, enumerable: true, configurable: true });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const validClock = (now) => typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= 8.64e15 - 60000; // the module's own range
 const code = (s) => String(s).replace(/[^a-z_]/g, "").slice(0, 40);
 const unavailable = (reason) => ({ ok: false, available: false, shadow_only: true, reason: "unavailable", detail: code(reason) });
 // admission reasons that are VERIFIED baseline facts (only after the grant itself was verified, see read())
@@ -35,7 +36,7 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
-  createReceipts: "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, body TEXT NOT NULL)",
+  createReceipts: "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, grant_id TEXT, body TEXT NOT NULL)",
   indexActive: "CREATE INDEX IF NOT EXISTS grants_active ON grants (state, due_ms)",
   indexConn: "CREATE INDEX IF NOT EXISTS grants_conn ON grants (connection_id, state)",
   indexReceipts: "CREATE INDEX IF NOT EXISTS receipts_age ON receipts (tombstone, at_ms)",
@@ -45,10 +46,11 @@ export const SQL = Object.freeze({
   grantById: "SELECT id, connection_id, state, body FROM grants WHERE id = ?",
   grantsActive: "SELECT id, connection_id, state, body FROM grants WHERE state = ? ORDER BY due_ms",
   grantsActiveFor: "SELECT id, connection_id, state, body FROM grants WHERE connection_id = ? AND state = ?",
-  expiredReceipts: "SELECT id, body FROM receipts WHERE tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  // fix 3 d: receipts of ACTIVE grants are skipped IN the query (never fill the batch)
+  expiredReceipts: "SELECT id, at_ms, body FROM receipts WHERE tombstone = 0 AND at_ms < ? AND (grant_id IS NULL OR grant_id NOT IN (SELECT id FROM grants WHERE state = 'active')) ORDER BY at_ms LIMIT ?",
   upsertKV: (t) => `INSERT INTO ${t} (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
-  upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, body = excluded.body",
+  upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, grant_id, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, grant_id = excluded.grant_id, body = excluded.body",
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
 });
 export const ALL_STATEMENTS = Object.freeze([
@@ -94,7 +96,10 @@ export class TimedShadow {
     if (!isObj(gate) || ["rows", "grants", "receipts"].some((k) => own(gate, k))) throw new Corrupt("bad_gate");
     // the SHARED active list is validated whole (types, uniqueness, ceiling) before any per-connection slicing
     const ids = gate.active_ids;
-    if (!Array.isArray(ids) || ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING || !ids.every((x) => typeof x === "string" && GRANT_ID.test(x)) || new Set(ids).size !== ids.length) throw new Corrupt("bad_gate_ids");
+    // fix 3 b: the same strict grammar as the writer: generation >= 1, sequence 1..gate.seq
+    const okId = (x) => { const m = typeof x === "string" ? GRANT_ID.exec(x) : null; return !!m && Number(m[2]) >= 1 && Number(m[3]) >= 1 && Number(m[3]) <= gate.seq; };
+    if (!Number.isSafeInteger(gate.seq) || gate.seq < 0) throw new Corrupt("bad_gate");
+    if (!Array.isArray(ids) || ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING || !ids.every(okId) || new Set(ids).size !== ids.length) throw new Corrupt("bad_gate_ids");
     bodies.epochs.set(GATE, gates[0].body);
     const raw = { ...gate, rows: {}, grants: {}, receipts: {} };
     const addGrant = (r) => {
@@ -120,7 +125,8 @@ export class TimedShadow {
   #putReceipt(id, rec) {
     const at = Date.parse(rec && rec.at);
     if (!Number.isFinite(at)) throw new Corrupt("bad_receipt");
-    this.sql.exec(SQL.upsertReceipt, id, at, rec.tombstone === true ? 1 : 0, JSON.stringify(rec));
+    const gid = rec.tombstone !== true && isObj(rec.receipt) && typeof rec.receipt.grant_id === "string" ? rec.receipt.grant_id : null;
+    this.sql.exec(SQL.upsertReceipt, id, at, rec.tombstone === true ? 1 : 0, gid, JSON.stringify(rec));
   }
 
   // Write only what the reducer changed among the loaded records; insert the new events.
@@ -145,16 +151,23 @@ export class TimedShadow {
   // Bounded receipt maintenance (fix 2 NEW d): at most COMPACT_BATCH expired receipts, oldest first, become
   // tombstones {fp, at, tombstone} (the request id stays refused for ever); a receipt of a still-active grant is
   // kept (same rule as the reducer). Never runs on a replay.
+  // fix 3: the age comes from the receipt BODY's own creation time (the index column only selects candidates); a row
+  // whose index disagrees with its body (age, tombstone or grant) is re-indexed from the body instead of compacted;
+  // a receipt is tombstoned only if body time < horizon <= now; never with a clock the reducer refused.
   #compact(state, now) {
+    if (!validClock(now)) return 0;
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
     const active = new Set(state.active_ids);
-    const rows = this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH + active.size);
     let n = 0;
-    for (const r of rows) {
-      if (n >= COMPACT_BATCH) break;
+    for (const r of this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH)) {
       const rec = this.#parse(r.body);
       if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
-      if (rec.receipt && active.has(rec.receipt.grant_id)) continue;
+      const born = Date.parse(rec.at);
+      if (!Number.isFinite(born)) throw new Corrupt("bad_receipt");
+      const gid = isObj(rec.receipt) && typeof rec.receipt.grant_id === "string" ? rec.receipt.grant_id : null;
+      if (born !== r.at_ms || rec.tombstone === true) { this.#putReceipt(r.id, rec); continue; } // stale index: repair only
+      if (!(born < horizon) || born > now) continue;
+      if (gid && active.has(gid)) { this.#putReceipt(r.id, rec); continue; } // index missed the grant link: repair
       this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true });
       n += 1;
     }
@@ -177,7 +190,7 @@ export class TimedShadow {
         let compacted = 0;
         if (!replay) { // a replay is answered READ-ONLY
           this.#persist(L.bodies, r.state, r.events);
-          if (!L.fresh) compacted = this.#compact(r.state, now);
+          if (!L.fresh) compacted = this.#compact(r.state, now); // #compact refuses an invalid clock itself
         }
         out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: replay ? 0 : r.events.length, compacted };
       });
@@ -203,7 +216,7 @@ export class TimedShadow {
       if (g) {
         const check = timedDecision({ ...row.profile, enabled: true }, g, {
           now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev,
-          stop_epoch: g.stop_epoch, stop_active: false, feature_enabled: true,
+          stop_epoch: state.stop_epoch, stop_active: false, feature_enabled: true, // fix 3: the STORED gate epoch
         });
         if (check.reason !== "active") return unavailable(check.reason);
       }
