@@ -603,7 +603,12 @@ test("B3: DISABLE with a failing read, DISABLE with writes refused, the timer ru
   const real = globalThis.fetch;
   const got = await parity({ worker, sha256hex, AuthGuard, reset: () => { _resetMemory(); _resetEventsMemory(); }, resetOAuth: () => { _resetOAuth(); _resetRate(); }, idle: () => eventsIdle() });
   globalThis.fetch = real;
-  for (const k of Object.keys(MAIN)) assert.deepEqual(got[k], MAIN[k], k);
+  // The cron scenarios run the real scheduled(); the schedule backstop writes a "schedule_backstop:<file>" key only
+  // for workflows that are due at the current wall-clock time (e.g. e2e.yml from 03:15 UTC), so those puts depend on
+  // when the suite runs and say nothing about the expiry / sign-in parity checked here. Compare without them.
+  const noClock = (v) => Array.isArray(v) ? v.filter((o) => !(typeof o === "string" && o.startsWith("kv put schedule_backstop:"))).map(noClock)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([a, b]) => [a, noClock(b)])) : v;
+  for (const k of Object.keys(MAIN)) assert.deepEqual(noClock(got[k]), noClock(MAIN[k]), k);
   assert.deepEqual(Object.keys(got), Object.keys(MAIN));
   // the points the review named, spelled out
   assert.equal(got.disable_read_fails.status, 200); assert.equal(got.disable_read_fails.admin_reads, 0, "DISABLE does not read the admin doc at all");
