@@ -338,3 +338,34 @@ test("third review item 3: the pending list cannot be read -> only client keys a
   assert.equal(seeded(s).includes(plain), false);
   assert.equal(seeded(s).includes(k1), true);
 });
+
+// ---------- fourth review (gaOA01 2026-12-17), coverage note: the ORDER of the two writes ----------
+test("fourth review: the pending entry is written BEFORE the provenance write is tried - KV refuses the provenance write and every write after it, the id is already pending", async () => {
+  const { env, s, ctx } = setup();
+  const cookie = await login(env, ctx);
+  const x = await signIn(env, ctx);
+  assert.equal((await rename(env, ctx, cookie, x.conn, "Work laptop")).status, 200);
+  const put0 = env.STATE.put, order = [];
+  let down = false;
+  env.STATE.put = async (k, v) => {
+    if (k === RECON_OAUTH_KEY) down = true; // from the provenance attempt on, nothing can be written
+    if (k === RECON_OAUTH_KEY || k === RECON_PENDING_KEY) order.push((down ? "refused:" : "ok:") + k);
+    if (down) throw new Error("kv write refused");
+    return put0(k, v);
+  };
+  _resetMemory();
+  let now = Date.now() + 11 * MIN;
+  await _timedReconcile(env, now);
+  assert.deepEqual(order.slice(0, 2), ["ok:" + RECON_PENDING_KEY, "refused:" + RECON_OAUTH_KEY], "pending first, then the provenance attempt");
+  assert.deepEqual(pendingOf(env), [x.conn], "already pending when the provenance write (and all later writes) failed");
+  assert.deepEqual(remembered(env), []);
+  // still down during the next run, after rename + revoke: excluded all the same
+  assert.equal((await revoke(env, ctx, x)).status, 200);
+  s.log.length = 0; s.live.add(x.conn);
+  _resetMemory(); now += 5 * MIN;
+  const r = await _timedReconcile(env, now);
+  env.STATE.put = put0;
+  assert.equal(seeded(s).includes(x.conn), false);
+  assert.equal(r.deleted, 1, JSON.stringify(r));
+  assert.deepEqual(dels(s), [x.conn]);
+});

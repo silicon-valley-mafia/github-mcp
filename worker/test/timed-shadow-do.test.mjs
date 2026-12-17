@@ -2403,9 +2403,12 @@ for (const [name, make] of BACKENDS) {
           // the genuine Stop of @15 arrives after the open document of @21 was noted: the gate must not close
           const st = d.command(mirrorCmd(obs({ kind: "stop", stop_at: at(15) }, at(15))));
           assert.equal(st.mirror, "applied", JSON.stringify(st));
-          // its Resume after it: nothing more to do
+          assert.equal(syncOf(storage, STOP_MARK).pend, true, "known open after this Stop, not yet settled through its Resume");
+          // its Resume after it completes the settlement (fourth review; was: duplicate)
           const rs = d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(15) }, at(20))));
-          assert.equal(rs.mirror, "duplicate", JSON.stringify(rs));
+          assert.equal(rs.mirror, "applied", JSON.stringify(rs));
+          assert.equal(own(syncOf(storage, STOP_MARK), "pend"), false);
+          assert.equal(d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(15) }, at(20)))).mirror, "duplicate", "the same Resume again");
         }
         assert.equal(stateOf(A), "ended", "A started before the missed Stop: ended");
         assert.equal(stateOf(B), "active", "B started on classic's open gate: stays");
@@ -2423,5 +2426,66 @@ for (const [name, make] of BACKENDS) {
         assert.deepEqual([gateOf(storage).stop_active, stateOf(B)], [false, "active"]);
       });
     }
+  }
+}
+
+// ---------- fourth review (gaOA01 2026-12-17): a delayed Stop must not suppress the Resume's cutoff ----------
+// Stop committed @15, Resume @20, the open document written @21 is noted @22; both hooks are delivered late (@24, @25)
+// in either order. Grants started @12 (before the Stop), @18 (inside the stopped interval), @20 (exactly the Resume's
+// commit instant) are ended; the grant of @23 stays; the gate stays open and its epoch does not move.
+for (const [name, make] of BACKENDS) {
+  const world4 = () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const IDS = [ID, ID2, "cccccccccccccccc", "eeeeeeeeeeeeeeee"];
+    d.command(seedCmd("s1", 1, IDS.map((id) => ({ id, classic: { tier: "read-only" } }))));
+    enable(d);
+    const b = clock.t, at = (min) => ISOAT(b + min * MIN);
+    const { env } = reconEnv(d);
+    const doc = (updated_at) => ({ version: 1, connections: Object.fromEntries(IDS.map((id) => [id, { tier: "read-only" }])), updated_at });
+    const tick = (min, data) => { clock.t = b + min * MIN; return reconcileTick(env, { data, known: new Set(IDS), oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() }); };
+    const grant = (min, id) => { clock.t = b + min * MIN; const row = rowOf(storage, id); const g = d.command({ type: "start", request_id: "g" + min, id, generation: row.generation, base_rev: row.row_rev, stop_epoch: gateOf(storage).stop_epoch, duration_minutes: 60, patch: { tier: "read-write" } }); assert.equal(g.receipt.ok, true, JSON.stringify(g)); return g.receipt.grant_id; };
+    const states = (gs) => gs.map((gid) => grantsOf(storage).find((x) => x.grant_id === gid).state);
+    const hook = (min, o, observed) => { clock.t = b + min * MIN; return d.command(mirrorCmd(obs(o, observed))); };
+    return { storage, clock, d, IDS, at, doc, tick, grant, states, hook };
+  };
+  const WANT = ["ended", "ended", "ended", "active"];
+  for (const order of ["stop, resume", "resume, stop", "stop, reconcile, resume", "stop only (the Resume is lost)"]) {
+    test(`[${name}] fourth review (${order}): grants @12, @18, @20, @23 -> ended, ended, ended, active; gate open, epoch unchanged`, async () => {
+      const { storage, d, IDS, at, doc, tick, grant, states, hook } = world4();
+      // the shadow never saw the Stop @15 / Resume @20, so its grants @12, @18, @20 exist; @23 comes after the note
+      const gs = [grant(12, IDS[0]), grant(18, IDS[1]), grant(20, IDS[2])];
+      const epoch = gateOf(storage).stop_epoch;
+      assert.equal((await tick(22, doc(at(21)))).gate, "noted");
+      gs.push(grant(23, IDS[3]));
+      const stop = { kind: "stop", stop_at: at(15) }, resume = { kind: "resume", stop_at: at(15) };
+      if (order === "stop, resume") {
+        assert.equal(hook(24, stop, at(15)).mirror, "applied");
+        assert.deepEqual(states(gs), ["ended", "active", "active", "active"], "the Stop alone settles through @15 only");
+        const rs = hook(25, resume, at(20));
+        assert.equal(rs.mirror, "applied", JSON.stringify(rs)); // was: duplicate
+        assert.deepEqual(states(gs), WANT, "the Resume completes the settlement, before any reconcile");
+      } else if (order === "resume, stop") {
+        assert.equal(hook(24, resume, at(20)).mirror, "gap");
+        assert.equal(hook(25, stop, at(15)).mirror, "stale");
+      } else if (order === "stop, reconcile, resume") {
+        assert.equal(hook(24, stop, at(15)).mirror, "applied");
+        const r = await tick(24.5, doc(at(21)));
+        assert.equal(r.gate, "applied", JSON.stringify(r));
+        assert.deepEqual(states(gs), WANT, "settled through the document noted as open (@21 >= the Resume)");
+        assert.equal(hook(25, resume, at(20)).mirror, "duplicate");
+      } else {
+        assert.equal(hook(24, stop, at(15)).mirror, "applied");
+      }
+      for (const min of [26, 31]) {
+        const r = await tick(min, doc(at(21)));
+        if (min === 31 || order === "stop, resume" || order === "stop, reconcile, resume") assert.equal(own(r, "gate"), false, order + " @" + min + ": " + JSON.stringify(r));
+        assert.deepEqual(states(gs), WANT, "after the reconcile @" + min);
+        assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state, own(syncOf(storage, STOP_MARK), "pend")], [false, epoch, "resumed", false]);
+      }
+      for (const id of IDS) assert.notEqual(d.read(id).detail, "unsynchronized");
+      // nothing comes back, and a new grant can be issued on the open gate
+      assert.equal(grantsOf(storage).filter((x) => x.state === "active").length, 1);
+    });
   }
 }

@@ -310,7 +310,10 @@ export class TimedShadowCore {
     if (id === STOP_MARK) {
       // review item 5: seen = the instant of the newest gate observation applied (a Stop's stop_at, a Resume's / a gate
       // snapshot's observed_at); optional in marks written before it existed (then = stop_at)
-      if (Object.keys(m).some((k) => !["stop_at", "state", "epoch", "at", "seen"].includes(k)) || Object.keys(m).length !== (own(m, "seen") ? 5 : 4) || (own(m, "seen") && !ISO(m.seen))
+      // fourth review: pend = true (only with state "resumed") = classic is KNOWN OPEN after this Stop (a later open
+      // document was noted), but the Stop's Resume has not been processed: the grants are settled through stop_at only
+      if (Object.keys(m).some((k) => !["stop_at", "state", "epoch", "at", "seen", "pend"].includes(k)) || Object.keys(m).length !== 4 + (own(m, "seen") ? 1 : 0) + (own(m, "pend") ? 1 : 0) || (own(m, "seen") && !ISO(m.seen))
+        || (own(m, "pend") && (m.pend !== true || m.state !== "resumed"))
         || !ISO(m.stop_at) || !["stopped", "resumed", "gap"].includes(m.state) || !Number.isSafeInteger(m.epoch) || m.epoch < 0 || !ISO(m.at)) throw new Corrupt("bad_sync");
       return m;
     }
@@ -406,7 +409,7 @@ export class TimedShadowCore {
         if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {}, gate: null };
         // review item 5: the shadow gate, so the reconcile can compare it with classic's `paused`
         const gm = this.#syncMark(STOP_MARK);
-        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null, seen: ((ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null))(Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs())) }; // seen = the newest gate version held (round 3 item 5a)
+        const gate = { stop_active: L.raw.stop_active === true, state: gm ? (gm.pend === true ? "gap" : gm.state) : null, stop_at: gm ? gm.stop_at : null, seen: ((ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null))(Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs())) }; // seen = the newest gate version held (round 3 item 5a)
         const by = new Map();
         for (const gid of L.raw.active_ids) {
           const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
@@ -718,11 +721,18 @@ export class TimedShadowCore {
             else if (Date.parse(o.stop_at) <= seenMs) outcome = "stale";
             else if (raw.stop_active) { outcome = "adopted"; mark(o.stop_at, "stopped", o.stop_at); }
             // a delayed Stop from BEFORE a document noted as open: classic reopened since. The gate stays open; the
-            // grants this Stop would have ended (started at or before it) are ended, later ones stay.
-            else if (Date.parse(o.stop_at) < snapMs) { recover = true; recCut = Date.parse(o.stop_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.stop_at }; }
+            // grants this Stop would have ended (started at or before it) are ended, later ones stay. Fourth review:
+            // that is "known open after this Stop", NOT "settled through its Resume" (mark.pend): the interval up to
+            // the Resume is settled when the Resume arrives (below), or by the next gate snapshot.
+            else if (Date.parse(o.stop_at) < snapMs) { recover = true; recCut = Date.parse(o.stop_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.stop_at, pend: true }; }
             else action = stopAct(a.request_id);
           } else if (o.kind === "resume") {
-            if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
+            if (sm && sm.stop_at === o.stop_at && sm.state === "resumed" && sm.pend === true && !raw.stop_active) {
+              // the Resume of a Stop that was settled through stop_at only: the grants that started in the stopped
+              // interval, up to AND INCLUDING the Resume's commit instant, are ended now. The gate stays open, the
+              // epoch does not move, later grants stay.
+              recover = true; recCut = Date.parse(o.observed_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.observed_at };
+            } else if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
             else if (Date.parse(o.observed_at) <= seenMs || (sm && Date.parse(o.stop_at) < Date.parse(sm.stop_at))) outcome = "stale";
             else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
             else { outcome = "gap"; mark(o.stop_at, "gap", o.observed_at); }
@@ -736,6 +746,9 @@ export class TimedShadowCore {
             else { outcome = "adopted"; mark(o.stop_at, "stopped", o.source_at); }
           } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
           else if (sm && sm.state === "gap") recover = true;
+          // fourth review: the Resume of a delayed Stop never came (lost). Classic was open at the noted document
+          // version, so the Resume is not later than it: the interval is settled through that version (inclusive).
+          else if (sm && sm.pend === true) { recover = true; recCut = Math.max(Date.parse(sm.stop_at), Number.isFinite(snapMs) ? snapMs : Date.parse(sm.stop_at)); recMark = { stop_at: sm.stop_at, state: "resumed", seen: new Date(recCut).toISOString() }; }
           // Round 3 item 5a: classic and the shadow AGREE, and the document is newer than the newest gate version held:
           // only that version is recorded ("noted": the epoch does not move, no grant is ended, the reducer is not
           // asked). An older contrary document arriving later is then "stale".
