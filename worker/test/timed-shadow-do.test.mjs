@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH, parseGrantId } from "../src/timed-shadow-do.js";
+import { TimedShadowCore as TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH, parseGrantId } from "../src/timed-shadow-do.js";
 import { emptyState, rowFrom, applyTimed } from "../src/timed-access.js";
 import { normalizeProfile } from "../src/profiles.js";
 
@@ -742,10 +742,13 @@ test("node:sqlite run (when available) - reported, not required", { skip: Databa
   assert.ok(DatabaseSync);
 });
 
-// step 3b-2: the class is BOUND (TIMED_SHADOW, migration v5) and EXPORTED by the Worker entry, but nothing calls it.
-test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), one class export line, no env.TIMED_SHADOW use", async () => {
+// step 3b-2: the class is BOUND (TIMED_SHADOW, migration v5) and exported by the wrangler entry, but nothing calls it.
+// 3b-2 fix: the bound class (timed-shadow-entry.js) extends DurableObject from "cloudflare:workers" (RPC) and delegates
+// to TimedShadowCore; the wrangler entry is worker-entry.js (index.js + that class), so index.js stays Node-importable.
+const srcOf = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
+const code = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).filter((l) => l.trim() !== "");
+test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler entry = index.js + TimedShadow, no env.TIMED_SHADOW use", async () => {
   const toml = fs.readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
-  // migrations in order, each tag once, v1-v4 exactly as before; v5 is the new SQLite class
   const migs = [...toml.matchAll(/\[\[migrations\]\]\ntag = "([^"]+)"\n([^\n]+)/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(migs, [
     ["v1", 'new_sqlite_classes = ["WakeLock"]'], ["v2", 'new_sqlite_classes = ["BranchLock"]'], ["v3", 'new_sqlite_classes = ["TaskStore"]'],
@@ -753,15 +756,49 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), one clas
   ]);
   assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 5);
   assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "TIMED_SHADOW"\nclass_name = "TimedShadow"\n/);
-  assert.equal((toml.match(/TimedShadow/g) || []).length, 2, "binding + migration only");
-  // every bound class is exported by the entry module (wrangler refuses a binding to a missing class)
+  assert.equal((code(toml.replace(/^#.*$/gm, "")).join("\n").match(/TimedShadow/g) || []).length, 2, "binding + migration only");
+  assert.match(toml, /^main = "src\/worker-entry\.js"$/m);
+  assert.match(toml, /ROLLBACK: once v5 is deployed it cannot be undone/);
+  // the wrangler entry: exactly index.js (all of it, default included) + the bound class
+  assert.deepEqual(code(srcOf("worker-entry.js")), [
+    'export * from "./index.js";', 'export { default } from "./index.js";', 'export { TimedShadow } from "./timed-shadow-entry.js";',
+  ]);
+  // every bound class is exported by the entry: TimedShadow by worker-entry.js, the others by index.js
   const index = await import("../src/index.js");
-  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) assert.equal(typeof index[cls], "function", cls + " exported");
-  assert.equal(index.TimedShadow, TimedShadow, "the very class tested here");
-  // index.js names the shadow module on exactly one line: the class re-export
-  const src = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
-  const lines = src("index.js").split("\n").filter((l) => /TimedShadow|timed-shadow|timed-access|timed-classic|TIMED_SHADOW/.test(l));
-  assert.deepEqual(lines.map((l) => l.replace(/\s*\/\/.*$/, "")), ['export { TimedShadow } from "./timed-shadow-do.js";']);
-  // nothing in src/ reaches the binding yet (no call site, no stub lookup)
-  for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) assert.doesNotMatch(src(f), /TIMED_SHADOW/, f);
+  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) if (cls !== "TimedShadow") assert.equal(typeof index[cls], "function", cls);
+  assert.equal(index.TimedShadow, undefined, "index.js (Node-importable) does not carry the cloudflare:* class");
+  // index.js names no timed module at all; only worker-entry / timed-shadow-entry / timed-shadow-do do
+  for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) {
+    const t = code(srcOf(f)).join("\n");
+    assert.doesNotMatch(t, /TIMED_SHADOW/, f + ": no call site, no stub lookup");
+    if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
+  }
+});
+
+test("3b-2 fix: TimedShadow extends DurableObject (cloudflare:workers) and only delegates read/command to TimedShadowCore; fetch is 404", async () => {
+  const t = srcOf("timed-shadow-entry.js");
+  assert.deepEqual(code(t).filter((l) => /^import /.test(l)), ['import { DurableObject } from "cloudflare:workers";', 'import { TimedShadowCore } from "./timed-shadow-do.js";']);
+  assert.match(t, /export class TimedShadow extends DurableObject \{/);
+  assert.doesNotMatch(code(srcOf("timed-shadow-do.js")).join("\n"), /cloudflare:/, "the logic module stays Node-importable");
+  // run the real file in Node with a stand-in base class (the only line changed is the cloudflare:* import)
+  const dir = fs.mkdtempSync(new URL("./.ent-", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+  try {
+    const coreUrl = new URL("../src/timed-shadow-do.js", import.meta.url).href;
+    const body = t.replace('import { DurableObject } from "cloudflare:workers";', "class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }")
+      .replace('"./timed-shadow-do.js"', JSON.stringify(coreUrl));
+    assert.notEqual(body, t);
+    const f = dir + "/entry.mjs";
+    fs.writeFileSync(f, body);
+    const { TimedShadow: Bound } = await import(new URL("file://" + (f.startsWith("/") ? "" : "/") + f.replace(/\\/g, "/")).href);
+    const storage = shimStorage();
+    const d = new Bound({ storage }, {});
+    assert.equal(d.ctx.storage, storage, "super(ctx, env) called");
+    const fresh = d.read(ID);
+    assert.equal(fresh.shadow_only, true); assert.equal(fresh.available, false);
+    const c = d.command({ type: "enable_feature", request_id: "e1", expected_epoch: 0 });
+    assert.equal(c.ok, true, JSON.stringify(c));
+    assert.deepEqual(d.command({ type: "enable_feature", request_id: "e1", expected_epoch: 0 }).receipt, c.receipt, "replay through the delegate");
+    assert.equal((await d.fetch(new Request("https://x/"))).status, 404);
+    assert.deepEqual(Object.getOwnPropertyNames(Bound.prototype).sort(), ["command", "constructor", "fetch", "read"], "RPC surface = read + command");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

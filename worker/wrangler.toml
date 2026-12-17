@@ -4,7 +4,8 @@
 # MCP_GH_PAT) are uploaded by the same job, never committed. GH_REPO (owner/repo) is passed at deploy time from the
 # repository the workflow runs in, so a copy of this repo works unchanged.
 name = "github-mcp"
-main = "src/index.js"
+# Entry = index.js (the Worker) + the TimedShadow Durable Object class (needs cloudflare:workers; see worker-entry.js).
+main = "src/worker-entry.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
@@ -52,9 +53,11 @@ class_name = "AuthGuard"
 tag = "v4"
 new_sqlite_classes = ["AuthGuard"]
 
-# Timed access step 3b-2 (src/timed-shadow-do.js): the SHADOW timed-access store, one named instance per deployment.
-# Bound and exported only - nothing calls it yet (classic profiles alone decide every call). A new class needs a new
-# migration tag; v1-v4 stay as they are.
+# Timed access step 3b-2 (src/timed-shadow-entry.js -> logic in src/timed-shadow-do.js): the SHADOW timed-access store,
+# one named instance per deployment. Bound and exported only - nothing calls it yet (classic profiles alone decide every
+# call). A new class needs a new migration tag; v1-v4 stay as they are.
+# ROLLBACK: once v5 is deployed it cannot be undone. Recovery = redeploy the classic code with the v5 migration, this
+# binding and the TimedShadow export (worker-entry.js) left intact - never delete them or rename the class.
 [[durable_objects.bindings]]
 name = "TIMED_SHADOW"
 class_name = "TimedShadow"

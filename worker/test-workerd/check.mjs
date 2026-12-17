@@ -1,0 +1,28 @@
+// CI check for the workerd probe: node worker/test-workerd/check.mjs http://127.0.0.1:8799
+// Asserts that read() and command() of the real TimedShadow work over RPC in workerd, that state persists in the
+// object's SQLite storage between requests (a replay in a second request returns the stored receipt), and that the
+// object has no HTTP surface (404) and no other RPC method.
+import assert from "node:assert/strict";
+
+const base = process.argv[2] || "http://127.0.0.1:8799";
+const run = async (name) => { const r = await fetch(`${base}/run?name=${name}`); assert.equal(r.status, 200); return r.json(); };
+
+const a = await run("probe-a");
+console.log(JSON.stringify(a));
+assert.equal(a.read.shadow_only, true, "read over RPC"); assert.equal(a.read.available, false, "fresh object: never a grant");
+assert.equal(a.enable.ok, true, "command over RPC"); assert.equal(a.enable.shadow_only, true);
+assert.deepEqual(a.replay.receipt, a.enable.receipt, "same request id -> same stored receipt");
+assert.equal(a.replay.events, 0, "a replay writes nothing");
+assert.equal(a.bad.ok, false, "stale epoch refused");
+assert.equal(a.readAfter.shadow_only, true);
+assert.equal(a.fetchStatus, 404, "no HTTP surface");
+assert.equal(a.noOtherRpc, "refused", "RPC surface = read + command");
+
+// a second request to the SAME object: the first command's receipt was persisted in the object's SQLite storage
+const b = await run("probe-a");
+assert.deepEqual(b.enable.receipt, a.enable.receipt, "receipt persisted across requests");
+assert.equal(b.enable.events, 0, "replay writes nothing");
+// a different object starts fresh
+const c = await run("probe-c");
+assert.equal(c.enable.ok, true);
+console.log("workerd TimedShadow RPC check: OK");

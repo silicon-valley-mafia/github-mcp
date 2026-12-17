@@ -2071,75 +2071,95 @@ async function bundleInputs(entry) {
   fs.rmSync(dir, { recursive: true, force: true });
   return inputs;
 }
-// Step 3b-2: TimedShadow is bound (wrangler.toml TIMED_SHADOW, migration v5) and index.js re-exports the class, so
-// timed-shadow-do.js - and the pure model it runs, timed-access.js - are now IN the shipped bundle. What stays true
-// is that nothing on the Worker's request path can reach them: the import graph of the bundle (esbuild metafile
-// `imports`, the authoritative edge list) must be exactly
-//   src/index.js --(class re-export)--> src/timed-shadow-do.js --> src/timed-access.js
-// with no other importer of either, timed-shadow-do.js importing nothing else, and timed-classic.js absent.
+// Step 3b-2 (+ fix): TimedShadow is bound (wrangler.toml TIMED_SHADOW, migration v5). The bound class extends
+// DurableObject from "cloudflare:workers", so it lives in timed-shadow-entry.js and is exported only by the wrangler
+// entry worker-entry.js (= index.js + that class). The shipped bundle therefore contains the shadow modules, but the
+// import graph (esbuild metafile `imports`) must be exactly
+//   src/worker-entry.js --(re-export)--> src/timed-shadow-entry.js --> src/timed-shadow-do.js --> src/timed-access.js
+// with no other importer of any of them (index.js reaches none), and timed-classic.js absent.
 const base = (p) => nodePath.basename(p);
-function wiringProblems(inputs) {
+const CHAIN = [["worker-entry.js", "timed-shadow-entry.js"], ["timed-shadow-entry.js", "timed-shadow-do.js"], ["timed-shadow-do.js", "timed-access.js"]];
+function wiringProblems(inputs, entry = "src/worker-entry.js") {
   const bad = [];
   const files = Object.keys(inputs);
   const find = (n) => files.filter((p) => base(p) === n);
-  const importers = (n) => files.filter((p) => (inputs[p].imports || []).some((e) => base(e.path) === n));
+  const edges = (p) => (inputs[p].imports || []).filter((e) => !e.external);
+  const importers = (n) => files.filter((p) => edges(p).some((e) => base(e.path) === n));
   if (find("timed-classic.js").length) bad.push("timed-classic.js is in the bundle");
-  for (const n of ["timed-shadow-do.js", "timed-access.js"]) if (find(n).length !== 1) bad.push(n + " present " + find(n).length + "x");
-  const doImp = importers("timed-shadow-do.js");
-  if (doImp.length !== 1 || doImp[0] !== "src/index.js") bad.push("timed-shadow-do.js imported by " + JSON.stringify(doImp));
+  for (const n of ["timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js"]) if (find(n).length !== 1) bad.push(n + " present " + find(n).length + "x");
+  for (const [from, to] of CHAIN) {
+    const imp = importers(to);
+    const want = from === "worker-entry.js" ? entry : find(from)[0];
+    if (imp.length !== 1 || imp[0] !== want) bad.push(to + " imported by " + JSON.stringify(imp));
+    const src = want && inputs[want] ? edges(want).filter((e) => base(e.path) === to) : [];
+    if (src.length !== 1 || src[0].kind !== "import-statement") bad.push(from + " -> " + to + " edges " + JSON.stringify(src));
+  }
+  // the shadow modules import nothing but the next link of the chain
+  for (const [from, to] of CHAIN.slice(1)) {
+    const f = find(from)[0];
+    const out = f ? edges(f).map((e) => base(e.path)) : [];
+    if (out.some((n) => n !== to)) bad.push(from + " imports " + JSON.stringify(out));
+  }
   const idx = inputs["src/index.js"];
-  const edges = idx ? idx.imports.filter((e) => base(e.path) === "timed-shadow-do.js") : [];
-  if (edges.length !== 1 || edges[0].kind !== "import-statement") bad.push("index.js -> timed-shadow-do.js edges " + JSON.stringify(edges));
-  const amImp = importers("timed-access.js");
-  if (amImp.length !== 1 || base(amImp[0]) !== "timed-shadow-do.js") bad.push("timed-access.js imported by " + JSON.stringify(amImp));
-  const doFile = find("timed-shadow-do.js")[0];
-  const doOut = doFile ? (inputs[doFile].imports || []).map((e) => base(e.path)) : [];
-  if (doOut.some((n) => n !== "timed-access.js")) bad.push("timed-shadow-do.js imports " + JSON.stringify(doOut));
+  if (!idx) bad.push("index.js missing from the bundle");
+  else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)))) bad.push("index.js imports a timed module");
   return bad;
 }
 
-test("3b-2 bound, not called: in the shipped bundle only index.js's class re-export reaches timed-shadow-do.js, and only it reaches timed-access.js", { timeout: 300000 }, async () => {
-  const inputs = await bundleInputs("src/index.js");
+test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules only via worker-entry -> timed-shadow-entry -> timed-shadow-do -> timed-access; index.js alone reaches none", { timeout: 300000 }, async () => {
+  const toml = fs.readFileSync(nodePath.join(WORKER_DIR, "wrangler.toml"), "utf8");
+  const main = /^main = "([^"]+)"$/m.exec(toml)[1];
+  assert.equal(main, "src/worker-entry.js");
+  const inputs = await bundleInputs(main); // exactly what wrangler ships
   const names = Object.keys(inputs).map(base);
   assert.ok(names.includes("index.js") && names.includes("profiles.js") && names.length > 10, "the bundle is the real Worker: " + names.length + " inputs");
   assert.deepEqual(wiringProblems(inputs), []);
-  // index.js's only mention of the shadow modules is the class re-export (so the one edge above is that line)
-  const index = fs.readFileSync(nodePath.join(WORKER_DIR, "src", "index.js"), "utf8").split("\n").filter((l) => /timed-|TimedShadow|TIMED_SHADOW/.test(l));
-  assert.deepEqual(index.map((l) => l.replace(/\s*\/\/.*$/, "")), ['export { TimedShadow } from "./timed-shadow-do.js";']);
-  // no other source names a timed module, and no source touches the binding (no call site yet)
+  // the Worker module itself (what the Node tests and admin-browser bundle) contains no timed module at all
+  const idxNames = Object.keys(await bundleInputs("src/index.js")).map(base);
+  assert.equal(idxNames.some((n) => /^timed-/.test(n)), false, idxNames.filter((n) => /^timed-/.test(n)).join(","));
+  // no source touches the binding (no call site yet); only the chain files name a timed module
   const srcDir = nodePath.join(WORKER_DIR, "src");
+  const codeOnly = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).join("\n");
   for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
-    const t = fs.readFileSync(nodePath.join(srcDir, f), "utf8");
+    const t = codeOnly(fs.readFileSync(nodePath.join(srcDir, f), "utf8"));
     assert.doesNotMatch(t, /TIMED_SHADOW/, f);
-    if (!/^timed-/.test(base(f)) && base(f) !== "index.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
+    if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
   }
   // negative controls: the same check SEES an extra route to the model or to the classic translation
   const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));
   try {
     const rel = (p) => nodePath.relative(WORKER_DIR, p).split(nodePath.sep).join("/");
-    fs.writeFileSync(nodePath.join(dir, "a.js"), 'export * from "../../src/index.js";\nconst m = await import("../../src/timed-access.js");\nexport { m };\n');
-    fs.writeFileSync(nodePath.join(dir, "b.js"), 'export * from "../../src/index.js";\nexport { translateExpiry } from "../../src/timed-classic.js";\n');
-    const a = wiringProblems(await bundleInputs(rel(nodePath.join(dir, "a.js"))));
-    const b = wiringProblems(await bundleInputs(rel(nodePath.join(dir, "b.js"))));
+    fs.writeFileSync(nodePath.join(dir, "a.js"), 'export * from "../../src/worker-entry.js";\nexport { default } from "../../src/worker-entry.js";\nconst m = await import("../../src/timed-access.js");\nexport { m };\n');
+    fs.writeFileSync(nodePath.join(dir, "b.js"), 'export * from "../../src/worker-entry.js";\nexport { translateExpiry } from "../../src/timed-classic.js";\n');
+    const a = wiringProblems(await bundleInputs(rel(nodePath.join(dir, "a.js"))), "src/worker-entry.js");
+    const b = wiringProblems(await bundleInputs(rel(nodePath.join(dir, "b.js"))), "src/worker-entry.js");
     assert.ok(a.some((x) => /timed-access\.js imported by/.test(x)), "control a: " + JSON.stringify(a));
     assert.ok(b.some((x) => /timed-classic\.js is in the bundle/.test(x)), "control b: " + JSON.stringify(b));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("3b-2 wiringProblems (pure): accepts only the one allowed chain", () => {
+  const st = (p) => ({ path: p, kind: "import-statement" });
   const ok = {
-    "src/index.js": { imports: [{ path: "src/profiles.js", kind: "import-statement" }, { path: "src/timed-shadow-do.js", kind: "import-statement" }] },
+    "src/worker-entry.js": { imports: [st("src/index.js"), st("src/timed-shadow-entry.js")] },
+    "src/index.js": { imports: [st("src/profiles.js")] },
     "src/profiles.js": { imports: [] },
-    "src/timed-shadow-do.js": { imports: [{ path: "src/timed-access.js", kind: "import-statement" }] },
+    "src/timed-shadow-entry.js": { imports: [{ path: "cloudflare:workers", kind: "import-statement", external: true }, st("src/timed-shadow-do.js")] },
+    "src/timed-shadow-do.js": { imports: [st("src/timed-access.js")] },
     "src/timed-access.js": { imports: [] },
   };
   assert.deepEqual(wiringProblems(ok), []);
   const clone = () => JSON.parse(JSON.stringify(ok));
-  const m1 = clone(); m1["src/profiles.js"].imports.push({ path: "src/timed-shadow-do.js", kind: "import-statement" });
-  const m2 = clone(); m2["src/profiles.js"].imports.push({ path: "src/timed-access.js", kind: "dynamic-import" });
-  const m3 = clone(); m3["src/timed-shadow-do.js"].imports.push({ path: "src/profiles.js", kind: "import-statement" });
-  const m4 = clone(); m4["src/timed-classic.js"] = { imports: [] };
-  const m5 = clone(); m5["src/index.js"].imports[1].kind = "dynamic-import";
-  const m6 = clone(); delete m6["src/timed-shadow-do.js"]; m6["src/index.js"].imports.pop();
-  for (const [n, m] of Object.entries({ m1, m2, m3, m4, m5, m6 })) assert.notDeepEqual(wiringProblems(m), [], n);
+  const m = {
+    profilesImportsDo: (x) => x["src/profiles.js"].imports.push(st("src/timed-shadow-do.js")),
+    dynamicModel: (x) => x["src/profiles.js"].imports.push({ path: "src/timed-access.js", kind: "dynamic-import" }),
+    doImportsMore: (x) => x["src/timed-shadow-do.js"].imports.push(st("src/profiles.js")),
+    entryImportsMore: (x) => x["src/timed-shadow-entry.js"].imports.push(st("src/admin.js")),
+    classic: (x) => { x["src/timed-classic.js"] = { imports: [] }; },
+    dynamicEntry: (x) => { x["src/worker-entry.js"].imports[1].kind = "dynamic-import"; },
+    indexImportsEntry: (x) => x["src/index.js"].imports.push(st("src/timed-shadow-entry.js")),
+    noDo: (x) => { delete x["src/timed-shadow-do.js"]; x["src/timed-shadow-entry.js"].imports.pop(); },
+    indexMissing: (x) => { delete x["src/index.js"]; x["src/worker-entry.js"].imports.shift(); },
+  };
+  for (const [n, f] of Object.entries(m)) { const x = clone(); f(x); assert.notDeepEqual(wiringProblems(x), [], n); }
 });

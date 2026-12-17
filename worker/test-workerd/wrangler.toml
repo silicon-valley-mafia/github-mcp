@@ -1,0 +1,13 @@
+# Test-only Worker for the CI workerd check (deploy.yml test job, `wrangler dev` local mode; no account, no secrets).
+# It binds the REAL TimedShadow class (src/timed-shadow-entry.js) and calls it through a stub over RPC. Never deployed.
+name = "timed-shadow-probe"
+main = "probe.js"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "TIMED_SHADOW"
+class_name = "TimedShadow"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TimedShadow"]
