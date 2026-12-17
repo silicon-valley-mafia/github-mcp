@@ -1590,3 +1590,107 @@ for (const [name, make] of BACKENDS) {
     }
   });
 }
+
+// ---------- 3d review items 3 + 7 ----------
+for (const [name, make] of BACKENDS) {
+  const setup7 = () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }]));
+    enable(d);
+    const g = startOn(d);
+    assert.equal(g.receipt.ok, true, JSON.stringify(g));
+    return { storage, clock, d, g };
+  };
+  // an identical retry: the recorded result, zero writes - asked 3 times
+  const retried = (d, storage, cmd, first, what) => {
+    const before = dump(storage);
+    for (let i = 0; i < 3; i++) {
+      const again = d.command(cmd);
+      assert.equal(again.mirror, "replay", what + ": " + JSON.stringify(again));
+      assert.equal(again.ok, first.ok, what);
+      assert.deepEqual(again.receipt, first.receipt, what + ": the recorded receipt");
+      assert.notEqual(again.receipt.code, "request_id_reused", what);
+      assert.deepEqual([again.events, again.compacted], [0, 0]);
+      assert.equal(dump(storage), before, what + ": zero writes");
+    }
+  };
+
+  test(`[${name}] 3d review item 7: identical retries of reset, Resume (and delete) replay the recorded result - never request_id_reused, nothing recomputed`, () => {
+    const { storage, clock, d } = setup7();
+    // reset: the first delivery moves the generation; the retry must not be judged against the new one
+    const reset = mirrorCmd(obs({ kind: "reset", id: ID, live: true }, ISOAT(clock.t - 1000)));
+    const r1 = d.command(reset);
+    assert.equal(r1.mirror, "applied", JSON.stringify(r1));
+    assert.deepEqual([r1.ok, r1.receipt.ok, r1.receipt.action], [true, true, "reset"]);
+    assert.equal(rowOf(storage, ID).generation, 2);
+    retried(d, storage, reset, r1, "reset");
+    assert.equal(rowOf(storage, ID).generation, 2, "not reset twice");
+    // Stop, then Resume: the first Resume moves the epoch; the retry must not be judged against the new one
+    clock.t += MIN;
+    const stopAt = ISOAT(clock.t - 1000);
+    const stop = mirrorCmd(obs({ kind: "stop", stop_at: stopAt }, ISOAT(clock.t)));
+    const s1 = d.command(stop);
+    assert.equal(s1.mirror, "applied", JSON.stringify(s1));
+    clock.t += MIN;
+    const resume = mirrorCmd(obs({ kind: "resume", stop_at: stopAt }, ISOAT(clock.t)));
+    const u1 = d.command(resume);
+    assert.equal(u1.mirror, "applied", JSON.stringify(u1));
+    assert.deepEqual([u1.ok, u1.receipt.ok, u1.receipt.action], [true, true, "resume"]);
+    const epoch = gateOf(storage).stop_epoch;
+    retried(d, storage, resume, u1, "resume");
+    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch], [false, epoch]);
+    assert.equal(syncOf(storage, STOP_MARK).state, "resumed", "no gap from a retry");
+    retried(d, storage, stop, s1, "stop (after its Resume): still its own recorded result");
+    assert.equal(gateOf(storage).stop_active, false, "a retried old Stop does not close the gate again");
+    // delete
+    clock.t += MIN;
+    const del = mirrorCmd(obs({ kind: "delete", id: ID }, ISOAT(clock.t)));
+    const d1 = d.command(del);
+    assert.equal(d1.mirror, "applied", JSON.stringify(d1));
+    assert.equal(rowOf(storage, ID).deleted, true);
+    retried(d, storage, del, d1, "delete");
+    // the row is deleted now: the retried RESET still answers with its ORIGINAL receipt (not a made-up success)
+    retried(d, storage, reset, r1, "reset of a row deleted since");
+    assert.equal(rowOf(storage, ID).deleted, true);
+    // an observation that never had a receipt is not a replay: a new reset of the deleted row changes nothing
+    clock.t += MIN;
+    const fresh = d.command(mirrorCmd(obs({ kind: "reset", id: ID, live: false }, ISOAT(clock.t))));
+    assert.equal(fresh.mirror, "no_row", JSON.stringify(fresh));
+    // a recorded REFUSAL is replayed as a refusal
+    const badResume = mirrorCmd(obs({ kind: "resume", stop_at: ISOAT(clock.t - 5000) }, ISOAT(clock.t)));
+    const b1 = d.command(badResume);
+    assert.equal(b1.mirror, "gap", JSON.stringify(b1));
+    // past the retry window (7 days): not executed, not replayed, no write
+    clock.t += 8 * DAY;
+    const before = dump(storage);
+    for (const cmd of [reset, resume, del]) {
+      const late = d.command(cmd);
+      assert.deepEqual([late.ok, late.receipt.code, late.mirror], [false, "request_expired", undefined], JSON.stringify(late));
+    }
+    assert.equal(dump(storage), before);
+  });
+
+  test(`[${name}] 3d review item 3 (real object): a listed grant whose classic row is an ended OAuth sign-in's is deleted in 1 run and not re-read in that run; live / unknown stays`, async () => {
+    const run = async (liveOAuth) => {
+      const { storage, clock, d } = setup7();
+      const { env, log } = reconEnv(d);
+      clock.t += 5 * MIN;
+      const data = { version: 1, connections: { [ID]: { tier: "read-only", label: "OAuth: app" } } };
+      const r = await reconcileTick(env, { data, known: new Set([ID, ID2]), oauth: new Set([ID]), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth });
+      return { storage, log, r };
+    };
+    const ended = await run(() => new Set());
+    assert.deepEqual([ended.r.deleted, ended.r.seeded, ended.r.seed_refused], [1, 1, 0], JSON.stringify(ended.r));
+    assert.equal(activeOn(ended.storage, ID).length, 0);
+    assert.equal(rowOf(ended.storage, ID).deleted, true);
+    assert.deepEqual(ended.log.filter((c) => c.type === "seed").flatMap((c) => c.rows.map((x) => x.id)), [ID2]);
+    const alive = await run(() => new Set([ID]));
+    assert.equal(alive.r.deleted, 0); assert.equal(activeOn(alive.storage, ID).length, 1);
+    for (const unknown of [() => null, () => { throw new Error("kv"); }, undefined]) {
+      const u = await run(unknown);
+      assert.equal(u.r.deleted, 0); assert.equal(activeOn(u.storage, ID).length, 1, "live-ness unknown: nothing ended");
+      assert.equal(u.log.filter((c) => c.type === "mirror").length, 0);
+    }
+  });
+}

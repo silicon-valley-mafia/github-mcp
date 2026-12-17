@@ -629,14 +629,25 @@ export class TimedShadowCore {
         const raw = L.raw;
         if (!loadState(raw).ok) throw new Corrupt("corrupt_state");
         if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
-        const replay = L.bodies.receipts.has(a.request_id);
+        // Review item 7: an identical retry returns the result RECORDED for this request id. The id is derived from the
+        // observation (kind, connection, instant - checked above), so the stored receipt belongs to this observation;
+        // the reducer is not asked again (its input would carry the generation / epoch the first delivery already
+        // moved, which read as request_id_reused). Also true for a row deleted since: its original receipt, never a
+        // made-up success. Past the retry window: request_expired, nothing executed. Zero writes in every case.
+        if (L.bodies.receipts.has(a.request_id)) {
+          const rec = raw.receipts[a.request_id];
+          const born = isObj(rec) ? Date.parse(rec.at) : NaN;
+          if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
+          else if (!isObj(rec.receipt) || rec.receipt.action !== o.kind) out = no("receipt_mismatch");
+          else out = { ok: rec.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
+          return;
+        }
         const at = new Date(now).toISOString();
         const marks = [];
         let action = null, outcome = "applied";
         const sm = this.#syncMark(STOP_MARK);
         if (o.kind === "stop" || o.kind === "resume") {
-          if (replay) action = o.kind === "stop" ? { type: "stop", request_id: a.request_id } : { type: "resume", request_id: a.request_id, expected_epoch: raw.stop_epoch };
-          else if (o.kind === "stop") {
+          if (o.kind === "stop") {
             if (sm && sm.stop_at === o.stop_at && sm.state !== "gap") outcome = "duplicate";
             else if (raw.stop_active) { outcome = "gap"; marks.push([STOP_MARK, { stop_at: o.stop_at, state: "gap", epoch: raw.stop_epoch, at }]); }
             else action = { type: "stop", request_id: a.request_id };
@@ -647,12 +658,12 @@ export class TimedShadowCore {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
           const m = this.#syncMark(id);
           if (m && cur && m.generation !== cur.generation) throw new Corrupt("sync_generation");
-          if (!replay && m && Date.parse(m.snapshot_at) > Date.parse(o.observed_at)) outcome = "stale";
+          if (m && Date.parse(m.snapshot_at) > Date.parse(o.observed_at)) outcome = "stale";
           else if (!cur || cur.deleted) {
-            if (o.kind === "delete" && !replay && !cur) { // unseen row: remember the deletion so an older seed cannot recreate it
+            if (o.kind === "delete" && !cur) { // unseen row: remember the deletion so an older seed cannot recreate it
               raw.rows[id] = { generation: 1, deleted: true };
               marks.push([id, { snapshot_at: o.observed_at, digest: fingerprint({ deleted: true }), state: "synced", generation: 1, at }]);
-            } else outcome = replay ? "applied" : "no_row";
+            } else outcome = "no_row";
           } else if (o.kind === "reset") {
             action = { type: "reset", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin",
               ...(o.live ? { directory: { source: "oauth_directory", connection_id: id, generation: cur.generation, live: true, name: null } } : {}) };
@@ -663,7 +674,6 @@ export class TimedShadowCore {
           r = applyTimed(raw, action, { now, limits: this.limits });
           if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         }
-        if (replay) { out = { ok: r.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: r.receipt, events: 0, compacted: 0 }; return; }
         if (action && r.receipt.ok === true) {
           if (o.kind === "stop" || o.kind === "resume") marks.push([STOP_MARK, { stop_at: o.stop_at, state: o.kind === "stop" ? "stopped" : "resumed", epoch: r.state.stop_epoch, at }]);
           else {
