@@ -54,7 +54,7 @@ export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
 export const DEFAULT_MARK = "default";
 export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
-const MIRROR_KINDS = ["stop", "resume", "reset", "delete"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
+const MIRROR_KINDS = ["stop", "resume", "reset", "delete", "gate"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
 const DIGEST = /^[0-9a-f]{32}$/; // fix 2: exactly what fingerprint() emits
 export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fenced", "stale_snapshot", "ambiguous", "unsynchronized"]);
@@ -113,12 +113,17 @@ export function mirrorShape(o, now) {
   if (!isObj(o) || !MIRROR_KINDS.includes(o.kind) || !ISO(o.observed_at) || Date.parse(o.observed_at) > now + 60000) return false;
   const keys = Object.keys(o).sort().join(",");
   if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at);
+  // review item 5: a verified snapshot of classic's gate (paused since stop_at, or open = stop_at null), sent by the reconcile
+  if (o.kind === "gate") return keys === "kind,observed_at,paused,stop_at" && typeof o.paused === "boolean" && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) : o.stop_at === null);
   if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN_ID.test(o.id) && typeof o.live === "boolean";
   return keys === "id,kind,observed_at" && CONN_ID.test(o.id);
 }
 export function mirrorRid(o) {
   const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
-  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}`;
+  // reset: the live flag is part of the id (owner decision 2026-12-17): the same reset with the OTHER flag is another
+  // request, and the object refuses it (request_id_reused) instead of replaying the first result
+  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : "";
+  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
 
 // 3b-2 fix: the plain logic class (importable by Node tests). The bound Durable Object is TimedShadow in
@@ -289,7 +294,10 @@ export class TimedShadowCore {
     const m = this.#parse(r[0].body);
     if (!isObj(m)) throw new Corrupt("bad_sync");
     if (id === STOP_MARK) {
-      if (Object.keys(m).length !== 4 || !ISO(m.stop_at) || !["stopped", "resumed", "gap"].includes(m.state) || !Number.isSafeInteger(m.epoch) || m.epoch < 0 || !ISO(m.at)) throw new Corrupt("bad_sync");
+      // review item 5: seen = the instant of the newest gate observation applied (a Stop's stop_at, a Resume's / a gate
+      // snapshot's observed_at); optional in marks written before it existed (then = stop_at)
+      if (Object.keys(m).some((k) => !["stop_at", "state", "epoch", "at", "seen"].includes(k)) || Object.keys(m).length !== (own(m, "seen") ? 5 : 4) || (own(m, "seen") && !ISO(m.seen))
+        || !ISO(m.stop_at) || !["stopped", "resumed", "gap"].includes(m.state) || !Number.isSafeInteger(m.epoch) || m.epoch < 0 || !ISO(m.at)) throw new Corrupt("bad_sync");
       return m;
     }
     if (id === DEFAULT_MARK) {
@@ -376,7 +384,10 @@ export class TimedShadowCore {
         // connection, which grant(s) are outstanding ("generation.seq", server-derived numbers only), so the reconcile
         // can split its window and tell a NEW grant of a returned connection from the one it already asked to end
         const bulk_rows = resolveLimits(this.limits).bulk_rows;
-        if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {} };
+        if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {}, gate: null };
+        // review item 5: the shadow gate, so the reconcile can compare it with classic's `paused`
+        const gm = this.#syncMark(STOP_MARK);
+        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null };
         const by = new Map();
         for (const gid of L.raw.active_ids) {
           const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
@@ -384,7 +395,7 @@ export class TimedShadowCore {
           by.get(c).push(p ? `${p.generation}.${p.seq}` : "?");
         }
         const ids = [...by.keys()].sort();
-        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join(",")])) };
+        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join(",")])), gate };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
     let out;
@@ -638,22 +649,50 @@ export class TimedShadowCore {
           const rec = raw.receipts[a.request_id];
           const born = isObj(rec) ? Date.parse(rec.at) : NaN;
           if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
-          else if (!isObj(rec.receipt) || rec.receipt.action !== o.kind) out = no("receipt_mismatch");
+          else if (!isObj(rec.receipt) || (o.kind === "gate" ? !["stop", "resume"].includes(rec.receipt.action) : rec.receipt.action !== o.kind)) out = no("receipt_mismatch");
           else out = { ok: rec.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
           return;
         }
+        // the same reset (connection, instant) already recorded with the OTHER live flag: a different request under the
+        // same observation - refused, never replayed and never applied a second time
+        if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
         const at = new Date(now).toISOString();
         const marks = [];
-        let action = null, outcome = "applied";
+        let action = null, outcome = "applied", pre = null;
         const sm = this.#syncMark(STOP_MARK);
-        if (o.kind === "stop" || o.kind === "resume") {
+        if (o.kind === "stop" || o.kind === "resume" || o.kind === "gate") {
+          // Review item 5: gate observations are ORDERED by the instant they describe, never by arrival:
+          //   Stop = its stop_at, Resume / gate snapshot = its observed_at. The newest one applied is kept (mark.seen).
+          //   Anything not newer than it is "stale" (ignored, zero writes) - e.g. an old Stop delivered after a newer
+          //   Stop / Resume pair does not close the gate again.
+          // A newer observation is applied to what the shadow gate IS now (no dependence on having seen every step):
+          //   Stop  while open    -> reducer stop (ends live grants)      Stop  while stopped -> adopted (mark only)
+          //   Resume while stopped (of the mirrored Stop or a later one)  -> reducer resume (never recreates a grant)
+          //   Resume while open   -> a Stop was missed: "gap" (unsynchronized) until a gate snapshot or a newer Stop
+          //   gate snapshot (reconcile, classic's own `paused`): paused -> stop / adopt; open -> resume; open after a
+          //   gap -> stop + resume in one transaction (grants from before the missed Stop end, none is revived)
+          const seenMs = sm ? Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at) : -Infinity;
+          const mark = (stop_at, state, seen) => marks.push([STOP_MARK, { stop_at, state, epoch: raw.stop_epoch, seen, at }]);
+          const stopAct = (rid) => ({ type: "stop", request_id: rid });
+          const resumeAct = (rid, epoch) => ({ type: "resume", request_id: rid, expected_epoch: epoch });
           if (o.kind === "stop") {
             if (sm && sm.stop_at === o.stop_at && sm.state !== "gap") outcome = "duplicate";
-            else if (raw.stop_active) { outcome = "gap"; marks.push([STOP_MARK, { stop_at: o.stop_at, state: "gap", epoch: raw.stop_epoch, at }]); }
-            else action = { type: "stop", request_id: a.request_id };
-          } else if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
-          else if (sm && sm.stop_at === o.stop_at && sm.state === "stopped" && raw.stop_active) action = { type: "resume", request_id: a.request_id, expected_epoch: raw.stop_epoch };
-          else { outcome = "gap"; marks.push([STOP_MARK, { stop_at: o.stop_at, state: "gap", epoch: raw.stop_epoch, at }]); }
+            else if (Date.parse(o.stop_at) <= seenMs) outcome = "stale";
+            else if (raw.stop_active) { outcome = "adopted"; mark(o.stop_at, "stopped", o.stop_at); }
+            else action = stopAct(a.request_id);
+          } else if (o.kind === "resume") {
+            if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
+            else if (Date.parse(o.observed_at) <= seenMs || (sm && Date.parse(o.stop_at) < Date.parse(sm.stop_at))) outcome = "stale";
+            else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
+            else { outcome = "gap"; mark(o.stop_at, "gap", o.observed_at); }
+          } else if (Date.parse(o.observed_at) <= seenMs) outcome = "stale";
+          else if (o.paused) {
+            if (!raw.stop_active) action = stopAct(a.request_id);
+            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) outcome = "in_sync";
+            else { outcome = "adopted"; mark(o.stop_at, "stopped", o.observed_at); }
+          } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
+          else if (sm && sm.state === "gap") { pre = stopAct(`${a.request_id}:stop`); action = "resume-after-pre"; }
+          else outcome = "in_sync";
         } else {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
           const m = this.#syncMark(id);
@@ -670,12 +709,23 @@ export class TimedShadowCore {
           } else action = { type: "delete", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin" };
         }
         let r = { state: raw, events: [], receipt: { ok: true } };
-        if (action) {
+        if (pre) { // gap recovery to an OPEN gate: first the Stop the shadow missed, then the Resume - one transaction
+          const r1 = applyTimed(raw, pre, { now, limits: this.limits });
+          if (r1.receipt && r1.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+          if (r1.receipt.ok !== true) { r = r1; outcome = "refused"; action = null; }
+          else {
+            const r2 = applyTimed(r1.state, { type: "resume", request_id: a.request_id, expected_epoch: r1.state.stop_epoch }, { now, limits: this.limits });
+            if (r2.receipt && r2.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+            r = { state: r2.state, events: [...r1.events, ...r2.events], receipt: r2.receipt };
+          }
+        } else if (action) {
           r = applyTimed(raw, action, { now, limits: this.limits });
           if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         }
         if (action && r.receipt.ok === true) {
-          if (o.kind === "stop" || o.kind === "resume") marks.push([STOP_MARK, { stop_at: o.stop_at, state: o.kind === "stop" ? "stopped" : "resumed", epoch: r.state.stop_epoch, at }]);
+          if (o.kind === "stop") marks.push([STOP_MARK, { stop_at: o.stop_at, state: "stopped", epoch: r.state.stop_epoch, seen: o.stop_at, at }]);
+          else if (o.kind === "resume") marks.push([STOP_MARK, { stop_at: o.stop_at, state: "resumed", epoch: r.state.stop_epoch, seen: o.observed_at, at }]);
+          else if (o.kind === "gate") marks.push([STOP_MARK, { stop_at: o.paused ? o.stop_at : sm ? sm.stop_at : o.observed_at, state: o.paused ? "stopped" : "resumed", epoch: r.state.stop_epoch, seen: o.observed_at, at }]);
           else {
             const row = r.state.rows[id];
             const digest = row.deleted ? fingerprint({ deleted: true }) : fingerprint({ stored: row.stored, raw: row.raw_base, tier: inheritsTier(row) ? r.state.default_tier : null });

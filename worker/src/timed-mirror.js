@@ -14,11 +14,13 @@
 //   { kind: "resume", stop_at }            data.paused.at of the Stop that was just lifted
 //   { kind: "reset",  id, live }           admin reset of one connection (live = a live OAuth sign-in kept it listed)
 //   { kind: "delete", id }                 the connection row was removed by classic
+//   { kind: "gate", paused, stop_at }      (reconcile only) classic's gate as read from the permissions: paused since
+//                                          stop_at, or open (stop_at null)
 // Each carries observed_at = the Worker's clock right after the classic commit (orders it against delayed seeds).
 
 export const MIRROR_MAX = 64; // observations per request (an emergency Stop is ONE observation, not one per row)
 const QUEUE = Symbol.for("timed.mirror.queue");
-const KINDS = new Set(["stop", "resume", "reset", "delete"]);
+const KINDS = new Set(["stop", "resume", "reset", "delete", "gate"]);
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
 const CONN = /^[a-f0-9]{16}$/;
 
@@ -44,6 +46,7 @@ export function validObservation(o, now = Date.now()) {
   if (!o || typeof o !== "object" || !KINDS.has(o.kind) || !ISO(o.observed_at)) return false;
   const keys = Object.keys(o).sort().join(",");
   if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) && Date.parse(o.observed_at) <= now + 60000;
+  if (o.kind === "gate") return keys === "kind,observed_at,paused,stop_at" && typeof o.paused === "boolean" && Date.parse(o.observed_at) <= now + 60000 && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) : o.stop_at === null);
   if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN.test(o.id) && typeof o.live === "boolean";
   return keys === "id,kind,observed_at" && CONN.test(o.id);
 }
@@ -62,7 +65,8 @@ export function noteLifecycle(env, obs) {
 // effect (the object also orders by observed_at / stop_at, never by arrival).
 export function mirrorRequestId(o) {
   const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
-  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}`;
+  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : "";
+  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
 
 // ---------- bounded background reconciliation (5-minute cron; only while the mirror is on) ----------
@@ -106,6 +110,21 @@ export async function reconcileTick(env, { data, known, oauth, defaultTier, batc
       if (typeof liveOAuth === "function") { try { signedIn = await liveOAuth(); } catch { signedIn = null; } }
       determined = signedIn instanceof Set;
       gone = determined ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
+    }
+    // Review item 5: classic's gate (data.paused, read with the permissions) against the shadow gate from the
+    // listing. Different, or the shadow marked a gap (a missed Stop / Resume) -> ONE gate snapshot observation; the
+    // object orders it against newer Stop / Resume observations and never revives an ended grant.
+    const g = listedOk && live.gate && typeof live.gate === "object" ? live.gate : null;
+    const p = data && typeof data === "object" ? data.paused : undefined;
+    const pausedAt = p && typeof p === "object" && ISO(p.at) && Date.parse(p.at) <= now ? p.at : null;
+    if (g && data && typeof data === "object" && (!p || pausedAt)) { // a `paused` that cannot be read = unknown: nothing sent
+      const want = pausedAt !== null;
+      if (g.state === "gap" || g.stop_active !== want || (want && g.stop_at !== pausedAt)) {
+        const o = { kind: "gate", paused: want, stop_at: pausedAt, observed_at: at };
+        let r = null;
+        try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { r = null; }
+        out.gate = r && typeof r.mirror === "string" ? r.mirror : "refused";
+      }
     }
     if (listedOk) { // a failed listing changes nothing (no deletes, the memory is left alone)
       let sent = {};
