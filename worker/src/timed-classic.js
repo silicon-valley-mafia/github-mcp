@@ -93,21 +93,33 @@ function classicRefusal(p) {
 // Result: { ok:true, edit } | { ok:false, classic_refused:true, field } (classic answers 400) | uncomparable.
 export function translateEdit(profile, { partial = false, current_tier } = {}) {
   if (!isObj(profile)) return { ok: false, classic_refused: true, field: "profile" };
-  const bad = classicRefusal(profile);
-  if (bad && bad !== "expires_at") return { ok: false, classic_refused: true, field: bad };
+  const refused = (field) => ({ ok: false, classic_refused: true, field });
+  // classic's order: tier first, then expires_at. The expiry's RAW type is checked BEFORE any coercion (Date.parse /
+  // String on an object can throw, or read an object as a date): a non-string, non-null value is uncomparable; a
+  // string classic cannot parse is classic's own 400.
+  if (profile.tier !== undefined && !TIERS.includes(profile.tier)) return refused("tier");
   const ex = translateExpiry(profile.expires_at, { present: own(profile, "expires_at") });
-  if (!ex.ok) return bad === "expires_at" && ex.reason === "bad_date" && typeof profile.expires_at === "string" ? { ok: false, classic_refused: true, field: "expires_at" } : ex;
+  if (!ex.ok) return ex.reason === "bad_date" ? refused("expires_at") : ex;
   const fields = {};
-  const supplied = (k) => own(profile, k) && profile[k] !== undefined;
-  for (const k of COPIED_FIELDS) {
-    if (!supplied(k)) continue;
-    if (k === "expires_at") { fields.expires_at = ex.value; continue; }
-    // the value classic will store for this field (classic's normalizer, one field at a time); never opaque members
-    fields[k] = structuredClone(normalizeProfile({ [k]: profile[k] }, DEFAULT_TIER)[k]);
+  try {
+    const bad = classicRefusal(profile); // the remaining checks, with classic's own validators, in classic's order
+    if (bad) return refused(bad);
+    const supplied = (k) => own(profile, k) && profile[k] !== undefined;
+    for (const k of COPIED_FIELDS) {
+      if (!supplied(k)) continue;
+      if (k === "expires_at") { fields.expires_at = ex.value; continue; }
+      // the value classic will store for this field (classic's normalizer, one field at a time); never opaque members
+      fields[k] = structuredClone(normalizeProfile({ [k]: profile[k] }, DEFAULT_TIER)[k]);
+    }
+    if (!partial && !supplied("tier")) {
+      if (!TIERS.includes(current_tier)) return { ok: false, code: "current_tier_required" };
+      fields.tier = current_tier;
+    }
+  } catch {
+    return uncomparable("profile", "throws"); // a value classic's own parsers cannot even read: never a decision
   }
-  if (!partial && !supplied("tier")) {
-    if (!TIERS.includes(current_tier)) return { ok: false, code: "current_tier_required" };
-    fields.tier = current_tier;
-  }
-  return { ok: true, edit: partial ? { kind: "owned", fields } : { kind: "owned", fields, form: true } };
+  // A committed classic whole-form save STORES the row (admin.js: data.connections[id] = normalizeProfile(p, tier)),
+  // tier included, even when the values equal the inherited ones: create_override keeps that stored bit, so a later
+  // default-tier change does not move this row (classic keeps the stored tier). A partial edit never creates one.
+  return { ok: true, edit: partial ? { kind: "owned", fields } : { kind: "owned", fields, form: true, create_override: true } };
 }

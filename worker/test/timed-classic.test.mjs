@@ -47,10 +47,18 @@ function modelBaseline(row, default_tier, id = ID) {
 }
 // classic vs model: same permission view (label is not copied; expiry compared as an instant), same verdicts and
 // tool lists at several instants around the expiry
-function assertParity(classicProfile, modelProfile, label) {
-  assert.deepEqual(sansLabel(modelProfile), sansLabel(classicProfile), label + ": permission view");
+// modelAt: a model state (re-admitted at EVERY instant) or a fixed profile
+function assertParity(classicProfile, modelAt, label) {
+  const at = (now) => {
+    if (!modelAt || !modelAt.rows) return modelAt;
+    const a = admit(modelAt, ID, now);
+    assert.equal(a.available, true, label); assert.equal(a.elevated, false, label);
+    return a.profile;
+  };
+  assert.deepEqual(sansLabel(at(T0)), sansLabel(classicProfile), label + ": permission view");
   const times = [T0, EXP_MS - 1, EXP_MS, EXP_MS + 1];
   for (const now of times) {
+    const modelProfile = at(now);
     for (const [tool, args] of CALLS) {
       assert.deepEqual(verdict(checkCall(modelProfile, tool, args, now)), verdict(checkCall(classicProfile, tool, args, now)), `${label}: ${tool} ${JSON.stringify(args)} @${now}`);
     }
@@ -105,8 +113,8 @@ test("3a parity: for every policy-pins row scenario the classic decision equals 
     const t = translateRow(data.connections[ID], ID, { default_tier: def });
     assert.equal(t.ok, true, label + " " + JSON.stringify(t));
     assert.equal(t.row.stored, classicRow !== undefined, label + ": stored vs inherited preserved");
-    const { profile } = modelBaseline(t.row, def);
-    assertParity(classicProfile, profile, label);
+    const { st } = modelBaseline(t.row, def);
+    assertParity(classicProfile, st, label);
   }
 });
 
@@ -175,7 +183,7 @@ function modelAfterEdit(classicRow, def, edit) {
   const st = emptyState({ default_tier: def }); st.rows[ID] = t.row;
   const r = applyTimed(st, editAction(edit), { now: T0 });
   assert.equal(r.receipt.ok, true, JSON.stringify(r.receipt));
-  return r.state.rows[ID].profile;
+  return r.state;
 }
 const SAVES = [
   ["restricted form save over a full row", normalizeProfile({ tier: "full" }), RESTRICTED],
@@ -214,8 +222,9 @@ test("3a partial edits: an omitted field stays omitted (never cleared); supplied
   assert.equal(own(translateEdit({ repos: ["x/y"], tier: undefined }, { partial: true }).edit.fields, "tier"), false);
   // the model applies it on top of the current row: every other field (expiry included) is kept
   const row = normalizeProfile(RESTRICTED);
-  const after = modelAfterEdit(row, "read-only", translateEdit({ repos: ["team/new"] }, { partial: true }).edit);
-  assertParity(normalizeProfile({ ...row, repos: ["team/new"] }), after, "partial repos");
+  const afterSt = modelAfterEdit(row, "read-only", translateEdit({ repos: ["team/new"] }, { partial: true }).edit);
+  const after = afterSt.rows[ID].profile;
+  assertParity(normalizeProfile({ ...row, repos: ["team/new"] }), afterSt, "partial repos");
   assert.equal(Date.parse(after.expires_at), EXP_MS);
   // a whole-form save without a tier needs the server's current tier (never guessed)
   assert.equal(translateEdit({ repos: [] }).code, "current_tier_required");
@@ -237,6 +246,61 @@ test("3a edits: classic 400s stay refusals (same field, real classic validators)
   for (const v of [false, 0, 5, true, { toString: () => EXP }, [EXP]]) {
     const r = translateEdit({ tier: "full", expires_at: v }, { current_tier: "full" });
     assert.equal(r.ok, false, String(v)); assert.equal(r.uncomparable, true); assert.equal(r.field, "expires_at");
+  }
+});
+
+// ---------- step 3a fix (gaOA01 review of 075e84df) ----------
+test("3a fix 1: a whole-form save on an inherited row STORES the row (tier pinned like classic); a later default change does not move it", () => {
+  for (const [saved, def0, def1] of [[{ tier: "read-only" }, "read-only", "full"], [{ repos: ["team/docs"] }, "read-only", "full"], [{ tier: "full" }, "full", "read-only"], [{}, "read-write", "read-only"]]) {
+    const label = JSON.stringify(saved) + ` ${def0}->${def1}`;
+    // classic: the real save path stores normalizeProfile(p, current effective tier) - tier included
+    const data = { connections: {} };
+    const cur = profileFor(data, ID, { DEFAULT_TIER: def0 });
+    data.connections[ID] = normalizeProfile(saved, cur.tier);
+    assert.equal(data.connections[ID].tier, cur.tier, "classic stores the tier");
+    const classicLater = profileFor(data, ID, { DEFAULT_TIER: def1 });
+    assert.equal(classicLater.tier, saved.tier || def0, label + ": classic keeps the stored tier");
+    // model
+    const tr = translateEdit(saved, { current_tier: cur.tier });
+    assert.equal(tr.edit.create_override, true);
+    const st = modelAfterEdit(undefined, def0, tr.edit);
+    assert.equal(st.rows[ID].stored, true, label + ": stored bit");
+    assert.equal(st.rows[ID].raw_base.tier, cur.tier, label + ": tier pinned in the raw row");
+    st.default_tier = def1; // the default changes later, without an edit
+    assert.equal(loadState(st).ok, true);
+    assert.equal(admit(st, ID, T0).profile.tier, classicLater.tier, label + ": later decision");
+    assertParity(classicLater, st, label + " after the default change");
+  }
+  // a partial edit that changes nothing never creates an override: the row keeps inheriting
+  const tp = translateEdit({ label: "x", tier: undefined }, { partial: true });
+  assert.equal(own(tp.edit, "create_override"), false);
+  const sp = modelAfterEdit(undefined, "read-only", tp.edit);
+  assert.equal(sp.rows[ID].stored, false);
+  sp.default_tier = "full";
+  assert.equal(admit(sp, ID, T0).profile.tier, "full");
+  assert.equal(profileFor({ connections: {} }, ID, { DEFAULT_TIER: "full" }).tier, "full");
+});
+
+test("3a fix 2: no raw expiry type ever throws - every non-string, non-null value is uncomparable on BOTH edit paths; classic order kept", () => {
+  const BAD = [{ toString: "2027-01-01" }, { toString: () => EXP }, { valueOf: "x" }, Object.create(null), {}, [], [EXP], false, 0, 5, -1, true, NaN, Infinity, 10n, Symbol("x"), () => EXP];
+  for (const v of BAD) {
+    for (const partial of [false, true]) {
+      let r;
+      assert.doesNotThrow(() => { r = translateEdit({ tier: "full", expires_at: v }, { partial, current_tier: "full" }); }, String(typeof v));
+      assert.deepEqual(r, { ok: false, uncomparable: true, field: "expires_at", reason: "bad_type" }, `${typeof v} partial=${partial}`);
+    }
+    assert.doesNotThrow(() => translateExpiry(v));
+    assert.doesNotThrow(() => translateRow({ tier: "full", expires_at: v }, ID));
+    assert.equal(translateRow({ tier: "full", expires_at: v }, ID).uncomparable, true);
+  }
+  // classic's order for genuine validation errors: an invalid tier is reported before the expiry
+  assert.deepEqual(translateEdit({ tier: "admin", expires_at: { toString: "x" } }, { current_tier: "full" }), { ok: false, classic_refused: true, field: "tier" });
+  assert.deepEqual(translateEdit({ tier: "full", expires_at: "garbage", oauth_idle_days: "soon" }, { current_tier: "full" }), { ok: false, classic_refused: true, field: "expires_at" });
+  // another field classic's own parsers cannot even read -> uncomparable, never a throw
+  for (const partial of [false, true]) {
+    let r;
+    assert.doesNotThrow(() => { r = translateEdit({ tier: "full", oauth_idle_days: { toString: "x" } }, { partial, current_tier: "full" }); });
+    assert.equal(r.ok, false);
   }
 });
 
