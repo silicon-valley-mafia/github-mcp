@@ -1,5 +1,6 @@
 // "Click every button" check for the admin pages.
-// Piece 1b: login + CONTROL INVENTORY of every admin page. Piece 2a: CLICK + RECORD on /admin (the other pages: piece 2b).
+// Piece 1b: login + CONTROL INVENTORY of every admin page. Piece 2a/2b: CLICK + RECORD on every admin page
+// (/admin, /admin/commands, /admin/usage, then /admin/all - the biggest, it shows every section - last).
 //   PW_DIR=<folder with node_modules/playwright> OUT_DIR=<folder> node worker/test-browser/admin-click-all.mjs
 // Starts the in-memory admin server (click-all-server.mjs: stubbed GitHub + runner, made-up CANARY secrets), opens
 // Chromium, logs in the way admin-page.mjs does, visits every admin page and lists every control on it:
@@ -8,7 +9,7 @@
 // <OUT_DIR>/admin-click-all-inventory.json (default OUT_DIR: SHOT_DIR, else the system temp folder) and counted on stdout.
 // Console errors, page errors, CSP violations, failed requests and HTTP 5xx seen during the visits are collected and printed.
 // Input VALUES are never recorded (only their length), so the inventory holds no secret; it is searched for the canaries anyway.
-// Clicking (piece 2a, /admin only): every visible, enabled control is used once from a freshly loaded page - buttons, links
+// Clicking: every visible, enabled control is used once from a freshly loaded page - buttons, links
 // and summaries are clicked (empty inputs next to a button get one valid-looking value first), inputs are filled, selects
 // changed. Controls that only show after a click are used too (the click that shows them is replayed first, 2 levels deep).
 // Dialogs are read and accepted; a control that asked is used once more with Cancel. Per click the run records console
@@ -16,7 +17,10 @@
 // "undefined" / "NaN" / "[object Object]" in new visible text, navigation away, canaries on the page, server crashes.
 // If a click changed what the server stores, the in-memory server is started fresh before the next click. Controls that end
 // the session (log out, admin off) come last. Everything lands in the JSON: clicks[] and findings[] (severity, control key,
-// repro). CLICK_ALL_BUDGET_S (default 240) caps the clicking time; CLICK_ALL_NO_CLICK=1 skips it.
+// repro). CLICK_ALL_BUDGET_S (default 300) caps the clicking time of ONE run over ALL pages (CI runs the script twice in a
+// 15-minute job: 2 x (300 s + up to 45 s overrun) + setup fits). When time runs short, controls not yet used on an earlier page go first and
+// the rest is listed as "not reached". After Cancel on a dialog nothing may be sent and nothing stored may change.
+// CLICK_ALL_NO_CLICK=1 skips the clicking.
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -61,7 +65,7 @@ page.on("console", (msg) => {
   if (/Content Security Policy|Content-Security-Policy/i.test(t)) return problem("csp", t);
   if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t))) problem("console", t);
 });
-page.on("request", (r) => inflight.add(r));
+page.on("request", (r) => { inflight.add(r); if (cur && cur.sent && r.method() !== "GET" && r.method() !== "HEAD") { let u = r.url(); try { u = new URL(u).pathname; } catch {} cur.sent.push(`${r.method()} ${u}`.slice(0, 200)); } });
 page.on("requestfinished", (r) => inflight.delete(r));
 page.on("requestfailed", (r) => { inflight.delete(r); const f = r.failure(); if (!f || !/ERR_ABORTED/.test(f.errorText)) problem("requestfailed", `${r.method()} ${r.url()} ${f ? f.errorText : ""}`); });
 page.on("response", (r) => {
@@ -163,7 +167,12 @@ const redact = (s) => { let t = String(s ?? ""); for (const v of Object.values(C
 const canariesIn = (s) => Object.entries(CANARY).filter(([, v]) => String(s).includes(v)).map(([k]) => k);
 const BAD_TEXT = /\bundefined\b|\bNaN\b|\[object Object\]/;
 const ENDS_SESSION = /log\s*out|sign\s*out|turn\b.*\boff\b|switch\b.*\boff\b|disable (the )?admin|admin (page )?off/i;
-const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || 240);
+const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || 300); // one run, all pages
+const CLICK_PAGES = ["/admin", "/admin/commands", "/admin/usage", "/admin/all"];
+let deadline = 0;
+const usedKeys = new Set(); // control keys already used on an earlier page
+const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
+const noClock = (l) => l.replace(/\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?Z?/g, "<time>").replace(/\b\d{1,2}:\d\d(:\d\d)?\b/g, "<time>"); // a status line that only shows a new time is not a message
 const MAX_DEPTH = 2; // a control may need up to 2 earlier clicks to show
 const clicks = [], findings = [], restarts = [], notReached = [];
 const live = () => page.evaluate(collect, SELECTOR);
@@ -257,7 +266,7 @@ const act = async (key) => {
 
 async function useOnce(path, item, mode, known, queue) {
   const rec = { n: clicks.length + 1, page: path, key: item.key, pass: mode, path: item.path, kind: "", section: "", text: "", action: "", filled: [], ms: 0,
-    events: [], http: [], dialogs: [], message_shown: false, new_text: [], bad_text: [], canary_visible: [], navigated: "", popup: "", busy_ms: 0,
+    events: [], http: [], dialogs: [], sent: [], message_shown: false, new_text: [], bad_text: [], canary_visible: [], navigated: "", popup: "", busy_ms: 0,
     state_changed: false, session_ended: false, crashes: 0, revealed: 0, skipped: false, error: "" };
   clicks.push(rec);
   if (!(await openLogged(path))) { rec.error = "could not open the page logged in"; return rec; }
@@ -288,8 +297,8 @@ async function useOnce(path, item, mode, known, queue) {
   rec.ms = Date.now() - t0;
   const after = await visibleText();
   cur = null;
-  const had = new Set(before.split("\n").map((l) => l.trim()).filter(Boolean));
-  const fresh = [...new Set(after.split("\n").map((l) => l.trim()).filter((l) => l && !had.has(l)))];
+  const had = new Set(before.split("\n").map((l) => noClock(l.trim())).filter(Boolean));
+  const fresh = [...new Set(after.split("\n").map((l) => l.trim()).filter((l) => l && !had.has(noClock(l))))];
   rec.message_shown = fresh.length > 0;
   rec.new_text = fresh.slice(0, 6).map((l) => redact(l).slice(0, 160));
   rec.bad_text = fresh.filter((l) => BAD_TEXT.test(l)).slice(0, 5).map((l) => redact(l).slice(0, 160));
@@ -307,26 +316,30 @@ async function useOnce(path, item, mode, known, queue) {
 }
 
 async function clickPass(path) {
-  const t0 = Date.now();
+  const t0 = Date.now(), n0 = clicks.length, r0 = restarts.length;
+  if (!deadline) deadline = t0 + BUDGET_MS;
+  const ends = (c) => ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`);
+  if (Date.now() > deadline) { notReached.push({ page: path, key: "(whole page - no time left)" }); console.log(`click pass on ${path}: no time left`); return; }
   if (!(await openLogged(path))) throw new Error("click pass: could not open " + path);
   const known = new Set(), queue = [];
-  for (const c of await live()) if (usable(c)) { known.add(c.key); queue.push({ key: c.key, path: [], last: ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`) }); }
-  console.log(`\nclick pass on ${path}: ${queue.length} visible, enabled controls to start with`);
+  for (const c of await live()) if (usable(c)) { known.add(c.key); queue.push({ key: c.key, path: [], last: ends(c) }); }
+  console.log(`\nclick pass on ${path}: ${queue.length} visible, enabled controls to start with (${queue.filter((q) => usedKeys.has(q.key)).length} already used on an earlier page)`);
   const asked = [];
-  for (;;) {
-    let i = queue.findIndex((q) => !q.last); if (i < 0) i = 0; // session-ending controls last
-    if (!queue.length) break;
-    if (Date.now() - t0 > BUDGET_MS) { for (const q of queue) notReached.push(q.key); break; }
+  while (queue.length) {
+    // order: controls not used on an earlier page, then the others, session-ending controls last
+    let i = queue.findIndex((q) => !q.last && !usedKeys.has(q.key)); if (i < 0) i = queue.findIndex((q) => !q.last); if (i < 0) i = 0;
+    if (Date.now() > deadline) { for (const q of queue) notReached.push({ page: path, key: q.key }); break; }
     const item = queue.splice(i, 1)[0];
     const rec = await useOnce(path, item, "accept", known, item.last ? null : queue);
     if (rec.dialogs.length) asked.push(item);
   }
   for (const item of asked) { // the controls that asked: once more with Cancel
-    if (Date.now() - t0 > BUDGET_MS) { notReached.push(item.key + " (Cancel pass)"); continue; }
+    if (Date.now() > deadline + 30000) { notReached.push({ page: path, key: item.key + " (Cancel pass)" }); continue; } // the Cancel pass may run 30 s over
     await useOnce(path, item, "dismiss", known, null);
   }
+  for (const c of clicks.slice(n0)) usedKeys.add(c.key);
   cur = null; where = "(after the click pass)";
-  console.log(`click pass on ${path}: ${clicks.length} clicks in ${Math.round((Date.now() - t0) / 1000)} s, ${restarts.length} server restarts, ${notReached.length} not reached`);
+  console.log(`click pass on ${path}: ${clicks.length - n0} clicks in ${Math.round((Date.now() - t0) / 1000)} s, ${restarts.length - r0} server restarts, ${notReached.filter((q) => q.page === path).length} not reached`);
 }
 
 function buildFindings() {
@@ -343,7 +356,9 @@ function buildFindings() {
       else if (e.kind === "console") { const m = /status of (\d{3})/.exec(e.text); if (!(m && rec.http.some((h) => String(h.status) === m[1]))) add("medium", "console error", rec, e.text); }
       else add("medium", e.kind, rec, e.text);
     }
-    for (const h of rec.http) add(h.status >= 500 ? "high" : rec.message_shown ? "low" : "medium", h.status >= 500 ? "server error (5xx)" : rec.message_shown ? "4xx answer, page showed a message" : "4xx answer, page showed NO message", rec, `${h.status} ${h.method} ${h.url}; ${said}`);
+    for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
+      else add(h.status >= 500 ? "high" : rec.message_shown ? "low" : "medium", h.status >= 500 ? "server error (5xx)" : rec.message_shown ? "4xx answer, page showed a message" : "4xx answer, page showed NO message", rec, `${h.status} ${h.method} ${h.url}; ${said}`);
+    if (rec.pass === "dismiss" && rec.dialogs.length && (rec.sent.length || rec.state_changed)) add("high", "Cancel on the dialog still sent a request or changed what is stored", rec, `${rec.sent.join(", ") || "no request seen"}; stored state changed: ${rec.state_changed}`);
     if (rec.crashes) add("high", "the Worker threw", rec, `${rec.crashes} exception(s) in worker.fetch`);
     if (inRaw.length) add("high", "secret (canary) in the console, a dialog or a request URL", rec, inRaw.join(", "));
     if (rec.canary_visible.length) add("high", "secret (canary) became visible on the page", rec, rec.canary_visible.join(", "));
@@ -356,11 +371,15 @@ function buildFindings() {
     if (rec.skipped) add("info", "not used", rec, rec.action);
     for (const d of rec.dialogs) add("info", `${d.type} dialog (${rec.pass === "accept" ? "accepted" : "cancelled"})`, rec, d.message);
   }
-  if (notReached.length) findings.push({ severity: "info", what: "not reached within the time budget", page: "/admin", control: `${notReached.length} controls`, pass: "", click: 0, detail: notReached.slice(0, 30).join(" | ").slice(0, 400), repro: "raise CLICK_ALL_BUDGET_S" });
+  for (const p of CLICK_PAGES) { const left = notReached.filter((q) => q.page === p); if (left.length) findings.push({ severity: "info", what: "not reached within the time budget", page: p, control: `${left.length} controls`, pass: "", click: 0,
+    detail: `${left.filter((q) => usedKeys.has(q.key)).length} of them were used on another page; ` + left.slice(0, 30).map((q) => q.key).join(" | ").slice(0, 330), repro: "raise CLICK_ALL_BUDGET_S" }); }
   const order = { high: 0, medium: 1, low: 2, info: 3 };
   findings.sort((a, b) => order[a.severity] - order[b.severity] || a.click - b.click);
   const n = (s) => findings.filter((f) => f.severity === s).length;
-  return { clicks: clicks.length, controls_used: new Set(clicks.map((c) => c.key)).size, with_dialog: clicks.filter((c) => c.pass === "accept" && c.dialogs.length).length,
+  const by_page = Object.fromEntries(CLICK_PAGES.map((p) => { const cs = clicks.filter((c) => c.page === p), fs = findings.filter((f) => f.page === p), k = (s) => fs.filter((f) => f.severity === s).length;
+    return [p, { clicks: cs.length, controls_used: new Set(cs.map((c) => c.key)).size, with_dialog: cs.filter((c) => c.pass === "accept" && c.dialogs.length).length, state_changing: cs.filter((c) => c.state_changed).length,
+      not_reached: notReached.filter((q) => q.page === p).length, findings: fs.length, high: k("high"), medium: k("medium"), low: k("low"), info: k("info") }]; }));
+  return { by_page, clicks: clicks.length, controls_used: new Set(clicks.map((c) => c.key)).size, with_dialog: clicks.filter((c) => c.pass === "accept" && c.dialogs.length).length,
     state_changing: clicks.filter((c) => c.state_changed).length, server_restarts: restarts.length, not_reached: notReached.length,
     findings: findings.length, high: n("high"), medium: n("medium"), low: n("low"), info: n("info") };
 }
@@ -388,7 +407,7 @@ try {
     const list = open ? await inventoryOf(p) : [];
     step(`${p} opens with the same login and has controls`, !!r && r.status() === 200 && open && list.length > 0, `HTTP ${r ? r.status() : "?"}, ${list.length} controls`);
   }
-  if (!process.env.CLICK_ALL_NO_CLICK) await clickPass("/admin");
+  if (!process.env.CLICK_ALL_NO_CLICK) for (const p of CLICK_PAGES) await clickPass(p);
 } catch (e) {
   cur = null;
   step("visits finished", false, String(e.message).split("\n")[0]);
@@ -408,7 +427,7 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "2a", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "2b", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
   click_totals: clickTotals, findings, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);
@@ -421,14 +440,16 @@ const kinds = {}; for (const p of problems) kinds[p.kind] = (kinds[p.kind] || 0)
 console.log(`\nPROBLEMS during the visits: ${problems.length}` + (problems.length ? " (" + Object.entries(kinds).map(([k, v]) => `${k}=${v}`).join(" ") + ")" : ""));
 for (const p of problems) console.log(`  [${p.kind}] ${p.page}: ${p.text}`);
 console.log(`server crashes: ${crashes.length}`); for (const c of crashes) console.log("  " + redact(c));
-console.log("\nCLICK PASS (/admin): " + Object.entries(clickTotals).map(([k, v]) => `${k}=${v}`).join(" "));
-for (const f of findings.filter((f) => f.severity !== "info")) console.log(`  [${f.severity}] ${f.what} | ${f.control} | ${f.detail}`);
-for (const f of findings.filter((f) => f.severity === "info")) console.log(`  [info] ${f.what} | ${f.control} | ${f.detail.slice(0, 160)}`);
+const { by_page: byPage, ...allPages } = clickTotals;
+console.log("\nCLICK PASS (all pages): " + Object.entries(allPages).map(([k, v]) => `${k}=${v}`).join(" "));
+for (const [p, t] of Object.entries(byPage)) console.log(`  ${p}: ` + Object.entries(t).map(([k, v]) => `${k}=${v}`).join(" "));
+console.log("FINDINGS (severity | page | what | control | detail | repro):");
+for (const f of findings) console.log(oneLine(`  [${f.severity}] ${f.page} | ${f.what} | ${f.control} | ${f.severity === "info" ? f.detail.slice(0, 200) : f.detail}` + (f.severity === "info" ? "" : ` | ${f.repro}`)));
 console.log(`requests that left localhost: ${offsite.length}`); for (const u of offsite.slice(0, 20)) console.log("  " + u);
 step("inventory is not empty", logged.length > 0, `${logged.length} controls`);
 step("inventory file holds no canary secret", leaked.length === 0, leaked.join(", "));
 step("the browser only talked to the local server", offsite.length === 0, offsite.slice(0, 3).join(" "));
-if (!process.env.CLICK_ALL_NO_CLICK) step("click pass ran on /admin", clicks.length > 0, `${clicks.length} clicks, ${findings.length} findings`);
+if (!process.env.CLICK_ALL_NO_CLICK) step("click pass ran", clicks.length > 0, CLICK_PAGES.map((p) => `${p}: ${byPage[p].clicks} clicks`).join(", ") + `; ${findings.length} findings`);
 if (process.env.CLICK_ALL_STRICT) step("no high / medium click finding", !findings.some((f) => f.severity === "high" || f.severity === "medium"), `${clickTotals.high} high, ${clickTotals.medium} medium`);
 if (process.env.CLICK_ALL_STRICT) step("no console / page / CSP / request problems, no server crash", problems.length === 0 && crashes.length === 0, `${problems.length} problems, ${crashes.length} crashes`);
 
