@@ -11,6 +11,8 @@
 //                                                    default tier, seq, active ids
 //   receipts(id, at_ms, tombstone, body)             one idempotency receipt per request id (looked up by key);
 //                                                    indexed by (tombstone, at_ms) for bounded compaction
+//   releases(id)                                     fix 5: grants that stopped being active and may still have
+//                                                    receipts flagged protected; released in bounded batches later
 //   events(id, body)                                 append-only; never read except "is there any record" when the
 //                                                    gate is missing - the PRIMARY KEY makes an event id unique
 // Reads and commands load only the SCOPE they need: the gate, the target row, the active grants (all of them for a
@@ -22,6 +24,7 @@ import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision,
 
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
 export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
+export const RELEASE_BATCH = 20; // protected receipts of ended grants released per command (fix 5)
 const GATE = "gate";
 // fix 4 b: ONE canonical grant-id parser (decimal, no zero padding, no sign; generation >= 1, sequence >= 1), used by
 // read, every command and reconciliation (gate list, grant rows, receipt links)
@@ -51,7 +54,14 @@ export const SQL = Object.freeze({
   indexActive: "CREATE INDEX IF NOT EXISTS grants_active ON grants (state, due_ms)",
   indexConn: "CREATE INDEX IF NOT EXISTS grants_conn ON grants (connection_id, state)",
   indexReceipts: "CREATE INDEX IF NOT EXISTS receipts_age ON receipts (protected, tombstone, at_ms)",
-  indexReceiptGrant: "CREATE INDEX IF NOT EXISTS receipts_grant ON receipts (grant_id)",
+  indexReceiptGrant: "CREATE INDEX IF NOT EXISTS receipts_grant ON receipts (grant_id, protected)",
+  // fix 5: release queue - a grant that leaves "active" is queued with O(1) rows in its own transaction; its
+  // receipts' protected flags are cleared later, at most RELEASE_BATCH per command
+  createReleases: "CREATE TABLE IF NOT EXISTS releases (id TEXT PRIMARY KEY)",
+  nextRelease: "SELECT id FROM releases ORDER BY id LIMIT 1",
+  enqueueRelease: "INSERT INTO releases (id) VALUES (?) ON CONFLICT(id) DO NOTHING",
+  deleteRelease: "DELETE FROM releases WHERE id = ?",
+  protectedOf: "SELECT id, at_ms, grant_id, body FROM receipts WHERE grant_id = ? AND protected = 1 LIMIT ?",
   gate: "SELECT id, body FROM epochs",
   byId: (t) => `SELECT id, body FROM ${t} WHERE id = ?`,
   anyRow: (t) => `SELECT id FROM ${t} LIMIT 1`,
@@ -59,7 +69,6 @@ export const SQL = Object.freeze({
   grantsActive: "SELECT id, connection_id, state, body FROM grants WHERE state = ? ORDER BY due_ms",
   grantsActiveFor: "SELECT id, connection_id, state, body FROM grants WHERE connection_id = ? AND state = ?",
   expiredReceipts: "SELECT id, at_ms, protected, grant_id, body FROM receipts WHERE protected = 0 AND tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
-  protectFor: "UPDATE receipts SET protected = ? WHERE grant_id = ? AND tombstone = 0",
   upsertKV: (t) => `INSERT INTO ${t} (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
   upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, protected, grant_id, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, protected = excluded.protected, grant_id = excluded.grant_id, body = excluded.body",
@@ -67,8 +76,9 @@ export const SQL = Object.freeze({
 });
 export const ALL_STATEMENTS = Object.freeze([
   ...["rows", "epochs", "events"].map(SQL.createKV), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
-  SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events"].map(SQL.anyRow),
-  SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, SQL.protectFor, ...["rows", "epochs"].map(SQL.upsertKV),
+  SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
+  SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
+  SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
   SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent,
 ]);
 
@@ -83,7 +93,7 @@ export class TimedShadow {
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
     for (const t of ["rows", "epochs", "events"]) this.sql.exec(SQL.createKV(t));
-    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant]) this.sql.exec(q);
+    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
   }
 
   // No public surface: only the Worker-held binding's RPC methods (later) may reach the records.
@@ -100,7 +110,7 @@ export class TimedShadow {
     const gates = this.#rows(SQL.gate);
     if (gates.length === 0) {
       // fresh only when EVERY table is empty (an events-only or rows-only database is damaged, never re-initialised)
-      for (const t of ["rows", "grants", "receipts", "events"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
+      for (const t of ["rows", "grants", "receipts", "events", "releases"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
       return { raw: emptyState(), bodies, fresh: true };
     }
     if (gates.length !== 1 || gates[0].id !== GATE) throw new Corrupt("bad_gate");
@@ -163,7 +173,9 @@ export class TimedShadow {
       const due = g.state === "active" && typeof g.effective_end_at === "string" ? Date.parse(g.effective_end_at) : null;
       this.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, Number.isFinite(due) ? due : null, b);
       const before = bodies.grants.has(id) ? JSON.parse(bodies.grants.get(id)).state : null;
-      if (before !== g.state) this.sql.exec(SQL.protectFor, g.state === "active" ? 1 : 0, id); // same transaction
+      // fix 5: leaving "active" queues ONE row; the flags are released later in bounded batches (#release). A grant
+      // never becomes active again (no resurrection), and receipts written with an active grant get the flag at write.
+      if (before === "active" && g.state !== "active") this.sql.exec(SQL.enqueueRelease, id);
     }
     for (const ev of events) {
       if (!ev || typeof ev.event_id !== "string" || !ev.event_id) throw new Error("event without id");
@@ -181,6 +193,37 @@ export class TimedShadow {
   // work per command is <= COMPACT_BATCH rows however many receipts are protected. Every decision re-reads the truth:
   // age from the body, the protecting grant from the body and its CURRENT state from the grants table (an index
   // column or a stale link is never trusted; unknown / missing grant = not protected).
+  // fix 5: bounded release of queued (no longer active) grants: at most RELEASE_BATCH protected receipts per command.
+  // Each receipt is re-derived from its body and its grant's CURRENT state: still active -> stays protected; otherwise
+  // unprotected - and if it is already expired (body time < horizon <= now) it becomes a tombstone right here (the
+  // flag never retains an expired receipt). A queue entry is removed once its grant has no protected receipt left.
+  #release(state, now) {
+    if (!validClock(now)) return 0;
+    const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
+    let budget = RELEASE_BATCH, n = 0;
+    for (let i = 0; i < RELEASE_BATCH && budget > 0; i++) {
+      const q = this.#rows(SQL.nextRelease);
+      if (q.length === 0) break;
+      const gid = q[0].id;
+      if (parseGrantId(gid) === null) throw new Corrupt("bad_release");
+      if (this.#grantActive(gid, state)) { this.sql.exec(SQL.deleteRelease, gid); continue; } // damaged queue entry
+      const take = budget;
+      const rs = this.#rows(SQL.protectedOf, gid, take);
+      for (const r of rs) {
+        const rec = this.#parse(r.body);
+        if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
+        const born = Date.parse(rec.at);
+        if (!Number.isFinite(born)) throw new Corrupt("bad_receipt");
+        if (!this.#grantActive(this.#linkOf(rec), state) && born < horizon && born <= now) {
+          this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true }, state); n += 1;
+        } else this.#putReceipt(r.id, rec, state); // flag re-derived (0 unless its body's grant is active)
+      }
+      budget -= rs.length;
+      if (rs.length < take) this.sql.exec(SQL.deleteRelease, gid); // none left for this grant
+    }
+    return n;
+  }
+
   #compact(state, now) {
     if (!validClock(now)) return 0;
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
@@ -215,8 +258,11 @@ export class TimedShadow {
         if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         let compacted = 0;
         if (!replay) { // a replay is answered READ-ONLY
+          // fix 5: release grants queued by EARLIER commands first, so a command that ends grants itself only writes
+          // O(1) rows per grant (independent of how many receipts they protect)
+          if (!L.fresh) compacted = this.#release(r.state, now);
           this.#persist(L.bodies, r.state, r.events);
-          if (!L.fresh) compacted = this.#compact(r.state, now); // #compact refuses an invalid clock itself
+          if (!L.fresh) compacted += this.#compact(r.state, now); // #compact refuses an invalid clock itself
         }
         out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: replay ? 0 : r.events.length, compacted };
       });

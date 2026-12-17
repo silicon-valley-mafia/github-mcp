@@ -33,7 +33,13 @@ function shimStorage() {
   H.set(SQL.upsertReceipt, (id, at_ms, tombstone, prot, grant_id, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms) || !Number.isInteger(prot)) throw new Error("NOT NULL"); tbl("receipts").set(id, { id, at_ms, tombstone, protected: prot, grant_id, body }); return []; });
   H.set(SQL.expiredReceipts, (h, lim) => [...tbl("receipts").values()].filter((r) => r.protected === 0 && r.tombstone === 0 && r.at_ms < h)
     .sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, protected: r.protected, grant_id: r.grant_id ?? null, body: r.body })));
-  H.set(SQL.protectFor, (p, gid) => { for (const r of tbl("receipts").values()) if (r.grant_id === gid && r.tombstone === 0) r.protected = p; return []; });
+  H.set(SQL.createReleases, () => { if (!tables.has("releases")) tables.set("releases", new Map()); return []; });
+  H.set(SQL.anyRow("releases"), () => [...tbl("releases").keys()].slice(0, 1).map((id) => ({ id })));
+  H.set(SQL.nextRelease, () => [...tbl("releases").keys()].sort().slice(0, 1).map((id) => ({ id })));
+  H.set(SQL.enqueueRelease, (gid) => { if (!tbl("releases").has(gid)) tbl("releases").set(gid, { id: gid }); return []; });
+  H.set(SQL.deleteRelease, (gid) => { tbl("releases").delete(gid); return []; });
+  H.set(SQL.protectedOf, (gid, lim) => [...tbl("receipts").values()].filter((r) => r.grant_id === gid && r.protected === 1).slice(0, lim)
+    .map((r) => ({ id: r.id, at_ms: r.at_ms, grant_id: r.grant_id, body: r.body })));
   H.set(SQL.anyRow("grants"), () => [...tbl("grants").keys()].slice(0, 1).map((id) => ({ id })));
   H.set(SQL.gate, () => out([...tbl("epochs").values()]));
   const g4 = (r) => ({ id: r.id, connection_id: r.connection_id, state: r.state, body: r.body });
@@ -58,8 +64,11 @@ function shimStorage() {
     },
     _tables: () => new Map([...tables].map(([t, m]) => [t, new Map([...m].map(([i, r]) => [i, r.body]))])),
     _drop: (t, id) => tables.get(t).delete(id),
+    _raw: () => new Map([...tables].flatMap(([t, m]) => [...m].map(([i, r]) => [t + "/" + i, JSON.stringify(r)]))),
   };
 }
+// fix 5: rows CHANGED between two raw snapshots (every column, every table incl. the release queue)
+const changed = (a, b) => { let n = 0; for (const k of new Set([...a.keys(), ...b.keys()])) if (a.get(k) !== b.get(k)) n += 1; return n; };
 
 // ---------- real SQLite (node:sqlite), same API surface ----------
 let DatabaseSync = null;
@@ -78,6 +87,7 @@ function realStorage() {
     transactionSync(fn) { db.exec("BEGIN"); try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } },
     _tables: () => new Map(TABLES.map((t) => [t, new Map(db.prepare(`SELECT id, body FROM ${t}`).all().map((r) => [r.id, r.body]))])),
     _drop: (t, id) => db.prepare(`DELETE FROM ${t} WHERE id = ?`).run(id),
+    _raw: () => new Map([...TABLES, "releases"].flatMap((t) => db.prepare(`SELECT * FROM ${t}`).all().map((r) => [t + "/" + r.id, JSON.stringify({ ...r })]))),
   };
 }
 const BACKENDS = [["shim", shimStorage], ...(DatabaseSync ? [["node:sqlite", realStorage]] : [])];
@@ -315,6 +325,7 @@ for (const [name, make] of BACKENDS) {
       ["events only", (s) => s.sql.exec(SQL.insertEvent, "grant-started:x", "{}")],
       ["rows only", (s) => s.sql.exec(SQL.upsertKV("rows"), ID, JSON.stringify(rowFrom(normalizeProfile({}))))],
       ["receipts only", (s) => s.sql.exec(SQL.upsertReceipt, "r1", T0, 0, 0, null, JSON.stringify({ fp: "0".repeat(32), at: new Date(T0).toISOString(), tombstone: true }))],
+      ["release queue only", (s) => s.sql.exec(SQL.enqueueRelease, `tg_${ID}_1_1`)],
     ]) {
       const storage = make(), clock = { t: T0 };
       const d = mk(storage, clock);
@@ -576,6 +587,65 @@ for (const [name, make] of BACKENDS) {
     assert.equal(many.rows, one.rows, "rows read are identical: " + JSON.stringify({ one, many }));
   });
 
+  test(`[${name}] fix 5: End / Stop change the SAME rows with 1 or 501 protected receipts; release in <= ceil(n/20) later passes; nothing compacted early`, () => {
+    const build = (n) => {
+      const storage = make(), clock = { t: T0 };
+      writeState(storage, world());
+      const d = mk(storage, clock);
+      const g = d.command(start({ duration_minutes: 60 * 24 * 30 }));
+      let rev = 1;
+      for (let i = 1; i < n; i++) {
+        clock.t = T0 + i * 10;
+        const e = d.command({ type: "extend", request_id: "x" + i, id: ID, generation: 1, grant_id: g.receipt.grant_id, grant_rev: rev, base_rev: 1, stop_epoch: 0, add_minutes: 1 });
+        assert.equal(e.receipt.ok, true); rev = e.receipt.grant_rev;
+      }
+      clock.t = T0 + 10 * MIN;
+      return { storage, clock, d, gid: g.receipt.grant_id, rev };
+    };
+    const prot = (s) => [...s._raw()].filter(([k, v]) => k.startsWith("receipts/") && JSON.parse(v).protected === 1).length;
+    const queued = (s) => [...s._raw().keys()].filter((k) => k.startsWith("releases/")).length;
+    const counts = {};
+    for (const how of ["end", "stop"]) for (const n of [1, 501]) {
+      const w = build(n);
+      assert.equal(prot(w.storage), n);
+      const before = w.storage._raw();
+      const r = how === "end" ? w.d.command({ type: "end", request_id: "e1", id: ID, generation: 1, grant_id: w.gid, grant_rev: w.rev })
+        : w.d.command({ type: "stop", request_id: "s1" });
+      assert.equal(r.ok, true, how);
+      counts[how + n] = changed(before, w.storage._raw());
+      assert.equal(prot(w.storage), n, "flags untouched by the transition itself");
+      assert.equal(queued(w.storage), 1);
+      if (n === 501) {
+        // released by later passes while NOT yet expired: flags cleared, nothing tombstoned
+        let passes = 0;
+        while (prot(w.storage) > 0 && passes < 100) {
+          passes += 1; w.clock.t += 1000; const p0 = prot(w.storage);
+          assert.equal(w.d.command({ type: "reconcile" }).compacted, 0, "no early compaction");
+          assert.ok(p0 - prot(w.storage) <= 20, "at most 20 released per pass");
+        }
+        assert.ok(passes <= Math.ceil(501 / 20), how + " passes " + passes);
+        w.d.command({ type: "reconcile" }); // empty queue entry removed
+        assert.equal(queued(w.storage), 0);
+        w.clock.t = T0 + 7 * DAY - MIN; // still inside receipt_days: nothing compacted
+        assert.equal(w.d.command({ type: "reconcile" }).compacted, 0);
+        w.clock.t = T0 + 8 * DAY;
+        let total = 0; for (let i = 0; i < 30; i++) total += w.d.command({ type: "reconcile" }).compacted;
+        assert.equal(total, 502, "every released receipt (501) + the End/Stop receipt compacted once expired");
+        assert.equal([...w.storage._raw()].filter(([k, v]) => k.startsWith("receipts/") && JSON.parse(v).tombstone === 0).length, 0);
+      }
+    }
+    assert.equal(counts.end1, counts.end501, JSON.stringify(counts));
+    assert.equal(counts.stop1, counts.stop501, JSON.stringify(counts));
+    // still-flagged receipts of an ended grant are never retained once expired: release tombstones them directly
+    const w = build(41);
+    w.clock.t = T0 + 8 * DAY;
+    assert.equal(w.d.command({ type: "end", request_id: "e1", id: ID, generation: 1, grant_id: w.gid, grant_rev: w.rev }).ok, true);
+    const per = [0, 1, 2, 3].map(() => w.d.command({ type: "reconcile" }).compacted);
+    assert.equal(per.reduce((a, b) => a + b, 0), 41, "all 41 expired grant receipts gone (the fresh End receipt is not expired): " + per);
+    assert.ok(per.every((x) => x <= 20 + COMPACT_BATCH), "bounded per pass: " + per);
+    assert.equal(prot(w.storage), 0);
+  });
+
   test(`[${name}] fix 4 NEW: a stale grant link never hides an expired receipt - the decision re-reads the linked grant from the body`, () => {
     const storage = make(), clock = { t: T0 };
     writeState(storage, world());
@@ -618,7 +688,8 @@ for (const [name, make] of BACKENDS) {
     assert.equal(d3.command({ type: "reconcile" }).compacted, 0, "protected while live");
     const e3 = d3.command({ type: "end", request_id: "e3", id: ID, generation: 1, grant_id: g3.receipt.grant_id, grant_rev: 1 });
     assert.equal(e3.ok, true);
-    assert.equal(e3.compacted, 1, "released in the same transaction that ended the grant");
+    assert.equal(e3.compacted, 0, "fix 5: the End itself only queues the release (O(1) rows)");
+    assert.equal(d3.command({ type: "reconcile" }).compacted, 1, "released + compacted by the next pass");
     assert.equal(JSON.parse(s3._tables().get("receipts").get("r-start")).tombstone, true);
   });
 
@@ -661,8 +732,10 @@ test("fix 4 d: real SQLite - the cleanup query SEARCHes the (protected, tombston
   const plan = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.expiredReceipts).all(T0, 20).map((r) => r.detail).join(" | ");
   assert.match(plan, /SEARCH receipts USING INDEX receipts_age \(protected=\? AND tombstone=\? AND at_ms<\?\)/, plan);
   assert.doesNotMatch(plan, /SCAN receipts|TEMP B-TREE/, plan);
-  const p2 = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.protectFor).all(0, "x").map((r) => r.detail).join(" | ");
-  assert.match(p2, /USING INDEX receipts_grant/, p2);
+  const p2 = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.protectedOf).all("x", 20).map((r) => r.detail).join(" | ");
+  assert.match(p2, /SEARCH receipts USING INDEX receipts_grant \(grant_id=\? AND protected=\?\)/, p2);
+  const p3 = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.nextRelease).all().map((r) => r.detail).join(" | ");
+  assert.doesNotMatch(p3, /TEMP B-TREE/, p3);
 });
 
 test("node:sqlite run (when available) - reported, not required", { skip: DatabaseSync ? false : "node:sqlite not available in this Node" }, () => {
