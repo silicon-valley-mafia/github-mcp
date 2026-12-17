@@ -742,9 +742,26 @@ test("node:sqlite run (when available) - reported, not required", { skip: Databa
   assert.ok(DatabaseSync);
 });
 
-test("not wired: the Worker entry does not reach the shadow object (no import, no export, no binding yet)", () => {
-  const src = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
-  assert.doesNotMatch(src("index.js"), /TimedShadow|timed-shadow/);
+// step 3b-2: the class is BOUND (TIMED_SHADOW, migration v5) and EXPORTED by the Worker entry, but nothing calls it.
+test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), one class export line, no env.TIMED_SHADOW use", async () => {
   const toml = fs.readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
-  assert.doesNotMatch(toml, /TimedShadow|TIMED_SHADOW/);
+  // migrations in order, each tag once, v1-v4 exactly as before; v5 is the new SQLite class
+  const migs = [...toml.matchAll(/\[\[migrations\]\]\ntag = "([^"]+)"\n([^\n]+)/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(migs, [
+    ["v1", 'new_sqlite_classes = ["WakeLock"]'], ["v2", 'new_sqlite_classes = ["BranchLock"]'], ["v3", 'new_sqlite_classes = ["TaskStore"]'],
+    ["v4", 'new_sqlite_classes = ["AuthGuard"]'], ["v5", 'new_sqlite_classes = ["TimedShadow"]'],
+  ]);
+  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 5);
+  assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "TIMED_SHADOW"\nclass_name = "TimedShadow"\n/);
+  assert.equal((toml.match(/TimedShadow/g) || []).length, 2, "binding + migration only");
+  // every bound class is exported by the entry module (wrangler refuses a binding to a missing class)
+  const index = await import("../src/index.js");
+  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) assert.equal(typeof index[cls], "function", cls + " exported");
+  assert.equal(index.TimedShadow, TimedShadow, "the very class tested here");
+  // index.js names the shadow module on exactly one line: the class re-export
+  const src = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
+  const lines = src("index.js").split("\n").filter((l) => /TimedShadow|timed-shadow|timed-access|timed-classic|TIMED_SHADOW/.test(l));
+  assert.deepEqual(lines.map((l) => l.replace(/\s*\/\/.*$/, "")), ['export { TimedShadow } from "./timed-shadow-do.js";']);
+  // nothing in src/ reaches the binding yet (no call site, no stub lookup)
+  for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) assert.doesNotMatch(src(f), /TIMED_SHADOW/, f);
 });
