@@ -1,0 +1,118 @@
+// In-memory admin server for the "click every button" check (admin-click-all.mjs).
+// Same idea as admin-page.mjs: the Worker runs in this Node process with an in-memory KV, GitHub and the runner are
+// stubbed, and nothing but http://localhost is ever reached (any other fetch is answered by the stub below and
+// recorded in `outbound`). No real secret is used: every secret-looking value here is a made-up CANARY that the
+// check later searches for on the page, in API answers and in the console.
+import http from "node:http";
+import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+export const CANARY = {
+  mcp_key_1: "client-key-CANARY-aaaaaaaaaaaaaaaa",
+  mcp_key_2: "client-key-CANARY-bbbbbbbbbbbbbbbb",
+  mcp_key_3: "client-key-CANARY-cccccccccccccccc",
+  runner_key: "runner-key-CANARY-xxxxxxxxxxxxxxxx",
+  passcode: "one-time-passcode-CANARY-123456",
+  master_password: "master-password-CANARY-long-enough",
+  main_pat: "ghp_CANARYmainpat0000000000000000000000",
+  extra_token: "ghp_CANARYextra" + "f".repeat(25), // typed into the "extra token" box by the seed step
+  typed_secret: "ghp_CANARYtyped" + "e".repeat(25), // typed into every other password box by the crawler
+};
+const SALT = "00112233445566778899aabbccddeeff";
+
+export async function startAdmin({ workerModule = process.env.WORKER_MODULE, listen = true } = {}) {
+  // WORKER_MODULE=<bundle.mjs>: the Worker as deployed (esbuild bundle with keepNames); default: the source.
+  const W = await import(workerModule ? pathToFileURL(workerModule).href : "../src/index.js");
+  const { sha256hex } = await import("../src/admin.js");
+  const { keyId } = await import("../src/profiles.js");
+  const worker = W.default;
+  const KEYS = [CANARY.mcp_key_1, CANARY.mcp_key_2, CANARY.mcp_key_3];
+
+  const m = new Map();
+  const kv = { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; },
+    async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+  W._resetMemory(); W._resetSettings();
+  const env = { MCP_KEY: KEYS.join(","), RUNNER_KEY: CANARY.runner_key, GH_REPO: "o/github-mcp", MCP_GH_PAT: CANARY.main_pat,
+    ADMIN_MASTER_PASSWORD: CANARY.master_password, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv };
+  const ctx = { waitUntil(p) { Promise.resolve(p).catch(() => {}); } };
+
+  // ---- GitHub + runner stubs (only our own server is reached for real) ----
+  const realFetch = globalThis.fetch;
+  const vars = new Map();
+  const outbound = []; // every stubbed call the Worker made: "METHOD url -> status"
+  const evSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
+  const evFiles = new Map([["events/2026/W01.jsonl", Array.from({ length: 120 }, (_, i) => JSON.stringify({ at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), text: "old event " + i, seq: i + 1 })).join("\n") + "\n"]]);
+  const J = (code, obj, headers = {}) => new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json", ...headers } });
+  const stub = async (u, init) => {
+    const method = (init && init.method) || "GET";
+    const hdr = (n) => { const h = init && init.headers; if (!h) return ""; return String((typeof h.get === "function" ? h.get(n) : h[n] || h[n.toLowerCase()] || h[n[0].toUpperCase() + n.slice(1)]) || ""); };
+    if (u.includes("/actions/workflows/") && u.includes("/runs")) return J(200, { workflow_runs: [] });
+    if (u.startsWith("https://api.github.com/user/repos")) return J(200, [{ full_name: "me/site" }, { full_name: "me/other" }]);
+    if (u === "https://api.github.com/user") return J(200, { login: hdr("authorization").endsWith(" " + CANARY.main_pat) ? "owner" : "friend" },
+      { "github-authentication-token-expiration": "2027-01-31 00:00:00 UTC" });
+    const vm = u.match(/\/actions\/variables(?:\/([A-Z_0-9]+))?/);
+    if (vm) {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      if (!vm[1] && method === "GET") return J(200, { variables: [...vars].map(([name, value]) => ({ name, value })) });
+      if (!vm[1] && method === "POST") { vars.set(body.name, body.value); return new Response(null, { status: 201 }); }
+      if (method === "GET") return vars.has(vm[1]) ? J(200, { name: vm[1], value: vars.get(vm[1]) }) : J(404, { message: "Not Found" });
+      if (method === "PATCH") { if (!vars.has(vm[1])) return new Response(null, { status: 404 }); vars.set(vm[1], body.value); return new Response(null, { status: 204 }); }
+      if (method === "DELETE") return new Response(null, { status: vars.delete(vm[1]) ? 204 : 404 });
+    }
+    const em = u.match(/^https:\/\/api\.github\.com\/repos\/me\/(?:site|other)(?:\/(contents|branches)\/([^?]*))?/);
+    if (em) {
+      if (em[1] !== "contents") return J(200, em[1] === "branches" ? { name: "main" } : { full_name: "me/site", default_branch: "main", permissions: { push: true, admin: true } });
+      const path = decodeURIComponent(em[2]);
+      if (method === "PUT") { const b = JSON.parse(init.body); evFiles.set(path, Buffer.from(b.content, "base64").toString("utf8")); return J(201, { content: { path } }); }
+      if (evFiles.has(path)) return /raw/.test(hdr("accept")) ? new Response(evFiles.get(path), { status: 200 }) : J(200, { type: "file", path, sha: evSha(evFiles.get(path)) });
+      const kids = new Map();
+      for (const [fp, text] of evFiles) if (fp.startsWith(path + "/")) { const rest = fp.slice(path.length + 1), name = rest.split("/")[0];
+        kids.set(name, rest.includes("/") ? { type: "dir", name, path: path + "/" + name } : { type: "file", name, path: fp, sha: evSha(text), size: text.length }); }
+      return kids.size ? J(200, [...kids.values()]) : J(404, { message: "Not Found" });
+    }
+    return new Response(null, { status: 204 });
+  };
+  globalThis.fetch = async (url, init) => {
+    const u = String(url instanceof Request ? url.url : url);
+    if (u.startsWith("http://localhost")) return realFetch(url, init);
+    const r = await stub(u, init || (url instanceof Request ? { method: url.method, headers: url.headers } : undefined));
+    outbound.push(`${(init && init.method) || "GET"} ${u.slice(0, 160)} -> ${r.status}`);
+    return r;
+  };
+
+  // ---- the server ----
+  let base = "http://localhost:1";
+  const planted = { on: false }; // self-test: one route that always answers 500 (see admin-click-all.mjs CLICK_ALL_SELFTEST)
+  const handle = async (req) => {
+    const u = new URL(req.url);
+    if (planted.on && u.pathname === "/admin/api/__planted_500") return new Response("planted server error", { status: 500 });
+    if (planted.on && u.pathname === "/admin/api/__planted_404") return J(404, { error: "planted quiet 404" });
+    return worker.fetch(req, env, ctx);
+  };
+  const DROP = new Set(["connection", "keep-alive", "transfer-encoding", "content-length", "upgrade"]);
+  const crashes = []; // exceptions thrown by worker.fetch (answered as 500)
+  const server = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !DROP.has(k)));
+      const r = await handle(new Request(base + req.url, { method: req.method, headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks) }));
+      const h = {}; for (const [k, v] of r.headers) if (k !== "set-cookie") h[k] = v;
+      const sc = typeof r.headers.getSetCookie === "function" ? r.headers.getSetCookie() : []; if (sc.length) h["set-cookie"] = sc;
+      res.writeHead(r.status, h);
+      res.end(Buffer.from(await r.arrayBuffer()));
+    } catch (e) { crashes.push(`${req.method} ${req.url}: ${String((e && e.stack) || e).slice(0, 600)}`); res.writeHead(500); res.end(String((e && e.stack) || e)); }
+  });
+  if (listen) { await new Promise((ok) => server.listen(0, "localhost", ok)); base = `http://localhost:${server.address().port}`; }
+
+  // Admin ON (what the workflow "admin: turn admin page ON" does).
+  const on = await handle(new Request(base + "/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": CANARY.runner_key },
+    body: JSON.stringify({ action: "enable", pass_hash: await sha256hex(SALT + CANARY.passcode), salt: SALT }) }));
+  if (on.status !== 200) throw new Error("could not switch the admin page on: HTTP " + on.status);
+  const ids = await Promise.all(KEYS.map((k) => keyId(k)));
+
+  return { base, handle, env, m, vars, evFiles, outbound, crashes, ids, planted, passcode: CANARY.passcode, password: CANARY.master_password,
+    stored: () => JSON.parse(m.get("profiles") || "{}"),
+    close: () => { globalThis.fetch = realFetch; if (listen) server.close(); } };
+}
