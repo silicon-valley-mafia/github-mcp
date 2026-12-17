@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { normalizeProfile } from "../src/profiles.js";
 import {
-  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
+  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
   emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
@@ -41,8 +41,8 @@ const core = (s) => JSON.stringify({ ...s, receipts: undefined });
 
 // ---------- limits ----------
 test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high named code ceilings", () => {
-  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, bulk_rows: 50, receipt_days: 7, reconcile_batch: 20 });
-  assert.deepEqual(LIMIT_CEILINGS, { MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, add_repos_max: 50, bulk_rows: 50, receipt_days: 7, reconcile_batch: 20 });
+  assert.deepEqual(LIMIT_CEILINGS, { ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
   assert.ok(Object.isFrozen(LIMIT_CEILINGS));
   assert.deepEqual(resolveLimits(), DEFAULT_LIMITS);
   assert.deepEqual(resolveLimits({ max_total_minutes: 480, max_active: 5, default_minutes: 30 }), { ...DEFAULT_LIMITS, max_total_minutes: 480, max_active: 5, default_minutes: 30 });
@@ -61,14 +61,14 @@ test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high na
 });
 
 // ---------- validatePatch ----------
-test("validatePatch: V1 scope table (raise tier, add explicit repos to a restricted list, raise App risk; refuse the rest)", () => {
+test("validatePatch: step-2 shorthands (tier, add_repos, App risk) still behave; the old V1-only refusals are now per-field raise rules", () => {
   const open = normalizeProfile({ tier: "read-only" });
   const off = normalizeProfile({ tier: "read-only", enabled: false, repos: ["a/b"] });
   const fifty = Array.from({ length: 50 }, (_, i) => "team/r" + i);
   const rows = [
     [{ tier: "read-write" }, BASE, true], [{ tier: "full" }, BASE, true], [{ tier: "read-only" }, BASE, "not_a_raise"], [{ tier: "admin" }, BASE, "bad_tier"],
     [{ add_repos: ["team/api"] }, BASE, true], [{ add_repos: ["team/api", "Team/Web"] }, BASE, true],
-    [{ add_repos: fifty }, BASE, true], [{ add_repos: [...fifty, "team/r50"] }, BASE, "bad_repos"],
+    [{ add_repos: fifty }, BASE, true], [{ add_repos: [...fifty, "team/r50"] }, BASE, "bad_repos"], // default add_repos_max 50
     [{ add_repos: ["team/*"] }, BASE, "bad_repo"], [{ add_repos: ["team/a?"] }, BASE, "bad_repo"], [{ add_repos: ["justname"] }, BASE, "bad_repo"],
     [{ add_repos: ["team/a..b"] }, BASE, "bad_repo"], [{ add_repos: ["team/.."] }, BASE, "bad_repo"], [{ add_repos: ["team/" + "x".repeat(101)] }, BASE, "bad_repo"],
     [{ add_repos: ["team/docs"] }, BASE, "already_allowed"], [{ add_repos: ["TEAM/DOCS"] }, BASE, "already_allowed"],
@@ -76,9 +76,11 @@ test("validatePatch: V1 scope table (raise tier, add explicit repos to a restric
     [{ add_repos: ["team/api"] }, open, "not_restricted"],
     [{ full_app_max_risk: 4 }, BASE, true], [{ full_app_max_risk: 2 }, BASE, "not_a_raise"], [{ full_app_max_risk: 6 }, BASE, "bad_risk"], [{ full_app_max_risk: 3 }, open, "app_off"],
     [{ tier: "full", add_repos: ["team/api"], full_app_max_risk: 5 }, BASE, true],
-    [{ expires_at: "2099-01-01T00:00:00Z" }, BASE, "connection_end_date"], [{ oauth_idle_days: 0 }, BASE, "oauth_idle"], [{ enabled: true }, off, "enable_row"],
-    [{ token_access: ["main"] }, BASE, "credentials"], [{ token_choice: "user" }, BASE, "credentials"], [{ extra_tokens: "all" }, BASE, "credentials"],
-    [{ deny_tools: [] }, BASE, "not_allowed"], [{ workflow_writes: "on" }, BASE, "not_allowed"], [{ tier: "full", label: "x" }, BASE, "not_allowed"],
+    // formerly V1 refusals, now owner Q2 raise rules
+    [{ expires_at: "2099-01-01T00:00:00.000Z" }, BASE, "not_a_raise"], [{ oauth_idle_days: 0 }, BASE, true], [{ enabled: true }, off, "enable_row"],
+    [{ token_access: ["main"] }, BASE, "not_a_raise"], [{ token_choice: "user" }, BASE, "not_a_raise"], [{ extra_tokens: "all" }, BASE, true],
+    [{ deny_tools: [] }, BASE, "not_restricted"], [{ workflow_writes: "on" }, BASE, true], [{ tier: "full", label: "x" }, BASE, "not_permission"],
+    [{ add_repos: ["team/api"], repos: ["team/docs", "team/x"] }, BASE, "duplicate_field"], [{ full_app_max_risk: 4, full_app: "4" }, BASE, "duplicate_field"],
     [{}, BASE, "empty_patch"], [null, BASE, "bad_patch"], [["tier"], BASE, "bad_patch"], [{ tier: "full" }, off, "row_disabled"], [{ tier: "full" }, null, "bad_base"],
     [{ toString: "x" }, BASE, "not_allowed"], [Object.create({ tier: "full" }), BASE, "empty_patch"], // own keys only
   ];
@@ -216,7 +218,7 @@ test("start refusals table; a refusal changes NOTHING but its own receipt (rows,
     ["until-ended while a max is configured", world(), start({ duration_minutes: null }), "bad_duration", { max_total_minutes: 60 }],
     ["unrepresentable duration", world(), start({ duration_minutes: 2 ** 52 }), "bad_duration"], ["duration as string", world(), start({ duration_minutes: "60" }), "bad_duration"],
     ["expired row (== now)", expiredRow, start(), "row_expired"], ["disabled row", offRow, start(), "row_disabled"],
-    ["credential patch", world(), start({ patch: { token_access: ["main"] } }), "credentials"], ["unknown connection", world(), start({ id: "cccccccccccccccc" }), "unknown_connection"],
+    ["credential VALUE in patch", world(), start({ patch: { token: "ghp_x" } }), "credentials"], ["credential narrowing is not a raise", world(), start({ patch: { token_access: ["main"] } }), "not_a_raise"], ["unknown connection", world(), start({ id: "cccccccccccccccc" }), "unknown_connection"],
     ["bad id", world(), start({ id: "nope" }), "bad_id"], ["no request_id", world(), start({ request_id: undefined }), "request_id_required"],
     ["feature off (M2)", featureOff, start(), "feature_disabled"], ["stop active (M2)", stopped, start({ stop_epoch: 1 }), "stopped"],
     ["free-text actor (M5)", world(), start({ actor_ref: "Ana <ana@example.com>" }), "bad_actor"],
@@ -1202,6 +1204,163 @@ test("R1e: reset of a live OAuth row keeps a non-empty label VERBATIM (no cut); 
 // ---------- step 2b (owner answers 2026-12-17) ----------
 const DAY = 1440 * MIN;
 const isoAt = (ms) => new Date(ms).toISOString();
+const RESTRICTED_RAW = {
+  tier: "read-only", label: "R", repos: ["team/docs"], allow_tools: ["get_*"], deny_tools: ["delete_*", "merge_*"], write_branches: ["dev"],
+  deny_paths: ["a/**", "b/**", "c/**"], api_rules: ["GET /repos/*"], calls_per_minute: 10, oauth_idle_days: 7, workflow_writes: ["team/docs"],
+  extra_tokens: "none", token_choice: "user", token_access: ["main"], full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"] },
+  copy_needs_workflows: true, expires_at: isoAt(T0 + 30 * DAY),
+};
+const RESTRICTED = normalizeProfile(RESTRICTED_RAW);
+
+test("2b scope: every classic permission field is raisable; enabled / label / listing are not; the schema split is explicit", () => {
+  assert.deepEqual([...RAISABLE].sort(), CLASSIC_OWNED.filter((k) => !["enabled", "label", "listing"].includes(k)).sort());
+  assert.deepEqual(CLASSIC_OWNED.filter((k) => !RAISABLE.includes(k)), ["enabled", "label", "listing"]);
+  assert.deepEqual(PATCH_KEYS.filter((k) => !RAISABLE.includes(k)), ["add_repos", "full_app_max_risk"]);
+});
+
+test("2b per-field raise rules (table): a strict raise is accepted; equal / lower / malformed values are refused", () => {
+  const open = normalizeProfile({ tier: "read-only" });
+  const off = normalizeProfile({ ...RESTRICTED_RAW, enabled: false });
+  const rows = [
+    // tier
+    [{ tier: "read-write" }, RESTRICTED, true], [{ tier: "read-only" }, RESTRICTED, "not_a_raise"],
+    // expires_at: later or removed while the grant runs; canonical instants only
+    [{ expires_at: isoAt(T0 + 60 * DAY) }, RESTRICTED, true], [{ expires_at: null }, RESTRICTED, true], [{ expires_at: isoAt(T0 + 10 * DAY) }, RESTRICTED, "not_a_raise"],
+    [{ expires_at: RESTRICTED.expires_at }, RESTRICTED, "not_a_raise"], [{ expires_at: "2027-06-01" }, RESTRICTED, "bad_value"], [{ expires_at: 5 }, RESTRICTED, "bad_value"],
+    [{ expires_at: isoAt(T0 + DAY) }, open, "not_a_raise"],
+    // open lists ([] = no restriction): superset or lift
+    [{ repos: ["team/docs", "team/api"] }, RESTRICTED, true], [{ repos: [] }, RESTRICTED, true], [{ repos: ["team/api"] }, RESTRICTED, "not_a_raise"],
+    [{ repos: ["TEAM/DOCS"] }, RESTRICTED, "not_a_raise"], [{ repos: "team/x" }, RESTRICTED, "bad_value"], [{ repos: ["a/../b"] }, RESTRICTED, "bad_value"],
+    [{ repos: ["team/docs", ""] }, RESTRICTED, "bad_value"], [{ repos: ["team/docs", "x\ny"] }, RESTRICTED, "bad_value"], [{ repos: ["x/y"] }, open, "not_restricted"],
+    [{ allow_tools: ["get_*", "list_*"] }, RESTRICTED, true], [{ allow_tools: [] }, RESTRICTED, true], [{ allow_tools: ["list_*"] }, RESTRICTED, "not_a_raise"],
+    [{ write_branches: [] }, RESTRICTED, true], [{ write_branches: ["dev", "main"] }, RESTRICTED, true], [{ write_branches: ["main"] }, RESTRICTED, "not_a_raise"],
+    [{ api_rules: [] }, RESTRICTED, true], [{ api_rules: ["POST /x"] }, RESTRICTED, "not_a_raise"],
+    // deny lists: only drop entries (deny_paths keeps its order)
+    [{ deny_tools: ["delete_*"] }, RESTRICTED, true], [{ deny_tools: [] }, RESTRICTED, true], [{ deny_tools: ["delete_*", "x"] }, RESTRICTED, "not_a_raise"],
+    [{ deny_tools: ["MERGE_*", "delete_*"] }, RESTRICTED, "not_a_raise"], [{ deny_tools: [] }, open, "not_restricted"],
+    [{ deny_paths: ["a/**", "c/**"] }, RESTRICTED, true], [{ deny_paths: [] }, RESTRICTED, true], [{ deny_paths: ["c/**", "a/**"] }, RESTRICTED, "not_a_raise"],
+    [{ deny_paths: ["a/**", "b/**", "c/**"] }, RESTRICTED, "not_a_raise"], [{ deny_paths: ["A/**"] }, RESTRICTED, "not_a_raise"],
+    // rate limit: higher or none
+    [{ calls_per_minute: 20 }, RESTRICTED, true], [{ calls_per_minute: null }, RESTRICTED, true], [{ calls_per_minute: 5 }, RESTRICTED, "not_a_raise"],
+    [{ calls_per_minute: 10 }, RESTRICTED, "not_a_raise"], [{ calls_per_minute: -1 }, RESTRICTED, "bad_value"], [{ calls_per_minute: "20" }, RESTRICTED, "bad_value"],
+    [{ calls_per_minute: 20 }, open, "not_restricted"],
+    // OAuth idle: longer (default = 30, off = never)
+    [{ oauth_idle_days: 30 }, RESTRICTED, true], [{ oauth_idle_days: "" }, RESTRICTED, true], [{ oauth_idle_days: "off" }, RESTRICTED, true],
+    [{ oauth_idle_days: 3 }, RESTRICTED, "not_a_raise"], [{ oauth_idle_days: 7 }, RESTRICTED, "not_a_raise"], [{ oauth_idle_days: "soon" }, RESTRICTED, "bad_value"],
+    [{ oauth_idle_days: 29 }, open, "not_a_raise"], [{ oauth_idle_days: 31 }, open, true],
+    // workflow writes: provably reaching more
+    [{ workflow_writes: "on" }, RESTRICTED, true], [{ workflow_writes: ["team/docs", "team/api"] }, RESTRICTED, true], [{ workflow_writes: "off" }, RESTRICTED, "not_a_raise"],
+    [{ workflow_writes: ["team/api"] }, RESTRICTED, "not_a_raise"], [{ workflow_writes: ["!team/x"] }, RESTRICTED, "not_a_raise"], [{ workflow_writes: "on, me/x" }, RESTRICTED, "bad_value"],
+    [{ workflow_writes: ["team/*"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), "not_a_raise"],
+    [{ workflow_writes: ["!team/a"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), true],
+    [{ workflow_writes: ["!team/c"] }, normalizeProfile({ workflow_writes: ["!team/a", "!team/b"] }), "not_a_raise"],
+    // credential VISIBILITY (names / policy only)
+    [{ extra_tokens: "all" }, RESTRICTED, true], [{ extra_tokens: ["tok1"] }, RESTRICTED, true], [{ extra_tokens: "none" }, RESTRICTED, "not_a_raise"],
+    [{ extra_tokens: "default" }, RESTRICTED, "not_a_raise"], [{ extra_tokens: "default", tier: "read-write" }, RESTRICTED, true], [{ extra_tokens: ["BAD NAME!"] }, RESTRICTED, "bad_value"],
+    [{ token_access: "default" }, RESTRICTED, true], [{ token_access: ["main", "reserve"] }, RESTRICTED, true], [{ token_access: ["reserve"] }, RESTRICTED, "not_a_raise"],
+    [{ token_access: ["main"] }, RESTRICTED, "not_a_raise"], [{ token_access: ["main", "none"] }, RESTRICTED, "bad_value"],
+    [{ token_choice: "auto" }, RESTRICTED, true], [{ token_choice: "reserve" }, RESTRICTED, "not_a_raise"], [{ token_choice: "nope" }, RESTRICTED, "bad_value"], [{ token_choice: "auto" }, open, "not_a_raise"],
+    // this connection's App policy (the server-wide App switch stays global)
+    [{ full_app: "3 +perm:issues -delete-*" }, RESTRICTED, true], [{ full_app: { max_risk: 2, allow: ["perm:issues", "perm:pulls"], deny: ["delete-*"] } }, RESTRICTED, true],
+    [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: [] } }, RESTRICTED, true], [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"], tokens: true } }, RESTRICTED, true],
+    [{ full_app: { max_risk: 2, allow: [], deny: ["delete-*"] } }, RESTRICTED, "not_a_raise"], [{ full_app: { max_risk: 3, allow: ["perm:issues"], deny: ["delete-*", "perm:admin"] } }, RESTRICTED, "not_a_raise"],
+    [{ full_app: { max_risk: 1, allow: ["perm:issues"], deny: ["delete-*"] } }, RESTRICTED, "not_a_raise"], [{ full_app: { max_risk: 2, allow: ["perm:issues"], deny: ["delete-*"] } }, RESTRICTED, "not_a_raise"],
+    [{ full_app: "off" }, RESTRICTED, "not_a_raise"], [{ full_app: "off" }, open, "not_a_raise"], [{ full_app: { max_risk: 9 } }, RESTRICTED, "bad_value"], [{ full_app: "2" }, open, true],
+    [{ copy_needs_workflows: false }, RESTRICTED, true], [{ copy_needs_workflows: true }, RESTRICTED, "bad_value"], [{ copy_needs_workflows: "false" }, RESTRICTED, "bad_value"], [{ copy_needs_workflows: false }, open, "not_restricted"],
+    // never raisable (owner invariants)
+    [{ enabled: true }, off, "enable_row"], [{ enabled: true }, RESTRICTED, "enable_row"], [{ label: "x" }, RESTRICTED, "not_permission"], [{ listing: "full" }, RESTRICTED, "not_permission"],
+    [{ stop_active: false }, RESTRICTED, "global_switch"], [{ feature_enabled: true }, RESTRICTED, "global_switch"], [{ code_lock: false }, RESTRICTED, "global_switch"], [{ kill_switch: false }, RESTRICTED, "global_switch"],
+    [{ token: "ghp_abc" }, RESTRICTED, "credentials"], [{ secret: "s" }, RESTRICTED, "credentials"], [{ password: "p" }, RESTRICTED, "credentials"], [{ foo: 1 }, RESTRICTED, "not_allowed"],
+    [{ tier: "full" }, off, "row_disabled"],
+    // contradictory credential settings are never produced (classic's pin check on the elevated view)
+    [{ tier: "full" }, normalizeProfile({ token_choice: "reserve", token_access: ["main"] }), "token_conflict"],
+  ];
+  for (const [patch, base, want] of rows) {
+    const r = validatePatch(patch, base, { now: T0 });
+    if (want === true) assert.equal(r.ok, true, JSON.stringify(patch) + " " + JSON.stringify(r));
+    else { assert.equal(r.ok, false, JSON.stringify(patch)); assert.equal(r.code, want, JSON.stringify(patch) + " -> " + r.code); }
+  }
+  // refused values never echo text: the field reported is the schema key
+  assert.equal(validatePatch({ repos: ["team/api"] }, RESTRICTED, { now: T0 }).field, "repos");
+});
+
+test("2b raise everything at once: the elevated view carries each raise; ending reveals the CURRENT permanent base (no copy-back)", () => {
+  const s0 = world({ [ID]: RESTRICTED });
+  s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const patch = {
+    tier: "full", expires_at: isoAt(T0 + 60 * DAY), repos: [], allow_tools: [], deny_tools: [], write_branches: [], deny_paths: [], api_rules: [],
+    calls_per_minute: null, oauth_idle_days: 0, workflow_writes: "on", extra_tokens: "all", token_choice: "auto", token_access: "default",
+    full_app: { max_risk: 5, allow: ["perm:issues"], deny: [], tokens: true }, copy_needs_workflows: false,
+  };
+  const g = run(s0, [[start({ patch, duration_minutes: null }), T0]]);
+  assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+  const up = admit(g.state, ID, T0 + MIN);
+  assert.equal(up.elevated, true);
+  for (const [k, v] of Object.entries(patch)) assert.deepEqual(up.profile[k], v, k);
+  assert.equal(up.profile.label, "R");
+  assert.equal(up.profile.enabled, true);
+  assert.equal(JSON.stringify(up).includes("ghp_"), false);
+  // the permanent row was never touched by the grant
+  assert.deepEqual(g.state.rows[ID], s0.rows[ID]);
+  const end = run(g.state, [[{ type: "end", request_id: "e", id: ID, generation: 1, grant_id: g.receipts[0].grant_id, grant_rev: 1 }, T0 + 2 * MIN]]);
+  assert.equal(end.receipts[0].ok, true);
+  const down = admit(end.state, ID, T0 + 3 * MIN);
+  assert.equal(down.elevated, false);
+  assert.deepEqual(down.profile, RESTRICTED, "exactly the permanent base again");
+  assert.deepEqual(end.state.rows[ID], s0.rows[ID], "no copy-back into the row");
+});
+
+test("2b expires_at raise: works past the permanent end date, ends at the EARLIER of grant end and the raised date, reverts on end", () => {
+  const exp = isoAt(T0 + 30 * MIN);
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) });
+  // grant 120 min raising the date to +240: access past +30, but it ends at its OWN end (+120), never at +240
+  const a = run(s0, [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 240 * MIN) } }), T0]]);
+  const gid = a.receipts[0].grant_id;
+  assert.equal(a.receipts[0].effective_end_at, isoAt(T0 + 120 * MIN));
+  assert.equal(a.state.grants[gid].effective_end_at, isoAt(T0 + 120 * MIN));
+  assert.equal(admit(a.state, ID, T0 + 60 * MIN).elevated, true, "past the permanent date");
+  assert.equal(admit(a.state, ID, T0 + 60 * MIN).profile.expires_at, isoAt(T0 + 240 * MIN));
+  assert.equal(admit(a.state, ID, T0 + 120 * MIN - 1).elevated, true);
+  const after = admit(a.state, ID, T0 + 120 * MIN);
+  assert.equal(after.elevated, false, "ends at its own end, not at the raised date");
+  assert.equal(after.profile.expires_at, exp, "reverts to the permanent date");
+  // overdue settle records `expired` at the grant's own end
+  const rec = run(a.state, [[{ type: "reconcile" }, T0 + 200 * MIN]]);
+  assert.equal(rec.state.grants[gid].reason, "expired");
+  assert.equal(rec.state.grants[gid].ended_at, isoAt(T0 + 120 * MIN));
+  // raised date earlier than the grant end -> the raised date is the cutoff
+  const b = run(s0, [[start({ duration_minutes: 120, patch: { expires_at: isoAt(T0 + 90 * MIN) } }), T0]]);
+  assert.equal(b.receipts[0].effective_end_at, isoAt(T0 + 90 * MIN));
+  assert.equal(admit(b.state, ID, T0 + 90 * MIN).elevated, false);
+  // extend: capped by the RAISED date (not the permanent one), never beyond it
+  const ext = run(b.state, [[extOf(b.receipts[0], { add_minutes: 60 }), T0 + MIN]]);
+  assert.equal(ext.receipts[0].changed, false);
+  assert.equal(ext.receipts[0].capped, true);
+  assert.equal(ext.receipts[0].effective_end_at, isoAt(T0 + 90 * MIN));
+  const d = run(s0, [[start({ duration_minutes: 60, patch: { expires_at: isoAt(T0 + 90 * MIN) } }), T0]]);
+  const ext2 = run(d.state, [[extOf(d.receipts[0], { add_minutes: 120 }), T0 + MIN]]);
+  assert.equal(ext2.receipts[0].end_at, isoAt(T0 + 90 * MIN), "capped at the RAISED date, beyond the permanent +30");
+  assert.equal(ext2.receipts[0].capped, true);
+  // without a raise the permanent date still caps it (step-2 behaviour kept)
+  const c = run(s0, [[start({ duration_minutes: 120 }), T0]]);
+  assert.equal(c.receipts[0].effective_end_at, exp);
+  assert.equal(admit(c.state, ID, T0 + 30 * MIN).elevated, false);
+  // no resurrection: an already-expired connection cannot be revived by raising its date
+  const dead = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0) }) });
+  const r = run(dead, [[start({ patch: { expires_at: isoAt(T0 + DAY) } }), T0]]);
+  assert.equal(r.receipts[0].code, "row_expired");
+  assert.equal(core(r.state), core(dead));
+  // a permanent edit of the date while the grant runs ends it (permission edit), and the edit is what remains
+  const pe = run(a.state, [[partial({ expires_at: isoAt(T0 + DAY) }), T0 + 10 * MIN]]);
+  assert.equal(pe.state.grants[gid].reason, "permanent_edit");
+  assert.equal(admit(pe.state, ID, T0 + 11 * MIN).profile.expires_at, isoAt(T0 + DAY));
+  // load: a stored cutoff that ignores the raise (or claims the raised date beyond the grant end) is damaged
+  for (const v of [exp, isoAt(T0 + 240 * MIN), null]) {
+    const bad = JSON.parse(JSON.stringify(a.state)); bad.grants[gid].effective_end_at = v;
+    assert.equal(loadState(bad).ok, false, String(v));
+  }
+});
+
 test("2b until-ended grants: no deadline; Stop / End / permanent edit / reset / delete end it; label edit keeps it; never 'due'", () => {
   const ue = (extra = {}) => start({ duration_minutes: null, ...extra });
   const a = run(world(), [[ue(), T0]]);
@@ -1299,6 +1458,111 @@ test("2b ceilings: more than 50 live grants when the owner sets it; settings cla
   const big = emptyState({ feature_enabled: true });
   big.active_ids = Array.from({ length: 1001 }, (_, i) => "x" + i);
   assert.equal(loadState(big).ok, false);
+});
+
+test("2b-2 per-field revert: each raisable field returns to its permanent value at End, Stop, expiry and reset; `raised` records from/to", () => {
+  const RAISE_ONE = {
+    tier: "full", expires_at: isoAt(T0 + 60 * DAY), repos: [], allow_tools: [], deny_tools: [], write_branches: [], deny_paths: [], api_rules: [],
+    calls_per_minute: null, oauth_idle_days: 0, workflow_writes: "on", extra_tokens: "all", token_choice: "auto", token_access: "default",
+    full_app: { max_risk: 5, allow: ["perm:issues"], deny: [] }, copy_needs_workflows: false,
+  };
+  assert.deepEqual(Object.keys(RAISE_ONE).sort(), [...RAISABLE].sort(), "the table covers every raisable field");
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const perm = s0.rows[ID].profile;
+  for (const [field, value] of Object.entries(RAISE_ONE)) {
+    const g = run(s0, [[start({ patch: { [field]: value }, duration_minutes: 60 }), T0]]);
+    assert.equal(g.receipts[0].ok, true, field + " " + JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.deepEqual(g.events[0].raised, [{ field, from: perm[field], to: value }], field + ": raised records the permanent value");
+    assert.deepEqual(g.state.grants[gid].before.normalized_base[field], perm[field], field + ": before-image");
+    const up = admit(g.state, ID, T0 + MIN);
+    assert.equal(up.elevated, true, field);
+    assert.deepEqual(up.profile[field], value, field + ": raised");
+    for (const k of CLASSIC_OWNED) if (k !== field) assert.deepEqual(up.profile[k], perm[k], field + ": only that field moves (" + k + ")");
+    const endings = [
+      ["end", [{ type: "end", request_id: "e", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }, T0 + 2 * MIN], T0 + 3 * MIN],
+      ["stop", [{ type: "stop", request_id: "s" }, T0 + 2 * MIN], T0 + 3 * MIN],
+      ["expiry", null, T0 + 60 * MIN],
+      ["reset", [{ type: "reset", request_id: "r", id: ID, generation: 1 }, T0 + 2 * MIN], T0 + 3 * MIN],
+    ];
+    for (const [how, step, at] of endings) {
+      const st = step ? run(g.state, [step]).state : g.state;
+      const down = admit(st, ID, at);
+      assert.equal(down.elevated, false, field + " / " + how);
+      const want = how === "reset" ? st.rows[ID].profile : perm;
+      assert.deepEqual(down.profile[field], want[field], field + " / " + how + ": reverted");
+      if (how !== "reset") assert.deepEqual(st.rows[ID], s0.rows[ID], field + " / " + how + ": no copy-back");
+    }
+    // Stop wins; no resurrection after Resume
+    const sr = run(g.state, [[{ type: "stop", request_id: "s" }, T0 + MIN], [{ type: "resume", request_id: "rs", expected_epoch: 1 }, T0 + 2 * MIN]]);
+    assert.deepEqual(admit(sr.state, ID, T0 + 3 * MIN).profile[field], perm[field], field + ": no resurrection after Resume");
+  }
+});
+
+test("2b-2 permanent edit during a grant: a permission edit ENDS it and the edit is the new revert target; a rename keeps it", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const g = run(s0, [[start({ patch: { calls_per_minute: 50, deny_tools: ["delete_*"] } }), T0]]);
+  const gid = g.receipts[0].grant_id;
+  // edit the raised field itself: the edited permanent value is what remains (not the raised, not the old permanent)
+  const e = run(g.state, [[partial({ calls_per_minute: 30 }), T0 + MIN]]);
+  assert.equal(e.state.grants[gid].reason, "permanent_edit");
+  const after = admit(e.state, ID, T0 + 2 * MIN);
+  assert.equal(after.elevated, false);
+  assert.equal(after.profile.calls_per_minute, 30);
+  assert.deepEqual(after.profile.deny_tools, ["delete_*", "merge_*"], "the other raised field reverts to its permanent value");
+  // edit of a different permission field: also ends the grant; both fields show the permanent rows
+  const e2 = run(g.state, [[partial({ tier: "read-write" }), T0 + MIN]]);
+  assert.equal(e2.state.grants[gid].reason, "permanent_edit");
+  assert.equal(admit(e2.state, ID, T0 + 2 * MIN).profile.calls_per_minute, 10);
+  // a rename keeps the grant and its raises
+  const r = run(g.state, [[partial({ label: "R2" }), T0 + MIN]]);
+  assert.equal(r.state.grants[gid].state, "active");
+  assert.equal(admit(r.state, ID, T0 + 2 * MIN).profile.calls_per_minute, 50);
+});
+
+test("2b-2 unverified state never elevates: a grant whose raise is no longer valid, or a tampered patch, gives the permanent base", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const g = run(s0, [[start({ patch: { token_access: ["main", "reserve"] } }), T0]]);
+  const gid = g.receipts[0].grant_id;
+  for (const [name, f] of [["token value smuggled", (st) => { st.grants[gid].patch.token = "ghp_secret"; }], ["enable smuggled", (st) => { st.grants[gid].patch.enabled = true; }],
+    ["narrowing", (st) => { st.grants[gid].patch = { token_access: ["main"] }; }], ["global switch", (st) => { st.grants[gid].patch.stop_active = false; }]]) {
+    const st = JSON.parse(JSON.stringify(g.state)); f(st);
+    const d = admit(st, ID, T0 + MIN);
+    assert.equal(d.elevated, false, name);
+    assert.deepEqual(d.profile, st.rows[ID].profile, name);
+  }
+  assert.equal(JSON.stringify(g).includes("ghp_"), false);
+});
+
+test("2b-2 add_repos: default 50; a setting of 1000 (the ceiling) accepts 1000 names, 1001 refused; 1001 as a setting refused", () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => "team/x" + i);
+  const one = (n, limits) => run(world(), [[start({ patch: { add_repos: names(n) } }), T0]], limits).receipts[0];
+  assert.equal(one(50).ok, true);
+  assert.equal(one(51).code, "bad_repos");
+  assert.equal(one(1000, { add_repos_max: 1000 }).ok, true);
+  assert.equal(one(1001, { add_repos_max: 1000 }).code, "bad_repos");
+  assert.equal(one(1001, { add_repos_max: 5000 }).code, "bad_repos", "an unchecked setting is clamped to the ceiling");
+  assert.deepEqual(checkLimits({ add_repos_max: 1001 }), { ok: false, code: "over_ceiling", field: "add_repos_max", max: 1000 });
+  assert.equal(checkLimits({ add_repos_max: 1000 }).ok, true);
+  // a grant started under a 1000 setting stays valid at admission after the setting is lowered again
+  const g = run(world(), [[start({ patch: { add_repos: names(200) } }), T0]], { add_repos_max: 1000 });
+  assert.equal(admit(g.state, ID, T0 + MIN).elevated, true);
+  assert.equal(admit(g.state, ID, T0 + MIN).profile.repos.length, 201);
+  // the same setting applies to a widened repos list (no bypass); lifting the restriction is a separate raise
+  const wide = (n, limits) => run(world(), [[start({ patch: { repos: ["team/docs", ...names(n)] } }), T0]], limits).receipts[0];
+  assert.equal(wide(50).ok, true);
+  assert.equal(wide(51).code, "bad_repos");
+  assert.equal(wide(51).field, "repos");
+  assert.equal(wide(1000, { add_repos_max: 1000 }).ok, true);
+  assert.equal(wide(1000, { add_repos_max: 999 }).code, "bad_repos");
+  assert.equal(run(world(), [[start({ patch: { repos: [] } }), T0]]).receipts[0].ok, true);
+  // a stored step-2 grant still in add_repos form (200 names) stays valid at admission (checked against the ceiling)
+  const legacy = JSON.parse(JSON.stringify(g.state));
+  const lg = legacy.grants[Object.keys(legacy.grants)[0]];
+  lg.patch = { add_repos: names(200) };
+  assert.equal(admit(legacy, ID, T0 + MIN).elevated, true);
+  lg.patch = { add_repos: names(1001) };
+  assert.equal(admit(legacy, ID, T0 + MIN).elevated, false, "over the ceiling never elevates");
 });
 
 // ---------- purity ----------

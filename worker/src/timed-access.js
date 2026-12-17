@@ -20,11 +20,20 @@
 //   M10 initialisation (emptyState) is separate from loading (loadState validates); damaged state is refused unchanged,
 //      ids / counters / timestamps are validated, an unrepresentable clock is `bad_clock`, never a throw.
 //
-// Step 2b piece 1 (owner answers 2026-12-17, handoff/bridge/briefs/2026-12-17-timed-access-owner-answers.md):
+// Step 2b (owner answers 2026-12-17, handoff/bridge/briefs/2026-12-17-timed-access-owner-answers.md):
 //   Q1 duration: default 60 min, NO maximum by default (max_total_minutes null = unlimited; an "until I end it" grant
 //      has end_at null). A max the owner configures still applies. No hard duration ceiling in code.
 //   Q6 limits: max_active 20 and bulk_rows 50 are settings; the code ceilings are far higher (LIMIT_CEILINGS).
-//   Q2 (any field raisable, with per-field revert) is piece 2b-2; the V1 patch scope below is unchanged for now.
+//   Q2 scope (piece 2b-2): ANY permission field may be raised temporarily (RAISE_RULES below define "raise" per field). Ending a
+//      grant reveals the current permanent base (the before-image is the truth; nothing is copied back).
+//      expires_at may be extended temporarily; the grant still ends at the EARLIER of its own end and that raised
+//      expiry. Credential visibility may be raised by NAME/policy only; the model never carries a token value.
+//      Out of scope (invariants): switching on a disabled row, global locks / kill switches, label / listing
+//      (not permissions), reviving an already-expired connection (no resurrection).
+//      Each raised field records its permanent value: before.normalized_base[field] (the before-image) and the
+//      grant-started event's `raised` list [{field, from, to}]. End / Stop / expiry / reset revert exactly those fields
+//      (admission without the grant = the permanent row). A permanent edit of a permission while the grant runs
+//      ENDS the grant (owner Q3), so the edited value is the one that remains: the edit is the new revert target.
 //
 // State (one document; the later PolicyBook stores the same records in SQLite):
 //   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, active_ids, receipts }
@@ -41,16 +50,22 @@ export const DEFAULT_LIMITS = Object.freeze({
   default_minutes: 60, min_minutes: 1, max_total_minutes: null,
   max_active: 20, // live grants at once (owner Q6 default)
   hard_max_active: 50, // active records incl. overdue ones awaiting reconcile (keeps Stop bounded; owner Q6 "20/50")
+  add_repos_max: 50, // repositories one grant may add with add_repos (owner Q6 rule: default 50, ceiling 1000)
   bulk_rows: 50, // rows per bulk change (owner Q6 default; the bulk action itself is a later step)
   receipt_days: 7, // retry / undo window, 1..30 days (owner Q6: "undo 7 days as proposed"); then a tombstone
   reconcile_batch: 20, // M7: overdue settlements per reconcile pass
 });
 // Code ceilings: settings are clamped to these, never beyond. Deliberately far above the defaults (owner Q6:
 // no 50 ceiling while developing). There is NO duration ceiling (owner Q1).
-export const LIMIT_CEILINGS = Object.freeze({ MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+export const LIMIT_CEILINGS = Object.freeze({ ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
 const RECEIPT_DAYS_MAX = LIMIT_CEILINGS.RECEIPT_DAYS_CEILING, RECONCILE_MAX = LIMIT_CEILINGS.RECONCILE_BATCH_CEILING;
 export const TERMINAL_REASONS = Object.freeze(["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
-export const PATCH_KEYS = Object.freeze(["tier", "add_repos", "full_app_max_risk"]);
+// Owner Q2: every permission field of the classic schema may be raised (enabled / label / listing are not).
+export const RAISABLE = Object.freeze(["tier", "expires_at", "allow_tools", "deny_tools", "repos", "write_branches", "deny_paths", "api_rules", "calls_per_minute",
+  "oauth_idle_days", "workflow_writes", "extra_tokens", "token_choice", "token_access", "full_app", "copy_needs_workflows"]);
+export const PATCH_ALIASES = Object.freeze(["add_repos", "full_app_max_risk"]); // step-2 shorthands, converted to repos / full_app
+export const PATCH_KEYS = Object.freeze([...RAISABLE, ...PATCH_ALIASES]);
+
 export const ACTOR_CLASSES = Object.freeze(["admin", "system/cron", "import", "restore"]); // M5: trusted classes, no free text
 export const ACTIONS = Object.freeze(["start", "extend", "end", "expire", "reconcile", "permanent_edit", "reset", "delete", "revoke", "stop", "resume", "disable_feature", "enable_feature"]);
 // R4: the classic editor's schema, pinned explicitly (worker/src/admin.js connection form, rf()). NOT derived from
@@ -73,7 +88,8 @@ const OWNED_VALIDATORS = {
 // change meaning. deny_paths is NOT here (sent to the runner as an ordered list; equivalence not proven).
 export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
 const FULL_APP_OWNED = ["max_risk", "allow", "deny", "tokens"];
-export const ADD_REPOS_MAX = 50; // PROVISIONAL (A9 / O2): payload cap; revisited with owner Q2 in piece 2b-2
+// technical input bounds for list values (payload sanity, not a scope limit)
+export const PATCH_LIST_MAX = 2000, PATCH_ENTRY_MAX = 200; // a whole list: existing entries + up to ADD_REPOS_CEILING additions
 const REPO_NAME_MAX = 140;
 const MIN = 60000;
 const MAX_MS = 8.64e15;
@@ -146,9 +162,12 @@ const RECEIPT_OK = {
 const REPO_RE = /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/;
 const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const FP_RE = /^[0-9a-f]{32}$/;
+// Never part of a timed grant (owner invariants): switching on a disabled row, global locks / kill switches,
+// credential VALUES (only names / policies are raisable), cosmetic fields.
 const REFUSED_FIELDS = {
-  expires_at: "connection_end_date", oauth_idle_days: "oauth_idle", enabled: "enable_row",
-  token_access: "credentials", token_choice: "credentials", extra_tokens: "credentials", token: "credentials", tokens: "credentials",
+  enabled: "enable_row", label: "not_permission", listing: "not_permission",
+  token: "credentials", tokens: "credentials", token_value: "credentials", secret: "credentials", password: "credentials", pat: "credentials", private_key: "credentials",
+  stop_active: "global_switch", feature_enabled: "global_switch", code_lock: "global_switch", lock: "global_switch", kill_switch: "global_switch", full_app_server: "global_switch",
 };
 
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
@@ -189,6 +208,7 @@ export function resolveLimits(limits = {}) {
   l.hard_max_active = Math.min(l.hard_max_active, LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING);
   l.max_active = Math.min(l.max_active, LIMIT_CEILINGS.MAX_ACTIVE_CEILING, l.hard_max_active);
   l.bulk_rows = Math.min(l.bulk_rows, LIMIT_CEILINGS.BULK_ROWS_CEILING);
+  l.add_repos_max = Math.min(l.add_repos_max, LIMIT_CEILINGS.ADD_REPOS_CEILING);
   if (l.max_total_minutes !== null) l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
   l.default_minutes = Math.max(l.default_minutes, l.min_minutes);
   if (l.max_total_minutes !== null) l.default_minutes = Math.min(l.default_minutes, l.max_total_minutes);
@@ -198,7 +218,7 @@ export function resolveLimits(limits = {}) {
 }
 const isSafePos = (v) => Number.isSafeInteger(v) && v > 0;
 // owner Q6: validate owner settings as SAVED (admin page): refuse rather than clamp a value over its code ceiling.
-const SETTING_CEILING = { max_active: "MAX_ACTIVE_CEILING", hard_max_active: "HARD_MAX_ACTIVE_CEILING", bulk_rows: "BULK_ROWS_CEILING", receipt_days: "RECEIPT_DAYS_CEILING", reconcile_batch: "RECONCILE_BATCH_CEILING" };
+const SETTING_CEILING = { add_repos_max: "ADD_REPOS_CEILING", max_active: "MAX_ACTIVE_CEILING", hard_max_active: "HARD_MAX_ACTIVE_CEILING", bulk_rows: "BULK_ROWS_CEILING", receipt_days: "RECEIPT_DAYS_CEILING", reconcile_batch: "RECONCILE_BATCH_CEILING" };
 export function checkLimits(input = {}) {
   if (!isObj(input)) return { ok: false, code: "bad_limit", field: "limits" };
   for (const k of Object.keys(input)) {
@@ -220,30 +240,149 @@ export function bulkCheck(count, limits) {
 // a duration in minutes from `fromMs` that stays representable as an ISO instant
 const endAfter = (fromMs, minutes) => { const e = fromMs + minutes * MIN; return Number.isFinite(e) && Math.abs(e) <= MAX_MS ? e : NaN; };
 
-// ---------- patch (V1 scope; owner Q2 "everything" follows in piece 2b-2) ----------
+// ---------- patch (owner Q2: any permission field may be raised) ----------
+// A patch is { field: temporary value } for RAISABLE fields (+ the two step-2 shorthands). validatePatch returns the
+// CANONICAL patch: normalized temporary values keyed by field. Each value must be a strict RAISE of the permanent
+// base under that field's rule below; the elevated view is base + patch; when the grant ends the view is simply the
+// (current) permanent base again - nothing is written back. A value classic would refuse is refused (bad_value).
 const no = (code, error, field) => ({ ok: false, code, error, ...(field ? { field } : {}) });
-export function validatePatch(patch, base, { now } = {}) {
+const CTRL_RE = /[\u0000-\u001f\u007f]/;
+const listVal = (v) => {
+  if (!Array.isArray(v) || v.length > PATCH_LIST_MAX) return undefined;
+  const out = [];
+  for (const x of v) { if (typeof x !== "string") return undefined; const t = x.trim(); if (!t || t.length > PATCH_ENTRY_MAX || CTRL_RE.test(t)) return undefined; out.push(t); }
+  return out;
+};
+const lcSet = (a) => new Set(a.map((x) => x.toLowerCase()));
+const covers = (big, small) => { for (const x of small) if (!big.has(x)) return false; return true; }; // big ⊇ small
+const strictSuper = (v, b) => { const V = lcSet(v), B = lcSet(b); return covers(V, B) && V.size > B.size; };
+const ALL = "*";
+// reach as a set or ALL; strict raise = new reach ⊋ old reach
+const reachRaise = (nv, ob) => (nv === ALL ? ob !== ALL : ob !== ALL && covers(nv, ob) && nv.size > ob.size);
+const idleDays = (d) => (d === null ? 30 : d === 0 ? Infinity : d);
+// workflow_writes reach: "off" = nothing, "on" = all, list = includes minus excludes ("all minus excludes" when it has
+// only exclusions). A raise must be PROVABLE from the lists alone (glob subsets are not inferred).
+function workflowRaise(v, b) {
+  if (v === "off" || stable(v) === stable(b)) return false;
+  if (b === "off" || v === "on") return b !== "on";
+  if (b === "on") return false;
+  const inc = (w) => lcSet(w.filter((x) => !x.startsWith("!"))), exc = (w) => lcSet(w.filter((x) => x.startsWith("!")).map((x) => x.slice(1)));
+  const vi = inc(v), ve = exc(v), bi = inc(b), be = exc(b);
+  if (!covers(be, ve)) return false; // v may only drop exclusions
+  if (vi.size === 0) return true; // v = all minus (a subset of b's exclusions)
+  if (bi.size === 0) return false; // b reaches "all minus", v an include list: not provable
+  return covers(vi, bi);
+}
+const tokenReach = (x, tier) => (x === "all" || (x === "default" && tier !== "read-only") ? ALL : x === "none" || x === "default" ? new Set() : lcSet(x));
+const OPEN_LISTS = ["allow_tools", "repos", "write_branches", "api_rules"]; // [] = no restriction
+// field -> (value, base, composed-so-far) => { value } | [code, message]
+const RAISE_RULES = {
+  tier: (v, b) => (!TIERS.includes(v) ? ["bad_tier", `tier must be one of ${TIERS.join(", ")}`] : tierRank(v) <= tierRank(b.tier) ? ["not_a_raise", `tier ${v} is not above ${b.tier}`] : { value: v }),
+  // the connection's end date may be moved LATER (or removed) while the grant runs; it reverts to the permanent
+  // value when the grant ends, and the grant still ends no later than its own end_at
+  expires_at: (v, b) => {
+    if (!b.expires_at) return ["not_a_raise", "the connection has no end date"];
+    if (v === null) return { value: null };
+    if (!isIso(v)) return ["bad_value", "expires_at must be a canonical UTC instant or null"];
+    return instant(v) > instant(b.expires_at) ? { value: v } : ["not_a_raise", "expires_at is not later than the current end date"];
+  },
+  ...Object.fromEntries(OPEN_LISTS.map((k) => [k, (v, b) => {
+    const l = listVal(v);
+    if (!l || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: a list of up to ${PATCH_LIST_MAX} patterns`];
+    if (!b[k].length) return ["not_restricted", `${k} is not restricted; nothing to raise`];
+    if (!l.length) return { value: [] }; // lift the restriction
+    return strictSuper(l, b[k]) ? { value: l } : ["not_a_raise", `${k} must keep every current entry and add at least one`];
+  }])),
+  deny_tools: (v, b) => {
+    const l = listVal(v);
+    if (!l) return ["bad_value", "deny_tools: a list of patterns"];
+    if (!b.deny_tools.length) return ["not_restricted", "nothing is denied"];
+    const V = lcSet(l), B = lcSet(b.deny_tools);
+    return covers(B, V) && V.size < B.size ? { value: l } : ["not_a_raise", "deny_tools may only drop current entries"];
+  },
+  deny_paths: (v, b) => { // ordered list (runner): the temporary list must be a strict subsequence of the base
+    const l = listVal(v);
+    if (!l) return ["bad_value", "deny_paths: a list of patterns"];
+    if (!b.deny_paths.length) return ["not_restricted", "no path is protected"];
+    let i = 0;
+    for (const x of b.deny_paths) if (i < l.length && l[i] === x) i++;
+    return i === l.length && l.length < b.deny_paths.length ? { value: l } : ["not_a_raise", "deny_paths may only drop current entries (order kept)"];
+  },
+  calls_per_minute: (v, b) => {
+    if (b.calls_per_minute === null) return ["not_restricted", "calls are not rate limited"];
+    if (v === null) return { value: null };
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return ["bad_value", "calls_per_minute: a positive number or null (unlimited)"];
+    return v > b.calls_per_minute ? { value: v } : ["not_a_raise", "calls_per_minute is not higher"];
+  },
+  // OPEN (step 3): a sign-in's idle limit is applied at token refresh; the adapter must re-apply the base on end
+  oauth_idle_days: (v, b) => {
+    const p = parseIdleDays(v);
+    if (p === undefined) return ["bad_value", "oauth_idle_days: empty, off, or 1..3650"];
+    return idleDays(p) > idleDays(b.oauth_idle_days) ? { value: p } : ["not_a_raise", "the idle limit is not longer"];
+  },
+  workflow_writes: (v, b) => {
+    const p = parseWorkflowWrites(v);
+    if (p === undefined) return ["bad_value", "workflow_writes: off, on, or a list"];
+    return workflowRaise(p, b.workflow_writes) ? { value: p } : ["not_a_raise", "workflow writes must reach more (provably) than now"];
+  },
+  // credential VISIBILITY by name only; the model never sees a token value
+  extra_tokens: (v, b, c) => {
+    const p = parseExtraTokens(v);
+    if (p === undefined) return ["bad_value", "extra_tokens: default, all, none, or token names"];
+    return reachRaise(tokenReach(p, c.tier), tokenReach(b.extra_tokens, b.tier)) ? { value: p } : ["not_a_raise", "extra tokens must reach more than now"];
+  },
+  token_access: (v, b) => {
+    const p = parseTokenAccess(v);
+    if (p === undefined) return ["bad_value", "token_access: default or token names"];
+    const r = (x) => (x === "default" ? ALL : lcSet(x));
+    return reachRaise(r(p), r(b.token_access)) ? { value: p } : ["not_a_raise", "token access must reach more than now"];
+  },
+  token_choice: (v, b) => {
+    const p = parseTokenChoice(v);
+    if (p === undefined) return ["bad_value", "token_choice: auto, user or reserve"];
+    return b.token_choice !== "auto" && p === "auto" ? { value: p } : ["not_a_raise", "only lifting a pinned identity (to auto) is a raise"];
+  },
+  full_app: (v, b) => {
+    const p = parseFullAppPolicy(v);
+    if (p === undefined) return ["bad_value", "full_app: off or a policy"];
+    if (p === "off") return ["not_a_raise", "switching App commands off is not a raise"];
+    if (!isObj(b.full_app)) return { value: p }; // this connection's App commands on (the server-wide switch stays global)
+    const ok = p.max_risk >= b.full_app.max_risk && covers(lcSet(p.allow), lcSet(b.full_app.allow)) && covers(lcSet(b.full_app.deny), lcSet(p.deny)) && (p.tokens === true || b.full_app.tokens !== true);
+    return ok && stable(p) !== stable(b.full_app) ? { value: p } : ["not_a_raise", "the App policy must allow more (risk >=, allow kept, deny only dropped)"];
+  },
+  copy_needs_workflows: (v, b) => (v !== false ? ["bad_value", "copy_needs_workflows: false"] : b.copy_needs_workflows !== true ? ["not_restricted", "copies are not restricted"] : { value: false }),
+};
+// add_repos: at most `max_repos` names (the add_repos_max setting at Start; at admission the code ceiling, so a
+// later lower setting never invalidates a grant that was valid when it started)
+export function validatePatch(patch, base, { now, admit: atAdmission = false, max_repos = DEFAULT_LIMITS.add_repos_max } = {}) {
   if (!isObj(patch)) return no("bad_patch", "patch must be an object");
   const keys = Object.keys(patch);
   if (!keys.length) return no("empty_patch", "patch changes nothing");
   for (const k of keys) {
     if (own(REFUSED_FIELDS, k)) return no(REFUSED_FIELDS[k], `a timed grant cannot change ${k}`, k);
-    if (!PATCH_KEYS.includes(k)) return no("not_allowed", `a timed grant can only ${PATCH_KEYS.join(", ")}`);
+    if (!PATCH_KEYS.includes(k)) return no("not_allowed", "not a raisable permission field");
   }
+  if (own(patch, "add_repos") && own(patch, "repos")) return no("duplicate_field", "use repos or add_repos, not both", "repos");
+  if (own(patch, "full_app_max_risk") && own(patch, "full_app")) return no("duplicate_field", "use full_app or full_app_max_risk, not both", "full_app");
   if (!isObj(base)) return no("bad_base", "no baseline profile");
   if (!validNow(now)) return no("bad_clock", "eligibility needs the current time");
   const b = normalizeProfile(base, TIERS.includes(base.tier) ? base.tier : DEFAULT_TIER);
   if (!b.enabled) return no("row_disabled", "a timed grant cannot switch on a disabled connection");
-  if (!unexpired(b, now)) return no("row_expired", "the connection has expired; a timed grant cannot extend it");
   const out = {};
-  if (own(patch, "tier")) {
-    if (!TIERS.includes(patch.tier)) return no("bad_tier", `tier must be one of ${TIERS.join(", ")}`, "tier");
-    if (tierRank(patch.tier) <= tierRank(b.tier)) return no("not_a_raise", `tier ${patch.tier} is not above ${b.tier}`, "tier");
-    out.tier = patch.tier;
+  for (const k of RAISABLE) {
+    if (!own(patch, k)) continue;
+    const r = RAISE_RULES[k](patch[k], b, { tier: out.tier || b.tier });
+    if (Array.isArray(r)) return no(r[0], r[1], k);
+    out[k] = r.value;
   }
+  // no resurrection: an expired connection cannot be revived by a grant. At admission a grant that raised the end
+  // date keeps working until the EARLIER of its own end and that raised date (checked by the caller's cutoff).
+  const exp = atAdmission && own(out, "expires_at") ? out.expires_at : b.expires_at;
+  if (exp && !(instant(exp) > now)) return no("row_expired", "the connection has expired; a timed grant cannot revive it");
+  const cap = isSafePos(max_repos) ? Math.min(max_repos, LIMIT_CEILINGS.ADD_REPOS_CEILING) : DEFAULT_LIMITS.add_repos_max;
   if (own(patch, "add_repos")) {
     const a = patch.add_repos;
-    if (!Array.isArray(a) || !a.length || a.length > ADD_REPOS_MAX) return no("bad_repos", `add_repos: 1..${ADD_REPOS_MAX} owner/repo names`, "add_repos");
+    if (!Array.isArray(a) || !a.length || a.length > cap) return no("bad_repos", `add_repos: 1..${cap} owner/repo names`, "add_repos");
     if (!b.repos.length) return no("not_restricted", "the connection already reaches every repository; nothing to add", "add_repos");
     const seen = new Set(), add = [];
     for (const r of a) {
@@ -254,29 +393,38 @@ export function validatePatch(patch, base, { now } = {}) {
       if (b.repos.some((p) => glob(p.toLowerCase(), lc))) return no("already_allowed", "a repository is already allowed", "add_repos");
       seen.add(lc); add.push(r);
     }
-    out.add_repos = add;
+    out.repos = [...b.repos, ...add]; // canonical: the temporary repos list
+  }
+  // the add_repos_max setting counts the repositories ADDED by any route (add_repos or a widened repos list) at
+  // Start; lifting the restriction entirely (repos: []) is its own raise. Admission never re-counts.
+  if (!atAdmission && Array.isArray(out.repos) && out.repos.length) {
+    const had = lcSet(b.repos);
+    const added = new Set(out.repos.map((x) => x.toLowerCase()).filter((x) => !had.has(x))).size;
+    if (added > cap) return no("bad_repos", `at most ${cap} repositories can be added (setting add_repos_max)`, own(patch, "add_repos") ? "add_repos" : "repos");
   }
   if (own(patch, "full_app_max_risk")) {
     const r = patch.full_app_max_risk;
     if (!isInt(r) || r < 1 || r > 5) return no("bad_risk", "full_app_max_risk: 1..5", "full_app_max_risk");
-    if (!isObj(b.full_app)) return no("app_off", "App commands are off for this connection; a timed grant cannot switch them on", "full_app_max_risk");
+    if (!isObj(b.full_app)) return no("app_off", "App commands are off for this connection; use full_app to switch them on", "full_app_max_risk");
     if (r <= b.full_app.max_risk) return no("not_a_raise", `App risk ${r} is not above ${b.full_app.max_risk}`, "full_app_max_risk");
-    out.full_app_max_risk = r;
+    out.full_app = { ...b.full_app, max_risk: r };
   }
+  if (tokenAccessProblem(applyPatch(b, out))) return no("token_conflict", "the raised token settings contradict each other (pin vs allowed tokens)", "token_choice");
   return { ok: true, patch: out };
 }
 
+// the elevated view: the permanent base with the canonical temporary values (step-2 shorthands still understood)
 export function applyPatch(base, patch) {
   const b = normalizeProfile(base, base.tier);
   const p = {};
-  if (patch.tier) p.tier = patch.tier;
+  for (const k of RAISABLE) if (own(patch, k)) p[k] = clone(patch[k]);
   if (patch.add_repos) p.repos = [...b.repos, ...patch.add_repos];
   if (patch.full_app_max_risk) p.full_app = { ...b.full_app, max_risk: patch.full_app_max_risk };
   return normalizeProfile({ ...b, ...p }, b.tier);
 }
-// the connection end date (ms; Infinity = none; NaN = unparseable)
-const expiryMs = (base) => {
-  const v = base && base.expires_at;
+// the connection end date while the grant runs: a raised one (patch) or the permanent one (ms; Infinity = none)
+const expiryMs = (base, patch) => {
+  const v = isObj(patch) && own(patch, "expires_at") ? patch.expires_at : base && base.expires_at;
   return v === null || v === undefined || v === "" ? Infinity : instant(v);
 };
 
@@ -323,7 +471,7 @@ export function loadState(raw) {
     const s = Date.parse(g.start_at), e = g.end_at === null ? Infinity : Date.parse(g.end_at);
     if (!(e > s)) return bad("grant interval " + gid);
     if (!isObj(g.patch) || !isObj(g.before) || !isObj(g.before.normalized_base)) return bad("grant body " + gid);
-    // R6: a stored cutoff must be exactly the one its own before-image implies; absent =
+    // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
     // derived for older states; null = no cutoff at all (until ended, no connection end date)
     const cut = effectiveEndMs(g, g.before.normalized_base);
     if (cut === -Infinity || Number.isNaN(cut)) return bad("grant cutoff " + gid);
@@ -357,12 +505,13 @@ export function loadState(raw) {
 }
 
 // ---------- admission (call-time decision; zero writes) ----------
-// effective end = the EARLIER of the grant's own end (null = until ended, owner Q1) and the connection's
-// expires_at. Never later than end_at. Invalid data -> -Infinity (already ended).
+// effective end = the EARLIER of the grant's own end (null = until ended) and the connection end date that applies
+// while it runs (a raised expires_at from the grant's patch, else the base's). Never later than end_at. Invalid
+// data -> -Infinity (already ended).
 export function effectiveEndMs(grant, base) {
   if (!isObj(grant)) return -Infinity;
   const end = grant.end_at === null ? Infinity : instant(grant.end_at);
-  const exp = expiryMs(base);
+  const exp = expiryMs(base, grant.patch);
   if (Number.isNaN(end) || Number.isNaN(exp)) return -Infinity;
   return Math.min(end, exp);
 }
@@ -396,13 +545,14 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!isVer(grant.base_policy_rev, 1) || grant.base_policy_rev !== policy_rev) return baseOnly("policy_rev");
     if (!isVer(grant.grant_rev, 1)) return baseOnly("grant_rev");
     if (base.enabled !== true) return baseOnly("disabled");
-    if (!unexpired(base, now)) return baseOnly("connection_expired");
+    const raisesExpiry = isObj(grant.patch) && own(grant.patch, "expires_at");
+    if (!raisesExpiry && !unexpired(base, now)) return baseOnly("connection_expired");
     const start = instant(grant.start_at), end = grant.end_at === null ? Infinity : instant(grant.end_at);
     const endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
     if (!Number.isFinite(start) || Number.isNaN(end) || !(end > start)) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
     if (!(now < endMs)) return baseOnly(now < end ? "connection_expired" : "ended");
-    const v = validatePatch(grant.patch, base, { now });
+    const v = validatePatch(grant.patch, base, { now, admit: true, max_repos: LIMIT_CEILINGS.ADD_REPOS_CEILING });
     if (!v.ok) return baseOnly("bad_patch:" + v.code);
     return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: isoOrNull(endMs) };
   } catch {
@@ -627,7 +777,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (d === null ? L.max_total_minutes !== null : !isSafePos(d) || d < L.min_minutes || (L.max_total_minutes !== null && d > L.max_total_minutes)) return durErr();
       const endMs = d === null ? Infinity : endAfter(now, d);
       if (Number.isNaN(endMs)) return durErr();
-      const v = validatePatch(action.patch, row.profile, { now });
+      const v = validatePatch(action.patch, row.profile, { now, max_repos: L.add_repos_max });
       if (!v.ok) return done(refuse(v.code, v.error, v.field ? { field: v.field } : {}));
       if (!isVer(state.seq + 1, 1)) return done(refuse("corrupt_state", "sequence exhausted"));
       const gid = `tg_${action.id}_${row.generation}_${state.seq + 1}`;
@@ -639,11 +789,12 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
         before: { stored: row.stored, raw_base: clone(row.raw_base), normalized_base: clone(row.profile) },
         actor_ref: actor, request_id: rid, state: "active",
       };
-      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6 (+ a raised end date)
       state.grants[gid] = g;
       state.active_ids.push(gid);
       const eff = g.effective_end_at;
-      emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch) });
+      emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch),
+        raised: Object.keys(g.patch).sort().map((f) => ({ field: f, from: clone(g.before.normalized_base[f]), to: clone(g.patch[f]) })) });
       return done({ ok: true, grant_id: gid, grant_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff });
     }
     case "extend": {
@@ -663,7 +814,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
         return done(refuse("bad_duration", unlimited ? `add_minutes: ${L.min_minutes} or more whole minutes, or null (until ended)` : `add_minutes: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
       const oldEnd = instant(g.end_at), startMs = instant(g.start_at);
       // capped by a configured maximum from the start AND by the connection end date that applies while it runs
-      const cap = Math.min(unlimited ? Infinity : startMs + L.max_total_minutes * MIN, expiryMs(row.profile));
+      const cap = Math.min(unlimited ? Infinity : startMs + L.max_total_minutes * MIN, expiryMs(row.profile, g.patch));
       const want = add === null ? Infinity : endAfter(oldEnd, add);
       if (Number.isNaN(want)) return done(refuse("bad_duration", "the new end is not representable"));
       const newEnd = Math.min(want, cap);
