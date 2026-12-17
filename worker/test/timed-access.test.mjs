@@ -1784,6 +1784,85 @@ test("2b-4 blocker 5: credentials / opaque row data are never copied into a gran
   assert.equal(loadState(extra).ok, false);
 });
 
+// ---------- piece 2b-5 (gaOA01 re-review 62d57435) ----------
+test("2b-5 blocker 2: Extend verifies the current revision's terms; a mismatch is refused (no new hash, no elevation)", () => {
+  const g = started();
+  const gid = g.receipts[0].grant_id;
+  for (const [name, mut] of [
+    ["patch swapped for another legal raise", (x) => { x.patch = { tier: "full" }; }],
+    ["end moved", (x) => { x.end_at = isoAt(T0 + 600 * MIN); x.effective_end_at = x.end_at; }],
+    ["hash of other terms", (x) => { x.terms_hash = termsHash({ ...x, patch: { tier: "full" } }); }],
+    ["non-canonical patch re-hashed", (x) => { x.patch = { add_repos: ["team/x"] }; x.terms_hash = termsHash(x); }],
+  ]) {
+    const st = JSON.parse(JSON.stringify(g.state)); mut(st.grants[gid]);
+    const before = JSON.stringify(st.grants[gid]);
+    const r = applyTimed(st, extOf(g.receipts[0]), { now: T0 + MIN });
+    assert.equal(r.receipt.ok, false, name);
+    assert.equal(r.receipt.code, "terms_mismatch", name);
+    assert.equal(JSON.stringify(r.state.grants[gid]), before, name + ": no new hash, nothing changed");
+    assert.deepEqual(r.events, [], name);
+    assert.equal(admit(r.state, ID, T0 + 2 * MIN).elevated, false, name + ": no elevation");
+  }
+  // the untouched grant still extends (control)
+  assert.equal(run(g.state, [[extOf(g.receipts[0]), T0 + MIN]]).receipts[0].ok, true);
+});
+
+test("2b-5 blocker 5: reload deep-checks the before-image (unknown nested members / wrong types / non-canonical refused)", () => {
+  const s0 = world(); s0.rows[ID] = rowFrom(RESTRICTED_RAW);
+  const st = run(s0, [[start({ patch: { tier: "full" } }), T0]]).state;
+  const gid = Object.keys(st.grants)[0];
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true, "control");
+  for (const [name, mut] of [
+    ["unknown member inside full_app", (nb) => { nb.full_app.client_secret = "SENTINEL"; }],
+    ["unknown member inside a list entry", (nb) => { nb.repos = [{ name: "team/docs", token: "x" }]; }],
+    ["wrong type", (nb) => { nb.calls_per_minute = "10"; }],
+    ["non-canonical tier", (nb) => { nb.tier = "admin"; }],
+    ["non-canonical token list", (nb) => { nb.token_access = "main"; }],
+    ["nested object where a string belongs", (nb) => { nb.expires_at = { at: "x" }; }],
+  ]) {
+    const bad = JSON.parse(JSON.stringify(st)); mut(bad.grants[gid].before.normalized_base);
+    assert.equal(loadState(bad).ok, false, name);
+    const r = applyTimed(bad, { type: "stop", request_id: "z" }, { now: T0 + MIN });
+    assert.equal(r.receipt.code, "corrupt_state", name);
+    assert.deepEqual(r.state, bad, name + ": unchanged");
+    assert.equal(admit(bad, ID, T0 + MIN).available, false, name + ": damaged state never elevates");
+  }
+});
+
+test("2b-5 NEW: removing a duplicate permanent repo entry keeps the grant valid on BOTH repo routes (distinct counting)", () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => "team/x" + i);
+  const dup = { tier: "read-only", repos: ["team/docs", "team/docs"] };
+  for (const [route, patch] of [["add_repos", { add_repos: names(1000) }], ["repos", { repos: ["team/docs", "team/docs", ...names(1000)] }]]) {
+    const s0 = world(); s0.rows[ID] = rowFrom(dup);
+    const g = run(s0, [[start({ patch }), T0]], { add_repos_max: 1000 });
+    assert.equal(g.receipts[0].ok, true, route + " " + JSON.stringify(g.receipts[0]));
+    const gid = g.receipts[0].grant_id;
+    assert.equal(g.state.grants[gid].patch.repos.length, 1001, route + ": canonical list is de-duplicated");
+    assert.equal(admit(g.state, ID, T0 + MIN).elevated, true, route + ": elevated before");
+    // remove only the duplicate: same permission -> grant kept, policy_rev unchanged ...
+    const e = run(g.state, [[partial({ repos: ["team/docs"] }), T0 + 2 * MIN]]);
+    assert.equal(e.receipts[0].ok, true);
+    assert.equal(e.receipts[0].permission, false, route);
+    assert.equal(e.receipts[0].kept_grant, gid, route);
+    assert.equal(e.state.rows[ID].policy_rev, 1, route);
+    // ... and the next admission still elevates (was: bad_patch:bad_value)
+    const d = admit(e.state, ID, T0 + 3 * MIN);
+    assert.equal(d.elevated, true, route + ": " + d.reason);
+    assert.equal(d.profile.repos.length, 1001);
+    // adding the duplicate back is also not a permission change and keeps it
+    const back = run(e.state, [[partial({ repos: ["team/docs", "TEAM/DOCS"] }, "r-back"), T0 + 4 * MIN]]);
+    assert.equal(back.receipts[0].kept_grant, gid);
+    assert.equal(admit(back.state, ID, T0 + 5 * MIN).elevated, true, route + ": duplicate added back");
+  }
+  // 1001 DISTINCT additions are still refused, duplicates or not
+  const s1 = world(); s1.rows[ID] = rowFrom(dup);
+  assert.equal(run(s1, [[start({ patch: { repos: ["team/docs", ...names(1001)] } }), T0]], { add_repos_max: 1000 }).receipts[0].code, "bad_value");
+  assert.equal(run(s1, [[start({ patch: { repos: ["team/docs", ...names(1000), ...names(1000)] } }), T0]], { add_repos_max: 1000 }).receipts[0].ok, true, "a repeated addition counts once");
+  // de-duplication is case-insensitive (enforcement matches case-insensitively); the first spelling is kept
+  const ci = run(s1, [[start({ patch: { repos: ["team/docs", "TEAM/DOCS", "Team/New", "team/new"] } }), T0]]);
+  assert.deepEqual(ci.state.grants[ci.receipts[0].grant_id].patch.repos, ["team/docs", "Team/New"]);
+});
+
 // ---------- purity ----------
 test("purity: never mutates input; same input -> same output; deep-independent output; no clock/env/network", () => {
   const s = deepFreeze(started().state);

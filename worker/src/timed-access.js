@@ -267,6 +267,8 @@ const listVal = (v, max) => {
   return out;
 };
 const lcSet = (a) => new Set(a.map((x) => x.toLowerCase()));
+// canonical list: de-duplicated case-insensitively (enforcement matches any-of, case-insensitive), first spelling kept
+const dedupe = (a) => { const seen = new Set(); return a.filter((x) => { const k = x.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); };
 const covers = (big, small) => { for (const x of small) if (!big.has(x)) return false; return true; }; // big ⊇ small
 const strictSuper = (v, b) => { const V = lcSet(v), B = lcSet(b); return covers(V, B) && V.size > B.size; };
 const ALL = "*";
@@ -315,14 +317,19 @@ const RAISE_RULES = {
     return instant(v) > instant(b.expires_at) ? { value: v } : ["not_a_raise", "expires_at is not later than the current end date"];
   },
   ...Object.fromEntries(OPEN_LISTS.map((k) => [k, (v, b) => {
-    const l = listVal(v, b[k].length + PATCH_LIST_MAX);
-    if (!l || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: the current entries plus up to ${PATCH_LIST_MAX} more`];
+    // bounds count DISTINCT entries (a duplicate in the permanent list never changes the decision): raw payload up
+    // to 2x (distinct permanent + additions), canonical value = de-duplicated, at most distinct permanent + 1000
+    const room = lcSet(b[k]).size + PATCH_LIST_MAX;
+    const raw = listVal(v, 2 * room);
+    const l = raw && dedupe(raw);
+    if (!l || l.length > room || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: the current entries plus up to ${PATCH_LIST_MAX} more`];
     if (!b[k].length) return ["not_restricted", `${k} is not restricted; nothing to raise`];
     if (!l.length) return { value: [] }; // lift the restriction
     return strictSuper(l, b[k]) ? { value: l } : ["not_a_raise", `${k} must keep every current entry and add at least one`];
   }])),
   deny_tools: (v, b) => {
-    const l = listVal(v, b.deny_tools.length);
+    const raw = listVal(v, 2 * lcSet(b.deny_tools).size);
+    const l = raw && dedupe(raw);
     if (!l) return ["bad_value", "deny_tools: a list of patterns"];
     if (!b.deny_tools.length) return ["not_restricted", "nothing is denied"];
     const V = lcSet(l), B = lcSet(b.deny_tools);
@@ -510,6 +517,11 @@ export function loadState(raw) {
     if (Object.keys(g.before).sort().join(",") !== "normalized_base,policy_rev,row_rev,stored" || typeof g.before.stored !== "boolean"
       || !isVer(g.before.policy_rev, 1) || !isVer(g.before.row_rev, 1) || g.before.policy_rev !== g.base_policy_rev
       || Object.keys(g.before.normalized_base).sort().join(",") !== [...PERMISSION_FIELDS].sort().join(",")) return bad("grant before " + gid);
+    { // deep: every nested value must be exactly what normalization produces (unknown nested members, wrong types,
+      // non-canonical forms are refused, never carried across a reload)
+      const nb = g.before.normalized_base;
+      if (!TIERS.includes(nb.tier) || stable(permissionView(normalizeProfile(nb, nb.tier))) !== stable(nb)) return bad("grant before " + gid);
+    }
     if (!FP_RE.test(g.terms_hash)) return bad("grant terms " + gid);
     // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
     // derived for older states; null = no cutoff at all (until ended, no connection end date)
@@ -864,6 +876,11 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (action.stop_epoch !== state.stop_epoch || g.stop_epoch !== state.stop_epoch) return done(refuse("stale_stop", "an emergency stop or switch change happened since the request was made", { stop_epoch: state.stop_epoch }));
       if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation }));
       if (action.grant_rev !== g.grant_rev) return done(refuse("stale_grant", "the grant changed since the request was made", { grant_rev: g.grant_rev, end_at: g.end_at }));
+      // blocker 2: the CURRENT revision must carry its approved canonical terms; a mismatch is refused (no new hash,
+      // no elevation) - Extend never launders altered terms into a new approved revision
+      if (g.terms_hash !== termsHash(g)) return done(refuse("terms_mismatch", "the stored grant does not match its approved terms; nothing was extended"));
+      { const cv = validatePatch(g.patch, row.profile, { now, admit: true, max_repos: LIMIT_CEILINGS.ADD_REPOS_CEILING });
+        if (!cv.ok || stable(cv.patch) !== stable(g.patch)) return done(refuse("terms_mismatch", "the stored grant does not match its approved terms; nothing was extended")); }
       if (g.end_at === null) return done(refuse("no_deadline", "this grant runs until it is ended; there is nothing to extend"));
       // add_minutes null = turn it into an "until ended" grant (only while no maximum is configured)
       const add = action.add_minutes;
