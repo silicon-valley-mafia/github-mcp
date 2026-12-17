@@ -70,14 +70,35 @@ jobs:
   # shown as the job summary).
   # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
   # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
-  # Time: the script runs twice (source + bundle), each with up to 900 s of clicking (CLICK_ALL_BUDGET_S) -> 40 minutes.
+  # Time: one run over all pages with 900 s left 92 controls of /admin/all unused (run 50053627564). So the work is split
+  # into 4 parallel jobs: {source, bundle} x {pages = the 8 single pages + viewport/theme pass, all = /admin/all only}.
+  # Each job clicks for up to CLICK_ALL_BUDGET_S; coverage must still be complete in every job.
   click-all:
+    name: click-all (${{ matrix.target }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [source, bundle]
+        shard: [pages, all]
+        include:
+          - shard: pages
+            pages: /admin,/admin/connections,/admin/tokens,/admin/apps,/admin/commands,/admin/server,/admin/maintenance,/admin/usage
+            budget: "1500"
+            no_views: ""
+          - shard: all
+            pages: /admin/all
+            budget: "2100"
+            no_views: "1"
     env:
       # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
       # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
       CLICK_ALL_FAIL_SILENT: "1"
+      CLICK_ALL_PAGES: ${{ matrix.pages }}
+      CLICK_ALL_BUDGET_S: ${{ matrix.budget }}
+      CLICK_ALL_NO_VIEWS: ${{ matrix.no_views }}
+      OUT: /tmp/click-all/${{ matrix.target }}-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -94,20 +115,18 @@ jobs:
           sudo apt-get update -qq >/dev/null 2>&1 || { echo "::warning::apt update failed - switching off the packages.microsoft.com source and retrying"; sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f; sudo apt-get update -qq; }
           npx playwright install --with-deps chromium
       - name: Bundle the Worker like wrangler (keepNames)
+        if: matrix.target == 'bundle'
         run: |
           /tmp/pw/node_modules/.bin/esbuild worker/src/index.js --bundle --format=esm --platform=neutral \
             --keep-names --target=es2022 --outfile=/tmp/worker-bundle.mjs --log-level=warning
-      - name: Click-all inventory on the source
+      - name: Click-all (${{ matrix.target }}, ${{ matrix.shard }})
         working-directory: worker
         run: |
-          mkdir -p /tmp/click-all/source
-          PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/source node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/source/log.txt
-      - name: Click-all inventory on the bundle (as deployed)
-        if: always()
-        working-directory: worker
-        run: |
-          mkdir -p /tmp/click-all/bundle
-          PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/bundle WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/bundle/log.txt
+          mkdir -p "$OUT"
+          if [ "${{ matrix.target }}" = bundle ]; then export WORKER_MODULE=/tmp/worker-bundle.mjs; fi
+          # CLICK_ALL_NO_VIEWS="" must count as unset for the script
+          [ -n "$CLICK_ALL_NO_VIEWS" ] || unset CLICK_ALL_NO_VIEWS
+          PW_DIR=/tmp/pw OUT_DIR="$OUT" node test-browser/admin-click-all.mjs 2>&1 | tee "$OUT/log.txt"
       - name: No made-up secret in what gets uploaded
         if: always()
         run: |
@@ -123,16 +142,13 @@ jobs:
       - name: Report (job summary)
         if: always()
         run: |
-          for d in source bundle; do
-            f=/tmp/click-all/$d/admin-click-all-report.md
-            if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "## Admin click-all: $d - no report was written (see the log)" >> "$GITHUB_STEP_SUMMARY"; fi
-            echo >> "$GITHUB_STEP_SUMMARY"
-          done
+          f=$OUT/admin-click-all-report.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "## Admin click-all: ${{ matrix.target }} ${{ matrix.shard }} - no report was written (see the log)" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Inventory + report + logs + screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: admin-click-all
+          name: admin-click-all-${{ matrix.target }}-${{ matrix.shard }}
           path: /tmp/click-all
           retention-days: 7
           if-no-files-found: warn
