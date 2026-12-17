@@ -64,3 +64,81 @@ jobs:
           path: /tmp/shots
           retention-days: 3
           if-no-files-found: ignore
+  # "Click every button" check (worker/test-browser/admin-click-all.mjs): login, control inventory of every admin page,
+  # then every visible, enabled control on every page is used once, then every page is opened at 390x844 and 1400x900 in
+  # light and dark (overflow, contrast, screenshots). Findings: inventory JSON, log.txt, admin-click-all-report.md (also
+  # shown as the job summary).
+  # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
+  # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
+  # Time: one run over all pages with 900 s left 92 controls of /admin/all unused (run 50053627564). So the work is split
+  # into 4 parallel jobs: {source, bundle} x {pages = every single page + viewport/theme pass, all = /admin/all only}.
+  # Only the shard NAME is passed (CLICK_ALL_SHARD): the script derives both page lists from its own PAGES list, so a
+  # page is always clicked by exactly one shard; the shard also sets the click budget (pages 1500 s, all 2100 s) and
+  # which one runs the viewport pass. Coverage must still be complete in every job. Before the login the script runs a
+  # self-test of its click helper (a Save that is disabled once its box is filled must count as failed).
+  click-all:
+    name: click-all (${{ matrix.target }}, ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [source, bundle]
+        shard: [pages, all]
+    env:
+      # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
+      # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
+      CLICK_ALL_FAIL_SILENT: "1"
+      CLICK_ALL_SHARD: ${{ matrix.shard }}
+      OUT: /tmp/click-all/${{ matrix.target }}-${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: Install esbuild + Playwright (Chromium)
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null
+          npm i --no-audit --no-fund esbuild@0.25 playwright@1
+          # 2026-12-14: packages.microsoft.com answered 403 to GitHub runners and broke --with-deps (apt update failed).
+          # Nothing here needs Microsoft's apt repo: if the update fails, switch off only that source and try again.
+          sudo apt-get update -qq >/dev/null 2>&1 || { echo "::warning::apt update failed - switching off the packages.microsoft.com source and retrying"; sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f; sudo apt-get update -qq; }
+          npx playwright install --with-deps chromium
+      - name: Bundle the Worker like wrangler (keepNames)
+        if: matrix.target == 'bundle'
+        run: |
+          /tmp/pw/node_modules/.bin/esbuild worker/src/index.js --bundle --format=esm --platform=neutral \
+            --keep-names --target=es2022 --outfile=/tmp/worker-bundle.mjs --log-level=warning
+      - name: Click-all (${{ matrix.target }}, ${{ matrix.shard }})
+        working-directory: worker
+        run: |
+          mkdir -p "$OUT"
+          if [ "${{ matrix.target }}" = bundle ]; then export WORKER_MODULE=/tmp/worker-bundle.mjs; fi
+          PW_DIR=/tmp/pw OUT_DIR="$OUT" node test-browser/admin-click-all.mjs 2>&1 | tee "$OUT/log.txt"
+      - name: No made-up secret in what gets uploaded
+        if: always()
+        run: |
+          # Every canary of click-all-server.mjs holds the word CANARY; redacted text says [redacted]. A file that still
+          # holds one is removed (so it is neither uploaded nor shown in the summary) and the job fails.
+          hits=$(grep -rl --binary-files=text -e CANARY /tmp/click-all 2>/dev/null || true)
+          if [ -n "$hits" ]; then
+            echo "::error::made-up secret (canary) found in files written by the run - withheld from the artifact: $(echo "$hits" | tr "\\n" " ")"
+            echo "$hits" | xargs -r rm -f
+            exit 1
+          fi
+          echo "no canary in /tmp/click-all ($(find /tmp/click-all -type f 2>/dev/null | wc -l) files)"
+      - name: Report (job summary)
+        if: always()
+        run: |
+          f=$OUT/admin-click-all-report.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "## Admin click-all: ${{ matrix.target }} ${{ matrix.shard }} - no report was written (see the log)" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Inventory + report + logs + screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: admin-click-all-${{ matrix.target }}-${{ matrix.shard }}
+          path: /tmp/click-all
+          retention-days: 7
+          if-no-files-found: warn
