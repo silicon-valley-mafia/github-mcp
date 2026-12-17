@@ -17,6 +17,10 @@ const run = async (name) => {
 const a = await run("probe-a");
 console.log(JSON.stringify(a));
 assert.equal(a.read.shadow_only, true, "read over RPC"); assert.equal(a.read.available, false, "fresh object: never a grant");
+// step 3c: seed over RPC, then the seeded row reads as available, generation 1, no grant
+assert.equal(a.seed.ok, true, "seed over RPC: " + JSON.stringify(a.seed));
+assert.deepEqual(a.seed.counts, { seeded: 2 });
+assert.equal(a.readSeeded.available, true); assert.equal(a.readSeeded.row.generation, 1); assert.equal(a.readSeeded.grant, null);
 assert.equal(a.enable.ok, true, "command over RPC"); assert.equal(a.enable.shadow_only, true);
 assert.deepEqual(a.replay.receipt, a.enable.receipt, "same request id -> same stored receipt");
 assert.equal(a.replay.events, 0, "a replay writes nothing");
@@ -29,6 +33,7 @@ assert.equal(a.noOtherRpc, "refused", "RPC surface = read + command");
 const b = await run("probe-a");
 assert.deepEqual(b.enable.receipt, a.enable.receipt, "receipt persisted across requests");
 assert.equal(b.enable.events, 0, "replay writes nothing");
+assert.equal(b.seed.ok, true); assert.deepEqual(b.seed.counts, { in_sync: 2 }, "a newer snapshot with the same content is in sync");
 // a different object starts fresh
 const c = await run("probe-c");
 assert.equal(c.enable.ok, true);

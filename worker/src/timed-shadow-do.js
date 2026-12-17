@@ -21,7 +21,10 @@
 // rows of loaded grants, and the ONE receipt of the request id. History is never loaded.
 // A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
 // COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
-import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS } from "./timed-access.js";
+import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS, permissionKey, fingerprint } from "./timed-access.js";
+import { translateRow, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
+const SEED_RID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CONN_ID = /^[a-f0-9]{16}$/;
 
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
 export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
@@ -46,6 +49,8 @@ const unavailable = (reason) => ({ ok: false, available: false, shadow_only: tru
 // admission reasons that are VERIFIED baseline facts (only after the grant itself was verified, see read())
 export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_off", "stopped", "ended", "not_started", "connection_expired", "disabled"]);
 
+// step 3c: per-connection sync marks (sync: {snapshot_at, digest, state, reason}) and seed receipts (seeds: {fp, at, result})
+export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
@@ -76,7 +81,7 @@ export const SQL = Object.freeze({
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
 });
 export const ALL_STATEMENTS = Object.freeze([
-  ...["rows", "epochs", "events"].map(SQL.createKV), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
+  ...["rows", "epochs", "events", ...SEED_TABLES].map(SQL.createKV), ...SEED_TABLES.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
@@ -95,7 +100,7 @@ export class TimedShadowCore {
     this.sql = ctx.storage.sql;
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
-    for (const t of ["rows", "epochs", "events"]) this.sql.exec(SQL.createKV(t));
+    for (const t of ["rows", "epochs", "events", ...SEED_TABLES]) this.sql.exec(SQL.createKV(t));
     for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
   }
 
@@ -113,7 +118,7 @@ export class TimedShadowCore {
     const gates = this.#rows(SQL.gate);
     if (gates.length === 0) {
       // fresh only when EVERY table is empty (an events-only or rows-only database is damaged, never re-initialised)
-      for (const t of ["rows", "grants", "receipts", "events", "releases"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
+      for (const t of ["rows", "grants", "receipts", "events", "releases", ...SEED_TABLES]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
       return { raw: emptyState(), bodies, fresh: true };
     }
     if (gates.length !== 1 || gates[0].id !== GATE) throw new Corrupt("bad_gate");
@@ -251,6 +256,7 @@ export class TimedShadowCore {
   command(action) {
     const now = this.clock();
     const a = isObj(action) ? action : {};
+    if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -275,6 +281,125 @@ export class TimedShadowCore {
     return out;
   }
 
+  // ---------- step 3c: seed / reconcile selected classic rows (shadow only) ----------
+  // action = { type: "seed", request_id, snapshot_at, default_tier, rows: [{ id, classic }] }
+  //   rows         selected connections from ONE read-only classic snapshot: classic = data.connections[id] as stored
+  //                (undefined / null = the row inherits); id is the server-derived connection id. At most bulk_rows.
+  //   snapshot_at  the server time the classic snapshot was read (orders seeds; arrival order is never used)
+  //   default_tier the deployment's default tier at that read
+  // Per row, translated on a copy with timed-classic.js translateRow (no labels, opaque extensions or credential
+  // values; stored vs inherited preserved), compared with the shadow row:
+  //   absent / deleted                    -> "seeded" (a new generation; grants are NEVER created by a seed)
+  //   same content                        -> "in_sync"
+  //   same permissions, other content     -> "updated" (row_rev + 1; a live grant is kept, like a rename)
+  //   different permissions               -> "fenced": generation + 1 with the classic content; the old grant can
+  //                                          never apply again and is settled ("revoked") in the same transaction
+  //   older snapshot than the last one    -> "stale_snapshot" (nothing changes)
+  //   same snapshot time, other content   -> "ambiguous": fenced (generation + 1, content kept) and UNSYNCHRONIZED
+  //   uncomparable classic data           -> "unsynchronized": fenced, content kept; read() answers unavailable
+  //                                          "unsynchronized" until a later valid seed
+  // A changed default tier fences every active grant of an inherited row (its permissions moved with the default).
+  // Idempotent by request_id (same request -> stored result, zero writes; other content -> request_id_reused).
+  #seed(a, now) {
+    const refuse = (c) => ({ ok: false, shadow_only: true, code: c });
+    if (!validClock(now)) return refuse("bad_clock");
+    if (typeof a.request_id !== "string" || !SEED_RID.test(a.request_id)) return refuse("request_id_required");
+    const snapMs = typeof a.snapshot_at === "string" ? Date.parse(a.snapshot_at) : NaN;
+    if (!Number.isFinite(snapMs) || new Date(snapMs).toISOString() !== a.snapshot_at || snapMs > now + 60000) return refuse("bad_snapshot_at");
+    if (!TIERS_OK.includes(a.default_tier)) return refuse("bad_default_tier");
+    const max = resolveLimits(this.limits).bulk_rows;
+    if (!Array.isArray(a.rows) || a.rows.length < 1 || a.rows.length > max) return refuse("bad_rows");
+    const ids = [];
+    for (const r of a.rows) {
+      if (!isObj(r) || typeof r.id !== "string" || !CONN_ID.test(r.id) || Object.keys(r).some((k) => k !== "id" && k !== "classic")) return refuse("bad_rows");
+      ids.push(r.id);
+    }
+    if (new Set(ids).size !== ids.length) return refuse("duplicate_id");
+    let fp;
+    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows }); } catch { return refuse("bad_rows"); }
+    let out;
+    try {
+      this.storage.transactionSync(() => {
+        const prev = this.#rows(SQL.byId("seeds"), a.request_id);
+        if (prev.length) { // replay: stored result, zero writes
+          const p = this.#parse(prev[0].body);
+          if (!isObj(p) || typeof p.fp !== "string" || !isObj(p.result)) throw new Corrupt("bad_seed_receipt");
+          out = p.fp === fp ? { ...p.result, replay: true } : refuse("request_id_reused");
+          return;
+        }
+        const L = this.#load({ rowIds: ids, grants: "all" });
+        const raw = L.raw;
+        if (!L.fresh && !loadState(raw).ok) throw new Corrupt("corrupt_state");
+        const results = {}, events = [], syncWrites = [];
+        const at = new Date(now).toISOString();
+        const fenceAll = new Set();
+        if (raw.default_tier !== a.default_tier) {
+          // the default moved: inherited rows changed permissions; fence their live grants (bounded: active grants)
+          for (const gid of raw.active_ids) { const g = raw.grants[gid], r = g && raw.rows[g.connection_id]; if (r && !r.deleted && !r.stored) fenceAll.add(g.connection_id); }
+          raw.default_tier = a.default_tier;
+        }
+        const bump = (id, row, content) => {
+          const next = { generation: row.generation + 1, policy_rev: row.policy_rev + 1, row_rev: row.row_rev + 1, stored: content.stored, raw_base: content.raw_base, profile: content.profile };
+          raw.rows[id] = next;
+          return next;
+        };
+        for (const r of [...a.rows].sort((x, y) => (x.id < y.id ? -1 : 1))) {
+          const id = r.id;
+          const syncRows = this.#rows(SQL.byId("sync"), id);
+          const sync = syncRows.length ? this.#parse(syncRows[0].body) : null;
+          if (sync !== null && (!isObj(sync) || typeof sync.snapshot_at !== "string" || typeof sync.digest !== "string")) throw new Corrupt("bad_sync");
+          const t = translateRow(r.classic === undefined ? null : r.classic, id, { default_tier: a.default_tier });
+          const digest = t.ok ? fingerprint({ stored: t.row.stored, raw: t.row.raw_base, tier: a.default_tier }) : "uncomparable";
+          const cur = own(raw.rows, id) ? raw.rows[id] : null;
+          if (sync && Date.parse(sync.snapshot_at) > snapMs) { results[id] = "stale_snapshot"; continue; }
+          const sameSnap = sync && sync.snapshot_at === a.snapshot_at;
+          if (sameSnap && sync.digest === digest) { results[id] = "in_sync"; continue; } // duplicate observation
+          let outcome, state = "synced", reason;
+          if (!t.ok || (sameSnap && sync.digest !== digest)) {
+            outcome = t.ok ? "ambiguous" : "unsynchronized"; state = "unsynchronized"; reason = t.ok ? "same_snapshot_other_content" : code(t.code || t.reason || "uncomparable");
+            if (cur && !cur.deleted) bump(id, cur, cur); // fence: old grants can never apply again; content kept
+          } else if (!cur || cur.deleted) {
+            raw.rows[id] = { ...t.row, generation: cur ? cur.generation : 1 };
+            outcome = "seeded";
+          } else if (cur.stored === t.row.stored && fingerprint(cur.raw_base) === fingerprint(t.row.raw_base) && !fenceAll.has(id)) {
+            outcome = "in_sync";
+          } else if (permissionKey(cur.profile) === permissionKey(t.row.profile) && !fenceAll.has(id)) {
+            raw.rows[id] = { ...cur, row_rev: cur.row_rev + 1, stored: t.row.stored, raw_base: t.row.raw_base, profile: t.row.profile };
+            outcome = "updated";
+          } else {
+            bump(id, cur, t.row);
+            outcome = "fenced";
+          }
+          fenceAll.delete(id);
+          results[id] = outcome;
+          const row = own(raw.rows, id) ? raw.rows[id] : null;
+          if (outcome !== "in_sync" && row) events.push({ type: "row-" + outcome, event_id: `row-${outcome}:${id}:${row.generation}:${row.row_rev}:${a.request_id}`, connection_id: id,
+            generation: row.generation, row_rev: row.row_rev, snapshot_at: a.snapshot_at, operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
+          syncWrites.push([id, { snapshot_at: a.snapshot_at, digest, state, ...(reason ? { reason } : {}), generation: row ? row.generation : null, at }]);
+        }
+        for (const id of fenceAll) { // inherited rows outside this batch whose default moved
+          const cur = raw.rows[id];
+          bump(id, cur, cur);
+          events.push({ type: "row-fenced", event_id: `row-fenced:${id}:${cur.generation + 1}:${cur.row_rev + 1}:${a.request_id}`, connection_id: id, generation: cur.generation + 1,
+            reason: "default_tier", operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
+        }
+        // settle the fenced grants (orphans now) with the reducer, in this same transaction
+        const rc = applyTimed(raw, { type: "reconcile" }, { now, limits: this.limits });
+        if (!rc.receipt || rc.receipt.ok !== true) throw new Corrupt(rc.receipt && rc.receipt.code === "corrupt_state" ? "corrupt_state" : "seed_rejected");
+        this.#persist(L.bodies, rc.state, [...events, ...rc.events]);
+        for (const [id, body] of syncWrites) this.sql.exec(SQL.upsertKV("sync"), id, JSON.stringify(body));
+        const counts = {};
+        for (const v of Object.values(results)) counts[v] = (counts[v] || 0) + 1;
+        const result = { ok: true, shadow_only: true, action: "seed", request_id: a.request_id, snapshot_at: a.snapshot_at, results, counts, settled: rc.receipt.settled || [] };
+        this.sql.exec(SQL.upsertKV("seeds"), a.request_id, JSON.stringify({ fp, at, result }));
+        out = result;
+      });
+    } catch (e) {
+      return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
+    }
+    return out;
+  }
+
   // One consistent read for comparison. Never returns a profile to act on: only versions and the decision class.
   // The grant is VERIFIED FIRST, independent of the clock and gate: at its own start instant, with this row's versions,
   // it must be a fully valid elevation (identity, versions, interval, liveness at issuance, canonical patch, terms
@@ -285,6 +410,14 @@ export class TimedShadowCore {
       const L = this.#load({ rowIds: [connection_id], grants: String(connection_id) });
       const S = loadState(L.raw);
       if (!S.ok) return unavailable("corrupt_state");
+      // step 3c: a connection marked unsynchronized (gap, ambiguous order, uncomparable classic data) is never
+      // compared until a later valid seed re-syncs it
+      const sy = this.#rows(SQL.byId("sync"), String(connection_id));
+      if (sy.length) {
+        const m = this.#parse(sy[0].body);
+        if (!isObj(m) || (m.state !== "synced" && m.state !== "unsynchronized")) return unavailable("bad_sync");
+        if (m.state !== "synced") return unavailable("unsynchronized");
+      }
       const state = S.state;
       const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
       const g = row && !row.deleted ? activeGrantOf(state, connection_id) : null;
