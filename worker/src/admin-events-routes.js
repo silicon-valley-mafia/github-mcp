@@ -10,12 +10,14 @@
 //                  the queue missed once is picked up by the next save, page load or "Write now".
 //   events_cfg     KV: { on, repo, branch, identity, rev }; default off. Written only when the owner saves settings.
 //
-// KV cost: an admin save adds 0 KV reads and 0 KV writes. A cron run that is off / waiting / empty: 0 reads, 0
-// writes (one call to the object). A flush: 1 KV read (the settings), 0 writes. A settings save: 1 write.
+// KV cost: an admin save adds 0 KV reads and 0 KV writes. The cron: 0 KV writes; ONE KV read every 15 minutes
+// (the admin doc, to offer its receipts again) = 96 reads a day, also while the feature is off and nothing waits;
+// every other run that is off / waiting / empty reads nothing (one call to the object, which stores its clock on
+// those 96 runs). A flush: 0 KV reads (the settings come from the object), 0 writes. A settings save: 1 write.
 // Nothing here may break an admin save: noteEvent / queueEvents never throw and are never awaited by the save.
 import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT, EV_PERMIT_USE_MS } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
-import { evCall, _resetEvMemory, withStateLock } from "./auth-guard.js";
+import { evCall, _resetEvMemory } from "./auth-guard.js";
 
 export const EVENTS_CFG_KEY = "events_cfg";
 // S8: one budget of calls to other servers for a whole cron run. Cloudflare's Free plan allows 50 per run, and
@@ -23,15 +25,27 @@ export const EVENTS_CFG_KEY = "events_cfg";
 // the event files get what is left (minus CRON_KEEP_FREE), never more than DRAIN_MAX_CALLS. Fewer than
 // CRON_MIN_CALLS left -> nothing is started in this run (and the 10 minutes are not used up).
 // Counting: scheduled() makes ONE counter per run (cronCalls) and hands its fetch to each job as a parameter.
-// Nothing global is touched and no request served by the same isolate is counted. A job that does not take the
-// parameter cannot be counted: then what is left is NOT KNOWN, and only the event files are skipped in that run
-// (eventsTick: maxCalls null -> "budget_unknown").
+// Nothing global is touched and no request served by the same isolate is counted. The older jobs' requests are
+// sent exactly as before (also their automatic redirects). The platform charges every redirect hop, and a call
+// that ended without an answer may have made any number of them - so what is left is NOT KNOWN (left() = null)
+// as soon as one answer says it was redirected or one call threw; the same holds for a job that does not take
+// the parameter. Then only the event files are skipped in that run (eventsTick: maxCalls null ->
+// "budget_unknown"); the other jobs are not touched.
+// The event files' own requests never follow a redirect (admin-events-io.js gh: redirect "manual"): one call is
+// one request; a 3xx answer is a failed call, the events stay queued for the next run.
 export const CRON_EXTERNAL_MAX = 50;
 export const CRON_KEEP_FREE = 4;
 export const CRON_MIN_CALLS = 4;
 export function cronCalls() {
-  let used = 0;
-  return { fetch: (...a) => { used += 1; return fetch(...a); }, used: () => used, left: () => Math.max(0, CRON_EXTERNAL_MAX - CRON_KEEP_FREE - used) };
+  let used = 0, unknown = false;
+  const counted = (...a) => {
+    used += 1;
+    let p;
+    try { p = fetch(...a); } catch (e) { unknown = true; throw e; }
+    // the caller gets the very same answer or the very same error; this only looks
+    return Promise.resolve(p).then((res) => { try { if (res && res.redirected === true) unknown = true; } catch { unknown = true; } return res; }, (e) => { unknown = true; throw e; });
+  };
+  return { fetch: counted, used: () => used, known: () => !unknown, left: () => (unknown ? null : Math.max(0, CRON_EXTERNAL_MAX - CRON_KEEP_FREE - used)) };
 }
 export const REPLAY_GAP_MS = 900000; // the cron offers the saved receipts again at most this often
 export const FLUSH_GAP_MS = 10 * 60 * 1000; // the cron flushes at most once per 10 minutes
@@ -100,37 +114,33 @@ export function prunePending(s) {
     if (lost) s.pending_dropped = (Number(s.pending_dropped) || 0) + lost;
   } catch {}
 }
-// The page goes off (switched off, timer ran out): on main the admin doc is deleted. Its receipts that the queue
-// has not confirmed must not go with it, and "handing them over afterwards" is not safe (the doc can change
-// between a read and the delete; work started after the delete may never finish). So the SAME step that takes the
-// page off keeps them: instead of deleting the key, the caller writes offDoc(doc) into it - a record with
-// `enabled: false` and nothing but the receipts (ids, times, texts) and the loss count: no passcode, no session,
-// no log. Everything that reads the admin key treats `enabled: false` as "no page". No receipts and no losses ->
-// offDoc() is null and the key is deleted exactly as on main. Nothing here waits for the queue or for GitHub.
-//   - switched on again: carryReceipts() moves them into the new doc (one write, as always).
-//   - the cron (every 15 minutes) offers them to the queue; when the queue named every id, retireOffDoc() counts
-//     the losses once (key = the record's own id) and deletes the record - under the save lock, and only if it is
-//     still that record (two KV calls; no call to the queue or to GitHub inside the lock).
+// The page goes off (switched off, timer ran out): the admin doc is deleted, exactly as before the event files
+// existed - no extra read, no write, nothing kept in its place. In this version receipts are NOT kept across
+// that: a receipt the queue had not taken when the page went off is gone. (Keeping them needs a place of their
+// own that does not depend on the page's key; that is on the list for the full version.)
+// Best effort only, for the timer running out, where the caller has the doc in hand anyway: lastOffer() offers
+// that copy to the queue once more. It returns at once; the work runs in the background (no KV call, nothing
+// under any lock waits for it). What the queue did not take is told to it as dropped; if the queue cannot be
+// told either, it is only logged.
 const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && typeof e.id === "string" && typeof e.at === "string" && !settled(e.id))
   .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
-export function offDoc(s) {
+export function lastOffer(env, s) {
   try {
-    if (!s || typeof s !== "object") return null;
-    const src = Array.isArray(s.pending) ? s : { pending: receiptsOf(s).map((e) => ({ id: e.id, at: e.at, what: e.text })) }; // a doc from before the list: its log lines
-    const pending = unsettledOf(src);
-    const lost = (Number(s.pending_dropped) || 0) + src.pending.filter((e) => e && refused.has(e.id)).length;
-    if (!pending.length && !lost) return null;
-    return { enabled: false, off_at: new Date().toISOString(), tomb: isId(s.tomb) ? s.tomb : newEventId(), pending, ...(lost ? { pending_dropped: lost } : {}) };
-  } catch (e) { warn("the receipts of the page that went off could not be kept", e); return null; }
-}
-async function retireOffDoc(env, doc, t) {
-  if (!isId(doc.tomb)) return;
-  const lost = (Number(doc.pending_dropped) || 0) + (Array.isArray(doc.pending) ? doc.pending.filter((e) => e && refused.has(e.id)).length : 0);
-  if (lost) { const told = await evCall(env, { op: "lost", n: lost, key: doc.tomb }, t).catch(() => null); if (!told || !told.ok) return; } // counted once, also when this is repeated
-  await withStateLock(env, async (e) => {
-    const cur = await e.STATE.get("admin", "json");
-    if (cur && cur.enabled === false && cur.tomb === doc.tomb) await e.STATE.delete("admin"); // a page that was switched on again is never touched
-  });
+    if (!env || !env.STATE || !s) return;
+    const copy = Array.isArray(s.pending) ? { pending: s.pending.slice() } : { log: (s.log || []).slice() };
+    const lost0 = Number(s.pending_dropped) || 0;
+    if (!receiptsOf(copy).length && !lost0) return;
+    const e2 = { STATE: env.__rawState || env.STATE, AUTH_GUARD: env.AUTH_GUARD };
+    const key = newEventId();
+    const p = (async () => {
+      await offer(e2, copy).catch(() => null);
+      const lost = lost0 + receiptsOf(copy).filter((e) => !queued.has(e.id)).length;
+      if (!lost) return;
+      const told = await evCall(e2, { op: "lost", n: lost, key }).catch(() => null);
+      warn(`${lost} event(s) of the page that went off did not reach the event files${told && told.ok ? " (counted as dropped)" : " (the queue could not be told: not counted)"}`);
+    })().catch((e) => warn("the last offer failed", e)).finally(() => running.delete(p));
+    running.add(p);
+  } catch (e) { warn("the last offer failed", e); }
 }
 // The page is switched on again while an admin doc is still there: the new doc `s` keeps that doc's unconfirmed
 // receipts and its loss count. No KV work, nothing awaited (the caller read `old` anyway, as it always did).
@@ -373,7 +383,9 @@ export async function eventsFlush(env, opts = {}) {
 }
 
 // The cron (index.js scheduled). ONE call to the queue decides: off / not yet (10 minutes) / nothing waiting cost no
-// KV read and no write. -> "off" | "wait" | "empty" | "busy" | "flushed" | "error" | "unavailable". Never throws.
+// KV write. Every 15 minutes the run also reads the admin doc once from KV (96 reads a day, on or off) to offer its
+// receipts again; the other runs read nothing.
+// -> "off" | "wait" | "empty" | "full" | "busy" | "budget" | "budget_unknown" | "flushed" | "error" | "unavailable". Never throws.
 export async function eventsTick(env, opts = {}) {
   try {
     if (!env || !env.STATE) return "off";
@@ -385,9 +397,8 @@ export async function eventsTick(env, opts = {}) {
         const raw = env.__rawState || env.STATE;
         const e2 = { STATE: raw, AUTH_GUARD: env.AUTH_GUARD };
         const doc = await raw.get("admin", "json");
-        const r = doc ? await offer(e2, doc, { tries: [0] }) : null;
+        const r = doc && doc.enabled ? await offer(e2, doc, { tries: [0] }) : null;
         if (r && r.added && Number.isFinite(r.count)) d.count = r.count;
-        if (doc && doc.enabled === false && r) await retireOffDoc(env, doc, t); // every receipt of a page that is off is in the queue: its record can go
       } catch (e) { warn("receipts could not be offered again", e); }
     }
     if (!d.known) { // the queue has never been told the settings (first run after a deploy): one KV read, once

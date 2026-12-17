@@ -51,7 +51,9 @@ async function gh(deps, token, method, path, { accept = ACCEPT_JSON, body, want 
   try {
     let res;
     try {
-      res = await deps.fetch(`${deps.apiBase || GH_API}${path}`, { method, headers, signal: ctrl.signal, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      // redirect "manual": a redirect is never followed (each hop would be one more call on the platform's
+      // count). A 3xx answer comes back as it is and is a failed call like any other status outside 200-299.
+      res = await deps.fetch(`${deps.apiBase || GH_API}${path}`, { method, headers, redirect: "manual", signal: ctrl.signal, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     } catch (e) {
       const name = e && e.name;
       return { status: 0, ok: false, message: ctrl.signal.aborted || name === "TimeoutError" || name === "AbortError" ? `no answer from GitHub within ${Math.round(ms / 1000)} s` : "GitHub could not be reached" };

@@ -30,7 +30,7 @@ const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
-import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, offDoc, carryReceipts } from "./admin-events-routes.js";
+import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -69,21 +69,26 @@ async function loadState(env) {
 // The SAME admin doc (not one that was switched on again in the meantime)?
 const sameAdmin = (a, b) => !!a && !!b && a.enabled_at === b.enabled_at && a.expires_at === b.expires_at && a.pass_hash === b.pass_hash;
 // Delete the admin doc `s` because its timer ran out - only if it is still that doc. Under the state lock `s` was
-// read in this same locked step, so nothing can have changed: main's two KV writes. Without the lock (a
+// read in this same locked step, so nothing can have changed: exactly main's two KV writes. Without the lock (a
 // GET, the cron) `s` may be an older copy: the doc is looked at again UNDER the lock, and a page that was switched
 // on again in between is left alone. -> true when it was deleted.
 async function deleteExpired(env, s) {
   const go = async (e, check) => {
-    let doc = s;
-    if (check) { doc = await e.STATE.get("admin", "json"); if (!sameAdmin(doc, s)) return false; }
-    // B3: receipts the event queue has not confirmed stay in this key, in the same step that takes the page off
-    // (a record with enabled: false and nothing but those receipts). None -> the key is deleted, as always.
-    const rest = offDoc(doc);
-    if (rest) await e.STATE.put("admin", JSON.stringify(rest)); else await e.STATE.delete("admin");
+    if (check && !sameAdmin(await e.STATE.get("admin", "json"), s)) return false;
+    await e.STATE.delete("admin");
     await e.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
     return true;
   };
-  return env.__stateLocked ? await go(env, false) : await withStateLock(env, (e) => go(e, true));
+  const done = env.__stateLocked ? await go(env, false) : await withStateLock(env, (e) => go(e, true));
+  // Event files: the page's receipts are not kept across this (smaller version). The copy this request had in
+  // hand anyway is offered to the queue once more - never waited for, no KV call, and only AFTER the state lock
+  // was given back (with the lock held and no after-lock list it is left out). What does not get there is counted
+  // as dropped when the queue can be told, else only logged.
+  if (done) {
+    if (!env.__stateLocked) lastOffer(env, s);
+    else if (Array.isArray(env.__afterLock)) env.__afterLock.push((e) => lastOffer(e, s));
+  }
+  return done;
 }
 async function expireAdmin(env, s) {
   if (!(await deleteExpired(env, s))) return;
@@ -286,7 +291,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   const s = await env.STATE.get("admin", "json");
-  if (s && s.enabled !== false) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
+  if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
@@ -487,11 +492,9 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
-    // B3: receipts the event queue has not confirmed stay in this key - read and written in this one locked step,
-    // so no save can slip in between (one KV read more than before; nothing here waits for the queue or GitHub).
-    // No such receipts -> the key is deleted, as always.
-    const rest = offDoc(await env.STATE.get("admin", "json").catch(() => null));
-    if (rest) await env.STATE.put("admin", JSON.stringify(rest)); else await env.STATE.delete("admin");
+    // Exactly as before the event files: three deletes, no read, no write. Receipts of this page that the event
+    // queue had not taken yet go with it (not kept across switching off in this version; docs/ADMIN.md).
+    await env.STATE.delete("admin");
     await env.STATE.delete("admin_fail");
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
     return j({ ok: true, enabled: false });
@@ -535,7 +538,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     data.imported_at = new Date().toISOString();
     await saveProfiles(env, data);
     const s = await env.STATE.get("admin", "json");
-    if (s && s.enabled !== false) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
+    if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
     const snapshot = await requestSnapshot(env, `PROFILES_CONFIG import (${ids.length})`);
     return j({ ok: true, imported: ids.length, snapshot });
   }
@@ -558,7 +561,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     if (r.error) return j({ error: r.error }, r.status || 400);
     if (r.dry_run) return j(r); // G15b preview: nothing changed, no snapshot
     const s = await env.STATE.get("admin", "json");
-    if (s && s.enabled !== false) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
+    if (s) { logEvent(s, `restored from ${r.from}: ${r.parts.join(", ")}${r.problems.length ? ` (${r.problems.length} problem(s))` : ""}`); await saveState(env, s); }
     const snapshot = await requestSnapshot(env, `restore ${r.from}`);
     return j({ ...r, snapshot });
   }

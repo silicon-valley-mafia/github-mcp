@@ -155,59 +155,41 @@ const hash = () => sha256hex(SALT + PASSCODE);
 // ---------------------------------------------------------------- 1. B6 / B3: the lifecycle under the lock
 
 const between = (log) => { const a = log.indexOf("o lock state"), b = log.indexOf("o unlock state", a); return log.slice(a + 1, b); };
-const forceReplay = (env) => { const st = env.AUTH_GUARD.storage.get("ev"); st.start.replay = 0; };
 
-test("B6 / B3: ENABLE, DISABLE and expiry do main's KV work under the state lock; unconfirmed receipts stay in the admin key in that same step; no call to the queue or GitHub under the lock", async () => {
+test("B6 / B3: ENABLE, DISABLE and expiry do exactly main's KV work under the state lock - with or without unconfirmed receipts; DISABLE reads nothing and writes nothing", async () => {
   // ---- ENABLE over an existing page with unconfirmed receipts (as on main: three KV calls)
   let x = await withPending();
   let log = watch(x.env);
   assert.equal((await control(x.env, { action: "enable", pass_hash: await hash(), salt: SALT })).status, 200);
   assert.deepEqual(underLock(log), ["kv delete admin_cleanup", "kv put admin", "kv delete admin_fail"]);
   await eventsIdle();
-  assert.deepEqual(adminDoc(x.env).pending.map((e) => e.id).slice(0, x.ids.length), x.ids, "the old doc's unconfirmed receipts are in the new doc");
+  assert.deepEqual(adminDoc(x.env).pending.map((e) => e.id).slice(0, x.ids.length), x.ids, "the live doc's unconfirmed receipts are in the new doc (carried in memory)");
   assert.deepEqual(adminDoc(x.env).sessions, []);
   x.back();
-  // ---- DISABLE, nothing unconfirmed: exactly main's three deletes
-  let y = await setup();
-  await eventsIdle();
-  log = watch(y.env);
-  assert.equal((await control(y.env, { action: "disable" })).status, 200);
-  assert.deepEqual(underLock(log), ["kv delete admin", "kv delete admin_fail", "kv delete admin_cleanup"]);
-  assert.equal(between(log).some((l) => l.startsWith("q ")), false, "no call to the queue under the lock");
-  assert.equal(y.env.STATE.m.has("admin"), false);
-  // ---- DISABLE with unconfirmed receipts: the first delete is a write of what must be kept - same key, same step
+  // ---- DISABLE with unconfirmed receipts: main's three deletes. No read of the admin doc, no write, no queue call.
   x = await withPending();
   log = watch(x.env);
   let n = 0;
   globalThis.fetch = async () => { n += 1; return new Response("{}", { status: 404 }); };
   assert.equal((await control(x.env, { action: "disable" })).status, 200);
-  assert.deepEqual(underLock(log), ["kv put admin", "kv delete admin_fail", "kv delete admin_cleanup"]);
-  assert.equal(between(log).some((l) => l.startsWith("q ")), false, "no call to the queue under the lock");
+  assert.deepEqual(underLock(log), ["kv delete admin", "kv delete admin_fail", "kv delete admin_cleanup"]);
+  assert.deepEqual(log, ["o lock state", "kv delete admin", "o doc_put admin", "kv delete admin_fail", "kv delete admin_cleanup", "o unlock state"], "the whole request, as on main");
+  await eventsIdle();
+  assert.equal(log.some((l) => l.startsWith("q ") || l === "kv get admin" || l === "o doc_get admin" || l.startsWith("kv put")), false, "nothing read, nothing written, no call to the queue - also afterwards");
   assert.equal(n, 0, "no call to another server");
-  assert.equal(log.indexOf("kv get admin") === -1 || log.indexOf("kv get admin") > log.indexOf("o lock state"), true, "nothing is read before the lock");
-  let rec = adminDoc(x.env);
-  assert.deepEqual(Object.keys(rec).sort(), ["enabled", "off_at", "pending", "tomb"], "only the receipts: no passcode, no session, no log");
-  assert.equal(rec.enabled, false);
-  assert.deepEqual(rec.pending.map((e) => e.id), x.ids);
-  assert.doesNotMatch(JSON.stringify(rec), /pass_hash|salt|sessions|"log"/);
+  assert.equal(x.env.STATE.m.has("admin"), false, "the key is gone - nothing is kept in its place");
   x.back();
-  // ---- expiry seen by a POST (under the lock): main's two KV writes, the first one keeps the receipts
+  // ---- expiry seen by a POST (under the lock): main's two KV writes
   x = await withPending();
   await expire(x.env);
   globalThis.fetch = async () => new Response(null, { status: 204 });
   log = watch(x.env);
   assert.equal((await raw(x.env, "/admin/api/timer", { body: { minutes: 5 }, cookie: x.cookie })).s, 404);
-  assert.deepEqual(underLock(log), ["kv put admin", "kv put admin_cleanup"]);
-  assert.equal(between(log).some((l) => l.startsWith("q ")), false);
-  rec = adminDoc(x.env);
-  assert.equal(rec.enabled, false); assert.deepEqual(rec.pending.map((e) => e.id), x.ids);
-  x.back();
-  y = await setup();
+  assert.deepEqual(underLock(log), ["kv delete admin", "kv put admin_cleanup"]);
+  assert.equal(between(log).some((l) => l.startsWith("q ")), false, "no call to the queue while the lock is held");
+  assert.equal(x.env.STATE.m.has("admin"), false);
   await eventsIdle();
-  await expire(y.env);
-  log = watch(y.env);
-  assert.equal((await raw(y.env, "/admin/api/timer", { body: { minutes: 5 }, cookie: y.cookie })).s, 404);
-  assert.deepEqual(underLock(log), ["kv delete admin", "kv put admin_cleanup"], "nothing unconfirmed: as on main");
+  x.back();
   // ---- /admin/control: the runner key is checked first, the body is read once (as on main)
   x = await withPending();
   log = watch(x.env);
@@ -218,130 +200,62 @@ test("B6 / B3: ENABLE, DISABLE and expiry do main's KV work under the state lock
   x.back();
   const src = fs.readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
   assert.equal(src.includes("docBeforeDisable"), false, "no read of the body or of the doc before the lock");
-  const ctl = src.slice(src.indexOf("async function control("), src.indexOf('if (b.action === "disable")'));
-  assert.match(ctl, /^async function control\([^)]*\) \{\n  if \(!\(await runnerKeyOk\(request, env\)\)\) return j\(\{ error: "unauthorized" \}, 401\);\n  const b = await readBody\(request\);\n\s*$/, "key first, then ONE capped read of the body");
+  const ctl = src.slice(src.indexOf("async function control("), src.indexOf('if (b.action === "enable")'));
+  assert.match(ctl, /^async function control\([^)]*\) \{\n  if \(!\(await runnerKeyOk\(request, env\)\)\) return j\(\{ error: "unauthorized" \}, 401\);\n  const b = await readBody\(request\);\n  if \(b\.action === "disable"\) \{\n/, "key first, then ONE capped read of the body");
+  assert.deepEqual(ctl.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("await ") || l.startsWith("return ")).slice(-4),
+    ['await env.STATE.delete("admin");', 'await env.STATE.delete("admin_fail");', 'await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start', "return j({ ok: true, enabled: false });"], "the disable branch is main's: three deletes and the answer");
+  assert.equal(/STATE\.(get|put)\(/.test(ctl.slice(ctl.indexOf('if (b.action === "disable")'))), false);
   const ha = src.slice(src.indexOf("export async function handleAdmin("), src.indexOf("async function handleAdminLocked("));
   assert.equal(/clone\(\)|\.text\(\)|\.json\(\)/.test(ha.slice(ha.indexOf("const e2 = Object.create(env)"))), false, "the locked path does not touch the body before control() does");
+  const routes = fs.readFileSync(new URL("../src/admin-events-routes.js", import.meta.url), "utf8");
+  assert.equal(/STATE\.delete\("admin"\)|\.delete\("admin"\)|withStateLock/.test(routes), false, "nothing in the event-files code deletes the admin key or takes the state lock");
 });
 
-test("B3: a save that lands right before DISABLE takes the lock is not lost - its receipt is in the record DISABLE writes", async () => {
-  const x = await withPending(1);
-  const { env, cookie } = x;
-  // the moment DISABLE asks for the lock, another request saves first (it gets the lock before DISABLE does)
-  let did = null;
-  const real = env.AUTH_GUARD.get;
-  env.AUTH_GUARD.get = (id) => { const s = real(id); return { fetch: async (u, init) => {
-    const b = JSON.parse(init.body);
-    if (b.op === "lock" && b.name === "state" && did === null) { did = false; const r = await raw(env, "/admin/api/timer", { body: { minutes: 9 }, cookie }); did = r.s === 200; }
-    return s.fetch(u, init);
-  } }; };
-  const before = adminDoc(env).pending.map((e) => e.id);
-  assert.equal((await control(env, { action: "disable" })).status, 200);
-  assert.equal(did, true, "the save went through first");
-  env.AUTH_GUARD.get = real;
-  const rec = adminDoc(env);
-  assert.equal(rec.enabled, false);
-  assert.equal(rec.pending.length, before.length + 1, "the receipt of that last save is kept too");
-  const last = rec.pending.at(-1);
-  assert.match(last.what, /auto-off|timer|minutes/i);
-  // the queue comes back; the cron hands them over and only then removes the record
-  x.back();
-  forceReplay(env);
-  await eventsTick(env);
-  const got = new Set(stQ(env).items.map((e) => e.id));
-  for (const e of rec.pending) assert.ok(got.has(e.id), "in the queue: " + e.id);
-  assert.equal(env.STATE.m.has("admin"), false, "the record is gone once the queue has everything");
-});
-
-test("B3: the record of a page that is off is not a page; ENABLE carries its receipts on; a second DISABLE keeps it", async () => {
-  const x = await withPending();
-  const { env, cookie } = x;
-  assert.equal((await control(env, { action: "disable" })).status, 200);
-  const rec = adminDoc(env);
-  assert.equal((await raw(env, "/admin", { method: "GET" })).s, 404);
-  assert.equal((await raw(env, "/admin/api/state", { method: "GET", cookie })).s, 404);
-  assert.equal((await raw(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } })).s, 404);
-  assert.equal(await adminCleanupTick(wrapState(env)), "none");
-  assert.deepEqual(adminDoc(env), rec, "none of that changed it");
-  assert.equal((await control(env, { action: "disable" })).status, 200);
-  assert.equal(adminDoc(env).tomb, rec.tomb); assert.deepEqual(adminDoc(env).pending, rec.pending);
-  // work that logs "if there is an admin doc" does not write into the record
-  const set = await control(env, { action: "settings", values: {}, source: "deploy" });
-  assert.equal(set.status, 200);
-  assert.deepEqual(adminDoc(env).pending, rec.pending); assert.equal("log" in adminDoc(env), false);
-  // ENABLE: a fresh page with the receipts carried over
-  assert.equal((await control(env, { action: "enable", pass_hash: await hash(), salt: SALT })).status, 200);
-  const doc = adminDoc(env);
-  assert.equal(doc.enabled, true); assert.equal("tomb" in doc, false); assert.equal("off_at" in doc, false);
-  assert.deepEqual(doc.pending.map((e) => e.id).slice(0, x.ids.length), x.ids);
-  assert.equal(doc.log.length, 1, "the log starts new, as after a delete");
-  assert.equal(doc.mode, null);
-  x.back();
-});
-
-test("B3: the cron hands a record's receipts over and removes it only when the queue has them all; losses are counted once; a page switched on meanwhile is never touched", async () => {
-  // ---- queue down: the record stays
+test("B3 (this version): receipts are not kept across switching the page off; when the timer runs out the copy in hand is offered once in the background and what does not arrive is counted as dropped", async () => {
+  // ---- timer ran out, queue reachable: the receipts get there
   let x = await withPending();
-  assert.equal((await control(x.env, { action: "disable" })).status, 200);
-  let rec = adminDoc(x.env);
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  assert.deepEqual(adminDoc(x.env), rec, "queue not reached: nothing removed");
-  // ---- a KV read that fails is not "nothing there"
   x.back();
-  const get = x.env.STATE.get; x.env.STATE.get = async (k, t) => { if (k === "admin") throw new Error("KV read failed"); return get.call(x.env.STATE, k, t); };
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  x.env.STATE.get = get;
-  assert.deepEqual(adminDoc(x.env), rec);
-  // ---- queue up: handed over, then removed under the lock (get + delete, no queue call inside)
-  const log = watch(x.env);
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  assert.equal(x.env.STATE.m.has("admin"), false);
-  assert.deepEqual(underLock(log).filter((l) => l !== "kv get admin"), ["kv delete admin"]);
-  assert.equal(between(log).some((l) => l.startsWith("q ")), false);
-  assert.ok(log.indexOf("q add") < log.indexOf("o lock state"), "offered before the lock was taken");
-  const got = new Set(stQ(x.env).items.map((e) => e.id));
-  for (const id of x.ids) assert.ok(got.has(id));
-  // ---- losses: counted once, also when the delete fails the first time
-  x = await withPending();
-  const d0 = adminDoc(x.env); d0.pending_dropped = 3;
-  x.env.STATE.m.set("admin", JSON.stringify(d0));
-  await obj(x.env, { op: "doc_put", name: "admin", text: JSON.stringify(d0) });
-  assert.equal((await control(x.env, { action: "disable" })).status, 200);
-  rec = adminDoc(x.env);
-  assert.equal(rec.pending_dropped, 3);
-  x.back();
-  const dropped0 = stQ(x.env).dropped;
-  const del = x.env.STATE.delete; let failed = 0;
-  x.env.STATE.delete = async (k) => { if (k === "admin" && !failed) { failed = 1; throw new Error("KV delete failed"); } return del.call(x.env.STATE, k); };
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  assert.equal(failed, 1);
-  assert.equal(adminDoc(x.env).tomb, rec.tomb, "still there after the failed delete");
-  assert.equal(stQ(x.env).dropped, dropped0 + 3);
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  assert.equal(x.env.STATE.m.has("admin"), false);
-  assert.equal(stQ(x.env).dropped, dropped0 + 3, "the same loss is not counted twice");
-  // ---- the page is switched on between the hand-over and the delete: the new page stays
-  x = await withPending();
-  assert.equal((await control(x.env, { action: "disable" })).status, 200);
-  x.back();
-  let did = false;
-  const real = x.env.AUTH_GUARD.get;
-  x.env.AUTH_GUARD.get = (id) => { const s = real(id); return { fetch: async (u, init) => {
-    const b = JSON.parse(init.body);
-    if (b.op === "lock" && b.name === "state" && !did) { did = true; assert.equal((await control(x.env, { action: "enable", pass_hash: await hash(), salt: SALT })).status, 200); }
-    return s.fetch(u, init);
-  } }; };
-  forceReplay(x.env);
-  await eventsTick(x.env);
-  x.env.AUTH_GUARD.get = real;
-  assert.equal(did, true);
-  assert.equal(adminDoc(x.env).enabled, true, "the page that was switched on is still there");
+  await expire(x.env);
+  globalThis.fetch = async () => new Response(null, { status: 204 });
+  let dropped = stQ(x.env).dropped;
+  assert.equal((await raw(x.env, "/admin/api/timer", { body: { minutes: 5 }, cookie: x.cookie })).s, 404);
   await eventsIdle();
+  assert.equal(x.env.STATE.m.has("admin"), false);
+  let got = new Set(stQ(x.env).items.map((e) => e.id));
+  for (const id of x.ids) assert.ok(got.has(id), "in the queue: " + id);
+  assert.equal(stQ(x.env).dropped, dropped, "nothing lost, nothing counted");
+  // ---- timer ran out, the queue does not take events: they are gone, and counted
+  x = await withPending();
+  await expire(x.env);
+  dropped = stQ(x.env).dropped;
+  assert.equal((await raw(x.env, "/admin/api/timer", { body: { minutes: 5 }, cookie: x.cookie })).s, 404);
+  await eventsIdle();
+  x.back();
+  assert.equal(x.env.STATE.m.has("admin"), false, "the page is off all the same");
+  got = new Set(stQ(x.env).items.map((e) => e.id));
+  assert.equal(x.ids.some((id) => got.has(id)), false);
+  assert.equal(stQ(x.env).dropped, dropped + x.ids.length, "counted as dropped");
+  // ---- DISABLE: the doc is not read, so its unconfirmed receipts go uncounted (documented limit of this version)
+  x = await withPending();
+  dropped = stQ(x.env).dropped;
+  assert.equal((await control(x.env, { action: "disable" })).status, 200);
+  await eventsIdle();
+  x.back();
+  assert.equal(x.env.STATE.m.has("admin"), false);
+  assert.equal(stQ(x.env).dropped, dropped);
+  // ---- ENABLE afterwards starts clean, exactly like after a delete on main
+  assert.equal((await control(x.env, { action: "enable", pass_hash: await hash(), salt: SALT })).status, 200);
+  await eventsIdle();
+  const doc = adminDoc(x.env);
+  assert.equal(doc.log.length, 1); assert.equal(doc.pending.length, 1); assert.equal(doc.pending[0].id, doc.log[0].id);
+  assert.equal("tomb" in doc, false); assert.equal("pending_dropped" in doc, false);
+  // the cron's look at the receipts never deletes or rewrites the admin key
+  const before = x.env.STATE.m.get("admin");
+  x.env.AUTH_GUARD.storage.get("ev").start.replay = 0;
+  const log = watch(x.env);
+  await eventsTick(x.env);
+  assert.equal(x.env.STATE.m.get("admin"), before);
+  assert.equal(log.some((l) => /^kv (put|delete) /.test(l) || l.startsWith("o lock")), false, "one read, no write, no lock: " + log.join(", "));
 });
 
 test("B6: switching off, the timer running out and switching on never wait for the queue - an /oauth/token exchange goes through while the queue does not answer at all", async () => {
@@ -362,13 +276,13 @@ test("B6: switching off, the timer running out and switching on never wait for t
   const ap = await call("/oauth/authorize", form({ req: /name="req" value="([^"]+)"/.exec(html)[1], password: MASTER, decision: "approve" }));
   const code = new URL(ap.headers.get("location")).searchParams.get("code");
   // from here on the queue never answers
-  let asked = 0, release; const hold = new Promise((r) => { release = r; });
+  let release; const hold = new Promise((r) => { release = r; });
   const real = env.AUTH_GUARD.get;
-  env.AUTH_GUARD.get = (id) => { const s = real(id); return { fetch: async (u, init) => { if (JSON.parse(init.body).op === "ev") { asked += 1; await hold; } return s.fetch(u, init); } }; };
+  env.AUTH_GUARD.get = (id) => { const s = real(id); return { fetch: async (u, init) => { if (JSON.parse(init.body).op === "ev") await hold; return s.fetch(u, init); } }; };
   let t0 = Date.now();
   assert.equal((await control(env, { action: "disable" })).status, 200);
   assert.ok(Date.now() - t0 < 2000, "DISABLE did not wait");
-  assert.equal(adminDoc(env).enabled, false, "and the receipts are kept already");
+  assert.equal(env.STATE.m.has("admin"), false);
   assert.equal(await lockFree(env), true, "the sign-in lock is free");
   t0 = Date.now();
   const t = await call("/oauth/token", form({ grant_type: "authorization_code", code, redirect_uri: CB, client_id: reg.client_id, code_verifier: VERIFIER }));
@@ -384,9 +298,8 @@ test("B6: switching off, the timer running out and switching on never wait for t
   globalThis.fetch = async () => new Response(null, { status: 204 });
   t0 = Date.now();
   assert.equal((await raw(env, "/admin/api/timer", { body: { minutes: 5 }, cookie })).s, 404);
-  assert.ok(Date.now() - t0 < 2000, "the request that found the timer run out did not wait");
-  assert.equal(adminDoc(env).enabled, false);
-  assert.ok(adminDoc(env).pending.length >= x.ids.length, "nothing was lost on the way");
+  assert.ok(Date.now() - t0 < 2000, "the request that found the timer run out did not wait (its last offer is still hanging)");
+  assert.equal(env.STATE.m.has("admin"), false);
   assert.equal(await lockFree(env), true);
   env.AUTH_GUARD.get = real;
   release();

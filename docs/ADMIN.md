@@ -657,8 +657,9 @@ The card **Keep the events for good** sits under the event list on the Overview 
   (tokens, keys, `password=`, cookies, runner tunnel addresses …). The queue is kept in the server's own lock object
   (a Durable Object), not in KV: **an admin save costs no extra KV write**. The event is saved with the change it
   describes (a line of the admin log); if the queue cannot be reached at that moment, the next save, page load or
-  "Write now" hands it over again. An event of a successful save is kept until the queue has it; the only ways to
-  lose one are the limits named below (too many waiting), and those are counted.
+  "Write now" hands it over again. While the page stays on, an event of a successful save is kept until the queue
+  has it. It is not kept across switching the page off (see "Switching the page off" below), and the limits named
+  below (too many waiting) can drop one; drops the server knows of are counted.
 - The cron trigger writes the queue to the repo when the feature is on and something is waiting, at most once per
   10 minutes (also after a failed try). Off / waiting / nothing to do costs no KV write; the only KV read is the
   look at the receipts every 15 minutes (96 a day).
@@ -674,6 +675,11 @@ The card **Keep the events for good** sits under the event list on the Overview 
   are not counted. Every cron job takes that fetch. If a future job is added that does not, list it in
   `CRON_UNCOUNTED` in `worker/src/index.js`: then what is left is not known, the cron writes no event files, the
   events wait in the queue and "Write now" writes them.
+- **Redirects.** The platform counts every hop of a redirect as a call. The event files' own requests never follow
+  one: a 3xx answer is one failed call, nothing is sent to the new address, the events stay queued and the next
+  run tries again. The older cron jobs send their requests exactly as before (redirects followed); if one of their
+  answers was redirected, or one of their calls ended without an answer, what is left of the 50 is not known for
+  that run and only the event files sit it out.
 - **A week file never grows past 2,000,000 bytes.** Before a write the size of the file as it would be (UTF-8
   bytes) is worked out; over the limit nothing is sent. Reading stops at the limit too (the announced size is
   looked at first, then the body is read in pieces and given up as soon as it is too long). That week's events stay
@@ -699,7 +705,9 @@ The card **Keep the events for good** sits under the event list on the Overview 
   "outcome unknown", reads back what is saved / whether a write ran and then says which it was; if that cannot be
   read either, both buttons stay off until "Try again" works. A note about a write that may still start is shown
   before the card refreshes.
-- **Known limits of this version** (planned for the full-version PR): repositories that use SHA-256 object ids are
+- **Known limits of this version** (planned for the full-version PR): receipts are not kept when the page is
+  switched off or its timer runs out (they need a place of their own, apart from the page's key, with a
+  generation and an acknowledged retirement); repositories that use SHA-256 object ids are
   not supported, and GitHub's 422 answers are told apart only roughly (about the sha = try again, anything else =
   stop) (review item S10); the
   week viewer does not tie its pages to one version of the file, so a file that changes while you page through it
@@ -723,15 +731,15 @@ The card **Keep the events for good** sits under the event list on the Overview 
   anywhere else.
 - The queue lives in an object instance of its own (`admin-events`), not in the one that sign-in and the save lock
   use, so queue work never makes a sign-in wait.
-- **Switching the page off, or the timer running out.** Receipts the queue has not confirmed stay in the `admin`
-  key, in the same locked step that takes the page off: instead of deleting the key, a record
-  `{ enabled: false, off_at, tomb, pending }` is written - ids, times and texts only; no passcode, no session, no
-  log. Everything treats it as "no page". With nothing unconfirmed the key is deleted as before. DISABLE reads the
-  admin doc once under the save lock for this (one read more than before; nothing there waits for the queue or
-  for GitHub), and `/admin/control` checks the runner key first and reads its body once, as before. Switching the
-  page on again carries the receipts into the new admin doc. The cron (every 15 minutes) offers them to the queue
-  and removes the record only when the queue named every id - under the save lock, and only if it is still that
-  record. What is lost (too many waiting) is counted once (`receipts.dropped`, the queue's `dropped`).
+- **Switching the page off, or the timer running out** does exactly what it did before this feature: the `admin`
+  key is deleted (DISABLE: three deletes, no read, no write - it also works when KV takes no more writes that
+  day), nothing is kept in its place, and a sign-in never waits for anything the event files do. **Receipts are not
+  kept across that in this version:** an event the queue had not taken yet when the page went off is not written
+  to the event files. In practice that is the last save or two, and only if the queue could not be reached right
+  after them. When the timer runs out, the copy of the admin doc the server has in hand is offered to the queue
+  once more, in the background; what does not arrive is counted as dropped. For DISABLE the admin doc is not read,
+  so such events are not counted. Switching the page on again while it is still on carries the unconfirmed
+  receipts into the new admin doc.
 - A timer that ran out deletes the page only if it is still the same page: one that was switched on again, or
   whose timer was extended, in the meantime is left alone.
 - A saved preset is written to the event files as tier + number of repo patterns; Recent admin events shows the

@@ -1504,5 +1504,6 @@ export default {
     // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while
     // there are any, what is left is not known and the event files are NOT written from the cron (maxCalls: null).
     ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsTick(env, { maxCalls: cronUncounted.length ? null : net.left() })).catch(() => {}));
+    ctx0.waitUntil(Promise.allSettled(jobs).then(() => eventsIdle()).catch(() => {})); // background offers started by the jobs above belong to this run
   },
 };
