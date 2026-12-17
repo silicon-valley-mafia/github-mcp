@@ -11,7 +11,8 @@ import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/in
 import { sha256hex } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
 import { TimedShadowCore, TABLES, SEED_TABLES } from "../src/timed-shadow-do.js";
-import { TIMED_GRANTS_PATH, TIMED_PREVIEW_PATH, TIMED_STATUS_PATH, TIMED_FEATURE_PATH } from "../src/timed-admin.js";
+import { TIMED_GRANTS_PATH, TIMED_PREVIEW_PATH, TIMED_STATUS_PATH, TIMED_FEATURE_PATH, TIMED_CODES, TIMED_FIELDS } from "../src/timed-admin.js";
+import { mirrorRid } from "../src/timed-shadow-do.js";
 
 let DatabaseSync = null;
 try { ({ DatabaseSync } = await import("node:sqlite")); } catch { DatabaseSync = null; }
@@ -174,26 +175,29 @@ test("3e-2 on: request_id and every guard are required; unknown fields (profile,
     [{ ...ok, generation: "1" }, "generation"], [{ ...ok, generation: 0 }, "generation"], [{ ...ok, base_rev: 1.5 }, "base_rev"], [{ ...ok, stop_epoch: -1 }, "stop_epoch"], [{ ...ok, id: "nope" }, "id"],
     [{ ...ok, patch: "tier" }, "patch"], [{ ...ok, patch: null }, "patch"], [{ ...ok, duration_minutes: 0 }, "duration_minutes"], [{ ...ok, duration_minutes: "60" }, "duration_minutes"], [{ ...ok, duration_minutes: 1.5 }, "duration_minutes"],
     // no route accepts a profile / an effective profile / who is acting / another command type
-    [{ ...ok, profile: { tier: "full" } }, "profile"], [{ ...ok, effective_profile: { tier: "full" } }, "effective_profile"], [{ ...ok, actor_ref: "system/cron" }, "actor_ref"], [{ ...ok, type: "stop" }, "type"],
-    [{ ...ok, grant_id: `tg_${g.id}_1_1` }, "grant_id"], [{ ...ok, add_minutes: 5 }, "add_minutes"],
+    // (review item 3: the NAME of a field the action does not take is never echoed - always "unknown_field")
+    [{ ...ok, profile: { tier: "full" } }, "unknown_field"], [{ ...ok, effective_profile: { tier: "full" } }, "unknown_field"], [{ ...ok, actor_ref: "system/cron" }, "unknown_field"], [{ ...ok, type: "stop" }, "unknown_field"],
+    [{ ...ok, grant_id: `tg_${g.id}_1_1` }, "unknown_field"], [{ ...ok, add_minutes: 5 }, "unknown_field"], [{ ...ok, zzcanaryname: 1 }, "unknown_field"],
     [{ action: "extend", request_id: "req-00000002", id: g.id, generation: 1, grant_id: `tg_${g.id}_1_1`, grant_rev: 1, base_rev: 1, stop_epoch: 1 }, "add_minutes"],
     [{ action: "extend", request_id: "req-00000002", id: g.id, generation: 1, grant_id: `tg_${"9".repeat(16)}_1_1`, grant_rev: 1, base_rev: 1, stop_epoch: 1, add_minutes: 5 }, "grant_id"],
     [{ action: "end", request_id: "req-00000003", id: g.id, generation: 1, grant_id: "tg_x", grant_rev: 1 }, "grant_id"],
     [{ action: "end", request_id: "req-00000003", id: g.id, generation: 1, grant_id: `tg_${g.id}_1_1` }, "grant_rev"],
-    [{ action: "end", request_id: "req-00000003", id: g.id, generation: 1, grant_id: `tg_${g.id}_1_1`, grant_rev: 1, patch: {} }, "patch"],
+    [{ action: "end", request_id: "req-00000003", id: g.id, generation: 1, grant_id: `tg_${g.id}_1_1`, grant_rev: 1, patch: {} }, "unknown_field"],
   ];
   for (const [body, field] of cases) {
     const r = await w.grants(body);
     const b = await r.json();
-    assert.deepEqual([r.status, b.shadow_only, b.applied, b.reason, b.field], [400, true, false, "bad_request", field], JSON.stringify(body));
+    assert.equal(JSON.stringify(b).includes("zzcanary"), false, JSON.stringify(b));
+    assert.deepEqual([r.status, b.shadow_only, b.applied, b.reason, b.retryable, b.field], [400, true, false, "bad_request", false, field], JSON.stringify(body));
   }
   assert.deepEqual(w.s.log, [], "no bad request reached the shadow");
   // a patch that is not a raise the model allows is refused BY THE MODEL (200, applied:false), nothing granted
   for (const patch of [{ enabled: true }, { label: "x" }, { nope: 1 }, {}]) {
     const r = await w.grants({ ...ok, request_id: "req-patch-" + Object.keys(patch).join("") + "-0001", patch });
     const b = await r.json();
-    assert.deepEqual([r.status, b.shadow_only, b.applied], [200, true, false], JSON.stringify([patch, b]));
-    assert.match(b.reason, /^[a-z_]+$/);
+    assert.deepEqual([r.status, b.shadow_only, b.applied, b.retryable], [200, true, false, false], JSON.stringify([patch, b]));
+    assert.ok(TIMED_CODES.includes(b.reason) && b.reason !== "other", b.reason);
+    if (b.field !== undefined) assert.ok(TIMED_FIELDS.includes(b.field) || b.field === "unknown_field", b.field);
   }
   assert.equal((await (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie: w.cookie })).json()).shadow.live_grants, 0);
 });
@@ -328,7 +332,7 @@ test("3e-2 on, shadow unavailable: the grants route answers 503 applied:false re
   const r = await w.grants({ action: "start", request_id: "req-down-0001", id: g.id, generation: g.generation, base_rev: g.base_rev, stop_epoch: g.stop_epoch, patch: { tier: "read-write" } });
   const t = await r.text(), b = JSON.parse(t);
   assert.equal(r.status, 503);
-  assert.deepEqual(b, { shadow_only: true, action: "start", request_id: "req-down-0001", applied: false, reason: "unavailable", detail: "rpc_failed", error: "shadow unavailable" });
+  assert.deepEqual(b, { shadow_only: true, action: "start", request_id: "req-down-0001", applied: false, reason: "unavailable", retryable: true, detail: "rpc_failed", error: "shadow unavailable" });
   assert.doesNotMatch(t, /SECRET|exploded/);
   const norm = (x) => String(x).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<iso>").replace(/\b1\d{12}\b/g, "<ms>");
   const both = async (f) => { const [x, y] = [await raw(await f(w)), await raw(await f(healthy))]; assert.deepEqual({ ...x, body: norm(x.body) }, { ...y, body: norm(y.body) }); return x; };
@@ -396,10 +400,11 @@ test("3e-3 on: refused like every admin API (page off, no login, missing x-admin
   assert.equal((await pair((p) => call(env, ctx, p, { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body) }))).status, 400);
   assert.equal((await pair((p) => call(env, ctx, p, { method: "POST", headers: { cookie, "x-admin": "1", "content-type": "text/plain" }, body: JSON.stringify(body) }))).status, 400);
   for (const [b, field] of [[{}, "enabled"], [{ enabled: "true", request_id: "req-00000001" }, "enabled"], [{ enabled: 1, request_id: "req-00000001" }, "enabled"], [{ enabled: true }, "request_id"], [{ enabled: true, request_id: "short" }, "request_id"],
-    [{ enabled: true, request_id: "a:b:c:d:e:f" }, "request_id"], [{ enabled: true, request_id: "req-00000001", expected_epoch: 0 }, "expected_epoch"], [{ enabled: true, request_id: "req-00000001", profile: {} }, "profile"], [[true], undefined]]) {
+    [{ enabled: true, request_id: "a:b:c:d:e:f" }, "request_id"], [{ enabled: true, request_id: "req-00000001", expected_epoch: 0 }, "unknown_field"], [{ enabled: true, request_id: "req-00000001", profile: {} }, "unknown_field"], [{ enabled: true, request_id: "req-00000001", zzcanaryname: 1 }, "unknown_field"], [[true], undefined]]) {
     const r = await post(env, ctx, TIMED_FEATURE_PATH, b, { cookie });
     const x = await r.json();
-    assert.deepEqual([r.status, x.shadow_only, x.applied, x.reason, x.field], [400, true, false, "bad_request", field], JSON.stringify(b));
+    assert.equal(JSON.stringify(x).includes("zzcanary"), false);
+    assert.deepEqual([r.status, x.shadow_only, x.applied, x.reason, x.retryable, x.field], [400, true, false, "bad_request", false, field], JSON.stringify(b));
   }
   assert.deepEqual(s.log, []);
 });
@@ -493,15 +498,140 @@ test("3e-3 on: an unseeded shadow stays empty (not_seeded); an unavailable shado
   const cookie = await login(w.env, w.ctx);
   const r0 = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "req-empty-0001" }, { cookie });
   const b0 = await r0.json();
-  assert.deepEqual([r0.status, b0.shadow_only, b0.applied, b0.reason], [200, true, false, "not_seeded"]);
+  assert.deepEqual(b0, { shadow_only: true, action: "enable", request_id: "req-empty-0001", applied: false, reason: "not_seeded", retryable: true, error: "shadow not ready" });
+  assert.equal(r0.status, 503);
   assert.equal((await (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie })).json()).mode.feature, "off");
   w.s.st.down = true;
   const r1 = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "req-down-00001" }, { cookie });
   const t1 = await r1.text();
   assert.equal(r1.status, 503);
-  assert.deepEqual(JSON.parse(t1), { shadow_only: true, action: "enable", request_id: "req-down-00001", applied: false, reason: "unavailable", detail: "rpc_failed", error: "shadow unavailable" });
+  assert.deepEqual(JSON.parse(t1), { shadow_only: true, action: "enable", request_id: "req-down-00001", applied: false, reason: "unavailable", retryable: true, detail: "rpc_failed", error: "shadow unavailable" });
   assert.doesNotMatch(t1, /SECRET|exploded/);
   assert.equal((await (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie })).json()).mode.feature, "unknown");
   assert.equal((await get(w.env, w.ctx, "/admin/api/state", { cookie })).status, 200);
   assert.equal((await mcp(w.env, w.ctx, "tools/call", { name: "get_me", arguments: {} })).status, 200);
+});
+
+// ---------- review of 3e, item 1: a definitive refusal is recorded; only unavailability is retryable ----------
+test("review item 1: a start refused as unsynchronized (gate gap) is recorded - after recovery the IDENTICAL request replays the refusal (no grant), other content under the id is request_id_reused, a new id goes through", { skip: SKIP }, async () => {
+  const w = await world();
+  const g = await w.guards();
+  const receipts = () => w.s.storage.db.prepare("SELECT COUNT(*) AS n FROM receipts WHERE id LIKE 'admin:req-gap-%'").all()[0].n;
+  // a gate gap: the Resume of a Stop the shadow never saw
+  // (it happened before classic last wrote its permissions document, so that document can settle it later)
+  const docMs = Date.parse(JSON.parse(w.STATE.m.get("profiles")).updated_at);
+  const o = { kind: "resume", stop_at: new Date(docMs - 60000).toISOString(), observed_at: new Date(docMs - 30000).toISOString() };
+  assert.equal(w.s.core.command({ type: "mirror", request_id: mirrorRid(o), observation: o }).mirror, "gap");
+  const body = { action: "start", request_id: "req-gap-000001", id: g.id, generation: g.generation, base_rev: g.base_rev, stop_epoch: g.stop_epoch, patch: { tier: "read-write" } };
+  const r1 = await w.grants(body);
+  const t1 = await r1.text();
+  assert.equal(r1.status, 200);
+  assert.deepEqual(JSON.parse(t1), { shadow_only: true, action: "start", request_id: "req-gap-000001", applied: false, reason: "unsynchronized", retryable: false });
+  assert.equal(receipts(), 1, "the refusal is recorded under its request id (was: 0 receipts)");
+  // recovery: the reconcile sees classic open and clears the gap; the guards are the same as before
+  w.clock.t += 5 * MIN;
+  const rec = await _timedReconcile(w.env, w.clock.t);
+  assert.equal(rec.gate, "applied", JSON.stringify(rec));
+  const g2 = await w.guards();
+  assert.deepEqual([g2.generation, g2.base_rev, g2.stop_epoch, g2.grant], [g.generation, g.base_rev, g.stop_epoch, null], "same guards, in sync again");
+  // the IDENTICAL request: the recorded refusal, byte for byte - no grant (was: the grant was created)
+  const snap = w.s.storage.dump();
+  const r2 = await w.grants(body);
+  assert.equal(r2.status, 200);
+  assert.equal(await r2.text(), t1);
+  assert.equal(w.s.storage.dump(), snap, "the retry wrote nothing");
+  assert.equal((await w.guards()).grant, null, "no grant");
+  // other content under the same id
+  const r3 = await (await w.grants({ ...body, patch: { tier: "full" } })).json();
+  assert.deepEqual([r3.applied, r3.reason, r3.retryable], [false, "request_id_reused", false]);
+  const r3b = await (await w.grants({ ...body, duration_minutes: 5 })).json();
+  assert.deepEqual([r3b.applied, r3b.reason], [false, "request_id_reused"]);
+  assert.equal((await w.guards()).grant, null);
+  // a NEW request id is a new request: applied
+  const r4 = await (await w.grants({ ...body, request_id: "req-gap-000002" })).json();
+  assert.equal(r4.applied, true, JSON.stringify(r4));
+});
+
+test("review item 1: every definitive refusal replays across a state change - feature_disabled, stale, active_grant, not_active, unknown_connection - and says retryable:false; unavailable says retryable:true and records nothing", { skip: SKIP }, async () => {
+  const w = await world({ feature: false });
+  const feature = (enabled, rid) => post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled, request_id: rid }, { cookie: w.cookie });
+  const g = await w.guards();
+  const start = (rid, extra = {}) => ({ action: "start", request_id: rid, id: g.id, generation: g.generation, base_rev: g.base_rev, stop_epoch: g.stop_epoch, patch: { tier: "read-write" }, ...extra });
+  const text = async (body) => { const r = await w.grants(body); return [r.status, await r.text()]; };
+  // feature_disabled, then the feature is switched on: the same request still says feature_disabled
+  const a1 = await text(start("req-def-000001"));
+  assert.deepEqual([a1[0], JSON.parse(a1[1]).reason, JSON.parse(a1[1]).retryable], [200, "feature_disabled", false]);
+  assert.equal((await feature(true, "req-def-on-001")).status, 200);
+  assert.deepEqual(await text(start("req-def-000001")), a1);
+  // unknown_connection, then classic gets that connection and it is seeded: the same request still says unknown
+  const U = "7".repeat(16);
+  const unk = { ...start("req-def-000002"), id: U, generation: 1, base_rev: 1, stop_epoch: 1 };
+  const a2 = await text(unk);
+  assert.deepEqual([a2[0], JSON.parse(a2[1]).reason, JSON.parse(a2[1]).retryable], [200, "unknown_connection", false]);
+  // stale (old epoch 0; the switch moved it to 1), then nothing changes: replay
+  const a3 = await text(start("req-def-000003"));
+  assert.deepEqual([JSON.parse(a3[1]).reason, JSON.parse(a3[1]).detail, JSON.parse(a3[1]).retryable], ["stale", "stale_stop", false]);
+  const ok = await (await w.grants(start("req-def-000004", { stop_epoch: 1 }))).json();
+  assert.equal(ok.applied, true, JSON.stringify(ok));
+  // active_grant; then the grant is ended: the same request still says active_grant
+  const a5 = await text(start("req-def-000005", { stop_epoch: 1 }));
+  assert.deepEqual([JSON.parse(a5[1]).reason, JSON.parse(a5[1]).retryable], ["active_grant", false]);
+  const end = { action: "end", request_id: "req-def-000006", id: g.id, generation: g.generation, grant_id: ok.result.grant_id, grant_rev: 1 };
+  assert.equal((await (await w.grants(end)).json()).applied, true);
+  assert.deepEqual(await text(start("req-def-000005", { stop_epoch: 1 })), a5);
+  assert.deepEqual(await text(start("req-def-000003")), a3);
+  assert.deepEqual(await text(unk), a2);
+  // not_active (ending it again under a new id), replayed
+  const a7 = await text({ ...end, request_id: "req-def-000007" });
+  assert.deepEqual([JSON.parse(a7[1]).reason, JSON.parse(a7[1]).retryable], ["not_active", false]);
+  assert.deepEqual(await text({ ...end, request_id: "req-def-000007" }), a7);
+  assert.equal((await w.guards()).grant, null);
+  // unavailable: 503, retryable:true, nothing recorded - the same id works once the shadow is back
+  const n0 = w.s.storage.db.prepare("SELECT COUNT(*) AS n FROM receipts").all()[0].n;
+  w.s.st.down = true;
+  const d = await w.grants(start("req-def-000008", { stop_epoch: 1 }));
+  assert.deepEqual([d.status, (await d.json()).retryable], [503, true]);
+  w.s.st.down = false;
+  assert.equal(w.s.storage.db.prepare("SELECT COUNT(*) AS n FROM receipts").all()[0].n, n0);
+  assert.equal((await (await w.grants(start("req-def-000008", { stop_epoch: 1 }))).json()).applied, true);
+});
+
+// ---------- review of 3e, item 2: seeded = a real seed command ----------
+test("review item 2: fresh object - status -> grants (unknown connection) -> feature: still not seeded, NOTHING written; both answers are 503 not_seeded retryable:true", { skip: SKIP }, async () => {
+  sqliteTestsRun += 1;
+  const w = setup();
+  const cookie = await login(w.env, w.ctx);
+  const status = async () => (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie })).json();
+  const empty = w.s.storage.dump();
+  const s0 = await status();
+  assert.deepEqual([s0.shadow.available, s0.shadow.seeded, s0.shadow.rows, s0.sync.state, s0.mode.feature], [true, false, 0, "not_seeded", "off"]);
+  const U = "7".repeat(16);
+  for (const body of [{ action: "start", request_id: "req-fresh-0001", id: U, generation: 1, base_rev: 1, stop_epoch: 0, patch: { tier: "read-write" } },
+    { action: "extend", request_id: "req-fresh-0002", id: U, generation: 1, grant_id: `tg_${U}_1_1`, grant_rev: 1, base_rev: 1, stop_epoch: 0, add_minutes: 5 },
+    { action: "end", request_id: "req-fresh-0003", id: U, generation: 1, grant_id: `tg_${U}_1_1`, grant_rev: 1 }]) {
+    const r = await post(w.env, w.ctx, TIMED_GRANTS_PATH, body, { cookie });
+    assert.equal(r.status, 503);
+    assert.deepEqual(await r.json(), { shadow_only: true, action: body.action, request_id: body.request_id, applied: false, reason: "not_seeded", retryable: true, error: "shadow not ready" });
+    assert.equal(w.s.storage.dump(), empty, body.action + ": the fresh object is untouched (was: a gate and a receipt)");
+  }
+  const s1 = await status();
+  assert.deepEqual([s1.shadow.seeded, s1.shadow.rows, s1.sync.state], [false, 0, "not_seeded"], "status did not change (was: seeded:true, rows:0)");
+  const f = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "req-fresh-0004" }, { cookie });
+  assert.deepEqual([f.status, (await f.json()).reason], [503, "not_seeded"], "the feature cannot be enabled without a seed (was: enabled)");
+  assert.equal(w.s.storage.dump(), empty);
+  // a gate WITHOUT a seed (written by a direct model command, as the workerd probe does) is still not "seeded"
+  assert.equal(w.s.core.command({ type: "enable_feature", request_id: "direct-enable", expected_epoch: 0 }).ok, true);
+  const s2 = await status();
+  assert.deepEqual([s2.shadow.seeded, s2.sync.state], [false, "not_seeded"]);
+  assert.equal((await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: false, request_id: "req-fresh-0005" }, { cookie })).status, 503);
+  assert.equal((await post(w.env, w.ctx, TIMED_GRANTS_PATH, { action: "start", request_id: "req-fresh-0006", id: U, generation: 1, base_rev: 1, stop_epoch: 1, patch: { tier: "read-write" } }, { cookie })).status, 503);
+  assert.equal(w.s.core.command({ type: "reconcile_note", summary: { deleted: 0 } }).receipt.code, "not_seeded");
+  // after a REAL seed (a reconcile run over classic's connections): seeded, and the same request ids now get outcomes
+  const A = await keyId(MCP_KEY);
+  assert.equal((await post(w.env, w.ctx, "/admin/api/connection", { id: A, profile: { tier: "read-only" } }, { cookie })).status, 200);
+  const rec = await _timedReconcile(w.env, w.clock.t);
+  assert.ok(rec.seeded >= 1, JSON.stringify(rec));
+  assert.equal((await status()).shadow.seeded, true);
+  const again = await post(w.env, w.ctx, TIMED_GRANTS_PATH, { action: "start", request_id: "req-fresh-0001", id: U, generation: 1, base_rev: 1, stop_epoch: 0, patch: { tier: "read-write" } }, { cookie });
+  assert.deepEqual([again.status, (await again.json()).reason], [200, "unknown_connection"]);
 });

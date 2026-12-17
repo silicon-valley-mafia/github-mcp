@@ -8,7 +8,10 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
-import { TIMED_STATUS_PATH, TIMED_PREVIEW_PATH } from "../src/timed-admin.js";
+import { TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_CODES, TIMED_FIELDS, _vocab } from "../src/timed-admin.js";
+import fs from "node:fs";
+import { TERMINAL_REASONS, PATCH_KEYS } from "../src/timed-access.js";
+import { RECON_GATE_OUTCOMES } from "../src/timed-shadow-do.js";
 
 const MCP_KEY = "client-key-aaaaaaaaaaaaaaaa";
 const RUNNER_KEY = "runner-key-bbbbbbbbbbbbbbbb";
@@ -214,7 +217,7 @@ test("3e-1 on: status = mode, sync / lag, counts, gate, the last reconcile (coun
   const t2 = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).text(), b2 = JSON.parse(t2);
   clean(t2);
   assert.deepEqual([b2.sync.state, b2.sync.late], ["late", true]);
-  assert.deepEqual(b2.last_reconcile.summary, { deleted: 0, seeded: 1, skipped: 0, seed_refused: 0, gate: "unknown" }, "anything that is not a count or a code is dropped");
+  assert.deepEqual(b2.last_reconcile.summary, { deleted: 0, seeded: 1, skipped: 0, seed_refused: 0, gate: "other" }, "anything that is not a count or a KNOWN outcome is dropped / replaced");
 });
 
 test("3e-1 on: the saved reconcile batch is shown; a gap in the shadow gate is the sync state", async () => {
@@ -344,4 +347,77 @@ test("3e-1 on: a shadow that never answers holds no lock - while status and prev
   release();
   const [a, b] = await Promise.all(hung);
   assert.deepEqual([a.status, b.status], [200, 200]);
+});
+
+// ---------- review of 3e, item 3: closed vocabularies ----------
+// The canary is lowercase letters only: it PASSES every character pattern ([a-z_]). It must still never come back.
+const CANARY = "zzcanaryvalue";
+test("review item 3: a lowercase canary in the shadow's reason / detail / gate state / decision / reconcile summary never reaches status or preview; the fixed fallback does", async () => {
+  const { env, s, ctx } = setup();
+  const cookie = await login(env, ctx);
+  const A = await keyId(MCP_KEY);
+  const stub = s.ns.get("x");
+  // status: shadow says "not ok" with canary codes
+  stub.command = async () => ({ ok: false, shadow_only: true, reason: CANARY, detail: CANARY, receipt: { ok: false, code: CANARY } });
+  let t = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).text();
+  assert.equal(t.includes(CANARY), false, t);
+  assert.deepEqual(JSON.parse(t).shadow, { available: false, reason: "unavailable", detail: "other" });
+  // status: an "ok" answer carrying canaries where codes belong
+  stub.command = async () => ({ ok: true, shadow_only: true, seeded: true, rows: 1, live_grants: 0, connections_with_grant: 0, bulk_rows: 50,
+    gate: { stop_active: false, stop_epoch: 1, feature_enabled: true, state: CANARY, stop_at: CANARY, seen: CANARY, [CANARY]: CANARY },
+    last_reconcile: { at: new Date().toISOString(), summary: { deleted: 0, gate: CANARY, [CANARY]: 1, failed: CANARY } }, [CANARY]: CANARY });
+  t = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).text();
+  assert.equal(t.includes(CANARY), false, t);
+  const b = JSON.parse(t);
+  assert.deepEqual([b.shadow.gate.state, b.shadow.gate.stop_at, b.shadow.gate.seen], ["other", null, null]);
+  assert.deepEqual(b.last_reconcile.summary, { deleted: 0, gate: "other" });
+  // preview: unavailable with canary codes; then an available answer with a canary decision / grant
+  stub.read = async () => ({ ok: false, available: false, shadow_only: true, reason: CANARY, detail: CANARY });
+  t = await (await post(env, ctx, TIMED_PREVIEW_PATH, { id: A }, { cookie })).text();
+  assert.equal(t.includes(CANARY), false, t);
+  assert.deepEqual(JSON.parse(t).model, { available: false, reason: "unavailable", detail: "other" });
+  stub.read = async (id) => ({ ok: true, available: true, shadow_only: true, row: { connection_id: id, generation: 1, policy_rev: 1, row_rev: 1, stored: false, [CANARY]: CANARY },
+    grant: { grant_id: CANARY, grant_rev: 1, end_at: CANARY }, gate: { stop_epoch: 1, stop_active: false, feature_enabled: true, state: CANARY }, decision: { elevated: false, reason: CANARY } });
+  t = await (await post(env, ctx, TIMED_PREVIEW_PATH, { id: A }, { cookie })).text();
+  assert.equal(t.includes(CANARY), false, t);
+  const p = JSON.parse(t);
+  assert.deepEqual([p.model.decision, p.model.grant.grant_id, p.model.grant.end_at], ["other", null, null]);
+  // a canary property name in the preview request is not echoed either
+  t = await (await post(env, ctx, TIMED_PREVIEW_PATH, { id: A, [CANARY]: 1 }, { cookie })).text();
+  assert.equal(t.includes(CANARY), false, t);
+});
+
+test("review item 3: an untranslatable classic row is reported with the translation's own closed reason and field", async () => {
+  const { env, STATE, ctx } = setup();
+  const cookie = await login(env, ctx);
+  const U = "8".repeat(16);
+  STATE.m.set("profiles", JSON.stringify({ version: 1, connections: { [U]: { tier: "read-only", expires_at: 0 } }, updated_at: new Date().toISOString() }));
+  _resetMemory();
+  const b = await (await post(env, ctx, TIMED_PREVIEW_PATH, { id: U }, { cookie })).json();
+  assert.deepEqual(b.translation, { ok: false, code: "bad_type", field: "expires_at" });
+});
+
+test("review item 3: the vocabularies are closed and in step with the sources - every code the model, the object and the translation can produce is listed; reasons, outcomes and patch fields are pinned", () => {
+  const src = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
+  const found = new Set();
+  const [a, d, c] = [src("timed-access.js"), src("timed-shadow-do.js"), src("timed-classic.js")];
+  for (const re of [/refuse\("([a-z_]+)"/g, /\bno\("([a-z_]+)"/g, /\bcode: "([a-z_]+)"/g]) for (const m of a.matchAll(re)) found.add(m[1]);
+  for (const re of [/\bno\("([a-z_]+)"\)/g, /Corrupt\("([a-z_]+)"\)/g, /unavailable\("([a-z_]+)"\)/g, /\bcode: "([a-z_]+)"/g]) for (const m of d.matchAll(re)) found.add(m[1]);
+  for (const m of c.matchAll(/uncomparable\("[a-z_.]+", "([a-z_]+)"\)/g)) found.add(m[1]);
+  // codes kept in a table (field -> code), not in a call
+  const tbl = /REFUSED_FIELDS = \{([^}]*)\}/.exec(a);
+  assert.ok(tbl, "the table of refused patch fields is found");
+  for (const m of tbl[1].matchAll(/([a-z_]+): "([a-z_]+)"/g)) found.add(m[2]); // (the refused field NAMES - token, secret ... - are not schema fields: they come back as "unknown_field")
+  assert.ok(found.has("enable_row") && found.has("not_permission"));
+  assert.ok(found.size > 60, "the scan sees the sources: " + found.size);
+  const missing = [...found].filter((x) => !TIMED_CODES.includes(x)).sort();
+  assert.deepEqual(missing, [], "codes the sources can produce but the vocabulary lacks");
+  for (const x of ["unsynchronized", "feature_disabled", "active_grant", "not_active", "unknown_connection", "stale", "other", "unavailable", "not_seeded", "request_id_reused"]) assert.ok(TIMED_CODES.includes(x), x);
+  assert.equal(new Set(TIMED_CODES).size, TIMED_CODES.length);
+  assert.ok(TIMED_CODES.every((x) => /^[a-z_]{1,40}$/.test(x)) && !TIMED_CODES.includes(CANARY));
+  assert.deepEqual([..._vocab.END_REASONS].sort(), [...TERMINAL_REASONS].sort());
+  assert.deepEqual([..._vocab.RECON_GATE].sort(), [...RECON_GATE_OUTCOMES].sort());
+  for (const k of PATCH_KEYS) assert.ok(TIMED_FIELDS.includes(k), k);
+  for (const m of c.matchAll(/uncomparable\("([a-z_.]+)"/g)) assert.ok(TIMED_FIELDS.includes(m[1]), m[1]);
+  assert.equal(TIMED_FIELDS.includes("unknown_field"), false);
 });

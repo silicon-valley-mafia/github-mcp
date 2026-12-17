@@ -2522,7 +2522,7 @@ for (const [name, make] of BACKENDS) {
     assert.deepEqual(s1.gate, { stop_active: false, stop_epoch: 1, feature_enabled: true, state: null, stop_at: null, seen: null });
     assert.doesNotMatch(JSON.stringify(s1), /SECRET-LABEL|aaaaaaaaaaaaaaaa|tg_/, "no label, no connection id, no grant id");
     // the note: counts and codes only, strictly checked
-    for (const bad of [{}, { deleted: -1 }, { deleted: 1.5 }, { note: "x" }, { gate: "Not A Code" }, { failed: false }, { deleted: "1" }, null, "x"]) {
+    for (const bad of [{}, { deleted: -1 }, { deleted: 1.5 }, { note: "x" }, { gate: "Not A Code" }, { gate: "zzcanaryvalue" }, { deleted: 0, gate: "unknown" }, { failed: false }, { deleted: "1" }, null, "x"]) {
       assert.equal(d.command({ type: "reconcile_note", summary: bad }).receipt.code, "bad_request", JSON.stringify(bad));
     }
     assert.equal(d.command({ type: "reconcile_note", summary: { deleted: 0 }, extra: 1 }).receipt.code, "bad_request");

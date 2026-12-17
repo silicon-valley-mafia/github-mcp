@@ -320,9 +320,9 @@ test("3a purity: inputs never mutated; same input -> same output; no I/O; not im
   // which shows the translated row. No other Worker file names this module.
   const MAY_IMPORT = ["timed-shadow-do.js", "timed-admin.js"];
   for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && f !== "timed-classic.js" && !MAY_IMPORT.includes(f)) assert.doesNotMatch(fs.readFileSync(new URL(f, dir), "utf8"), /timed-classic/, f);
-  // ... and timed-admin.js takes only translateRow from it, by one static import
+  // ... and timed-admin.js takes only translateRow and the list of copied field names from it, by one static import
   const adminSrc = fs.readFileSync(new URL("timed-admin.js", dir), "utf8");
-  assert.deepEqual(adminSrc.match(/^import .*timed-classic.*$/gm), ['import { translateRow } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)']);
+  assert.deepEqual(adminSrc.match(/^import .*timed-classic.*$/gm), ['import { translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)']);
   assert.equal(adminSrc.split("timed-classic").length - 1, 1, "named once: that import");
   assert.ok(TIERS.includes(DEFAULT_TIER));
 });

@@ -11,8 +11,8 @@
 //     a diagnostic of THIS route (status: 200 with available:false; preview: 503), never an error anywhere else
 //   - classic is only READ (the permissions document); no classic write, no KV write, no shadow write
 import { mirrorOn, shadowStub, RECON_DELETES_KEY, RECON_OAUTH_KEY, RECON_PENDING_KEY } from "./timed-mirror.js";
-import { loadProfiles, profileFor } from "./profiles.js";
-import { translateRow } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
+import { loadProfiles, profileFor, TIERS } from "./profiles.js";
+import { translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS } from "./runner-settings.js";
 
 export const TIMED_STATUS_PATH = "/admin/api/timed-shadow/status";
@@ -22,9 +22,32 @@ export const TIMED_LAG_LATE_S = 900; // the reconcile runs every 5 minutes: 3 mi
 const CONN = /^[a-f0-9]{16}$/;
 const CODE = /^[a-z_]{1,40}$/;
 const GRANT = /^tg_[a-f0-9]{16}_\d{1,15}_\d{1,15}$/;
-const TIERS_SEEN = /^[a-z-]{1,30}$/;
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-const code = (v, d = "unknown") => (typeof v === "string" && CODE.test(v) ? v : d);
+// Review of 3e, item 3: CLOSED vocabularies. A value leaves only when it is one of these known words; anything else
+// (however harmless it looks) becomes the fixed fallback "other" / "unknown_field". A character pattern is not enough.
+// TIMED_CODES = every reason / outcome code of the model (timed-access.js), the object (timed-shadow-do.js), the
+// classic translation and these routes; a test keeps it in step with those sources.
+export const TIMED_CODES = Object.freeze([
+  "active", "active_grant", "active_index", "already_allowed", "already_disabled", "already_enabled", "already_stopped", "app_off", "bad_actor", "bad_answer", "bad_base", "bad_clock", "bad_count",
+  "bad_date", "bad_duration", "bad_gate", "bad_gate_ids", "bad_grant_id", "bad_id", "bad_json", "bad_limit", "bad_observation", "bad_patch", "bad_receipt", "bad_record", "bad_release", "bad_repo",
+  "bad_repos", "bad_request", "bad_reset", "bad_revision", "bad_risk", "bad_seed_receipt", "bad_sync", "bad_type", "classic_unreadable", "connection_expired", "corrupt_state", "credentials",
+  "current_tier_required", "default_tier", "disabled", "duplicate_field", "duplicate_repo", "empty_patch", "enable_row", "ended", "feature_disabled", "feature_integrity", "feature_off",
+  "fence_incomplete", "global_switch", "grant_index", "invalid_field", "mirror_integrity", "no_deadline", "no_gate", "no_grant", "no_row", "no_state", "not_a_raise", "not_active", "not_allowed",
+  "not_due", "not_owned", "not_permission", "not_restricted", "not_seeded", "not_started", "not_stopped", "other", "over_ceiling", "read_error", "receipt_mismatch", "reconcile_pending",
+  "refusal_integrity", "request_expired", "request_id_required", "request_id_reused", "row_disabled", "row_expired", "rpc_failed", "seed_integrity", "seed_rejected", "stale", "stale_generation",
+  "stale_grant", "stale_policy", "stale_row", "stale_stop", "stopped", "storage_error", "sync_generation", "terms_mismatch", "throws", "token_conflict", "too_many_grants", "too_many_rows",
+  "unavailable", "unknown_action", "unknown_connection", "unknown_grant", "unrepresentable", "unsynchronized", "untranslatable"]);
+// schema field names: the request fields of these routes, the permission fields a patch may raise, and the few
+// structural names the model / translation report
+export const TIMED_FIELDS = Object.freeze(["action", "request_id", "enabled", "id", "generation", "base_rev", "stop_epoch", "patch", "duration_minutes", "grant_id", "grant_rev", "add_minutes",
+  "tier", "expires_at", "allow_tools", "deny_tools", "repos", "write_branches", "deny_paths", "api_rules", "calls_per_minute", "oauth_idle_days", "workflow_writes", "extra_tokens", "token_choice", "token_access",
+  "full_app", "copy_needs_workflows", "add_repos", "full_app_max_risk", "label", "listing", "profile", "row", "paths", "limits"]);
+const GATE_STATES = ["stopped", "resumed", "gap"];
+const RECON_GATE = ["applied", "adopted", "noted", "in_sync", "stale", "gap", "duplicate", "replay", "refused"]; // = the object's RECON_GATE_OUTCOMES (pinned by a test)
+const END_REASONS = ["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]; // = the model's TERMINAL_REASONS (pinned by a test)
+const code = (v, d = "other") => (typeof v === "string" && TIMED_CODES.includes(v) ? v : d);
+const fieldName = (v) => (typeof v === "string" && TIMED_FIELDS.includes(v) ? v : "unknown_field");
+const tierName = (v) => (typeof v === "string" && TIERS.includes(v) ? v : null);
 const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 const bool = (v) => v === true;
 const iso = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) && new Date(Date.parse(v)).toISOString() === v ? v : null);
@@ -44,14 +67,14 @@ function reconView(v) {
   if (!isObj(v) || !iso(v.at) || !isObj(v.summary)) return null;
   const s = {};
   for (const k of RECON_COUNTS) if (count(v.summary[k]) !== null) s[k] = v.summary[k];
-  if (typeof v.summary.gate === "string") s.gate = code(v.summary.gate);
+  if (typeof v.summary.gate === "string") s.gate = RECON_GATE.includes(v.summary.gate) ? v.summary.gate : "other";
   if (v.summary.failed === true) s.failed = true;
   return { at: v.at, summary: s };
 }
 function gateView(g) {
   if (!isObj(g)) return null;
   return { stop_active: bool(g.stop_active), stop_epoch: count(g.stop_epoch), feature_enabled: bool(g.feature_enabled),
-    state: typeof g.state === "string" ? code(g.state) : null, stop_at: iso(g.stop_at), seen: iso(g.seen) };
+    state: typeof g.state === "string" ? (GATE_STATES.includes(g.state) ? g.state : "other") : null, stop_at: iso(g.stop_at), seen: iso(g.seen) };
 }
 async function listSize(env, key, kind) {
   try {
@@ -104,7 +127,7 @@ export async function timedPreview(env, body, now = Date.now()) {
   const has = Object.prototype.hasOwnProperty.call(conns, id);
   const p = profileFor(data, id, env) || {};
   const exp = typeof p.expires_at === "string" && Number.isFinite(Date.parse(p.expires_at)) ? Date.parse(p.expires_at) : null;
-  const classic = { stored: has, tier: typeof p.tier === "string" && TIERS_SEEN.test(p.tier) ? p.tier : null, enabled: p.enabled !== false,
+  const classic = { stored: has, tier: tierName(p.tier), enabled: p.enabled !== false,
     expires_at: exp === null ? null : new Date(exp).toISOString(), expired: exp !== null && exp <= now };
   // 3e-2 (owner decision): the classic -> model translation of this row, as the seed would send it. Redacted like
   // everything else: whether it is stored, its tier / enabled / end date, and the NAMES of the copied fields - no
@@ -114,9 +137,10 @@ export async function timedPreview(env, body, now = Date.now()) {
   const tp = tr && tr.ok === true && isObj(tr.row) && isObj(tr.row.profile) ? tr.row.profile : null;
   const texp = tp && typeof tp.expires_at === "string" && Number.isFinite(Date.parse(tp.expires_at)) ? new Date(Date.parse(tp.expires_at)).toISOString() : null;
   const translation = tp
-    ? { ok: true, stored: tr.row.stored === true, tier: typeof tp.tier === "string" && TIERS_SEEN.test(tp.tier) ? tp.tier : null, enabled: tp.enabled !== false, expires_at: texp,
-      fields: isObj(tr.row.raw_base) ? Object.keys(tr.row.raw_base).filter((k) => /^[a-z_]{1,40}$/.test(k)).sort() : [] }
-    : { ok: false, code: code(tr && tr.code), ...(tr && typeof tr.field === "string" && /^[a-z_.]{1,60}$/.test(tr.field) ? { field: tr.field } : {}) };
+    ? { ok: true, stored: tr.row.stored === true, tier: tierName(tp.tier), enabled: tp.enabled !== false, expires_at: texp,
+      fields: isObj(tr.row.raw_base) ? Object.keys(tr.row.raw_base).filter((k) => COPIED_FIELDS.includes(k)).sort() : [] }
+    // not translatable: the translation's own reason and field, each from its closed list
+    : { ok: false, code: code(tr && (tr.reason !== undefined ? tr.reason : tr.code)), ...(tr && typeof tr.field === "string" ? { field: fieldName(tr.field) } : {}) };
   const base = { shadow_only: true, id, at: new Date(now).toISOString(), classic, translation };
   const a = await ask(env, (stub) => stub.read(id));
   if (a.fail) return J({ ...base, model: { available: false, reason: "unavailable", detail: a.fail }, comparison: { comparable: false, same: null, differences: [] }, error: "shadow unavailable" }, 503);
@@ -167,6 +191,7 @@ const FIELD_OK = {
   patch: (v) => isObj(v), duration_minutes: minutes, add_minutes: minutes,
 };
 const STALE = ["stale_policy", "stale_stop", "stale_generation", "stale_grant", "stale_row"];
+const NOT_AN_OUTCOME = ["not_seeded"]; // the object wrote nothing and recorded nothing: retryable
 function receiptView(rc) { // numbers, instants, booleans and codes of the object's receipt; never its text
   const o = {};
   if (typeof rc.grant_id === "string" && GRANT.test(rc.grant_id)) o.grant_id = rc.grant_id;
@@ -174,7 +199,7 @@ function receiptView(rc) { // numbers, instants, booleans and codes of the objec
   for (const k of ["start_at", "old_end_at", "ended_at"]) if (iso(rc[k])) o[k] = rc[k];
   for (const k of ["end_at", "effective_end_at"]) if (rc[k] === null || iso(rc[k])) o[k] = rc[k]; // null = until ended
   for (const k of ["changed", "capped"]) if (typeof rc[k] === "boolean") o[k] = rc[k];
-  if (typeof rc.reason === "string" && CODE.test(rc.reason)) o.reason = rc.reason;
+  if (typeof rc.reason === "string") o.reason = END_REASONS.includes(rc.reason) ? rc.reason : "other";
   return o;
 }
 // ---------- 3e-3: the shadow's feature switch ----------
@@ -184,32 +209,33 @@ function receiptView(rc) { // numbers, instants, booleans and codes of the objec
 // answered after the object's commit; no lock held.
 export const TIMED_FEATURE_PATH = "/admin/api/timed-shadow/feature";
 export async function timedFeature(env, body) {
-  const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", error, ...(field ? { field } : {}) }, 400);
+  const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", retryable: false, error, ...(field ? { field } : {}) }, 400);
   if (!isObj(body)) return bad("the body must be a JSON object");
-  for (const k of Object.keys(body)) if (k !== "enabled" && k !== "request_id") return bad("the body is { enabled, request_id }", CODE.test(k) ? k : undefined);
+  for (const k of Object.keys(body)) if (k !== "enabled" && k !== "request_id") return bad("the body is { enabled, request_id }", "unknown_field"); // the name is never echoed
   if (typeof body.enabled !== "boolean") return bad("enabled must be true or false", "enabled");
   if (typeof body.request_id !== "string" || !RID.test(body.request_id)) return bad("request_id is required: 8 to 100 letters, digits, dot, underscore or dash", "request_id");
   const head = { shadow_only: true, action: body.enabled ? "enable" : "disable", request_id: body.request_id };
   const a = await ask(env, (stub) => stub.command({ type: "feature", request_id: "admin:" + body.request_id, enabled: body.enabled }));
   const rc = !a.fail && isObj(a.r.receipt) ? a.r.receipt : null;
-  if (!rc) return J({ ...head, applied: false, reason: "unavailable", detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
+  if (!rc) return J({ ...head, applied: false, reason: "unavailable", retryable: true, detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
+  if (rc.ok !== true && NOT_AN_OUTCOME.includes(rc.code)) return J({ ...head, applied: false, reason: rc.code, retryable: true, error: "shadow not ready" }, 503);
   const gate = { ...(typeof rc.feature_enabled === "boolean" ? { feature_enabled: rc.feature_enabled } : {}), ...(count(rc.stop_epoch) !== null ? { stop_epoch: rc.stop_epoch } : {}), ...(typeof rc.stop_active === "boolean" ? { stop_active: rc.stop_active } : {}) };
   if (rc.ok === true && a.r.ok === true) {
     const ended = Array.isArray(rc.ended) ? rc.ended.filter((g) => typeof g === "string" && GRANT.test(g)) : null;
     return J({ ...head, applied: true, result: { ...gate, ...(ended ? { ended_grants: ended.length, ended } : {}), ...(count(rc.remaining) !== null ? { remaining: rc.remaining } : {}) } });
   }
   const why = code(rc.code);
-  return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, ...(STALE.includes(why) ? { detail: why } : {}), ...(Object.keys(gate).length ? { current: gate } : {}) });
+  return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, retryable: false, ...(STALE.includes(why) ? { detail: why } : {}), ...(Object.keys(gate).length ? { current: gate } : {}) });
 }
 
 export async function timedGrants(env, body) {
-  const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", error, ...(field ? { field } : {}) }, 400);
+  const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", retryable: false, error, ...(field ? { field } : {}) }, 400);
   if (!isObj(body)) return bad("the body must be a JSON object");
   const spec = typeof body.action === "string" && Object.prototype.hasOwnProperty.call(GRANT_FIELDS, body.action) ? GRANT_FIELDS[body.action] : null;
   if (!spec) return bad('action must be "start", "extend" or "end"', "action");
   if (typeof body.request_id !== "string" || !RID.test(body.request_id)) return bad("request_id is required: 8 to 100 letters, digits, dot, underscore or dash", "request_id");
   const known = ["action", "request_id", ...spec.req, ...spec.opt];
-  for (const k of Object.keys(body)) if (!known.includes(k)) return bad(`${body.action} does not take this field`, CODE.test(k) ? k : undefined);
+  for (const k of Object.keys(body)) if (!known.includes(k)) return bad(`${body.action} does not take this field`, "unknown_field"); // the name is never echoed
   for (const k of spec.req) if (!Object.prototype.hasOwnProperty.call(body, k)) return bad(`${body.action} needs this field`, k);
   for (const k of [...spec.req, ...spec.opt]) if (Object.prototype.hasOwnProperty.call(body, k) && !FIELD_OK[k](body[k], body)) return bad("this field has the wrong form", k);
   const cmd = { type: body.action, request_id: "admin:" + body.request_id, actor_ref: "admin" };
@@ -217,11 +243,18 @@ export async function timedGrants(env, body) {
   const head = { shadow_only: true, action: body.action, request_id: body.request_id };
   const a = await ask(env, (stub) => stub.command(cmd)); // answers only after the object's transaction
   const rc = !a.fail && isObj(a.r.receipt) ? a.r.receipt : null;
-  if (!rc) return J({ ...head, applied: false, reason: "unavailable", detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
+  // The ONLY retryable answers (503, retryable:true): the object could not be reached or did not commit, or it is
+  // not seeded yet. Nothing was recorded for the request id; the same request may be sent again.
+  if (!rc) return J({ ...head, applied: false, reason: "unavailable", retryable: true, detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
+  if (rc.ok !== true && NOT_AN_OUTCOME.includes(rc.code)) return J({ ...head, applied: false, reason: rc.code, retryable: true, error: "shadow not ready" }, 503);
+  // Every other answer is the DEFINITIVE outcome of this request id (recorded by the object in its transaction): the
+  // identical request gets it again, whatever changed since; a refusal never turns into a grant on a retry.
   if (rc.ok === true && a.r.ok === true) return J({ ...head, applied: true, result: receiptView(rc) });
   const why = code(rc.code);
   const cur = receiptView(rc);
   delete cur.reason;
-  return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, ...(STALE.includes(why) ? { detail: why } : {}),
-    ...(typeof rc.field === "string" && /^[a-z_.]{1,60}$/.test(rc.field) ? { field: rc.field } : {}), ...(Object.keys(cur).length ? { current: cur } : {}) });
+  return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, retryable: false, ...(STALE.includes(why) ? { detail: why } : {}),
+    ...(typeof rc.field === "string" ? { field: fieldName(rc.field) } : {}), ...(Object.keys(cur).length ? { current: cur } : {}) });
 }
+
+export const _vocab = Object.freeze({ GATE_STATES, RECON_GATE, END_REASONS }); // tests: pinned against the model / the object
