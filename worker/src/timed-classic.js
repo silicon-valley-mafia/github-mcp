@@ -71,6 +71,11 @@ export function translateRow(classic, id, { generation = 1, default_tier = DEFAU
   return { ok: true, id, row: { generation, policy_rev, row_rev, stored: true, raw_base: raw, profile: normalizeProfile(raw, def) } };
 }
 
+// step 3c fix 1: a translated row's tier INHERITS the default when it is not stored or its stored copy pins no valid
+// tier (classic profileFor: normalizeProfile(stored, DEFAULT_TIER)); retierProfile = that row's profile under a new default.
+export function inheritsTier(row) { return !row || row.stored !== true || !isObj(row.raw_base) || !TIERS.includes(row.raw_base.tier); }
+export function retierProfile(row, default_tier) { return normalizeProfile(row && row.stored === true && isObj(row.raw_base) ? row.raw_base : {}, validTierOrDefault(default_tier)); }
+
 // Classic's own input checks for a connection save (admin.js POST /admin/api/connection), in classic's order. Returns
 // the field classic refuses (400) or null. expires_at is checked by translateExpiry instead (stricter: see above).
 function classicRefusal(p) {
