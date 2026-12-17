@@ -14,10 +14,10 @@
 //   { kind: "resume", stop_at }            data.paused.at of the Stop that was just lifted
 //   { kind: "reset",  id, live }           admin reset of one connection (live = a live OAuth sign-in kept it listed)
 //   { kind: "delete", id [, grant] }       the connection row was removed by classic (reconcile: + the listed grant)
-//   { kind: "gate", paused, stop_at }      (reconcile only) classic's gate as read from the permissions: paused since
-//                                          stop_at, or open (stop_at null)
-// Each carries observed_at: for reset / delete the committed document's own stamp (obs.at = data.updated_at) when
-// given and readable, else the Worker's clock right after the classic commit (orders it against delayed seeds).
+//   { kind: "gate", paused, stop_at, source_at }  (reconcile only) classic's gate as read from the permissions: paused
+//                                          since stop_at, or open (stop_at null); source_at = that document's updated_at
+// Each carries observed_at: the committed document's own stamp (obs.at = data.updated_at) when given and readable,
+// else the Worker's clock right after the classic commit (orders it against delayed seeds).
 
 export const MIRROR_MAX = 64; // observations per request (an emergency Stop is ONE observation, not one per row)
 const QUEUE = Symbol.for("timed.mirror.queue");
@@ -47,7 +47,8 @@ export function validObservation(o, now = Date.now()) {
   if (!o || typeof o !== "object" || !KINDS.has(o.kind) || !ISO(o.observed_at)) return false;
   const keys = Object.keys(o).sort().join(",");
   if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) && Date.parse(o.observed_at) <= now + 60000;
-  if (o.kind === "gate") return keys === "kind,observed_at,paused,stop_at" && typeof o.paused === "boolean" && Date.parse(o.observed_at) <= now + 60000 && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) : o.stop_at === null);
+  if (o.kind === "gate") return keys === "kind,observed_at,paused,source_at,stop_at" && typeof o.paused === "boolean" && Date.parse(o.observed_at) <= now + 60000 && ISO(o.source_at) && Date.parse(o.source_at) <= Date.parse(o.observed_at)
+    && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.source_at) : o.stop_at === null);
   if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN.test(o.id) && typeof o.live === "boolean";
   if (keys === "grant,id,kind,observed_at") return o.kind === "delete" && CONN.test(o.id) && typeof o.grant === "string" && o.grant.length <= 64 && /^\d+\.\d+(_\d+\.\d+)*$/.test(o.grant);
   return keys === "id,kind,observed_at" && CONN.test(o.id);
@@ -58,12 +59,14 @@ export function noteLifecycle(env, obs) {
     if (!mirrorOn(env)) return;
     const q = env[QUEUE];
     if (!Array.isArray(q) || q.length >= MIRROR_MAX) return; // no scope (or full) = not observed: a gap, fenced later
-    // reset / delete: obs.at = the stamp of the permissions document that committed the change (data.updated_at). When
-    // it is a readable time that is not in the future it IS the observation time, so the shadow's mark equals the
-    // document version and a seed read from that same document is not taken for older. Else: the clock, as before.
+    // obs.at = the stamp of the permissions document that committed the change (data.updated_at). When it is a
+    // readable time that is not in the future (and not before the Stop it belongs to) it IS the observation time, so
+    // the shadow's mark equals the document version: a seed read from that same document is not taken for older, and a
+    // Resume's instant (the cutoff of gap recovery) is when classic's gate really opened, not when the write was
+    // acknowledged. Else: the clock, as before.
     const { at, ...rest } = obs || {};
     const nowIso = new Date().toISOString();
-    const o = { ...rest, observed_at: (rest.kind === "reset" || rest.kind === "delete") && ISO(at) && Date.parse(at) <= Date.parse(nowIso) ? at : nowIso };
+    const o = { ...rest, observed_at: ISO(at) && Date.parse(at) <= Date.parse(nowIso) && (!(rest.kind === "stop" || rest.kind === "resume") || (ISO(rest.stop_at) && Date.parse(rest.stop_at) <= Date.parse(at))) ? at : nowIso };
     if (validObservation(o)) q.push(o);
   } catch { /* never affects classic */ }
 }
@@ -149,10 +152,13 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     const g = listedOk && live.gate && typeof live.gate === "object" ? live.gate : null;
     const p = data && typeof data === "object" ? data.paused : undefined;
     const pausedAt = p && typeof p === "object" && ISO(p.at) && Date.parse(p.at) <= now ? p.at : null;
-    if (g && data && typeof data === "object" && (!p || pausedAt)) { // a `paused` that cannot be read = unknown: nothing sent
+    // re-review item 5: the snapshot is VERSIONED by the document's own stamp (data.updated_at), not by this run's
+    // clock; a document without a readable stamp is no evidence of the gate's state: nothing is sent.
+    const docAt = data && typeof data === "object" && ISO(data.updated_at) && Date.parse(data.updated_at) <= now ? data.updated_at : null;
+    if (g && docAt && (!p || (pausedAt && Date.parse(pausedAt) <= Date.parse(docAt)))) { // a `paused` that cannot be read = unknown: nothing sent
       const want = pausedAt !== null;
       if (g.state === "gap" || g.stop_active !== want || (want && g.stop_at !== pausedAt)) {
-        const o = { kind: "gate", paused: want, stop_at: pausedAt, observed_at: at };
+        const o = { kind: "gate", paused: want, stop_at: pausedAt, source_at: docAt, observed_at: at };
         let r = null;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { r = null; }
         out.gate = r && typeof r.mirror === "string" ? r.mirror : "refused";

@@ -347,45 +347,59 @@ test("3b-3 (3): reconcile deletes are idempotent per connection - an object that
   }
 });
 
-test("3d same-commit stamps: the mirrored reset is observed AT the stored document's updated_at; the classic answer and document are the same with the mirror off", async () => {
+test("3d stamps (re-review 5b / 6): Stop, Resume and reset are observed AT the committed document's updated_at even when the write is acknowledged late; mirror off = same answers and document", async () => {
+  const DELAY = 25; // ms between the document's stamp and the acknowledgement of its write (the hook runs after it)
   const flow = async (env) => {
     const ctx = ctxOf();
     const cookie = await loggedIn(env, ctx);
+    const put = env.STATE.put.bind(env.STATE);
+    env.STATE.put = async (k, v, o) => { await put(k, v, o); if (k === "profiles") await new Promise((r) => setTimeout(r, DELAY)); };
     const a = await keyId(KEY);
-    await call(env, ctx, "/admin/api/connection", { body: { id: a, profile: { tier: "read-only" } }, cookie });
-    const r = await call(env, ctx, "/admin/api/connection", { body: { id: a, reset: true }, cookie });
-    const answer = { status: r.status, type: r.headers.get("content-type"), cache: r.headers.get("cache-control"), body: norm(await r.text()) };
+    const out = [], docs = [];
+    for (const [path, body] of [["/admin/api/connection", { id: a, profile: { tier: "read-only" } }], ["/admin/api/stop", { action: "stop", confirm: "stop" }], ["/admin/api/stop", { action: "resume" }], ["/admin/api/connection", { id: a, reset: true }]]) {
+      const r = await call(env, ctx, path, { body, cookie });
+      out.push({ status: r.status, type: r.headers.get("content-type"), cache: r.headers.get("cache-control"), body: norm(await r.text()) });
+      docs.push({ updated_at: JSON.parse(env.STATE.m.get("profiles")).updated_at, answered: Date.now() });
+    }
     await settle(ctx);
-    return { answer, raw: env.STATE.m.get("profiles") };
+    return { out, docs, raw: env.STATE.m.get("profiles") };
   };
   const s = shadow();
   const on = await flow(setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" }));
   const sOff = shadow();
   const off = await flow(setup({ TIMED_SHADOW: sOff.ns }));
-  assert.equal(on.answer.status, 200, JSON.stringify(on.answer));
-  assert.deepEqual(on.answer, off.answer, "status, content-type, cache-control and body");
+  assert.deepEqual(on.out.map((x) => x.status), [200, 200, 200, 200], JSON.stringify(on.out));
+  assert.deepEqual(on.out, off.out, "status, content-type, cache-control and body");
   assert.equal(norm(on.raw), norm(off.raw), "the stored permissions document");
   assert.deepEqual([sOff.touched, sOff.log], [[], []], "mirror off: the binding is not even read");
-  const resets = s.log.filter((c) => c.type === "mirror" && c.observation.kind === "reset");
-  assert.equal(resets.length, 1);
-  const doc = JSON.parse(on.raw);
-  assert.ok(Number.isFinite(Date.parse(doc.updated_at)));
-  assert.equal(resets[0].observation.observed_at, doc.updated_at, "the observation time IS the document version");
-  assert.deepEqual(Object.keys(resets[0].observation).sort(), ["id", "kind", "live", "observed_at"], "the stamp is not an extra field");
-  // the hook itself: an unreadable or future stamp falls back to the clock; Stop / Resume never take it
+  const m = s.log.filter((c) => c.type === "mirror").map((c) => c.observation);
+  assert.deepEqual(m.map((o) => o.kind), ["stop", "resume", "reset"], JSON.stringify(m));
+  for (const [i, o] of m.entries()) {
+    const doc = on.docs[i + 1]; // docs[0] is the plain save (not mirrored)
+    assert.ok(Number.isFinite(Date.parse(doc.updated_at)));
+    assert.equal(o.observed_at, doc.updated_at, `${o.kind}: the observation time IS the committed document's version`);
+    // deterministic: the hook ran at least DELAY ms after that stamp, so its own clock could never have matched it
+    assert.ok(doc.answered - Date.parse(o.observed_at) >= DELAY - 5, `${o.kind}: observed ${doc.answered - Date.parse(o.observed_at)} ms before the answer`);
+  }
+  assert.ok(Date.parse(m[0].stop_at) <= Date.parse(m[0].observed_at));
+  assert.deepEqual(Object.keys(m[0]).sort(), ["kind", "observed_at", "stop_at"]);
+  assert.deepEqual(Object.keys(m[2]).sort(), ["id", "kind", "live", "observed_at"], "the stamp is not an extra field");
+  // the hook itself: an unreadable or future stamp, or one before the Stop it belongs to, falls back to the clock
   const s2 = shadow();
   const scope = mirrorScope(setup({ TIMED_SHADOW: s2.ns, TIMED_SHADOW_MIRROR: "on" }));
-  const id = "a".repeat(16), t0 = Date.now();
-  noteLifecycle(scope, { kind: "reset", id, live: false, at: "2026-12-01T00:00:00.000Z" });
+  const id = "a".repeat(16), t0 = Date.now(), OLD = "2026-12-01T00:00:00.000Z";
+  noteLifecycle(scope, { kind: "reset", id, live: false, at: OLD });
+  noteLifecycle(scope, { kind: "stop", stop_at: OLD, at: "2026-12-01T00:00:00.005Z" });
+  noteLifecycle(scope, { kind: "resume", stop_at: OLD, at: "2026-12-01T00:10:00.000Z" });
   noteLifecycle(scope, { kind: "reset", id, live: false, at: "yesterday" });
   noteLifecycle(scope, { kind: "reset", id, live: false, at: new Date(t0 + 3600000).toISOString() });
   noteLifecycle(scope, { kind: "reset", id, live: false });
-  noteLifecycle(scope, { kind: "stop", stop_at: "2026-12-01T00:00:00.000Z", at: "2026-12-01T00:00:00.000Z" });
+  noteLifecycle(scope, { kind: "stop", stop_at: OLD, at: "2026-11-30T23:59:59.000Z" });
   const ctx = ctxOf();
   flushMirror(scope, ctx); await settle(ctx);
   const got = s2.log.filter((c) => c.type === "mirror").map((c) => c.observation);
-  assert.equal(got.length, 5);
-  assert.equal(got[0].observed_at, "2026-12-01T00:00:00.000Z");
-  for (const o of got.slice(1)) assert.ok(Date.parse(o.observed_at) >= t0 && Date.parse(o.observed_at) <= Date.now(), JSON.stringify(o));
-  assert.equal(Object.hasOwn(got[4], "at"), false);
+  assert.equal(got.length, 7);
+  assert.deepEqual(got.slice(0, 3).map((o) => o.observed_at), [OLD, "2026-12-01T00:00:00.005Z", "2026-12-01T00:10:00.000Z"]);
+  for (const o of got.slice(3)) assert.ok(Date.parse(o.observed_at) >= t0 && Date.parse(o.observed_at) <= Date.now(), JSON.stringify(o));
+  assert.ok(got.every((o) => !Object.hasOwn(o, "at")));
 });

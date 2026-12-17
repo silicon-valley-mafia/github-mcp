@@ -1251,7 +1251,7 @@ async function handleAdminLocked(request, env, path, deps) {
       data.paused = { at: new Date().toISOString(), ids };
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
       await saveProfiles(env, data);
-      noteLifecycle(env, { kind: "stop", stop_at: data.paused.at }); // 3d: committed Stop
+      noteLifecycle(env, { kind: "stop", stop_at: data.paused.at, at: data.updated_at }); // 3d: committed Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
       return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
@@ -1264,7 +1264,7 @@ async function handleAdminLocked(request, env, path, deps) {
       const stopAt = data.paused.at;
       delete data.paused;
       await saveProfiles(env, data);
-      noteLifecycle(env, { kind: "resume", stop_at: stopAt }); // 3d: committed Resume of THAT Stop
+      noteLifecycle(env, { kind: "resume", stop_at: stopAt, at: data.updated_at }); // 3d: committed Resume of THAT Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop lifted");
       return j({ ok: true, resumed: back, snapshot });
