@@ -83,7 +83,11 @@ export function mirrorRequestId(o) {
 //   Review item 4: the memory is pruned on every successful listing; a later grant of the same connection is new.
 export const RECON_DELETES_KEY = "timed_recon_deletes";
 export const RECON_RESEND_MS = 24 * 3600 * 1000;
-export async function reconcileTick(env, { data, known, defaultTier, batch, now = Date.now(), liveOAuth }) {
+// Review item 3: `oauth` = Set of KNOWN ids whose classic row belongs to an OAuth sign-in. A row is not proof of a
+//   live sign-in (classic removes the grant first and the row later, at worst at the 6-hour sweep), so these ids are
+//   checked against liveOAuth() exactly like rowless ones: grant gone -> delete in this run. Client keys and rows of
+//   other connections are never in `oauth`. Any candidate + live-ness unknown (null / no liveOAuth) -> no delete.
+export async function reconcileTick(env, { data, known, oauth, defaultTier, batch, now = Date.now(), liveOAuth }) {
   try {
     if (!mirrorOn(env)) return null;
     const ns = env.TIMED_SHADOW;
@@ -95,10 +99,11 @@ export async function reconcileTick(env, { data, known, defaultTier, batch, now 
     const ids = listedOk ? live.ids.filter((x) => CONN.test(x)) : [];
     // which grant is outstanding per listed connection (the object's "generation.seq"); "" = the listing does not say
     const gkey = (id) => { const g = listedOk && live.grants && typeof live.grants === "object" ? live.grants[id] : null; return typeof g === "string" ? g : ""; };
-    let gone = ids.filter((x) => !known.has(x)), determined = true; // determined: `gone` is classic's real answer
-    if (gone.length && typeof liveOAuth === "function") {
+    const viaOAuth = oauth instanceof Set ? oauth : new Set();
+    let gone = ids.filter((x) => !known.has(x) || viaOAuth.has(x)), determined = true; // determined: `gone` is classic's real answer
+    if (gone.length) {
       let signedIn = null;
-      try { signedIn = await liveOAuth(); } catch { signedIn = null; }
+      if (typeof liveOAuth === "function") { try { signedIn = await liveOAuth(); } catch { signedIn = null; } }
       determined = signedIn instanceof Set;
       gone = determined ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
     }
@@ -126,7 +131,9 @@ export async function reconcileTick(env, { data, known, defaultTier, batch, now 
       const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
       if (env.STATE && canon(next) !== canon(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { /* best effort */ } }
     }
-    const all = [...known].filter((x) => CONN.test(x)).sort();
+    // an ended sign-in whose row classic has not removed yet is not re-read in the run that ends it
+    const ended = new Set(gone);
+    const all = [...known].filter((x) => CONN.test(x) && !ended.has(x)).sort();
     if (all.length) {
       const run = Math.floor(now / 300000), start = (run * batch) % all.length;
       const pick = [...new Set(Array.from({ length: Math.min(batch, all.length) }, (_, i) => all[(start + i) % all.length]))];

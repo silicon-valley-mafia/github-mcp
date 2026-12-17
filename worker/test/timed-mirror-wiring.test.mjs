@@ -83,31 +83,52 @@ async function cron(env) {
   return { r, ctx };
 }
 
-test("3b (a): an OAuth revoke / ended sign-in leaves the shadow within ceil(live / batch) cron runs (batch 50 and 2)", async () => {
-  const ids = Array.from({ length: 7 }, (_, i) => String(i + 1).repeat(16).slice(0, 16)); // 1111.., 2222.., ...
+// Classic state of OAuth sign-ins as oauth.js writes it: a profile row labelled "OAuth: ...", the index entry
+// data.oauth[conn] = { g, at, ... } and the grant in KV (oauth_grant:<g>). A revoke / idle expiry removes the GRANT;
+// the row can stay (best-effort cleanup, at worst until the 6-hour sweep). conn = keyId("oauth:<g>").
+const GID = (i) => (i + 1).toString(16).repeat(32).slice(0, 32);
+async function signIns(env, n, { at = "2026-12-16T12:00:00.000Z" } = {}) {
+  const list = [];
+  const data = { version: 1, connections: {}, oauth: {} };
+  for (let i = 0; i < n; i++) {
+    const g = GID(i), conn = await keyId(`oauth:${g}`);
+    data.connections[conn] = { tier: "read-only", label: "OAuth: app " + i };
+    data.oauth[conn] = { g, at, name: "app " + i, via: "example.com" };
+    env.STATE.m.set(`oauth_grant:${g}`, JSON.stringify({ gid: g }));
+    list.push({ g, conn });
+  }
+  env.STATE.m.set("profiles", JSON.stringify(data));
+  return list;
+}
+const endSignIn = (env, x) => env.STATE.m.delete(`oauth_grant:${x.g}`); // the grant only: the profile row is NOT touched
+
+test("3b (a): an OAuth revoke / ended sign-in leaves the shadow within ceil(live / batch) cron runs (batch 50 and 2) - the profile rows stay", async () => {
   for (const batch of [undefined, "2"]) { // undefined = the default (50)
     const s = shadow();
     const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on", ...(batch ? { TIMED_SHADOW_RECONCILE_BATCH: batch } : {}) });
     const n = batch ? Number(batch) : 50;
-    for (const id of ids) s.live.add(id); // 7 live shadow grants
-    // classic still knows the first two (rows); the other 5 were revoked / their sign-ins ended (rows gone)
-    env.STATE.m.set("profiles", JSON.stringify({ version: 1, connections: { [ids[0]]: { tier: "read-only" }, [ids[1]]: { tier: "read-only" } } }));
-    const revoked = ids.slice(2);
-    const bound = Math.ceil(ids.length / n); // ceil(live / batch)
+    const all = await signIns(env, 7);
+    for (const x of all) s.live.add(x.conn); // 7 live shadow grants
+    const profilesBefore = env.STATE.m.get("profiles");
+    // the first two sign-ins stay alive; the other 5 are revoked / expired: ONLY their grants go, every row stays
+    const revoked = all.slice(2);
+    for (const x of revoked) endSignIn(env, x);
+    const bound = Math.ceil(all.length / n); // ceil(live / batch)
     const needed = Math.ceil(revoked.length / n);
     let now = Date.UTC(2026, 11, 17, 12, 0, 0), runs = 0;
-    while (revoked.some((id) => s.live.has(id)) && runs < 20) {
+    while (revoked.some((x) => s.live.has(x.conn)) && runs < 20) {
       const r = await _timedReconcile(env, now);
       assert.ok(r && r.deleted <= n, "at most one batch of deletes per run: " + JSON.stringify(r));
       runs += 1; now += 300000; // the 5-minute cron
-      if (runs < needed) assert.ok(revoked.some((id) => s.live.has(id)), "not faster than the batch allows");
+      if (runs < needed) assert.ok(revoked.some((x) => s.live.has(x.conn)), "not faster than the batch allows");
     }
     assert.equal(runs, needed, `batch ${n}: picked up after ${runs} run(s)`);
-    assert.ok(runs <= bound, `batch ${n}: ${runs} run(s) <= ceil(live ${ids.length} / batch ${n}) = ${bound}`);
-    assert.ok(s.live.has(ids[0]) && s.live.has(ids[1]), "connections classic still knows are never ended");
+    assert.ok(runs <= bound, `batch ${n}: ${runs} run(s) <= ceil(live ${all.length} / batch ${n}) = ${bound}`);
+    assert.ok(s.live.has(all[0].conn) && s.live.has(all[1].conn), "live sign-ins are never ended");
     const dels = s.log.filter((c) => c.type === "mirror");
-    assert.deepEqual(dels.map((c) => c.observation.id).sort(), revoked.slice().sort(), "one delete per revoked connection");
+    assert.deepEqual(dels.map((c) => c.observation.id).sort(), revoked.map((x) => x.conn).sort(), "one delete per revoked connection");
     assert.ok(dels.every((c) => c.observation.kind === "delete"));
+    assert.equal(env.STATE.m.get("profiles"), profilesBefore, "classic's rows were never touched: the revoke was seen from the OAuth store alone");
     // client-key connections are known even without a row
     const k = await keyId(KEY2); s.live.add(k);
     await _timedReconcile(env, now);
@@ -116,14 +137,76 @@ test("3b (a): an OAuth revoke / ended sign-in leaves the shadow within ceil(live
   // one sign-in revoked later: picked up by the very next run (live 2 <= batch 50)
   const s = shadow();
   const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
-  const [x, y] = ["abcdefabcdefabcd", "0123456789abcdef"];
-  s.live.add(x); s.live.add(y);
-  env.STATE.m.set("profiles", JSON.stringify({ version: 1, connections: { [x]: { tier: "read-only" }, [y]: { tier: "read-only" } } }));
-  await _timedReconcile(env, Date.now());
-  assert.deepEqual([s.live.has(x), s.live.has(y)], [true, true], "nothing revoked yet");
-  env.STATE.m.set("profiles", JSON.stringify({ version: 1, connections: { [y]: { tier: "read-only" } } })); // the revoke drops x's row
-  await _timedReconcile(env, Date.now() + 300000);
-  assert.deepEqual([s.live.has(x), s.live.has(y)], [false, true]);
+  const [x, y] = await signIns(env, 2);
+  s.live.add(x.conn); s.live.add(y.conn);
+  const t0 = Date.UTC(2026, 11, 17, 12, 0, 0);
+  await _timedReconcile(env, t0);
+  assert.deepEqual([s.live.has(x.conn), s.live.has(y.conn)], [true, true], "nothing revoked yet");
+  endSignIn(env, x); // the revoke: x's grant goes, its row stays
+  const r = await _timedReconcile(env, t0 + 300000);
+  assert.equal(r.deleted, 1);
+  assert.deepEqual([s.live.has(x.conn), s.live.has(y.conn)], [false, true], "1 tick (5 minutes)");
+});
+
+test("3d review item 3: an indexed OAuth row WITHOUT an OAuth grant is deleted in 1 tick; client keys, other rows, live and brand-new sign-ins stay; unknown live-ness ends nothing", async () => {
+  const t0 = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const dels = (s) => s.log.filter((c) => c.type === "mirror").map((c) => c.observation.id);
+  { // gaOA01's case: the profile row and its index entry are there, the OAuth grant is not (0 deletes in 4 ticks before)
+    const s = shadow();
+    const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+    const [x] = await signIns(env, 1);
+    endSignIn(env, x);
+    s.live.add(x.conn);
+    const r = await _timedReconcile(env, t0);
+    assert.equal(r.deleted, 1, JSON.stringify(r));
+    assert.deepEqual(dels(s), [x.conn]);
+    assert.equal(s.live.has(x.conn), false, "within 1 tick");
+    assert.ok(JSON.parse(env.STATE.m.get("profiles")).connections[x.conn], "the classic row is still there (the sweep removes it later)");
+    assert.equal(s.log.filter((c) => c.type === "seed").flatMap((c) => c.rows.map((q) => q.id)).includes(x.conn), false, "an ended sign-in is not re-read in the run that ends it");
+  }
+  { // who stays
+    const s = shadow();
+    const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+    const [liveOne, young, old] = await signIns(env, 3);
+    const data = JSON.parse(env.STATE.m.get("profiles"));
+    // a sign-in indexed 2 minutes ago whose grant is not listed yet (KV list lag): not judged
+    data.oauth[young.conn].at = new Date(t0 - 2 * 60000).toISOString(); endSignIn(env, young);
+    // a row from before the index (label only), grant gone: judged
+    delete data.oauth[old.conn]; endSignIn(env, old);
+    // a client key WITH a row that even carries an OAuth-looking label, and a plain row of some other connection
+    const key = await keyId(KEY);
+    data.connections[key] = { tier: "read-only", label: "OAuth: not really" };
+    const plain = "9".repeat(16);
+    data.connections[plain] = { tier: "read-only", label: "Laptop" };
+    // a live sign-in with NO row at all
+    const rowless = await keyId(`oauth:${"c".repeat(32)}`);
+    env.STATE.m.set(`oauth_grant:${"c".repeat(32)}`, JSON.stringify({ gid: "c".repeat(32) }));
+    env.STATE.m.set("profiles", JSON.stringify(data));
+    for (const id of [liveOne.conn, young.conn, old.conn, key, plain, rowless]) s.live.add(id);
+    const r = await _timedReconcile(env, t0);
+    assert.deepEqual(dels(s), [old.conn], JSON.stringify(r));
+    assert.deepEqual([liveOne.conn, young.conn, key, plain, rowless].map((id) => s.live.has(id)), [true, true, true, true, true]);
+    // 10 minutes after its sign-in the young one is judged too
+    const r2 = await _timedReconcile(env, t0 + 10 * 60000);
+    assert.equal(r2.deleted, 1);
+    assert.equal(s.live.has(young.conn), false);
+    assert.deepEqual([liveOne.conn, key, plain, rowless].map((id) => s.live.has(id)), [true, true, true, true]);
+  }
+  { // classic's OAuth store cannot be listed -> live-ness unknown -> no delete at all (fail closed), row or no row
+    const s = shadow();
+    const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+    const [x] = await signIns(env, 1);
+    endSignIn(env, x);
+    const rowless = await keyId(`oauth:${"d".repeat(32)}`);
+    s.live.add(x.conn); s.live.add(rowless);
+    delete env.STATE.list;
+    for (let i = 0; i < 4; i++) {
+      const r = await _timedReconcile(env, t0 + i * 300000);
+      assert.deepEqual([r.deleted, r.skipped], [0, 0]);
+    }
+    assert.deepEqual(dels(s), []);
+    assert.deepEqual([s.live.has(x.conn), s.live.has(rowless)], [true, true]);
+  }
 });
 
 test("3b (b): classic answers of the hooked admin routes are identical with the mirror on and off", async () => {
