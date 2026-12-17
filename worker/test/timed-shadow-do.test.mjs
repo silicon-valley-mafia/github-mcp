@@ -786,7 +786,7 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
     // 3d: the ONE sanctioned call site is timed-mirror.js (post-commit lifecycle mirror, off by default, never awaited);
     // it imports nothing, so it cannot reach the model or the object's code
     if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
-    else assert.doesNotMatch(t, /TIMED_SHADOW/, f + ": no call site, no stub lookup");
+    else assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f + ": no call site, no stub lookup (settings named TIMED_SHADOW_* are not the binding)");
     if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js", "timed-mirror.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
   }
 });

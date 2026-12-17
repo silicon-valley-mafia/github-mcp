@@ -56,6 +56,42 @@ export function mirrorRequestId(o) {
   return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}`;
 }
 
+// ---------- bounded background reconciliation (5-minute cron; only while the mirror is on) ----------
+// Learns what the hooks do not see (OAuth revoke, the sign-in sweep, edits, lost observations) from classic itself:
+//   1. connections holding a live SHADOW grant that classic no longer knows (row gone and not a client key = revoked /
+//      ended sign-in) -> a delete observation, every run (live grants are few: bounded by the model's active ceiling)
+//   2. a rotating window of `batch` classic connections -> one seed (stored row or null = inherits)
+// Worst-case lag: a revoke / ended sign-in = 1 run (5 min) while live grants <= batch, else ceil(live / batch) runs;
+// any other classic change = ceil(connections / batch) runs (x 5 min).
+// input: { data (classic profiles, read once), known (Set of ids classic knows: rows + client key ids), defaultTier,
+//          batch, now }. Returns a summary (counts only) or null when off. Never throws.
+export async function reconcileTick(env, { data, known, defaultTier, batch, now = Date.now() }) {
+  try {
+    if (!mirrorOn(env)) return null;
+    const ns = env.TIMED_SHADOW;
+    const stub = ns.get(ns.idFromName("timed-shadow"));
+    const at = new Date(now).toISOString();
+    const out = { deleted: 0, seeded: 0 };
+    const live = await stub.command({ type: "active_connections" });
+    const ids = live && live.ok === true && Array.isArray(live.ids) ? live.ids.filter((x) => CONN.test(x)) : [];
+    for (const id of ids.filter((x) => !known.has(x)).slice(0, batch)) {
+      const o = { kind: "delete", id, observed_at: at };
+      const r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o });
+      if (r && r.ok) out.deleted += 1;
+    }
+    const all = [...known].filter((x) => CONN.test(x)).sort();
+    if (all.length) {
+      const run = Math.floor(now / 300000), start = (run * batch) % all.length;
+      const pick = [...new Set(Array.from({ length: Math.min(batch, all.length) }, (_, i) => all[(start + i) % all.length]))];
+      const conns = (data && data.connections) || {};
+      const r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}`, snapshot_at: at, default_tier: defaultTier,
+        rows: pick.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
+      if (r && r.ok) out.seeded = pick.length;
+    }
+    return out;
+  } catch { return null; }
+}
+
 export function flushMirror(env, ctx) {
   let q;
   try { q = mirrorOn(env) ? env[QUEUE] : null; } catch { q = null; }

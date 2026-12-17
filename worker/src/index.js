@@ -42,6 +42,7 @@ import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting } from "./runner-settings.js";
+import { mirrorOn, mirrorScope, flushMirror, reconcileTick } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
@@ -1389,6 +1390,16 @@ const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now() }; }
+// 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
+async function timedReconcile(env, now = Date.now()) {
+  const data = await loadProfiles(env);
+  const known = new Set(Object.keys((data && data.connections) || {}));
+  for (const k of clientKeys(env)) known.add(await keyId(k));
+  const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH).value;
+  return reconcileTick(env, { data, known, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now });
+}
+export { timedReconcile as _timedReconcile }; // tests
+
 async function withSettings(env) {
   if (!env.STATE) return env;
   if (settingsMem.v === undefined || Date.now() - settingsMem.at > SETTINGS_TTL_MS) {
@@ -1465,7 +1476,9 @@ export default {
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
+        mirrorScope(env); // 3d: per-request queue (nothing when the mirror is off)
         const res = await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        flushMirror(env, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;
       }
@@ -1495,6 +1508,7 @@ export default {
     ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are; their promises are also kept
     ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
+    if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them

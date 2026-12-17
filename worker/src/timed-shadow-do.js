@@ -368,6 +368,15 @@ export class TimedShadowCore {
     const a = isObj(action) ? action : {};
     if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
     if (a.type === "mirror") return this.#mirror(a, now); // step 3d (a committed classic lifecycle change)
+    if (a.type === "active_connections") { // step 3d reconcile: READ-ONLY, connections holding an active shadow grant
+      try {
+        if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
+        const L = this.#load({ rowIds: [], grants: "all" });
+        if (L.fresh) return { ok: true, shadow_only: true, ids: [] };
+        const ids = [...new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id))].sort();
+        return { ok: true, shadow_only: true, ids };
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
+    }
     let out;
     try {
       this.storage.transactionSync(() => {

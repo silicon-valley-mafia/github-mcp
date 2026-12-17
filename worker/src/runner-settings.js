@@ -97,6 +97,10 @@ export const RUNNER_SETTINGS = {
     def: 800, lo: 10, hi: 5000, unit: "MB", group: "logs",
     help: "Logs: warn on the admin page when a log repo is bigger than this (10 .. 5000; never above STORAGE_FULL_MB).",
   },
+  TIMED_SHADOW_RECONCILE_BATCH: {
+    def: 50, lo: 1, hi: 1000, unit: "rows", scope: "worker",
+    help: "Timed access (shadow only, while TIMED_SHADOW_MIRROR is on): connections re-read from the permissions into the shadow copy per 5-minute cron run (1 .. 1000). Every connection is re-read at least every ceil(connections / this) x 5 min.",
+  },
   STORAGE_FULL_MB: {
     def: 1000, lo: 50, hi: 5000, unit: "MB", group: "logs",
     help: "Logs: a log repo this big counts as full (time to roll over to a new one; 50 .. 5000).",

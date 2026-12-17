@@ -16,6 +16,7 @@ import { readCapped } from "./oauth.js"; // low list: capped bodies
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
+import { noteLifecycle } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
@@ -853,6 +854,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
     await saveProfiles(env, data);
+    if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id] }); // 3d: committed reset
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
     try { idle = await applyIdleLimit(env, data, b.id); } catch {}
@@ -1239,6 +1241,7 @@ async function handleAdminLocked(request, env, path, deps) {
       data.paused = { at: new Date().toISOString(), ids };
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
       await saveProfiles(env, data);
+      noteLifecycle(env, { kind: "stop", stop_at: data.paused.at }); // 3d: committed Stop
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
       return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
@@ -1248,8 +1251,10 @@ async function handleAdminLocked(request, env, path, deps) {
       const back = (data.paused.ids || []).filter((id) => data.connections[id]);
       for (const id of back) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: true }, profileFor(data, id, env).tier);
       logEvent(s, `emergency stop lifted: ${back.length} connection(s) switched back on`);
+      const stopAt = data.paused.at;
       delete data.paused;
       await saveProfiles(env, data);
+      noteLifecycle(env, { kind: "resume", stop_at: stopAt }); // 3d: committed Resume of THAT Stop
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop lifted");
       return j({ ok: true, resumed: back, snapshot });
