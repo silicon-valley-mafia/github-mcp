@@ -52,7 +52,9 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 // step 3c: per-connection sync marks (sync: {snapshot_at, digest, state, reason}) and seed receipts (seeds: {fp, at, result})
 export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
-export const DEFAULT_MARK = "default"; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
+export const DEFAULT_MARK = "default";
+export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
+const MIRROR_KINDS = ["stop", "resume", "reset", "delete"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
 const DIGEST = /^[0-9a-f]{32}$/; // fix 2: exactly what fingerprint() emits
 export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fenced", "stale_snapshot", "ambiguous", "unsynchronized"]);
@@ -93,10 +95,13 @@ export const SQL = Object.freeze({
   indexSeeds: "CREATE INDEX IF NOT EXISTS seeds_age ON seeds (tombstone, at_ms)",
   upsertSeed: "INSERT INTO seeds (id, at_ms, tombstone, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, body = excluded.body",
   expiredSeeds: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  // 3d: tombstones are dropped once no seed carrying their input could be accepted any more (snapshot window)
+  oldSeedTombstones: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 1 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  deleteSeed: "DELETE FROM seeds WHERE id = ?",
 });
 export const ALL_STATEMENTS = Object.freeze([
   ...["rows", "epochs", "events", ...SEED_KV].map(SQL.createKV), ...SEED_KV.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]),
-  SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
+  SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.oldSeedTombstones, SQL.deleteSeed, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
@@ -104,6 +109,17 @@ export const ALL_STATEMENTS = Object.freeze([
 ]);
 
 class Corrupt extends Error {}
+export function mirrorShape(o, now) {
+  if (!isObj(o) || !MIRROR_KINDS.includes(o.kind) || !ISO(o.observed_at) || Date.parse(o.observed_at) > now + 60000) return false;
+  const keys = Object.keys(o).sort().join(",");
+  if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at);
+  if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN_ID.test(o.id) && typeof o.live === "boolean";
+  return keys === "id,kind,observed_at" && CONN_ID.test(o.id);
+}
+export function mirrorRid(o) {
+  const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
+  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}`;
+}
 
 // 3b-2 fix: the plain logic class (importable by Node tests). The bound Durable Object is TimedShadow in
 // timed-shadow-entry.js: it extends DurableObject (cloudflare:workers) for RPC and delegates read/command here.
@@ -272,6 +288,10 @@ export class TimedShadowCore {
     if (!r.length) return null;
     const m = this.#parse(r[0].body);
     if (!isObj(m)) throw new Corrupt("bad_sync");
+    if (id === STOP_MARK) {
+      if (Object.keys(m).length !== 4 || !ISO(m.stop_at) || !["stopped", "resumed", "gap"].includes(m.state) || !Number.isSafeInteger(m.epoch) || m.epoch < 0 || !ISO(m.at)) throw new Corrupt("bad_sync");
+      return m;
+    }
     if (id === DEFAULT_MARK) {
       // fix 2: last OBSERVATION (snapshot_at) vs last CHANGE (changed_at) of the shared default; "ambiguous" = two
       // observations at the same time disagreed (inherited rows are not comparable until a newer observation)
@@ -289,6 +309,8 @@ export class TimedShadowCore {
   // Why a connection may not be compared / elevated now (null = fine). Its mark must belong to its CURRENT generation;
   // an inherited row whose last seed is older than the applied default must be re-seeded first.
   #syncBlock(id, row) {
+    const sm = this.#syncMark(STOP_MARK); // 3d: a missed Stop / Resume = the whole gate is not comparable
+    if (sm && sm.state === "gap") return "unsynchronized";
     const m = this.#syncMark(id);
     if (!m) return row && !row.deleted ? "unsynchronized" : null; // fix 2: a live row without sync evidence is never compared
     if (m.state !== "synced") return "unsynchronized";
@@ -328,6 +350,14 @@ export class TimedShadowCore {
       this.sql.exec(SQL.upsertSeed, r.id, born, 1, JSON.stringify({ fp: p.fp, at: p.at, tombstone: true }));
       n += 1;
     }
+    // 3d tombstone cap: a seed with an unknown id older than the window is refused (snapshot_expired), and a receipt
+    // is written after its snapshot. So once a tombstone is 2 windows old, no request carrying its input
+    // can be accepted again: dropping it cannot let that request run twice. Bounded: COMPACT_BATCH per pass.
+    for (const r of this.#rows(SQL.oldSeedTombstones, now - 2 * resolveLimits(this.limits).receipt_days * DAY_MS, COMPACT_BATCH)) {
+      const p = this.#seedReceipt(r.body, r.id);
+      if (p.tombstone !== true || Date.parse(p.at) !== r.at_ms || !(r.at_ms < now - 2 * resolveLimits(this.limits).receipt_days * DAY_MS)) continue;
+      this.sql.exec(SQL.deleteSeed, r.id); n += 1;
+    }
     return n;
   }
 
@@ -337,6 +367,7 @@ export class TimedShadowCore {
     const now = this.clock();
     const a = isObj(action) ? action : {};
     if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
+    if (a.type === "mirror") return this.#mirror(a, now); // step 3d (a committed classic lifecycle change)
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -430,6 +461,8 @@ export class TimedShadowCore {
           out = p.fp !== fp ? refuse("request_id_reused") : p.tombstone === true || !(now - born < window) || born > now ? refuse("request_id_expired") : { ...p.result, replay: true };
           return;
         }
+        // 3d (tombstone cap): a NEW seed older than the window is refused - so a dropped tombstone's input can never run
+        if (!(snapMs >= now - resolveLimits(this.limits).receipt_days * DAY_MS)) { out = refuse("snapshot_expired"); return; }
         // one request-id namespace: a command's id is never accepted by a seed
         if (this.#rows(SQL.byId("receipts"), a.request_id).length) { out = refuse("request_id_reused"); return; }
         const results = {}, events = [], syncWrites = [];
@@ -549,6 +582,86 @@ export class TimedShadowCore {
       });
     } catch (e) {
       return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
+    }
+    return out;
+  }
+
+  // ---------- step 3d: mirror a COMMITTED classic lifecycle change (timed-mirror.js observations) ----------
+  // action = { type: "mirror", request_id, observation } with request_id = mirror:<kind>:<id|all>:<ms> (content-derived)
+  //   stop    {stop_at}      first sight of this Stop: reducer stop (ends live grants, epoch + 1); the same Stop again =
+  //                          duplicate; a Stop while the shadow is still stopped (a Resume was missed) = "gap"
+  //   resume  {stop_at}      only when it lifts the Stop the gate mirrors (same stop_at, still stopped): reducer resume
+  //                          (never recreates a grant); anything else = "gap" (every connection unsynchronized until a
+  //                          later matching Stop/Resume)
+  //   reset   {id, live}     reducer reset at the object's OWN generation; the row's sync mark moves to observed_at
+  //   delete  {id}           reducer delete (or a deleted placeholder if unseen); sync mark at observed_at
+  // A row whose sync mark is newer than the observation is left alone ("stale"). Older seeds are stale afterwards.
+  #mirror(a, now) {
+    const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 });
+    if (!validClock(now)) return no("bad_clock");
+    const o = isObj(a.observation) ? a.observation : null;
+    if (Object.keys(a).sort().join(",") !== "observation,request_id,type" || !o || !mirrorShape(o, now) || a.request_id !== mirrorRid(o)) return no("bad_observation");
+    let out;
+    try {
+      this.storage.transactionSync(() => {
+        const id = o.id;
+        const L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
+        if (L.fresh) { out = no("not_seeded"); return; } // nothing mirrored yet: a later seed starts from classic
+        const raw = L.raw;
+        if (!loadState(raw).ok) throw new Corrupt("corrupt_state");
+        if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
+        const replay = L.bodies.receipts.has(a.request_id);
+        const at = new Date(now).toISOString();
+        const marks = [];
+        let action = null, outcome = "applied";
+        const sm = this.#syncMark(STOP_MARK);
+        if (o.kind === "stop" || o.kind === "resume") {
+          if (replay) action = o.kind === "stop" ? { type: "stop", request_id: a.request_id } : { type: "resume", request_id: a.request_id, expected_epoch: raw.stop_epoch };
+          else if (o.kind === "stop") {
+            if (sm && sm.stop_at === o.stop_at && sm.state !== "gap") outcome = "duplicate";
+            else if (raw.stop_active) { outcome = "gap"; marks.push([STOP_MARK, { stop_at: o.stop_at, state: "gap", epoch: raw.stop_epoch, at }]); }
+            else action = { type: "stop", request_id: a.request_id };
+          } else if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
+          else if (sm && sm.stop_at === o.stop_at && sm.state === "stopped" && raw.stop_active) action = { type: "resume", request_id: a.request_id, expected_epoch: raw.stop_epoch };
+          else { outcome = "gap"; marks.push([STOP_MARK, { stop_at: o.stop_at, state: "gap", epoch: raw.stop_epoch, at }]); }
+        } else {
+          const cur = own(raw.rows, id) ? raw.rows[id] : null;
+          const m = this.#syncMark(id);
+          if (m && cur && m.generation !== cur.generation) throw new Corrupt("sync_generation");
+          if (!replay && m && Date.parse(m.snapshot_at) > Date.parse(o.observed_at)) outcome = "stale";
+          else if (!cur || cur.deleted) {
+            if (o.kind === "delete" && !replay && !cur) { // unseen row: remember the deletion so an older seed cannot recreate it
+              raw.rows[id] = { generation: 1, deleted: true };
+              marks.push([id, { snapshot_at: o.observed_at, digest: fingerprint({ deleted: true }), state: "synced", generation: 1, at }]);
+            } else outcome = replay ? "applied" : "no_row";
+          } else if (o.kind === "reset") {
+            action = { type: "reset", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin",
+              ...(o.live ? { directory: { source: "oauth_directory", connection_id: id, generation: cur.generation, live: true, name: null } } : {}) };
+          } else action = { type: "delete", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin" };
+        }
+        let r = { state: raw, events: [], receipt: { ok: true } };
+        if (action) {
+          r = applyTimed(raw, action, { now, limits: this.limits });
+          if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+        }
+        if (replay) { out = { ok: r.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: r.receipt, events: 0, compacted: 0 }; return; }
+        if (action && r.receipt.ok === true) {
+          if (o.kind === "stop" || o.kind === "resume") marks.push([STOP_MARK, { stop_at: o.stop_at, state: o.kind === "stop" ? "stopped" : "resumed", epoch: r.state.stop_epoch, at }]);
+          else {
+            const row = r.state.rows[id];
+            const digest = row.deleted ? fingerprint({ deleted: true }) : fingerprint({ stored: row.stored, raw: row.raw_base, tier: inheritsTier(row) ? r.state.default_tier : null });
+            marks.push([id, { snapshot_at: o.observed_at, digest, state: "synced", generation: row.generation, at }]);
+          }
+        } else if (action) outcome = "refused";
+        if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");
+        let compacted = this.#release(r.state, now);
+        this.#persist(L.bodies, r.state, r.events);
+        compacted += this.#compact(r.state, now);
+        for (const [k, body] of marks) this.sql.exec(SQL.upsertKV("sync"), k, JSON.stringify(body));
+        out = { ok: outcome !== "refused", shadow_only: true, mirror: outcome, receipt: r.receipt, events: r.events.length, compacted };
+      });
+    } catch (e) {
+      return unavailable(e instanceof Corrupt ? e.message : "storage_error");
     }
     return out;
   }

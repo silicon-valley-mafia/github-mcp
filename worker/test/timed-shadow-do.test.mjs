@@ -23,6 +23,8 @@ function shimStorage() {
   const H = new Map();
   H.set(SQL.createSeeds, () => { if (!tables.has("seeds")) tables.set("seeds", new Map()); return []; });
   H.set(SQL.indexSeeds, () => []);
+  H.set(SQL.oldSeedTombstones, (h, lim) => [...tbl("seeds").values()].filter((r) => r.tombstone === 1 && r.at_ms < h).sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body })));
+  H.set(SQL.deleteSeed, (id) => { tbl("seeds").delete(id); return []; });
   H.set(SQL.upsertSeed, (id, at_ms, tombstone, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms) || !Number.isInteger(tombstone)) throw new Error("NOT NULL"); tbl("seeds").set(id, { id, at_ms, tombstone, body }); return []; });
   H.set(SQL.byId("seeds"), (id) => (tbl("seeds").has(id) ? [{ id, body: tbl("seeds").get(id).body }] : []));
   H.set(SQL.anyRow("seeds"), () => [...tbl("seeds").keys()].slice(0, 1).map((id) => ({ id })));
@@ -781,8 +783,11 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
   // index.js names no timed module at all; only worker-entry / timed-shadow-entry / timed-shadow-do do
   for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) {
     const t = code(srcOf(f)).join("\n");
-    assert.doesNotMatch(t, /TIMED_SHADOW/, f + ": no call site, no stub lookup");
-    if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
+    // 3d: the ONE sanctioned call site is timed-mirror.js (post-commit lifecycle mirror, off by default, never awaited);
+    // it imports nothing, so it cannot reach the model or the object's code
+    if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
+    else assert.doesNotMatch(t, /TIMED_SHADOW/, f + ": no call site, no stub lookup");
+    if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js", "timed-mirror.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
   }
 });
 
@@ -1300,5 +1305,141 @@ for (const [name, make] of BACKENDS) {
     storage.sql.exec(SQL.upsertSeed, "s1", Date.parse(b.at), 0, JSON.stringify(b));
     const ok = d.command(seedCmd("s1", 1, body));
     assert.equal(ok.replay, true); assert.deepEqual(ok.results, first.results);
+  });
+}
+
+// ---------- step 3d piece 2: mirror committed classic lifecycle changes ----------
+import { mirrorRequestId as hookRid, validObservation as hookShape } from "../src/timed-mirror.js";
+import { mirrorRid, mirrorShape, STOP_MARK } from "../src/timed-shadow-do.js";
+const obs = (o, at) => ({ ...o, observed_at: at });
+const mirrorCmd = (o) => ({ type: "mirror", request_id: mirrorRid(o), observation: o });
+const ISOAT = (ms) => new Date(ms).toISOString();
+
+test("3d: the object's mirror shape / request id equal the hook's (timed-mirror.js) - no drift", () => {
+  const now = T0 + HOUR();
+  for (const o of [obs({ kind: "stop", stop_at: ISOAT(T0) }, ISOAT(T0 + 1)), obs({ kind: "resume", stop_at: ISOAT(T0) }, ISOAT(T0 + 5)),
+    obs({ kind: "reset", id: ID, live: true }, ISOAT(T0)), obs({ kind: "delete", id: ID }, ISOAT(T0)), obs({ kind: "delete", id: "x" }, ISOAT(T0)), obs({ kind: "stop", stop_at: ISOAT(T0), label: 1 }, ISOAT(T0))]) {
+    assert.equal(mirrorShape(o, now), hookShape(o, now), JSON.stringify(o));
+    if (hookShape(o, now)) assert.equal(mirrorRid(o), hookRid(o));
+  }
+});
+
+for (const [name, make] of BACKENDS) {
+  const setup = () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }]));
+    enable(d);
+    const g = startOn(d);
+    assert.equal(g.receipt.ok, true, JSON.stringify(g));
+    return { storage, clock, d, g };
+  };
+
+  test(`[${name}] 3d mirror Stop/Resume: Stop once (duplicate = no change), Resume only for the mirrored Stop (never recreates a grant); else a GAP -> unsynchronized`, () => {
+    const { storage, clock, d, g } = setup();
+    const stopAt = ISOAT(clock.t - 1000);
+    const st = d.command(mirrorCmd(obs({ kind: "stop", stop_at: stopAt }, ISOAT(clock.t))));
+    assert.equal(st.mirror, "applied", JSON.stringify(st));
+    assert.equal(activeOn(storage, ID).length, 0, "Stop ends the shadow grant");
+    assert.equal(syncOf(storage, STOP_MARK).state, "stopped");
+    let before = dump(storage);
+    const again = d.command(mirrorCmd(obs({ kind: "stop", stop_at: stopAt }, ISOAT(clock.t + 5))));
+    assert.equal(again.mirror, "replay"); assert.equal(dump(storage), before, "a retried delivery = replay, zero writes");
+    clock.t += MIN;
+    const rs = d.command(mirrorCmd(obs({ kind: "resume", stop_at: stopAt }, ISOAT(clock.t))));
+    assert.equal(rs.mirror, "applied", JSON.stringify(rs));
+    assert.equal(gateOf(storage).stop_active, false);
+    assert.equal(activeOn(storage, ID).length, 0, "Resume never recreates the grant");
+    assert.equal(grantsOf(storage).find((x) => x.grant_id === g.receipt.grant_id).state, "ended");
+    assert.equal(d.read(ID).grant, null);
+    // a Resume for a Stop the shadow never saw = GAP: every connection unsynchronized, Start refused
+    clock.t += MIN;
+    const ghost = d.command(mirrorCmd(obs({ kind: "resume", stop_at: ISOAT(clock.t - 30000) }, ISOAT(clock.t))));
+    assert.equal(ghost.mirror, "gap");
+    assert.equal(d.read(ID).detail, "unsynchronized"); assert.equal(d.read(ID2).detail, "unsynchronized");
+    assert.equal(startOn(d, 1, "g-gap").receipt.code, "unsynchronized");
+    // a later matching Stop / Resume pair re-synchronizes the gate
+    clock.t += MIN;
+    const s2 = ISOAT(clock.t - 1000);
+    assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: s2 }, ISOAT(clock.t)))).mirror, "applied");
+    assert.equal(d.command(mirrorCmd(obs({ kind: "resume", stop_at: s2 }, ISOAT(clock.t + 1)))).mirror, "applied");
+    assert.equal(d.read(ID).available, true);
+    // a second Stop while the shadow is still stopped (a Resume was missed) = gap, never a second epoch bump
+    const s3 = ISOAT(clock.t + 2);
+    d.command(mirrorCmd(obs({ kind: "stop", stop_at: s3 }, ISOAT(clock.t + 3))));
+    const ep = gateOf(storage).stop_epoch;
+    // a Resume of ANOTHER Stop while this one is mirrored = gap; the gate stays stopped, no epoch change
+    const other = d.command(mirrorCmd(obs({ kind: "resume", stop_at: ISOAT(clock.t + 1) }, ISOAT(clock.t + 3))));
+    assert.equal(other.mirror, "gap"); assert.equal(gateOf(storage).stop_active, true); assert.equal(gateOf(storage).stop_epoch, ep);
+    const s4 = ISOAT(clock.t + 4);
+    assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: s4 }, ISOAT(clock.t + 5)))).mirror, "gap");
+    assert.equal(gateOf(storage).stop_epoch, ep);
+    assert.equal(d.read(ID).detail, "unsynchronized");
+  });
+
+  test(`[${name}] 3d mirror reset/delete: generation from the OBJECT, sync mark at the commit time, so a delayed OLDER seed is stale (no resurrection)`, () => {
+    const { storage, clock, d, g } = setup();
+    clock.t = T0 + 40 * MIN;
+    const del = d.command(mirrorCmd(obs({ kind: "delete", id: ID }, ISOAT(T0 + 10 * MIN))));
+    assert.equal(del.mirror, "applied", JSON.stringify(del));
+    assert.equal(rowOf(storage, ID).deleted, true); assert.equal(rowOf(storage, ID).generation, 2);
+    assert.equal(grantsOf(storage).find((x) => x.grant_id === g.receipt.grant_id).state, "ended");
+    // gaOA01's repro: a minute-5 snapshot delivered after the minute-10 delete must not recreate the row
+    const late = d.command(seedCmd("s5", 5, [{ id: ID, classic: { tier: "read-only" } }]));
+    assert.equal(late.results[ID], "stale_snapshot");
+    assert.equal(rowOf(storage, ID).deleted, true);
+    // a delete of a row the shadow never saw is remembered too
+    const ID3 = "cccccccccccccccc";
+    assert.equal(d.command(mirrorCmd(obs({ kind: "delete", id: ID3 }, ISOAT(T0 + 10 * MIN)))).mirror, "applied");
+    assert.equal(d.command(seedCmd("s5b", 5, [{ id: ID3, classic: null }])).results[ID3], "stale_snapshot");
+    // reset: new generation, grant ended, live sign-in keeps the row stored at the default tier
+    const g2 = d.command({ type: "start", request_id: "g2", id: ID2, generation: 1, base_rev: 1, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } });
+    assert.equal(g2.receipt.ok, true, JSON.stringify(g2));
+    const rs = d.command(mirrorCmd(obs({ kind: "reset", id: ID2, live: true }, ISOAT(T0 + 12 * MIN))));
+    assert.equal(rs.mirror, "applied", JSON.stringify(rs));
+    assert.equal(rowOf(storage, ID2).generation, 2); assert.equal(rowOf(storage, ID2).stored, true);
+    assert.equal(activeOn(storage, ID2).length, 0);
+    assert.equal(d.read(ID2).available, true, "a reset row is in sync with classic");
+    assert.equal(d.command(seedCmd("s11", 11, [{ id: ID2, classic: { tier: "full" } }])).results[ID2], "stale_snapshot");
+    // an observation OLDER than the row's sync mark is left alone
+    d.command(seedCmd("s20", 20, [{ id: ID2, classic: null }]));
+    const gen = rowOf(storage, ID2).generation;
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID2, live: false }, ISOAT(T0 + 15 * MIN)))).mirror, "stale");
+    assert.equal(rowOf(storage, ID2).generation, gen);
+  });
+
+  test(`[${name}] 3d mirror: malformed observations, mismatched ids, a seed-id clash and an unseeded store change nothing`, () => {
+    const { storage, clock, d } = setup();
+    const before = dump(storage);
+    const at = ISOAT(clock.t);
+    for (const c of [{ type: "mirror", request_id: "x", observation: obs({ kind: "delete", id: ID }, at) }, { type: "mirror", request_id: mirrorRid(obs({ kind: "delete", id: ID }, at)), observation: obs({ kind: "delete", id: ID, profile: {} }, at) },
+      { ...mirrorCmd(obs({ kind: "delete", id: ID }, at)), extra: 1 }, mirrorCmd(obs({ kind: "stop", stop_at: ISOAT(clock.t + 5000) }, at))]) {
+      const r = d.command(c);
+      assert.equal(r.ok, false); assert.equal(r.receipt.code, "bad_observation", JSON.stringify(c).slice(0, 90));
+    }
+    assert.equal(dump(storage), before);
+    const fresh = make();
+    assert.equal(mk(fresh, clock).command(mirrorCmd(obs({ kind: "delete", id: ID }, at))).receipt.code, "not_seeded");
+  });
+
+  test(`[${name}] 3d before-first-caller: an ordinary command replayed after the retry window is request_expired (not executed, no write); seed tombstones are dropped only after 2 windows and their input stays refused`, () => {
+    const { storage, clock, d } = setup();
+    const end = { type: "end", request_id: "e1", id: ID, generation: 1, grant_id: `tg_${ID}_1_1`, grant_rev: 1 };
+    assert.equal(d.command(end).receipt.ok, true);
+    clock.t += 9 * DAY;
+    const before = dump(storage);
+    const r = d.command(end);
+    assert.equal(r.receipt.ok, false); assert.equal(r.receipt.code, "request_expired");
+    assert.equal(dump(storage), before);
+    // seeds: s1 tombstoned after 7 days, dropped after 14; re-sending s1's input is refused before AND after the drop
+    const s1 = seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }]);
+    d.command(seedCmd("n1", 9 * 24 * 60 + 30, [{ id: ID2, classic: null }]));
+    assert.equal(seedBodyOf(storage, "s1").tombstone, true);
+    assert.equal(d.command(s1).code, "request_id_expired");
+    clock.t += 6 * DAY;
+    d.command(seedCmd("n2", 15 * 24 * 60 + 30, [{ id: ID2, classic: null }]));
+    assert.equal(seedBodyOf(storage, "s1"), null, "dropped after 2 windows (bounded per pass)");
+    const again = d.command(s1);
+    assert.equal(again.ok, false); assert.equal(again.code, "snapshot_expired", "the dropped id's input still cannot run");
   });
 }
