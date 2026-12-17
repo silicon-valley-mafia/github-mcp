@@ -4,6 +4,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import nodePath from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TimedShadowCore as TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH, parseGrantId } from "../src/timed-shadow-do.js";
 import { emptyState, rowFrom, applyTimed } from "../src/timed-access.js";
 import { normalizeProfile } from "../src/profiles.js";
@@ -781,15 +783,16 @@ test("3b-2 fix: TimedShadow extends DurableObject (cloudflare:workers) and only 
   assert.match(t, /export class TimedShadow extends DurableObject \{/);
   assert.doesNotMatch(code(srcOf("timed-shadow-do.js")).join("\n"), /cloudflare:/, "the logic module stays Node-importable");
   // run the real file in Node with a stand-in base class (the only line changed is the cloudflare:* import)
-  const dir = fs.mkdtempSync(new URL("./.ent-", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+  // paths via fileURLToPath / pathToFileURL only (checkouts with spaces / non-ASCII characters work)
+  const dir = fs.mkdtempSync(nodePath.join(fileURLToPath(new URL(".", import.meta.url)), ".ent-"));
   try {
     const coreUrl = new URL("../src/timed-shadow-do.js", import.meta.url).href;
     const body = t.replace('import { DurableObject } from "cloudflare:workers";', "class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }")
       .replace('"./timed-shadow-do.js"', JSON.stringify(coreUrl));
     assert.notEqual(body, t);
-    const f = dir + "/entry.mjs";
+    const f = nodePath.join(dir, "entry.mjs");
     fs.writeFileSync(f, body);
-    const { TimedShadow: Bound } = await import(new URL("file://" + (f.startsWith("/") ? "" : "/") + f.replace(/\\/g, "/")).href);
+    const { TimedShadow: Bound } = await import(pathToFileURL(f).href);
     const storage = shimStorage();
     const d = new Bound({ storage }, {});
     assert.equal(d.ctx.storage, storage, "super(ctx, env) called");

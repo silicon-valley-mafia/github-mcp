@@ -5,7 +5,14 @@
 import assert from "node:assert/strict";
 
 const base = process.argv[2] || "http://127.0.0.1:8799";
-const run = async (name) => { const r = await fetch(`${base}/run?name=${name}`); assert.equal(r.status, 200); return r.json(); };
+// every request has its own deadline, and the whole check has one (a hang can never eat the CI job)
+const overall = setTimeout(() => { console.error("workerd check: overall timeout (120 s)"); process.exit(1); }, 120000);
+overall.unref();
+const run = async (name) => {
+  const r = await fetch(`${base}/run?name=${name}`, { signal: AbortSignal.timeout(20000) });
+  assert.equal(r.status, 200);
+  return r.json();
+};
 
 const a = await run("probe-a");
 console.log(JSON.stringify(a));
