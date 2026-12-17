@@ -864,7 +864,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
     await saveProfiles(env, data);
-    if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id] }); // 3d: committed reset
+    if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id], at: data.updated_at }); // 3d: committed reset, at the document's own version
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
     try { idle = await applyIdleLimit(env, data, b.id); } catch {}

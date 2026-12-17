@@ -644,8 +644,12 @@ export class TimedShadowCore {
     try {
       this.storage.transactionSync(() => {
         const id = o.id;
-        const L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
+        let L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
         if (L.fresh) { out = no("not_seeded"); return; } // nothing mirrored yet: a later seed starts from classic
+        if (o.kind === "gate") { // gap recovery ends single grants: their rows are needed (bounded by the active ceiling)
+          const conns = [...new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id))];
+          if (conns.length) L = this.#load({ rowIds: conns, grants: "all", receiptId: a.request_id });
+        }
         const raw = L.raw;
         if (!loadState(raw).ok) throw new Corrupt("corrupt_state");
         if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
@@ -667,7 +671,7 @@ export class TimedShadowCore {
         if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
         const at = new Date(now).toISOString();
         const marks = [];
-        let action = null, outcome = "applied", pre = null;
+        let action = null, outcome = "applied", recover = false;
         const sm = this.#syncMark(STOP_MARK);
         if (o.kind === "stop" || o.kind === "resume" || o.kind === "gate") {
           // Review item 5: gate observations are ORDERED by the instant they describe, never by arrival:
@@ -679,7 +683,8 @@ export class TimedShadowCore {
           //   Resume while stopped (of the mirrored Stop or a later one)  -> reducer resume (never recreates a grant)
           //   Resume while open   -> a Stop was missed: "gap" (unsynchronized) until a gate snapshot or a newer Stop
           //   gate snapshot (reconcile, classic's own `paused`): paused -> stop / adopt; open -> resume; open after a
-          //   gap -> stop + resume in one transaction (grants from before the missed Stop end, none is revived)
+          //   gap -> the grants that STARTED at or before classic's gate change (the missed Stop's Resume) are ended
+          //   one by one; grants started after it stay, the epoch does not move, none is revived
           const seenMs = sm ? Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at) : -Infinity;
           const mark = (stop_at, state, seen) => marks.push([STOP_MARK, { stop_at, state, epoch: raw.stop_epoch, seen, at }]);
           const stopAct = (rid) => ({ type: "stop", request_id: rid });
@@ -700,7 +705,7 @@ export class TimedShadowCore {
             else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) outcome = "in_sync";
             else { outcome = "adopted"; mark(o.stop_at, "stopped", o.observed_at); }
           } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
-          else if (sm && sm.state === "gap") { pre = stopAct(`${a.request_id}:stop`); action = "resume-after-pre"; }
+          else if (sm && sm.state === "gap") recover = true;
           else outcome = "in_sync";
         } else {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
@@ -720,14 +725,33 @@ export class TimedShadowCore {
           } else action = { type: "delete", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin" };
         }
         let r = { state: raw, events: [], receipt: { ok: true } };
-        if (pre) { // gap recovery to an OPEN gate: first the Stop the shadow missed, then the Resume - one transaction
-          const r1 = applyTimed(raw, pre, { now, limits: this.limits });
-          if (r1.receipt && r1.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
-          if (r1.receipt.ok !== true) { r = r1; outcome = "refused"; action = null; }
+        if (recover) {
+          // Owner decision 2026-12-17: classic is open again and the shadow missed the Stop. The gap mark holds the
+          // instant classic's gate changed (seen = the observed Resume). A grant that started at or before it would
+          // have been ended by the missed Stop -> ended now (reducer "end", one per grant). A grant that started
+          // after it was issued on classic's open gate -> stays, with its epoch. Nothing is recreated.
+          const cutoff = Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at);
+          let st = raw, n = 0, failed = null;
+          const evs = [], ended = [];
+          for (const gid of raw.active_ids.slice().sort()) {
+            const gr = st.grants[gid];
+            if (!gr || gr.state !== "active" || !(Date.parse(gr.start_at) <= cutoff)) continue;
+            const row = own(st.rows, gr.connection_id) ? st.rows[gr.connection_id] : null;
+            const r1 = applyTimed(st, { type: "end", request_id: `${a.request_id}:end:${n++}`, id: gr.connection_id, generation: row ? row.generation : gr.generation, grant_id: gid, grant_rev: gr.grant_rev, actor_ref: "system/cron" }, { now, limits: this.limits });
+            if (r1.receipt && r1.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+            if (r1.receipt.ok !== true) {
+              // a record of a deleted / reset connection or one that already ended grants nothing (the admission
+              // check stops it): left to reconcile. ANY other refusal: nothing is written, the gap stays, and the
+              // caller sees "refused" - never a silent partial recovery.
+              if (["unknown_connection", "stale_generation", "not_active"].includes(r1.receipt.code)) continue;
+              failed = r1; break;
+            }
+            st = r1.state; evs.push(...r1.events); ended.push(gid);
+          }
+          if (failed) { r = { state: raw, events: [], receipt: failed.receipt }; outcome = "refused"; }
           else {
-            const r2 = applyTimed(r1.state, { type: "resume", request_id: a.request_id, expected_epoch: r1.state.stop_epoch }, { now, limits: this.limits });
-            if (r2.receipt && r2.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
-            r = { state: r2.state, events: [...r1.events, ...r2.events], receipt: r2.receipt };
+            r = { state: st, events: evs, receipt: { ok: true, action: "gate", ended } };
+            marks.push([STOP_MARK, { stop_at: sm.stop_at, state: "resumed", epoch: st.stop_epoch, seen: o.observed_at, at }]);
           }
         } else if (action) {
           r = applyTimed(raw, action, { now, limits: this.limits });

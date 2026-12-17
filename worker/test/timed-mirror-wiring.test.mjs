@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId } from "../src/profiles.js";
+import { mirrorScope, noteLifecycle, flushMirror } from "../src/timed-mirror.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
 const KEY2 = "client-key-bbbbbbbbbbbbbbbb";
@@ -344,4 +345,47 @@ test("3b-3 (3): reconcile deletes are idempotent per connection - an object that
     await _timedReconcile(env, t0 + 86400000 + 300001);
     assert.equal(dels(), 2);
   }
+});
+
+test("3d same-commit stamps: the mirrored reset is observed AT the stored document's updated_at; the classic answer and document are the same with the mirror off", async () => {
+  const flow = async (env) => {
+    const ctx = ctxOf();
+    const cookie = await loggedIn(env, ctx);
+    const a = await keyId(KEY);
+    await call(env, ctx, "/admin/api/connection", { body: { id: a, profile: { tier: "read-only" } }, cookie });
+    const r = await call(env, ctx, "/admin/api/connection", { body: { id: a, reset: true }, cookie });
+    const answer = { status: r.status, type: r.headers.get("content-type"), cache: r.headers.get("cache-control"), body: norm(await r.text()) };
+    await settle(ctx);
+    return { answer, raw: env.STATE.m.get("profiles") };
+  };
+  const s = shadow();
+  const on = await flow(setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" }));
+  const sOff = shadow();
+  const off = await flow(setup({ TIMED_SHADOW: sOff.ns }));
+  assert.equal(on.answer.status, 200, JSON.stringify(on.answer));
+  assert.deepEqual(on.answer, off.answer, "status, content-type, cache-control and body");
+  assert.equal(norm(on.raw), norm(off.raw), "the stored permissions document");
+  assert.deepEqual([sOff.touched, sOff.log], [[], []], "mirror off: the binding is not even read");
+  const resets = s.log.filter((c) => c.type === "mirror" && c.observation.kind === "reset");
+  assert.equal(resets.length, 1);
+  const doc = JSON.parse(on.raw);
+  assert.ok(Number.isFinite(Date.parse(doc.updated_at)));
+  assert.equal(resets[0].observation.observed_at, doc.updated_at, "the observation time IS the document version");
+  assert.deepEqual(Object.keys(resets[0].observation).sort(), ["id", "kind", "live", "observed_at"], "the stamp is not an extra field");
+  // the hook itself: an unreadable or future stamp falls back to the clock; Stop / Resume never take it
+  const s2 = shadow();
+  const scope = mirrorScope(setup({ TIMED_SHADOW: s2.ns, TIMED_SHADOW_MIRROR: "on" }));
+  const id = "a".repeat(16), t0 = Date.now();
+  noteLifecycle(scope, { kind: "reset", id, live: false, at: "2026-12-01T00:00:00.000Z" });
+  noteLifecycle(scope, { kind: "reset", id, live: false, at: "yesterday" });
+  noteLifecycle(scope, { kind: "reset", id, live: false, at: new Date(t0 + 3600000).toISOString() });
+  noteLifecycle(scope, { kind: "reset", id, live: false });
+  noteLifecycle(scope, { kind: "stop", stop_at: "2026-12-01T00:00:00.000Z", at: "2026-12-01T00:00:00.000Z" });
+  const ctx = ctxOf();
+  flushMirror(scope, ctx); await settle(ctx);
+  const got = s2.log.filter((c) => c.type === "mirror").map((c) => c.observation);
+  assert.equal(got.length, 5);
+  assert.equal(got[0].observed_at, "2026-12-01T00:00:00.000Z");
+  for (const o of got.slice(1)) assert.ok(Date.parse(o.observed_at) >= t0 && Date.parse(o.observed_at) <= Date.now(), JSON.stringify(o));
+  assert.equal(Object.hasOwn(got[4], "at"), false);
 });

@@ -1792,7 +1792,7 @@ for (const [name, make] of BACKENDS) {
       const r = await tick(env, d, clock, classicData(null));
       assert.equal(r.gate, "applied", JSON.stringify(r));
       assert.equal(activeOn(storage, ID).length, 0); assert.equal(endedAll(storage, [g.receipt.grant_id]), true);
-      assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch > epoch, syncOf(storage, STOP_MARK).state], [false, true, "resumed"]);
+      assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state], [false, epoch, "resumed"]);
       assert.notEqual(d.read(ID).detail, "unsynchronized", "the gap is cleared");
     }
     { // (d) the Stop was missed and classic is STILL paused: the reconcile closes the shadow gate; the later Resume opens it
@@ -1907,5 +1907,62 @@ for (const [name, make] of BACKENDS) {
     const r2 = await tick(at(48));
     assert.deepEqual([r2.seeded, r2.seed_refused], [1, 0]);
     assert.equal(d.read(ID).available, true);
+  });
+}
+
+// ---------- owner decisions 2026-12-17 (after items 5 + 6) ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3d gap recovery ends only the grants that started at or before classic's gate change - a later grant stays (both sides)`, async () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: { tier: "read-only" } }]));
+    enable(d);
+    const start = (id, rid) => { const row = rowOf(storage, id); return d.command({ type: "start", request_id: rid, id, generation: row.generation, base_rev: row.row_rev, stop_epoch: gateOf(storage).stop_epoch, duration_minutes: 60, patch: { tier: "read-write" } }); };
+    const before = start(ID, "g-before");                    // minute 30: issued before classic's Stop
+    assert.equal(before.receipt.ok, true, JSON.stringify(before));
+    const tStop = T0 + 31 * MIN, tResume = T0 + 32 * MIN;      // classic: Stop @31 (never delivered), Resume @32 (delayed)
+    clock.t = T0 + 33 * MIN;
+    const after = start(ID2, "g-after");                     // minute 33: issued on classic's open gate
+    assert.equal(after.receipt.ok, true, JSON.stringify(after));
+    clock.t = T0 + 34 * MIN;                                 // the Resume arrives late: its Stop was never seen -> gap
+    assert.equal(d.command(mirrorCmd(obs({ kind: "resume", stop_at: ISOAT(tStop) }, ISOAT(tResume)))).mirror, "gap");
+    assert.equal(d.read(ID2).detail, "unsynchronized");
+    const epoch = gateOf(storage).stop_epoch;
+    // the reconcile: classic is open -> one gate snapshot
+    clock.t = T0 + 39 * MIN;
+    const { env } = reconEnv(d);
+    const r = await reconcileTick(env, { data: { version: 1, connections: { [ID]: { tier: "read-only" }, [ID2]: { tier: "read-only" } } }, known: new Set([ID, ID2]), oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    assert.equal(r.gate, "applied", JSON.stringify(r));
+    // side 1: started @30 <= the gate change @32 -> ended
+    assert.equal(grantsOf(storage).find((x) => x.grant_id === before.receipt.grant_id).state, "ended");
+    assert.equal(activeOn(storage, ID).length, 0);
+    // side 2: started @33 > @32 -> still active and still valid (same epoch), readable again
+    assert.equal(grantsOf(storage).find((x) => x.grant_id === after.receipt.grant_id).state, "active");
+    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state], [false, epoch, "resumed"]);
+    const rd = d.read(ID2);
+    assert.equal(rd.available, true, JSON.stringify(rd));
+    assert.equal(rd.grant.grant_id, after.receipt.grant_id);
+    // the same snapshot delivered again changes nothing; the ended grant never comes back
+    const dumpBefore = dump(storage);
+    const again = d.command(mirrorCmd(obs({ kind: "gate", paused: false, stop_at: null }, ISOAT(clock.t))));
+    assert.equal(again.mirror, "stale"); assert.equal(dump(storage), dumpBefore);
+    assert.equal(activeOn(storage, ID).length, 0);
+  });
+
+  test(`[${name}] 3d same-commit stamps: a reset observed AT the document's own stamp is not newer than the seed read from that document`, () => {
+    const storage = make(), clock = { t: T0 + 45 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-write", label: "x" } }]));
+    const U = SNAP(10); // the document version that committed the reset (classic keeps the row: a live sign-in)
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID, live: true }, U))).mirror, "applied");
+    assert.equal(syncOf(storage, ID).snapshot_at, U);
+    // the cron reads that very document at minute 40: accepted (before: observed a few ms after U -> stale until the next save)
+    const same = d.command(seedCmd("r40", 40, [{ id: ID, classic: { tier: "read-only", label: "y" } }], { source_at: U }));
+    assert.notEqual(same.results[ID], "stale_snapshot", JSON.stringify(same));
+    assert.equal(own(syncOf(storage, ID), "lifecycle"), false);
+    assert.equal(d.read(ID).available, true);
+    // an OLDER document version is still refused for a row reset later
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID, live: true }, SNAP(41)))).mirror, "applied");
+    assert.equal(d.command(seedCmd("r42", 42, [{ id: ID, classic: { tier: "full" } }], { source_at: U })).results[ID], "stale_snapshot");
   });
 }

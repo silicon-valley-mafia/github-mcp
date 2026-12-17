@@ -16,7 +16,8 @@
 //   { kind: "delete", id }                 the connection row was removed by classic
 //   { kind: "gate", paused, stop_at }      (reconcile only) classic's gate as read from the permissions: paused since
 //                                          stop_at, or open (stop_at null)
-// Each carries observed_at = the Worker's clock right after the classic commit (orders it against delayed seeds).
+// Each carries observed_at: for reset / delete the committed document's own stamp (obs.at = data.updated_at) when
+// given and readable, else the Worker's clock right after the classic commit (orders it against delayed seeds).
 
 export const MIRROR_MAX = 64; // observations per request (an emergency Stop is ONE observation, not one per row)
 const QUEUE = Symbol.for("timed.mirror.queue");
@@ -56,7 +57,12 @@ export function noteLifecycle(env, obs) {
     if (!mirrorOn(env)) return;
     const q = env[QUEUE];
     if (!Array.isArray(q) || q.length >= MIRROR_MAX) return; // no scope (or full) = not observed: a gap, fenced later
-    const o = { ...obs, observed_at: new Date().toISOString() };
+    // reset / delete: obs.at = the stamp of the permissions document that committed the change (data.updated_at). When
+    // it is a readable time that is not in the future it IS the observation time, so the shadow's mark equals the
+    // document version and a seed read from that same document is not taken for older. Else: the clock, as before.
+    const { at, ...rest } = obs || {};
+    const nowIso = new Date().toISOString();
+    const o = { ...rest, observed_at: (rest.kind === "reset" || rest.kind === "delete") && ISO(at) && Date.parse(at) <= Date.parse(nowIso) ? at : nowIso };
     if (validObservation(o)) q.push(o);
   } catch { /* never affects classic */ }
 }
