@@ -20,7 +20,11 @@
 //   M10 initialisation (emptyState) is separate from loading (loadState validates); damaged state is refused unchanged,
 //      ids / counters / timestamps are validated, an unrepresentable clock is `bad_clock`, never a throw.
 //
-// Provisional defaults (gaOA01 recommendations A1-A10; owner answers O1-O7 pending) are marked PROVISIONAL below.
+// Step 2b piece 1 (owner answers 2026-12-17, handoff/bridge/briefs/2026-12-17-timed-access-owner-answers.md):
+//   Q1 duration: default 60 min, NO maximum by default (max_total_minutes null = unlimited; an "until I end it" grant
+//      has end_at null). A max the owner configures still applies. No hard duration ceiling in code.
+//   Q6 limits: max_active 20 and bulk_rows 50 are settings; the code ceilings are far higher (LIMIT_CEILINGS).
+//   Q2 (any field raisable, with per-field revert) is piece 2b-2; the V1 patch scope below is unchanged for now.
 //
 // State (one document; the later PolicyBook stores the same records in SQLite):
 //   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, active_ids, receipts }
@@ -32,12 +36,19 @@ import { normalizeProfile, TIERS, DEFAULT_TIER, glob, parseIdleDays, parseWorkfl
 // R4: classic's own App-policy parser (pure; profiles.js already depends on it)
 import { parseFullAppPolicy } from "./full-app.js";
 
+// Owner settings (admin page) with their defaults. max_total_minutes null = no maximum (owner Q1).
 export const DEFAULT_LIMITS = Object.freeze({
-  default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50,
-  receipt_days: 7, // PROVISIONAL (A3 / O6): retry window 1..30 days; afterwards a tombstone blocks re-execution
-  reconcile_batch: 20, // M7: overdue settlements per reconcile pass; configurable up to 50
+  default_minutes: 60, min_minutes: 1, max_total_minutes: null,
+  max_active: 20, // live grants at once (owner Q6 default)
+  hard_max_active: 50, // active records incl. overdue ones awaiting reconcile (keeps Stop bounded; owner Q6 "20/50")
+  bulk_rows: 50, // rows per bulk change (owner Q6 default; the bulk action itself is a later step)
+  receipt_days: 7, // retry / undo window, 1..30 days (owner Q6: "undo 7 days as proposed"); then a tombstone
+  reconcile_batch: 20, // M7: overdue settlements per reconcile pass
 });
-const RECEIPT_DAYS_MAX = 30, RECONCILE_MAX = 50;
+// Code ceilings: settings are clamped to these, never beyond. Deliberately far above the defaults (owner Q6:
+// no 50 ceiling while developing). There is NO duration ceiling (owner Q1).
+export const LIMIT_CEILINGS = Object.freeze({ MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+const RECEIPT_DAYS_MAX = LIMIT_CEILINGS.RECEIPT_DAYS_CEILING, RECONCILE_MAX = LIMIT_CEILINGS.RECONCILE_BATCH_CEILING;
 export const TERMINAL_REASONS = Object.freeze(["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
 export const PATCH_KEYS = Object.freeze(["tier", "add_repos", "full_app_max_risk"]);
 export const ACTOR_CLASSES = Object.freeze(["admin", "system/cron", "import", "restore"]); // M5: trusted classes, no free text
@@ -62,7 +73,7 @@ const OWNED_VALIDATORS = {
 // change meaning. deny_paths is NOT here (sent to the runner as an ordered list; equivalence not proven).
 export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
 const FULL_APP_OWNED = ["max_risk", "allow", "deny", "tokens"];
-export const ADD_REPOS_MAX = 50; // PROVISIONAL (A9 / O2): payload cap, not an approved spec limit
+export const ADD_REPOS_MAX = 50; // PROVISIONAL (A9 / O2): payload cap; revisited with owner Q2 in piece 2b-2
 const REPO_NAME_MAX = 140;
 const MIN = 60000;
 const MAX_MS = 8.64e15;
@@ -111,7 +122,8 @@ const RECEIPT_TYPES = {
   grant_id: isGid, ended_grant: isGid, kept_grant: isGid,
   grant_rev: (v) => isVer(v, 1), policy_rev: (v) => isVer(v, 1), row_rev: (v) => isVer(v, 1), generation: (v) => isVer(v, 1),
   stop_epoch: (v) => isVer(v, 0), remaining: (v) => isVer(v, 0),
-  start_at: (v) => isIso(v), end_at: (v) => isIso(v), effective_end_at: (v) => isIso(v), old_end_at: (v) => isIso(v), ended_at: (v) => isIso(v), recorded_at: (v) => isIso(v),
+  // end_at / effective_end_at null = until ended (owner Q1)
+  start_at: (v) => isIso(v), end_at: (v) => v === null || isIso(v), effective_end_at: (v) => v === null || isIso(v), old_end_at: (v) => isIso(v), ended_at: (v) => isIso(v), recorded_at: (v) => isIso(v),
   changed: isBool, capped: isBool, stop_active: isBool, feature_enabled: isBool, stored: isBool, noop: isBool, permission: isBool, replay: isBool,
   reason: (v) => TERMINAL_REASONS.includes(v),
   changed_fields: (v) => Array.isArray(v) && new Set(v).size === v.length && v.every((x) => CLASSIC_OWNED.includes(x)),
@@ -143,7 +155,7 @@ const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const isInt = (v) => Number.isInteger(v);
 const isVer = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
-const validNow = (now) => typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= MAX_MS - DEFAULT_LIMITS.ceiling_minutes * MIN;
+const validNow = (now) => typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= MAX_MS - MIN;
 const iso = (ms) => new Date(ms).toISOString();
 const clone = (v) => (v === undefined ? undefined : structuredClone(v));
 const tierRank = (t) => TIERS.indexOf(t);
@@ -172,19 +184,43 @@ const unexpired = (profile, now) => !profile.expires_at || instant(profile.expir
 // ---------- limits ----------
 export function resolveLimits(limits = {}) {
   const l = { ...DEFAULT_LIMITS };
-  for (const k of Object.keys(DEFAULT_LIMITS)) if (limits && isInt(limits[k]) && limits[k] > 0) l[k] = limits[k];
-  l.ceiling_minutes = Math.min(l.ceiling_minutes, DEFAULT_LIMITS.ceiling_minutes);
-  l.hard_max_active = Math.min(l.hard_max_active, DEFAULT_LIMITS.hard_max_active);
-  l.max_total_minutes = Math.min(l.max_total_minutes, l.ceiling_minutes);
-  l.max_active = Math.min(l.max_active, l.hard_max_active);
-  l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
-  l.default_minutes = Math.min(Math.max(l.default_minutes, l.min_minutes), l.max_total_minutes);
+  for (const k of Object.keys(DEFAULT_LIMITS)) if (limits && isSafePos(limits[k])) l[k] = limits[k];
+  if (limits && limits.max_total_minutes === null) l.max_total_minutes = null; // explicit "no maximum"
+  l.hard_max_active = Math.min(l.hard_max_active, LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING);
+  l.max_active = Math.min(l.max_active, LIMIT_CEILINGS.MAX_ACTIVE_CEILING, l.hard_max_active);
+  l.bulk_rows = Math.min(l.bulk_rows, LIMIT_CEILINGS.BULK_ROWS_CEILING);
+  if (l.max_total_minutes !== null) l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
+  l.default_minutes = Math.max(l.default_minutes, l.min_minutes);
+  if (l.max_total_minutes !== null) l.default_minutes = Math.min(l.default_minutes, l.max_total_minutes);
   l.receipt_days = Math.min(l.receipt_days, RECEIPT_DAYS_MAX);
   l.reconcile_batch = Math.min(l.reconcile_batch, RECONCILE_MAX);
   return l;
 }
+const isSafePos = (v) => Number.isSafeInteger(v) && v > 0;
+// owner Q6: validate owner settings as SAVED (admin page): refuse rather than clamp a value over its code ceiling.
+const SETTING_CEILING = { max_active: "MAX_ACTIVE_CEILING", hard_max_active: "HARD_MAX_ACTIVE_CEILING", bulk_rows: "BULK_ROWS_CEILING", receipt_days: "RECEIPT_DAYS_CEILING", reconcile_batch: "RECONCILE_BATCH_CEILING" };
+export function checkLimits(input = {}) {
+  if (!isObj(input)) return { ok: false, code: "bad_limit", field: "limits" };
+  for (const k of Object.keys(input)) {
+    if (!own(DEFAULT_LIMITS, k)) return { ok: false, code: "bad_limit", field: "limits" };
+    const v = input[k];
+    if (k === "max_total_minutes" && v === null) continue; // no maximum (owner Q1)
+    if (!isSafePos(v)) return { ok: false, code: "bad_limit", field: k };
+    if (own(SETTING_CEILING, k) && v > LIMIT_CEILINGS[SETTING_CEILING[k]]) return { ok: false, code: "over_ceiling", field: k, max: LIMIT_CEILINGS[SETTING_CEILING[k]] };
+  }
+  if (isSafePos(input.max_active) && isSafePos(input.hard_max_active) && input.max_active > input.hard_max_active) return { ok: false, code: "bad_limit", field: "max_active" };
+  return { ok: true, limits: resolveLimits(input) };
+}
+// owner Q6: one bulk change touches at most limits.bulk_rows rows (default 50, a setting up to BULK_ROWS_CEILING)
+export function bulkCheck(count, limits) {
+  const L = resolveLimits(limits);
+  if (!isSafePos(count)) return { ok: false, code: "bad_count", max: L.bulk_rows };
+  return count <= L.bulk_rows ? { ok: true, max: L.bulk_rows } : { ok: false, code: "too_many_rows", max: L.bulk_rows };
+}
+// a duration in minutes from `fromMs` that stays representable as an ISO instant
+const endAfter = (fromMs, minutes) => { const e = fromMs + minutes * MIN; return Number.isFinite(e) && Math.abs(e) <= MAX_MS ? e : NaN; };
 
-// ---------- patch (V1 scope) ----------
+// ---------- patch (V1 scope; owner Q2 "everything" follows in piece 2b-2) ----------
 const no = (code, error, field) => ({ ok: false, code, error, ...(field ? { field } : {}) });
 export function validatePatch(patch, base, { now } = {}) {
   if (!isObj(patch)) return no("bad_patch", "patch must be an object");
@@ -238,6 +274,11 @@ export function applyPatch(base, patch) {
   if (patch.full_app_max_risk) p.full_app = { ...b.full_app, max_risk: patch.full_app_max_risk };
   return normalizeProfile({ ...b, ...p }, b.tier);
 }
+// the connection end date (ms; Infinity = none; NaN = unparseable)
+const expiryMs = (base) => {
+  const v = base && base.expires_at;
+  return v === null || v === undefined || v === "" ? Infinity : instant(v);
+};
 
 // ---------- state validation (M10) ----------
 // Separate from initialisation: loadState never invents a fence or a counter. Returns { ok, state } or
@@ -277,15 +318,17 @@ export function loadState(raw) {
     if (g.stop_epoch > raw.stop_epoch) return bad("grant epoch " + gid);
     const row = own(raw.rows, g.connection_id) ? raw.rows[g.connection_id] : null;
     if (row && g.generation > row.generation) return bad("grant generation " + gid);
-    if (!isIso(g.start_at) || !isIso(g.end_at)) return bad("grant times " + gid);
-    const s = Date.parse(g.start_at), e = Date.parse(g.end_at);
-    if (!(e > s) || e - s > DEFAULT_LIMITS.ceiling_minutes * MIN) return bad("grant interval " + gid);
+    // owner Q1: end_at null = "until ended" (no duration ceiling); a dated end must follow the start
+    if (!isIso(g.start_at) || !(g.end_at === null || isIso(g.end_at))) return bad("grant times " + gid);
+    const s = Date.parse(g.start_at), e = g.end_at === null ? Infinity : Date.parse(g.end_at);
+    if (!(e > s)) return bad("grant interval " + gid);
     if (!isObj(g.patch) || !isObj(g.before) || !isObj(g.before.normalized_base)) return bad("grant body " + gid);
-    // R6: a stored cutoff must be exactly the one its own before-image implies (absent = derived for older states)
+    // R6: a stored cutoff must be exactly the one its own before-image implies; absent =
+    // derived for older states; null = no cutoff at all (until ended, no connection end date)
     const cut = effectiveEndMs(g, g.before.normalized_base);
-    if (!Number.isFinite(cut)) return bad("grant cutoff " + gid);
-    if (g.effective_end_at !== undefined && (!isIso(g.effective_end_at) || Date.parse(g.effective_end_at) !== cut)) return bad("grant cutoff " + gid);
-    derivedCutoffs[gid] = iso(cut);
+    if (cut === -Infinity || Number.isNaN(cut)) return bad("grant cutoff " + gid);
+    if (g.effective_end_at !== undefined && (g.effective_end_at === null ? cut !== Infinity : !isIso(g.effective_end_at) || Date.parse(g.effective_end_at) !== cut)) return bad("grant cutoff " + gid);
+    derivedCutoffs[gid] = isoOrNull(cut);
     if (g.state === "active") {
       const key = g.connection_id + ":" + g.generation;
       if (activeFor.has(key)) return bad("two active grants for one connection generation");
@@ -296,7 +339,7 @@ export function loadState(raw) {
   let ids = raw.active_ids;
   if (ids === undefined) ids = active.slice().sort();
   else if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.length !== active.length || !ids.every((x) => active.includes(x))) return bad("active_ids");
-  if (ids.length > DEFAULT_LIMITS.hard_max_active) return bad("active_ids over the hard limit");
+  if (ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING) return bad("active_ids over the hard limit");
   for (const [rid, r] of Object.entries(raw.receipts)) {
     if (!validRid(rid)) return bad("receipt id");
     const p = receiptProblem(rid, r);
@@ -314,16 +357,22 @@ export function loadState(raw) {
 }
 
 // ---------- admission (call-time decision; zero writes) ----------
+// effective end = the EARLIER of the grant's own end (null = until ended, owner Q1) and the connection's
+// expires_at. Never later than end_at. Invalid data -> -Infinity (already ended).
 export function effectiveEndMs(grant, base) {
-  const end = instant(grant && grant.end_at);
-  const exp = base && base.expires_at ? instant(base.expires_at) : Infinity;
-  return Math.min(end, Number.isNaN(exp) ? -Infinity : exp);
+  if (!isObj(grant)) return -Infinity;
+  const end = grant.end_at === null ? Infinity : instant(grant.end_at);
+  const exp = expiryMs(base);
+  if (Number.isNaN(end) || Number.isNaN(exp)) return -Infinity;
+  return Math.min(end, exp);
 }
+const isoOrNull = (ms) => (ms === Infinity ? null : iso(ms));
 // R6: the grant generation's own effective cutoff = earlier of its end_at and the expiry of the policy it was
 // granted on (before.normalized_base). Stored as effective_end_at at start/extend; derived for older records.
 // Due ordering and terminal classification use this, never the (possibly replaced) current row's policy.
 export function grantCutoffMs(grant) {
   if (!isObj(grant)) return -Infinity;
+  if (grant.effective_end_at === null) return effectiveEndMs(grant, isObj(grant.before) ? grant.before.normalized_base : null) === Infinity ? Infinity : -Infinity;
   if (grant.effective_end_at !== undefined) return isIso(grant.effective_end_at) ? Date.parse(grant.effective_end_at) : -Infinity;
   return effectiveEndMs(grant, isObj(grant.before) ? grant.before.normalized_base : null);
 }
@@ -348,14 +397,14 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!isVer(grant.grant_rev, 1)) return baseOnly("grant_rev");
     if (base.enabled !== true) return baseOnly("disabled");
     if (!unexpired(base, now)) return baseOnly("connection_expired");
-    const start = instant(grant.start_at), end = instant(grant.end_at), endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
-    if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return baseOnly("bad_interval");
-    if (end - start > DEFAULT_LIMITS.ceiling_minutes * MIN) return baseOnly("bad_interval");
+    const start = instant(grant.start_at), end = grant.end_at === null ? Infinity : instant(grant.end_at);
+    const endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
+    if (!Number.isFinite(start) || Number.isNaN(end) || !(end > start)) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
-    if (!(now < endMs)) return baseOnly("ended");
+    if (!(now < endMs)) return baseOnly(now < end ? "connection_expired" : "ended");
     const v = validatePatch(grant.patch, base, { now });
     if (!v.ok) return baseOnly("bad_patch:" + v.code);
-    return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: iso(endMs) };
+    return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: isoOrNull(endMs) };
   } catch {
     return baseOnly("invalid");
   }
@@ -572,8 +621,12 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (live >= L.max_active) return done(refuse("too_many_grants", `at most ${L.max_active} timed grants at once`));
       // M7: overdue records awaiting reconcile also count toward the hard record bound (keeps Stop bounded)
       if (state.active_ids.length >= L.hard_max_active) return done(refuse("reconcile_pending", "overdue timed grants must be reconciled first"));
+      // owner Q1: default 60; null = until ended (only while no maximum is configured); a configured max applies
       const d = action.duration_minutes === undefined ? L.default_minutes : action.duration_minutes;
-      if (!isInt(d) || d < L.min_minutes || d > L.max_total_minutes) return done(refuse("bad_duration", `duration: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
+      const durErr = () => done(refuse("bad_duration", L.max_total_minutes === null ? `duration: ${L.min_minutes} or more whole minutes, or null (until ended)` : `duration: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
+      if (d === null ? L.max_total_minutes !== null : !isSafePos(d) || d < L.min_minutes || (L.max_total_minutes !== null && d > L.max_total_minutes)) return durErr();
+      const endMs = d === null ? Infinity : endAfter(now, d);
+      if (Number.isNaN(endMs)) return durErr();
       const v = validatePatch(action.patch, row.profile, { now });
       if (!v.ok) return done(refuse(v.code, v.error, v.field ? { field: v.field } : {}));
       if (!isVer(state.seq + 1, 1)) return done(refuse("corrupt_state", "sequence exhausted"));
@@ -582,11 +635,11 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       state.seq += 1;
       const g = {
         grant_id: gid, connection_id: action.id, generation: row.generation, grant_rev: 1,
-        start_at: at, end_at: iso(now + d * MIN), stop_epoch: state.stop_epoch, base_policy_rev: row.policy_rev, patch: v.patch,
+        start_at: at, end_at: isoOrNull(endMs), stop_epoch: state.stop_epoch, base_policy_rev: row.policy_rev, patch: v.patch,
         before: { stored: row.stored, raw_base: clone(row.raw_base), normalized_base: clone(row.profile) },
         actor_ref: actor, request_id: rid, state: "active",
       };
-      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6
       state.grants[gid] = g;
       state.active_ids.push(gid);
       const eff = g.effective_end_at;
@@ -602,17 +655,24 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (action.stop_epoch !== state.stop_epoch || g.stop_epoch !== state.stop_epoch) return done(refuse("stale_stop", "an emergency stop or switch change happened since the request was made", { stop_epoch: state.stop_epoch }));
       if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation }));
       if (action.grant_rev !== g.grant_rev) return done(refuse("stale_grant", "the grant changed since the request was made", { grant_rev: g.grant_rev, end_at: g.end_at }));
+      if (g.end_at === null) return done(refuse("no_deadline", "this grant runs until it is ended; there is nothing to extend"));
+      // add_minutes null = turn it into an "until ended" grant (only while no maximum is configured)
       const add = action.add_minutes;
-      if (!isInt(add) || add < L.min_minutes || add > L.max_total_minutes) return done(refuse("bad_duration", `add_minutes: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
+      const unlimited = L.max_total_minutes === null;
+      if (add === null ? !unlimited : !isSafePos(add) || add < L.min_minutes || (!unlimited && add > L.max_total_minutes))
+        return done(refuse("bad_duration", unlimited ? `add_minutes: ${L.min_minutes} or more whole minutes, or null (until ended)` : `add_minutes: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
       const oldEnd = instant(g.end_at), startMs = instant(g.start_at);
-      const cap = Math.min(startMs + L.max_total_minutes * MIN, row.profile.expires_at ? instant(row.profile.expires_at) : Infinity);
-      const newEnd = Math.min(oldEnd + add * MIN, cap);
-      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: iso(grantCutoffMs(g)) });
+      // capped by a configured maximum from the start AND by the connection end date that applies while it runs
+      const cap = Math.min(unlimited ? Infinity : startMs + L.max_total_minutes * MIN, expiryMs(row.profile));
+      const want = add === null ? Infinity : endAfter(oldEnd, add);
+      if (Number.isNaN(want)) return done(refuse("bad_duration", "the new end is not representable"));
+      const newEnd = Math.min(want, cap);
+      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: isoOrNull(grantCutoffMs(g)) });
       const old_end_at = g.end_at;
-      g.end_at = iso(newEnd); g.grant_rev += 1;
-      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.end_at = isoOrNull(newEnd); g.grant_rev += 1;
+      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6
       emit({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev: g.grant_rev - 1, after_rev: g.grant_rev, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at });
-      return done({ ok: true, changed: true, capped: newEnd < oldEnd + add * MIN, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
+      return done({ ok: true, changed: true, capped: newEnd < want, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
     }
     case "end": {
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
@@ -637,7 +697,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     case "reconcile": {
       // M7: bounded pass over overdue / orphaned active records, soonest deadline first. Nothing due = no change.
       const due = state.active_ids.map((gid) => state.grants[gid]).filter((g) => !isLive(g))
-        .sort((a, b) => (grantCutoffMs(a) - grantCutoffMs(b)) || a.grant_id.localeCompare(b.grant_id)); // R6: effective cutoff
+        .sort((a, b) => { const x = grantCutoffMs(a), y = grantCutoffMs(b); return x < y ? -1 : x > y ? 1 : a.grant_id.localeCompare(b.grant_id); }); // R6: effective cutoff (Infinity-safe)
       const batch = due.slice(0, L.reconcile_batch);
       for (const g of batch) settle(g);
       return done({ ok: true, settled: batch.map((g) => g.grant_id), remaining: due.length - batch.length, changed: batch.length > 0 }, { cache: false });

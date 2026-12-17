@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { normalizeProfile } from "../src/profiles.js";
 import {
-  DEFAULT_LIMITS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
+  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
   emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
@@ -40,16 +40,22 @@ const partial = (fields, rid = "r-edit", extra = {}) => ({ type: "permanent_edit
 const core = (s) => JSON.stringify({ ...s, receipts: undefined });
 
 // ---------- limits ----------
-test("limits: defaults, configurable, and bounded by the code's ceilings", () => {
-  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50, receipt_days: 7, reconcile_batch: 20 });
-  assert.equal(resolveLimits({ reconcile_batch: 99 }).reconcile_batch, 50);
-  assert.equal(resolveLimits({ reconcile_batch: 35 }).reconcile_batch, 35);
+test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high named code ceilings", () => {
+  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, bulk_rows: 50, receipt_days: 7, reconcile_batch: 20 });
+  assert.deepEqual(LIMIT_CEILINGS, { MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+  assert.ok(Object.isFrozen(LIMIT_CEILINGS));
   assert.deepEqual(resolveLimits(), DEFAULT_LIMITS);
   assert.deepEqual(resolveLimits({ max_total_minutes: 480, max_active: 5, default_minutes: 30 }), { ...DEFAULT_LIMITS, max_total_minutes: 480, max_active: 5, default_minutes: 30 });
+  assert.equal(resolveLimits({ max_total_minutes: 1440 }).max_total_minutes, 1440, "a configured maximum still works");
+  assert.equal(resolveLimits({ max_total_minutes: null }).max_total_minutes, null, "explicit no maximum");
   for (const [input, key, want] of [
-    [{ max_total_minutes: 99999 }, "max_total_minutes", 10080], [{ max_active: 500 }, "max_active", 50], [{ hard_max_active: 999, max_active: 999 }, "max_active", 50],
-    [{ ceiling_minutes: 99999, max_total_minutes: 20000 }, "max_total_minutes", 10080], [{ default_minutes: 5000 }, "default_minutes", 1440],
+    [{ max_total_minutes: 99999999 }, "max_total_minutes", 99999999], [{ default_minutes: 5000 }, "default_minutes", 5000], [{ default_minutes: 5000, max_total_minutes: 1440 }, "default_minutes", 1440],
+    [{ max_active: 500 }, "max_active", 50], [{ max_active: 500, hard_max_active: 800 }, "max_active", 500], [{ hard_max_active: 5000, max_active: 5000 }, "max_active", 1000],
+    [{ hard_max_active: 5000 }, "hard_max_active", 1000], [{ max_active: 51, hard_max_active: 51 }, "max_active", 51],
+    [{ bulk_rows: 51 }, "bulk_rows", 51], [{ bulk_rows: 1000 }, "bulk_rows", 1000], [{ bulk_rows: 1001 }, "bulk_rows", 1000],
+    [{ reconcile_batch: 99 }, "reconcile_batch", 99], [{ reconcile_batch: 5000 }, "reconcile_batch", 1000],
     [{ max_active: -1 }, "max_active", 20], [{ max_active: 2.5 }, "max_active", 20], [{ min_minutes: "5" }, "min_minutes", 1], [{ receipt_days: 99 }, "receipt_days", 30],
+    [{ max_total_minutes: 0 }, "max_total_minutes", null], [{ max_total_minutes: "60" }, "max_total_minutes", null], [{ bulk_rows: 2 ** 60 }, "bulk_rows", 50],
   ]) assert.equal(resolveLimits(input)[key], want, JSON.stringify(input));
   assert.deepEqual(TERMINAL_REASONS, ["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
 });
@@ -120,7 +126,10 @@ test("admission: elevated ONLY when every condition holds; boundaries; any inval
     ["grant_id missing", {}, { grant_id: undefined }, base], ["grant_id of another connection", {}, { grant_id: `tg_${ID2}_1_1` }, base],
     ["grant_id generation mismatch", {}, { grant_id: `tg_${ID}_2_1` }, base], ["grant connection_id missing", {}, { connection_id: undefined }, base],
     ["start_at garbage", {}, { start_at: "garbage" }, base], ["end_at garbage", {}, { end_at: "garbage" }, base], ["end_at missing", {}, { end_at: undefined }, base],
-    ["interval beyond hard ceiling", { now: T0 + MIN }, { end_at: new Date(T0 + 10081 * MIN).toISOString() }, base],
+    // owner Q1: no duration ceiling; null end = until ended
+    ["8 days (no hard ceiling)", { now: T0 + MIN }, { end_at: new Date(T0 + 11520 * MIN).toISOString(), effective_end_at: undefined }, elevated],
+    ["until ended (end_at null)", { now: T0 + 5e5 * MIN }, { end_at: null, effective_end_at: null }, elevated],
+    ["end_at empty string", {}, { end_at: "" }, base],
     ["end before start", { now: T0 + MIN }, { start_at: new Date(T0 + 2 * MIN).toISOString(), end_at: new Date(T0 + MIN).toISOString() }, base],
     ["generation as string", {}, { generation: "1" }, base], ["epoch missing", {}, { stop_epoch: undefined }, base], ["rev as float", {}, { base_policy_rev: 1.5 }, base],
     ["grant_rev 0", {}, { grant_rev: 0 }, base], ["patch tampered: credentials", {}, { patch: { token_access: ["main"] } }, base],
@@ -202,8 +211,10 @@ test("start refusals table; a refusal changes NOTHING but its own receipt (rows,
     ["stale base rev", world(), start({ base_rev: 0 }), "stale_policy"], ["missing base rev", world(), start({ base_rev: undefined }), "stale_policy"],
     ["stale stop epoch", world(), start({ stop_epoch: 1 }), "stale_stop"], ["missing stop epoch", world(), start({ stop_epoch: undefined }), "stale_stop"],
     ["duration 0", world(), start({ duration_minutes: 0 }), "bad_duration"], ["duration float", world(), start({ duration_minutes: 1.5 }), "bad_duration"],
-    ["duration over max (A1: rejected, not clamped)", world(), start({ duration_minutes: 1441 }), "bad_duration"],
+    ["duration over a configured max (rejected, not clamped)", world(), start({ duration_minutes: 1441 }), "bad_duration", { max_total_minutes: 1440 }],
     ["duration over owner max", world(), start({ duration_minutes: 61 }), "bad_duration", { max_total_minutes: 60 }],
+    ["until-ended while a max is configured", world(), start({ duration_minutes: null }), "bad_duration", { max_total_minutes: 60 }],
+    ["unrepresentable duration", world(), start({ duration_minutes: 2 ** 52 }), "bad_duration"], ["duration as string", world(), start({ duration_minutes: "60" }), "bad_duration"],
     ["expired row (== now)", expiredRow, start(), "row_expired"], ["disabled row", offRow, start(), "row_disabled"],
     ["credential patch", world(), start({ patch: { token_access: ["main"] } }), "credentials"], ["unknown connection", world(), start({ id: "cccccccccccccccc" }), "unknown_connection"],
     ["bad id", world(), start({ id: "nope" }), "bad_id"], ["no request_id", world(), start({ request_id: undefined }), "request_id_required"],
@@ -217,7 +228,8 @@ test("start refusals table; a refusal changes NOTHING but its own receipt (rows,
     assert.deepEqual(r.events, [], name);
   }
   assert.equal(run(world(), [[start({ duration_minutes: 1 }), T0]]).receipts[0].ok, true, "min 1 minute");
-  assert.equal(run(world(), [[start({ duration_minutes: 1440 }), T0]]).receipts[0].ok, true, "max 24 h");
+  assert.equal(run(world(), [[start({ duration_minutes: 1440 }), T0]], { max_total_minutes: 1440 }).receipts[0].ok, true, "a configured max is inclusive");
+  assert.equal(run(world(), [[start({ duration_minutes: 525600 }), T0]]).receipts[0].ok, true, "a year: no maximum by default");
 });
 
 test("start: one active grant per generation; identical retry = same receipt; reused request_id refused", () => {
@@ -266,9 +278,12 @@ test("extend: adds to the CURRENT deadline; caps; before is never rebuilt (renam
   // a second extension has its own id
   ({ events } = run(state, [[extOf(r0, { request_id: "r-ext-2", grant_rev: 2 }), T0 + 31 * MIN]]));
   assert.deepEqual(events.map((e) => e.event_id), [`grant-extended:${r0.grant_id}:3`]);
-  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]]));
+  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]], { max_total_minutes: 1440 }));
   assert.equal(receipts[0].end_at, new Date(T0 + 1440 * MIN).toISOString());
   assert.equal(receipts[0].capped, true);
+  ({ receipts } = run(state, [[extOf(r0, { request_id: "r-big2", grant_rev: 2, add_minutes: 1440 }), T0 + 31 * MIN]]));
+  assert.equal(receipts[0].end_at, new Date(T0 + (120 + 1440) * MIN).toISOString(), "no maximum by default: the full addition");
+  assert.equal(receipts[0].capped, false);
   ({ receipts } = run(s1, [[extOf(r0, { add_minutes: 100 }), T0]], { max_total_minutes: 120 }));
   assert.equal(receipts[0].end_at, new Date(T0 + 120 * MIN).toISOString());
   const exp = new Date(T0 + 90 * MIN).toISOString();
@@ -278,9 +293,10 @@ test("extend: adds to the CURRENT deadline; caps; before is never rebuilt (renam
 
 test("extend at the cap (A2): ok, changed:false, capped:true, both deadlines, same revision, replay = same receipt, no events", () => {
   const { state: s1, receipts: [r0] } = started(T0, { duration_minutes: 60 });
-  const toCap = run(s1, [[extOf(r0, { add_minutes: 1440 }), T0]]);
+  const L = { max_total_minutes: 1440 }; // a configured maximum
+  const toCap = run(s1, [[extOf(r0, { add_minutes: 1440 }), T0]], L);
   const capEnd = new Date(T0 + 1440 * MIN).toISOString();
-  const { state, receipts, events } = run(toCap.state, [[extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 1], [extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 2]]);
+  const { state, receipts, events } = run(toCap.state, [[extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 1], [extOf(r0, { request_id: "r-2", grant_rev: 2 }), T0 + 2]], L);
   assert.equal(receipts[0].ok, true);
   assert.equal(receipts[0].changed, false);
   assert.equal(receipts[0].capped, true);
@@ -1181,6 +1197,108 @@ test("R1e: reset of a live OAuth row keeps a non-empty label VERBATIM (no cut); 
   assert.equal(bad.receipts[0].code, "bad_reset");
   // the directory name never replaces an existing label
   assert.equal(run(world({ [ID]: normalizeProfile({ label: "Mine" }) }), [[rs(dir({ name: "Other" })), T0]]).state.rows[ID].profile.label, "Mine");
+});
+
+// ---------- step 2b (owner answers 2026-12-17) ----------
+const DAY = 1440 * MIN;
+const isoAt = (ms) => new Date(ms).toISOString();
+test("2b until-ended grants: no deadline; Stop / End / permanent edit / reset / delete end it; label edit keeps it; never 'due'", () => {
+  const ue = (extra = {}) => start({ duration_minutes: null, ...extra });
+  const a = run(world(), [[ue(), T0]]);
+  const gid = a.receipts[0].grant_id;
+  assert.equal(a.receipts[0].ok, true, JSON.stringify(a.receipts[0]));
+  assert.equal(a.receipts[0].end_at, null);
+  assert.equal(a.receipts[0].effective_end_at, null);
+  assert.equal(a.state.grants[gid].end_at, null);
+  assert.equal(a.events[0].end_at, null);
+  const far = T0 + 3650 * DAY;
+  assert.equal(admit(a.state, ID, far).elevated, true, "still elevated ten years later");
+  assert.equal(run(a.state, [[{ type: "expire", grant_id: gid }, far]]).receipts[0].code, "not_due");
+  assert.deepEqual(run(a.state, [[{ type: "reconcile" }, far]]).receipts[0].settled, []);
+  assert.equal(run(a.state, [[extOf(a.receipts[0]), T0 + MIN]]).receipts[0].code, "no_deadline");
+  // the four ways it ends, each final
+  const ends = [
+    ["stop", { type: "stop", request_id: "s" }, "emergency_stop"], ["feature off", { type: "disable_feature", request_id: "f" }, "feature_disabled"],
+    ["end", { type: "end", request_id: "e", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }, "owner_ended"],
+    ["permanent edit", partial({ tier: "read-write" }, "p"), "permanent_edit"], ["reset", { type: "reset", request_id: "r", id: ID, generation: 1 }, "reset"],
+    ["delete", { type: "delete", request_id: "d", id: ID, generation: 1 }, "deleted"], ["revoke", { type: "revoke", request_id: "v", id: ID, generation: 1 }, "revoked"],
+  ];
+  for (const [name, action, reason] of ends) {
+    const r = run(a.state, [[action, far]]);
+    assert.equal(r.state.grants[gid].state, "ended", name);
+    assert.equal(r.state.grants[gid].reason, reason, name);
+    assert.equal(r.state.grants[gid].ended_at, isoAt(far), name);
+    assert.equal(admit(r.state, ID, far + 1).elevated, false, name);
+    assert.equal(r.state.active_ids.includes(gid), false, name);
+  }
+  // Stop wins and Resume never reissues
+  const sr = run(a.state, [[{ type: "stop", request_id: "s" }, T0 + MIN], [{ type: "resume", request_id: "rs", expected_epoch: 1 }, T0 + 2 * MIN]]);
+  assert.equal(admit(sr.state, ID, T0 + 3 * MIN).elevated, false);
+  // a rename keeps it
+  const ren = run(a.state, [[partial({ label: "Ana 2" }, "l"), T0 + MIN]]);
+  assert.equal(ren.state.grants[gid].state, "active");
+  assert.equal(admit(ren.state, ID, far).elevated, true);
+  // with a connection end date: until-ended stops at that date (cutoff = expiry)
+  const exp = isoAt(T0 + 45 * MIN);
+  const b = run(world({ [ID]: normalizeProfile({ ...BASE, expires_at: exp }) }), [[ue(), T0]]);
+  assert.equal(b.receipts[0].effective_end_at, exp);
+  assert.equal(admit(b.state, ID, T0 + 45 * MIN).elevated, false);
+  assert.equal(run(b.state, [[{ type: "reconcile" }, T0 + 50 * MIN]]).state.grants[b.receipts[0].grant_id].ended_at, exp);
+  // extend a dated grant into until-ended; refused while a maximum is configured
+  const c = started(T0, { duration_minutes: 60 });
+  const toUe = run(c.state, [[extOf(c.receipts[0], { add_minutes: null }), T0 + MIN]]);
+  assert.equal(toUe.receipts[0].ok, true, JSON.stringify(toUe.receipts[0]));
+  assert.equal(toUe.receipts[0].end_at, null);
+  assert.equal(admit(toUe.state, ID, far).elevated, true);
+  assert.equal(run(c.state, [[extOf(c.receipts[0], { add_minutes: null }), T0 + MIN]], { max_total_minutes: 600 }).receipts[0].code, "bad_duration");
+  // persisted: round trip keeps it; damaged forms refused
+  const rt = JSON.parse(JSON.stringify(a.state));
+  assert.equal(loadState(rt).ok, true);
+  assert.deepEqual(run(rt, [[ue(), T0 + MIN]]).receipts[0], a.receipts[0], "replay after reload");
+  const legacy = JSON.parse(JSON.stringify(a.state)); delete legacy.grants[gid].effective_end_at;
+  assert.equal(loadState(legacy).state.grants[gid].effective_end_at, null);
+  for (const [name, f] of [["finite cutoff on until-ended", (s) => { s.grants[gid].effective_end_at = isoAt(T0 + DAY); }], ["end_at empty", (s) => { s.grants[gid].end_at = ""; }],
+    ["null cutoff with a connection date", (s) => { s.rows[ID] = rowFrom(normalizeProfile({ ...BASE, expires_at: exp })); s.grants[gid].before.normalized_base.expires_at = exp; }]]) {
+    const st = JSON.parse(JSON.stringify(a.state)); f(st);
+    assert.equal(loadState(st).ok, false, name);
+  }
+});
+
+test("2b bulk (owner Q6): default 50 rows; a setting of 1000 (the code ceiling) is accepted, 1001 refused", () => {
+  assert.equal(DEFAULT_LIMITS.bulk_rows, 50);
+  assert.deepEqual(bulkCheck(50), { ok: true, max: 50 });
+  assert.equal(bulkCheck(51).code, "too_many_rows");
+  for (const n of [0, -1, 1.5, "10", null]) assert.equal(bulkCheck(n).code, "bad_count", String(n));
+  const ok = checkLimits({ bulk_rows: 1000 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.limits.bulk_rows, 1000);
+  assert.deepEqual(bulkCheck(1000, ok.limits), { ok: true, max: 1000 });
+  assert.equal(bulkCheck(1001, ok.limits).code, "too_many_rows");
+  assert.deepEqual(checkLimits({ bulk_rows: 1001 }), { ok: false, code: "over_ceiling", field: "bulk_rows", max: 1000 });
+  assert.equal(bulkCheck(1001, { bulk_rows: 1001 }).code, "too_many_rows", "an unchecked setting is still clamped to the ceiling");
+  assert.equal(checkLimits({ bulk_rows: 51 }).ok, true, "no 50 ceiling");
+  for (const [input, field] of [[{ max_active: 1001 }, "max_active"], [{ hard_max_active: 1001 }, "hard_max_active"], [{ bulk_rows: 0 }, "bulk_rows"], [{ bulk_rows: "60" }, "bulk_rows"],
+    [{ max_total_minutes: 0 }, "max_total_minutes"], [{ nope: 1 }, "limits"], [{ max_active: 30, hard_max_active: 20 }, "max_active"]]) assert.equal(checkLimits(input).field, field, JSON.stringify(input));
+  assert.equal(checkLimits({ max_total_minutes: null }).limits.max_total_minutes, null);
+  assert.equal(checkLimits({ max_total_minutes: 10 ** 9 }).ok, true, "no duration ceiling");
+});
+
+test("2b ceilings: more than 50 live grants when the owner sets it; settings clamp at the named code ceilings, not at 50", () => {
+  const ids = Array.from({ length: 62 }, (_, i) => (i + 1).toString(16).padStart(16, "0"));
+  const s = world(Object.fromEntries(ids.map((id) => [id, BASE])));
+  const steps = ids.slice(0, 61).map((id, i) => [start({ id, request_id: "c" + i }), T0]);
+  const { receipts, state } = run(s, steps, { max_active: 60, hard_max_active: 60 });
+  assert.equal(receipts.filter((r) => r.ok).length, 60, "60 > the old hard 50");
+  assert.equal(receipts[60].code, "too_many_grants");
+  assert.equal(loadState(state).ok, true, "60 active records load");
+  const stop = run(state, [[{ type: "stop", request_id: "s" }, T0 + MIN]]);
+  assert.equal(stop.receipts[0].ended.length, 60, "Stop ends every live grant");
+  // default 20 still applies when nothing is configured
+  assert.equal(run(s, steps.slice(0, 21)).receipts[20].code, "too_many_grants");
+  // a persisted index over the HARD ceiling is damaged
+  const big = emptyState({ feature_enabled: true });
+  big.active_ids = Array.from({ length: 1001 }, (_, i) => "x" + i);
+  assert.equal(loadState(big).ok, false);
 });
 
 // ---------- purity ----------
