@@ -64,3 +64,47 @@ jobs:
           path: /tmp/shots
           retention-days: 3
           if-no-files-found: ignore
+  # "Click every button" check (worker/test-browser/admin-click-all.mjs). Piece 1b: login + control inventory, no clicking yet.
+  # Non-strict: console / page / CSP problems are printed and stored in the inventory, they do not fail the job
+  # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
+  click-all:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: Install esbuild + Playwright (Chromium)
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null
+          npm i --no-audit --no-fund esbuild@0.25 playwright@1
+          # 2026-12-14: packages.microsoft.com answered 403 to GitHub runners and broke --with-deps (apt update failed).
+          # Nothing here needs Microsoft's apt repo: if the update fails, switch off only that source and try again.
+          sudo apt-get update -qq >/dev/null 2>&1 || { echo "::warning::apt update failed - switching off the packages.microsoft.com source and retrying"; sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f; sudo apt-get update -qq; }
+          npx playwright install --with-deps chromium
+      - name: Bundle the Worker like wrangler (keepNames)
+        run: |
+          /tmp/pw/node_modules/.bin/esbuild worker/src/index.js --bundle --format=esm --platform=neutral \
+            --keep-names --target=es2022 --outfile=/tmp/worker-bundle.mjs --log-level=warning
+      - name: Click-all inventory on the source
+        working-directory: worker
+        run: |
+          mkdir -p /tmp/click-all/source
+          PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/source node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/source/log.txt
+      - name: Click-all inventory on the bundle (as deployed)
+        if: always()
+        working-directory: worker
+        run: |
+          mkdir -p /tmp/click-all/bundle
+          PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/bundle WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/bundle/log.txt
+      - name: Inventory + logs (+ screenshots)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: admin-click-all
+          path: /tmp/click-all
+          retention-days: 7
+          if-no-files-found: warn
