@@ -65,7 +65,9 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
   # "Click every button" check (worker/test-browser/admin-click-all.mjs): login, control inventory of every admin page,
-  # then every visible, enabled control on every page is used once (findings in the inventory JSON + log.txt).
+  # then every visible, enabled control on every page is used once, then every page is opened at 390x844 and 1400x900 in
+  # light and dark (overflow, contrast, screenshots). Findings: inventory JSON, log.txt, admin-click-all-report.md (also
+  # shown as the job summary).
   # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
   # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
   # Time: the script runs twice (source + bundle), each with up to 900 s of clicking (CLICK_ALL_BUDGET_S) -> 40 minutes.
@@ -102,7 +104,15 @@ jobs:
         run: |
           mkdir -p /tmp/click-all/bundle
           PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/bundle WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/bundle/log.txt
-      - name: Inventory + logs (+ screenshots)
+      - name: Report (job summary)
+        if: always()
+        run: |
+          for d in source bundle; do
+            f=/tmp/click-all/$d/admin-click-all-report.md
+            if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "## Admin click-all: $d - no report was written (see the log)" >> "$GITHUB_STEP_SUMMARY"; fi
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Inventory + report + logs + screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

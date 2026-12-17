@@ -23,6 +23,11 @@
 // "not reached". After Cancel on a dialog nothing may be sent and nothing stored may change. For a 4xx answer the run
 // keeps what the server said and checks that this text is visible on the page. CLICK_ALL_PAGES=/admin,/admin/all picks pages.
 // CLICK_ALL_NO_CLICK=1 skips the clicking.
+// Viewports + themes (piece 3a): after the clicking every page is opened again at 390x844 and 1400x900, each with
+// prefers-color-scheme light and dark: horizontal overflow, elements wider than the viewport, visible text with a contrast
+// below 4.5:1 (sampled: 4000 text nodes, 12 colour pairs per view; disabled controls and text on images are left out), and a
+// full-page screenshot <OUT_DIR>/shots/<page>-<mobile|desktop>-<light|dark>.jpg. views[] in the JSON. CLICK_ALL_NO_VIEWS=1 skips it.
+// Report: <OUT_DIR>/admin-click-all-report.md (summary, per-page table, viewport table, findings by severity with repro).
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -35,6 +40,7 @@ const OUT_FILE = join(OUT_DIR, "admin-click-all-inventory.json");
 const PAGES = ["/admin", "/admin/connections", "/admin/tokens", "/admin/apps", "/admin/commands", "/admin/server", "/admin/maintenance", "/admin/usage", "/admin/all"];
 const SELECTOR = "button, a, input, select, textarea, summary, dialog, [role=switch], [role=button], [role=tab], [role=checkbox], [role=menuitem], [role=link], [contenteditable=''], [contenteditable=true]";
 
+const RUN_T0 = Date.now();
 console.log("worker module: " + (process.env.WORKER_MODULE || "source"));
 const results = [];
 let failed = 0;
@@ -185,7 +191,10 @@ const clicks = [], findings = [], restarts = [], notReached = [];
 const live = () => page.evaluate(collect, SELECTOR);
 const usable = (c) => c.visible && !c.disabled && c.tag !== "dialog";
 const visibleText = () => page.evaluate(() => (document.body ? document.body.innerText : "")).catch(() => "");
-const stateFp = () => JSON.stringify([admin.m.get("profiles") || "", [...admin.vars], [...admin.evFiles].map(([k, v]) => [k, v.length])]);
+// 3a: everything the server stores (the whole KV, not only "profiles": an added token stayed for the next click before).
+const snap = () => { const o = new Map(); for (const [k, v] of admin.m) o.set("kv:" + k, String(v)); for (const [k, v] of admin.vars) o.set("var:" + k, String(v)); for (const [k, v] of admin.evFiles) o.set("file:" + k, String(v.length)); return o; };
+const noiseKeys = new Set(); // keys that change by just loading a page (found per page before the clicking)
+const changedKeys = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k) && !noiseKeys.has(k));
 const settle = async (cap = 5000) => { // "network idle": nothing in flight for 400 ms, at most cap ms
   const t0 = Date.now(); let quiet = Date.now();
   while (Date.now() - t0 < cap) { if (inflight.size) quiet = Date.now(); else if (Date.now() - quiet >= 400) return true; await sleep(50); }
@@ -280,7 +289,7 @@ const act = async (key) => {
 async function useOnce(path, item, mode, known, queue) {
   const rec = { n: clicks.length + 1, page: path, key: item.key, pass: mode, path: item.path, kind: "", section: "", text: "", action: "", filled: [], ms: 0,
     events: [], http: [], dialogs: [], sent: [], message_shown: false, new_text: [], bad_text: [], canary_visible: [], navigated: "", popup: "", busy_ms: 0,
-    state_changed: false, session_ended: false, crashes: 0, revealed: 0, skipped: false, error: "" };
+    state_changed: false, state_keys: [], screenshot: "", session_ended: false, crashes: 0, revealed: 0, skipped: false, error: "" };
   clicks.push(rec);
   if (!(await openLogged(path))) { rec.error = "could not open the page logged in"; return rec; }
   for (const k of item.path) { // replay the clicks that make this control show
@@ -288,7 +297,7 @@ async function useOnce(path, item, mode, known, queue) {
     const r = await act(k); await settle(3000); cur = null;
     if (!r.ok) { rec.error = `earlier click ${k}: ${r.why}`; return rec; }
   }
-  const before = await visibleText(), fp = stateFp(), url0 = page.url(), crashes0 = admin.crashes.length, srv = admin;
+  const before = await visibleText(), snap0 = snap(), url0 = page.url(), crashes0 = admin.crashes.length, srv = admin;
   const t0 = Date.now();
   cur = rec; dialogMode = mode;
   const r = await act(item.key);
@@ -323,7 +332,11 @@ async function useOnce(path, item, mode, known, queue) {
   if (rel(page.url()) !== rel(url0)) rec.navigated = redact(rel(page.url())).slice(0, 200);
   rec.session_ended = !rec.navigated && (await page.locator("#login").isVisible().catch(() => false));
   rec.crashes = srv.crashes.length - crashes0;
-  rec.state_changed = stateFp() !== fp;
+  rec.state_keys = srv === admin ? changedKeys(snap0, snap()).map((k) => redact(k).slice(0, 80)).slice(0, 12) : [];
+  rec.state_changed = rec.state_keys.length > 0;
+  if (rec.http.some((h) => h.status >= 400 && !h.said_visible) && !rec.message_shown) { // evidence for "page showed NO message"
+    try { mkdirSync(SHOT_DIR, { recursive: true }); const file = `click-${String(rec.n).padStart(4, "0")}.jpg`; await page.screenshot({ path: join(SHOT_DIR, file), type: "jpeg", quality: 60 }); rec.screenshot = "shots/" + file; } catch {}
+  }
   if (queue && !rec.navigated && !rec.session_ended && item.path.length < MAX_DEPTH) { // controls this click made show
     for (const c of await live().catch(() => [])) if (usable(c) && !known.has(c.key)) { known.add(c.key); queue.push({ key: c.key, path: [...item.path, item.key], last: ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`) }); rec.revealed++; }
   }
@@ -337,6 +350,7 @@ async function clickPass(path) {
   const ends = (c) => ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`);
   if (Date.now() > deadline) { notReached.push({ page: path, key: "(whole page - no time left)" }); console.log(`click pass on ${path}: no time left`); return; }
   if (!(await openLogged(path))) throw new Error("click pass: could not open " + path);
+  { const a = snap(); await openLogged(path); const b = snap(); for (const k of new Set([...a.keys(), ...b.keys()])) if (a.get(k) !== b.get(k)) noiseKeys.add(k); } // a plain reload is not a state change
   const known = new Set(), queue = [];
   for (const c of await live()) if (usable(c)) { known.add(c.key); queue.push({ key: c.key, path: [], last: ends(c) }); }
   console.log(`\nclick pass on ${path}: ${queue.length} visible, enabled controls to start with (${queue.filter((q) => usedKeys.has(q.key)).length} already used on an earlier page)`);
@@ -358,6 +372,154 @@ async function clickPass(path) {
   console.log(`click pass on ${path}: ${clicks.length - n0} clicks in ${Math.round((Date.now() - t0) / 1000)} s, ${restarts.length - r0} server restarts, ${notReached.filter((q) => q.page === path).length} not reached`);
 }
 
+// ---- piece 3a: viewports + themes ----
+const VIEWPORTS = [{ name: "mobile", width: 390, height: 844 }, { name: "desktop", width: 1400, height: 900 }];
+const THEMES = ["light", "dark"]; // prefers-color-scheme
+const SHOT_DIR = join(OUT_DIR, "shots");
+const views = []; // one record per page x viewport x theme
+// Runs in the page: horizontal overflow, elements wider than the viewport, text contrast below 4.5:1 (sampled).
+const measure = ({ maxWide, maxContrast, maxNodes }) => {
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const clean = (s, n = 60) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+  const name = (el) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : "");
+  const shown = (el) => { if (typeof el.checkVisibility === "function" && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const scrollsInside = (el) => { for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) { const o = getComputedStyle(a).overflowX; if (o === "auto" || o === "scroll" || o === "hidden" || o === "clip") return true; } return false; };
+  // 1. overflow + wide elements (outermost only; an element inside its own scroll box is fine)
+  const scrollWidth = Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0);
+  const wide = [], past = [];
+  for (const el of document.body ? document.body.querySelectorAll("*") : []) {
+    if (!shown(el) || scrollsInside(el)) continue;
+    const r = el.getBoundingClientRect();
+    const isWide = r.width > vw + 1, isPast = !isWide && r.right > vw + 1 && r.left < vw;
+    if (!isWide && !isPast) continue;
+    if ((isWide ? wide : past).some((w) => w.el.contains(el))) continue;
+    (isWide ? wide : past).push({ el, what: name(el), width: Math.round(r.width), right: Math.round(r.right), text: clean(el.textContent, 40) });
+  }
+  // 2. contrast
+  const cv = document.createElement("canvas"); cv.width = cv.height = 1;
+  const cx = cv.getContext("2d", { willReadFrequently: true });
+  const cache = new Map();
+  const rgba = (c) => { if (cache.has(c)) return cache.get(c); let v = null; try { cx.clearRect(0, 0, 1, 1); cx.fillStyle = "#000"; cx.fillStyle = c; cx.fillRect(0, 0, 1, 1); const d = cx.getImageData(0, 0, 1, 1).data; v = [d[0], d[1], d[2], d[3] / 255]; } catch { v = null; } cache.set(c, v); return v; };
+  const over = (top, under) => { const a = top[3]; return [top[0] * a + under[0] * (1 - a), top[1] * a + under[1] * (1 - a), top[2] * a + under[2] * (1 - a), 1]; };
+  const lum = (c) => { const f = (x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+  const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const canvasBg = (() => { const cs = getComputedStyle(document.documentElement).colorScheme || ""; return dark && /dark/.test(cs) ? [18, 18, 18, 1] : [255, 255, 255, 1]; })(); // what the browser paints when nothing sets a background
+  const background = (el) => { // composite the backgrounds of the ancestors; null = cannot tell (image / gradient)
+    const layers = [];
+    for (let a = el; a; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.backgroundImage && s.backgroundImage !== "none") return null;
+      const c = rgba(s.backgroundColor); if (!c) return null;
+      if (c[3] > 0) { layers.push(c); if (c[3] >= 0.999) break; }
+    }
+    let bg = layers.length && layers[layers.length - 1][3] >= 0.999 ? layers.pop() : canvasBg;
+    while (layers.length) bg = over(layers.pop(), bg);
+    return bg;
+  };
+  const low = new Map(); let nodes = 0, checked = 0, unknown = 0;
+  const tw = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  for (let n = tw.nextNode(); n && nodes < maxNodes; n = tw.nextNode()) {
+    const text = clean(n.nodeValue, 50); const el = n.parentElement;
+    if (!text || !el || /^(script|style|noscript|option|title)$/i.test(el.tagName)) continue;
+    nodes++;
+    if (!shown(el) || el.closest(":disabled, [aria-disabled=true]")) continue; // disabled controls are exempt
+    const s = getComputedStyle(el); let fg = rgba(s.color); const bg = background(el);
+    if (!fg || !bg) { unknown++; continue; }
+    let op = 1; for (let a = el; a; a = a.parentElement) op *= Number(getComputedStyle(a).opacity || 1);
+    fg = over([fg[0], fg[1], fg[2], fg[3] * op], bg);
+    const l1 = lum(fg), l2 = lum(bg), ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    checked++;
+    if (ratio >= 4.5) continue;
+    const px = parseFloat(s.fontSize) || 0, bold = Number(s.fontWeight) >= 700, large = px >= 24 || (px >= 18.66 && bold);
+    const hex = (c) => "#" + c.slice(0, 3).map((x) => Math.round(x).toString(16).padStart(2, "0")).join("");
+    const key = `${hex(fg)} on ${hex(bg)}${large ? " (large)" : ""}`;
+    const e = low.get(key) || { colors: key, ratio: Math.round(ratio * 100) / 100, large, count: 0, where: name(el), text, font_px: Math.round(px) };
+    e.count++; low.set(key, e);
+  }
+  const lows = [...low.values()].sort((a, b) => a.ratio - b.ratio);
+  const strip = (w) => ({ what: w.what, width: w.width, right: w.right, text: w.text });
+  return { viewport_width: vw, scroll_width: scrollWidth, overflow_px: Math.max(0, scrollWidth - vw), wide_count: wide.length, wide: wide.slice(0, maxWide).map(strip),
+    past_right_count: past.length, past_right: past.slice(0, maxWide).map(strip), text_nodes: nodes, contrast_checked: checked, contrast_unknown: unknown,
+    contrast_low_nodes: lows.reduce((n, e) => n + e.count, 0), contrast_low_pairs: lows.length, contrast_low: lows.slice(0, maxContrast) };
+};
+async function viewPass() {
+  const t0 = Date.now();
+  mkdirSync(SHOT_DIR, { recursive: true });
+  for (const vp of VIEWPORTS) for (const theme of THEMES) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.emulateMedia({ colorScheme: theme });
+    for (const p of PAGES) {
+      const v = { page: p, viewport: `${vp.width}x${vp.height}`, viewport_name: vp.name, theme, opened: false, screenshot: "", error: "" };
+      views.push(v);
+      try {
+        v.opened = await openLogged(p);
+        if (!v.opened) { v.error = "could not open the page logged in"; continue; }
+        where = `${p} (${vp.name}, ${theme})`;
+        Object.assign(v, await page.evaluate(measure, { maxWide: 8, maxContrast: 12, maxNodes: 4000 }));
+        for (const k of ["wide", "past_right", "contrast_low"]) v[k] = JSON.parse(redact(JSON.stringify(v[k])));
+        const file = `${p.replace(/^\//, "").replace(/\//g, "-")}-${vp.name}-${theme}.jpg`;
+        await page.screenshot({ path: join(SHOT_DIR, file), fullPage: true, type: "jpeg", quality: 60 });
+        v.screenshot = "shots/" + file;
+      } catch (e) { v.error = String(e.message).split("\n")[0].slice(0, 200); }
+    }
+  }
+  await page.setViewportSize({ width: 1400, height: 900 }); await page.emulateMedia({ colorScheme: null });
+  where = "(after the viewport pass)";
+  const ok = views.filter((v) => v.opened && !v.error);
+  console.log(`\nviewport / theme pass: ${ok.length}/${views.length} page views in ${Math.round((Date.now() - t0) / 1000)} s; ` +
+    `${ok.filter((v) => v.overflow_px > 0).length} with horizontal overflow, ${ok.filter((v) => v.wide_count > 0).length} with elements wider than the viewport, ${ok.filter((v) => v.contrast_low_nodes > 0).length} with text below 4.5:1`);
+}
+function viewFindings() { // overflow: one per page x viewport (theme does not matter); contrast: one per theme x colour pair, with the pages it shows on
+  const seen = new Set(), pairs = new Map();
+  for (const v of views) {
+    if (v.error) { findings.push({ severity: "low", what: "viewport / theme view failed", page: v.page, control: `${v.viewport} ${v.theme}`, pass: "view", click: 0, detail: v.error, repro: `log in, open ${v.page} at ${v.viewport}, ${v.theme}` }); continue; }
+    const k = v.page + " " + v.viewport;
+    if ((v.overflow_px > 0 || v.wide_count > 0) && !seen.has(k)) { seen.add(k);
+      findings.push({ severity: v.overflow_px > 0 ? "medium" : "low", what: v.overflow_px > 0 ? "horizontal overflow" : "element wider than the viewport (page does not scroll sideways)", page: v.page, control: `${v.viewport} (${v.viewport_name})`, pass: "view", click: 0,
+        detail: (`page is ${v.scroll_width} px wide in a ${v.viewport_width} px viewport (+${v.overflow_px} px); ${v.wide_count} wider than the viewport: ` + v.wide.map((w) => `${w.what} ${w.width} px`).join(", ") +
+          (v.past_right_count ? `; ${v.past_right_count} past the right edge: ` + v.past_right.map((w) => `${w.what} to ${w.right} px`).join(", ") : "")).slice(0, 400) + `; screenshot ${v.screenshot}`,
+        repro: `log in, open ${v.page} in a ${v.viewport} window` }); }
+    for (const c of v.contrast_low || []) { const pk = `${v.theme} ${c.colors}`; const e = pairs.get(pk) || { ...c, theme: v.theme, pages: new Set(), nodes: 0, shot: v.screenshot, page: v.page, viewport: v.viewport }; e.pages.add(v.page); e.nodes = Math.max(e.nodes, c.count); pairs.set(pk, e); }
+  }
+  const list = [...pairs.values()].sort((a, b) => a.ratio - b.ratio);
+  for (const e of list.slice(0, 40)) findings.push({ severity: e.ratio < 3 && !e.large ? "medium" : "low", what: `text contrast ${e.ratio}:1 (below 4.5:1), ${e.theme} theme`, page: e.page, control: `${e.colors} at ${e.where}`, pass: "view", click: 0,
+    detail: `"${e.text}" (${e.font_px} px${e.large ? ", large text: 3:1 would do" : ""}); up to ${e.nodes} texts per page; on ${[...e.pages].join(", ")}; screenshot ${e.shot}`.slice(0, 400), repro: `log in, open ${e.page} at ${e.viewport} with prefers-color-scheme: ${e.theme}` });
+  if (list.length > 40) findings.push({ severity: "info", what: "more low-contrast colour pairs not listed", page: PAGES[0], control: `${list.length - 40} pairs`, pass: "view", click: 0, detail: "see views[] in the JSON", repro: "" });
+}
+// ---- piece 3a: Markdown report ----
+function writeReport(ctx) {
+  const cell = (s) => String(s ?? "").replace(/\s+/g, " ").replace(/\|/g, "\\|").replace(/</g, "&lt;").trim();
+  const row = (a) => "| " + a.map(cell).join(" | ") + " |";
+  const table = (head, rows) => [row(head), row(head.map(() => "---")), ...rows.map(row)].join("\n");
+  const sev = (s) => findings.filter((f) => f.severity === s);
+  const L = [];
+  L.push(`## Admin click-all: ${ctx.worker}`, "");
+  L.push(`${ctx.failed ? "**FAILED**" : "Passed"}: ${ctx.results.length - ctx.failed}/${ctx.results.length} steps. Run time ${ctx.seconds} s. Findings: **${sev("high").length} high, ${sev("medium").length} medium, ${sev("low").length} low**, ${sev("info").length} info.`, "");
+  L.push(table(["Check", "Result"], [
+    ["Pages", `${PAGES.length} (${PAGES.join(", ")})`],
+    ["Controls in the inventory", `${ctx.totals.controls} (${ctx.totals.distinct} distinct, ${ctx.totals.visible} visible, ${ctx.totals.disabled} disabled)`],
+    ["Clicks", `${ctx.clickTotals.clicks} on ${ctx.clickTotals.controls_used} controls; ${ctx.clickTotals.with_dialog} asked first; ${ctx.clickTotals.state_changing} changed stored state; ${ctx.clickTotals.not_reached} not reached`],
+    ["Page views (viewport x theme)", `${views.filter((v) => v.opened && !v.error).length}/${views.length}; ${views.filter((v) => v.overflow_px > 0).length} with horizontal overflow; ${views.filter((v) => v.contrast_low_nodes > 0).length} with text below 4.5:1`],
+    ["Problems while only visiting", ctx.problems.length], ["Worker exceptions", ctx.crashes.length], ["Requests that left localhost", ctx.offsite.length], ["Canary secrets in the JSON", ctx.leaked.length ? ctx.leaked.join(", ") : 0],
+  ]), "");
+  if (ctx.failed) L.push("Failed steps:", ...ctx.results.filter((r) => r.startsWith("FAIL")).map((r) => "- " + cell(r)), "");
+  L.push("### Per page", "", table(["Page", "Controls", "Visible", "Clicks", "Controls used", "Asked first", "Changed state", "Not reached", "High", "Medium", "Low", "Info"],
+    PAGES.map((p) => { const inv = ctx.pages.find((x) => x.page === p) || {}, t = ctx.byPage[p] || {}; return [p, inv.controls ?? "-", inv.visible ?? "-", t.clicks ?? "-", t.controls_used ?? "-", t.with_dialog ?? "-", t.state_changing ?? "-", t.not_reached ?? "-", t.high ?? "-", t.medium ?? "-", t.low ?? "-", t.info ?? "-"]; })), "");
+  if (views.length) L.push("### Viewports and themes", "", table(["Page", "Viewport", "Theme", "Overflow px", "Wider than viewport", "Past right edge", "Texts below 4.5:1", "Colour pairs", "Lowest", "Screenshot"],
+    views.map((v) => [v.page, v.viewport, v.theme, v.error ? "error" : v.overflow_px, v.wide_count ?? "-", v.past_right_count ?? "-", v.contrast_low_nodes ?? "-", v.contrast_low_pairs ?? "-", v.contrast_low && v.contrast_low[0] ? v.contrast_low[0].ratio + ":1" : "-", v.screenshot || v.error])), "");
+  for (const s of ["high", "medium", "low"]) {
+    const fs = sev(s);
+    L.push(`### ${s[0].toUpperCase() + s.slice(1)} findings (${fs.length})`, "");
+    L.push(fs.length ? table(["Page", "Control", "What", "Detail", "Repro"], fs.map((f) => [f.page, "`" + f.control + "`", f.what, f.detail, f.repro])) : "None.", "");
+  }
+  const groups = new Map(); for (const f of sev("info")) { const k = f.what.replace(/\s*\((accepted|cancelled)\)/, ""); groups.set(k, (groups.get(k) || 0) + 1); }
+  L.push(`### Info (${sev("info").length})`, "", groups.size ? table(["What", "Count"], [...groups].sort((a, b) => b[1] - a[1])) : "None.", "");
+  L.push("Full detail: `admin-click-all-inventory.json` (findings[], clicks[], views[], controls[]) and `shots/` in the artifact `admin-click-all`.", "");
+  const md = redact(L.join("\n"));
+  writeFileSync(join(OUT_DIR, "admin-click-all-report.md"), md);
+  return md.length;
+}
+
 function buildFindings() {
   const add = (severity, what, rec, detail) => findings.push({ severity, what, page: rec.page, control: rec.key, pass: rec.pass, click: rec.n, detail: redact(detail).slice(0, 400),
     repro: `log in, open ${rec.page}` + rec.path.map((k) => `, click ${k}`).join("") + (rec.filled.length ? `, fill ${rec.filled.join(", ")}` : "") + `, ${rec.action || "click"} ${rec.key}` +
@@ -375,8 +537,8 @@ function buildFindings() {
     for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
       else add(h.status >= 500 ? "high" : h.said_visible || rec.message_shown ? "low" : "medium",
         h.status >= 500 ? "server error (5xx)" : h.said_visible ? "4xx answer, page shows what the server said" : rec.message_shown ? "4xx answer, page showed other new text" : "4xx answer, page showed NO message",
-        rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}`);
-    if (rec.pass === "dismiss" && rec.dialogs.length && (rec.sent.length || rec.state_changed)) add("high", "Cancel on the dialog still sent a request or changed what is stored", rec, `${rec.sent.join(", ") || "no request seen"}; stored state changed: ${rec.state_changed}`);
+        rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}` + (rec.screenshot && !h.said_visible ? `; screenshot ${rec.screenshot}` : ""));
+    if (rec.pass === "dismiss" && rec.dialogs.length && (rec.sent.length || rec.state_changed)) add("high", "Cancel on the dialog still sent a request or changed what is stored", rec, `${rec.sent.join(", ") || "no request seen"}; stored state changed: ${rec.state_keys.join(", ") || "no"}`);
     if (rec.crashes) add("high", "the Worker threw", rec, `${rec.crashes} exception(s) in worker.fetch`);
     if (inRaw.length) add("high", "secret (canary) in the console, a dialog or a request URL", rec, inRaw.join(", "));
     if (rec.canary_visible.length) add("high", "secret (canary) became visible on the page", rec, rec.canary_visible.join(", "));
@@ -391,6 +553,7 @@ function buildFindings() {
   }
   for (const p of CLICK_PAGES) { const left = notReached.filter((q) => q.page === p); if (left.length) findings.push({ severity: "info", what: "not reached within the time budget", page: p, control: `${left.length} controls`, pass: "", click: 0,
     detail: `${left.filter((q) => usedKeys.has(q.key)).length} of them were used on another page; ` + left.slice(0, 30).map((q) => q.key).join(" | ").slice(0, 330), repro: "raise CLICK_ALL_BUDGET_S" }); }
+  viewFindings();
   const order = { high: 0, medium: 1, low: 2, info: 3 };
   findings.sort((a, b) => order[a.severity] - order[b.severity] || a.click - b.click);
   const n = (s) => findings.filter((f) => f.severity === s).length;
@@ -426,6 +589,7 @@ try {
     step(`${p} opens with the same login and has controls`, !!r && r.status() === 200 && open && list.length > 0, `HTTP ${r ? r.status() : "?"}, ${list.length} controls`);
   }
   if (!process.env.CLICK_ALL_NO_CLICK) for (const p of CLICK_PAGES) await clickPass(p);
+  if (!process.env.CLICK_ALL_NO_VIEWS) await viewPass();
 } catch (e) {
   cur = null;
   step("visits finished", false, String(e.message).split("\n")[0]);
@@ -445,9 +609,9 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "2c", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3a", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
-  click_totals: clickTotals, findings, clicks, controls: inventory }, null, 1);
+  click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(OUT_FILE, json);
@@ -468,8 +632,13 @@ step("inventory is not empty", logged.length > 0, `${logged.length} controls`);
 step("inventory file holds no canary secret", leaked.length === 0, leaked.join(", "));
 step("the browser only talked to the local server", offsite.length === 0, offsite.slice(0, 3).join(" "));
 if (!process.env.CLICK_ALL_NO_CLICK) step("click pass ran", clicks.length > 0, CLICK_PAGES.map((p) => `${p}: ${byPage[p].clicks} clicks`).join(", ") + `; ${findings.length} findings`);
+if (!process.env.CLICK_ALL_NO_VIEWS) step("viewport / theme pass ran", views.some((v) => v.opened && !v.error), `${views.filter((v) => v.opened && !v.error).length}/${views.length} page views (${VIEWPORTS.map((v) => v.width + "x" + v.height).join(", ")}; ${THEMES.join(", ")})`);
 if (process.env.CLICK_ALL_STRICT) step("no high / medium click finding", !findings.some((f) => f.severity === "high" || f.severity === "medium"), `${clickTotals.high} high, ${clickTotals.medium} medium`);
 if (process.env.CLICK_ALL_STRICT) step("no console / page / CSP / request problems, no server crash", problems.length === 0 && crashes.length === 0, `${problems.length} problems, ${crashes.length} crashes`);
 
+const seconds = Math.round((Date.now() - RUN_T0) / 1000);
+try { const n = writeReport({ worker: process.env.WORKER_MODULE ? "bundle (as deployed)" : "source", results, failed, seconds, totals, clickTotals, byPage, pages, problems, crashes, offsite, leaked });
+  console.log(`report: ${join(OUT_DIR, "admin-click-all-report.md")} (${n} bytes)`); } catch (e) { step("report written", false, String(e.message).split("\n")[0]); }
+console.log(`run time: ${seconds} s`);
 console.log(`\n${results.length - failed}/${results.length} passed`);
 process.exit(failed ? 1 : 0);
