@@ -102,6 +102,10 @@ export const RECON_DELETES_KEY = "timed_recon_deletes";
 // classic still shows it as a sign-in (index, label, or alive in the OAuth store) - which is the case in every run that
 // can seed it, so before any shadow grant exists on it - and kept for as long as its row exists.
 export const RECON_OAUTH_KEY = "timed_recon_oauth";
+// Third review item 3: sign-ins whose provenance could not be recorded yet. Written BEFORE the provenance write is
+// tried, so the exclusion from seeding outlives the run even when classic stops marking the row as a sign-in (rename +
+// revoke) before the retry. An id leaves it only when it is recorded, or retired (no row, no grant, not live).
+export const RECON_PENDING_KEY = "timed_recon_oauth_pending";
 export const RECON_RESEND_MS = 24 * 3600 * 1000;
 // Review item 3: `oauth` = Set of KNOWN ids whose classic row belongs to an OAuth sign-in. A row is not proof of a
 //   live sign-in (classic removes the grant first and the row later, at worst at the 6-hour sweep), so these ids are
@@ -125,12 +129,15 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     const viaOAuth = new Set(oauth instanceof Set ? oauth : []);
     const seenNow = oauthSeen instanceof Set ? oauthSeen : new Set(), keys = keyIds instanceof Set ? keyIds : new Set();
     const rows = data && typeof data === "object" && data.connections && typeof data.connections === "object" ? data.connections : null;
-    let remembered = null; // null = could not be read: nothing is forgotten in this run
+    let remembered = null, pending = null; // null = could not be read: nothing is forgotten in this run
     if (env.STATE && rows) {
+      try { const v = await env.STATE.get(RECON_PENDING_KEY, "json"); pending = Array.isArray(v) ? v.filter((x) => typeof x === "string" && CONN.test(x)) : []; } catch { pending = null; }
       try { const v = await env.STATE.get(RECON_OAUTH_KEY, "json"); remembered = Array.isArray(v) ? v.filter((x) => typeof x === "string" && CONN.test(x)) : []; } catch { remembered = null; }
     }
     const rowOf = (x) => !!rows && Object.prototype.hasOwnProperty.call(rows, x);
-    if (remembered) for (const x of remembered) if (rowOf(x) && !keys.has(x) && !seenNow.has(x)) viaOAuth.add(x); // was a sign-in, classic no longer says so
+    const pend0 = new Set(pending || []);
+    // was a sign-in (recorded, or still waiting to be recorded), classic no longer says so
+    for (const x of [...(remembered || []), ...pend0]) if (rowOf(x) && !keys.has(x) && !seenNow.has(x)) viaOAuth.add(x);
     let gone = ids.filter((x) => !known.has(x) || viaOAuth.has(x)), determined = true; // determined: `gone` is classic's real answer
     let signedIn = null, asked = false;
     const askOAuth = async () => { if (!asked) { asked = true; if (typeof liveOAuth === "function") { try { signedIn = await liveOAuth(); } catch { signedIn = null; } } } return signedIn; };
@@ -143,21 +150,38 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     // snapshot without the row proves nothing (KV may serve an older document): an id is kept while it has a row, OR
     // an outstanding shadow grant (listed), OR is live in the OAuth store - and also while the listing or the OAuth
     // store could not be read. Forgotten only when none of them holds.
-    let tracked = new Set(); // the ids whose provenance IS recorded when this run seeds
+    let tracked = new Set(), pendNext = new Set(pend0); // tracked: the ids whose provenance IS recorded when this run seeds
     if (remembered) {
-      const listed = new Set(ids);
-      if (listedOk && remembered.some((x) => !keys.has(x) && !rowOf(x) && !listed.has(x))) await askOAuth();
+      const listed = new Set(ids), base = [...new Set([...remembered, ...pend0])];
+      if (listedOk && base.some((x) => !keys.has(x) && !rowOf(x) && !listed.has(x))) await askOAuth();
       const known3 = signedIn instanceof Set;
-      const keep = new Set(remembered.filter((x) => !keys.has(x) && (rowOf(x) || !listedOk || listed.has(x) || !known3 || signedIn.has(x))));
+      const keep = new Set(base.filter((x) => !keys.has(x) && (rowOf(x) || !listedOk || listed.has(x) || !known3 || signedIn.has(x))));
       for (const x of seenNow) if (rowOf(x) && !keys.has(x)) keep.add(x);
       if (known3) for (const x of signedIn) if (rowOf(x) && !keys.has(x)) keep.add(x);
       const nextIds = [...keep].sort();
       tracked = new Set(remembered);
+      // Third review item 3: every id about to be recorded for the first time is put on the pending list FIRST; a
+      // retired pending id (not kept) leaves it. The pending list is rewritten only when it changes.
+      let storedP = pending ? JSON.stringify([...pend0].sort()) : null;
+      const putPending = async (set) => {
+        const body = JSON.stringify([...set].sort());
+        if (storedP === null || body === storedP) return;
+        try { await env.STATE.put(RECON_PENDING_KEY, body); storedP = body; } catch { /* best effort: the run itself still excludes them */ }
+      };
+      pendNext = new Set([...pend0].filter((x) => keep.has(x)));
+      for (const x of nextIds) if (!tracked.has(x)) pendNext.add(x);
+      await putPending(pendNext);
       if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); tracked = keep; } catch { /* not recorded: tried again next run */ } }
+      pendNext = new Set([...pendNext].filter((x) => !tracked.has(x)));
+      await putPending(pendNext);
     }
-    // A sign-in whose provenance is not recorded (first write refused, or the list could not be read) is NOT seeded in
-    // this run: without the record a later rename + revoke would go unnoticed. Classic's document is not touched.
-    const untracked = (x) => !keys.has(x) && (seenNow.has(x) || (oauth instanceof Set && oauth.has(x))) && !tracked.has(x);
+    // A sign-in whose provenance is not recorded (first write refused, or the list could not be read) is NOT seeded:
+    // without the record a later rename + revoke would go unnoticed. That holds ACROSS runs: an id that was pending
+    // when this run began is not seeded in this run either, whatever classic's document says about it now (it is
+    // seeded from the run after the one that recorded it). Pending list unreadable -> who is excluded is unknown: only
+    // client keys are seeded. Classic's document is not touched.
+    const untracked = (x) => !keys.has(x) && ((env.STATE && rows && pending === null) || pend0.has(x) || pendNext.has(x)
+      || ((seenNow.has(x) || (oauth instanceof Set && oauth.has(x))) && !tracked.has(x)));
     // Review item 5: classic's gate (data.paused, read with the permissions) against the shadow gate from the
     // listing. Different, or the shadow marked a gap (a missed Stop / Resume) -> ONE gate snapshot observation; the
     // object orders it against newer Stop / Resume observations and never revives an ended grant.

@@ -53,6 +53,7 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
 export const DEFAULT_MARK = "default";
+export const SNAP_MARK = "gate_snap"; // third review 5a: {snap, at} = the newest permissions-document version whose gate state AGREED with the shadow (orders gate snapshots only, never Stop / Resume hooks)
 export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
 const MIRROR_KINDS = ["stop", "resume", "reset", "delete", "gate"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
@@ -293,6 +294,14 @@ export class TimedShadowCore {
   }
 
   // ---------- step 3c fix 1: strict stored shapes (sync marks, default mark, seed receipts) ----------
+  // ms of the newest agreeing gate snapshot noted (SNAP_MARK); -Infinity = none
+  #snapMs() {
+    const r = this.#rows(SQL.byId("sync"), SNAP_MARK);
+    if (!r.length) return -Infinity;
+    const m = this.#parse(r[0].body);
+    if (!isObj(m) || Object.keys(m).sort().join(",") !== "at,snap" || !ISO(m.snap) || !ISO(m.at)) throw new Corrupt("bad_sync");
+    return Date.parse(m.snap);
+  }
   #syncMark(id) {
     const r = this.#rows(SQL.byId("sync"), id);
     if (!r.length) return null;
@@ -397,7 +406,7 @@ export class TimedShadowCore {
         if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {}, gate: null };
         // review item 5: the shadow gate, so the reconcile can compare it with classic's `paused`
         const gm = this.#syncMark(STOP_MARK);
-        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null, seen: gm ? (own(gm, "seen") ? gm.seen : gm.stop_at) : null }; // seen = the newest gate version held (round 3 item 5a)
+        const gate = { stop_active: L.raw.stop_active === true, state: gm ? gm.state : null, stop_at: gm ? gm.stop_at : null, seen: ((ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null))(Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs())) }; // seen = the newest gate version held (round 3 item 5a)
         const by = new Map();
         for (const gid of L.raw.active_ids) {
           const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
@@ -681,7 +690,7 @@ export class TimedShadowCore {
         if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
         const at = new Date(now).toISOString();
         const marks = [];
-        let action = null, outcome = "applied", recover = false, bind = false;
+        let action = null, outcome = "applied", recover = false, bind = false, recCut = null, recMark = null;
         const sm = this.#syncMark(STOP_MARK);
         if (o.kind === "stop" || o.kind === "resume" || o.kind === "gate") {
           // Review item 5: gate observations are ORDERED by the instant they describe, never by arrival:
@@ -695,7 +704,12 @@ export class TimedShadowCore {
           //   gate snapshot (reconcile, classic's own `paused`): paused -> stop / adopt; open -> resume; open after a
           //   gap -> the grants that STARTED at or before classic's gate change (the missed Stop's Resume) are ended
           //   one by one; grants started after it stay, the epoch does not move, none is revived
+          // Third review 5a: TWO clocks. seenMs = the newest gate evidence APPLIED (a hook, or a snapshot that changed
+          // the gate): Stop / Resume hooks are ordered against it only. snapMs = the newest AGREEING document noted:
+          // it only rejects older gate-state snapshots; it never discards a delayed Stop / Resume, which is still
+          // needed to settle the grants from before it.
           const seenMs = sm ? Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at) : -Infinity;
+          const snapMs = this.#snapMs(), highMs = Math.max(seenMs, snapMs);
           const mark = (stop_at, state, seen) => marks.push([STOP_MARK, { stop_at, state, epoch: raw.stop_epoch, seen, at }]);
           const stopAct = (rid) => ({ type: "stop", request_id: rid });
           const resumeAct = (rid, epoch) => ({ type: "resume", request_id: rid, expected_epoch: epoch });
@@ -703,6 +717,9 @@ export class TimedShadowCore {
             if (sm && sm.stop_at === o.stop_at && sm.state !== "gap") outcome = "duplicate";
             else if (Date.parse(o.stop_at) <= seenMs) outcome = "stale";
             else if (raw.stop_active) { outcome = "adopted"; mark(o.stop_at, "stopped", o.stop_at); }
+            // a delayed Stop from BEFORE a document noted as open: classic reopened since. The gate stays open; the
+            // grants this Stop would have ended (started at or before it) are ended, later ones stay.
+            else if (Date.parse(o.stop_at) < snapMs) { recover = true; recCut = Date.parse(o.stop_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.stop_at }; }
             else action = stopAct(a.request_id);
           } else if (o.kind === "resume") {
             if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
@@ -712,17 +729,17 @@ export class TimedShadowCore {
           // re-review item 5: a snapshot is ordered by the document VERSION it was read from, never by the read time
           // (KV may serve an older document later). Older than the newest gate observation applied = not evidence of
           // a change ("stale"). The same version is the document the newest observation came from: usable.
-          } else if (Date.parse(o.source_at) < seenMs) outcome = "stale";
+          } else if (Date.parse(o.source_at) < highMs) outcome = "stale";
           else if (o.paused) {
             if (!raw.stop_active) action = stopAct(a.request_id);
-            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) { if (Date.parse(o.source_at) > seenMs) { outcome = "noted"; mark(sm.stop_at, "stopped", o.source_at); } else outcome = "in_sync"; }
+            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) { if (Date.parse(o.source_at) > highMs) { outcome = "noted"; marks.push([SNAP_MARK, { snap: o.source_at, at }]); } else outcome = "in_sync"; }
             else { outcome = "adopted"; mark(o.stop_at, "stopped", o.source_at); }
           } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
           else if (sm && sm.state === "gap") recover = true;
           // Round 3 item 5a: classic and the shadow AGREE, and the document is newer than the newest gate version held:
           // only that version is recorded ("noted": the epoch does not move, no grant is ended, the reducer is not
           // asked). An older contrary document arriving later is then "stale".
-          else if (Date.parse(o.source_at) > seenMs) { outcome = "noted"; mark(sm ? sm.stop_at : o.source_at, "resumed", o.source_at); }
+          else if (Date.parse(o.source_at) > highMs) { outcome = "noted"; marks.push([SNAP_MARK, { snap: o.source_at, at }]); }
           else outcome = "in_sync";
         } else {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
@@ -766,7 +783,7 @@ export class TimedShadowCore {
           // instant classic's gate changed (seen = the observed Resume). A grant that started at or before it would
           // have been ended by the missed Stop -> ended now (reducer "end", one per grant). A grant that started
           // after it was issued on classic's open gate -> stays, with its epoch. Nothing is recreated.
-          const cutoff = Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at);
+          const cutoff = recCut !== null ? recCut : Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at);
           let st = raw, n = 0, failed = null;
           const evs = [], ended = [];
           for (const gid of raw.active_ids.slice().sort()) {
@@ -787,7 +804,7 @@ export class TimedShadowCore {
           if (failed) { r = { state: raw, events: [], receipt: failed.receipt }; outcome = "refused"; }
           else {
             r = { state: st, events: evs, receipt: { ok: true, action: "gate", ended } };
-            marks.push([STOP_MARK, { stop_at: sm.stop_at, state: "resumed", epoch: st.stop_epoch, seen: o.source_at, at }]);
+            marks.push([STOP_MARK, recMark ? { ...recMark, epoch: st.stop_epoch, at } : { stop_at: sm.stop_at, state: "resumed", epoch: st.stop_epoch, seen: o.source_at, at }]);
           }
         } else if (action) {
           r = applyTimed(raw, action, { now, limits: this.limits });

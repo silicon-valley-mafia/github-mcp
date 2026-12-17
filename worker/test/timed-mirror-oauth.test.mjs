@@ -9,7 +9,7 @@ import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/in
 import { _resetOAuth } from "../src/oauth.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
-import { RECON_OAUTH_KEY } from "../src/timed-mirror.js";
+import { RECON_OAUTH_KEY, RECON_PENDING_KEY } from "../src/timed-mirror.js";
 
 const MCP_KEY = "client-key-aaaaaaaaaaaaaaaa";
 const MCP_KEY2 = "client-key-cccccccccccccccc";
@@ -240,9 +240,14 @@ test("round 3 item 3: the FIRST provenance write of a new sign-in is refused -> 
   assert.deepEqual(remembered(env), []);
   assert.equal(seeded(s).includes(x.conn), false, "not seeded: its provenance is not recorded (was: seeded)");
   assert.equal(seeded(s).includes(plain), true, "an ordinary profile is seeded as before");
+  assert.deepEqual(JSON.parse(env.STATE.m.get(RECON_PENDING_KEY)), [x.conn], "pending, in KV");
   s.log.length = 0;
   await tick();
   assert.deepEqual(remembered(env), [x.conn]);
+  assert.equal(seeded(s).includes(x.conn), false, "the run that records it does not seed it yet (it began as pending)");
+  assert.deepEqual(JSON.parse(env.STATE.m.get(RECON_PENDING_KEY)), [], "recorded -> no longer pending");
+  s.log.length = 0;
+  await tick();
   assert.equal(seeded(s).includes(x.conn), true, "recorded -> seeded");
   // the list cannot be READ: a sign-in is not seeded in that run either
   const get0 = env.STATE.get;
@@ -252,4 +257,84 @@ test("round 3 item 3: the FIRST provenance write of a new sign-in is refused -> 
   env.STATE.get = get0;
   assert.equal(seeded(s).includes(x.conn), false);
   assert.equal(seeded(s).includes(plain), true);
+});
+
+// ---------- third review (gaOA01 2026-12-17) item 3 ----------
+const pendingOf = (env) => (env.STATE.m.has(RECON_PENDING_KEY) ? JSON.parse(env.STATE.m.get(RECON_PENDING_KEY)) : []);
+
+test("third review item 3: sign-in -> rename -> first provenance write refused -> /oauth/revoke BEFORE the retry -> the retry run does not seed it, and a shadow grant on it is ended in that run", async () => {
+  const { env, s, ctx, settle } = setup();
+  const cookie = await login(env, ctx);
+  const plain = "9".repeat(16);
+  assert.equal((await rename(env, ctx, cookie, plain, "Plain")).status, 200);
+  const other = await signIn(env, ctx, "Bystander");
+  let now = Date.now() + 11 * MIN;
+  const tick = async () => { _resetMemory(); const r = await _timedReconcile(env, now); now += 5 * MIN; return r; };
+  await tick();
+  assert.deepEqual(remembered(env), [other.conn]);
+  const x = await signIn(env, ctx);
+  now = Math.max(now, Date.now() + 11 * MIN);
+  assert.equal((await rename(env, ctx, cookie, x.conn, "Work laptop")).status, 200);
+  // exactly the first provenance write for x is refused
+  const put0 = env.STATE.put;
+  let refused = 0;
+  env.STATE.put = async (k, v) => { if (k === RECON_OAUTH_KEY && refused === 0) { refused += 1; throw new Error("kv write refused"); } return put0(k, v); };
+  s.log.length = 0;
+  await tick();
+  env.STATE.put = put0;
+  assert.equal(refused, 1);
+  assert.deepEqual(remembered(env), [other.conn], "x is not recorded; the bystander is intact");
+  assert.deepEqual(pendingOf(env), [x.conn], "x is pending, persisted");
+  assert.equal(seeded(s).includes(x.conn), false, "not seeded in the failing run");
+  // the app revokes BEFORE the retry: classic keeps the renamed row and drops its OAuth index
+  assert.equal((await revoke(env, ctx, x)).status, 200);
+  await settle();
+  assert.equal(P(env).connections[x.conn].label, "Work laptop");
+  assert.equal(!!(P(env).oauth && P(env).oauth[x.conn]), false, "nothing in classic's document marks x as a sign-in any more");
+  s.live.add(x.conn); // however it came to be: a shadow grant on x
+  s.log.length = 0;
+  const r = await tick(); // the retry
+  assert.equal(seeded(s).includes(x.conn), false, "the retry does not seed it (was: seeded, provenance never recorded)");
+  assert.equal(seeded(s).includes(plain), true, "an ordinary profile is seeded");
+  assert.equal(r.deleted, 1, JSON.stringify(r));
+  assert.deepEqual(dels(s), [x.conn], "its shadow grant is ended in this run (was: 4 runs, 0 deletes)");
+  assert.equal(s.live.has(x.conn), false);
+  assert.deepEqual(remembered(env), [other.conn, x.conn].sort(), "registration succeeded on the retry");
+  assert.deepEqual(pendingOf(env), []);
+});
+
+test("third review item 3: a pending id stays excluded over several failing runs; it leaves the pending list unrecorded only when retired (row gone and not live in OAuth)", async () => {
+  const { env, s, ctx, settle } = setup();
+  const cookie = await login(env, ctx);
+  const x = await signIn(env, ctx);
+  assert.equal((await rename(env, ctx, cookie, x.conn, "Work laptop")).status, 200);
+  let now = Date.now() + 11 * MIN;
+  const tick = async () => { _resetMemory(); const r = await _timedReconcile(env, now); now += 5 * MIN; return r; };
+  const put0 = env.STATE.put;
+  env.STATE.put = async (k, v) => { if (k === RECON_OAUTH_KEY) throw new Error("kv write refused"); return put0(k, v); };
+  await tick();
+  assert.equal((await revoke(env, ctx, x)).status, 200);
+  await settle();
+  for (let i = 0; i < 3; i++) { s.log.length = 0; await tick(); assert.equal(seeded(s).includes(x.conn), false, "run " + i); assert.deepEqual(pendingOf(env), [x.conn]); }
+  // the owner removes the row: no row, no grant, not live -> retired, nothing left to record
+  const p = P(env); delete p.connections[x.conn]; env.STATE.m.set("profiles", JSON.stringify(p));
+  await tick();
+  env.STATE.put = put0;
+  assert.deepEqual(pendingOf(env), []);
+  assert.deepEqual(remembered(env), []);
+});
+
+test("third review item 3: the pending list cannot be read -> only client keys are seeded in that run", async () => {
+  const { env, s, ctx } = setup();
+  const cookie = await login(env, ctx);
+  const plain = "9".repeat(16), k1 = await keyId(MCP_KEY);
+  assert.equal((await rename(env, ctx, cookie, plain, "Plain")).status, 200);
+  assert.equal((await rename(env, ctx, cookie, k1, "Key")).status, 200);
+  const get0 = env.STATE.get;
+  env.STATE.get = async (k, t) => { if (k === RECON_PENDING_KEY) throw new Error("kv read refused"); return get0(k, t); };
+  _resetMemory();
+  await _timedReconcile(env, Date.now() + 11 * MIN);
+  env.STATE.get = get0;
+  assert.equal(seeded(s).includes(plain), false);
+  assert.equal(seeded(s).includes(k1), true);
 });

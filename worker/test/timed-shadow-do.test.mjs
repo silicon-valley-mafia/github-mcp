@@ -1785,7 +1785,7 @@ for (const [name, make] of BACKENDS) {
       clock.t += 5 * MIN;
       const r3 = await tick(env, d, clock, classicData(null));
       assert.equal(r3.gate, "noted", JSON.stringify(r3));
-      assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).seen, activeOn(storage, ID).length], [false, epochB, ISOAT(clock.t), 1]);
+      assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, "gate_snap").snap, activeOn(storage, ID).length], [false, epochB, ISOAT(clock.t), 1]);
     }
     { // (c) the STOP was missed and only its Resume arrives: gap (unsynchronized); classic is open -> the reconcile
       //     applies the missed Stop and the Resume together: the grant from before the Stop ends, none comes back
@@ -2331,7 +2331,7 @@ for (const [name, make] of BACKENDS) {
     clock.t = b + 21 * MIN;
     const r1 = await tick(doc(at(20), null));
     assert.equal(r1.gate, "noted", JSON.stringify(r1));
-    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state, syncOf(storage, STOP_MARK).seen], [false, epoch, "resumed", at(20)], "only the version moved");
+    assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state, syncOf(storage, STOP_MARK).seen, syncOf(storage, "gate_snap").snap], [false, epoch, "resumed", at(10), at(20)], "only the snapshot version moved; the hook clock is untouched");
     // @22 a grant starts on the open gate
     clock.t = b + 22 * MIN;
     const row = rowOf(storage, ID);
@@ -2358,4 +2358,70 @@ for (const [name, make] of BACKENDS) {
     assert.equal(r4.gate, "applied", JSON.stringify(r4));
     assert.equal(gateOf(storage).stop_active, true);
   });
+}
+
+// ---------- third review (gaOA01 2026-12-17) item 5a ----------
+// Two clocks: a noted agreeing document only orders gate SNAPSHOTS. A genuine Stop / Resume hook delayed past it is
+// still processed, so the grants from before the missed Stop are settled; later grants and the open gate stay.
+for (const [name, make] of BACKENDS) {
+  for (const prior of [false, true]) {
+    for (const late of ["resume", "stop"]) {
+      test(`[${name}] third review 5a (${prior ? "after an earlier Stop/Resume" : "no gate hook seen before"}; the delayed ${late}): A@12, Stop@15 lost, Resume@20 delayed, open document@21 noted@22, B@23, the ${late} arrives@24 -> A ended, B active, gate open`, async () => {
+        const storage = make(), clock = { t: T0 + 30 * MIN };
+        const d = mk(storage, clock);
+        d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: { tier: "read-only" } }]));
+        enable(d);
+        const b = clock.t, at = (min) => ISOAT(b + min * MIN);
+        const { env } = reconEnv(d);
+        const doc = (updated_at) => ({ version: 1, connections: { [ID]: { tier: "read-only" }, [ID2]: { tier: "read-only" } }, updated_at });
+        const tick = (data) => reconcileTick(env, { data, known: new Set([ID, ID2]), oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+        const grant = (id, rid) => { const row = rowOf(storage, id); return d.command({ type: "start", request_id: rid, id, generation: row.generation, base_rev: row.row_rev, stop_epoch: gateOf(storage).stop_epoch, duration_minutes: 60, patch: { tier: "read-write" } }); };
+        const stateOf = (g) => grantsOf(storage).find((x) => x.grant_id === g.receipt.grant_id).state;
+        if (prior) {
+          clock.t = b + 5 * MIN; assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: at(5) }, at(5)))).mirror, "applied");
+          clock.t = b + 10 * MIN; assert.equal(d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(5) }, at(10)))).mirror, "applied");
+        }
+        clock.t = b + 12 * MIN;
+        const A = grant(ID, "gA"); assert.equal(A.receipt.ok, true, JSON.stringify(A));
+        const epoch = gateOf(storage).stop_epoch;
+        // classic: Stop@15 (hook lost), Resume@20 (hook delayed), an unrelated save writes the open document @21
+        clock.t = b + 22 * MIN;
+        const r1 = await tick(doc(at(21)));
+        assert.equal(r1.gate, "noted", JSON.stringify(r1));
+        clock.t = b + 23 * MIN;
+        const B = grant(ID2, "gB"); assert.equal(B.receipt.ok, true, JSON.stringify(B));
+        clock.t = b + 24 * MIN;
+        if (late === "resume") {
+          // the genuine Resume, carrying its commit @20 (was: "stale", and no recovery ever)
+          const rs = d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(15) }, at(20))));
+          assert.equal(rs.mirror, "gap", JSON.stringify(rs));
+          assert.deepEqual([stateOf(A), stateOf(B)], ["active", "active"], "nothing ended by the hook itself");
+          clock.t = b + 25 * MIN;
+          const r2 = await tick(doc(at(21)));
+          assert.equal(r2.gate, "applied", JSON.stringify(r2));
+        } else {
+          // the genuine Stop of @15 arrives after the open document of @21 was noted: the gate must not close
+          const st = d.command(mirrorCmd(obs({ kind: "stop", stop_at: at(15) }, at(15))));
+          assert.equal(st.mirror, "applied", JSON.stringify(st));
+          // its Resume after it: nothing more to do
+          const rs = d.command(mirrorCmd(obs({ kind: "resume", stop_at: at(15) }, at(20))));
+          assert.equal(rs.mirror, "duplicate", JSON.stringify(rs));
+        }
+        assert.equal(stateOf(A), "ended", "A started before the missed Stop: ended");
+        assert.equal(stateOf(B), "active", "B started on classic's open gate: stays");
+        assert.deepEqual([gateOf(storage).stop_active, gateOf(storage).stop_epoch, syncOf(storage, STOP_MARK).state], [false, epoch, "resumed"], "the gate is open, its epoch unchanged");
+        assert.notEqual(d.read(ID2).detail, "unsynchronized");
+        // settled: the next run with the same document sends nothing and changes nothing
+        clock.t = b + 30 * MIN;
+        const r3 = await tick(doc(at(21)));
+        assert.equal(own(r3, "gate"), false, JSON.stringify(r3));
+        assert.deepEqual([stateOf(A), stateOf(B)], ["ended", "active"]);
+        // the snapshot clock still does its own job: an older paused document is refused
+        clock.t = b + 31 * MIN;
+        const r4 = await tick({ ...doc(at(15)), paused: { at: at(15), ids: [ID, ID2] } });
+        assert.equal(r4.gate, "stale", JSON.stringify(r4));
+        assert.deepEqual([gateOf(storage).stop_active, stateOf(B)], [false, "active"]);
+      });
+    }
+  }
 }
