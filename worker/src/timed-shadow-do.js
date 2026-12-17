@@ -422,6 +422,41 @@ export class TimedShadowCore {
           connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
+    if (a.type === "feature") { // step 3e-3: the shadow's own feature switch, by the admin route
+      // { type, request_id, enabled }. The caller names no epoch: the object reads its CURRENT gate epoch inside this
+      // transaction and hands the reducer enable_feature (bound to that epoch) or disable_feature (ends the live
+      // grants: ended, not deleted; nothing is ever recreated). An identical retry is answered from the recorded
+      // receipt BEFORE the reducer is asked (its epoch has moved since); the same id for the other direction is refused.
+      const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 });
+      if (!validClock(now)) return no("bad_clock");
+      if (Object.keys(a).sort().join(",") !== "enabled,request_id,type" || typeof a.enabled !== "boolean" || typeof a.request_id !== "string" || !/^admin:[A-Za-z0-9][A-Za-z0-9._-]{7,99}$/.test(a.request_id)) return no("bad_request");
+      const type = a.enabled ? "enable_feature" : "disable_feature";
+      let out;
+      try {
+        this.storage.transactionSync(() => {
+          const L = this.#load({ rowIds: [], grants: "all", receiptId: a.request_id });
+          if (L.fresh) { out = no("not_seeded"); return; } // an empty object stays empty: seed first
+          if (!loadState(L.raw).ok) throw new Corrupt("corrupt_state");
+          if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
+          if (L.bodies.receipts.has(a.request_id)) {
+            const rec = L.raw.receipts[a.request_id];
+            const born = isObj(rec) ? Date.parse(rec.at) : NaN;
+            if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
+            else if (!isObj(rec.receipt) || rec.receipt.action !== type) out = no("request_id_reused");
+            else out = { ok: rec.receipt.ok === true, shadow_only: true, replay: true, receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
+            return;
+          }
+          const r = applyTimed(L.raw, a.enabled ? { type, request_id: a.request_id, expected_epoch: L.raw.stop_epoch, actor_ref: "admin" } : { type, request_id: a.request_id, actor_ref: "admin" }, { now, limits: this.limits });
+          if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+          if (!loadState(r.state).ok) throw new Corrupt("feature_integrity");
+          let compacted = this.#release(r.state, now);
+          this.#persist(L.bodies, r.state, r.events);
+          compacted += this.#compact(r.state, now);
+          out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: r.events.length, compacted };
+        });
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
+      return out;
+    }
     if (a.type === "reconcile_note") { // step 3e: the reconcile leaves its last summary (counts / codes) for the status route
       const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c } });
       try {

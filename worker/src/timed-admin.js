@@ -66,7 +66,8 @@ export async function timedStatus(env, now = Date.now()) {
   const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
   const out = {
     shadow_only: true,
-    mode: { mirror: "on", enforcement: "off", reconcile_batch: count(Number(batch)) },
+    // feature = the shadow's own switch (3e-3): "on" | "off", "unknown" while the shadow cannot be read. Default off.
+    mode: { mirror: "on", enforcement: "off", feature: "unknown", reconcile_batch: count(Number(batch)) },
     shadow: { available: false, reason: "unavailable", detail: "rpc_failed" },
     sync: { state: "unknown", last_reconcile_at: null, lag_s: null, late: null },
     last_reconcile: null,
@@ -79,6 +80,7 @@ export async function timedStatus(env, now = Date.now()) {
   if (r.ok !== true) { out.shadow = { available: false, reason: code(r.reason, "unavailable"), detail: code(r.detail !== undefined ? r.detail : r.receipt && r.receipt.code) }; return J(out); }
   const gate = gateView(r.gate);
   out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), gate };
+  out.mode.feature = gate ? (gate.feature_enabled ? "on" : "off") : "off"; // an unseeded shadow has no gate yet: off
   out.last_reconcile = reconView(r.last_reconcile);
   const last = out.last_reconcile ? Date.parse(out.last_reconcile.at) : NaN;
   const lag = Number.isFinite(last) ? Math.max(0, Math.floor((now - last) / 1000)) : null;
@@ -175,6 +177,31 @@ function receiptView(rc) { // numbers, instants, booleans and codes of the objec
   if (typeof rc.reason === "string" && CODE.test(rc.reason)) o.reason = rc.reason;
   return o;
 }
+// ---------- 3e-3: the shadow's feature switch ----------
+// POST /admin/api/timed-shadow/feature  { enabled: true | false, request_id }
+// Default: off (a new shadow grants nothing until the owner switches it on here). Switching off ends the live SHADOW
+// grants in the model (ended, not deleted) and stops new ones; it touches no classic right. Idempotent by request_id;
+// answered after the object's commit; no lock held.
+export const TIMED_FEATURE_PATH = "/admin/api/timed-shadow/feature";
+export async function timedFeature(env, body) {
+  const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", error, ...(field ? { field } : {}) }, 400);
+  if (!isObj(body)) return bad("the body must be a JSON object");
+  for (const k of Object.keys(body)) if (k !== "enabled" && k !== "request_id") return bad("the body is { enabled, request_id }", CODE.test(k) ? k : undefined);
+  if (typeof body.enabled !== "boolean") return bad("enabled must be true or false", "enabled");
+  if (typeof body.request_id !== "string" || !RID.test(body.request_id)) return bad("request_id is required: 8 to 100 letters, digits, dot, underscore or dash", "request_id");
+  const head = { shadow_only: true, action: body.enabled ? "enable" : "disable", request_id: body.request_id };
+  const a = await ask(env, (stub) => stub.command({ type: "feature", request_id: "admin:" + body.request_id, enabled: body.enabled }));
+  const rc = !a.fail && isObj(a.r.receipt) ? a.r.receipt : null;
+  if (!rc) return J({ ...head, applied: false, reason: "unavailable", detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
+  const gate = { ...(typeof rc.feature_enabled === "boolean" ? { feature_enabled: rc.feature_enabled } : {}), ...(count(rc.stop_epoch) !== null ? { stop_epoch: rc.stop_epoch } : {}), ...(typeof rc.stop_active === "boolean" ? { stop_active: rc.stop_active } : {}) };
+  if (rc.ok === true && a.r.ok === true) {
+    const ended = Array.isArray(rc.ended) ? rc.ended.filter((g) => typeof g === "string" && GRANT.test(g)) : null;
+    return J({ ...head, applied: true, result: { ...gate, ...(ended ? { ended_grants: ended.length, ended } : {}), ...(count(rc.remaining) !== null ? { remaining: rc.remaining } : {}) } });
+  }
+  const why = code(rc.code);
+  return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, ...(STALE.includes(why) ? { detail: why } : {}), ...(Object.keys(gate).length ? { current: gate } : {}) });
+}
+
 export async function timedGrants(env, body) {
   const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", error, ...(field ? { field } : {}) }, 400);
   if (!isObj(body)) return bad("the body must be a JSON object");

@@ -11,7 +11,7 @@ import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/in
 import { sha256hex } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
 import { TimedShadowCore, TABLES, SEED_TABLES } from "../src/timed-shadow-do.js";
-import { TIMED_GRANTS_PATH, TIMED_PREVIEW_PATH, TIMED_STATUS_PATH } from "../src/timed-admin.js";
+import { TIMED_GRANTS_PATH, TIMED_PREVIEW_PATH, TIMED_STATUS_PATH, TIMED_FEATURE_PATH } from "../src/timed-admin.js";
 
 let DatabaseSync = null;
 try { ({ DatabaseSync } = await import("node:sqlite")); } catch { DatabaseSync = null; }
@@ -58,6 +58,15 @@ function shadow(clock) {
   const ns = new Proxy({ idFromName: (n) => "id:" + n, get: () => stub }, { get(t, k, r) { touched.push(String(k)); return Reflect.get(t, k, r); } });
   return { ns, log, touched, st, core, storage };
 }
+// 3e-3 guard: these tests need node:sqlite. In CI it MUST be there - a run where the whole sqlite suite is skipped
+// fails here instead of passing quietly. (Locally, on a Node without node:sqlite, the tests below are skipped.)
+const IN_CI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
+let sqliteTestsRun = 0;
+test("3e-3 guard: node:sqlite is available in CI, so the real-object tests of this file run (not skipped)", () => {
+  if (IN_CI) assert.ok(DatabaseSync, "node:sqlite is missing in CI (Node " + process.version + "): the real-object tests would all be skipped");
+  if (DatabaseSync) { const db = new DatabaseSync(":memory:"); db.exec("CREATE TABLE t (id TEXT PRIMARY KEY)"); assert.deepEqual(db.prepare("SELECT COUNT(*) AS n FROM t").all().map((r) => ({ ...r })), [{ n: 0 }]); }
+});
+test.after(() => { if (IN_CI) assert.ok(sqliteTestsRun >= 9, "only " + sqliteTestsRun + " real-object tests ran in CI"); });
 function setup({ mirror = "on", binding = true } = {}) {
   _resetMemory(); _resetSettings(); _resetRate();
   const STATE = kv();
@@ -88,6 +97,7 @@ const mcp = (env, ctx, method, params) => call(env, ctx, "/mcp", { method: "POST
 // logged in, connection A saved read-only in classic, seeded into the shadow by a real reconcile run, the shadow's
 // feature switch on (test set-up: no admin route switches it yet)
 async function world(opts) {
+  sqliteTestsRun += 1;
   const w = setup(opts);
   const cookie = await login(w.env, w.ctx);
   const A = await keyId(MCP_KEY);
@@ -97,8 +107,12 @@ async function world(opts) {
   if (w.env.TIMED_SHADOW_MIRROR === "on" && w.s.core) {
     const rec = await _timedReconcile(w.env, w.clock.t);
     assert.ok(rec && rec.seeded >= 1, JSON.stringify(rec));
-    assert.equal(w.s.core.command({ type: "enable_feature", request_id: "test-enable", expected_epoch: 0 }).ok, true);
+    if (opts && opts.feature === false) return finish(); // left at its default: off
+    const en = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "setup-enable-0001" }, { cookie });
+    assert.deepEqual([en.status, (await en.json()).applied], [200, true]);
   }
+  return finish();
+  function finish() {
   const guards = async () => {
     const p = await (await post(w.env, w.ctx, TIMED_PREVIEW_PATH, { id: A }, { cookie })).json();
     assert.equal(p.model.available, true, JSON.stringify(p.model));
@@ -106,6 +120,7 @@ async function world(opts) {
   };
   const grants = (body) => post(w.env, w.ctx, TIMED_GRANTS_PATH, body, { cookie });
   return { ...w, cookie, A, guards, grants };
+  }
 }
 
 // ---------- off = an unknown admin route ----------
@@ -352,4 +367,141 @@ test("3e-2 on: a grants request waiting on the shadow holds no lock - a save, a 
   release();
   const b = await (await hung).json();
   assert.equal(b.applied, true, JSON.stringify(b));
+});
+
+// ---------- 3e-3: the feature switch ----------
+for (const [name, cfg] of [["flag missing", { mirror: null }], ["off", { mirror: "off" }], ["1", { mirror: "1" }], ["ON", { mirror: "ON" }], ["on without the binding", { mirror: "on", binding: false }]]) {
+  test(`3e-3 off (${name}): the feature route answers exactly like an unknown admin route; the binding is never touched`, async () => {
+    const { env, s, ctx } = setup(cfg);
+    const body = { enabled: true, request_id: "req-00000001" };
+    const same = async (mk) => { const [x, y] = [await raw(await mk(UNKNOWN)), await raw(await mk(TIMED_FEATURE_PATH))]; assert.deepEqual(y, x); return y; };
+    assert.equal((await same((p) => post(env, ctx, p, body))).status, 404);
+    const cookie = await login(env, ctx);
+    assert.equal((await same((p) => post(env, ctx, p, body))).status, 401);
+    const q = await same((p) => post(env, ctx, p, body, { cookie }));
+    assert.deepEqual([q.status, q.body], [404, '{"error":"not found"}']);
+    assert.equal((await same((p) => get(env, ctx, p, { cookie }))).status, 404);
+    assert.equal((await same((p) => call(env, ctx, p, { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body) }))).status, 400);
+    assert.deepEqual(s.log, []); assert.deepEqual(s.touched, []);
+  });
+}
+
+test("3e-3 on: refused like every admin API (page off, no login, missing x-admin, non-JSON); bad bodies are 400 and never reach the shadow", { skip: SKIP }, async () => {
+  const { env, s, ctx } = setup();
+  const body = { enabled: true, request_id: "req-00000001" };
+  const pair = async (mk) => { const [x, y] = [await raw(await mk("/admin/api/connection")), await raw(await mk(TIMED_FEATURE_PATH))]; assert.deepEqual(y, x); return y; };
+  assert.equal((await pair((p) => post(env, ctx, p, body))).status, 404);
+  const cookie = await login(env, ctx);
+  assert.equal((await pair((p) => post(env, ctx, p, body))).status, 401);
+  assert.equal((await pair((p) => call(env, ctx, p, { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify(body) }))).status, 400);
+  assert.equal((await pair((p) => call(env, ctx, p, { method: "POST", headers: { cookie, "x-admin": "1", "content-type": "text/plain" }, body: JSON.stringify(body) }))).status, 400);
+  for (const [b, field] of [[{}, "enabled"], [{ enabled: "true", request_id: "req-00000001" }, "enabled"], [{ enabled: 1, request_id: "req-00000001" }, "enabled"], [{ enabled: true }, "request_id"], [{ enabled: true, request_id: "short" }, "request_id"],
+    [{ enabled: true, request_id: "a:b:c:d:e:f" }, "request_id"], [{ enabled: true, request_id: "req-00000001", expected_epoch: 0 }, "expected_epoch"], [{ enabled: true, request_id: "req-00000001", profile: {} }, "profile"], [[true], undefined]]) {
+    const r = await post(env, ctx, TIMED_FEATURE_PATH, b, { cookie });
+    const x = await r.json();
+    assert.deepEqual([r.status, x.shadow_only, x.applied, x.reason, x.field], [400, true, false, "bad_request", field], JSON.stringify(b));
+  }
+  assert.deepEqual(s.log, []);
+});
+
+test("3e-3 on: default off (start = feature_disabled) -> enable -> start works -> disable ends the live shadow grant (ended, not deleted) and start = feature_disabled again; replays; classic untouched", { skip: SKIP }, async () => {
+  const w = await world({ feature: false });
+  const feature = (body) => post(w.env, w.ctx, TIMED_FEATURE_PATH, body, { cookie: w.cookie });
+  const status = async () => (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie: w.cookie })).json();
+  const profiles0 = w.STATE.m.get("profiles"), puts0 = w.STATE.ops.filter((o) => o === "put:profiles").length;
+  // default: off - shown by status, and a start is refused by the model
+  const s0 = await status();
+  assert.deepEqual([s0.mode.feature, s0.shadow.gate.feature_enabled, s0.shadow.gate.stop_epoch], ["off", false, 0]);
+  const g0 = await w.guards();
+  const startBody = (rid, g) => ({ action: "start", request_id: rid, id: g.id, generation: g.generation, base_rev: g.base_rev, stop_epoch: g.stop_epoch, patch: { tier: "read-write" } });
+  const d0 = await (await w.grants(startBody("req-start-off-01", g0))).json();
+  assert.deepEqual([d0.applied, d0.reason], [false, "feature_disabled"]);
+  // disabling what is already off: refused by the model, nothing changes
+  const off0 = await (await feature({ enabled: false, request_id: "req-off-000001" })).json();
+  assert.deepEqual([off0.shadow_only, off0.applied, off0.reason], [true, false, "already_disabled"]);
+  // enable: acknowledged after the commit
+  const r1 = await feature({ enabled: true, request_id: "req-on-0000001" });
+  assert.equal(r1.status, 200);
+  const t1 = await r1.text(), b1 = JSON.parse(t1);
+  assert.deepEqual(b1, { shadow_only: true, action: "enable", request_id: "req-on-0000001", applied: true, result: { feature_enabled: true, stop_epoch: 1, stop_active: false } });
+  assert.equal(w.s.core.command({ type: "status" }).gate.feature_enabled, true, "committed before the answer");
+  const s1 = await status();
+  assert.deepEqual([s1.mode.feature, s1.shadow.gate.feature_enabled, s1.shadow.gate.stop_epoch], ["on", true, 1]);
+  // identical retry: the recorded answer, nothing written (the epoch has moved since - no false "stale")
+  const snap = w.s.storage.dump();
+  assert.equal(await (await feature({ enabled: true, request_id: "req-on-0000001" })).text(), t1);
+  assert.equal(w.s.storage.dump(), snap);
+  // the same request id for the OTHER direction: refused, nothing changes
+  const x = await (await feature({ enabled: false, request_id: "req-on-0000001" })).json();
+  assert.deepEqual([x.applied, x.reason], [false, "request_id_reused"]);
+  assert.equal(w.s.storage.dump(), snap);
+  // enabling again with a new id: already on
+  const again = await (await feature({ enabled: true, request_id: "req-on-0000002" })).json();
+  assert.deepEqual([again.shadow_only, again.applied, again.reason], [true, false, "already_enabled"]);
+  assert.equal(w.s.storage.dump() === snap, false, "(the refusal is recorded under its own request id)");
+  assert.equal((await status()).shadow.gate.stop_epoch, 1, "the gate did not move");
+  // start works now
+  const g1 = await w.guards();
+  assert.equal(g1.stop_epoch, 1);
+  const st = await (await w.grants(startBody("req-start-on-001", g1))).json();
+  assert.equal(st.applied, true, JSON.stringify(st));
+  assert.equal((await status()).shadow.live_grants, 1);
+  // disable: the live shadow grant is ENDED (still stored, reason feature_disabled), the epoch moves
+  w.clock.t += MIN;
+  const r2 = await feature({ enabled: false, request_id: "req-off-000002" });
+  const t2 = await r2.text(), b2 = JSON.parse(t2);
+  assert.equal(r2.status, 200);
+  assert.deepEqual(b2, { shadow_only: true, action: "disable", request_id: "req-off-000002", applied: true, result: { feature_enabled: false, stop_epoch: 2, stop_active: false, ended_grants: 1, ended: [st.result.grant_id], remaining: 0 } });
+  const stored = w.s.storage.db.prepare("SELECT state, body FROM grants WHERE id = ?").all(st.result.grant_id).map((r) => ({ ...r }));
+  assert.equal(stored.length, 1, "the grant record is kept");
+  assert.deepEqual([stored[0].state, JSON.parse(stored[0].body).reason], ["ended", "feature_disabled"]);
+  const s2 = await status();
+  assert.deepEqual([s2.mode.feature, s2.shadow.live_grants, s2.shadow.gate.stop_epoch], ["off", 0, 2]);
+  assert.equal(await (await feature({ enabled: false, request_id: "req-off-000002" })).text(), t2, "disable retry replays");
+  // start is refused again; the old guards are stale / the feature is off
+  const g2 = await w.guards();
+  const d2 = await (await w.grants(startBody("req-start-off-02", g2))).json();
+  assert.deepEqual([d2.applied, d2.reason], [false, "feature_disabled"]);
+  // switching on again never brings the ended grant back
+  const r3 = await (await feature({ enabled: true, request_id: "req-on-0000003" })).json();
+  assert.deepEqual([r3.applied, r3.result.stop_epoch], [true, 3]);
+  assert.equal((await status()).shadow.live_grants, 0);
+  assert.equal((await w.guards()).grant, null);
+  // classic was never written by any of this
+  assert.equal(w.STATE.m.get("profiles"), profiles0);
+  assert.equal(w.STATE.ops.filter((o) => o === "put:profiles").length, puts0);
+});
+
+test("3e-3: switching the shadow feature off ends no classic right - the MCP answers are byte-identical to a Worker with the mirror off, before and after", { skip: SKIP }, async () => {
+  const on = await world();
+  const off = await world({ mirror: "off" });
+  const cmp = async () => {
+    for (const [method, params] of [["tools/call", { name: "get_me", arguments: {} }], ["tools/call", { name: "commit_files", arguments: { owner: "o", repo: "r", branch: "main", message: "m", files: [{ path: "a", text: "b" }] } }], ["tools/list", {}]]) {
+      assert.deepEqual(await raw(await mcp(on.env, on.ctx, method, params)), await raw(await mcp(off.env, off.ctx, method, params)), method);
+    }
+  };
+  await cmp();
+  const r = await (await post(on.env, on.ctx, TIMED_FEATURE_PATH, { enabled: false, request_id: "req-off-proof-1" }, { cookie: on.cookie })).json();
+  assert.equal(r.applied, true);
+  await cmp();
+  assert.deepEqual(JSON.parse(on.STATE.m.get("profiles")).connections[on.A], JSON.parse(off.STATE.m.get("profiles")).connections[off.A]);
+});
+
+test("3e-3 on: an unseeded shadow stays empty (not_seeded); an unavailable shadow is a 503 on this route only", { skip: SKIP }, async () => {
+  sqliteTestsRun += 1;
+  const w = setup();
+  const cookie = await login(w.env, w.ctx);
+  const r0 = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "req-empty-0001" }, { cookie });
+  const b0 = await r0.json();
+  assert.deepEqual([r0.status, b0.shadow_only, b0.applied, b0.reason], [200, true, false, "not_seeded"]);
+  assert.equal((await (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie })).json()).mode.feature, "off");
+  w.s.st.down = true;
+  const r1 = await post(w.env, w.ctx, TIMED_FEATURE_PATH, { enabled: true, request_id: "req-down-00001" }, { cookie });
+  const t1 = await r1.text();
+  assert.equal(r1.status, 503);
+  assert.deepEqual(JSON.parse(t1), { shadow_only: true, action: "enable", request_id: "req-down-00001", applied: false, reason: "unavailable", detail: "rpc_failed", error: "shadow unavailable" });
+  assert.doesNotMatch(t1, /SECRET|exploded/);
+  assert.equal((await (await get(w.env, w.ctx, TIMED_STATUS_PATH, { cookie })).json()).mode.feature, "unknown");
+  assert.equal((await get(w.env, w.ctx, "/admin/api/state", { cookie })).status, 200);
+  assert.equal((await mcp(w.env, w.ctx, "tools/call", { name: "get_me", arguments: {} })).status, 200);
 });
