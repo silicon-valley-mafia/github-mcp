@@ -2121,7 +2121,9 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   // the Worker module itself (what the Node tests and admin-browser bundle) contains no timed module at all
   const idxNames = Object.keys(await bundleInputs("src/index.js")).map(base);
   // (3d: except timed-mirror.js, the sanctioned post-commit mirror that imports nothing)
-  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js");
+  // (3e: and timed-admin.js, the shadow-only admin diagnostics: it imports no model / translation / object module -
+  //  asserted on its source below - and reaches the object only through timed-mirror.js)
+  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js");
   assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
   // only timed-mirror.js (the one 3d call site, imports nothing) names the binding; only the chain files name the model /
   // classic translation / object modules
@@ -2133,6 +2135,10 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
     if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
   }
+  // 3e: timed-admin.js is in the Worker bundle, so its imports are pinned: timed-mirror.js and classic's own modules only
+  const adminImports = [...codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")).matchAll(/^\s*import\b[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]).sort();
+  assert.deepEqual(adminImports, ["./profiles.js", "./runner-settings.js", "./timed-mirror.js"]);
+  assert.doesNotMatch(codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")), /\bimport\(/, "no dynamic import");
   // negative controls: the same check SEES an extra route to the model or to the classic translation
   const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));
   try {
