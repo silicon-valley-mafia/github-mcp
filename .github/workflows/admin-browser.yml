@@ -68,8 +68,8 @@ jobs:
   # then every visible, enabled control on every page is used once, then every page is opened at 390x844 and 1400x900 in
   # light and dark (overflow, contrast, screenshots). Findings: inventory JSON, log.txt, admin-click-all-report.md (also
   # shown as the job summary).
-  # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
-  # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
+  # Page errors, CSP violations, HTTP 5xx answers and Worker exceptions FAIL the job (CLICK_ALL_FAIL_ERRORS); console
+  # warnings / errors and the other click findings are printed and stored only (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
   # Time: one run over all pages with 900 s left 92 controls of /admin/all unused (run 50053627564). So the work is split
   # into 4 parallel jobs: {source, bundle} x {pages = every single page + viewport/theme pass, all = /admin/all only}.
   # Only the shard NAME is passed (CLICK_ALL_SHARD): the script derives both page lists from its own PAGES list, so a
@@ -89,6 +89,9 @@ jobs:
       # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
       # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
       CLICK_ALL_FAIL_SILENT: "1"
+      # Any page error (uncaught JS), CSP violation, HTTP 5xx or Worker exception during clicks, visits or views fails the
+      # job (bridge decision 2026-12-18). Right-by-design ones go to EXPECTED in the script, each with a one-line reason.
+      CLICK_ALL_FAIL_ERRORS: "1"
       CLICK_ALL_SHARD: ${{ matrix.shard }}
       OUT: /tmp/click-all/${{ matrix.target }}-${{ matrix.shard }}
     steps:
