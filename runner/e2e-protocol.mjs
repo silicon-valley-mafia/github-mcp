@@ -352,14 +352,21 @@ try {
   const m = textJson(r);
   const ap = m && m._auto_paging;
   const shas = m && Array.isArray(m.items) ? m.items.map((c) => c.sha) : [];
-  check("paging: all_pages merged 3 whole pages", !!(ap && ap.pages === 3 && shas.length === 30 && new Set(shas).size === 30 && ap.stopped_by === "max_items" && ap.next && ap.next.page === 4 && ap.next.perPage === 10),
-    `pages ${ap && ap.pages}, items ${shas.length}, stopped ${ap && ap.stopped_by}, next ${ap && JSON.stringify(ap.next)}`);
-  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, page: 3 } }, L);
+  // Normally 3 whole pages stopped by max_items (next = page 4). Long squash-merge messages can make the pager stop
+  // earlier on the reply budget (MCP_OUTPUT_MAX_CHARS); that is fine as long as it stops on a whole page and `next`
+  // is exact (the github_api check below accepts the same situation).
+  const last = ap && ap.pages;
+  const wholeOk = !!(ap && Number.isInteger(last) && last >= 1 && last <= 3 && shas.length === last * 10 && new Set(shas).size === shas.length
+    && (last === 3 ? ap.stopped_by === "max_items" : ap.stopped_by === "reply_budget")
+    && ap.next && ap.next.page === last + 1 && ap.next.perPage === 10);
+  check(`paging: all_pages merged whole pages (3, or fewer on the reply budget)`, wholeOk,
+    `pages ${last}, items ${shas.length}, stopped ${ap && ap.stopped_by}, next ${ap && JSON.stringify(ap.next)}`);
+  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], perPage: 10, page: last || 3 } }, L);
   const p3 = textJson(r);
-  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], ...(ap ? ap.next : { page: 4, perPage: 10 }) } }, L);
+  r = await post("tools/call", { name: "list_commits", arguments: { owner: repo[0], repo: repo[1], ...(ap && ap.next ? ap.next : { page: 4, perPage: 10 }) } }, L);
   const p4 = textJson(r);
-  check("paging: merged tail = page 3; next = page 4 (no gap, no overlap)", !!(Array.isArray(p3) && Array.isArray(p4) && p4.length > 0 &&
-    shas.slice(20).join() === p3.map((c) => c.sha).join() && !shas.includes(p4[0].sha)), `p3 ${p3 && p3.length}, p4 ${p4 && p4.length}`);
+  check("paging: merged tail = last page; next = the page after it (no gap, no overlap)", !!(Array.isArray(p3) && Array.isArray(p4) && p4.length > 0 &&
+    shas.slice(((last || 3) - 1) * 10).join() === p3.map((c) => c.sha).join() && !shas.includes(p4[0].sha)), `last ${last}, tail ${p3 && p3.length}, next ${p4 && p4.length}`);
 
   // fields projection (runner 0.9.3): only the chosen keys per item (+ path); unknown names refused.
   r = await post("tools/call", { name: "list_files", arguments: { owner: repo[0], repo: repo[1], path: ".github/workflows", recursive: false, fields: ["size"] } }, L);
