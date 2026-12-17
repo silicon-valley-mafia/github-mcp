@@ -85,7 +85,7 @@ export const CLASSIC_OWNED = Object.freeze(["tier", "enabled", "label", "expires
 // A value they refuse is refused here too (never silently normalized to a default).
 const OWNED_VALIDATORS = {
   tier: (v) => v === undefined || TIERS.includes(v),
-  expires_at: (v) => !v || Number.isFinite(Date.parse(v)), // exactly classic: empty, or a parseable date
+  expires_at: (v) => !v || validExpiry(v), // empty, or a parseable date STRING (classic, minus non-string values)
   oauth_idle_days: (v) => parseIdleDays(v) !== undefined,
   workflow_writes: (v) => parseWorkflowWrites(v) !== undefined,
   extra_tokens: (v) => parseExtraTokens(v) !== undefined,
@@ -98,7 +98,7 @@ const OWNED_VALIDATORS = {
 export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
 const FULL_APP_OWNED = ["max_risk", "allow", "deny", "tokens"];
 // technical input bounds for list values (payload sanity, not a scope limit)
-export const PATCH_LIST_MAX = 1000, PATCH_ENTRY_MAX = 200; // entries a raised list may ADD to the permanent one; chars per entry
+export const PATCH_LIST_MAX = 1000, PATCH_ENTRY_MAX = 200, PATCH_PAYLOAD_MAX = 100000; // entries a raised list may ADD to the permanent one; chars per entry
 const REPO_NAME_MAX = 140;
 const MIN = 60000;
 const MAX_MS = 8.64e15;
@@ -211,6 +211,8 @@ export function fingerprint(value) {
   return out;
 }
 const instant = (s) => (typeof s === "string" && s ? Date.parse(s) : NaN);
+// a stored end date: null or a parseable date string (normalizeProfile passes the value through untouched)
+const validExpiry = (v) => v === null || (typeof v === "string" && v !== "" && Number.isFinite(Date.parse(v)));
 const unexpired = (profile, now) => !profile.expires_at || instant(profile.expires_at) > now;
 
 // ---------- limits ----------
@@ -266,9 +268,26 @@ const listVal = (v, max) => {
   for (const x of v) { if (typeof x !== "string") return undefined; const t = x.trim(); if (!t || t.length > PATCH_ENTRY_MAX || CTRL_RE.test(t)) return undefined; out.push(t); }
   return out;
 };
-const lcSet = (a) => new Set(a.map((x) => x.toLowerCase()));
+// The Worker matches every glob-style list (repos, tools, write branches, API rules, workflow repos) with
+// profiles.js glob(): new RegExp(..., "is") - case-insensitive WITHOUT the "u" flag. Two entries are the same for
+// enforcement exactly when this key is equal: ECMAScript non-Unicode Canonicalize per UTF-16 code unit
+// (toUpperCase of the unit; kept when that is not a single unit or would map a non-ASCII unit to ASCII). So "k" and
+// "K" are one entry, but the Kelvin sign U+212A or "ſ" stay distinct, as in the Worker.
+export function matchKey(v) {
+  const t = String(v);
+  let out = "";
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i], u = ch.toUpperCase();
+    out += u.length !== 1 || (ch.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) ? ch : u;
+  }
+  return out;
+}
+const lcSet = (a) => new Set(a.map(matchKey));
+// token names and App patterns are already canonical from their own parsers (parseTokenAccess / parseExtraTokens
+// lower-case names; parseFullAppPolicy canonicalizes patterns): compared exactly as the Worker uses them
+const exactSet = (a) => new Set(a);
 // canonical list: de-duplicated case-insensitively (enforcement matches any-of, case-insensitive), first spelling kept
-const dedupe = (a) => { const seen = new Set(); return a.filter((x) => { const k = x.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); };
+const dedupe = (a) => { const seen = new Set(); return a.filter((x) => { const k = matchKey(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
 const covers = (big, small) => { for (const x of small) if (!big.has(x)) return false; return true; }; // big ⊇ small
 const strictSuper = (v, b) => { const V = lcSet(v), B = lcSet(b); return covers(V, B) && V.size > B.size; };
 const ALL = "*";
@@ -295,15 +314,15 @@ const reachEq = (a, b) => reachCovers(a, b) && reachCovers(b, a);
 // ("default" = all unless read-only). Names only - never a token value.
 export function tokenIdentities(p) {
   if (Array.isArray(p.token_access)) {
-    const s = lcSet(p.token_access);
+    const s = exactSet(p.token_access);
     return { main: s.has("main"), reserve: s.has("reserve"), extras: new Set([...s].filter((x) => x !== "main" && x !== "reserve")) };
   }
   const e = p.extra_tokens;
-  return { main: true, reserve: true, extras: Array.isArray(e) ? lcSet(e) : e === "all" || (e === "default" && p.tier !== "read-only") ? ALL : new Set() };
+  return { main: true, reserve: true, extras: Array.isArray(e) ? exactSet(e) : e === "all" || (e === "default" && p.tier !== "read-only") ? ALL : new Set() };
 }
 const idsCover = (a, b) => (a.main || !b.main) && (a.reserve || !b.reserve) && reachCovers(a.extras, b.extras);
 // Full App policy: an EMPTY allow-list permits every command within the risk / deny limits (full-app.js:170)
-const appAllow = (x) => (x.allow.length ? lcSet(x.allow) : ALL);
+const appAllow = (x) => (x.allow.length ? exactSet(x.allow) : ALL);
 const OPEN_LISTS = ["allow_tools", "repos", "write_branches", "api_rules"]; // [] = no restriction
 // field -> (value, base, composed-so-far) => { value } | [code, message]
 const RAISE_RULES = {
@@ -319,8 +338,10 @@ const RAISE_RULES = {
   ...Object.fromEntries(OPEN_LISTS.map((k) => [k, (v, b) => {
     // bounds count DISTINCT entries (a duplicate in the permanent list never changes the decision): raw payload up
     // to 2x (distinct permanent + additions), canonical value = de-duplicated, at most distinct permanent + 1000
+    // the decision counts DISTINCT entries only (stored duplicates never change it); PATCH_PAYLOAD_MAX is an absolute
+    // input-size guard, independent of the permanent list
     const room = lcSet(b[k]).size + PATCH_LIST_MAX;
-    const raw = listVal(v, 2 * room);
+    const raw = listVal(v, PATCH_PAYLOAD_MAX);
     const l = raw && dedupe(raw);
     if (!l || l.length > room || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: the current entries plus up to ${PATCH_LIST_MAX} more`];
     if (!b[k].length) return ["not_restricted", `${k} is not restricted; nothing to raise`];
@@ -328,7 +349,7 @@ const RAISE_RULES = {
     return strictSuper(l, b[k]) ? { value: l } : ["not_a_raise", `${k} must keep every current entry and add at least one`];
   }])),
   deny_tools: (v, b) => {
-    const raw = listVal(v, 2 * lcSet(b.deny_tools).size);
+    const raw = listVal(v, PATCH_PAYLOAD_MAX);
     const l = raw && dedupe(raw);
     if (!l) return ["bad_value", "deny_tools: a list of patterns"];
     if (!b.deny_tools.length) return ["not_restricted", "nothing is denied"];
@@ -375,7 +396,7 @@ const RAISE_RULES = {
     if (p === undefined) return ["bad_value", "full_app: off or a policy"];
     if (p === "off") return ["not_a_raise", "switching App commands off is not a raise"];
     if (!isObj(b.full_app)) return { value: p }; // this connection's App commands on (the server-wide switch stays global)
-    const o = b.full_app, pa = appAllow(p), oa = appAllow(o), pd = lcSet(p.deny), od = lcSet(o.deny);
+    const o = b.full_app, pa = appAllow(p), oa = appAllow(o), pd = exactSet(p.deny), od = exactSet(o.deny);
     const keeps = p.max_risk >= o.max_risk && reachCovers(pa, oa) && covers(od, pd) && (p.tokens === true || o.tokens !== true);
     const more = p.max_risk > o.max_risk || !reachEq(pa, oa) || pd.size < od.size || (p.tokens === true && o.tokens !== true);
     return keeps && more ? { value: p } : ["not_a_raise", "the App policy must permit strictly more (risk >=, every allowed command still allowed, deny only dropped)"];
@@ -418,13 +439,13 @@ export function validatePatch(patch, base, { now, admit: atAdmission = false, ma
     for (const r of a) {
       if (typeof r !== "string" || r.length > REPO_NAME_MAX || !REPO_RE.test(r) || r.includes("..") || r.split("/").some((p) => p === "." || p === ".."))
         return no("bad_repo", "explicit owner/repo names only (no wildcards)", "add_repos");
-      const lc = r.toLowerCase();
-      if (seen.has(lc)) return no("duplicate_repo", "a repository is listed twice", "add_repos");
-      if (b.repos.some((p) => glob(p.toLowerCase(), lc))) return no("already_allowed", "a repository is already allowed", "add_repos");
-      seen.add(lc); add.push(r);
+      const key = matchKey(r);
+      if (seen.has(key)) return no("duplicate_repo", "a repository is listed twice", "add_repos");
+      if (b.repos.some((p) => glob(p, r))) return no("already_allowed", "a repository is already allowed", "add_repos"); // the Worker's own matcher
+      seen.add(key); add.push(r);
     }
     // canonical: the temporary repos list, validated by the SAME rule a stored canonical patch meets at admission
-    const r = RAISE_RULES.repos([...b.repos, ...add], b);
+    const r = RAISE_RULES.repos([...dedupe(b.repos), ...add], b);
     if (Array.isArray(r)) return no(r[0], r[1], "add_repos");
     out.repos = r.value;
   }
@@ -433,7 +454,7 @@ export function validatePatch(patch, base, { now, admit: atAdmission = false, ma
   // cuts a running grant). Lifting the restriction entirely (repos: []) is its own raise.
   if (Array.isArray(out.repos) && out.repos.length) {
     const had = lcSet(b.repos);
-    const added = new Set(out.repos.map((x) => x.toLowerCase()).filter((x) => !had.has(x))).size;
+    const added = new Set(out.repos.map(matchKey).filter((x) => !had.has(x))).size;
     if (added > cap) return no("bad_repos", `at most ${cap} repositories can be added (setting add_repos_max)`, own(patch, "add_repos") ? "add_repos" : "repos");
   }
   if (own(patch, "full_app_max_risk")) {
@@ -495,6 +516,7 @@ export function loadState(raw) {
     const tierFromDefault = !(row.stored && TIERS.includes(row.raw_base.tier));
     const { tier: ct, ...cachedRest } = row.profile, { tier: dt, ...derivedRest } = derived;
     if (stable(cachedRest) !== stable(derivedRest) || (!tierFromDefault && ct !== dt)) return bad("row projection " + id);
+    if (!validExpiry(derived.expires_at)) return bad("row expires_at " + id);
     derivedProfiles[id] = derived;
   }
   const active = [];
@@ -520,7 +542,7 @@ export function loadState(raw) {
     { // deep: every nested value must be exactly what normalization produces (unknown nested members, wrong types,
       // non-canonical forms are refused, never carried across a reload)
       const nb = g.before.normalized_base;
-      if (!TIERS.includes(nb.tier) || stable(permissionView(normalizeProfile(nb, nb.tier))) !== stable(nb)) return bad("grant before " + gid);
+      if (!TIERS.includes(nb.tier) || !validExpiry(nb.expires_at) || stable(permissionView(normalizeProfile(nb, nb.tier))) !== stable(nb)) return bad("grant before " + gid);
     }
     if (!FP_RE.test(g.terms_hash)) return bad("grant terms " + gid);
     // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
@@ -667,7 +689,7 @@ export function termsHash(g) {
 export function permissionKey(p) {
   const rest = { ...p };
   for (const k of PRESENTATION_ONLY) delete rest[k];
-  for (const k of SET_LIKE) if (Array.isArray(rest[k])) rest[k] = [...new Set(rest[k].map((x) => String(x).toLowerCase()))].sort();
+  for (const k of SET_LIKE) if (Array.isArray(rest[k])) rest[k] = [...new Set(rest[k].map(matchKey))].sort(); // the Worker's equivalence
   return stable(rest);
 }
 const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => (SET_LIKE.includes(k) ? permissionKey({ [k]: a[k] }) !== permissionKey({ [k]: b[k] }) : stable(a[k]) !== stable(b[k])));

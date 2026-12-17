@@ -4,9 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { normalizeProfile } from "../src/profiles.js";
+import { normalizeProfile, glob } from "../src/profiles.js";
 import {
-  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
+  DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, matchKey, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
   emptyState, rowFrom, activeGrantOf, applyTimed, fingerprint, loadState, permissionKey, SET_LIKE,
 } from "../src/timed-access.js";
 
@@ -1861,6 +1861,74 @@ test("2b-5 NEW: removing a duplicate permanent repo entry keeps the grant valid 
   // de-duplication is case-insensitive (enforcement matches case-insensitively); the first spelling is kept
   const ci = run(s1, [[start({ patch: { repos: ["team/docs", "TEAM/DOCS", "Team/New", "team/new"] } }), T0]]);
   assert.deepEqual(ci.state.grants[ci.receipts[0].grant_id].patch.repos, ["team/docs", "Team/New"]);
+});
+
+// ---------- piece 2b-6 (gaOA01 re-review 64445c34) ----------
+test("2b-6 blocker 5: expires_at must be null or a date STRING in every state path (before-image, row, edit)", () => {
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: isoAt(T0 + 30 * MIN) }) });
+  const st = run(s0, [[start({ patch: { expires_at: null } }), T0]]).state; // a grant that clears expiry
+  const gid = Object.keys(st.grants)[0];
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true, "control");
+  for (const v of [{ at: isoAt(T0 + DAY) }, [isoAt(T0 + DAY)], 5, true, "", "not-a-date"]) {
+    const bad = JSON.parse(JSON.stringify(st)); bad.grants[gid].before.normalized_base.expires_at = v;
+    assert.equal(loadState(bad).ok, false, "before-image " + JSON.stringify(v));
+    assert.equal(admit(bad, ID, T0 + MIN).available, false);
+    const row = JSON.parse(JSON.stringify(st)); row.rows[ID].raw_base = { ...row.rows[ID].raw_base, expires_at: v }; row.rows[ID].profile.expires_at = v;
+    if (v !== "") assert.equal(loadState(row).ok, false, "row " + JSON.stringify(v)); // "" normalizes to null
+  }
+  // a permanent edit / trusted replace with a non-string date is refused like any malformed date
+  for (const v of [{ toString: () => "2027-01-01" }, ["2027-01-01"]]) {
+    assert.equal(run(st, [[partial({ expires_at: v }, "pe"), T0 + MIN]]).receipts[0].code, "invalid_field", JSON.stringify(v));
+  }
+});
+
+test("2b-6 NEW a: 2002 copies of one permanent repo + 1 addition: both Start routes give the same (distinct-count) answer", () => {
+  const copies = Array.from({ length: 2002 }, () => "team/docs");
+  for (const n of [1, 1000]) {
+    const add = Array.from({ length: n }, (_, i) => "team/new" + i);
+    const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", repos: copies }) });
+    const L = { add_repos_max: 1000 };
+    const a = run(s0, [[start({ patch: { add_repos: add } }), T0]], L).receipts[0];
+    const b = run(s0, [[start({ patch: { repos: [...copies, ...add] } }), T0]], L).receipts[0];
+    assert.equal(a.ok, true, `add_repos ${n}: ${JSON.stringify(a)}`);
+    assert.equal(b.ok, true, `repos ${n}: ${JSON.stringify(b)}`);
+  }
+  const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", repos: copies }) });
+  const add = Array.from({ length: 1001 }, (_, i) => "team/new" + i);
+  assert.equal(run(s0, [[start({ patch: { add_repos: add } }), T0]], { add_repos_max: 1000 }).receipts[0].code, "bad_repos");
+  assert.equal(run(s0, [[start({ patch: { repos: [...copies, ...add] } }), T0]], { add_repos_max: 1000 }).receipts[0].ok, false);
+  const g = run(s0, [[start({ patch: { add_repos: ["team/x"] } }), T0]]);
+  assert.deepEqual(g.state.grants[g.receipts[0].grant_id].patch.repos, ["team/docs", "team/x"]);
+  assert.equal(admit(g.state, ID, T0 + MIN).elevated, true);
+});
+
+test("2b-6 NEW b: de-duplication uses EXACTLY the Worker's matcher (Unicode look-alikes stay distinct; ASCII case folds)", () => {
+  const KELVIN = "\u212A", LONG_S = "\u017F", DOTLESS = "\u0131";
+  // the Worker's own glob is the oracle: matchKey equality <=> mutual glob match for literal entries
+  for (const [a, b] of [["release-K", "release-" + KELVIN], ["s", LONG_S], ["i", DOTLESS], ["release-k", "release-K"], ["Team/Docs", "team/docs"], ["\u00e9", "\u00c9"], ["a", "b"]]) {
+    assert.equal(matchKey(a) === matchKey(b), glob(a, b) && glob(b, a), `${a} vs ${b}`);
+  }
+  // reviewer repro: release-K + release-(Kelvin), add main -> all 3 kept
+  const s0 = world({ [ID]: normalizeProfile({ tier: "read-only", write_branches: ["release-K", "release-" + KELVIN] }) });
+  const g = run(s0, [[start({ patch: { write_branches: ["release-K", "release-" + KELVIN, "main"] } }), T0]]);
+  assert.equal(g.receipts[0].ok, true, JSON.stringify(g.receipts[0]));
+  assert.deepEqual(g.state.grants[g.receipts[0].grant_id].patch.write_branches, ["release-K", "release-" + KELVIN, "main"]);
+  assert.deepEqual(admit(g.state, ID, T0 + MIN).profile.write_branches, ["release-K", "release-" + KELVIN, "main"]);
+  // dropping the look-alike is NOT a raise (it removes access the Worker grants)
+  assert.equal(run(s0, [[start({ patch: { write_branches: ["release-K", "main"] } }), T0]]).receipts[0].code, "not_a_raise");
+  // ASCII case variants ARE one entry for the Worker (glob is case-insensitive), so they fold
+  const s1 = world({ [ID]: normalizeProfile({ tier: "read-only", write_branches: ["dev"] }) });
+  const c = run(s1, [[start({ patch: { write_branches: ["dev", "DEV", "main"] } }), T0]]);
+  assert.deepEqual(c.state.grants[c.receipts[0].grant_id].patch.write_branches, ["dev", "main"]);
+  // permanent edit: swapping a look-alike IS a permission edit (ends the grant); an ASCII case change is not
+  const pe = run(g.state, [[partial({ write_branches: ["release-K", "release-k"] }, "pe1"), T0 + MIN]]);
+  assert.equal(pe.receipts[0].permission, true);
+  const repos = world({ [ID]: normalizeProfile({ tier: "read-only", repos: ["team/docs"] }) });
+  const rg = run(repos, [[start(), T0]]);
+  assert.equal(run(rg.state, [[partial({ repos: ["Team/Docs"] }, "pe2"), T0 + MIN]]).receipts[0].permission, false);
+  assert.equal(run(rg.state, [[partial({ repos: ["team/doc" + LONG_S] }, "pe3"), T0 + MIN]]).receipts[0].permission, true);
+  // add_repos: a look-alike of an allowed repo is a NEW repo for the Worker (not "already_allowed")
+  assert.equal(run(repos, [[start({ patch: { add_repos: ["team/doc" + LONG_S] } }), T0]]).receipts[0].code, "bad_repo", "non-ASCII is not a valid repo name anyway");
 });
 
 // ---------- purity ----------
