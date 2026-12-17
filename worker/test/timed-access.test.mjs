@@ -4,6 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import nodePath from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { normalizeProfile, glob } from "../src/profiles.js";
 import {
   DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, matchKey, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
@@ -2041,7 +2044,51 @@ test("purity: never mutates input; same input -> same output; deep-independent o
   assert.deepEqual([...src.matchAll(/^import .* from "(.*)";$/gm)].map((m) => m[1]), ["./profiles.js", "./full-app.js"]); // both pure parsers
 });
 
-test("not wired: no existing worker file imports timed-access.js (no live behaviour change)", () => {
-  const dir = new URL("../src/", import.meta.url);
-  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && f !== "timed-access.js") assert.doesNotMatch(fs.readFileSync(new URL(f, dir), "utf8"), /timed-access/, f);
+// ---------- not wired: what wrangler actually ships (step 3b-1 fix 4, coordinator decision) ----------
+// The Worker is bundled with esbuild exactly as wrangler does (bundle, esm, platform neutral, cloudflare:* and node:*
+// external) with a metafile; metafile.inputs is the authoritative list of every module the deployed Worker contains.
+// esbuild comes from worker/package.json (devDependency, pinned to wrangler 4.169.1's esbuild 0.28.2) when installed,
+// else from `npx --yes esbuild@0.28.2`. If neither works the test FAILS (no skip).
+import { spawnSync } from "node:child_process";
+const ESBUILD_VERSION = "0.28.2"; // = wrangler@4.169.1 dependencies.esbuild (deploy.yml pins wrangler 4.169.1)
+const WORKER_DIR = fileURLToPath(new URL("../", import.meta.url));
+async function bundleInputs(entry) {
+  const opts = { entryPoints: [entry], bundle: true, format: "esm", platform: "neutral", metafile: true, write: false, external: ["cloudflare:*", "node:*"], logLevel: "silent", absWorkingDir: WORKER_DIR };
+  let esbuild = null;
+  try { esbuild = await import("esbuild"); } catch { esbuild = null; }
+  if (esbuild && esbuild.build) {
+    assert.equal(esbuild.version, ESBUILD_VERSION, "installed esbuild matches wrangler's");
+    const r = await esbuild.build(opts);
+    return Object.keys(r.metafile.inputs);
+  }
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "esb-"));
+  const meta = nodePath.join(dir, "meta.json"), out = nodePath.join(dir, "out.mjs");
+  const args = ["--yes", `esbuild@${ESBUILD_VERSION}`, entry, "--bundle", "--format=esm", "--platform=neutral", "--external:cloudflare:*", "--external:node:*", `--metafile=${meta}`, `--outfile=${out}`, "--log-level=error"];
+  const win = process.platform === "win32";
+  const r = spawnSync(win ? "npx.cmd" : "npx", win ? args.map((a) => `"${a}"`) : args, { cwd: WORKER_DIR, encoding: "utf8", shell: win, timeout: 170000 });
+  assert.equal(r.status, 0, "esbuild must run (devDependency or npx): " + String(r.error || r.stderr || "").slice(0, 400));
+  const inputs = Object.keys(JSON.parse(fs.readFileSync(meta, "utf8")).inputs);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return inputs;
+}
+const SHADOW_ONLY = ["timed-access.js", "timed-shadow-do.js", "timed-classic.js"]; // none of them is needed by the Worker yet
+
+test("not wired: the bundle wrangler ships (esbuild metafile of src/index.js) contains no timed-* module", { timeout: 180000 }, async () => {
+  const inputs = await bundleInputs("src/index.js");
+  const names = inputs.map((p) => nodePath.basename(p));
+  assert.ok(names.includes("index.js") && names.includes("profiles.js") && inputs.length > 10, "the bundle is the real Worker: " + inputs.length + " inputs");
+  for (const f of SHADOW_ONLY) assert.equal(names.includes(f), false, f + " is in the deployed bundle");
+  assert.equal(names.some((n) => /^timed-/.test(n)), false);
+  // negative control: the same check SEES a timed module when something imports it
+  const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));
+  try {
+    fs.writeFileSync(nodePath.join(dir, "entry.js"), 'export * from "../../src/index.js";\nconst m = await import(/* c */ "../../src/timed-shadow-do.js");\nexport { m };\n');
+    const ctl = (await bundleInputs(nodePath.relative(WORKER_DIR, nodePath.join(dir, "entry.js")).split(nodePath.sep).join("/"))).map((p) => nodePath.basename(p));
+    assert.ok(ctl.includes("timed-shadow-do.js") && ctl.includes("timed-access.js"), "control bundle must contain the timed modules: " + ctl.join(","));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  // belt and braces: no non-timed source anywhere under src/ names a timed module
+  const srcDir = nodePath.join(WORKER_DIR, "src");
+  for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
+    if (!/^timed-/.test(nodePath.basename(f))) assert.doesNotMatch(fs.readFileSync(nodePath.join(srcDir, f), "utf8"), /timed-(access|classic|shadow)/, f);
+  }
 });
