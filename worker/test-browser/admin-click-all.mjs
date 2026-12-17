@@ -1,6 +1,7 @@
 // "Click every button" check for the admin pages.
 // Piece 1b: login + CONTROL INVENTORY of every admin page. Piece 2a/2b: CLICK + RECORD on every admin page
-// (/admin, /admin/commands, /admin/usage, then /admin/all - the biggest, it shows every section - last).
+// (/admin, /admin/connections, /admin/tokens, /admin/apps, /admin/commands, /admin/server, /admin/maintenance,
+// /admin/usage, then /admin/all - the biggest, it shows every section - last).
 //   PW_DIR=<folder with node_modules/playwright> OUT_DIR=<folder> node worker/test-browser/admin-click-all.mjs
 // Starts the in-memory admin server (click-all-server.mjs: stubbed GitHub + runner, made-up CANARY secrets), opens
 // Chromium, logs in the way admin-page.mjs does, visits every admin page and lists every control on it:
@@ -17,9 +18,10 @@
 // "undefined" / "NaN" / "[object Object]" in new visible text, navigation away, canaries on the page, server crashes.
 // If a click changed what the server stores, the in-memory server is started fresh before the next click. Controls that end
 // the session (log out, admin off) come last. Everything lands in the JSON: clicks[] and findings[] (severity, control key,
-// repro). CLICK_ALL_BUDGET_S (default 300) caps the clicking time of ONE run over ALL pages (CI runs the script twice in a
-// 15-minute job: 2 x (300 s + up to 45 s overrun) + setup fits). When time runs short, controls not yet used on an earlier page go first and
-// the rest is listed as "not reached". After Cancel on a dialog nothing may be sent and nothing stored may change.
+// repro). CLICK_ALL_BUDGET_S (default 900) caps the clicking time of ONE run over ALL pages (CI runs the script twice in a
+// 40-minute job). When time runs short, controls not yet used on an earlier page go first and the rest is listed as
+// "not reached". After Cancel on a dialog nothing may be sent and nothing stored may change. For a 4xx answer the run
+// keeps what the server said and checks that this text is visible on the page. CLICK_ALL_PAGES=/admin,/admin/all picks pages.
 // CLICK_ALL_NO_CLICK=1 skips the clicking.
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
@@ -30,7 +32,7 @@ import { startAdmin, CANARY } from "./click-all-server.mjs";
 
 const OUT_DIR = process.env.OUT_DIR || process.env.SHOT_DIR || tmpdir();
 const OUT_FILE = join(OUT_DIR, "admin-click-all-inventory.json");
-const PAGES = ["/admin", "/admin/all", "/admin/commands", "/admin/usage"];
+const PAGES = ["/admin", "/admin/connections", "/admin/tokens", "/admin/apps", "/admin/commands", "/admin/server", "/admin/maintenance", "/admin/usage", "/admin/all"];
 const SELECTOR = "button, a, input, select, textarea, summary, dialog, [role=switch], [role=button], [role=tab], [role=checkbox], [role=menuitem], [role=link], [contenteditable=''], [contenteditable=true]";
 
 console.log("worker module: " + (process.env.WORKER_MODULE || "source"));
@@ -70,7 +72,8 @@ page.on("requestfinished", (r) => inflight.delete(r));
 page.on("requestfailed", (r) => { inflight.delete(r); const f = r.failure(); if (!f || !/ERR_ABORTED/.test(f.errorText)) problem("requestfailed", `${r.method()} ${r.url()} ${f ? f.errorText : ""}`); });
 page.on("response", (r) => {
   const s = r.status();
-  if (cur) { if (s >= 400) { let u = r.url(); try { const x = new URL(u); u = x.pathname + x.search; } catch {} cur.http.push({ status: s, method: r.request().method(), url: u.slice(0, 200) }); } }
+  if (cur) { if (s >= 400) { let u = r.url(); try { const x = new URL(u); u = x.pathname + x.search; } catch {} const h = { status: s, method: r.request().method(), url: u.slice(0, 200), said: "", said_visible: false }; cur.http.push(h);
+      r.text().then((t) => { let m = t; try { const j = JSON.parse(t); m = j.error || j.message || t; } catch {} h.said = String(typeof m === "string" ? m : JSON.stringify(m)).replace(/\s+/g, " ").trim().slice(0, 300); }).catch(() => {}); } }
   else if (s >= 500) problem("http5xx", `${s} ${r.request().method()} ${r.url()}`);
 });
 const offsite = []; // the browser must only ever talk to our local server
@@ -97,9 +100,12 @@ const collect = (selector) => {
     return r.width > 0 && r.height > 0;
   };
   const heading = (el) => { // the nearest heading / legend / summary before the control, walking up through its ancestors
-    for (let a = el.parentElement; a; a = a.parentElement)
-      for (const h of a.querySelectorAll(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > legend, :scope > summary, :scope > header h1, :scope > header h2, :scope > header h3"))
-        if (h !== el && !h.contains(el) && (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return clean(h.textContent, 100);
+    for (let a = el.parentElement; a; a = a.parentElement) {
+      let last = null; // the LAST heading before the control = the nearest one (2c: the first one named a whole card after its first block)
+      for (const h of a.querySelectorAll(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > legend, :scope > summary, :scope > header h1, :scope > header h2, :scope > header h3"))
+        if (h !== el && !h.contains(el) && (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) last = h;
+      if (last) return clean(last.textContent, 100);
+    }
     return "";
   };
   const label = (el) => {
@@ -167,8 +173,9 @@ const redact = (s) => { let t = String(s ?? ""); for (const v of Object.values(C
 const canariesIn = (s) => Object.entries(CANARY).filter(([, v]) => String(s).includes(v)).map(([k]) => k);
 const BAD_TEXT = /\bundefined\b|\bNaN\b|\[object Object\]/;
 const ENDS_SESSION = /log\s*out|sign\s*out|turn\b.*\boff\b|switch\b.*\boff\b|disable (the )?admin|admin (page )?off/i;
-const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || 300); // one run, all pages
-const CLICK_PAGES = ["/admin", "/admin/commands", "/admin/usage", "/admin/all"];
+const BUDGET_MS = 1000 * Number(process.env.CLICK_ALL_BUDGET_S || 900); // one run, all pages
+const CLICK_PAGES = (process.env.CLICK_ALL_PAGES || "").split(",").map((x) => x.trim()).filter(Boolean).length
+  ? process.env.CLICK_ALL_PAGES.split(",").map((x) => x.trim()).filter(Boolean) : PAGES; // /admin/all last: it repeats every section
 let deadline = 0;
 const usedKeys = new Set(); // control keys already used on an earlier page
 const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
@@ -205,6 +212,8 @@ const openLogged = async (path, retry = true) => {
 };
 const valueFor = (c) => {
   const hint = `${c.id} ${c.name} ${c.placeholder} ${c.label} ${c.aria_label}`.toLowerCase();
+  if (c.type !== "password" && /rule/.test(`${c.id} ${c.name}`.toLowerCase())) return "me/site = main";
+  if (c.type !== "password" && /group/.test(`${c.id} ${c.name}`.toLowerCase())) return "team = main, reserve";
   if (c.type === "password" || /token|\bpat\b|secret|passcode|password/.test(hint)) return CANARY.typed_secret;
   if (c.type === "number") return c.min || c.max || "5";
   if (c.type === "email") return "click-all@example.com";
@@ -221,8 +230,9 @@ const valueFor = (c) => {
   if (/days|hours|minutes|seconds|limit|count|\bmax|\bmin\b|number|size|per /.test(hint)) return "5";
   if (/owner|user|login/.test(hint)) return "me";
   if (/url|link/.test(hint)) return "https://example.com/click-all";
-  return "click-all test";
+  return "clickall"; // 2c: fits the name rules of the page (a-z 0-9 _ -); "click-all test" was refused everywhere
 };
+const OPTIONAL_BOX = /^(default|off|none|optional)\b/i; // a box that says so is left empty before a Save
 const NO_FILL = new Set(["checkbox", "radio", "file", "hidden", "button", "submit", "reset", "image", "range", "color"]);
 // Use one control. record=false: a replayed earlier click (only its outcome matters).
 const act = async (key) => {
@@ -249,13 +259,16 @@ const act = async (key) => {
     if (c.tag === "button" || c.role === "button") { // one valid-looking value in every empty box next to the button, so a Save has something to save
       const idx = await page.evaluate(({ selector, index }) => {
         const all = [...document.querySelectorAll(selector)], el = all[index];
-        const box = el && el.closest("form, fieldset, dialog, details, tr, section, .card");
+        // 2c: only the boxes that belong to the button - its form / fieldset / row, else the nearest of 3 ancestors that
+        // holds boxes, and only if it holds at most 8 (a whole card of unrelated settings was filled before).
+        let box = el && el.closest("form, fieldset, dialog, tr");
+        for (let a = el && el.parentElement, n = 0; !box && a && n < 3; a = a.parentElement, n++) { const k = a.querySelectorAll("input, textarea").length; if (k) { box = k <= 8 ? a : null; break; } }
         if (!box) return [];
         return [...box.querySelectorAll("input, textarea")].map((f) => all.indexOf(f)).filter((i) => i >= 0).slice(0, 40);
       }, { selector: SELECTOR, index: c.index });
       for (const i of idx) {
         const f = list[i];
-        if (!f || !usable(f) || f.read_only || !f.empty || NO_FILL.has(f.type) || out.filled.length >= 12) continue;
+        if (!f || !usable(f) || f.read_only || !f.empty || NO_FILL.has(f.type) || OPTIONAL_BOX.test(f.placeholder) || out.filled.length >= 12) continue;
         try { await page.locator(SELECTOR).nth(i).fill(valueFor(f), { timeout: 2000 }); out.filled.push(f.key); } catch {}
       }
     }
@@ -302,6 +315,9 @@ async function useOnce(path, item, mode, known, queue) {
   rec.message_shown = fresh.length > 0;
   rec.new_text = fresh.slice(0, 6).map((l) => redact(l).slice(0, 160));
   rec.bad_text = fresh.filter((l) => BAD_TEXT.test(l)).slice(0, 5).map((l) => redact(l).slice(0, 160));
+  await sleep(50); // let the 4xx bodies arrive
+  const flat = after.replace(/\s+/g, " ");
+  for (const h of rec.http) h.said_visible = h.said.length >= 4 && flat.includes(h.said.slice(0, 40));
   rec.canary_visible = canariesIn(after).filter((k) => !canariesIn(before).includes(k));
   const rel = (u) => { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } };
   if (rel(page.url()) !== rel(url0)) rec.navigated = redact(rel(page.url())).slice(0, 200);
@@ -357,7 +373,9 @@ function buildFindings() {
       else add("medium", e.kind, rec, e.text);
     }
     for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
-      else add(h.status >= 500 ? "high" : rec.message_shown ? "low" : "medium", h.status >= 500 ? "server error (5xx)" : rec.message_shown ? "4xx answer, page showed a message" : "4xx answer, page showed NO message", rec, `${h.status} ${h.method} ${h.url}; ${said}`);
+      else add(h.status >= 500 ? "high" : h.said_visible || rec.message_shown ? "low" : "medium",
+        h.status >= 500 ? "server error (5xx)" : h.said_visible ? "4xx answer, page shows what the server said" : rec.message_shown ? "4xx answer, page showed other new text" : "4xx answer, page showed NO message",
+        rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}`);
     if (rec.pass === "dismiss" && rec.dialogs.length && (rec.sent.length || rec.state_changed)) add("high", "Cancel on the dialog still sent a request or changed what is stored", rec, `${rec.sent.join(", ") || "no request seen"}; stored state changed: ${rec.state_changed}`);
     if (rec.crashes) add("high", "the Worker threw", rec, `${rec.crashes} exception(s) in worker.fetch`);
     if (inRaw.length) add("high", "secret (canary) in the console, a dialog or a request URL", rec, inRaw.join(", "));
@@ -427,7 +445,7 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "2b", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "2c", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
   click_totals: clickTotals, findings, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);

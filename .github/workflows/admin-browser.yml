@@ -64,12 +64,14 @@ jobs:
           path: /tmp/shots
           retention-days: 3
           if-no-files-found: ignore
-  # "Click every button" check (worker/test-browser/admin-click-all.mjs). Piece 1b: login + control inventory, no clicking yet.
-  # Non-strict: console / page / CSP problems are printed and stored in the inventory, they do not fail the job
+  # "Click every button" check (worker/test-browser/admin-click-all.mjs): login, control inventory of every admin page,
+  # then every visible, enabled control on every page is used once (findings in the inventory JSON + log.txt).
+  # Non-strict: console / page / CSP problems and click findings are printed and stored, they do not fail the job
   # (CLICK_ALL_STRICT is not set). Same setup steps as the browser job above.
+  # Time: the script runs twice (source + bundle), each with up to 900 s of clicking (CLICK_ALL_BUDGET_S) -> 40 minutes.
   click-all:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
