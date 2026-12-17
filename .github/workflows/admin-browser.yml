@@ -74,6 +74,10 @@ jobs:
   click-all:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
+      # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
+      CLICK_ALL_FAIL_SILENT: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

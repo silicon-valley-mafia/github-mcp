@@ -27,6 +27,8 @@
 // prefers-color-scheme light and dark: horizontal overflow, elements wider than the viewport, visible text with a contrast
 // below 4.5:1 (sampled: 4000 text nodes, 12 colour pairs per view; disabled controls and text on images are left out), and a
 // full-page screenshot <OUT_DIR>/shots/<page>-<mobile|desktop>-<light|dark>.jpg. views[] in the JSON. CLICK_ALL_NO_VIEWS=1 skips it.
+// Silent refusal (piece 3b): a 4xx answer whose server text is not visible on the page is a medium finding; with
+// CLICK_ALL_FAIL_SILENT=1 (set in the workflow) it fails the run (guard for the Repos card fix, #444).
 // Report: <OUT_DIR>/admin-click-all-report.md (summary, per-page table, viewport table, findings by severity with repro).
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
@@ -326,7 +328,7 @@ async function useOnce(path, item, mode, known, queue) {
   rec.bad_text = fresh.filter((l) => BAD_TEXT.test(l)).slice(0, 5).map((l) => redact(l).slice(0, 160));
   await sleep(50); // let the 4xx bodies arrive
   const flat = after.replace(/\s+/g, " ");
-  for (const h of rec.http) h.said_visible = h.said.length >= 4 && flat.includes(h.said.slice(0, 40));
+  for (const h of rec.http) h.said_visible = h.said.length >= 4 && flat.toLowerCase().includes(h.said.slice(0, 40).toLowerCase());
   rec.canary_visible = canariesIn(after).filter((k) => !canariesIn(before).includes(k));
   const rel = (u) => { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } };
   if (rel(page.url()) !== rel(url0)) rec.navigated = redact(rel(page.url())).slice(0, 200);
@@ -416,6 +418,8 @@ const measure = ({ maxWide, maxContrast, maxNodes }) => {
     while (layers.length) bg = over(layers.pop(), bg);
     return bg;
   };
+  const hex = (c) => "#" + c.slice(0, 3).map((x) => Math.round(x).toString(16).padStart(2, "0")).join("");
+  const pal = new Map(); // every colour pair of the visible text, to tell whether dark differs from light
   const low = new Map(); let nodes = 0, checked = 0, unknown = 0;
   const tw = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
   for (let n = tw.nextNode(); n && nodes < maxNodes; n = tw.nextNode()) {
@@ -429,18 +433,28 @@ const measure = ({ maxWide, maxContrast, maxNodes }) => {
     fg = over([fg[0], fg[1], fg[2], fg[3] * op], bg);
     const l1 = lum(fg), l2 = lum(bg), ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     checked++;
+    { const pk = `${hex(fg)} on ${hex(bg)}`; pal.set(pk, (pal.get(pk) || 0) + 1); }
     if (ratio >= 4.5) continue;
     const px = parseFloat(s.fontSize) || 0, bold = Number(s.fontWeight) >= 700, large = px >= 24 || (px >= 18.66 && bold);
-    const hex = (c) => "#" + c.slice(0, 3).map((x) => Math.round(x).toString(16).padStart(2, "0")).join("");
     const key = `${hex(fg)} on ${hex(bg)}${large ? " (large)" : ""}`;
     const e = low.get(key) || { colors: key, ratio: Math.round(ratio * 100) / 100, large, count: 0, where: name(el), text, font_px: Math.round(px) };
     e.count++; low.set(key, e);
   }
   const lows = [...low.values()].sort((a, b) => a.ratio - b.ratio);
   const strip = (w) => ({ what: w.what, width: w.width, right: w.right, text: w.text });
+  // content cut off sideways by overflow hidden / clip (it makes no page overflow, so it is counted on its own)
+  const clipped = [];
+  for (const el of document.body ? document.body.querySelectorAll("*") : []) {
+    if (/^(input|textarea|select|svg|canvas|img)$/i.test(el.tagName) || el.clientWidth <= 0 || el.scrollWidth <= el.clientWidth + 1 || !shown(el)) continue;
+    const cs = getComputedStyle(el);
+    if ((cs.overflowX === "hidden" || cs.overflowX === "clip") && cs.textOverflow !== "ellipsis") clipped.push({ what: name(el), by_px: el.scrollWidth - el.clientWidth, text: clean(el.textContent, 40) });
+  }
+  const bodyBg = document.body ? background(document.body) : null;
   return { viewport_width: vw, scroll_width: scrollWidth, overflow_px: Math.max(0, scrollWidth - vw), wide_count: wide.length, wide: wide.slice(0, maxWide).map(strip),
     past_right_count: past.length, past_right: past.slice(0, maxWide).map(strip), text_nodes: nodes, contrast_checked: checked, contrast_unknown: unknown,
-    contrast_low_nodes: lows.reduce((n, e) => n + e.count, 0), contrast_low_pairs: lows.length, contrast_low: lows.slice(0, maxContrast) };
+    contrast_low_nodes: lows.reduce((n, e) => n + e.count, 0), contrast_low_pairs: lows.length, contrast_low: lows.slice(0, maxContrast),
+    clipped_count: clipped.length, clipped: clipped.slice(0, maxWide), prefers_dark: !!dark, page_bg: bodyBg ? hex(bodyBg) : "?", page_fg: (() => { const c = document.body && rgba(getComputedStyle(document.body).color); return c ? hex(c) : "?"; })(),
+    palette_size: pal.size, palette: [...pal].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k]) => k) };
 };
 async function viewPass() {
   const t0 = Date.now();
@@ -466,8 +480,16 @@ async function viewPass() {
   await page.setViewportSize({ width: 1400, height: 900 }); await page.emulateMedia({ colorScheme: null });
   where = "(after the viewport pass)";
   const ok = views.filter((v) => v.opened && !v.error);
+  // 3b: does dark differ from light? (same page + viewport: page background or the colours of the text)
+  for (const d of ok.filter((v) => v.theme === "dark")) { const l = ok.find((v) => v.theme === "light" && v.page === d.page && v.viewport === d.viewport);
+    d.dark_differs = l ? d.page_bg !== l.page_bg || [...d.palette].sort().join("|") !== [...l.palette].sort().join("|") : null; }
+  const darks = ok.filter((v) => v.theme === "dark" && v.dark_differs !== null);
   console.log(`\nviewport / theme pass: ${ok.length}/${views.length} page views in ${Math.round((Date.now() - t0) / 1000)} s; ` +
-    `${ok.filter((v) => v.overflow_px > 0).length} with horizontal overflow, ${ok.filter((v) => v.wide_count > 0).length} with elements wider than the viewport, ${ok.filter((v) => v.contrast_low_nodes > 0).length} with text below 4.5:1`);
+    `${ok.filter((v) => v.overflow_px > 0).length} with horizontal overflow, ${ok.filter((v) => v.wide_count > 0).length} with elements wider than the viewport, ${ok.filter((v) => v.contrast_low_nodes > 0).length} with text below 4.5:1; ` +
+    `dark differs from light on ${darks.filter((v) => v.dark_differs).length}/${darks.length} views; text checked for contrast: ${ok.reduce((n, v) => n + (v.contrast_checked || 0), 0)} (could not tell: ${ok.reduce((n, v) => n + (v.contrast_unknown || 0), 0)})`);
+  for (const v of views) console.log(v.error ? `  ${v.page} ${v.viewport} ${v.theme}: ERROR ${v.error}` :
+    `  ${v.page} ${v.viewport} ${v.theme}: overflow=${v.overflow_px} wide=${v.wide_count} past_right=${v.past_right_count} clipped=${v.clipped_count} contrast checked=${v.contrast_checked} unknown=${v.contrast_unknown} low=${v.contrast_low_nodes} pairs=${v.contrast_low_pairs}` +
+    ` bg=${v.page_bg} fg=${v.page_fg} colours=${v.palette_size} top=${v.palette[0] || "-"}` + (v.theme === "dark" ? ` dark_differs=${v.dark_differs}` : ""));
 }
 function viewFindings() { // overflow: one per page x viewport (theme does not matter); contrast: one per theme x colour pair, with the pages it shows on
   const seen = new Set(), pairs = new Map();
@@ -481,6 +503,17 @@ function viewFindings() { // overflow: one per page x viewport (theme does not m
         repro: `log in, open ${v.page} in a ${v.viewport} window` }); }
     for (const c of v.contrast_low || []) { const pk = `${v.theme} ${c.colors}`; const e = pairs.get(pk) || { ...c, theme: v.theme, pages: new Set(), nodes: 0, shot: v.screenshot, page: v.page, viewport: v.viewport }; e.pages.add(v.page); e.nodes = Math.max(e.nodes, c.count); pairs.set(pk, e); }
   }
+  const okViews = views.filter((v) => v.opened && !v.error), darkViews = okViews.filter((v) => v.theme === "dark" && v.dark_differs !== null && v.dark_differs !== undefined);
+  const same = darkViews.filter((v) => !v.dark_differs);
+  if (darkViews.length && same.length) findings.push({ severity: "low", what: same.length === darkViews.length ? "no dark theme: every page looks the same with prefers-color-scheme: dark" : "no dark theme on some pages (same colours as light)",
+    page: same[0].page, control: "prefers-color-scheme: dark", pass: "view", click: 0,
+    detail: `${same.length}/${darkViews.length} dark views have the page background (${same[0].page_bg}) and the text colours of the light view; pages: ${[...new Set(same.map((v) => v.page))].join(", ")}`.slice(0, 400),
+    repro: `log in, open ${same[0].page} with the system set to dark` });
+  if (okViews.length && okViews.every((v) => !v.contrast_checked)) findings.push({ severity: "medium", what: "HARNESS: the contrast check measured no text at all", page: PAGES[0], control: "viewport / theme pass", pass: "view", click: 0,
+    detail: `checked 0 texts on ${okViews.length} views (could not tell: ${okViews.reduce((n, v) => n + (v.contrast_unknown || 0), 0)}); \"0 below 4.5:1\" means nothing`, repro: "" });
+  const clip = new Map(); for (const v of okViews) if (v.clipped_count) { const k = v.page + " " + v.viewport; if (!clip.has(k)) clip.set(k, v); }
+  for (const v of clip.values()) findings.push({ severity: "info", what: "content cut off sideways (overflow hidden), check the screenshot", page: v.page, control: `${v.viewport} (${v.viewport_name})`, pass: "view", click: 0,
+    detail: (`${v.clipped_count} elements: ` + v.clipped.map((c) => `${c.what} by ${c.by_px} px`).join(", ")).slice(0, 360) + `; screenshot ${v.screenshot}`, repro: `log in, open ${v.page} in a ${v.viewport} window` });
   const list = [...pairs.values()].sort((a, b) => a.ratio - b.ratio);
   for (const e of list.slice(0, 40)) findings.push({ severity: e.ratio < 3 && !e.large ? "medium" : "low", what: `text contrast ${e.ratio}:1 (below 4.5:1), ${e.theme} theme`, page: e.page, control: `${e.colors} at ${e.where}`, pass: "view", click: 0,
     detail: `"${e.text}" (${e.font_px} px${e.large ? ", large text: 3:1 would do" : ""}); up to ${e.nodes} texts per page; on ${[...e.pages].join(", ")}; screenshot ${e.shot}`.slice(0, 400), repro: `log in, open ${e.page} at ${e.viewport} with prefers-color-scheme: ${e.theme}` });
@@ -505,8 +538,9 @@ function writeReport(ctx) {
   if (ctx.failed) L.push("Failed steps:", ...ctx.results.filter((r) => r.startsWith("FAIL")).map((r) => "- " + cell(r)), "");
   L.push("### Per page", "", table(["Page", "Controls", "Visible", "Clicks", "Controls used", "Asked first", "Changed state", "Not reached", "High", "Medium", "Low", "Info"],
     PAGES.map((p) => { const inv = ctx.pages.find((x) => x.page === p) || {}, t = ctx.byPage[p] || {}; return [p, inv.controls ?? "-", inv.visible ?? "-", t.clicks ?? "-", t.controls_used ?? "-", t.with_dialog ?? "-", t.state_changing ?? "-", t.not_reached ?? "-", t.high ?? "-", t.medium ?? "-", t.low ?? "-", t.info ?? "-"]; })), "");
-  if (views.length) L.push("### Viewports and themes", "", table(["Page", "Viewport", "Theme", "Overflow px", "Wider than viewport", "Past right edge", "Texts below 4.5:1", "Colour pairs", "Lowest", "Screenshot"],
-    views.map((v) => [v.page, v.viewport, v.theme, v.error ? "error" : v.overflow_px, v.wide_count ?? "-", v.past_right_count ?? "-", v.contrast_low_nodes ?? "-", v.contrast_low_pairs ?? "-", v.contrast_low && v.contrast_low[0] ? v.contrast_low[0].ratio + ":1" : "-", v.screenshot || v.error])), "");
+  if (views.length) L.push("### Viewports and themes", "", table(["Page", "Viewport", "Theme", "Overflow px", "Wider than viewport", "Past right edge", "Cut off", "Texts checked", "Texts below 4.5:1", "Colour pairs below", "Lowest", "Page bg", "Dark differs", "Screenshot"],
+    views.map((v) => [v.page, v.viewport, v.theme, v.error ? "error" : v.overflow_px, v.wide_count ?? "-", v.past_right_count ?? "-", v.clipped_count ?? "-", v.contrast_checked ?? "-", v.contrast_low_nodes ?? "-", v.contrast_low_pairs ?? "-",
+      v.contrast_low && v.contrast_low[0] ? v.contrast_low[0].ratio + ":1" : "-", v.page_bg ?? "-", v.theme === "dark" ? (v.dark_differs === true ? "yes" : v.dark_differs === false ? "NO" : "-") : "", v.screenshot || v.error])), "");
   for (const s of ["high", "medium", "low"]) {
     const fs = sev(s);
     L.push(`### ${s[0].toUpperCase() + s.slice(1)} findings (${fs.length})`, "");
@@ -535,9 +569,14 @@ function buildFindings() {
       else add("medium", e.kind, rec, e.text);
     }
     for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
-      else add(h.status >= 500 ? "high" : h.said_visible || rec.message_shown ? "low" : "medium",
-        h.status >= 500 ? "server error (5xx)" : h.said_visible ? "4xx answer, page shows what the server said" : rec.message_shown ? "4xx answer, page showed other new text" : "4xx answer, page showed NO message",
-        rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}` + (rec.screenshot && !h.said_visible ? `; screenshot ${rec.screenshot}` : ""));
+      else { // 3b: a 4xx whose server text is not on the page = "silent refusal" (medium; fails the run with CLICK_ALL_FAIL_SILENT=1)
+        const silent = h.status < 500 && !!h.said && !h.said_visible;
+        add(h.status >= 500 ? "high" : silent ? "medium" : h.said_visible || rec.message_shown ? "low" : "medium",
+          h.status >= 500 ? "server error (5xx)" : silent ? "silent refusal: 4xx, what the server said is not on the page" + (rec.message_shown ? " (other new text is)" : "")
+            : h.said_visible ? "4xx answer, page shows what the server said" : rec.message_shown ? "4xx answer without a server text, page showed new text" : "4xx answer without a server text, page showed NO message",
+          rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}` + (rec.screenshot && !h.said_visible ? `; screenshot ${rec.screenshot}` : ""));
+        if (silent) findings.at(-1).silent = true;
+      }
     if (rec.pass === "dismiss" && rec.dialogs.length && (rec.sent.length || rec.state_changed)) add("high", "Cancel on the dialog still sent a request or changed what is stored", rec, `${rec.sent.join(", ") || "no request seen"}; stored state changed: ${rec.state_keys.join(", ") || "no"}`);
     if (rec.crashes) add("high", "the Worker threw", rec, `${rec.crashes} exception(s) in worker.fetch`);
     if (inRaw.length) add("high", "secret (canary) in the console, a dialog or a request URL", rec, inRaw.join(", "));
@@ -609,7 +648,7 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3a", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3b", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
   click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);
@@ -625,6 +664,8 @@ console.log(`server crashes: ${crashes.length}`); for (const c of crashes) conso
 const { by_page: byPage, ...allPages } = clickTotals;
 console.log("\nCLICK PASS (all pages): " + Object.entries(allPages).map(([k, v]) => `${k}=${v}`).join(" "));
 for (const [p, t] of Object.entries(byPage)) console.log(`  ${p}: ` + Object.entries(t).map(([k, v]) => `${k}=${v}`).join(" "));
+{ const n = new Map(); for (const c of clicks) for (const k of c.state_keys || []) n.set(k, (n.get(k) || 0) + 1); // which stored keys the clicks changed (each one costs a server restart)
+  console.log("stored keys changed by clicks: " + ([...n].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => `${k} x${v}`).join(", ") || "none") + `; ignored (change on a plain reload): ${[...noiseKeys].map((k) => redact(k).slice(0, 60)).join(", ") || "none"}`); }
 console.log("FINDINGS (severity | page | what | control | detail | repro):");
 for (const f of findings) console.log(oneLine(`  [${f.severity}] ${f.page} | ${f.what} | ${f.control} | ${f.severity === "info" ? f.detail.slice(0, 200) : f.detail}` + (f.severity === "info" ? "" : ` | ${f.repro}`)));
 console.log(`requests that left localhost: ${offsite.length}`); for (const u of offsite.slice(0, 20)) console.log("  " + u);
@@ -633,6 +674,9 @@ step("inventory file holds no canary secret", leaked.length === 0, leaked.join("
 step("the browser only talked to the local server", offsite.length === 0, offsite.slice(0, 3).join(" "));
 if (!process.env.CLICK_ALL_NO_CLICK) step("click pass ran", clicks.length > 0, CLICK_PAGES.map((p) => `${p}: ${byPage[p].clicks} clicks`).join(", ") + `; ${findings.length} findings`);
 if (!process.env.CLICK_ALL_NO_VIEWS) step("viewport / theme pass ran", views.some((v) => v.opened && !v.error), `${views.filter((v) => v.opened && !v.error).length}/${views.length} page views (${VIEWPORTS.map((v) => v.width + "x" + v.height).join(", ")}; ${THEMES.join(", ")})`);
+const silentOnes = findings.filter((f) => f.silent);
+if (process.env.CLICK_ALL_FAIL_SILENT) step("no silent refusal (every 4xx text of the server is shown on the page)", silentOnes.length === 0,
+  silentOnes.length ? `${silentOnes.length}: ` + silentOnes.slice(0, 6).map((f) => `${f.page} ${f.control}`).join("; ") : "");
 if (process.env.CLICK_ALL_STRICT) step("no high / medium click finding", !findings.some((f) => f.severity === "high" || f.severity === "medium"), `${clickTotals.high} high, ${clickTotals.medium} medium`);
 if (process.env.CLICK_ALL_STRICT) step("no console / page / CSP / request problems, no server crash", problems.length === 0 && crashes.length === 0, `${problems.length} problems, ${crashes.length} crashes`);
 
