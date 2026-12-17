@@ -35,6 +35,9 @@ jobs:
           bash -n scripts/worker-url.sh
       - name: "Tests"
         run: node --test "worker/test/*.test.mjs" "runner/test/*.test.mjs"
+      - name: "Wrangler dry run (config, bindings, migrations, bundle)"
+        working-directory: worker
+        run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir "$RUNNER_TEMP/wrangler-dry"
 
   deploy:
     needs: test
