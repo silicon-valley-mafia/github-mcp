@@ -27,6 +27,8 @@
 // prefers-color-scheme light and dark: horizontal overflow, elements wider than the viewport, visible text with a contrast
 // below 4.5:1 (sampled: 4000 text nodes, 12 colour pairs per view; disabled controls and text on images are left out), and a
 // full-page screenshot <OUT_DIR>/shots/<page>-<mobile|desktop>-<light|dark>.jpg. views[] in the JSON. CLICK_ALL_NO_VIEWS=1 skips it.
+// Allow-list (piece 3c): EXPECTED lists answers that are right by design in this setup (today: #fmake on http). The
+// stored-state watch leaves out the bookkeeping fields of the admin doc (ADMIN_DOC_BOOKKEEPING).
 // Silent refusal (piece 3b): a 4xx answer whose server text is not visible on the page is a medium finding; with
 // CLICK_ALL_FAIL_SILENT=1 (set in the workflow) it fails the run (guard for the Repos card fix, #444).
 // Report: <OUT_DIR>/admin-click-all-report.md (summary, per-page table, viewport table, findings by severity with repro).
@@ -194,7 +196,18 @@ const live = () => page.evaluate(collect, SELECTOR);
 const usable = (c) => c.visible && !c.disabled && c.tag !== "dialog";
 const visibleText = () => page.evaluate(() => (document.body ? document.body.innerText : "")).catch(() => "");
 // 3a: everything the server stores (the whole KV, not only "profiles": an added token stayed for the next click before).
-const snap = () => { const o = new Map(); for (const [k, v] of admin.m) o.set("kv:" + k, String(v)); for (const [k, v] of admin.vars) o.set("var:" + k, String(v)); for (const [k, v] of admin.evFiles) o.set("file:" + k, String(v.length)); return o; };
+// 3c: the admin doc (KV key "admin") is watched field by field. Its bookkeeping fields change on almost every logged
+// action and are NOT a reason to start the server fresh: log (the event list), pending / pending_* (receipts waiting for
+// the event queue), sessions (logins; a log-out is caught as "session ended" anyway). Every other field of the doc and
+// every other key (profiles, extra_tokens, settings, backups, variables, event files ...) still counts.
+const ADMIN_DOC_BOOKKEEPING = /^(log|sessions|pending(_\w+)?)$/;
+const snap = () => { const o = new Map();
+  for (const [k, v] of admin.m) {
+    let doc = null; if (k === "admin") { try { const j = JSON.parse(v); if (j && typeof j === "object" && !Array.isArray(j)) doc = j; } catch {} }
+    if (!doc) { o.set("kv:" + k, String(v)); continue; }
+    for (const [f, x] of Object.entries(doc)) if (!ADMIN_DOC_BOOKKEEPING.test(f)) o.set("kv:admin." + f, JSON.stringify(x));
+  }
+  for (const [k, v] of admin.vars) o.set("var:" + k, String(v)); for (const [k, v] of admin.evFiles) o.set("file:" + k, String(v.length)); return o; };
 const noiseKeys = new Set(); // keys that change by just loading a page (found per page before the clicking)
 const changedKeys = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k) && !noiseKeys.has(k));
 const settle = async (cap = 5000) => { // "network idle": nothing in flight for 400 ms, at most cap ms
@@ -554,6 +567,13 @@ function writeReport(ctx) {
   return md.length;
 }
 
+// 3c: answers that are right by design in THIS test setup. Exact control + status + route + server text; anything else
+// from the same control is still a finding. Listed in the report as info "expected by design" with the reason.
+const EXPECTED = [
+  { control: "#fmake", status: 400, method: "POST", path: "/admin/api/tokens", said: "the admin page must be opened over https",
+    reason: "genuine server guard (app-manifest.js): creating a GitHub App needs an https origin; the test server is http://localhost. Not served as https on purpose: the next step would send the browser to github.com, which this test never reaches." },
+];
+const expectedFor = (rec, h) => EXPECTED.find((e) => e.control === rec.key && e.status === h.status && e.method === h.method && h.url.split("?")[0] === e.path && h.said === e.said);
 function buildFindings() {
   const add = (severity, what, rec, detail) => findings.push({ severity, what, page: rec.page, control: rec.key, pass: rec.pass, click: rec.n, detail: redact(detail).slice(0, 400),
     repro: `log in, open ${rec.page}` + rec.path.map((k) => `, click ${k}`).join("") + (rec.filled.length ? `, fill ${rec.filled.join(", ")}` : "") + `, ${rec.action || "click"} ${rec.key}` +
@@ -569,6 +589,7 @@ function buildFindings() {
       else add("medium", e.kind, rec, e.text);
     }
     for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
+      else if (expectedFor(rec, h)) add("info", "expected by design (allow-list)", rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said}; shown on the page: ${h.said_visible ? "yes" : "NO"}; why: ${expectedFor(rec, h).reason}`);
       else { // 3b: a 4xx whose server text is not on the page = "silent refusal" (medium; fails the run with CLICK_ALL_FAIL_SILENT=1)
         const silent = h.status < 500 && !!h.said && !h.said_visible;
         add(h.status >= 500 ? "high" : silent ? "medium" : h.said_visible || rec.message_shown ? "low" : "medium",
@@ -648,7 +669,7 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3b", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3c", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
   click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
 const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);
