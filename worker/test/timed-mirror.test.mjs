@@ -1,4 +1,5 @@
 // Timed access step 3d (piece 1): the lifecycle mirror hook - OFF adds zero binding calls; ON never blocks or throws.
+// 3b-3: mirrorScope returns a per-request env that owns the queue; the shared env is never written.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { noteLifecycle, flushMirror, mirrorScope, mirrorOn, validObservation, mirrorRequestId, MIRROR_MAX } from "../src/timed-mirror.js";
@@ -16,27 +17,41 @@ function binding({ hang = false, throwGet = false, reject = false } = {}) {
 }
 const ctxOf = () => { const jobs = []; return { jobs, waitUntil: (p) => jobs.push(p) }; };
 const AT = new Date(Date.now() - 1000).toISOString();
+const on = (b) => mirrorScope({ TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" });
 
 test("OFF (flag missing / not 'on' / no binding): noteLifecycle + flushMirror make ZERO binding calls and schedule nothing", () => {
   for (const env of [{ TIMED_SHADOW: binding().ns }, { TIMED_SHADOW: binding().ns, TIMED_SHADOW_MIRROR: "1" }, { TIMED_SHADOW_MIRROR: "on" }]) {
-    const b = env.TIMED_SHADOW ? env.TIMED_SHADOW : null;
     const ctx = ctxOf();
-    mirrorScope(env);
+    assert.equal(mirrorScope(env), env, "off: classic gets its env unchanged");
     noteLifecycle(env, { kind: "stop", stop_at: AT });
     flushMirror(env, ctx);
     assert.equal(ctx.jobs.length, 0);
     assert.equal(mirrorOn(env), false);
-    void b;
   }
   const b = binding(); const env = { TIMED_SHADOW: b.ns };
-  mirrorScope(env); noteLifecycle(env, { kind: "delete", id: ID }); flushMirror(env, ctxOf());
+  const sc = mirrorScope(env); noteLifecycle(sc, { kind: "delete", id: ID }); flushMirror(sc, ctxOf());
   assert.deepEqual([b.calls.idFromName, b.calls.get, b.calls.command.length], [0, 0, 0]);
+});
+
+test("3b-3: mirrorScope never writes the shared env; two scopes of one env keep separate queues", async () => {
+  const b = binding();
+  const env = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
+  const A = mirrorScope(env), B = mirrorScope(env);
+  assert.notEqual(A, env); assert.notEqual(A, B);
+  assert.deepEqual(Object.getOwnPropertySymbols(env), [], "nothing stored on the shared env");
+  assert.equal(Object.getPrototypeOf(A), env, "bindings / secrets / settings are inherited");
+  noteLifecycle(Object.create(A), { kind: "reset", id: ID, live: false }); // A noted, then B starts (old code: B replaced A's queue)
+  noteLifecycle(B, { kind: "delete", id: "bbbbbbbbbbbbbbbb" });
+  noteLifecycle(env, { kind: "delete", id: "cccccccccccccccc" }); // an unscoped env: not observed (a gap), never a shared queue
+  const ca = ctxOf(), cb = ctxOf();
+  flushMirror(B, cb); flushMirror(A, ca); flushMirror(env, ctxOf());
+  await Promise.all([...ca.jobs, ...cb.jobs]);
+  assert.deepEqual(b.calls.command.map((c) => c.observation.id).sort(), [ID, "bbbbbbbbbbbbbbbb"]);
 });
 
 test("ON: flushMirror returns at once while the shadow RPC hangs (barrier); the work is only handed to waitUntil", async () => {
   const b = binding({ hang: true });
-  const env = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
-  mirrorScope(env);
+  const env = on(b);
   const inner = Object.create(env); // admin.js runs on Object.create(env) (state lock): same queue
   noteLifecycle(inner, { kind: "stop", stop_at: AT });
   noteLifecycle(inner, { kind: "reset", id: ID, live: false });
@@ -58,15 +73,13 @@ test("ON: flushMirror returns at once while the shadow RPC hangs (barrier); the 
 test("ON: throws, rejections, a refused waitUntil and a missing scope never reach classic", async () => {
   for (const opt of [{ throwGet: true }, { reject: true }]) {
     const b = binding(opt);
-    const env = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
-    mirrorScope(env); noteLifecycle(env, { kind: "delete", id: ID });
+    const env = on(b); noteLifecycle(env, { kind: "delete", id: ID });
     const ctx = ctxOf();
     assert.doesNotThrow(() => flushMirror(env, ctx));
     await assert.doesNotReject(ctx.jobs[0]);
   }
   const b = binding();
-  const env = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
-  mirrorScope(env); noteLifecycle(env, { kind: "delete", id: ID });
+  const env = on(b); noteLifecycle(env, { kind: "delete", id: ID });
   assert.doesNotThrow(() => flushMirror(env, { waitUntil: () => { throw new Error("no"); } }));
   assert.doesNotThrow(() => flushMirror(env, undefined));
   const noScope = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
@@ -76,8 +89,7 @@ test("ON: throws, rejections, a refused waitUntil and a missing scope never reac
 
 test("observations: only server-derived shapes, bounded per request; content-derived request ids (retries replay)", () => {
   const b = binding();
-  const env = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on" };
-  mirrorScope(env);
+  const env = on(b);
   for (let i = 0; i < MIRROR_MAX + 10; i++) noteLifecycle(env, { kind: "delete", id: ID });
   noteLifecycle(env, { kind: "delete", id: "ABC" }); noteLifecycle(env, { kind: "reset", id: ID, live: "yes" });
   noteLifecycle(env, { kind: "stop", stop_at: AT, label: "x" }); noteLifecycle(env, { kind: "grant", id: ID });
