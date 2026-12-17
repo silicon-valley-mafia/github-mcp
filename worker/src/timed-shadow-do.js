@@ -419,6 +419,11 @@ export class TimedShadowCore {
         const prev = this.#rows(SQL.byId("seeds"), a.request_id);
         if (prev.length) { // replay: stored result (validated), zero writes
           const p = this.#seedReceipt(prev[0].body, a.request_id);
+          // fix 3: a stored result is returned only for THIS input: same snapshot time and exactly the same connection ids
+          if (p.fp === fp && p.tombstone !== true) {
+            const got = Object.keys(p.result.results);
+            if (p.result.snapshot_at !== a.snapshot_at || got.length !== ids.length || !ids.every((x) => own(p.result.results, x))) throw new Corrupt("bad_seed_receipt");
+          }
           const born = Date.parse(p.at), window = resolveLimits(this.limits).receipt_days * DAY_MS;
           // fix 2: the id is bound to the hash of the FULL input; the retry window is measured from the stored creation
           // time on replay itself (no write needed): past it -> request_id_expired, nothing executed

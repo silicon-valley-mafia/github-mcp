@@ -1271,3 +1271,34 @@ for (const [name, make] of BACKENDS) {
     assert.equal(dump(storage), before);
   });
 }
+
+// ---------- step 3c fix 3 (gaOA01 "Re-review 6567e12d") ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3c fix 3: a replayed result must match the input - snapshot_at and the exact connection-id set; else damaged, zero writes`, () => {
+    const ID3 = "cccccccccccccccc";
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const body = [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: null }];
+    const first = d.command(seedCmd("s1", 1, body));
+    assert.equal(first.ok, true);
+    const b = seedBodyOf(storage, "s1");
+    const R = b.result;
+    const variants = [
+      ["swapped snapshot_at", { ...R, snapshot_at: SNAP(2) }],
+      ["swapped connection id", { ...R, results: { [ID]: R.results[ID], [ID3]: R.results[ID2] } }],
+      ["extra connection id", { ...R, results: { ...R.results, [ID3]: "seeded" }, counts: { seeded: 3 } }],
+      ["missing connection id", { ...R, results: { [ID]: R.results[ID] }, counts: { seeded: 1 } }],
+    ];
+    for (const [what, r] of variants) {
+      storage.sql.exec(SQL.upsertSeed, "s1", Date.parse(b.at), 0, JSON.stringify({ ...b, result: r }));
+      const before = dump(storage);
+      const rp = d.command(seedCmd("s1", 1, body));
+      assert.equal(rp.available, false, what + " " + JSON.stringify(rp)); assert.equal(rp.detail, "bad_seed_receipt", what);
+      assert.equal(dump(storage), before, what + ": zero writes");
+    }
+    // the intact receipt still replays (row order in the input does not matter: same fingerprint input)
+    storage.sql.exec(SQL.upsertSeed, "s1", Date.parse(b.at), 0, JSON.stringify(b));
+    const ok = d.command(seedCmd("s1", 1, body));
+    assert.equal(ok.replay, true); assert.deepEqual(ok.results, first.results);
+  });
+}
