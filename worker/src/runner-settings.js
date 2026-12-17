@@ -97,10 +97,6 @@ export const RUNNER_SETTINGS = {
     def: 800, lo: 10, hi: 5000, unit: "MB", group: "logs",
     help: "Logs: warn on the admin page when a log repo is bigger than this (10 .. 5000; never above STORAGE_FULL_MB).",
   },
-  TIMED_SHADOW_RECONCILE_BATCH: {
-    def: 50, lo: 1, hi: 1000, unit: "rows", scope: "worker",
-    help: "Timed access (shadow only, while TIMED_SHADOW_MIRROR is on): connections re-read from the permissions into the shadow copy per 5-minute cron run (1 .. 1000). Every connection is re-read at least every ceil(connections / this) x 5 min.",
-  },
   STORAGE_FULL_MB: {
     def: 1000, lo: 50, hi: 5000, unit: "MB", group: "logs",
     help: "Logs: a log repo this big counts as full (time to roll over to a new one; 50 .. 5000).",
@@ -115,11 +111,24 @@ export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
 export const WORKER_SCOPED_SETTINGS = RUNNER_SETTING_NAMES.filter((n) => RUNNER_SETTINGS[n].scope === "worker");
 // Rows with scope "workflow" are read by a scheduled workflow at each run (not by the runner, not by the Worker).
 export const WORKFLOW_SCOPED_SETTINGS = RUNNER_SETTING_NAMES.filter((n) => RUNNER_SETTINGS[n].scope === "workflow");
+// Timed access 3d (review item 1): rows that exist ONLY while the lifecycle mirror is on (TIMED_SHADOW_MIRROR = "on").
+// They are deliberately NOT part of RUNNER_SETTINGS: with the mirror off the settings API (list, errors, saves) is the
+// one from before 3d. Callers that serve the mirror pass this table (or settingsTable(true)) explicitly.
+export const TIMED_MIRROR_SETTINGS = {
+  TIMED_SHADOW_RECONCILE_BATCH: {
+    def: 50, lo: 1, hi: 1000, unit: "rows", scope: "worker",
+    help: "Timed access (shadow only, while TIMED_SHADOW_MIRROR is on): connections re-read from the permissions into the shadow copy per 5-minute cron run (1 .. 1000). Every connection is re-read at least every ceil(connections / this) x 5 min.",
+  },
+};
+export const TIMED_MIRROR_SETTING_NAMES = Object.keys(TIMED_MIRROR_SETTINGS);
+const WITH_MIRROR = { ...RUNNER_SETTINGS, ...TIMED_MIRROR_SETTINGS };
+export const settingsTable = (mirror) => (mirror === true ? WITH_MIRROR : RUNNER_SETTINGS);
 const OFF_WORDS = /^(off|unlimited|none)$/i;
 
 // -> { value, source: "default" | "set" | "off", error? }. Empty / unset = default (no error).
-export function parseRunnerSetting(name, raw) {
-  const r = Object.hasOwn(RUNNER_SETTINGS, name) ? RUNNER_SETTINGS[name] : null;
+// table: the rows to check against (default: the runner settings; 3d passes settingsTable(true) while the mirror is on).
+export function parseRunnerSetting(name, raw, table = RUNNER_SETTINGS) {
+  const r = Object.hasOwn(table, name) ? table[name] : null;
   if (!r) return { value: undefined, source: "default", error: `${name}: not a runner setting` };
   const s = raw === undefined || raw === null ? "" : String(raw).trim();
   if (s === "") return { value: r.def, source: "default" };
@@ -134,8 +143,8 @@ export function parseRunnerSetting(name, raw) {
 }
 
 // Canonical text to store in the repo variable: "" (= default, variable deleted), "off", or the number.
-export function canonicalRunnerSetting(name, raw) {
-  const p = parseRunnerSetting(name, raw);
+export function canonicalRunnerSetting(name, raw, table = RUNNER_SETTINGS) {
+  const p = parseRunnerSetting(name, raw, table);
   if (p.error) return { error: p.error };
   const s = raw === undefined || raw === null ? "" : String(raw).trim();
   return { value: s === "" ? "" : p.source === "off" ? "off" : String(p.value) };

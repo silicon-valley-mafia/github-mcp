@@ -41,7 +41,7 @@ import { runnerTokens, saveRunnerStatus, loadExtra } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
-import { parseRunnerSetting } from "./runner-settings.js";
+import { parseRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES } from "./runner-settings.js";
 import { mirrorOn, mirrorScope, flushMirror, reconcileTick } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
@@ -1395,7 +1395,8 @@ async function timedReconcile(env, now = Date.now()) {
   const data = await loadProfiles(env);
   const known = new Set(Object.keys((data && data.connections) || {}));
   for (const k of clientKeys(env)) known.add(await keyId(k));
-  const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH).value;
+  // the validated saved value (KV settings, overlaid by withSettings while the mirror is on); anything else = default
+  const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
   // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
   return reconcileTick(env, { data, known, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
 }
@@ -1412,6 +1413,8 @@ async function withSettings(env) {
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
+  // 3d: the timed-mirror rows are overlaid only while the mirror is on (off: exactly SETTING_KEYS, as before 3d)
+  if (mirrorOn(env)) for (const k of TIMED_MIRROR_SETTING_NAMES) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
   return out;
 }
 
