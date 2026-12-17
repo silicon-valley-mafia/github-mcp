@@ -4,6 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import nodePath from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { normalizeProfile, glob } from "../src/profiles.js";
 import {
   DEFAULT_LIMITS, LIMIT_CEILINGS, checkLimits, bulkCheck, RAISABLE, PATCH_KEYS, tokenIdentities, termsHash, permissionView, PERMISSION_FIELDS, matchKey, TERMINAL_REASONS, CLASSIC_OWNED, resolveLimits, validatePatch, applyPatch, timedDecision, effectiveProfile, admit,
@@ -2041,21 +2044,78 @@ test("purity: never mutates input; same input -> same output; deep-independent o
   assert.deepEqual([...src.matchAll(/^import .* from "(.*)";$/gm)].map((m) => m[1]), ["./profiles.js", "./full-app.js"]); // both pure parsers
 });
 
-test("not wired: the Worker's import graph (from index.js) never reaches a timed-* module; only timed-* files may import timed-access.js", () => {
-  const dir = new URL("../src/", import.meta.url);
-  const read = (f) => fs.readFileSync(new URL(f, dir), "utf8");
-  // every relative static or dynamic import, re-export included
-  const importsOf = (f) => [...read(f).matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']\.\/([^"']+)["']/g)].map((m) => m[1]);
-  const seen = new Set(), todo = ["index.js"];
+// ---------- import-graph isolation (step 3b-1 fix, gaOA01 blocker 4) ----------
+// Every edge is resolved RELATIVE TO ITS IMPORTER (./ and ../), across static imports, side-effect imports,
+// `export * from`, `export * as n from`, `export {x} from`, literal dynamic import() (quotes or a template without
+// ${}), and new URL("...", import.meta.url). Comments and strings are NOT stripped: an edge-looking text is treated as
+// an edge (fail closed). A dynamic import() or new URL(..., import.meta.url) whose target is not a plain literal is
+// UNRESOLVED and fails the walk (allow-list: none). A local target that does not exist also fails.
+function walkImports(entryPath) {
+  const path = nodePath;
+  const seen = new Set(), unresolved = [], edges = [];
+  const todo = [path.resolve(entryPath)];
+  const lit = /^(["'])([^"'\n]*)\1$|^`([^`$]*)`$/;
   while (todo.length) {
-    const f = todo.pop();
-    if (seen.has(f)) continue;
-    seen.add(f);
-    assert.ok(fs.existsSync(new URL(f, dir)), "import target exists: " + f);
-    todo.push(...importsOf(f));
+    const file = todo.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    if (!/\.(m?js)$/.test(file)) continue; // assets (new URL targets) are leaves
+    const src = fs.readFileSync(file, "utf8");
+    const specs = [];
+    for (const m of src.matchAll(/\bfrom\s*(["'])([^"'\n]+)\1/g)) specs.push(m[2]);
+    for (const m of src.matchAll(/\bimport\s*(["'])([^"'\n]+)\1/g)) specs.push(m[2]);
+    for (const m of src.matchAll(/\bimport\s*\(\s*([^)]*?)\s*\)/g)) {
+      const l = lit.exec(m[1]);
+      if (l) specs.push(l[2] ?? l[3]); else unresolved.push(path.basename(file) + ": import(" + m[1].slice(0, 40) + ")");
+    }
+    for (const m of src.matchAll(/\bnew\s+URL\s*\(\s*([^,()]*?)\s*,\s*import\.meta\.url\s*\)/g)) {
+      const l = lit.exec(m[1]);
+      if (l) specs.push(l[2] ?? l[3]); else unresolved.push(path.basename(file) + ": new URL(" + m[1].slice(0, 40) + ")");
+    }
+    for (const spec of specs) {
+      if (!/^\.\.?\//.test(spec)) continue; // node:, cloudflare:, bare packages: outside the source tree
+      const target = path.resolve(path.dirname(file), spec);
+      edges.push([file, target]);
+      if (!fs.existsSync(target)) { unresolved.push(path.basename(file) + ": missing " + spec); continue; }
+      todo.push(target);
+    }
   }
-  assert.ok(seen.size > 10, "the walk followed the real graph");
-  for (const f of seen) assert.doesNotMatch(f, /^timed-/, "the Worker path reaches " + f);
-  // belt and braces: no non-timed source mentions a timed module by name (shadow modules live in timed-*.js only)
-  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && !f.startsWith("timed-")) assert.doesNotMatch(read(f), /timed-(access|classic|shadow)/, f);
+  return { seen, unresolved, edges };
+}
+
+test("not wired: the Worker's import graph (from index.js, resolved per importer, all edge kinds) never reaches a timed-* module", () => {
+  const srcDir = fileURLToPath(new URL("../src/", import.meta.url));
+  const g = walkImports(nodePath.join(srcDir, "index.js"));
+  // Explicit, reviewed allow-list (exact text): prose that only LOOKS like a dynamic import. Anything else unresolved fails.
+  const ALLOWED = new Set([
+    "admin.js: import(${ids.length})", // log text `PROFILES_CONFIG import (${ids.length})` in a template string, not a module load
+  ]);
+  assert.deepEqual(g.unresolved.filter((u) => !ALLOWED.has(u)), [], "every reachable edge resolves (dynamic targets fail closed)");
+  assert.ok(g.seen.size > 10, "the walk followed the real graph: " + g.seen.size);
+  for (const f of g.seen) assert.doesNotMatch(nodePath.basename(f), /^timed-/, "the Worker path reaches " + f);
+  // belt and braces: no non-timed source anywhere under src/ names a timed module
+  const all = fs.readdirSync(srcDir, { recursive: true }).filter((f) => /\.m?js$/.test(f));
+  for (const f of all) if (!/^timed-/.test(nodePath.basename(f))) assert.doesNotMatch(fs.readFileSync(nodePath.join(srcDir, f), "utf8"), /timed-(access|classic|shadow)/, f);
+});
+
+test("not wired: the walker catches nested ../ re-exports, export-star chains, literal/template dynamic imports and URL assets; unresolvable dynamic targets fail", () => {
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "walk-"));
+  const w = (f, s) => { fs.mkdirSync(nodePath.dirname(nodePath.join(root, f)), { recursive: true }); fs.writeFileSync(nodePath.join(root, f), s); };
+  w("src/index.js", 'import {\n  a,\n  b,\n} from "./lib/a.js";\nimport "./side.js";\nexport * from "./lib/star.js";\n');
+  w("src/lib/a.js", 'export { x } from "../nested/parent.js";\nexport const a = 1, b = 2;\n');
+  w("src/nested/parent.js", 'export * as ns from "./deeper/timed-reexport.js";\n');
+  w("src/nested/deeper/timed-reexport.js", "export const x = 1;\n");
+  w("src/side.js", 'const m = await import(`./timed-template.js`);\nconst u = new URL("./timed-asset.wasm", import.meta.url);\n');
+  w("src/timed-template.js", "export {};\n"); w("src/timed-asset.wasm", "");
+  w("src/lib/star.js", 'export * from "./timed-star.js";\n'); w("src/lib/timed-star.js", "export {};\n");
+  const g = walkImports(nodePath.join(root, "src/index.js"));
+  assert.deepEqual(g.unresolved, []);
+  const names = [...g.seen].map((f) => nodePath.relative(root, f).split(nodePath.sep).join("/")).sort();
+  for (const f of ["src/nested/deeper/timed-reexport.js", "src/timed-template.js", "src/timed-asset.wasm", "src/lib/timed-star.js"]) assert.ok(names.includes(f), "reaches " + f + " via " + names.join(","));
+  // computed / interpolated dynamic targets and missing files fail closed
+  for (const body of ["await import(`./timed-${name}.js`);", "await import(name);", 'await import("./" + name);', 'new URL(name, import.meta.url);', 'import "./missing.js";', 'export { y } from "../outside/missing.js";']) {
+    w("src/side.js", body + "\n");
+    assert.notDeepEqual(walkImports(nodePath.join(root, "src/index.js")).unresolved, [], body);
+  }
+  fs.rmSync(root, { recursive: true, force: true });
 });
