@@ -239,6 +239,52 @@ async function parity(M) {
     // and the page works again: sign in
     const lg = await post(env, "/admin/login", { passcode: PASSCODE, password: MASTER }, { "x-admin": "1" });
     out.enable_after_disable.login = lg.status; }
+  // 6. + 7. the timer ran out and the cron / an ordinary GET notices it, while the KV delete of the admin doc does
+  // not come back; an authorized OAuth code exchange at the same time
+  for (const how of ["cron", "get"]) {
+    M.resetOAuth();
+    const { env, cookie } = await setup();
+    const HOST = "https://github-mcp.example.workers.dev", CB = "https://claude.ai/api/mcp/auth_callback";
+    env.OAUTH = "on"; env.TOOL_LISTING = "full"; env.WAKE_WAIT_MS = "0"; env.WAKE_POLL_MS = "1";
+    env.STATE.m.set("tools", JSON.stringify({ tools: [{ name: "get_file_contents", inputSchema: {} }] }));
+    const call = (path, init = {}) => worker.fetch(new Request(`${HOST}${path}`, init), env, ctx);
+    const form = (o) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(o).toString() });
+    const VERIFIER = "verifier-" + "x".repeat(50);
+    const challenge = Buffer.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(VERIFIER)))).toString("base64url");
+    const reg = await (await call("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: [CB] }) })).json();
+    const q = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: CB, code_challenge: challenge, code_challenge_method: "S256", state: "st-123", resource: `${HOST}/mcp`, scope: "mcp" });
+    const html = await (await call(`/oauth/authorize?${q}`)).text();
+    const ap = await call("/oauth/authorize", form({ req: /name="req" value="([^"]+)"/.exec(html)[1], password: MASTER, decision: "approve" }));
+    const code = new URL(ap.headers.get("location")).searchParams.get("code");
+    await M.idle();
+    // the page's timer ran out long ago: KV has the doc, the lock object keeps no copy of it any more (cron) or
+    // still has this same doc (get)
+    const doc = JSON.parse(env.STATE.m.get("admin")); doc.expires_at = new Date(Date.now() - 1000).toISOString();
+    env.STATE.m.set("admin", JSON.stringify(doc));
+    if (how === "cron") env.AUTH_GUARD.storage.delete("doc:admin");
+    else await env.AUTH_GUARD.get("auth").fetch("https://auth-guard/", { method: "POST", body: JSON.stringify({ op: "doc_put", name: "admin", text: JSON.stringify(doc) }) });
+    const w = watch(env);
+    let release, waiting = 0;
+    const hold = new Promise((r) => { release = r; });
+    const del = env.STATE.delete;
+    env.STATE.delete = async (k) => { if (k === "admin") { waiting += 1; await hold; } return del(k); };
+    const bg = [];
+    const t = how === "cron"
+      ? Promise.resolve(worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, env, { waitUntil: (p) => { bg.push(Promise.resolve(p).catch(() => {})); } })).then(() => Promise.all(bg)).then(() => ({ status: 0 }))
+      : worker.fetch(new Request("https://x.workers.dev/admin", { headers: { cookie } }), env, ctx).catch(() => ({ status: 599 }));
+    const reached = await within((async () => { while (!waiting) await new Promise((r) => setTimeout(r, 5)); })(), 1500);
+    const x = call("/oauth/token", form({ grant_type: "authorization_code", code, redirect_uri: CB, client_id: reg.client_id, code_verifier: VERIFIER }));
+    const exchangeDone = await within(x, 1500);
+    const expiryDone = await within(t, 50);
+    release();
+    const tr = await t, xr = await x;
+    const xb = await xr.clone().json().catch(() => ({}));
+    await M.idle();
+    out["oauth_while_expiry_delete_hangs_" + how] = { delete_reached: reached, deletes_waiting: waiting, exchange_finished_meanwhile: exchangeDone, expiry_finished_meanwhile: expiryDone,
+      trigger: tr.status, exchange: { status: xr.status, fields: Object.keys(xb).sort(), token: typeof xb.access_token },
+      kv_writes: w.ops.filter((o) => /^kv (put|delete) /.test(o)).map((o) => o.replace(/(oauth_grant:|oauth_code:|oauth:|conn:)[A-Za-z0-9_-]+/g, "$1*")).sort(),
+      keys: keys(env) };
+  }
   return out;
 }
 
@@ -372,6 +418,63 @@ const MAIN = {
    "enabled by workflow (new passcode; earlier sessions ended; login mode: both)"
   ],
   "login": 200
+ },
+ "oauth_while_expiry_delete_hangs_cron": {
+  "delete_reached": true,
+  "deletes_waiting": 1,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 0,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put housekeeping_backstop",
+   "kv put oauth_grant:*",
+   "kv put oauth_sweep_at",
+   "kv put profiles",
+   "kv put rerun_dropped",
+   "kv put schedule_backstop:platform-e2e.yml",
+   "kv put schedule_backstop:token-expiry.yml"
+  ],
+  "keys": []
+ },
+ "oauth_while_expiry_delete_hangs_get": {
+  "delete_reached": true,
+  "deletes_waiting": 1,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 404,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put oauth_grant:*",
+   "kv put profiles"
+  ],
+  "keys": []
  }
 };
 
@@ -391,6 +494,11 @@ test("B3: DISABLE with a failing read, DISABLE with writes refused, the timer ru
   assert.equal(got.oauth_while_admin_read_hangs.exchange_finished_meanwhile, true, "a sign-in does not wait behind DISABLE");
   assert.equal(got.oauth_while_admin_read_hangs.admin_reads_waiting, 0);
   assert.deepEqual(got.enable_after_disable.keys_after_disable, [], "nothing is left in KV after DISABLE");
+  // piece 8c: the timer ran out, the cron / an ordinary GET notices it, and the KV delete of the page hangs
+  for (const how of ["cron", "get"]) { const x = got["oauth_while_expiry_delete_hangs_" + how];
+    assert.equal(x.delete_reached, true, how); assert.equal(x.deletes_waiting, 1, how);
+    assert.equal(x.exchange_finished_meanwhile, true, how + ": the OAuth code exchange does not wait for the page's delete (as on main)");
+    assert.equal(x.exchange.status, 200, how); assert.deepEqual(x.keys, [], how); }
 });
 
 // ---------------------------------------------------------------- S8: redirects

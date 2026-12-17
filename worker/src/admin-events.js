@@ -451,7 +451,7 @@ export const EV_FULL_RETRY_MS = 21600000; // the cron tries a full week again af
 // (repo@branch) the file was full in; for another place it means nothing and is dropped.
 export const EV_FULL_MAX = OUTBOX_MAX;
 // S12: what became of one "Write now" click, by the id the page sent with it (the last EV_OPS_MAX are kept)
-export const EV_OPS_MAX = 16;
+export const EV_OPS_MAX = 64;
 const WEEK_PATH = /^events\/\d{4}\/W\d{2}\.jsonl$/;
 function evFull(v) {
   const out = {};

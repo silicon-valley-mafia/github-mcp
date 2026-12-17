@@ -709,16 +709,22 @@ The card **Keep the events for good** sits under the event list on the Overview 
   waiting is not known, when a write is running, when the settings are unconfirmed, how many week files are full
   and how many receipts were lost. A note about a write that may still start is shown before the card refreshes.
 - **When an answer does not arrive** (network, or a reply that cannot be read): nothing is sent again by itself.
-  *Write now:* every click carries an id of its own (`op`); the queue keeps what that click led to (the last 16
+  *Write now:* every click carries an id of its own (`op`); the queue keeps what that click led to (the last 64
   clicks, no KV write) and the card asks for exactly that (`GET /admin/api/events?op=<id>`): "this write is on
-  record: it wrote ... / failed (...)", "nothing was waiting", "still running", or "the server has no record of
-  this click: it did not start a write". If the server cannot say, the card shows **"Outcome unknown - check the
-  week list below before you write again"**, keeps both buttons off and offers "Try again" (which asks again; it
-  does not write). The card never concludes anything from the last write shown on the page - that may be someone
-  else's. *Save:* the card reads the settings back; a revision that moved to what you sent = saved, the same
-  revision = not saved. If the settings can only be shown from the stored copy (not confirmed), it says "the
-  saved state is unconfirmed - reload" instead, and the line under the fields says "Saved state unconfirmed"
-  rather than "Saved".
+  record: it wrote ... / failed (...)", "nothing was waiting" or "still running". **No record of the click is not
+  an answer** (`state: "none"`, `known: false`): the click may not have arrived yet and can still write, or its
+  record is no longer kept. Then, and whenever the server cannot say, the card shows **"Outcome unknown"**, asks
+  you to check the week list, and keeps both buttons off. "Try again" asks once more (it does not write). "I
+  have checked the week list" is the way back when asking cannot settle it: the card is read again and can be
+  used again; the click is not sent again. The card never says "nothing was written" unless the server has a
+  record that says so, and never concludes anything from the last write shown on the page - that may be someone
+  else's. *Save:* "Nothing was changed" is only said when the queue refused the save or the settings were read
+  back unchanged. When the queue's answer is lost, the server reads the settings back from it (it does not send
+  them again): saved -> the answer is "saved" with a note; unchanged -> "nothing was changed"; not readable ->
+  **"Outcome unknown ... reload to see the saved state"** (`unknown: true`), and the card reads the settings
+  back itself before anything can be saved again. If the settings can only be shown from the stored copy (not
+  confirmed), it says "the saved state is unconfirmed - reload" instead, and the line under the fields says
+  "Saved state unconfirmed" rather than "Saved".
 - **Known limits of this version** (planned for the full-version PR): receipts are not kept when the page is
   switched off or its timer runs out (they need a place of their own, apart from the page's key, with a
   generation and an acknowledged retirement); repositories that use SHA-256 object ids are
@@ -755,7 +761,11 @@ The card **Keep the events for good** sits under the event list on the Overview 
   so such events are not counted. Switching the page on again while it is still on carries the unconfirmed
   receipts into the new admin doc.
 - A timer that ran out deletes the page only if it is still the same page: one that was switched on again, or
-  whose timer was extended, in the meantime is left alone.
+  whose timer was extended, in the meantime is left alone. When the cron or an ordinary page load notices the
+  timer, the KV delete runs without the sign-in lock (as before this feature), so a sign-in never waits for it.
+  The "same page" check uses the lock object's own copy of the page (it holds every save of the last 2 minutes):
+  it is looked at before and after the delete, and the sign-in lock is held only for those two looks - calls to
+  the lock object, no KV. A page that was switched on while the delete was on its way is written back.
 - A saved preset is written to the event files as tier + number of repo patterns; Recent admin events shows the
   line as before.
 - "extra token: repository rules: N rule(s) saved" - the log names the operation and a count, not the text of the

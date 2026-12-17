@@ -4,7 +4,7 @@
 //   S12 every "Write now" click carries an id; what it led to is kept under that id in the queue object and can be
 //       asked for. The card never concludes anything from the last write of someone else.
 // Sentinels are inert test values, never real secrets.
-import { evInit, evApply, isoWeek, EV_FULL_MAX, EV_FULL_RETRY_MS, OUTBOX_MAX } from "../src/admin-events.js";
+import { evInit, evApply, isoWeek, EV_FULL_MAX, EV_FULL_RETRY_MS, OUTBOX_MAX, EV_OPS_MAX } from "../src/admin-events.js";
 import { evCall } from "../src/auth-guard.js";
 import { eventsFlush } from "../src/admin-events-routes.js";
 import test from "node:test";
@@ -245,14 +245,14 @@ test("S12: what one 'Write now' click led to can be asked by its id - none / not
   for (const bad of ["", "x", "bad id!"]) assert.equal((await ask(bad)).s, 400);
   assert.equal(puts(g).length, 0);
   // never seen
-  assert.deepEqual((await ask("op-never-seen-1")).d, { op: "op-never-seen-1", state: "none" });
+  assert.deepEqual((await ask("op-never-seen-1")).d, { op: "op-never-seen-1", state: "none", known: false }, "no record: NOT known (piece 8c)");
   // a write that ran: asked while it runs, and after
   let during = null, kvPuts = 0;
   const put = env.STATE.put; env.STATE.put = async (k, v, o) => { kvPuts += 1; return put.call(env.STATE, k, v, o); };
   globalThis.fetch = async (u, init = {}) => { if (init.method === "PUT" && !during) during = (await ask("op-click-0001")).d; return g.fetch(u, init); };
   const f = await go("op-click-0001");
   assert.equal(f.s, 200, f.text);
-  assert.deepEqual(during, { op: "op-click-0001", state: "running" });
+  assert.deepEqual(during, { op: "op-click-0001", state: "running", known: true });
   const done = (await ask("op-click-0001")).d;
   assert.equal(done.state, "done");
   assert.deepEqual(Object.keys(done.result).sort(), ["at", "by", "error", "ok", "wrote"]);
@@ -262,7 +262,7 @@ test("S12: what one 'Write now' click led to can be asked by its id - none / not
   // nothing was waiting
   const f2 = await go("op-click-0002");
   assert.equal(f2.s, 200); assert.deepEqual(f2.d.wrote, []);
-  assert.deepEqual((await ask("op-click-0002")).d, { op: "op-click-0002", state: "nothing" });
+  assert.deepEqual((await ask("op-click-0002")).d, { op: "op-click-0002", state: "nothing", known: true });
   // a write that failed: its own result, not the one before
   await evCall(env, { op: "add", events: [evOf(9)] });
   globalThis.fetch = async (u, init = {}) => (init.method === "PUT" ? new Response(JSON.stringify({ message: "nope" }), { status: 403 }) : g.fetch(u, init));
@@ -283,7 +283,7 @@ test("S12: what one 'Write now' click led to can be asked by its id - none / not
   assert.equal(JSON.stringify([done, r3, down.d]).includes(PAT), false);
 });
 
-test("S12: a click that joined a running write is tied to THAT job; only the last 16 clicks are kept; an id whose job is no longer on record is 'unknown', not a guess", () => {
+test("S12: a click that joined a running write is tied to THAT job; only the last EV_OPS_MAX clicks are kept; an id whose job is no longer on record is 'unknown', not a guess", () => {
   let st = evInit(null), n = 0;
   const step = (op) => { const r = evApply(st, { now: 1000, ...op }); st = evInit(JSON.parse(JSON.stringify(r.state))); return r.out; };
   const click = (id) => evApply(st, { op: "info", for: id, now: 5000 }).out.click;
@@ -307,9 +307,10 @@ test("S12: a click that joined a running write is tied to THAT job; only the las
   step({ op: "claim", by: "page", lease: 1000, new_id: "claim-p9-j0004", click: "op-third-0001", now: 3000 });
   assert.deepEqual(evApply(st, { op: "info", for: "op-third-0001", now: 3500 }).out.click, { state: "running" });
   assert.deepEqual(evApply(st, { op: "info", for: "op-third-0001", now: 9000 }).out.click, { state: "expired" });
-  // 16 more clicks push the oldest out; nine more jobs push the first job's result out
-  for (let i = 0; i < 16; i += 1) step({ op: "claim", by: "page", lease: 1000, new_id: "claim-p9-k" + String(i).padStart(4, "0"), click: "op-more-" + String(i).padStart(4, "0"), now: 10000 + i * 5000 });
-  assert.equal(st.ops.length, 16);
+  // EV_OPS_MAX more clicks push the oldest out; more jobs push the first job's result out
+  assert.equal(EV_OPS_MAX, 64);
+  for (let i = 0; i < EV_OPS_MAX; i += 1) step({ op: "claim", by: "page", lease: 1000, new_id: "claim-p9-k" + String(i).padStart(4, "0"), click: "op-more-" + String(i).padStart(4, "0"), now: 10000 + i * 5000 });
+  assert.equal(st.ops.length, EV_OPS_MAX);
   assert.deepEqual(click("op-first-0001"), { state: "none" });
-  assert.equal(evApply(st, { op: "info", for: "op-more-0000", now: 200000 }).out.click.state, "unknown", "its job's result is no longer kept: not known");
+  assert.equal(evApply(st, { op: "info", for: "op-more-0000", now: 10000 + EV_OPS_MAX * 5000 + 100000 }).out.click.state, "unknown", "its job's result is no longer kept: not known");
 });

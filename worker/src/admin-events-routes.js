@@ -439,13 +439,16 @@ export async function eventsGet(env, url, opts = {}) {
     const info = await evCall(env, { op: "info", for: op }).catch(() => null);
     if (!info || !info.click) return { status: 503, body: { error: "The queue could not be asked just now, so what became of that write is not known.", unavailable: true } };
     const k = info.click;
-    //   none     the queue never saw this id: the click started no write
+    //   none     the queue has NO RECORD of this id. That is not proof of anything: the click may not have
+    //            arrived yet (it can still start a write), or its record is no longer kept (the last EV_OPS_MAX
+    //            are). The outcome is unknown - `known: false`.
     //   nothing  nothing was waiting: nothing was written
     //   running  the write it started (or joined) has not finished
     //   done     finished: `result` (of the job it started or joined)
     //   unknown  it started or joined a write, but that job's result is no longer kept / the job never reported
     const state = k.state === "none" || k.state === "nothing" || k.state === "running" || k.state === "done" ? k.state : "unknown";
-    return { status: 200, body: { op, state, ...(k.joined ? { joined: true } : {}), ...(state === "done" ? { result: lastResult(k.result) } : {}) } };
+    // known: true only for a record that settles it (nothing / running / done)
+    return { status: 200, body: { op, state, known: state === "nothing" || state === "running" || state === "done", ...(k.joined ? { joined: true } : {}), ...(state === "done" ? { result: lastResult(k.result) } : {}) } };
   }
   const cfg = await loadEventsCfg(env);
   if (cfg.unavailable) return { status: 503, body: { error: "The settings of the event files could not be read just now. Nothing was changed; try again.", unavailable: true } };
@@ -539,12 +542,29 @@ export async function eventsPost(env, b, opts = {}) {
   // The queue object takes the change first and gives it its revision (one higher than before). Only then is it
   // saved: a job made for the settings before can no longer write or take events out of the queue. If the object
   // does not take it, nothing is changed anywhere.
-  const m = await evCall(env, { op: "cfg_set", cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity }, base: old.rev }).catch(() => null);
-  if (!m || !m.ok || !m.cfg) return { status: 503, body: { error: m && m.conflict ? "The settings of the event files were changed by another save just now. Nothing was changed; reload and try again." : "The settings of the event files could not be saved just now. Nothing was changed; try again.", unavailable: true } };
+  let m = await evCall(env, { op: "cfg_set", cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity }, base: old.rev }).catch(() => null);
+  // An explicit refusal: the queue said no. Only this may say "nothing was changed".
+  if (m && !m.ok) return { status: 503, body: { error: m.conflict ? "The settings of the event files were changed by another save just now. Nothing was changed by this one; reload and try again." : "The queue did not take these settings. Nothing was changed; try again.", unavailable: true } };
+  let ackLost = false;
+  if (!m || !m.cfg) {
+    // S12 (piece 8c): NO answer is not a refusal - the queue may have taken the save and only its answer was
+    // lost. The settings are read back from the queue (never sent again): one revision higher with exactly these
+    // values = saved; still the revision this save started from = not saved; anything else, or no answer again =
+    // unknown, and the page is told so.
+    const back = await evCall(env, { op: "cfg_get" }).catch(() => null);
+    const b = back && back.cfg ? normEventsCfg(back.cfg) : null;
+    if (b && b.rev === old.rev + 1 && b.on === cfg.on && b.repo === cfg.repo && b.branch === cfg.branch && b.identity === cfg.identity) { m = { ok: true, cfg: b }; ackLost = true; }
+    else if (back && !back.cfg && old.rev === 0) return { status: 503, body: { error: "The settings of the event files could not be saved just now. They were read back: nothing was changed. Try again.", unavailable: true } };
+    else if (b && b.rev === old.rev) return { status: 503, body: { error: "The settings of the event files could not be saved just now. They were read back: nothing was changed. Try again.", unavailable: true } };
+    else return { status: 503, body: { error: "Outcome unknown: the queue did not answer, so the settings may or may not be saved. Reload to see the saved state before you save again.", unavailable: true, unknown: true } };
+  }
   cfg.rev = m.cfg.rev;
   let copied = true;
   try { await env.STATE.put(EVENTS_CFG_KEY, JSON.stringify(cfg)); } catch (e) { copied = false; warn("settings copy to KV failed (the queue has them)", e); }
   const moved = old.repo && cfg.repo && (old.repo !== cfg.repo || old.branch !== cfg.branch);
+  if (ackLost) return { status: 200, body: { ok: true, cfg, ack_lost: true, ...(copied ? {} : { copy_pending: true }),
+      note: "Saved. The queue's first answer was lost, so the settings were read back from it: they are saved. Whether a write to the place before was still running at that moment is not known; such a write starts at most a few more writes there, nothing after that." },
+    log: `event files: ${cfg.on ? "ON" : "OFF"}${cfg.repo ? `, repo ${cfg.repo}, branch ${cfg.branch}, identity ${cfg.identity}` : ""} (the queue's answer was lost; read back)` };
   return { status: 200, body: { ok: true, cfg, ...(copied ? {} : { copy_pending: true }), ...(m && (m.revoked || m.may_start) ? { may_start: Number(m.may_start) || 0, note: m.may_start
       ? `${m.revoked ? "A write to the old place was still running" : "An earlier write to the old place may not be over"}, and ${m.may_start === 1 ? "one file" : m.may_start + " files"} had already been cleared for writing: at most ${m.may_start} more write${m.may_start === 1 ? "" : "s"} to the old place may still start. Nothing after that. What it wrote stays there; the waiting events go to the new place.`
       : "A write to the old place was still running. It starts no further write. What it wrote stays there; the waiting events go to the new place." } : {}) },
