@@ -153,7 +153,10 @@ test("3b (c): the mirror adds no wait - a never-resolving shadow binding delays 
   // the cron: the reconcile is handed to waitUntil and never awaited by scheduled()
   const c = await cron(env);
   assert.ok(!c.r.timeout, "scheduled() returned while the reconcile hangs");
-  assert.ok(s.log.some((x) => x.type === "active_connections"), "the reconcile started");
+  // the reconcile reads the profiles and hashes the client keys before its first binding call: wait for it (bounded)
+  const started = await within((async () => { while (!s.log.some((x) => x.type === "active_connections")) await new Promise((r) => setTimeout(r, 5)); })(), 2000);
+  assert.ok(!started.timeout, "the reconcile started in the background");
+  assert.equal(s.done(), 0, "... and hangs, while scheduled() has long returned");
   s.release();
   await settle(ctx); await settle(c.ctx);
   assert.ok(s.done() >= 2, "released: the background work finished");
