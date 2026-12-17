@@ -1684,7 +1684,8 @@ $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};
 /* events card */
-let evD=null,evW=null,evOk=false,evBusy=false,evUnk=false,evPend=null;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
+/* piece 8e: evGen counts the actions of this card (Save, Write now, Try again, I have checked). Every reply is used only if no newer action has started since its request was sent; evSeq orders the card's own reads the same way. */
+let evD=null,evW=null,evOk=false,evBusy=false,evUnk=false,evPend=null,evGen=0,evSeq=0;const evTime=(a)=>String(a||"").replace("T"," ").slice(0,16)+" UTC";const evErr=(d,s)=>'<span class="err">'+esc((d&&d.error)||("error "+s))+"</span>";
 const evSay=(t,ok)=>{$("evmsg").innerHTML='<span class="'+(ok?"ok":"err")+'">'+esc(t)+"</span>"};
 const evApi=async(p,b,ms)=>{try{return await api(p,b,ms)}catch(e){return {s:0,d:null,lost:true}}};
 const evId=()=>{const a=new Uint8Array(12);if(typeof crypto!=="undefined"&&crypto.getRandomValues)crypto.getRandomValues(a);else for(let i=0;i<a.length;i++)a[i]=Math.floor(Math.random()*256);return "op-"+Array.from(a,(b)=>b.toString(16).padStart(2,"0")).join("")};
@@ -1692,9 +1693,12 @@ const evForm=()=>({on:$("evon").checked,repo:$("evrepo").value.trim(),branch:$("
 const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!==!!c.on||f.repo!==c.repo||(f.branch||"main")!==(c.branch||"main")};
 function evGate(){const ok=evOk&&!evBusy&&!evUnk&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
 const pre=evD&&evD.cfg_unconfirmed?"Saved state unconfirmed - reload (Try again). Last known: ":"Saved: ";$("evnote").textContent=!evOk?"":(evD.cfg.repo?pre+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:pre+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
-async function evLoad(fill){if(!onPage("overview"))return false;const r=await evApi("/admin/api/events"),s=r.s,d=r.d;
+/* -> true: shown; false: could not be loaded; null: the answer was overtaken (a newer action or a newer read) and was dropped untouched */
+async function evLoad(fill){if(!onPage("overview"))return false;const g=evGen,q=++evSeq,r=await evApi("/admin/api/events"),s=r.s,d=r.d;
+if(g!==evGen||q!==evSeq)return null;
 if(s!==200||!d||!d.cfg){if(s!==401){if(r.lost)evSay("The server could not be reached. Nothing was loaded; what you typed is still here.");else $("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
 if(d.cfg_unconfirmed&&evOk&&evD.cfg.rev>d.cfg.rev)d.cfg=evD.cfg;
+else if(evOk&&Number.isFinite(evD.cfg.rev)&&d.cfg.rev<evD.cfg.rev){/* settings older than the ones already shown never replace them */evSay("An older answer arrived late and was not used. Press Try again; if this stays, reload the page.");$("evretry").hidden=false;evGate();return false}
 const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;evUnk=!!evPend;$("evretry").hidden=!(d.cfg_unconfirmed||evPend);const c=d.cfg,o=d.outbox,l=d.last,rc=d.receipts;
 if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
 const n=o?o.count+(o.unqueued||0):0,nf=o&&o.full?o.full.length:0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",nf?nf+(nf===1?" week file is":" week files are")+" full; "+(nf===1?"its":"their")+" events wait":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
@@ -1703,39 +1707,39 @@ $("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+e
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
 sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
 for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
-$("evretry").onclick=async()=>{$("evmsg").textContent="loading…";const ok=await evLoad();if(evPend)await evCheck();else if(ok)$("evmsg").textContent=evD.cfg_unconfirmed?"The saved state is still unconfirmed.":""};
+$("evretry").onclick=async()=>{if(evBusy)return;const g=++evGen;$("evmsg").textContent="loading…";const ok=await evLoad();if(g!==evGen)return;if(evPend)await evCheck();else if(ok)$("evmsg").textContent=evD.cfg_unconfirmed?"The saved state is still unconfirmed.":""};
 /* S12: what did THIS click lead to? Asked by the id that was sent with it; anything short of a clear answer is "unknown". */
-async function evCheck(){if(!evPend)return;const op=evPend.op;evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Asking the server about this write…");
+async function evCheck(){if(!evPend)return;const op=evPend.op,g=evGen;evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Asking the server about this write…");
 const r=await evApi("/admin/api/events?op="+encodeURIComponent(op)),d=r.d,st=r.s===200&&d&&d.op===op&&typeof d.state==="string"?d.state:"",res=d&&d.result;let t,ok=false;
-if(!evPend||evPend.op!==op)return;/* piece 8d: meanwhile the owner acknowledged, or clicked again: this answer is about a click no longer shown - dropped, it changes nothing */
+if(g!==evGen||!evPend||evPend.op!==op)return;/* piece 8d: meanwhile the owner acknowledged, or clicked again: this answer is about a click no longer shown - dropped, it changes nothing */
 if(st==="done"&&res&&Array.isArray(res.wrote)){ok=res.ok===true;t="The answer did not arrive, but this write is on record: it "+(ok?(res.wrote.length?"wrote "+res.wrote.join(", "):"had nothing new to write"):"failed"+(res.error?" ("+res.error+")":""))+"."}
 else if(st==="nothing"){ok=true;t="The answer did not arrive. On record for this click: nothing was waiting, so nothing was written."}
 else if(st==="running"){$("evretry").hidden=false;evSay("This write is still running. Wait a moment, then press Try again.");return}
 else if(st){/* the server answered, and has no record that settles it (none: not arrived yet, or no longer kept). Asking again can not settle it either. */
 $("evretry").hidden=false;$("evack").hidden=false;evSay("Outcome unknown - check the week list below. The server has no record that says what this click did: it may or may not have written. Try again asks the server once more. When you have looked at the files yourself, press I have checked the week list - nothing is sent again.");return}
 else{$("evretry").hidden=false;evSay("Outcome unknown - check the week list below before you write again. Then press Try again.");return}
-evPend=null;evUnk=false;$("evack").hidden=true;evGate();await evLoad();if(!evPend)evSay(t,ok)}
+evPend=null;evUnk=false;$("evack").hidden=true;evGate();evSay(t,ok);await evLoad();if(g===evGen)evSay(t,ok)}
 /* the way back after an unknown outcome: the owner looked. Reads the card again (GET only); the click is NOT sent again. */
-$("evack").onclick=async()=>{evPend=null;$("evack").hidden=true;$("evmsg").textContent="loading…";if((await evLoad())&&!evPend)evSay("The outcome of that click stays unknown. The card shows what is saved and waiting now.")};
+$("evack").onclick=async()=>{if(evBusy)return;const g=++evGen;evPend=null;$("evack").hidden=true;$("evmsg").textContent="loading…";const ok=await evLoad();if(g===evGen&&ok)evSay("The outcome of that click stays unknown. The card shows what is saved and waiting now.")};
 $("evsave").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
 if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
-let r;evBusy=true;evGate();$("evmsg").textContent="saving…";try{r=await evApi("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev})}finally{evBusy=false;evGate()}
+let r;const g=++evGen;evBusy=true;evGate();$("evmsg").textContent="saving…";try{r=await evApi("/admin/api/events",{action:"config",on,repo,branch,identity,rev:c.rev})}finally{evBusy=false;evGate()}
 if(r.lost||(r.d&&r.d.unknown===true)||(r.s===200&&!(r.d&&r.d.cfg&&Number.isFinite(r.d.cfg.rev)))){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Checking what is saved…");
-if(!(await evLoad())){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive, and what is saved could not be read. It may or may not be saved. Press Try again before you save again.");return}
+const l=await evLoad();if(g!==evGen)return;if(l===false){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive, and what is saved could not be read. It may or may not be saved. Press Try again before you save again.");return}
 if(evD.cfg_unconfirmed){evSay("Outcome unknown: the answer did not arrive, and the saved state is unconfirmed just now - reload (press Try again) before you save again.");return}
 const n=evD.cfg;if(n.rev===c.rev){evUnk=true;$("evretry").hidden=false;evGate();evSay("Outcome unknown - the save may still arrive. At the last read the saved settings were still the old ones. Reload in a moment (press Try again) before you save again. What you typed is still here; nothing is sent again by itself.")}
 else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
 else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
-const {s,d}=r;if(s!==200){await evLoad();$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
+const {s,d}=r;if(s!==200){$("evmsg").innerHTML=evErr(d,s);await evLoad();if(g!==evGen)return;$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
 if(d.cfg&&Number.isFinite(d.cfg.rev))evD.cfg=d.cfg;evGate();evSay("saved",true);if(d.note)alert(d.note);
-if(!(await evLoad(true)))evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
+const l=await evLoad(true);if(g!==evGen)return;if(l===false)evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
 $("evflush").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null,op=evId();
 if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
-let r;evBusy=true;evGate();$("evmsg").textContent="writing…";try{r=await evApi("/admin/api/events",{action:"flush",rev:c.rev,op},60000)}finally{evBusy=false;evGate()}
+let r;const g=++evGen;evBusy=true;evGate();$("evmsg").textContent="writing…";try{r=await evApi("/admin/api/events",{action:"flush",rev:c.rev,op},60000)}finally{evBusy=false;evGate()}
 if(r.lost||(r.s===200&&!(r.d&&Array.isArray(r.d.wrote)))){evPend={op};await evCheck();return}
-const {s,d}=r;await evLoad();
-$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+const {s,d}=r,out=()=>{$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
+out();await evLoad();if(g===evGen)out()};
 evGate();
 async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
 const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;

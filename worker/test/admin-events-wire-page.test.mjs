@@ -850,3 +850,131 @@ test("card S12 (piece 8d): a late answer about an EARLIER click never clears or 
   assert.equal(c.$("evflush").disabled, false);
   globalThis.fetch = realFetch;
 });
+
+// ---- piece 8e (gaOA01 re-review d3211276): the card's FINAL refresh after an operation is tied to that operation
+// holds the n-th plain GET of the card (its refresh) AFTER the server answered it, until rel() is called
+const holdRefresh = (c) => c.run(`var api0 = api, gets = 0, holdAt = 0, rel = null, hold = null, lostFlush = false;
+  api = async (p, b, ms) => {
+    if (b && b.action === "flush" && lostFlush) { lostFlush = false; await api0(p, b, ms); throw new Error("network"); }
+    if (!b && p === "/admin/api/events") { gets += 1; if (gets === holdAt) { const r = await api0(p, b, ms); await hold; return r; } }
+    return api0(p, b, ms); }`);
+const holdNext = (c) => c.run("holdAt = gets + 1; hold = new Promise((r) => { rel = r; })");
+
+test("card S12 (piece 8e): the late refresh of an EARLIER Write now never replaces the result of a later one - A wrote, B was refused: the card keeps B's refusal (A answered normally, or A's answer was lost and found by its id)", async () => {
+  for (const how of ["normal", "lost"]) {
+    const { env, cookie } = await setup();
+    const g = github();
+    globalThis.fetch = g.fetch;
+    const c = await card(env, cookie);
+    await c.run("evLoad()");
+    c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+    await c.$("evsave").onclick();
+    await c.settle();
+    const puts = () => g.calls.filter((x) => x.startsWith("PUT ")).length;
+    holdRefresh(c);
+    holdNext(c);
+    if (how === "lost") c.run("lostFlush = true");
+    const a = c.$("evflush").onclick(); // A: writes one file; its final refresh is on its way
+    await c.settle();
+    assert.equal(puts(), 1, how + ": A wrote");
+    assert.match(c.$("evmsg").textContent, how === "normal" ? /^written to events\// : /^The answer did not arrive, but this write is on record: it wrote events\//, how + ": A's result is shown at once, before its refresh");
+    assert.equal(c.$("evflush").disabled, false);
+    // one more event, and GitHub now refuses the write
+    assert.equal((await worker.fetch(new Request("https://x.workers.dev/admin/api/timer", { method: "POST", headers: { cookie, "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ minutes: 17 }) }), env, ctx)).status, 200);
+    await eventsIdle();
+    globalThis.fetch = async (u, i) => (i && i.method === "PUT" ? new Response(JSON.stringify({ message: "Resource not accessible" }), { status: 403 }) : g.fetch(u, i));
+    await c.$("evflush").onclick(); // B: refused
+    await c.settle();
+    const shownB = c.$("evmsg").innerHTML;
+    assert.match(shownB, /^<span class="err">/, how + ": B's refusal is on display");
+    assert.doesNotMatch(c.$("evmsg").textContent, /written to|it wrote/);
+    const stat = c.$("evstat").textContent;
+    c.run("rel()"); // A's old refresh arrives now
+    await a;
+    await c.settle();
+    assert.equal(c.$("evmsg").innerHTML, shownB, how + ": still B's refusal");
+    assert.doesNotMatch(c.$("evmsg").textContent, /written to|it wrote|worked/);
+    assert.equal(c.$("evstat").textContent, stat, how + ": and the status line was not put back to A's time");
+    assert.match(stat, /last write .*: failed/);
+    assert.equal(puts(), 1, "only A's file exists");
+  }
+  globalThis.fetch = realFetch;
+});
+
+test("card S12 (piece 8e): the late refresh of an earlier Write now never puts the card back to OFF after a later Save switched it ON (revision 2 stays)", async () => {
+  for (const how of ["normal", "lost"]) {
+    const { env, cookie } = await setup();
+    const g = github();
+    globalThis.fetch = g.fetch;
+    const c = await card(env, cookie);
+    await c.run("evLoad()");
+    c.$("evon").checked = false; c.$("evrepo").value = "me/site"; // revision 1: OFF, with a place to write to by hand
+    await c.$("evsave").onclick();
+    await c.settle();
+    assert.equal(c.run("evD.cfg.rev"), 1); assert.equal(c.run("evD.cfg.on"), false);
+    holdRefresh(c);
+    holdNext(c);
+    if (how === "lost") c.run("lostFlush = true");
+    const a = c.$("evflush").onclick(); // A: one write by hand; its refresh (answered with OFF, revision 1) is held
+    await c.settle();
+    assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 1);
+    c.$("evon").checked = true; c.$("evon").on.input();
+    const posts = c.t.posts.length;
+    await c.$("evsave").onclick(); // B: ON -> revision 2, confirmed
+    await c.settle();
+    assert.equal(c.t.posts.length, posts + 1);
+    assert.equal(c.run("evD.cfg.rev"), 2); assert.equal(c.run("evD.cfg.on"), true);
+    assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch main$/);
+    c.run("rel()"); // A's old refresh (OFF, revision 1) arrives
+    await a;
+    await c.settle();
+    assert.equal(c.run("evD.cfg.rev"), 2, how + ": revision 2 stays"); assert.equal(c.run("evD.cfg.on"), true);
+    assert.equal(c.$("evon").checked, true, how + ": the switch still shows ON");
+    assert.match(c.$("evnote").textContent, /^Saved: on, me\/site, branch main$/);
+    assert.match(c.$("evstat").textContent, /^On/);
+    assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>', how + ": B's message stays");
+    assert.equal(c.t.posts.length, posts + 1, "no second Save was sent");
+    assert.equal(env.AUTH_GUARD.storage.get("ev").cfg.rev, 2); assert.equal(env.AUTH_GUARD.storage.get("ev").cfg.on, true);
+  }
+  globalThis.fetch = realFetch;
+});
+
+test("card S12 (piece 8e): settings with a LOWER revision than the one shown are never applied; of two overlapping reads only the newer one is used; Try again / I have checked do nothing while a save is on its way", async () => {
+  const { env, cookie } = await setup();
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = false; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick(); await c.settle();
+  const old = JSON.parse(JSON.stringify(await c.run(`api("/admin/api/events")`))); // a full answer of revision 1
+  c.$("evon").checked = true; c.$("evon").on.input();
+  await c.$("evsave").onclick(); await c.settle();
+  assert.equal(c.run("evD.cfg.rev"), 2);
+  // (1) an answer with revision 1, with no newer action in between (e.g. from a slow path): refused by its revision
+  c.ctx = null;
+  c.run(`var api0 = api, stale = ${JSON.stringify(old)}, mode = "stale", rel = null, hold = null; api = async (p, b, ms) => { if (!b && p === "/admin/api/events") { if (mode === "stale") return JSON.parse(JSON.stringify(stale)); if (mode === "hold") { mode = ""; const r = await api0(p, b, ms); await hold; r.d.cfg = { ...r.d.cfg, branch: "from-the-older-read" }; return r; } } return api0(p, b, ms); }`);
+  assert.equal(await c.run("evLoad()"), false);
+  assert.equal(c.run("evD.cfg.rev"), 2); assert.equal(c.run("evD.cfg.on"), true); assert.equal(c.$("evon").checked, true);
+  assert.equal(c.$("evmsg").textContent, "An older answer arrived late and was not used. Press Try again; if this stays, reload the page.");
+  assert.equal(c.$("evretry").hidden, false);
+  c.run(`mode = ""`);
+  await c.$("evretry").onclick(); await c.settle();
+  assert.equal(c.$("evmsg").textContent, ""); assert.equal(c.run("evD.cfg.rev"), 2);
+  // (2) two reads overlap: the first is answered first but arrives last -> dropped (null), nothing of it is shown
+  c.run(`mode = "hold"; hold = new Promise((r) => { rel = r; })`);
+  const first = c.run("evLoad()");
+  await c.settle();
+  assert.equal(await c.run("evLoad()"), true);
+  c.run("rel()");
+  assert.equal(await first, null);
+  assert.equal(c.run("evD.cfg.branch"), "main"); assert.doesNotMatch(c.$("evnote").textContent, /from-the-older-read/);
+  // (3) while a Save is on its way, Try again and I have checked start nothing (they would make the save's answer look old)
+  c.run(`var evHoldPost = new Promise((r) => { rel = r; }), reads = 0; api = async (p, b, ms) => { if (b && b.action === "config") { const r = await api0(p, b, ms); await evHoldPost; return r; } if (!b) reads += 1; return api0(p, b, ms); }`);
+  c.$("evbranch").value = "later"; c.$("evbranch").on.input();
+  const sv = c.$("evsave").onclick();
+  await c.settle();
+  await c.$("evretry").onclick(); await c.$("evack").onclick();
+  assert.equal(c.run("reads"), 0, "no read was started");
+  c.run("rel()"); await sv; await c.settle();
+  assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
+  assert.equal(c.run("evD.cfg.branch"), "later"); assert.equal(c.run("evD.cfg.rev"), 3);
+});
