@@ -108,6 +108,18 @@ jobs:
         run: |
           mkdir -p /tmp/click-all/bundle
           PW_DIR=/tmp/pw OUT_DIR=/tmp/click-all/bundle WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/admin-click-all.mjs 2>&1 | tee /tmp/click-all/bundle/log.txt
+      - name: No made-up secret in what gets uploaded
+        if: always()
+        run: |
+          # Every canary of click-all-server.mjs holds the word CANARY; redacted text says [redacted]. A file that still
+          # holds one is removed (so it is neither uploaded nor shown in the summary) and the job fails.
+          hits=$(grep -rl --binary-files=text -e CANARY /tmp/click-all 2>/dev/null || true)
+          if [ -n "$hits" ]; then
+            echo "::error::made-up secret (canary) found in files written by the run - withheld from the artifact: $(echo "$hits" | tr "\\n" " ")"
+            echo "$hits" | xargs -r rm -f
+            exit 1
+          fi
+          echo "no canary in /tmp/click-all ($(find /tmp/click-all -type f 2>/dev/null | wc -l) files)"
       - name: Report (job summary)
         if: always()
         run: |

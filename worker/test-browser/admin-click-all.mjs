@@ -27,6 +27,9 @@
 // prefers-color-scheme light and dark: horizontal overflow, elements wider than the viewport, visible text with a contrast
 // below 4.5:1 (sampled: 4000 text nodes, 12 colour pairs per view; disabled controls and text on images are left out), and a
 // full-page screenshot <OUT_DIR>/shots/<page>-<mobile|desktop>-<light|dark>.jpg. views[] in the JSON. CLICK_ALL_NO_VIEWS=1 skips it.
+// Review fixes (piece 3d): connection rows (tr[data-id]) are controls, so the connection editor is opened and clicked;
+// attempted / succeeded / skipped / failed are counted apart and incomplete coverage FAILS (CLICK_ALL_ALLOW_INCOMPLETE=1
+// switches that off); requests to anything but the test server are aborted; no canary is printed or written.
 // Allow-list (piece 3c): EXPECTED lists answers that are right by design in this setup (today: #fmake on http). The
 // stored-state watch leaves out the bookkeeping fields of the admin doc (ADMIN_DOC_BOOKKEEPING).
 // Silent refusal (piece 3b): a 4xx answer whose server text is not visible on the page is a medium finding; with
@@ -34,15 +37,18 @@
 // Report: <OUT_DIR>/admin-click-all-report.md (summary, per-page table, viewport table, findings by severity with repro).
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdmin, CANARY } from "./click-all-server.mjs";
+// 3d: nothing this script prints or writes may hold a canary (stdout is teed into the artifact): every console.log is scrubbed.
+const scrub = (s) => { let t = String(s ?? ""); for (const v of Object.values(CANARY)) t = t.split(v).join("[redacted]"); return t; };
+{ const log = console.log.bind(console); console.log = (...a) => log(...a.map((x) => scrub(x))); }
 
 const OUT_DIR = process.env.OUT_DIR || process.env.SHOT_DIR || tmpdir();
 const OUT_FILE = join(OUT_DIR, "admin-click-all-inventory.json");
 const PAGES = ["/admin", "/admin/connections", "/admin/tokens", "/admin/apps", "/admin/commands", "/admin/server", "/admin/maintenance", "/admin/usage", "/admin/all"];
-const SELECTOR = "button, a, input, select, textarea, summary, dialog, [role=switch], [role=button], [role=tab], [role=checkbox], [role=menuitem], [role=link], [contenteditable=''], [contenteditable=true]";
+const SELECTOR = "tr[data-id], button, a, input, select, textarea, summary, dialog, [role=switch], [role=button], [role=tab], [role=checkbox], [role=menuitem], [role=link], [contenteditable=''], [contenteditable=true]";
 
 const RUN_T0 = Date.now();
 console.log("worker module: " + (process.env.WORKER_MODULE || "source"));
@@ -63,7 +69,15 @@ let browser;
 try { browser = await chromium.launch(); }
 catch (e) { console.log("FAIL Chromium did not start: " + String(e.message).split("\n")[0]); admin.close(); process.exit(2); }
 
-const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, serviceWorkers: "block" });
+// 3d: the whole browser context (page, popups, workers) may only reach the test server(s) of this run: everything else is
+// ABORTED and counted, before any navigation. Exact origin, not a prefix.
+const blocked = [];
+const localOrigin = (u) => { try { const o = new URL(String(u).replace(/^ws/, "http")).origin; return servers.some((x) => x.base === o); } catch { return false; } };
+await page.context().route("**/*", (route) => { const u = route.request().url();
+  if (localOrigin(u) || /^(data|blob|about):/.test(u)) return route.continue();
+  blocked.push(scrub(u).slice(0, 200)); return route.abort("blockedbyclient"); });
+try { if (typeof page.context().routeWebSocket === "function") await page.context().routeWebSocket(/.*/, (ws) => { if (localOrigin(ws.url())) ws.connectToServer(); else { blocked.push("ws " + scrub(ws.url()).slice(0, 200)); ws.close(); } }); } catch {}
 const problems = []; // { kind, page, text }
 let where = "(start)";
 let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
@@ -82,12 +96,12 @@ page.on("requestfinished", (r) => inflight.delete(r));
 page.on("requestfailed", (r) => { inflight.delete(r); const f = r.failure(); if (!f || !/ERR_ABORTED/.test(f.errorText)) problem("requestfailed", `${r.method()} ${r.url()} ${f ? f.errorText : ""}`); });
 page.on("response", (r) => {
   const s = r.status();
-  if (cur) { if (s >= 400) { let u = r.url(); try { const x = new URL(u); u = x.pathname + x.search; } catch {} const h = { status: s, method: r.request().method(), url: u.slice(0, 200), said: "", said_visible: false }; cur.http.push(h);
-      r.text().then((t) => { let m = t; try { const j = JSON.parse(t); m = j.error || j.message || t; } catch {} h.said = String(typeof m === "string" ? m : JSON.stringify(m)).replace(/\s+/g, " ").trim().slice(0, 300); }).catch(() => {}); } }
+  if (cur) { if (s >= 400) { let u = r.url(); try { const x = new URL(u); u = x.pathname + x.search; } catch {} const h = { status: s, method: r.request().method(), url: u.slice(0, 200), said: "", body_read: false, said_visible: false, said_stale: false }; cur.http.push(h);
+      (cur.bodies ||= []).push(r.text().then((t) => { let m = t; try { const j = JSON.parse(t); m = j.error || j.message || t; } catch {} h.said = String(typeof m === "string" ? m : JSON.stringify(m)).replace(/\s+/g, " ").trim().slice(0, 2000); h.body_read = true; }).catch(() => {})); } }
   else if (s >= 500) problem("http5xx", `${s} ${r.request().method()} ${r.url()}`);
 });
 const offsite = []; // the browser must only ever talk to our local server
-page.on("request", (r) => { const u = r.url(); if (!u.startsWith("http://localhost:") && !/^(data|blob|about):/.test(u)) offsite.push(u.slice(0, 200)); });
+page.on("request", (r) => { const u = r.url(); if (!localOrigin(u) && !/^(data|blob|about):/.test(u)) offsite.push(scrub(u).slice(0, 200)); });
 page.on("dialog", (d) => {
   if (cur) { cur.dialogs.push({ type: d.type(), message: String(d.message()).slice(0, 600) });
     (dialogMode === "accept" ? d.accept(d.type() === "prompt" ? "click-all test" : undefined) : d.dismiss()).catch(() => {}); return; }
@@ -153,7 +167,7 @@ const collect = (selector) => {
       value_length: tag === "input" || tag === "textarea" ? (secret ? null : String(el.value || "").length) : null, // never the value itself
     };
     // A stable key for piece 2: id if there is one, else tag + text/name + how many of the same came before.
-    const k0 = rec.id ? "#" + rec.id : `${tag}${type ? "[" + type + "]" : ""}:${rec.name || rec.text || rec.aria_label || rec.title || rec.placeholder || rec.href || ""}@${rec.section_id || rec.section}`;
+    const k0 = rec.id ? "#" + rec.id : tag === "tr" && el.dataset.id ? `tr[data-id=${el.dataset.id}]` : `${tag}${type ? "[" + type + "]" : ""}:${rec.name || rec.text || rec.aria_label || rec.title || rec.placeholder || rec.href || ""}@${rec.section_id || rec.section}`;
     const n = seen.get(k0) || 0; seen.set(k0, n + 1);
     rec.key = n ? `${k0}~${n + 1}` : k0;
     return rec;
@@ -179,7 +193,7 @@ const inventoryOf = async (name) => {
 
 // ---- piece 2a: click + record ----
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const redact = (s) => { let t = String(s ?? ""); for (const v of Object.values(CANARY)) t = t.split(v).join("[CANARY]"); return t; };
+const redact = scrub;
 const canariesIn = (s) => Object.entries(CANARY).filter(([, v]) => String(s).includes(v)).map(([k]) => k);
 const BAD_TEXT = /\bundefined\b|\bNaN\b|\[object Object\]/;
 const ENDS_SESSION = /log\s*out|sign\s*out|turn\b.*\boff\b|switch\b.*\boff\b|disable (the )?admin|admin (page )?off/i;
@@ -195,6 +209,15 @@ const clicks = [], findings = [], restarts = [], notReached = [];
 const live = () => page.evaluate(collect, SELECTOR);
 const usable = (c) => c.visible && !c.disabled && c.tag !== "dialog";
 const visibleText = () => page.evaluate(() => (document.body ? document.body.innerText : "")).catch(() => "");
+// 3d: no screenshot of a view that shows a canary (visible text or the value of a visible, non-password box).
+const withheld = [];
+const safeShot = async (file, opts) => {
+  let shown = null;
+  try { shown = (await page.evaluate(() => (document.body ? document.body.innerText : "") + " " + [...document.querySelectorAll("input, textarea")]
+    .filter((e) => e.type !== "password" && e.type !== "hidden" && (typeof e.checkVisibility !== "function" || e.checkVisibility())).map((e) => e.value).join(" "))); } catch { shown = null; }
+  if (shown === null || canariesIn(shown).length) { withheld.push(file); return false; }
+  await page.screenshot({ path: join(SHOT_DIR, file), ...opts }); return true;
+};
 // 3a: everything the server stores (the whole KV, not only "profiles": an added token stayed for the next click before).
 // 3c: the admin doc (KV key "admin") is watched field by field. Its bookkeeping fields change on almost every logged
 // action and are NOT a reason to start the server fresh: log (the event list), pending / pending_* (receipts waiting for
@@ -305,7 +328,7 @@ async function useOnce(path, item, mode, known, queue) {
   const rec = { n: clicks.length + 1, page: path, key: item.key, pass: mode, path: item.path, kind: "", section: "", text: "", action: "", filled: [], ms: 0,
     events: [], http: [], dialogs: [], sent: [], message_shown: false, new_text: [], bad_text: [], canary_visible: [], navigated: "", popup: "", busy_ms: 0,
     state_changed: false, state_keys: [], screenshot: "", session_ended: false, crashes: 0, revealed: 0, skipped: false, error: "" };
-  clicks.push(rec);
+  clicks.push(rec); rec.origin = base;
   if (!(await openLogged(path))) { rec.error = "could not open the page logged in"; return rec; }
   for (const k of item.path) { // replay the clicks that make this control show
     cur = { events: [], http: [], dialogs: [] }; dialogMode = "accept";
@@ -339,9 +362,12 @@ async function useOnce(path, item, mode, known, queue) {
   rec.message_shown = fresh.length > 0;
   rec.new_text = fresh.slice(0, 6).map((l) => redact(l).slice(0, 160));
   rec.bad_text = fresh.filter((l) => BAD_TEXT.test(l)).slice(0, 5).map((l) => redact(l).slice(0, 160));
-  await sleep(50); // let the 4xx bodies arrive
-  const flat = after.replace(/\s+/g, " ");
-  for (const h of rec.http) h.said_visible = h.said.length >= 4 && flat.toLowerCase().includes(h.said.slice(0, 40).toLowerCase());
+  // 3d: wait for every 4xx body, then the FULL server text must have appeared with this click: more often in the visible
+  // text after it than before it (text that was already there, or hidden text, does not count).
+  await Promise.race([Promise.allSettled(rec.bodies || []), sleep(3000)]); delete rec.bodies;
+  { const norm = (t) => String(t).replace(/\s+/g, " ").trim().toLowerCase(), count = (hay, needle) => hay.split(needle).length - 1;
+    const flatB = norm(before), flatA = norm(await visibleText());
+    for (const h of rec.http) { const m = norm(h.said); h.said_visible = m.length >= 4 && count(flatA, m) > count(flatB, m); h.said_stale = !h.said_visible && m.length >= 4 && count(flatA, m) > 0; } }
   rec.canary_visible = canariesIn(after).filter((k) => !canariesIn(before).includes(k));
   const rel = (u) => { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } };
   if (rel(page.url()) !== rel(url0)) rec.navigated = redact(rel(page.url())).slice(0, 200);
@@ -350,7 +376,7 @@ async function useOnce(path, item, mode, known, queue) {
   rec.state_keys = srv === admin ? changedKeys(snap0, snap()).map((k) => redact(k).slice(0, 80)).slice(0, 12) : [];
   rec.state_changed = rec.state_keys.length > 0;
   if (rec.http.some((h) => h.status >= 400 && !h.said_visible) && !rec.message_shown) { // evidence for "page showed NO message"
-    try { mkdirSync(SHOT_DIR, { recursive: true }); const file = `click-${String(rec.n).padStart(4, "0")}.jpg`; await page.screenshot({ path: join(SHOT_DIR, file), type: "jpeg", quality: 60 }); rec.screenshot = "shots/" + file; } catch {}
+    try { mkdirSync(SHOT_DIR, { recursive: true }); const file = `click-${String(rec.n).padStart(4, "0")}.jpg`; rec.screenshot = (await safeShot(file, { type: "jpeg", quality: 60 })) ? "shots/" + file : "(withheld: a made-up secret was visible)"; } catch {}
   }
   if (queue && !rec.navigated && !rec.session_ended && item.path.length < MAX_DEPTH) { // controls this click made show
     for (const c of await live().catch(() => [])) if (usable(c) && !known.has(c.key)) { known.add(c.key); queue.push({ key: c.key, path: [...item.path, item.key], last: ENDS_SESSION.test(`${c.id} ${c.text} ${c.title} ${c.aria_label}`) }); rec.revealed++; }
@@ -382,7 +408,7 @@ async function clickPass(path) {
     if (Date.now() > deadline + 30000) { notReached.push({ page: path, key: item.key + " (Cancel pass)" }); continue; } // the Cancel pass may run 30 s over
     await useOnce(path, item, "dismiss", known, null);
   }
-  for (const c of clicks.slice(n0)) usedKeys.add(c.key);
+  for (const c of clicks.slice(n0)) if (!c.skipped && !c.error) usedKeys.add(c.key); // 3d: only a control that was really used
   cur = null; where = "(after the click pass)";
   console.log(`click pass on ${path}: ${clicks.length - n0} clicks in ${Math.round((Date.now() - t0) / 1000)} s, ${restarts.length - r0} server restarts, ${notReached.filter((q) => q.page === path).length} not reached`);
 }
@@ -485,8 +511,8 @@ async function viewPass() {
         Object.assign(v, await page.evaluate(measure, { maxWide: 8, maxContrast: 12, maxNodes: 4000 }));
         for (const k of ["wide", "past_right", "contrast_low"]) v[k] = JSON.parse(redact(JSON.stringify(v[k])));
         const file = `${p.replace(/^\//, "").replace(/\//g, "-")}-${vp.name}-${theme}.jpg`;
-        await page.screenshot({ path: join(SHOT_DIR, file), fullPage: true, type: "jpeg", quality: 60 });
-        v.screenshot = "shots/" + file;
+        const okShot = await safeShot(file, { fullPage: true, type: "jpeg", quality: 60 });
+        v.screenshot = okShot ? "shots/" + file : "(withheld: a made-up secret was visible)";
       } catch (e) { v.error = String(e.message).split("\n")[0].slice(0, 200); }
     }
   }
@@ -544,7 +570,7 @@ function writeReport(ctx) {
   L.push(table(["Check", "Result"], [
     ["Pages", `${PAGES.length} (${PAGES.join(", ")})`],
     ["Controls in the inventory", `${ctx.totals.controls} (${ctx.totals.distinct} distinct, ${ctx.totals.visible} visible, ${ctx.totals.disabled} disabled)`],
-    ["Clicks", `${ctx.clickTotals.clicks} on ${ctx.clickTotals.controls_used} controls; ${ctx.clickTotals.with_dialog} asked first; ${ctx.clickTotals.state_changing} changed stored state; ${ctx.clickTotals.not_reached} not reached`],
+    ["Clicks", `${ctx.clickTotals.attempted} attempted: ${ctx.clickTotals.succeeded} succeeded, ${ctx.clickTotals.skipped} skipped, ${ctx.clickTotals.failed} failed; ${ctx.clickTotals.controls_used} of ${ctx.clickTotals.controls_attempted} controls used; ${ctx.clickTotals.with_dialog} asked first; ${ctx.clickTotals.state_changing} changed stored state; ${ctx.clickTotals.not_reached} not reached`],
     ["Page views (viewport x theme)", `${views.filter((v) => v.opened && !v.error).length}/${views.length}; ${views.filter((v) => v.overflow_px > 0).length} with horizontal overflow; ${views.filter((v) => v.contrast_low_nodes > 0).length} with text below 4.5:1`],
     ["Problems while only visiting", ctx.problems.length], ["Worker exceptions", ctx.crashes.length], ["Requests that left localhost", ctx.offsite.length], ["Canary secrets in the JSON", ctx.leaked.length ? ctx.leaked.join(", ") : 0],
   ]), "");
@@ -573,8 +599,10 @@ const EXPECTED = [
   { control: "#fmake", status: 400, method: "POST", path: "/admin/api/tokens", said: "the admin page must be opened over https",
     reason: "genuine server guard (app-manifest.js): creating a GitHub App needs an https origin; the test server is http://localhost. Not served as https on purpose: the next step would send the browser to github.com, which this test never reaches." },
 ];
-const expectedFor = (rec, h) => EXPECTED.find((e) => e.control === rec.key && e.status === h.status && e.method === h.method && h.url.split("?")[0] === e.path && h.said === e.said);
+const expectedFor = (rec, h) => EXPECTED.find((e) => e.control === rec.key && e.status === h.status && e.method === h.method && h.url.split("?")[0] === e.path && h.said === e.said
+  && h.said_visible && /^http:\/\/localhost:\d+$/.test(rec.origin || "")); // 3d: only the VISIBLE refusal on the http://localhost test server
 function buildFindings() {
+  for (const c of clicks) c.outcome = c.skipped ? "skipped" : c.error ? "failed" : "succeeded";
   const add = (severity, what, rec, detail) => findings.push({ severity, what, page: rec.page, control: rec.key, pass: rec.pass, click: rec.n, detail: redact(detail).slice(0, 400),
     repro: `log in, open ${rec.page}` + rec.path.map((k) => `, click ${k}`).join("") + (rec.filled.length ? `, fill ${rec.filled.join(", ")}` : "") + `, ${rec.action || "click"} ${rec.key}` +
       (rec.dialogs.length ? ` and ${rec.pass === "accept" ? "accept" : "cancel"} the ${rec.dialogs[0].type} dialog` : "") });
@@ -591,10 +619,12 @@ function buildFindings() {
     for (const h of rec.http) if (rec.session_ended && h.status === 401) add("info", "401 after the session ended (expected: that is how the page shows the login box)", rec, `${h.status} ${h.method} ${h.url}`);
       else if (expectedFor(rec, h)) add("info", "expected by design (allow-list)", rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said}; shown on the page: ${h.said_visible ? "yes" : "NO"}; why: ${expectedFor(rec, h).reason}`);
       else { // 3b: a 4xx whose server text is not on the page = "silent refusal" (medium; fails the run with CLICK_ALL_FAIL_SILENT=1)
-        const silent = h.status < 500 && !!h.said && !h.said_visible;
-        add(h.status >= 500 ? "high" : silent ? "medium" : h.said_visible || rec.message_shown ? "low" : "medium",
-          h.status >= 500 ? "server error (5xx)" : silent ? "silent refusal: 4xx, what the server said is not on the page" + (rec.message_shown ? " (other new text is)" : "")
-            : h.said_visible ? "4xx answer, page shows what the server said" : rec.message_shown ? "4xx answer without a server text, page showed new text" : "4xx answer without a server text, page showed NO message",
+        const silent = h.status < 500 && !h.said_visible && (!!h.said || !rec.message_shown); // 3d: an empty / unread body with nothing new on the page is silent too
+        add(h.status >= 500 ? "high" : silent ? "medium" : "low",
+          h.status >= 500 ? "server error (5xx)"
+            : silent ? (h.said ? "silent refusal: 4xx, what the server said did not appear on the page" + (h.said_stale ? " (the same text was already there before the click)" : rec.message_shown ? " (other new text did)" : "")
+              : `silent refusal: 4xx with ${h.body_read ? "an empty" : "an unread"} body and nothing new on the page`)
+            : h.said_visible ? "4xx answer, page shows what the server said" : "4xx answer without a server text, page showed new text",
           rec, `${h.status} ${h.method} ${h.url}; server said: ${h.said || "(nothing)"}; ${said}` + (rec.screenshot && !h.said_visible ? `; screenshot ${rec.screenshot}` : ""));
         if (silent) findings.at(-1).silent = true;
       }
@@ -617,10 +647,13 @@ function buildFindings() {
   const order = { high: 0, medium: 1, low: 2, info: 3 };
   findings.sort((a, b) => order[a.severity] - order[b.severity] || a.click - b.click);
   const n = (s) => findings.filter((f) => f.severity === s).length;
+  // 3d: attempted / succeeded / skipped / failed are counted apart; "controls_used" = controls with at least one succeeded use.
+  const cov = (cs) => ({ attempted: cs.length, succeeded: cs.filter((c) => c.outcome === "succeeded").length, skipped: cs.filter((c) => c.outcome === "skipped").length, failed: cs.filter((c) => c.outcome === "failed").length,
+    controls_attempted: new Set(cs.map((c) => c.key)).size, controls_used: new Set(cs.filter((c) => c.outcome === "succeeded").map((c) => c.key)).size });
   const by_page = Object.fromEntries(CLICK_PAGES.map((p) => { const cs = clicks.filter((c) => c.page === p), fs = findings.filter((f) => f.page === p), k = (s) => fs.filter((f) => f.severity === s).length;
-    return [p, { clicks: cs.length, controls_used: new Set(cs.map((c) => c.key)).size, with_dialog: cs.filter((c) => c.pass === "accept" && c.dialogs.length).length, state_changing: cs.filter((c) => c.state_changed).length,
+    return [p, { clicks: cs.length, ...cov(cs), with_dialog: cs.filter((c) => c.pass === "accept" && c.dialogs.length).length, state_changing: cs.filter((c) => c.state_changed).length,
       not_reached: notReached.filter((q) => q.page === p).length, findings: fs.length, high: k("high"), medium: k("medium"), low: k("low"), info: k("info") }]; }));
-  return { by_page, clicks: clicks.length, controls_used: new Set(clicks.map((c) => c.key)).size, with_dialog: clicks.filter((c) => c.pass === "accept" && c.dialogs.length).length,
+  return { by_page, clicks: clicks.length, ...cov(clicks), with_dialog: clicks.filter((c) => c.pass === "accept" && c.dialogs.length).length,
     state_changing: clicks.filter((c) => c.state_changed).length, server_restarts: restarts.length, not_reached: notReached.length,
     findings: findings.length, high: n("high"), medium: n("medium"), low: n("low"), info: n("info") };
 }
@@ -669,10 +702,11 @@ const totals = { controls: logged.length, visible: count((c) => c.visible), hidd
   textareas: count((c) => c.tag === "textarea"), switches: count((c) => c.role === "switch"), summaries: count((c) => c.tag === "summary"),
   dialogs: count((c) => c.tag === "dialog"), dialog_controls: count((c) => c.in_dialog), without_id: count((c) => !c.id),
   distinct: new Set(logged.map((c) => c.key)).size }; // the same control shows on several pages; "distinct" counts it once
-const json = JSON.stringify({ made_at: new Date().toISOString(), piece: "3c", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
+const rawJson = JSON.stringify({ made_at: new Date().toISOString(), piece: "3d", worker_module: process.env.WORKER_MODULE || "source", selector: SELECTOR,
   pages, totals, problems, offsite_requests: offsite, server_crashes: crashes, stubbed_outbound: servers.flatMap((s) => s.outbound), server_restarts: restarts,
-  click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
-const leaked = Object.entries(CANARY).filter(([, v]) => json.includes(v)).map(([k]) => k);
+  blocked_requests: blocked, screenshots_withheld: withheld, click_totals: clickTotals, noise_keys: [...noiseKeys].map((k) => redact(k).slice(0, 80)), findings, views, clicks, controls: inventory }, null, 1);
+const leaked = Object.entries(CANARY).filter(([, v]) => rawJson.includes(v)).map(([k]) => k); // detected (the step fails) ...
+const json = redact(rawJson); // ... and never written
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(OUT_FILE, json);
 
@@ -692,8 +726,16 @@ for (const f of findings) console.log(oneLine(`  [${f.severity}] ${f.page} | ${f
 console.log(`requests that left localhost: ${offsite.length}`); for (const u of offsite.slice(0, 20)) console.log("  " + u);
 step("inventory is not empty", logged.length > 0, `${logged.length} controls`);
 step("inventory file holds no canary secret", leaked.length === 0, leaked.join(", "));
-step("the browser only talked to the local server", offsite.length === 0, offsite.slice(0, 3).join(" "));
+step("the browser only talked to the local server (everything else is blocked)", offsite.length === 0 && blocked.length === 0, `${blocked.length} blocked: ` + [...blocked, ...offsite].slice(0, 3).join(" "));
 if (!process.env.CLICK_ALL_NO_CLICK) step("click pass ran", clicks.length > 0, CLICK_PAGES.map((p) => `${p}: ${byPage[p].clicks} clicks`).join(", ") + `; ${findings.length} findings`);
+// 3d: coverage must be complete: a control that failed, a control left when the time budget ended, a page with no succeeded use = FAIL.
+const skippedList = clicks.filter((c) => c.outcome === "skipped").map((c) => `${c.page} ${c.key} (${c.action})`);
+const incomplete = [...clicks.filter((c) => c.outcome === "failed").map((c) => `${c.page} ${c.key} (failed: ${c.error})`), ...notReached.map((q) => `${q.page} ${q.key} (not reached: time budget)`),
+  ...CLICK_PAGES.filter((p) => !byPage[p].succeeded).map((p) => `${p} (no control was used on this page)`)];
+console.log(`skipped by design (${skippedList.length}): ${skippedList.join("; ") || "none"}`);
+console.log(`UNTESTED required controls (${incomplete.length})${incomplete.length ? ":" : ""}`); for (const x of incomplete) console.log("  " + x);
+if (!process.env.CLICK_ALL_NO_CLICK && !process.env.CLICK_ALL_ALLOW_INCOMPLETE) step("every required control was used (none failed, none left when the time budget ended)", incomplete.length === 0, `${incomplete.length} untested`);
+if (withheld.length) console.log(`screenshots withheld (a made-up secret was visible): ${withheld.join(", ")}`);
 if (!process.env.CLICK_ALL_NO_VIEWS) step("viewport / theme pass ran", views.some((v) => v.opened && !v.error), `${views.filter((v) => v.opened && !v.error).length}/${views.length} page views (${VIEWPORTS.map((v) => v.width + "x" + v.height).join(", ")}; ${THEMES.join(", ")})`);
 const silentOnes = findings.filter((f) => f.silent);
 if (process.env.CLICK_ALL_FAIL_SILENT) step("no silent refusal (every 4xx text of the server is shown on the page)", silentOnes.length === 0,
@@ -705,5 +747,12 @@ const seconds = Math.round((Date.now() - RUN_T0) / 1000);
 try { const n = writeReport({ worker: process.env.WORKER_MODULE ? "bundle (as deployed)" : "source", results, failed, seconds, totals, clickTotals, byPage, pages, problems, crashes, offsite, leaked });
   console.log(`report: ${join(OUT_DIR, "admin-click-all-report.md")} (${n} bytes)`); } catch (e) { step("report written", false, String(e.message).split("\n")[0]); }
 console.log(`run time: ${seconds} s`);
+{ // 3d: no canary in ANY file this run wrote (JSON, report, screenshots, the teed log); a tainted file is deleted (log.txt is left to the workflow step)
+  const tainted = [], vals = Object.values(CANARY);
+  const scan = (f) => { const st = statSync(f); if (st.isDirectory()) { for (const e of readdirSync(f)) scan(join(f, e)); return; }
+    const b = readFileSync(f); if (vals.some((v) => b.includes(v))) { tainted.push(f); if (!/log\.txt$/.test(f)) rmSync(f, { force: true }); } };
+  try { for (const f of process.env.OUT_DIR ? [OUT_DIR] : [OUT_FILE, join(OUT_DIR, "admin-click-all-report.md"), SHOT_DIR]) if (existsSync(f)) scan(f); } catch (e) { tainted.push("scan failed: " + String(e.message).split("\n")[0]); }
+  step("no canary secret in any written file", tainted.length === 0, tainted.join(", "));
+}
 console.log(`\n${results.length - failed}/${results.length} passed`);
 process.exit(failed ? 1 : 0);
