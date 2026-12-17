@@ -20,26 +20,61 @@
 //   M10 initialisation (emptyState) is separate from loading (loadState validates); damaged state is refused unchanged,
 //      ids / counters / timestamps are validated, an unrepresentable clock is `bad_clock`, never a throw.
 //
-// Provisional defaults (gaOA01 recommendations A1-A10; owner answers O1-O7 pending) are marked PROVISIONAL below.
+// Step 2b (owner answers 2026-12-17, handoff/bridge/briefs/2026-12-17-timed-access-owner-answers.md):
+//   Q1 duration: default 60 min, NO maximum by default (max_total_minutes null = unlimited; an "until I end it" grant
+//      has end_at null). A max the owner configures still applies. No hard duration ceiling in code.
+//   Q6 limits: max_active 20 and bulk_rows 50 are settings; the code ceilings are far higher (LIMIT_CEILINGS).
+//   Q2 scope (piece 2b-2): ANY permission field may be raised temporarily (RAISE_RULES below define "raise" per field). Ending a
+//      grant reveals the current permanent base (the before-image is the truth; nothing is copied back).
+//      expires_at may be extended temporarily; the grant still ends at the EARLIER of its own end and that raised
+//      expiry. Credential visibility may be raised by NAME/policy only; the model never carries a token value.
+//      Out of scope (invariants): switching on a disabled row, global locks / kill switches, label / listing
+//      (not permissions), reviving an already-expired connection (no resurrection).
+//      Each raised field records its permanent value: before.normalized_base[field] (the before-image) and the
+//      grant-started event's `raised` list [{field, from, to}]. End / Stop / expiry / reset revert exactly those fields
+//      (admission without the grant = the permanent row). A permanent edit of a permission while the grant runs
+//      ENDS the grant (owner Q3), so the edited value is the one that remains: the edit is the new revert target.
 //
 // State (one document; the later PolicyBook stores the same records in SQLite):
 //   { stop_epoch, stop_active, feature_enabled, default_tier, seq, rows, grants, active_ids, receipts }
 //   Row   = { generation, policy_rev, row_rev, stored, raw_base, profile (normalized) } | { generation, deleted: true }
 //   Grant = { grant_id, connection_id, generation, grant_rev, start_at, end_at, stop_epoch, base_policy_rev, patch,
-//             before: { stored, raw_base, normalized_base }, actor_ref, request_id, state, ended_at?, recorded_at?, reason? }
+//             before: { stored, policy_rev, row_rev, normalized_base }, terms_hash, actor_ref, request_id, state, ended_at?,
+//             recorded_at?, reason? }
+//   Piece 2b-4 (gaOA01 PR #439 blockers 2 and 5):
+//   - before.normalized_base holds ONLY the validated permission fields (classic schema minus presentation); the raw
+//     row (opaque / unknown / possibly credential-bearing extensions) stays on the permanent revision and is
+//     referenced by (policy_rev, row_rev), never copied into a grant, receipt or event.
+//   - terms_hash binds the approved canonical patch to the grant revision (id, generation, grant_rev, stop epoch,
+//     base policy revision, start, end). Admission elevates only when the stored patch IS the canonical form of
+//     itself and its hash matches; any other patch - even a legal raise - gives the permanent profile. The hash is
+//     an integrity binding, not authentication: authenticating the storage read itself is step 3 (adapter).
 //   active_ids = grant ids whose record is still `active` (live, overdue or orphaned) - the only grants Stop looks at.
 import { normalizeProfile, TIERS, DEFAULT_TIER, glob, parseIdleDays, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem } from "./profiles.js";
 // R4: classic's own App-policy parser (pure; profiles.js already depends on it)
 import { parseFullAppPolicy } from "./full-app.js";
 
+// Owner settings (admin page) with their defaults. max_total_minutes null = no maximum (owner Q1).
 export const DEFAULT_LIMITS = Object.freeze({
-  default_minutes: 60, min_minutes: 1, max_total_minutes: 1440, ceiling_minutes: 10080, max_active: 20, hard_max_active: 50,
-  receipt_days: 7, // PROVISIONAL (A3 / O6): retry window 1..30 days; afterwards a tombstone blocks re-execution
-  reconcile_batch: 20, // M7: overdue settlements per reconcile pass; configurable up to 50
+  default_minutes: 60, min_minutes: 1, max_total_minutes: null,
+  max_active: 20, // live grants at once (owner Q6 default)
+  hard_max_active: 50, // active records incl. overdue ones awaiting reconcile (keeps Stop bounded; owner Q6 "20/50")
+  add_repos_max: 50, // repositories one grant may add with add_repos (owner Q6 rule: default 50, ceiling 1000)
+  bulk_rows: 50, // rows per bulk change (owner Q6 default; the bulk action itself is a later step)
+  receipt_days: 7, // retry / undo window, 1..30 days (owner Q6: "undo 7 days as proposed"); then a tombstone
+  reconcile_batch: 20, // M7: overdue settlements per reconcile pass
 });
-const RECEIPT_DAYS_MAX = 30, RECONCILE_MAX = 50;
+// Code ceilings: settings are clamped to these, never beyond. Deliberately far above the defaults (owner Q6:
+// no 50 ceiling while developing). There is NO duration ceiling (owner Q1).
+export const LIMIT_CEILINGS = Object.freeze({ ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+const RECEIPT_DAYS_MAX = LIMIT_CEILINGS.RECEIPT_DAYS_CEILING, RECONCILE_MAX = LIMIT_CEILINGS.RECONCILE_BATCH_CEILING;
 export const TERMINAL_REASONS = Object.freeze(["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
-export const PATCH_KEYS = Object.freeze(["tier", "add_repos", "full_app_max_risk"]);
+// Owner Q2: every permission field of the classic schema may be raised (enabled / label / listing are not).
+export const RAISABLE = Object.freeze(["tier", "expires_at", "allow_tools", "deny_tools", "repos", "write_branches", "deny_paths", "api_rules", "calls_per_minute",
+  "oauth_idle_days", "workflow_writes", "extra_tokens", "token_choice", "token_access", "full_app", "copy_needs_workflows"]);
+export const PATCH_ALIASES = Object.freeze(["add_repos", "full_app_max_risk"]); // step-2 shorthands, converted to repos / full_app
+export const PATCH_KEYS = Object.freeze([...RAISABLE, ...PATCH_ALIASES]);
+
 export const ACTOR_CLASSES = Object.freeze(["admin", "system/cron", "import", "restore"]); // M5: trusted classes, no free text
 export const ACTIONS = Object.freeze(["start", "extend", "end", "expire", "reconcile", "permanent_edit", "reset", "delete", "revoke", "stop", "resume", "disable_feature", "enable_feature"]);
 // R4: the classic editor's schema, pinned explicitly (worker/src/admin.js connection form, rf()). NOT derived from
@@ -50,7 +85,8 @@ export const CLASSIC_OWNED = Object.freeze(["tier", "enabled", "label", "expires
 // A value they refuse is refused here too (never silently normalized to a default).
 const OWNED_VALIDATORS = {
   tier: (v) => v === undefined || TIERS.includes(v),
-  expires_at: (v) => !v || Number.isFinite(Date.parse(v)), // exactly classic: empty, or a parseable date
+  // 2b-7: ONLY null (no expiry) or a parseable date string; false, 0, "", numbers, booleans, objects, arrays refused
+  expires_at: (v) => validExpiry(v),
   oauth_idle_days: (v) => parseIdleDays(v) !== undefined,
   workflow_writes: (v) => parseWorkflowWrites(v) !== undefined,
   extra_tokens: (v) => parseExtraTokens(v) !== undefined,
@@ -62,7 +98,8 @@ const OWNED_VALIDATORS = {
 // change meaning. deny_paths is NOT here (sent to the runner as an ordered list; equivalence not proven).
 export const SET_LIKE = Object.freeze(["repos", "allow_tools", "deny_tools", "write_branches", "api_rules"]);
 const FULL_APP_OWNED = ["max_risk", "allow", "deny", "tokens"];
-export const ADD_REPOS_MAX = 50; // PROVISIONAL (A9 / O2): payload cap, not an approved spec limit
+// technical input bounds for list values (payload sanity, not a scope limit)
+export const PATCH_LIST_MAX = 1000, PATCH_ENTRY_MAX = 200, PATCH_PAYLOAD_MAX = 100000; // entries a raised list may ADD to the permanent one; chars per entry
 const REPO_NAME_MAX = 140;
 const MIN = 60000;
 const MAX_MS = 8.64e15;
@@ -86,7 +123,9 @@ function receiptProblem(rid, e) {
   if (!isObj(r) || Object.getPrototypeOf(r) !== Object.prototype) return "receipt body";
   if (!Object.keys(r).every((k) => SAFE_RECEIPT_KEYS.includes(k))) return "receipt field";
   if (typeof r.ok !== "boolean" || !ACTIONS.includes(r.action) || r.request_id !== rid || r.at !== e.at) return "receipt identity";
-  if (!Object.values(r).every((v) => jsonSafe(v))) return "receipt value";
+  // typed id lists (Stop / feature-off `ended`, reconcile `settled`, edit `changed_fields`) are bounded by their own
+  // validators below (up to the 1000 ceilings), not by the generic 100-element JSON bound
+  if (!Object.entries(r).every(([k, v]) => TYPED_LISTS.has(k) || jsonSafe(v))) return "receipt value";
   // R5 round E: every key has a typed domain, and each action/outcome has its own required + allowed keys
   for (const [k, v] of Object.entries(r)) if (!own(RECEIPT_TYPES, k) || !RECEIPT_TYPES[k](v)) return "receipt type";
   const has = (k) => own(r, k);
@@ -102,6 +141,7 @@ function receiptProblem(rid, e) {
   if (!Object.keys(r).every((k) => RECEIPT_COMMON.includes(k) || spec.allow.includes(k) || req.includes(k))) return "receipt outcome";
   return null;
 }
+const TYPED_LISTS = new Set(["ended", "settled", "changed_fields"]);
 const isGid = (v) => typeof v === "string" && GRANT_ID_RE.test(v);
 const isBool = (v) => typeof v === "boolean";
 const RECEIPT_TYPES = {
@@ -111,11 +151,13 @@ const RECEIPT_TYPES = {
   grant_id: isGid, ended_grant: isGid, kept_grant: isGid,
   grant_rev: (v) => isVer(v, 1), policy_rev: (v) => isVer(v, 1), row_rev: (v) => isVer(v, 1), generation: (v) => isVer(v, 1),
   stop_epoch: (v) => isVer(v, 0), remaining: (v) => isVer(v, 0),
-  start_at: (v) => isIso(v), end_at: (v) => isIso(v), effective_end_at: (v) => isIso(v), old_end_at: (v) => isIso(v), ended_at: (v) => isIso(v), recorded_at: (v) => isIso(v),
+  // end_at / effective_end_at null = until ended (owner Q1)
+  start_at: (v) => isIso(v), end_at: (v) => v === null || isIso(v), effective_end_at: (v) => v === null || isIso(v), old_end_at: (v) => isIso(v), ended_at: (v) => isIso(v), recorded_at: (v) => isIso(v),
   changed: isBool, capped: isBool, stop_active: isBool, feature_enabled: isBool, stored: isBool, noop: isBool, permission: isBool, replay: isBool,
   reason: (v) => TERMINAL_REASONS.includes(v),
   changed_fields: (v) => Array.isArray(v) && new Set(v).size === v.length && v.every((x) => CLASSIC_OWNED.includes(x)),
-  ended: (v) => Array.isArray(v) && v.every(isGid), settled: (v) => Array.isArray(v) && v.every(isGid),
+  ended: (v) => Array.isArray(v) && v.length <= LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING && new Set(v).size === v.length && v.every(isGid),
+  settled: (v) => Array.isArray(v) && v.length <= LIMIT_CEILINGS.RECONCILE_BATCH_CEILING && new Set(v).size === v.length && v.every(isGid),
 };
 const RECEIPT_COMMON = ["ok", "action", "request_id", "at"];
 const GATE = ["stop_epoch", "stop_active", "feature_enabled"];
@@ -134,16 +176,19 @@ const RECEIPT_OK = {
 const REPO_RE = /^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/;
 const GRANT_ID_RE = /^tg_([a-f0-9]{16})_(\d{1,15})_(\d{1,15})$/;
 const FP_RE = /^[0-9a-f]{32}$/;
+// Never part of a timed grant (owner invariants): switching on a disabled row, global locks / kill switches,
+// credential VALUES (only names / policies are raisable), cosmetic fields.
 const REFUSED_FIELDS = {
-  expires_at: "connection_end_date", oauth_idle_days: "oauth_idle", enabled: "enable_row",
-  token_access: "credentials", token_choice: "credentials", extra_tokens: "credentials", token: "credentials", tokens: "credentials",
+  enabled: "enable_row", label: "not_permission", listing: "not_permission",
+  token: "credentials", tokens: "credentials", token_value: "credentials", secret: "credentials", password: "credentials", pat: "credentials", private_key: "credentials",
+  stop_active: "global_switch", feature_enabled: "global_switch", code_lock: "global_switch", lock: "global_switch", kill_switch: "global_switch", full_app_server: "global_switch",
 };
 
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const isInt = (v) => Number.isInteger(v);
 const isVer = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
-const validNow = (now) => typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= MAX_MS - DEFAULT_LIMITS.ceiling_minutes * MIN;
+const validNow = (now) => typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= MAX_MS - MIN;
 const iso = (ms) => new Date(ms).toISOString();
 const clone = (v) => (v === undefined ? undefined : structuredClone(v));
 const tierRank = (t) => TIERS.indexOf(t);
@@ -167,77 +212,285 @@ export function fingerprint(value) {
   return out;
 }
 const instant = (s) => (typeof s === "string" && s ? Date.parse(s) : NaN);
+// a stored end date: null or a parseable date string (normalizeProfile passes the value through untouched)
+const validExpiry = (v) => v === null || (typeof v === "string" && v !== "" && Number.isFinite(Date.parse(v)));
 const unexpired = (profile, now) => !profile.expires_at || instant(profile.expires_at) > now;
 
 // ---------- limits ----------
 export function resolveLimits(limits = {}) {
   const l = { ...DEFAULT_LIMITS };
-  for (const k of Object.keys(DEFAULT_LIMITS)) if (limits && isInt(limits[k]) && limits[k] > 0) l[k] = limits[k];
-  l.ceiling_minutes = Math.min(l.ceiling_minutes, DEFAULT_LIMITS.ceiling_minutes);
-  l.hard_max_active = Math.min(l.hard_max_active, DEFAULT_LIMITS.hard_max_active);
-  l.max_total_minutes = Math.min(l.max_total_minutes, l.ceiling_minutes);
-  l.max_active = Math.min(l.max_active, l.hard_max_active);
-  l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
-  l.default_minutes = Math.min(Math.max(l.default_minutes, l.min_minutes), l.max_total_minutes);
+  for (const k of Object.keys(DEFAULT_LIMITS)) if (limits && isSafePos(limits[k])) l[k] = limits[k];
+  if (limits && limits.max_total_minutes === null) l.max_total_minutes = null; // explicit "no maximum"
+  l.hard_max_active = Math.min(l.hard_max_active, LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING);
+  l.max_active = Math.min(l.max_active, LIMIT_CEILINGS.MAX_ACTIVE_CEILING, l.hard_max_active);
+  l.bulk_rows = Math.min(l.bulk_rows, LIMIT_CEILINGS.BULK_ROWS_CEILING);
+  l.add_repos_max = Math.min(l.add_repos_max, LIMIT_CEILINGS.ADD_REPOS_CEILING);
+  if (l.max_total_minutes !== null) l.min_minutes = Math.min(l.min_minutes, l.max_total_minutes);
+  l.default_minutes = Math.max(l.default_minutes, l.min_minutes);
+  if (l.max_total_minutes !== null) l.default_minutes = Math.min(l.default_minutes, l.max_total_minutes);
   l.receipt_days = Math.min(l.receipt_days, RECEIPT_DAYS_MAX);
   l.reconcile_batch = Math.min(l.reconcile_batch, RECONCILE_MAX);
   return l;
 }
+const isSafePos = (v) => Number.isSafeInteger(v) && v > 0;
+// owner Q6: validate owner settings as SAVED (admin page): refuse rather than clamp a value over its code ceiling.
+const SETTING_CEILING = { add_repos_max: "ADD_REPOS_CEILING", max_active: "MAX_ACTIVE_CEILING", hard_max_active: "HARD_MAX_ACTIVE_CEILING", bulk_rows: "BULK_ROWS_CEILING", receipt_days: "RECEIPT_DAYS_CEILING", reconcile_batch: "RECONCILE_BATCH_CEILING" };
+export function checkLimits(input = {}) {
+  if (!isObj(input)) return { ok: false, code: "bad_limit", field: "limits" };
+  for (const k of Object.keys(input)) {
+    if (!own(DEFAULT_LIMITS, k)) return { ok: false, code: "bad_limit", field: "limits" };
+    const v = input[k];
+    if (k === "max_total_minutes" && v === null) continue; // no maximum (owner Q1)
+    if (!isSafePos(v)) return { ok: false, code: "bad_limit", field: k };
+    if (own(SETTING_CEILING, k) && v > LIMIT_CEILINGS[SETTING_CEILING[k]]) return { ok: false, code: "over_ceiling", field: k, max: LIMIT_CEILINGS[SETTING_CEILING[k]] };
+  }
+  if (isSafePos(input.max_active) && isSafePos(input.hard_max_active) && input.max_active > input.hard_max_active) return { ok: false, code: "bad_limit", field: "max_active" };
+  return { ok: true, limits: resolveLimits(input) };
+}
+// owner Q6: one bulk change touches at most limits.bulk_rows rows (default 50, a setting up to BULK_ROWS_CEILING)
+export function bulkCheck(count, limits) {
+  const L = resolveLimits(limits);
+  if (!isSafePos(count)) return { ok: false, code: "bad_count", max: L.bulk_rows };
+  return count <= L.bulk_rows ? { ok: true, max: L.bulk_rows } : { ok: false, code: "too_many_rows", max: L.bulk_rows };
+}
+// a duration in minutes from `fromMs` that stays representable as an ISO instant
+const endAfter = (fromMs, minutes) => { const e = fromMs + minutes * MIN; return Number.isFinite(e) && Math.abs(e) <= MAX_MS ? e : NaN; };
 
-// ---------- patch (V1 scope) ----------
+// ---------- patch (owner Q2: any permission field may be raised) ----------
+// A patch is { field: temporary value } for RAISABLE fields (+ the two step-2 shorthands). validatePatch returns the
+// CANONICAL patch: normalized temporary values keyed by field. Each value must be a strict RAISE of the permanent
+// base under that field's rule below; the elevated view is base + patch; when the grant ends the view is simply the
+// (current) permanent base again - nothing is written back. A value classic would refuse is refused (bad_value).
 const no = (code, error, field) => ({ ok: false, code, error, ...(field ? { field } : {}) });
-export function validatePatch(patch, base, { now } = {}) {
+const CTRL_RE = /[\u0000-\u001f\u007f]/;
+const listVal = (v, max) => {
+  if (!Array.isArray(v) || v.length > max) return undefined;
+  const out = [];
+  for (const x of v) { if (typeof x !== "string") return undefined; const t = x.trim(); if (!t || t.length > PATCH_ENTRY_MAX || CTRL_RE.test(t)) return undefined; out.push(t); }
+  return out;
+};
+// The Worker matches every glob-style list (repos, tools, write branches, API rules, workflow repos) with
+// profiles.js glob(): new RegExp(..., "is") - case-insensitive WITHOUT the "u" flag. Two entries are the same for
+// enforcement exactly when this key is equal: ECMAScript non-Unicode Canonicalize per UTF-16 code unit
+// (toUpperCase of the unit; kept when that is not a single unit or would map a non-ASCII unit to ASCII). So "k" and
+// "K" are one entry, but the Kelvin sign U+212A or "ſ" stay distinct, as in the Worker.
+export function matchKey(v) {
+  const t = String(v);
+  let out = "";
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i], u = ch.toUpperCase();
+    out += u.length !== 1 || (ch.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) ? ch : u;
+  }
+  return out;
+}
+const lcSet = (a) => new Set(a.map(matchKey));
+// token names and App patterns are already canonical from their own parsers (parseTokenAccess / parseExtraTokens
+// lower-case names; parseFullAppPolicy canonicalizes patterns): compared exactly as the Worker uses them
+const exactSet = (a) => new Set(a);
+// canonical list: de-duplicated case-insensitively (enforcement matches any-of, case-insensitive), first spelling kept
+const dedupe = (a) => { const seen = new Set(); return a.filter((x) => { const k = matchKey(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
+const covers = (big, small) => { for (const x of small) if (!big.has(x)) return false; return true; }; // big ⊇ small
+const strictSuper = (v, b) => { const V = lcSet(v), B = lcSet(b); return covers(V, B) && V.size > B.size; };
+const ALL = "*";
+const idleDays = (d) => (d === null ? 30 : d === 0 ? Infinity : d);
+// workflow_writes reach: "off" = nothing, "on" = all, list = includes minus excludes ("all minus excludes" when it has
+// only exclusions). A raise must be PROVABLE from the lists alone (glob subsets are not inferred).
+function workflowRaise(v, b) {
+  if (v === "off" || stable(v) === stable(b)) return false;
+  if (b === "off" || v === "on") return b !== "on";
+  if (b === "on") return false;
+  const inc = (w) => lcSet(w.filter((x) => !x.startsWith("!"))), exc = (w) => lcSet(w.filter((x) => x.startsWith("!")).map((x) => x.slice(1)));
+  const vi = inc(v), ve = exc(v), bi = inc(b), be = exc(b);
+  if (!covers(be, ve)) return false; // v may only drop exclusions
+  if (vi.size === bi.size && covers(vi, bi) && ve.size === be.size) return false; // same lists reordered: no-op
+  if (vi.size === 0) return true; // v = all minus (a subset of b's exclusions)
+  if (bi.size === 0) return false; // b reaches "all minus", v an include list: not provable
+  return covers(vi, bi);
+}
+// reach comparisons where ALL = unrestricted
+const reachCovers = (big, small) => big === ALL || (small !== ALL && covers(big, small));
+const reachEq = (a, b) => reachCovers(a, b) && reachCovers(b, a);
+// the GitHub identities a profile may use (profiles.js tokenAccessHeader / extraTokensHeader): an allow-list in
+// token_access names main / reserve / extra tokens itself; "default" = main + reserve + extras per extra_tokens
+// ("default" = all unless read-only). Names only - never a token value.
+export function tokenIdentities(p) {
+  if (Array.isArray(p.token_access)) {
+    const s = exactSet(p.token_access);
+    return { main: s.has("main"), reserve: s.has("reserve"), extras: new Set([...s].filter((x) => x !== "main" && x !== "reserve")) };
+  }
+  const e = p.extra_tokens;
+  return { main: true, reserve: true, extras: Array.isArray(e) ? exactSet(e) : e === "all" || (e === "default" && p.tier !== "read-only") ? ALL : new Set() };
+}
+const idsCover = (a, b) => (a.main || !b.main) && (a.reserve || !b.reserve) && reachCovers(a.extras, b.extras);
+// Full App policy: an EMPTY allow-list permits every command within the risk / deny limits (full-app.js:170)
+const appAllow = (x) => (x.allow.length ? exactSet(x.allow) : ALL);
+const OPEN_LISTS = ["allow_tools", "repos", "write_branches", "api_rules"]; // [] = no restriction
+// field -> (value, base, composed-so-far) => { value } | [code, message]
+const RAISE_RULES = {
+  tier: (v, b) => (!TIERS.includes(v) ? ["bad_tier", `tier must be one of ${TIERS.join(", ")}`] : tierRank(v) <= tierRank(b.tier) ? ["not_a_raise", `tier ${v} is not above ${b.tier}`] : { value: v }),
+  // the connection's end date may be moved LATER (or removed) while the grant runs; it reverts to the permanent
+  // value when the grant ends, and the grant still ends no later than its own end_at
+  expires_at: (v, b) => {
+    if (!b.expires_at) return ["not_a_raise", "the connection has no end date"];
+    if (v === null) return { value: null };
+    if (!isIso(v)) return ["bad_value", "expires_at must be a canonical UTC instant or null"];
+    return instant(v) > instant(b.expires_at) ? { value: v } : ["not_a_raise", "expires_at is not later than the current end date"];
+  },
+  ...Object.fromEntries(OPEN_LISTS.map((k) => [k, (v, b) => {
+    // bounds count DISTINCT entries (a duplicate in the permanent list never changes the decision): raw payload up
+    // to 2x (distinct permanent + additions), canonical value = de-duplicated, at most distinct permanent + 1000
+    // the decision counts DISTINCT entries only (stored duplicates never change it); PATCH_PAYLOAD_MAX is an absolute
+    // input-size guard, independent of the permanent list
+    const room = lcSet(b[k]).size + PATCH_LIST_MAX;
+    const raw = listVal(v, PATCH_PAYLOAD_MAX);
+    const l = raw && dedupe(raw);
+    if (!l || l.length > room || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: the current entries plus up to ${PATCH_LIST_MAX} more`];
+    if (!b[k].length) return ["not_restricted", `${k} is not restricted; nothing to raise`];
+    if (!l.length) return { value: [] }; // lift the restriction
+    return strictSuper(l, b[k]) ? { value: l } : ["not_a_raise", `${k} must keep every current entry and add at least one`];
+  }])),
+  deny_tools: (v, b) => {
+    const raw = listVal(v, PATCH_PAYLOAD_MAX);
+    const l = raw && dedupe(raw);
+    if (!l) return ["bad_value", "deny_tools: a list of patterns"];
+    if (!b.deny_tools.length) return ["not_restricted", "nothing is denied"];
+    const V = lcSet(l), B = lcSet(b.deny_tools);
+    return covers(B, V) && V.size < B.size ? { value: l } : ["not_a_raise", "deny_tools may only drop current entries"];
+  },
+  deny_paths: (v, b) => { // ordered list (runner): the temporary list must be a strict subsequence of the base
+    const l = listVal(v, b.deny_paths.length);
+    if (!l) return ["bad_value", "deny_paths: a list of patterns"];
+    if (!b.deny_paths.length) return ["not_restricted", "no path is protected"];
+    let i = 0;
+    for (const x of b.deny_paths) if (i < l.length && l[i] === x) i++;
+    return i === l.length && l.length < b.deny_paths.length ? { value: l } : ["not_a_raise", "deny_paths may only drop current entries (order kept)"];
+  },
+  calls_per_minute: (v, b) => {
+    if (b.calls_per_minute === null) return ["not_restricted", "calls are not rate limited"];
+    if (v === null) return { value: null };
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return ["bad_value", "calls_per_minute: a positive number or null (unlimited)"];
+    return v > b.calls_per_minute ? { value: v } : ["not_a_raise", "calls_per_minute is not higher"];
+  },
+  // OPEN (step 3): a sign-in's idle limit is applied at token refresh; the adapter must re-apply the base on end
+  oauth_idle_days: (v, b) => {
+    const p = parseIdleDays(v);
+    if (p === undefined) return ["bad_value", "oauth_idle_days: empty, off, or 1..3650"];
+    return idleDays(p) > idleDays(b.oauth_idle_days) ? { value: p } : ["not_a_raise", "the idle limit is not longer"];
+  },
+  workflow_writes: (v, b) => {
+    const p = parseWorkflowWrites(v);
+    if (p === undefined) return ["bad_value", "workflow_writes: off, on, or a list"];
+    return workflowRaise(p, b.workflow_writes) ? { value: p } : ["not_a_raise", "workflow writes must reach more (provably) than now"];
+  },
+  // credential VISIBILITY by name only; the model never sees a token value
+  // token_access / extra_tokens are judged TOGETHER on the identities the composed profile permits (see
+  // validatePatch): here only the value itself is checked
+  extra_tokens: (v) => { const p = parseExtraTokens(v); return p === undefined ? ["bad_value", "extra_tokens: default, all, none, or token names"] : { value: p }; },
+  token_access: (v) => { const p = parseTokenAccess(v); return p === undefined ? ["bad_value", "token_access: default or token names"] : { value: p }; },
+  token_choice: (v, b) => {
+    const p = parseTokenChoice(v);
+    if (p === undefined) return ["bad_value", "token_choice: auto, user or reserve"];
+    return b.token_choice !== "auto" && p === "auto" ? { value: p } : ["not_a_raise", "only lifting a pinned identity (to auto) is a raise"];
+  },
+  full_app: (v, b) => {
+    const p = parseFullAppPolicy(v);
+    if (p === undefined) return ["bad_value", "full_app: off or a policy"];
+    if (p === "off") return ["not_a_raise", "switching App commands off is not a raise"];
+    if (!isObj(b.full_app)) return { value: p }; // this connection's App commands on (the server-wide switch stays global)
+    const o = b.full_app, pa = appAllow(p), oa = appAllow(o), pd = exactSet(p.deny), od = exactSet(o.deny);
+    const keeps = p.max_risk >= o.max_risk && reachCovers(pa, oa) && covers(od, pd) && (p.tokens === true || o.tokens !== true);
+    const more = p.max_risk > o.max_risk || !reachEq(pa, oa) || pd.size < od.size || (p.tokens === true && o.tokens !== true);
+    return keeps && more ? { value: p } : ["not_a_raise", "the App policy must permit strictly more (risk >=, every allowed command still allowed, deny only dropped)"];
+  },
+  copy_needs_workflows: (v, b) => (v !== false ? ["bad_value", "copy_needs_workflows: false"] : b.copy_needs_workflows !== true ? ["not_restricted", "copies are not restricted"] : { value: false }),
+};
+// add_repos: at most `max_repos` names (the add_repos_max setting at Start; at admission the code ceiling, so a
+// later lower setting never invalidates a grant that was valid when it started)
+export function validatePatch(patch, base, { now, admit: atAdmission = false, max_repos = DEFAULT_LIMITS.add_repos_max } = {}) {
   if (!isObj(patch)) return no("bad_patch", "patch must be an object");
   const keys = Object.keys(patch);
   if (!keys.length) return no("empty_patch", "patch changes nothing");
   for (const k of keys) {
     if (own(REFUSED_FIELDS, k)) return no(REFUSED_FIELDS[k], `a timed grant cannot change ${k}`, k);
-    if (!PATCH_KEYS.includes(k)) return no("not_allowed", `a timed grant can only ${PATCH_KEYS.join(", ")}`);
+    if (!PATCH_KEYS.includes(k)) return no("not_allowed", "not a raisable permission field");
   }
+  if (own(patch, "add_repos") && own(patch, "repos")) return no("duplicate_field", "use repos or add_repos, not both", "repos");
+  if (own(patch, "full_app_max_risk") && own(patch, "full_app")) return no("duplicate_field", "use full_app or full_app_max_risk, not both", "full_app");
   if (!isObj(base)) return no("bad_base", "no baseline profile");
   if (!validNow(now)) return no("bad_clock", "eligibility needs the current time");
   const b = normalizeProfile(base, TIERS.includes(base.tier) ? base.tier : DEFAULT_TIER);
   if (!b.enabled) return no("row_disabled", "a timed grant cannot switch on a disabled connection");
-  if (!unexpired(b, now)) return no("row_expired", "the connection has expired; a timed grant cannot extend it");
   const out = {};
-  if (own(patch, "tier")) {
-    if (!TIERS.includes(patch.tier)) return no("bad_tier", `tier must be one of ${TIERS.join(", ")}`, "tier");
-    if (tierRank(patch.tier) <= tierRank(b.tier)) return no("not_a_raise", `tier ${patch.tier} is not above ${b.tier}`, "tier");
-    out.tier = patch.tier;
+  for (const k of RAISABLE) {
+    if (!own(patch, k)) continue;
+    const r = RAISE_RULES[k](patch[k], b, { tier: out.tier || b.tier });
+    if (Array.isArray(r)) return no(r[0], r[1], k);
+    out[k] = r.value;
   }
+  // no resurrection: an expired connection cannot be revived by a grant. At admission a grant that raised the end
+  // date keeps working until the EARLIER of its own end and that raised date (checked by the caller's cutoff).
+  const exp = atAdmission && own(out, "expires_at") ? out.expires_at : b.expires_at;
+  if (exp && !(instant(exp) > now)) return no("row_expired", "the connection has expired; a timed grant cannot revive it");
+  const cap = isSafePos(max_repos) ? Math.min(max_repos, LIMIT_CEILINGS.ADD_REPOS_CEILING) : DEFAULT_LIMITS.add_repos_max;
   if (own(patch, "add_repos")) {
     const a = patch.add_repos;
-    if (!Array.isArray(a) || !a.length || a.length > ADD_REPOS_MAX) return no("bad_repos", `add_repos: 1..${ADD_REPOS_MAX} owner/repo names`, "add_repos");
+    if (!Array.isArray(a) || !a.length || a.length > cap) return no("bad_repos", `add_repos: 1..${cap} owner/repo names`, "add_repos");
     if (!b.repos.length) return no("not_restricted", "the connection already reaches every repository; nothing to add", "add_repos");
     const seen = new Set(), add = [];
     for (const r of a) {
       if (typeof r !== "string" || r.length > REPO_NAME_MAX || !REPO_RE.test(r) || r.includes("..") || r.split("/").some((p) => p === "." || p === ".."))
         return no("bad_repo", "explicit owner/repo names only (no wildcards)", "add_repos");
-      const lc = r.toLowerCase();
-      if (seen.has(lc)) return no("duplicate_repo", "a repository is listed twice", "add_repos");
-      if (b.repos.some((p) => glob(p.toLowerCase(), lc))) return no("already_allowed", "a repository is already allowed", "add_repos");
-      seen.add(lc); add.push(r);
+      const key = matchKey(r);
+      if (seen.has(key)) return no("duplicate_repo", "a repository is listed twice", "add_repos");
+      if (b.repos.some((p) => glob(p, r))) return no("already_allowed", "a repository is already allowed", "add_repos"); // the Worker's own matcher
+      seen.add(key); add.push(r);
     }
-    out.add_repos = add;
+    // canonical: the temporary repos list, validated by the SAME rule a stored canonical patch meets at admission
+    const r = RAISE_RULES.repos([...dedupe(b.repos), ...add], b);
+    if (Array.isArray(r)) return no(r[0], r[1], "add_repos");
+    out.repos = r.value;
+  }
+  // repositories ADDED by any route (add_repos or a widened repos list) are counted the same way at Start (against
+  // the owner setting add_repos_max) and at admission (against the hard ceiling: a later lowered setting never
+  // cuts a running grant). Lifting the restriction entirely (repos: []) is its own raise.
+  if (Array.isArray(out.repos) && out.repos.length) {
+    const had = lcSet(b.repos);
+    const added = new Set(out.repos.map(matchKey).filter((x) => !had.has(x))).size;
+    if (added > cap) return no("bad_repos", `at most ${cap} repositories can be added (setting add_repos_max)`, own(patch, "add_repos") ? "add_repos" : "repos");
   }
   if (own(patch, "full_app_max_risk")) {
     const r = patch.full_app_max_risk;
     if (!isInt(r) || r < 1 || r > 5) return no("bad_risk", "full_app_max_risk: 1..5", "full_app_max_risk");
-    if (!isObj(b.full_app)) return no("app_off", "App commands are off for this connection; a timed grant cannot switch them on", "full_app_max_risk");
+    if (!isObj(b.full_app)) return no("app_off", "App commands are off for this connection; use full_app to switch them on", "full_app_max_risk");
     if (r <= b.full_app.max_risk) return no("not_a_raise", `App risk ${r} is not above ${b.full_app.max_risk}`, "full_app_max_risk");
-    out.full_app_max_risk = r;
+    const c = RAISE_RULES.full_app({ ...b.full_app, max_risk: r }, b); // the canonical form, same rule as admission
+    if (Array.isArray(c)) return no(c[0], c[1], "full_app_max_risk");
+    out.full_app = c.value;
   }
+  // identities: every identity the permanent profile may use stays usable, and a raised token field must add one
+  if (own(out, "token_access") || own(out, "extra_tokens")) {
+    const before = tokenIdentities({ ...b, tier: out.tier || b.tier }), after = tokenIdentities(applyPatch(b, out));
+    if (!idsCover(after, tokenIdentities(b)) || idsCover(before, after))
+      return no("not_a_raise", "the GitHub identities it may use must strictly widen and keep every current one", own(out, "token_access") ? "token_access" : "extra_tokens");
+  }
+  if (tokenAccessProblem(applyPatch(b, out))) return no("token_conflict", "the raised token settings contradict each other (pin vs allowed tokens)", "token_choice");
   return { ok: true, patch: out };
 }
 
+// the elevated view: the permanent base with the canonical temporary values (step-2 shorthands still understood)
 export function applyPatch(base, patch) {
   const b = normalizeProfile(base, base.tier);
   const p = {};
-  if (patch.tier) p.tier = patch.tier;
+  for (const k of RAISABLE) if (own(patch, k)) p[k] = clone(patch[k]);
   if (patch.add_repos) p.repos = [...b.repos, ...patch.add_repos];
   if (patch.full_app_max_risk) p.full_app = { ...b.full_app, max_risk: patch.full_app_max_risk };
   return normalizeProfile({ ...b, ...p }, b.tier);
 }
+// the connection end date while the grant runs: a raised one (patch) or the permanent one (ms; Infinity = none)
+const expiryMs = (base, patch) => {
+  const v = isObj(patch) && own(patch, "expires_at") ? patch.expires_at : base && base.expires_at;
+  return v === null || v === undefined || v === "" ? Infinity : instant(v);
+};
 
 // ---------- state validation (M10) ----------
 // Separate from initialisation: loadState never invents a fence or a counter. Returns { ok, state } or
@@ -257,6 +510,8 @@ export function loadState(raw) {
     if (row.deleted === true) { if (Object.keys(row).length !== 2) return bad("tombstone " + id); continue; }
     if (!isVer(row.policy_rev, 1) || !isVer(row.row_rev, 1) || typeof row.stored !== "boolean" || !isObj(row.profile)) return bad("row " + id);
     if (row.stored ? !isObj(row.raw_base) : row.raw_base !== null) return bad("row raw " + id);
+    // 2b-7: the RAW stored value is checked before normalizing (normalizeProfile maps false/0/"" to null = no expiry)
+    if (row.stored && own(row.raw_base, "expires_at") && !validExpiry(row.raw_base.expires_at)) return bad("row expires_at " + id);
     // R3: the admission baseline is DERIVED from the authoritative raw row (or nothing, when inherited) and the
     // applicable default. The cached copy may differ only in a tier the default supplies; anything else is a
     // contradiction and the snapshot is refused (fail closed).
@@ -264,6 +519,7 @@ export function loadState(raw) {
     const tierFromDefault = !(row.stored && TIERS.includes(row.raw_base.tier));
     const { tier: ct, ...cachedRest } = row.profile, { tier: dt, ...derivedRest } = derived;
     if (stable(cachedRest) !== stable(derivedRest) || (!tierFromDefault && ct !== dt)) return bad("row projection " + id);
+    if (!validExpiry(derived.expires_at)) return bad("row expires_at " + id);
     derivedProfiles[id] = derived;
   }
   const active = [];
@@ -277,15 +533,31 @@ export function loadState(raw) {
     if (g.stop_epoch > raw.stop_epoch) return bad("grant epoch " + gid);
     const row = own(raw.rows, g.connection_id) ? raw.rows[g.connection_id] : null;
     if (row && g.generation > row.generation) return bad("grant generation " + gid);
-    if (!isIso(g.start_at) || !isIso(g.end_at)) return bad("grant times " + gid);
-    const s = Date.parse(g.start_at), e = Date.parse(g.end_at);
-    if (!(e > s) || e - s > DEFAULT_LIMITS.ceiling_minutes * MIN) return bad("grant interval " + gid);
+    // owner Q1: end_at null = "until ended" (no duration ceiling); a dated end must follow the start
+    if (!isIso(g.start_at) || !(g.end_at === null || isIso(g.end_at))) return bad("grant times " + gid);
+    const s = Date.parse(g.start_at), e = g.end_at === null ? Infinity : Date.parse(g.end_at);
+    if (!(e > s)) return bad("grant interval " + gid);
     if (!isObj(g.patch) || !isObj(g.before) || !isObj(g.before.normalized_base)) return bad("grant body " + gid);
-    // R6: a stored cutoff must be exactly the one its own before-image implies (absent = derived for older states)
+    // blocker 5: a before-image is exactly {stored, policy_rev, row_rev, normalized_base} with permission fields only
+    if (Object.keys(g.before).sort().join(",") !== "normalized_base,policy_rev,row_rev,stored" || typeof g.before.stored !== "boolean"
+      || !isVer(g.before.policy_rev, 1) || !isVer(g.before.row_rev, 1) || g.before.policy_rev !== g.base_policy_rev
+      || Object.keys(g.before.normalized_base).sort().join(",") !== [...PERMISSION_FIELDS].sort().join(",")) return bad("grant before " + gid);
+    { // deep: every nested value must be exactly what normalization produces (unknown nested members, wrong types,
+      // non-canonical forms are refused, never carried across a reload)
+      const nb = g.before.normalized_base;
+      if (!TIERS.includes(nb.tier) || !validExpiry(nb.expires_at) || stable(permissionView(normalizeProfile(nb, nb.tier))) !== stable(nb)) return bad("grant before " + gid);
+    }
+    // 2b-8: the stored patch's expires_at is checked RAW, before any normalization / cutoff derivation: strictly null
+    // or a parseable date string (false / 0 / "" would otherwise read as "no end date"). Other tampered-but-well-typed
+    // patch content is not damaged state: admission's canonical-terms check (2b-4) falls back to the permanent base.
+    if (own(g.patch, "expires_at") && !validExpiry(g.patch.expires_at)) return bad("grant patch " + gid);
+    if (!FP_RE.test(g.terms_hash)) return bad("grant terms " + gid);
+    // R6: a stored cutoff must be exactly the one its own before-image (+ its raised end date) implies; absent =
+    // derived for older states; null = no cutoff at all (until ended, no connection end date)
     const cut = effectiveEndMs(g, g.before.normalized_base);
-    if (!Number.isFinite(cut)) return bad("grant cutoff " + gid);
-    if (g.effective_end_at !== undefined && (!isIso(g.effective_end_at) || Date.parse(g.effective_end_at) !== cut)) return bad("grant cutoff " + gid);
-    derivedCutoffs[gid] = iso(cut);
+    if (cut === -Infinity || Number.isNaN(cut)) return bad("grant cutoff " + gid);
+    if (g.effective_end_at !== undefined && (g.effective_end_at === null ? cut !== Infinity : !isIso(g.effective_end_at) || Date.parse(g.effective_end_at) !== cut)) return bad("grant cutoff " + gid);
+    derivedCutoffs[gid] = isoOrNull(cut);
     if (g.state === "active") {
       const key = g.connection_id + ":" + g.generation;
       if (activeFor.has(key)) return bad("two active grants for one connection generation");
@@ -296,7 +568,7 @@ export function loadState(raw) {
   let ids = raw.active_ids;
   if (ids === undefined) ids = active.slice().sort();
   else if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.length !== active.length || !ids.every((x) => active.includes(x))) return bad("active_ids");
-  if (ids.length > DEFAULT_LIMITS.hard_max_active) return bad("active_ids over the hard limit");
+  if (ids.length > LIMIT_CEILINGS.HARD_MAX_ACTIVE_CEILING) return bad("active_ids over the hard limit");
   for (const [rid, r] of Object.entries(raw.receipts)) {
     if (!validRid(rid)) return bad("receipt id");
     const p = receiptProblem(rid, r);
@@ -314,16 +586,23 @@ export function loadState(raw) {
 }
 
 // ---------- admission (call-time decision; zero writes) ----------
+// effective end = the EARLIER of the grant's own end (null = until ended) and the connection end date that applies
+// while it runs (a raised expires_at from the grant's patch, else the base's). Never later than end_at. Invalid
+// data -> -Infinity (already ended).
 export function effectiveEndMs(grant, base) {
-  const end = instant(grant && grant.end_at);
-  const exp = base && base.expires_at ? instant(base.expires_at) : Infinity;
-  return Math.min(end, Number.isNaN(exp) ? -Infinity : exp);
+  if (!isObj(grant)) return -Infinity;
+  const end = grant.end_at === null ? Infinity : instant(grant.end_at);
+  const exp = expiryMs(base, grant.patch);
+  if (Number.isNaN(end) || Number.isNaN(exp)) return -Infinity;
+  return Math.min(end, exp);
 }
+const isoOrNull = (ms) => (ms === Infinity ? null : iso(ms));
 // R6: the grant generation's own effective cutoff = earlier of its end_at and the expiry of the policy it was
 // granted on (before.normalized_base). Stored as effective_end_at at start/extend; derived for older records.
 // Due ordering and terminal classification use this, never the (possibly replaced) current row's policy.
 export function grantCutoffMs(grant) {
   if (!isObj(grant)) return -Infinity;
+  if (grant.effective_end_at === null) return effectiveEndMs(grant, isObj(grant.before) ? grant.before.normalized_base : null) === Infinity ? Infinity : -Infinity;
   if (grant.effective_end_at !== undefined) return isIso(grant.effective_end_at) ? Date.parse(grant.effective_end_at) : -Infinity;
   return effectiveEndMs(grant, isObj(grant.before) ? grant.before.normalized_base : null);
 }
@@ -347,15 +626,22 @@ export function timedDecision(base, grant, ctx = {}) {
     if (!isVer(grant.base_policy_rev, 1) || grant.base_policy_rev !== policy_rev) return baseOnly("policy_rev");
     if (!isVer(grant.grant_rev, 1)) return baseOnly("grant_rev");
     if (base.enabled !== true) return baseOnly("disabled");
-    if (!unexpired(base, now)) return baseOnly("connection_expired");
-    const start = instant(grant.start_at), end = instant(grant.end_at), endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
-    if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return baseOnly("bad_interval");
-    if (end - start > DEFAULT_LIMITS.ceiling_minutes * MIN) return baseOnly("bad_interval");
+    const raisesExpiry = isObj(grant.patch) && own(grant.patch, "expires_at");
+    if (!raisesExpiry && !unexpired(base, now)) return baseOnly("connection_expired");
+    const start = instant(grant.start_at), end = grant.end_at === null ? Infinity : instant(grant.end_at);
+    const endMs = Math.min(effectiveEndMs(grant, base), grantCutoffMs(grant));
+    if (!Number.isFinite(start) || Number.isNaN(end) || !(end > start)) return baseOnly("bad_interval");
     if (!(start <= now)) return baseOnly("not_started");
-    if (!(now < endMs)) return baseOnly("ended");
-    const v = validatePatch(grant.patch, base, { now });
+    // blocker 2: eligibility at ISSUANCE - the connection was live (unexpired) at start_at (a raised expires_at can
+    // only extend a live connection, never revive one)
+    if (!unexpired(base, start)) return baseOnly("not_live_at_start");
+    if (!(now < endMs)) return baseOnly(now < end ? "connection_expired" : "ended");
+    const v = validatePatch(grant.patch, base, { now, admit: true, max_repos: LIMIT_CEILINGS.ADD_REPOS_CEILING });
     if (!v.ok) return baseOnly("bad_patch:" + v.code);
-    return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: iso(endMs) };
+    // blocker 2: only the approved canonical terms of THIS revision elevate
+    if (stable(v.patch) !== stable(grant.patch)) return baseOnly("not_canonical");
+    if (grant.terms_hash !== termsHash(grant)) return baseOnly("terms_mismatch");
+    return { profile: applyPatch(base, v.patch), elevated: true, reason: "active", effective_end_at: isoOrNull(endMs) };
   } catch {
     return baseOnly("invalid");
   }
@@ -398,9 +684,19 @@ export function activeGrantOf(state, id) {
 }
 // M8: canonical authorization view. Set-like lists: lower-case, unique, sorted (enforcement uses case-insensitive
 // any-of glob); everything else (and the cosmetic label, which is dropped) as is.
+export const PRESENTATION_ONLY = Object.freeze(["label", "listing"]);
+// the validated, non-secret permission fields of a normalized profile (what a grant may record about its base)
+export const PERMISSION_FIELDS = Object.freeze(CLASSIC_OWNED.filter((k) => !PRESENTATION_ONLY.includes(k)));
+export const permissionView = (p) => Object.fromEntries(PERMISSION_FIELDS.map((k) => [k, clone(p[k])]));
+// the approved terms of one grant revision -> 32-hex fingerprint
+export function termsHash(g) {
+  return fingerprint({ v: 1, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, grant_rev: g.grant_rev, stop_epoch: g.stop_epoch,
+    base_policy_rev: g.base_policy_rev, start_at: g.start_at, end_at: g.end_at, patch: g.patch });
+}
 export function permissionKey(p) {
-  const { label, ...rest } = p;
-  for (const k of SET_LIKE) if (Array.isArray(rest[k])) rest[k] = [...new Set(rest[k].map((x) => String(x).toLowerCase()))].sort();
+  const rest = { ...p };
+  for (const k of PRESENTATION_ONLY) delete rest[k];
+  for (const k of SET_LIKE) if (Array.isArray(rest[k])) rest[k] = [...new Set(rest[k].map(matchKey))].sort(); // the Worker's equivalence
   return stable(rest);
 }
 const changedFields = (a, b) => CLASSIC_OWNED.filter((k) => (SET_LIKE.includes(k) ? permissionKey({ [k]: a[k] }) !== permissionKey({ [k]: b[k] }) : stable(a[k]) !== stable(b[k])));
@@ -572,9 +868,13 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (live >= L.max_active) return done(refuse("too_many_grants", `at most ${L.max_active} timed grants at once`));
       // M7: overdue records awaiting reconcile also count toward the hard record bound (keeps Stop bounded)
       if (state.active_ids.length >= L.hard_max_active) return done(refuse("reconcile_pending", "overdue timed grants must be reconciled first"));
+      // owner Q1: default 60; null = until ended (only while no maximum is configured); a configured max applies
       const d = action.duration_minutes === undefined ? L.default_minutes : action.duration_minutes;
-      if (!isInt(d) || d < L.min_minutes || d > L.max_total_minutes) return done(refuse("bad_duration", `duration: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
-      const v = validatePatch(action.patch, row.profile, { now });
+      const durErr = () => done(refuse("bad_duration", L.max_total_minutes === null ? `duration: ${L.min_minutes} or more whole minutes, or null (until ended)` : `duration: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
+      if (d === null ? L.max_total_minutes !== null : !isSafePos(d) || d < L.min_minutes || (L.max_total_minutes !== null && d > L.max_total_minutes)) return durErr();
+      const endMs = d === null ? Infinity : endAfter(now, d);
+      if (Number.isNaN(endMs)) return durErr();
+      const v = validatePatch(action.patch, row.profile, { now, max_repos: L.add_repos_max });
       if (!v.ok) return done(refuse(v.code, v.error, v.field ? { field: v.field } : {}));
       if (!isVer(state.seq + 1, 1)) return done(refuse("corrupt_state", "sequence exhausted"));
       const gid = `tg_${action.id}_${row.generation}_${state.seq + 1}`;
@@ -582,15 +882,18 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       state.seq += 1;
       const g = {
         grant_id: gid, connection_id: action.id, generation: row.generation, grant_rev: 1,
-        start_at: at, end_at: iso(now + d * MIN), stop_epoch: state.stop_epoch, base_policy_rev: row.policy_rev, patch: v.patch,
-        before: { stored: row.stored, raw_base: clone(row.raw_base), normalized_base: clone(row.profile) },
+        start_at: at, end_at: isoOrNull(endMs), stop_epoch: state.stop_epoch, base_policy_rev: row.policy_rev, patch: v.patch,
+        // blocker 5: no raw row; the permanent revision is referenced, only validated permission fields are kept
+        before: { stored: row.stored, policy_rev: row.policy_rev, row_rev: row.row_rev, normalized_base: permissionView(row.profile) },
         actor_ref: actor, request_id: rid, state: "active",
       };
-      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6 (+ a raised end date)
+      g.terms_hash = termsHash(g); // blocker 2: the approved terms of revision 1
       state.grants[gid] = g;
       state.active_ids.push(gid);
       const eff = g.effective_end_at;
-      emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch) });
+      emit({ type: "grant-started", event_id: "grant-started:" + gid, grant_id: gid, connection_id: g.connection_id, generation: g.generation, before_rev: 0, after_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff, patch: clone(g.patch),
+        raised: Object.keys(g.patch).sort().map((f) => ({ field: f, from: clone(g.before.normalized_base[f]), to: clone(g.patch[f]) })) });
       return done({ ok: true, grant_id: gid, grant_rev: 1, start_at: g.start_at, end_at: g.end_at, effective_end_at: eff });
     }
     case "extend": {
@@ -602,17 +905,32 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
       if (action.stop_epoch !== state.stop_epoch || g.stop_epoch !== state.stop_epoch) return done(refuse("stale_stop", "an emergency stop or switch change happened since the request was made", { stop_epoch: state.stop_epoch }));
       if (g.generation !== row.generation) return done(refuse("stale_generation", "the grant belongs to an earlier connection", { generation: row.generation }));
       if (action.grant_rev !== g.grant_rev) return done(refuse("stale_grant", "the grant changed since the request was made", { grant_rev: g.grant_rev, end_at: g.end_at }));
+      // blocker 2: the CURRENT revision must carry its approved canonical terms; a mismatch is refused (no new hash,
+      // no elevation) - Extend never launders altered terms into a new approved revision
+      if (g.terms_hash !== termsHash(g)) return done(refuse("terms_mismatch", "the stored grant does not match its approved terms; nothing was extended"));
+      { const cv = validatePatch(g.patch, row.profile, { now, admit: true, max_repos: LIMIT_CEILINGS.ADD_REPOS_CEILING });
+        if (!cv.ok || stable(cv.patch) !== stable(g.patch)) return done(refuse("terms_mismatch", "the stored grant does not match its approved terms; nothing was extended")); }
+      if (g.end_at === null) return done(refuse("no_deadline", "this grant runs until it is ended; there is nothing to extend"));
+      // add_minutes null = turn it into an "until ended" grant (only while no maximum is configured)
       const add = action.add_minutes;
-      if (!isInt(add) || add < L.min_minutes || add > L.max_total_minutes) return done(refuse("bad_duration", `add_minutes: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
+      const unlimited = L.max_total_minutes === null;
+      if (add === null ? !unlimited : !isSafePos(add) || add < L.min_minutes || (!unlimited && add > L.max_total_minutes))
+        return done(refuse("bad_duration", unlimited ? `add_minutes: ${L.min_minutes} or more whole minutes, or null (until ended)` : `add_minutes: ${L.min_minutes}..${L.max_total_minutes} whole minutes`));
       const oldEnd = instant(g.end_at), startMs = instant(g.start_at);
-      const cap = Math.min(startMs + L.max_total_minutes * MIN, row.profile.expires_at ? instant(row.profile.expires_at) : Infinity);
-      const newEnd = Math.min(oldEnd + add * MIN, cap);
-      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: iso(grantCutoffMs(g)) });
+      // capped by a configured maximum from the start AND by the connection end date that applies while it runs
+      const cap = Math.min(unlimited ? Infinity : startMs + L.max_total_minutes * MIN, expiryMs(row.profile, g.patch));
+      const want = add === null ? Infinity : endAfter(oldEnd, add);
+      if (Number.isNaN(want)) return done(refuse("bad_duration", "the new end is not representable"));
+      const newEnd = Math.min(want, cap);
+      if (!(newEnd > oldEnd)) return done({ ok: true, changed: false, capped: true, grant_id: g.grant_id, grant_rev: g.grant_rev, end_at: g.end_at, effective_end_at: isoOrNull(grantCutoffMs(g)) });
       const old_end_at = g.end_at;
-      g.end_at = iso(newEnd); g.grant_rev += 1;
-      g.effective_end_at = iso(effectiveEndMs(g, g.before.normalized_base)); // R6
+      // add_minutes null on a connection with a finite expires_at: the cap makes the new end that expiry (a dated
+      // end_at), while start(null) keeps end_at null; the EFFECTIVE cutoff is the same expiry either way.
+      g.end_at = isoOrNull(newEnd); g.grant_rev += 1;
+      g.effective_end_at = isoOrNull(effectiveEndMs(g, g.before.normalized_base)); // R6
+      g.terms_hash = termsHash(g); // blocker 2: the approved terms of the new revision
       emit({ type: "grant-extended", event_id: `grant-extended:${g.grant_id}:${g.grant_rev}`, grant_id: g.grant_id, connection_id: g.connection_id, generation: g.generation, before_rev: g.grant_rev - 1, after_rev: g.grant_rev, grant_rev: g.grant_rev, old_end_at, new_end_at: g.end_at });
-      return done({ ok: true, changed: true, capped: newEnd < oldEnd + add * MIN, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
+      return done({ ok: true, changed: true, capped: newEnd < want, grant_id: g.grant_id, grant_rev: g.grant_rev, old_end_at, end_at: g.end_at, effective_end_at: g.effective_end_at });
     }
     case "end": {
       const g = own(state.grants, action.grant_id) ? state.grants[action.grant_id] : null;
@@ -637,7 +955,7 @@ export function applyTimed(stateIn, action, { now, limits } = {}) {
     case "reconcile": {
       // M7: bounded pass over overdue / orphaned active records, soonest deadline first. Nothing due = no change.
       const due = state.active_ids.map((gid) => state.grants[gid]).filter((g) => !isLive(g))
-        .sort((a, b) => (grantCutoffMs(a) - grantCutoffMs(b)) || a.grant_id.localeCompare(b.grant_id)); // R6: effective cutoff
+        .sort((a, b) => { const x = grantCutoffMs(a), y = grantCutoffMs(b); return x < y ? -1 : x > y ? 1 : a.grant_id.localeCompare(b.grant_id); }); // R6: effective cutoff (Infinity-safe)
       const batch = due.slice(0, L.reconcile_batch);
       for (const g of batch) settle(g);
       return done({ ok: true, settled: batch.map((g) => g.grant_id), remaining: due.length - batch.length, changed: batch.length > 0 }, { cache: false });
