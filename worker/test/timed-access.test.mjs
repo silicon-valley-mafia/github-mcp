@@ -945,8 +945,8 @@ test("R4: owned inputs validated BEFORE normalization like classic; a refused va
     assert.equal(core(r.state), core(s0), "unchanged: " + JSON.stringify(action.edit));
     assert.equal(r.events.length, 0);
   }
-  // valid classic inputs still save (empty expires_at, default idle, "off")
-  const ok = run(s0, [[partial({ expires_at: "", oauth_idle_days: "", workflow_writes: "off" }), T0 + MIN]]);
+  // valid inputs still save (no expiry = null, default idle, "off"); 2b-7: "" for expires_at is refused (null only)
+  const ok = run(s0, [[partial({ expires_at: null, oauth_idle_days: "", workflow_writes: "off" }), T0 + MIN]]);
   assert.equal(ok.receipts[0].ok, true, JSON.stringify(ok.receipts[0]));
   const dated = run(s0, [[partial({ expires_at: "2027-01-01T00:00:00.000Z" }, "r-dated"), T0 + MIN]]);
   assert.equal(dated.receipts[0].ok, true);
@@ -1874,7 +1874,7 @@ test("2b-6 blocker 5: expires_at must be null or a date STRING in every state pa
     assert.equal(loadState(bad).ok, false, "before-image " + JSON.stringify(v));
     assert.equal(admit(bad, ID, T0 + MIN).available, false);
     const row = JSON.parse(JSON.stringify(st)); row.rows[ID].raw_base = { ...row.rows[ID].raw_base, expires_at: v }; row.rows[ID].profile.expires_at = v;
-    if (v !== "") assert.equal(loadState(row).ok, false, "row " + JSON.stringify(v)); // "" normalizes to null
+    assert.equal(loadState(row).ok, false, "row " + JSON.stringify(v)); // 2b-7: "" refused too (raw value checked)
   }
   // a permanent edit / trusted replace with a non-string date is refused like any malformed date
   for (const v of [{ toString: () => "2027-01-01" }, ["2027-01-01"]]) {
@@ -1929,6 +1929,70 @@ test("2b-6 NEW b: de-duplication uses EXACTLY the Worker's matcher (Unicode look
   assert.equal(run(rg.state, [[partial({ repos: ["team/doc" + LONG_S] }, "pe3"), T0 + MIN]]).receipts[0].permission, true);
   // add_repos: a look-alike of an allowed repo is a NEW repo for the Worker (not "already_allowed")
   assert.equal(run(repos, [[start({ patch: { add_repos: ["team/doc" + LONG_S] } }), T0]]).receipts[0].code, "bad_repo", "non-ASCII is not a valid repo name anyway");
+});
+
+// ---------- piece 2b-7 (gaOA01 re-review 4ce86727) ----------
+test("2b-7 blocker 5: expires_at is ONLY null or a date string - false / 0 / '' / numbers / booleans / objects / arrays refused on every path; existing expiry intact", () => {
+  const END = isoAt(T0 + 30 * MIN);
+  const s0 = world({ [ID]: normalizeProfile({ ...BASE, expires_at: END }) });
+  const g = run(s0, [[start({ patch: { tier: "full" } }), T0]]);
+  const st = g.state, gid = g.receipts[0].grant_id;
+  assert.equal(st.rows[ID].profile.expires_at, END);
+  const BAD = [false, 0, "", 1, -1, true, NaN, {}, { at: END }, [END], undefined];
+  const rep = (raw, rid) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw } });
+  for (const v of BAD) {
+    const tag = String(v) + " " + typeof v;
+    // 1. edits: partial, whole form, trusted replace -> invalid_field, nothing changes, expiry kept, grant still runs
+    for (const action of [partial({ expires_at: v }, "e1"), form({ ...BASE, expires_at: v }, "e2"), rep({ ...BASE, expires_at: v }, "e3")]) {
+      const r = run(st, [[action, T0 + MIN]]);
+      assert.equal(r.receipts[0].code, "invalid_field", "edit " + tag);
+      assert.equal(r.receipts[0].field, "expires_at", "edit " + tag);
+      assert.equal(core(r.state), core(st), "unchanged " + tag);
+      assert.equal(r.events.length, 0);
+      assert.equal(r.state.rows[ID].profile.expires_at, END);
+      assert.equal(r.state.grants[gid].state, "active");
+      const a = admit(r.state, ID, T0 + 31 * MIN);
+      assert.equal(a.profile.expires_at, END, "expiry kept " + tag);
+      assert.equal(a.elevated, false, "no elevation past the kept expiry " + tag);
+      assert.equal(admit(r.state, ID, T0 + 2 * MIN).elevated, true);
+    }
+    // 2. raw-row reload (the cached profile keeps the real end date; only the stored raw value is bad)
+    const row = JSON.parse(JSON.stringify(st)); row.rows[ID].raw_base = { ...row.rows[ID].raw_base, expires_at: v };
+    if (v !== undefined) assert.equal(loadState(row).ok, false, "raw row " + tag);
+    // ... and also when the cached profile is made CONSISTENT with what the normalizer derives from the bad raw value
+    // (false / 0 / "" normalize to null = "no expiry"): the raw value itself must be refused, not silently cleared
+    const rowc = JSON.parse(JSON.stringify(st)); rowc.rows[ID].raw_base = { ...rowc.rows[ID].raw_base, expires_at: v };
+    rowc.rows[ID].profile = JSON.parse(JSON.stringify(normalizeProfile(rowc.rows[ID].raw_base, rowc.default_tier)));
+    if (v !== undefined) {
+      assert.equal(loadState(rowc).ok, false, "raw row (consistent cache) " + tag);
+      assert.equal(admit(rowc, ID, T0 + 31 * MIN).available, false, "damaged row never answers " + tag);
+    }
+    // 3. snapshot (before-image) reload
+    const snap = JSON.parse(JSON.stringify(st)); snap.grants[gid].before.normalized_base.expires_at = v;
+    if (v !== undefined) {
+      assert.equal(loadState(snap).ok, false, "before-image " + tag);
+      assert.equal(admit(snap, ID, T0 + MIN).elevated, false);
+    }
+    // 4. grant patch: refused at Start (nothing issued) and on reload of a stored patch
+    if (v !== undefined) {
+      const s = run(s0, [[start({ patch: { expires_at: v } }), T0]]);
+      assert.equal(s.receipts[0].ok, false, "start " + tag);
+      assert.equal(Object.keys(s.state.grants).length, 0);
+      assert.equal(s.state.rows[ID].profile.expires_at, END);
+      const gp = JSON.parse(JSON.stringify(st)); gp.grants[gid].patch = { ...gp.grants[gid].patch, expires_at: v };
+      assert.equal(loadState(gp).ok, false, "grant patch " + tag);
+      assert.equal(admit(gp, ID, T0 + MIN).elevated, false);
+    }
+  }
+  // control: null clears expiry (permission edit), a date string sets it, absent leaves it
+  assert.equal(loadState(JSON.parse(JSON.stringify(st))).ok, true);
+  const cleared = run(st, [[partial({ expires_at: null }, "ok1"), T0 + MIN]]);
+  assert.equal(cleared.receipts[0].ok, true); assert.equal(cleared.state.rows[ID].profile.expires_at, null);
+  const later = isoAt(T0 + DAY);
+  const moved = run(st, [[partial({ expires_at: later }, "ok2"), T0 + MIN]]);
+  assert.equal(moved.receipts[0].ok, true); assert.equal(moved.state.rows[ID].profile.expires_at, later);
+  const label = run(st, [[partial({ label: "x" }, "ok3"), T0 + MIN]]);
+  assert.equal(label.state.rows[ID].profile.expires_at, END);
 });
 
 // ---------- purity ----------

@@ -85,7 +85,8 @@ export const CLASSIC_OWNED = Object.freeze(["tier", "enabled", "label", "expires
 // A value they refuse is refused here too (never silently normalized to a default).
 const OWNED_VALIDATORS = {
   tier: (v) => v === undefined || TIERS.includes(v),
-  expires_at: (v) => !v || validExpiry(v), // empty, or a parseable date STRING (classic, minus non-string values)
+  // 2b-7: ONLY null (no expiry) or a parseable date string; false, 0, "", numbers, booleans, objects, arrays refused
+  expires_at: (v) => validExpiry(v),
   oauth_idle_days: (v) => parseIdleDays(v) !== undefined,
   workflow_writes: (v) => parseWorkflowWrites(v) !== undefined,
   extra_tokens: (v) => parseExtraTokens(v) !== undefined,
@@ -509,6 +510,8 @@ export function loadState(raw) {
     if (row.deleted === true) { if (Object.keys(row).length !== 2) return bad("tombstone " + id); continue; }
     if (!isVer(row.policy_rev, 1) || !isVer(row.row_rev, 1) || typeof row.stored !== "boolean" || !isObj(row.profile)) return bad("row " + id);
     if (row.stored ? !isObj(row.raw_base) : row.raw_base !== null) return bad("row raw " + id);
+    // 2b-7: the RAW stored value is checked before normalizing (normalizeProfile maps false/0/"" to null = no expiry)
+    if (row.stored && own(row.raw_base, "expires_at") && !validExpiry(row.raw_base.expires_at)) return bad("row expires_at " + id);
     // R3: the admission baseline is DERIVED from the authoritative raw row (or nothing, when inherited) and the
     // applicable default. The cached copy may differ only in a tier the default supplies; anything else is a
     // contradiction and the snapshot is refused (fail closed).
