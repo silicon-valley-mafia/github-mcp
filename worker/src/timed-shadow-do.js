@@ -308,7 +308,9 @@ export class TimedShadowCore {
       return m;
     }
     const synced = m.state === "synced";
-    if (Object.keys(m).some((k) => !["snapshot_at", "digest", "state", "reason", "generation", "at"].includes(k)) || !ISO(m.snapshot_at) || !ISO(m.at)
+    // review item 6: lifecycle = true marks an observation written by a mirrored reset / delete (not by a seed): a seed
+    // may replace it only with classic content that is provably newer (its source_at), see #seed
+    if (Object.keys(m).some((k) => !["snapshot_at", "digest", "state", "reason", "generation", "at", "lifecycle"].includes(k)) || (own(m, "lifecycle") && m.lifecycle !== true) || !ISO(m.snapshot_at) || !ISO(m.at)
       || (!synced && m.state !== "unsynchronized") || typeof m.digest !== "string" || !(DIGEST.test(m.digest) || (!synced && m.digest === "uncomparable"))
       || !(synced ? isVersion(m.generation) : m.generation === null || isVersion(m.generation))
       || (synced ? own(m, "reason") : typeof m.reason !== "string" || !m.reason)) throw new Corrupt("bad_sync");
@@ -460,6 +462,12 @@ export class TimedShadowCore {
     const snapMs = typeof a.snapshot_at === "string" ? Date.parse(a.snapshot_at) : NaN;
     if (!Number.isFinite(snapMs) || new Date(snapMs).toISOString() !== a.snapshot_at || snapMs > now + 60000) return refuse("bad_snapshot_at");
     if (!TIERS_OK.includes(a.default_tier)) return refuse("bad_default_tier");
+    // Review item 6: source_at (optional) = when classic's document that these rows were read from was last WRITTEN
+    // (its own stamp), as opposed to snapshot_at = when it was read. A row whose last observation is a mirrored
+    // reset / delete is replaced only by content written at or after that observation; a seed without source_at
+    // cannot prove that and leaves such rows alone ("stale_snapshot"). Rows last observed by a seed are unaffected.
+    if (a.source_at !== undefined && (typeof a.source_at !== "string" || !ISO(a.source_at) || Date.parse(a.source_at) > snapMs)) return refuse("bad_source_at");
+    const srcMs = a.source_at === undefined ? NaN : Date.parse(a.source_at);
     const max = resolveLimits(this.limits).bulk_rows;
     if (!Array.isArray(a.rows) || a.rows.length < 1 || a.rows.length > max) return refuse("bad_rows");
     const ids = [];
@@ -469,7 +477,7 @@ export class TimedShadowCore {
     }
     if (new Set(ids).size !== ids.length) return refuse("duplicate_id");
     let fp;
-    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows }); } catch { return refuse("bad_rows"); }
+    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows, ...(a.source_at === undefined ? {} : { source_at: a.source_at }) }); } catch { return refuse("bad_rows"); }
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -539,6 +547,7 @@ export class TimedShadowCore {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
           if (sync && sync.generation !== (cur ? cur.generation : null)) throw new Corrupt("sync_generation"); // damaged mark: refused
           if (sync && Date.parse(sync.snapshot_at) > snapMs) { results[id] = "stale_snapshot"; continue; }
+          if (sync && sync.lifecycle === true && !(srcMs >= Date.parse(sync.snapshot_at))) { results[id] = "stale_snapshot"; continue; } // item 6: old content read late
           if (inheritedStale && t.ok && inheritsTier(t.row)) { results[id] = "stale_snapshot"; continue; } // judged under a superseded default
           const sameSnap = !!sync && sync.snapshot_at === a.snapshot_at;
           // a duplicate observation reports the STORED outcome (an unsynchronized row stays unsynchronized)
@@ -699,10 +708,12 @@ export class TimedShadowCore {
           if (m && cur && m.generation !== cur.generation) throw new Corrupt("sync_generation");
           if (m && Date.parse(m.snapshot_at) > Date.parse(o.observed_at)) outcome = "stale";
           else if (!cur || cur.deleted) {
-            if (o.kind === "delete" && !cur) { // unseen row: remember the deletion so an older seed cannot recreate it
-              raw.rows[id] = { generation: 1, deleted: true };
-              marks.push([id, { snapshot_at: o.observed_at, digest: fingerprint({ deleted: true }), state: "synced", generation: 1, at }]);
-            } else outcome = "no_row";
+            // Review item 6: no row to change, but the observation still MOVES the row's last-observed version (a
+            // reset or delete of a row the shadow never saw, a repeated delete of a deleted row), so a seed from an
+            // older snapshot cannot bring the row back. An unseen row gets a deleted placeholder to carry the mark.
+            if (!cur) raw.rows[id] = { generation: 1, deleted: true };
+            marks.push([id, { snapshot_at: o.observed_at, digest: fingerprint({ deleted: true }), state: "synced", generation: cur ? cur.generation : 1, lifecycle: true, at }]);
+            if (!(o.kind === "delete" && !cur)) outcome = "no_row";
           } else if (o.kind === "reset") {
             action = { type: "reset", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin",
               ...(o.live ? { directory: { source: "oauth_directory", connection_id: id, generation: cur.generation, live: true, name: null } } : {}) };
@@ -729,7 +740,7 @@ export class TimedShadowCore {
           else {
             const row = r.state.rows[id];
             const digest = row.deleted ? fingerprint({ deleted: true }) : fingerprint({ stored: row.stored, raw: row.raw_base, tier: inheritsTier(row) ? r.state.default_tier : null });
-            marks.push([id, { snapshot_at: o.observed_at, digest, state: "synced", generation: row.generation, at }]);
+            marks.push([id, { snapshot_at: o.observed_at, digest, state: "synced", generation: row.generation, lifecycle: true, at }]);
           }
         } else if (action) outcome = "refused";
         if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");

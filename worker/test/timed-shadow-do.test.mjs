@@ -1406,7 +1406,7 @@ for (const [name, make] of BACKENDS) {
     assert.equal(d.read(ID2).available, true, "a reset row is in sync with classic");
     assert.equal(d.command(seedCmd("s11", 11, [{ id: ID2, classic: { tier: "full" } }])).results[ID2], "stale_snapshot");
     // an observation OLDER than the row's sync mark is left alone
-    d.command(seedCmd("s20", 20, [{ id: ID2, classic: null }]));
+    d.command(seedCmd("s20", 20, [{ id: ID2, classic: null }], { source_at: SNAP(20) })); // (item 6: classic's document was written again at minute 20)
     const gen = rowOf(storage, ID2).generation;
     assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID2, live: false }, ISOAT(T0 + 15 * MIN)))).mirror, "stale");
     assert.equal(rowOf(storage, ID2).generation, gen);
@@ -1523,7 +1523,8 @@ for (const [name, make] of BACKENDS) {
     const { env, log, m } = reconEnv(d);
     const classic = { version: 1, connections: { [ID]: { tier: "read-only" }, [ID2]: { tier: "read-only" } } };
     const without = { version: 1, connections: { [ID2]: { tier: "read-only" } } };
-    const tick = (data) => reconcileTick(env, { data, known: new Set(Object.keys(data.connections)), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    // (item 6: every classic save stamps the document; a returned connection means the document was written again)
+    const tick = (data) => reconcileTick(env, { data: { ...data, updated_at: ISOAT(clock.t) }, known: new Set(Object.keys(data.connections)), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
     const dels = () => log.filter((c) => c.type === "mirror" && c.observation.kind === "delete" && c.observation.id === ID).length;
     const memory = () => (m.has(RECON_DELETES_KEY) ? JSON.parse(m.get(RECON_DELETES_KEY)) : {});
     const grant = (rid) => { const row = rowOf(storage, ID); return d.command({ type: "start", request_id: rid, id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } }); };
@@ -1832,5 +1833,79 @@ for (const [name, make] of BACKENDS) {
     assert.equal(rowOf(storage, ID).generation, gen);
     const again = d.command(mirrorCmd(live));
     assert.equal(again.mirror, "replay"); assert.deepEqual(again.receipt, first.receipt);
+  });
+}
+
+// ---------- 3d review item 6: a newer lifecycle observation never loses to an older snapshot ----------
+for (const [name, make] of BACKENDS) {
+  const setup6 = () => {
+    const storage = make(), clock = { t: T0 + 45 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+    return { storage, clock, d };
+  };
+  const at = (min) => ISOAT(T0 + min * MIN);
+  const UNSEEN = "cccccccccccccccc";
+
+  test(`[${name}] 3d review item 6: the row's last-observed version moves even when nothing changes - reset@10 of an unseen row then seed@5; deletes @12 and @30 then seed@20`, () => {
+    const { storage, d } = setup6();
+    // reset at minute 10 of a row the shadow never saw, then a seed from minute 5: returned "seeded" before
+    const rs = d.command(mirrorCmd(obs({ kind: "reset", id: UNSEEN, live: true }, at(10))));
+    assert.equal(rs.mirror, "no_row", JSON.stringify(rs));
+    assert.equal(syncOf(storage, UNSEEN).snapshot_at, at(10), "the observation is remembered");
+    const s5 = d.command(seedCmd("s5", 5, [{ id: UNSEEN, classic: { tier: "full" } }], { source_at: SNAP(5) }));
+    assert.equal(s5.results[UNSEEN], "stale_snapshot", JSON.stringify(s5));
+    assert.equal(rowOf(storage, UNSEEN).deleted, true, "not seeded from the older snapshot");
+    // deletes at minutes 12 and 30, then a seed from minute 20: made the row available again before
+    assert.equal(d.command(mirrorCmd(obs({ kind: "delete", id: ID }, at(12)))).mirror, "applied");
+    const gen = rowOf(storage, ID).generation;
+    const again = d.command(mirrorCmd(obs({ kind: "delete", id: ID }, at(30))));
+    assert.equal(again.mirror, "no_row", JSON.stringify(again));
+    assert.deepEqual([syncOf(storage, ID).snapshot_at, syncOf(storage, ID).generation, rowOf(storage, ID).generation], [at(30), gen, gen], "the newer delete moved the version, not the row");
+    const s20 = d.command(seedCmd("s20", 20, [{ id: ID, classic: { tier: "read-only" } }], { source_at: SNAP(20) }));
+    assert.equal(s20.results[ID], "stale_snapshot", JSON.stringify(s20));
+    assert.equal(rowOf(storage, ID).deleted, true, "stays deleted");
+    assert.equal(d.read(ID).available, false);
+    // an OLDER observation than the remembered one changes nothing (delete@30 then reset@25)
+    const before = dump(storage);
+    assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID, live: false }, at(25)))).mirror, "stale");
+    assert.equal(dump(storage), before);
+  });
+
+  test(`[${name}] 3d review item 6: old content read late - a document written @5 and read @40 does not override a delete @10; content written after the delete does`, async () => {
+    const { storage, clock, d } = setup6();
+    assert.equal(d.command(mirrorCmd(obs({ kind: "delete", id: ID }, at(10)))).mirror, "applied");
+    // the cron reads classic at minute 40; the document it reads was last written at minute 5 (before the delete)
+    const late = d.command(seedCmd("r40", 40, [{ id: ID, classic: { tier: "read-only" } }], { source_at: SNAP(5) }));
+    assert.equal(late.results[ID], "stale_snapshot", JSON.stringify(late));
+    assert.equal(rowOf(storage, ID).deleted, true);
+    // no stamp at all = not trustworthy: the newer lifecycle observation is not overridden either
+    const blind = d.command(seedCmd("r41", 41, [{ id: ID, classic: { tier: "read-only" } }]));
+    assert.equal(blind.results[ID], "stale_snapshot", JSON.stringify(blind));
+    assert.equal(rowOf(storage, ID).deleted, true);
+    // a stamp that claims to be newer than the read itself is refused as a whole
+    const bad = d.command(seedCmd("r42", 42, [{ id: ID, classic: { tier: "read-only" } }], { source_at: SNAP(43) }));
+    assert.deepEqual([bad.ok, bad.code], [false, "bad_source_at"]);
+    // the same through the reconcile (timed-mirror.js): it sends the document's own updated_at, not its clock
+    const { env, log } = reconEnv(d);
+    const tick = (updated_at) => reconcileTick(env, { data: { version: 1, connections: { [ID]: { tier: "read-only" } }, ...(updated_at ? { updated_at } : {}) }, known: new Set([ID]), oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    await tick(at(5));
+    assert.equal(log.filter((c) => c.type === "seed").at(-1).source_at, at(5));
+    assert.equal(rowOf(storage, ID).deleted, true, "written @5, read @45: the delete @10 stands");
+    clock.t += 5 * MIN;
+    await tick(undefined);
+    assert.equal(own(log.filter((c) => c.type === "seed").at(-1), "source_at"), false, "no stamp -> none sent");
+    assert.equal(rowOf(storage, ID).deleted, true);
+    // classic writes the connection again at minute 48 (after the delete): now the row comes back
+    clock.t += 5 * MIN;
+    const r = await tick(at(48));
+    assert.equal(r.seeded, 1);
+    assert.equal(rowOf(storage, ID).deleted, undefined, "content written after the delete is accepted");
+    assert.equal(own(syncOf(storage, ID), "lifecycle"), false, "the row's last observation is a seed again");
+    // rows last observed by a seed are not affected by the stamp: an old document read again is simply in sync
+    clock.t += 5 * MIN;
+    const r2 = await tick(at(48));
+    assert.deepEqual([r2.seeded, r2.seed_refused], [1, 0]);
+    assert.equal(d.read(ID).available, true);
   });
 }

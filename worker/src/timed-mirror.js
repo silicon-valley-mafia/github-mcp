@@ -161,11 +161,15 @@ export async function reconcileTick(env, { data, known, oauth, defaultTier, batc
       // window goes out in chunks of that size, each with its own request id. Limit not stated (listing failed or an
       // older object) -> one command, as before. A refused or undelivered chunk is COUNTED, never taken for seeded.
       const lim = listedOk && Number.isSafeInteger(live.bulk_rows) && live.bulk_rows >= 1 ? live.bulk_rows : pick.length;
+      // Review item 6: the rows' freshness is the permissions document's OWN last-write stamp (data.updated_at, set by
+      // every classic save), not this run's clock. No readable stamp -> none is sent, and the object then never lets
+      // this seed replace a row whose last observation is a newer reset / delete.
+      const src = data && typeof data === "object" && ISO(data.updated_at) && Date.parse(data.updated_at) <= now ? { source_at: data.updated_at } : {};
       for (let i = 0; i < pick.length; i += lim) {
         const part = pick.slice(i, i + lim);
         let r = null;
         try {
-          r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}:${i}`, snapshot_at: at, default_tier: defaultTier,
+          r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}:${i}`, snapshot_at: at, ...src, default_tier: defaultTier,
             rows: part.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
         } catch { r = null; }
         if (r && r.ok) out.seeded += part.length; else out.seed_refused += part.length;
