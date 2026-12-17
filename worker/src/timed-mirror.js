@@ -13,7 +13,7 @@
 //   { kind: "stop",   stop_at }            classic data.paused.at of the Stop that was just written
 //   { kind: "resume", stop_at }            data.paused.at of the Stop that was just lifted
 //   { kind: "reset",  id, live }           admin reset of one connection (live = a live OAuth sign-in kept it listed)
-//   { kind: "delete", id }                 the connection row was removed by classic
+//   { kind: "delete", id [, grant] }       the connection row was removed by classic (reconcile: + the listed grant)
 //   { kind: "gate", paused, stop_at }      (reconcile only) classic's gate as read from the permissions: paused since
 //                                          stop_at, or open (stop_at null)
 // Each carries observed_at: for reset / delete the committed document's own stamp (obs.at = data.updated_at) when
@@ -49,6 +49,7 @@ export function validObservation(o, now = Date.now()) {
   if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) && Date.parse(o.observed_at) <= now + 60000;
   if (o.kind === "gate") return keys === "kind,observed_at,paused,stop_at" && typeof o.paused === "boolean" && Date.parse(o.observed_at) <= now + 60000 && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) : o.stop_at === null);
   if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN.test(o.id) && typeof o.live === "boolean";
+  if (keys === "grant,id,kind,observed_at") return o.kind === "delete" && CONN.test(o.id) && typeof o.grant === "string" && o.grant.length <= 64 && /^\d+\.\d+(_\d+\.\d+)*$/.test(o.grant);
   return keys === "id,kind,observed_at" && CONN.test(o.id);
 }
 
@@ -71,7 +72,7 @@ export function noteLifecycle(env, obs) {
 // effect (the object also orders by observed_at / stop_at, never by arrival).
 export function mirrorRequestId(o) {
   const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
-  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : "";
+  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
   return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
 
@@ -92,12 +93,21 @@ export function mirrorRequestId(o) {
 //   by the live shadow grants) and not sent again for RECON_RESEND_MS while the object keeps listing that same grant.
 //   Review item 4: the memory is pruned on every successful listing; a later grant of the same connection is new.
 export const RECON_DELETES_KEY = "timed_recon_deletes";
+// Re-review item 3: which classic rows were issued by an OAuth sign-in, remembered by the reconcile itself (KV, written
+// only while the mirror is on; classic's own documents are not touched). Classic's markers do not last: the "OAuth: "
+// label goes with a rename, and a revoke removes the index entry while a renamed row stays. An id is added while
+// classic still shows it as a sign-in (index, label, or alive in the OAuth store) - which is the case in every run that
+// can seed it, so before any shadow grant exists on it - and kept for as long as its row exists.
+export const RECON_OAUTH_KEY = "timed_recon_oauth";
 export const RECON_RESEND_MS = 24 * 3600 * 1000;
 // Review item 3: `oauth` = Set of KNOWN ids whose classic row belongs to an OAuth sign-in. A row is not proof of a
 //   live sign-in (classic removes the grant first and the row later, at worst at the 6-hour sweep), so these ids are
 //   checked against liveOAuth() exactly like rowless ones: grant gone -> delete in this run. Client keys and rows of
 //   other connections are never in `oauth`. Any candidate + live-ness unknown (null / no liveOAuth) -> no delete.
-export async function reconcileTick(env, { data, known, oauth, defaultTier, batch, now = Date.now(), liveOAuth }) {
+//   `oauthSeen` = Set of row ids classic shows as an OAuth sign-in in THIS run (also the ones too young to judge);
+//   they are added to the remembered set (RECON_OAUTH_KEY). A remembered id that classic no longer shows as one
+//   (renamed and de-indexed by a revoke) is judged like `oauth`. `keyIds` = client-key ids: never remembered / judged.
+export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier, batch, now = Date.now(), liveOAuth }) {
   try {
     if (!mirrorOn(env)) return null;
     const ns = env.TIMED_SHADOW;
@@ -109,13 +119,29 @@ export async function reconcileTick(env, { data, known, oauth, defaultTier, batc
     const ids = listedOk ? live.ids.filter((x) => CONN.test(x)) : [];
     // which grant is outstanding per listed connection (the object's "generation.seq"); "" = the listing does not say
     const gkey = (id) => { const g = listedOk && live.grants && typeof live.grants === "object" ? live.grants[id] : null; return typeof g === "string" ? g : ""; };
-    const viaOAuth = oauth instanceof Set ? oauth : new Set();
+    const viaOAuth = new Set(oauth instanceof Set ? oauth : []);
+    const seenNow = oauthSeen instanceof Set ? oauthSeen : new Set(), keys = keyIds instanceof Set ? keyIds : new Set();
+    const rows = data && typeof data === "object" && data.connections && typeof data.connections === "object" ? data.connections : null;
+    let remembered = null; // null = could not be read: nothing is forgotten in this run
+    if (env.STATE && rows) {
+      try { const v = await env.STATE.get(RECON_OAUTH_KEY, "json"); remembered = Array.isArray(v) ? v.filter((x) => typeof x === "string" && CONN.test(x)) : []; } catch { remembered = null; }
+    }
+    const rowOf = (x) => !!rows && Object.prototype.hasOwnProperty.call(rows, x);
+    if (remembered) for (const x of remembered) if (rowOf(x) && !keys.has(x) && !seenNow.has(x)) viaOAuth.add(x); // was a sign-in, classic no longer says so
     let gone = ids.filter((x) => !known.has(x) || viaOAuth.has(x)), determined = true; // determined: `gone` is classic's real answer
+    let signedIn = null, asked = false;
+    const askOAuth = async () => { if (!asked) { asked = true; if (typeof liveOAuth === "function") { try { signedIn = await liveOAuth(); } catch { signedIn = null; } } } return signedIn; };
     if (gone.length) {
-      let signedIn = null;
-      if (typeof liveOAuth === "function") { try { signedIn = await liveOAuth(); } catch { signedIn = null; } }
+      await askOAuth();
       determined = signedIn instanceof Set;
       gone = determined ? gone.filter((x) => !signedIn.has(x)) : []; // unknown -> end nothing
+    }
+    if (remembered) { // remember: shown as a sign-in now, or (when the OAuth store was read anyway) alive there; forget rows that are gone
+      const keep = new Set(remembered.filter((x) => rowOf(x) && !keys.has(x)));
+      for (const x of seenNow) if (rowOf(x) && !keys.has(x)) keep.add(x);
+      if (signedIn instanceof Set) for (const x of signedIn) if (rowOf(x) && !keys.has(x)) keep.add(x);
+      const nextIds = [...keep].sort();
+      if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); } catch { /* best effort: tried again next run */ } }
     }
     // Review item 5: classic's gate (data.paused, read with the permissions) against the shadow gate from the
     // listing. Different, or the shadow marked a gap (a missed Stop / Resume) -> ONE gate snapshot observation; the
@@ -147,9 +173,11 @@ export async function reconcileTick(env, { data, known, oauth, defaultTier, batc
       const todo = gone.filter((x) => !Object.prototype.hasOwnProperty.call(next, x));
       out.skipped = gone.length - todo.length;
       for (const id of todo.slice(0, batch)) {
-        const o = { kind: "delete", id, observed_at: at };
+        // re-review item 4: the delete names the grant this run LISTED; the object applies it only to that grant
+        const o = { kind: "delete", id, observed_at: at, ...(gkey(id) ? { grant: gkey(id) } : {}) };
         let r;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { continue; } // not delivered: retried next run
+        if (r && r.mirror === "stale_grant") { out.stale_grant = (out.stale_grant || 0) + 1; continue; } // the grant changed since the listing: nothing done, nothing remembered, judged afresh next run
         next[id] = { t: now, g: gkey(id) }; // delivered (applied or refused): not sent again for THIS grant within RECON_RESEND_MS
         if (r && r.ok) out.deleted += 1;
       }

@@ -1393,6 +1393,7 @@ export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now()
 // 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
 const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
 async function timedReconcile(env, now = Date.now()) {
+  if (!mirrorOn(env)) return null; // off: nothing is read or written
   const data = await loadProfiles(env);
   const conns = (data && data.connections) || {}, signIns = (data && data.oauth) || {};
   const known = new Set(Object.keys(conns));
@@ -1402,18 +1403,22 @@ async function timedReconcile(env, now = Date.now()) {
   // Review item 3: rows of OAUTH sign-ins (indexed in data.oauth, or labelled "OAuth: " from before the index) are
   // not proof of a live sign-in: their ids are checked against classic's OAuth store like rowless ones. A sign-in
   // indexed less than 10 min ago is not judged yet (the row is saved just before the grant; KV list can lag ~60 s).
-  const oauth = new Set();
+  // Re-review item 3: neither marker lasts (a rename drops the label; a revoke drops the index and keeps a renamed
+  // row), so every row classic shows as a sign-in NOW is also handed over as oauthSeen: the reconcile remembers it
+  // (its own KV key) and keeps judging the row after classic stopped marking it.
+  const oauth = new Set(), oauthSeen = new Set();
   for (const id of Object.keys(conns)) {
     if (keyIds.has(id)) continue; // a client key is never an OAuth sign-in
     const e = Object.hasOwn(signIns, id) ? signIns[id] : null;
     if (!e && !String((conns[id] && conns[id].label) || "").startsWith(OAUTH_LABEL)) continue;
+    oauthSeen.add(id);
     if (e && !(now - Date.parse(e && e.at) >= TIMED_OAUTH_SETTLE_MS)) continue;
     oauth.add(id);
   }
   // the validated saved value (KV settings, overlaid by withSettings while the mirror is on); anything else = default
   const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
   // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
-  return reconcileTick(env, { data, known, oauth, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
+  return reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
 }
 export { timedReconcile as _timedReconcile }; // tests
 

@@ -116,13 +116,15 @@ export function mirrorShape(o, now) {
   // review item 5: a verified snapshot of classic's gate (paused since stop_at, or open = stop_at null), sent by the reconcile
   if (o.kind === "gate") return keys === "kind,observed_at,paused,stop_at" && typeof o.paused === "boolean" && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at) : o.stop_at === null);
   if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN_ID.test(o.id) && typeof o.live === "boolean";
+  // re-review item 4: a reconcile delete names the grant it was decided for (the listing's key, "generation.seq")
+  if (keys === "grant,id,kind,observed_at") return o.kind === "delete" && CONN_ID.test(o.id) && typeof o.grant === "string" && o.grant.length <= 64 && /^\d+\.\d+(_\d+\.\d+)*$/.test(o.grant);
   return keys === "id,kind,observed_at" && CONN_ID.test(o.id);
 }
 export function mirrorRid(o) {
   const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
   // reset: the live flag is part of the id (owner decision 2026-12-17): the same reset with the OTHER flag is another
   // request, and the object refuses it (request_id_reused) instead of replaying the first result
-  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : "";
+  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
   return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
 
@@ -397,7 +399,7 @@ export class TimedShadowCore {
           by.get(c).push(p ? `${p.generation}.${p.seq}` : "?");
         }
         const ids = [...by.keys()].sort();
-        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join(",")])), gate };
+        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join("_")])), gate };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
     let out;
@@ -711,6 +713,14 @@ export class TimedShadowCore {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
           const m = this.#syncMark(id);
           if (m && cur && m.generation !== cur.generation) throw new Corrupt("sync_generation");
+          // Re-review item 4: a delete decided for a LISTED grant applies only while that very grant is still the
+          // connection's outstanding one - checked here, in the transaction that would delete. Another grant (the
+          // row was restored and a new grant issued between the listing and this delivery) or none: nothing is
+          // written ("stale_grant"); the reconcile looks again at its next run.
+          if (o.kind === "delete" && own(o, "grant")) {
+            const have = raw.active_ids.filter((gid) => raw.grants[gid].connection_id === id).map((gid) => { const p = parseGrantId(gid); return p ? `${p.generation}.${p.seq}` : "?"; }).sort().join("_");
+            if (have !== o.grant) { out = { ok: false, shadow_only: true, mirror: "stale_grant", receipt: { ok: false, code: "stale_grant" }, events: 0, compacted: 0 }; return; }
+          }
           if (m && Date.parse(m.snapshot_at) > Date.parse(o.observed_at)) outcome = "stale";
           else if (!cur || cur.deleted) {
             // Review item 6: no row to change, but the observation still MOVES the row's last-observed version (a

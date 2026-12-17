@@ -1318,7 +1318,8 @@ const ISOAT = (ms) => new Date(ms).toISOString();
 test("3d: the object's mirror shape / request id equal the hook's (timed-mirror.js) - no drift", () => {
   const now = T0 + HOUR();
   for (const o of [obs({ kind: "stop", stop_at: ISOAT(T0) }, ISOAT(T0 + 1)), obs({ kind: "resume", stop_at: ISOAT(T0) }, ISOAT(T0 + 5)),
-    obs({ kind: "reset", id: ID, live: true }, ISOAT(T0)), obs({ kind: "delete", id: ID }, ISOAT(T0)), obs({ kind: "delete", id: "x" }, ISOAT(T0)), obs({ kind: "stop", stop_at: ISOAT(T0), label: 1 }, ISOAT(T0))]) {
+    obs({ kind: "reset", id: ID, live: true }, ISOAT(T0)), obs({ kind: "delete", id: ID }, ISOAT(T0)), obs({ kind: "delete", id: "x" }, ISOAT(T0)), obs({ kind: "delete", id: ID, grant: "1.1" }, ISOAT(T0)), obs({ kind: "delete", id: ID, grant: "2.7_2.9" }, ISOAT(T0)), obs({ kind: "delete", id: ID, grant: "" }, ISOAT(T0)),
+    obs({ kind: "delete", id: ID, grant: "1,1" }, ISOAT(T0)), obs({ kind: "reset", id: ID, live: true, grant: "1.1" }, ISOAT(T0)), obs({ kind: "stop", stop_at: ISOAT(T0), label: 1 }, ISOAT(T0))]) {
     assert.equal(mirrorShape(o, now), hookShape(o, now), JSON.stringify(o));
     if (hookShape(o, now)) assert.equal(mirrorRid(o), hookRid(o));
   }
@@ -1964,5 +1965,102 @@ for (const [name, make] of BACKENDS) {
     // an OLDER document version is still refused for a row reset later
     assert.equal(d.command(mirrorCmd(obs({ kind: "reset", id: ID, live: true }, SNAP(41)))).mirror, "applied");
     assert.equal(d.command(seedCmd("r42", 42, [{ id: ID, classic: { tier: "full" } }], { source_at: U })).results[ID], "stale_snapshot");
+  });
+}
+
+// ---------- re-review (gaOA01 2026-12-17, round 2) item 4: the reconcile delete is bound to the LISTED grant ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] re-review item 4: list grant A -> classic restored and A replaced by grant B -> the pending delete is delivered -> B stays active (stale_grant), judged afresh next run`, async () => {
+    const storage = make(), clock = { t: T0 + 5 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+    enable(d);
+    const start = (rid) => { const row = rowOf(storage, ID); return d.command({ type: "start", request_id: rid, id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: gateOf(storage).stop_epoch, duration_minutes: 60, patch: { tier: "read-write" } }); };
+    const A = start("gA");
+    assert.equal(A.receipt.ok, true, JSON.stringify(A));
+    const keyA = d.command({ type: "active_connections" }).grants[ID];
+    // the binding: the real object; `afterListing` runs between the reconcile's listing and its next command
+    let afterListing = null;
+    const log = [], m = new Map();
+    const stub = { async command(c) {
+      log.push(c);
+      const r = d.command(c);
+      if (c.type === "active_connections" && afterListing) { const f = afterListing; afterListing = null; f(); }
+      return r;
+    } };
+    const env = { TIMED_SHADOW_MIRROR: "on", TIMED_SHADOW: { idFromName: (n) => "id:" + n, get: () => stub },
+      STATE: { async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); } } };
+    const run = (known) => reconcileTick(env, { data: { version: 1, connections: Object.fromEntries([...known].map((id) => [id, { tier: "read-only" }])), updated_at: ISOAT(clock.t) }, known, oauth: new Set(), defaultTier: "read-only", batch: 50, now: clock.t, liveOAuth: () => new Set() });
+    // minute 10: the run reads classic WITHOUT the row and lists grant A. Before its delete goes out (minute 11),
+    // classic's profile is restored and A is replaced by grant B.
+    clock.t = T0 + 10 * MIN;
+    let B = null;
+    afterListing = () => {
+      clock.t = T0 + 11 * MIN;
+      const end = d.command({ type: "end", request_id: "endA", id: ID, generation: rowOf(storage, ID).generation, grant_id: A.receipt.grant_id, grant_rev: grantsOf(storage).find((g) => g.grant_id === A.receipt.grant_id).grant_rev });
+      assert.equal(end.receipt.ok, true, JSON.stringify(end));
+      B = start("gB");
+      assert.equal(B.receipt.ok, true, JSON.stringify(B));
+    };
+    const before = () => dump(storage);
+    const r = await run(new Set());
+    assert.notEqual(B, null, "the interleaving happened");
+    const sent = log.filter((c) => c.type === "mirror");
+    assert.equal(sent.length, 1, "the pending delete was delivered");
+    const keyB = d.command({ type: "active_connections" }).grants[ID];
+    assert.equal(sent[0].observation.grant, keyA, "it names grant A");
+    assert.notEqual(keyB, keyA, "B is another grant");
+    assert.deepEqual([r.deleted, r.stale_grant, r.skipped], [0, 1, 0], JSON.stringify(r));
+    // B (was: ended) is untouched, and so is the row
+    assert.equal(grantsOf(storage).find((g) => g.grant_id === B.receipt.grant_id).state, "active");
+    assert.equal(activeOn(storage, ID).length, 1);
+    assert.equal(rowOf(storage, ID).deleted, undefined);
+    assert.equal(d.read(ID).grant.grant_id, B.receipt.grant_id);
+    assert.equal(m.has(RECON_DELETES_KEY) ? own(JSON.parse(m.get(RECON_DELETES_KEY)), ID) : false, false, "nothing remembered: the next run decides afresh");
+    // the same stale delivery again (a retry): still nothing
+    const snap = before();
+    const again = d.command(sent[0]);
+    assert.deepEqual([again.ok, again.mirror, again.receipt.code, again.events], [false, "stale_grant", "stale_grant", 0]);
+    assert.equal(before(), snap, "zero writes");
+    // next run: classic knows the restored row -> no delete at all
+    clock.t = T0 + 15 * MIN; log.length = 0;
+    const r2 = await run(new Set([ID]));
+    assert.equal(r2.deleted, 0); assert.equal(own(r2, "stale_grant"), false);
+    assert.equal(log.filter((c) => c.type === "mirror").length, 0);
+    assert.equal(activeOn(storage, ID).length, 1);
+    // and when B's connection really is gone later, the delete names B and ends B
+    clock.t = T0 + 20 * MIN;
+    const r3 = await run(new Set());
+    assert.equal(r3.deleted, 1, JSON.stringify(r3));
+    assert.equal(log.filter((c) => c.type === "mirror")[0].observation.grant, keyB);
+    assert.equal(grantsOf(storage).find((g) => g.grant_id === B.receipt.grant_id).state, "ended");
+    assert.equal(rowOf(storage, ID).deleted, true);
+  });
+
+  test(`[${name}] re-review item 4: the object checks the named grant in the deleting transaction - same grant deletes; another grant, no grant, or a deleted row is a no-op`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: { tier: "read-only" } }]));
+    enable(d);
+    assert.equal(startOn(d).receipt.ok, true);
+    const key = d.command({ type: "active_connections" }).grants[ID];
+    const del = (id, grant, min) => d.command(mirrorCmd(obs({ kind: "delete", id, grant }, ISOAT(T0 + min * MIN))));
+    let snap = dump(storage);
+    for (const [id, grant] of [[ID, "9.9"], [ID, key + "_9.9"], [ID2, key], [ID2, "1.1"]]) { // other grant / more grants / a connection without a grant
+      const r = del(id, grant, 31);
+      assert.deepEqual([r.ok, r.mirror], [false, "stale_grant"], JSON.stringify(r));
+    }
+    assert.equal(dump(storage), snap, "zero writes");
+    assert.equal(activeOn(storage, ID).length, 1);
+    const ok = del(ID, key, 31);
+    assert.deepEqual([ok.ok, ok.mirror], [true, "applied"], JSON.stringify(ok));
+    assert.equal(activeOn(storage, ID).length, 0); assert.equal(rowOf(storage, ID).deleted, true);
+    assert.equal(d.command(mirrorCmd(obs({ kind: "delete", id: ID, grant: key }, ISOAT(T0 + 31 * MIN)))).mirror, "replay", "the identical delivery replays its recorded result");
+    clock.t = T0 + 35 * MIN;
+    snap = dump(storage);
+    assert.equal(del(ID, key, 32).mirror, "stale_grant", "a later delete for the grant that is already gone");
+    assert.equal(dump(storage), snap);
+    // a delete WITHOUT a grant (the admin hook path, older callers) behaves as before
+    assert.equal(d.command(mirrorCmd(obs({ kind: "delete", id: ID2 }, ISOAT(T0 + 33 * MIN)))).mirror, "applied");
   });
 }
