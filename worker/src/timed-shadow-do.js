@@ -1,6 +1,7 @@
 // Timed access step 3b-1: TimedShadow, a SQLite Durable Object that stores the SHADOW timed-access state.
 // Plan: agent-webchat-logs handoff/agents/gaOA01/2026-12-17-timed-step3-plan.md sections 1 and 6.2.
-// NOT bound, NOT exported from index.js, no wrangler.toml entry yet (3b-2 adds the binding + migration v5).
+// 3b-2: bound as TIMED_SHADOW (migration v5) through timed-shadow-entry.js (extends DurableObject, delegates here);
+// this file stays plain (no cloudflare:* import) and is never imported by index.js. Nothing calls the binding yet.
 // Classic alone decides: nothing here changes a live decision; every answer carries shadow_only: true.
 //
 // Storage (SQLite, the object's own database; one named instance per deployment):
@@ -84,7 +85,9 @@ export const ALL_STATEMENTS = Object.freeze([
 
 class Corrupt extends Error {}
 
-export class TimedShadow {
+// 3b-2 fix: the plain logic class (importable by Node tests). The bound Durable Object is TimedShadow in
+// timed-shadow-entry.js: it extends DurableObject (cloudflare:workers) for RPC and delegates read/command here.
+export class TimedShadowCore {
   // ctx.storage.sql + ctx.storage.transactionSync (Cloudflare SQLite DO API). opts.now / opts.limits are for tests
   // and the later binding; the clock is read once per command and handed to the pure reducer.
   constructor(ctx, env, opts = {}) {
