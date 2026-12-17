@@ -15,7 +15,8 @@ import { connectView, connectAdmin, loadApprovals } from "./connect.js";
 import { readCapped } from "./oauth.js"; // low list: capped bodies
 import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
-import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting } from "./runner-settings.js";
+import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES, settingsTable } from "./runner-settings.js";
+import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
@@ -266,22 +267,29 @@ export function settingsSource(source) {
   if (m && (!m[2] || validSaveName(m[2]))) return s;
   return "workflow (other)";
 }
+// 3d (review item 1): the timed-mirror rows are known ONLY while the mirror is on; off = exactly SETTING_RULES (same
+// accepted names, same "unknown setting" text, same stored document as before 3d).
+const TIMED_RULES = Object.fromEntries(TIMED_MIRROR_SETTING_NAMES.map((n) => [n, (x) => !canonicalRunnerSetting(n, x, TIMED_MIRROR_SETTINGS).error]));
 export async function applySettings(env, values, source, onSettings, opts = {}) {
   const v = values && typeof values === "object" && !Array.isArray(values) ? values : null;
   if (!v) return { error: "values (object) required" };
+  const mirror = mirrorOn(env);
+  const RULES = mirror ? { ...SETTING_RULES, ...TIMED_RULES } : SETTING_RULES;
+  const table = settingsTable(mirror);
+  const workerScoped = mirror ? [...WORKER_SCOPED_SETTINGS, ...TIMED_MIRROR_SETTING_NAMES] : WORKER_SCOPED_SETTINGS;
   const out = {};
   for (const [k, raw] of Object.entries(v)) {
-    if (!SETTING_RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(SETTING_RULES).join(", ")})` };
+    if (!RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(RULES).join(", ")})` };
     const x = String(raw ?? "").trim();
     let val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
-    if (!SETTING_RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : WORKER_SCOPED_SETTINGS.includes(k) ? canonicalRunnerSetting(k, val).error : `${k}: invalid value` };
+    if (!RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : workerScoped.includes(k) ? canonicalRunnerSetting(k, val, table).error : `${k}: invalid value` };
     if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
-    if (WORKER_SCOPED_SETTINGS.includes(k)) val = canonicalRunnerSetting(k, val).value; // "", "off" or the number
+    if (workerScoped.includes(k)) val = canonicalRunnerSetting(k, val, table).value; // "", "off" or the number
     out[k] = val;
   }
   const prev = await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
-  for (const k of Object.keys(SETTING_RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
+  for (const k of Object.keys(RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
   const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
@@ -699,10 +707,12 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path === "/admin/api/runner-settings" && request.method === "GET") {
     // Runner settings (#79): repo variables the runner reads when it STARTS. Shown with their rules.
-    const r = await getRepoVariables(env, RUNNER_SETTING_NAMES);
-    return j({ settings: RUNNER_SETTING_NAMES.map((name) => ({ name, value: r.values[name] ?? "", default: RUNNER_SETTINGS[name].def,
-      lo: RUNNER_SETTINGS[name].lo, hi: RUNNER_SETTINGS[name].hi, unit: RUNNER_SETTINGS[name].unit, help: RUNNER_SETTINGS[name].help,
-      scope: RUNNER_SETTINGS[name].scope || "runner", off_ok: RUNNER_SETTINGS[name].off !== undefined, group: RUNNER_SETTINGS[name].group || "" })),
+    // 3d: the timed-mirror row is listed only while the mirror is on (off: RUNNER_SETTINGS itself, as before 3d).
+    const T = settingsTable(mirrorOn(env)), NAMES = T === RUNNER_SETTINGS ? RUNNER_SETTING_NAMES : Object.keys(T);
+    const r = await getRepoVariables(env, NAMES);
+    return j({ settings: NAMES.map((name) => ({ name, value: r.values[name] ?? "", default: T[name].def,
+      lo: T[name].lo, hi: T[name].hi, unit: T[name].unit, help: T[name].help,
+      scope: T[name].scope || "runner", off_ok: T[name].off !== undefined, group: T[name].group || "" })),
       ...(r.error ? { error: `could not read the repo variables: ${r.error}` } : {}) });
   }
 
@@ -714,16 +724,17 @@ async function handleAdminLocked(request, env, path, deps) {
     const names = Object.keys(given);
     if (!names.length) return j({ error: "values: give at least one runner setting" }, 400);
     const canon = {};
+    const T = settingsTable(mirrorOn(env)); // 3d: + the timed-mirror row only while the mirror is on
     for (const name of names) {
-      if (!Object.hasOwn(RUNNER_SETTINGS, name)) return j({ error: `${name}: not a runner setting (known: ${RUNNER_SETTING_NAMES.join(", ")})` }, 400);
-      const c = canonicalRunnerSetting(name, given[name]);
+      if (!Object.hasOwn(T, name)) return j({ error: `${name}: not a runner setting (known: ${Object.keys(T).join(", ")})` }, 400);
+      const c = canonicalRunnerSetting(name, given[name], T);
       if (c.error) return j({ error: c.error }, 400);
       canon[name] = c.value;
     }
     const results = {};
     for (const name of names) results[name] = await setRepoVariable(env, name, canon[name]);
     // Worker-scoped rows (MCP_MAX_BODY_MB) also apply at once, like LISTED_TOOLS: KV now, repo variable for later.
-    const now = names.filter((n) => WORKER_SCOPED_SETTINGS.includes(n));
+    const now = names.filter((n) => T[n].scope === "worker");
     let appliedNow = null;
     if (now.length) {
       const a = await withStateLock(env, (e) => applySettings(e, Object.fromEntries(now.map((n) => [n, canon[n]])), "admin page", deps.onSettings, { defer: true }));
@@ -853,6 +864,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
     await saveProfiles(env, data);
+    if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id], at: data.updated_at }); // 3d: committed reset, at the document's own version
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
     try { idle = await applyIdleLimit(env, data, b.id); } catch {}
@@ -1239,6 +1251,7 @@ async function handleAdminLocked(request, env, path, deps) {
       data.paused = { at: new Date().toISOString(), ids };
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
       await saveProfiles(env, data);
+      noteLifecycle(env, { kind: "stop", stop_at: data.paused.at, at: data.updated_at }); // 3d: committed Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
       return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
@@ -1248,8 +1261,10 @@ async function handleAdminLocked(request, env, path, deps) {
       const back = (data.paused.ids || []).filter((id) => data.connections[id]);
       for (const id of back) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: true }, profileFor(data, id, env).tier);
       logEvent(s, `emergency stop lifted: ${back.length} connection(s) switched back on`);
+      const stopAt = data.paused.at;
       delete data.paused;
       await saveProfiles(env, data);
+      noteLifecycle(env, { kind: "resume", stop_at: stopAt, at: data.updated_at }); // 3d: committed Resume of THAT Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop lifted");
       return j({ ok: true, resumed: back, snapshot });

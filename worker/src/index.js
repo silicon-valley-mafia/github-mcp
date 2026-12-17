@@ -41,8 +41,9 @@ import { runnerTokens, saveRunnerStatus, loadExtra } from "./extra-tokens.js";
 import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
-import { parseRunnerSetting } from "./runner-settings.js";
-import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep } from "./oauth.js";
+import { parseRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES } from "./runner-settings.js";
+import { mirrorOn, mirrorScope, flushMirror, reconcileTick } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
+import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
@@ -1389,6 +1390,38 @@ const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now() }; }
+// 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
+const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
+async function timedReconcile(env, now = Date.now()) {
+  if (!mirrorOn(env)) return null; // off: nothing is read or written
+  const data = await loadProfiles(env);
+  const conns = (data && data.connections) || {}, signIns = (data && data.oauth) || {};
+  const known = new Set(Object.keys(conns));
+  const keyIds = new Set();
+  for (const k of clientKeys(env)) keyIds.add(await keyId(k));
+  for (const id of keyIds) known.add(id);
+  // Review item 3: rows of OAUTH sign-ins (indexed in data.oauth, or labelled "OAuth: " from before the index) are
+  // not proof of a live sign-in: their ids are checked against classic's OAuth store like rowless ones. A sign-in
+  // indexed less than 10 min ago is not judged yet (the row is saved just before the grant; KV list can lag ~60 s).
+  // Re-review item 3: neither marker lasts (a rename drops the label; a revoke drops the index and keeps a renamed
+  // row), so every row classic shows as a sign-in NOW is also handed over as oauthSeen: the reconcile remembers it
+  // (its own KV key) and keeps judging the row after classic stopped marking it.
+  const oauth = new Set(), oauthSeen = new Set();
+  for (const id of Object.keys(conns)) {
+    if (keyIds.has(id)) continue; // a client key is never an OAuth sign-in
+    const e = Object.hasOwn(signIns, id) ? signIns[id] : null;
+    if (!e && !String((conns[id] && conns[id].label) || "").startsWith(OAUTH_LABEL)) continue;
+    oauthSeen.add(id);
+    if (e && !(now - Date.parse(e && e.at) >= TIMED_OAUTH_SETTLE_MS)) continue;
+    oauth.add(id);
+  }
+  // the validated saved value (KV settings, overlaid by withSettings while the mirror is on); anything else = default
+  const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
+  // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
+  return reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
+}
+export { timedReconcile as _timedReconcile }; // tests
+
 async function withSettings(env) {
   if (!env.STATE) return env;
   if (settingsMem.v === undefined || Date.now() - settingsMem.at > SETTINGS_TTL_MS) {
@@ -1400,6 +1433,8 @@ async function withSettings(env) {
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
+  // 3d: the timed-mirror rows are overlaid only while the mirror is on (off: exactly SETTING_KEYS, as before 3d)
+  if (mirrorOn(env)) for (const k of TIMED_MIRROR_SETTING_NAMES) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
   return out;
 }
 
@@ -1465,7 +1500,9 @@ export default {
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
-        const res = await handleAdmin(request, env, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;
       }
@@ -1495,6 +1532,7 @@ export default {
     ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are; their promises are also kept
     ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
+    if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them

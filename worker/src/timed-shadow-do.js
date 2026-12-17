@@ -52,7 +52,10 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 // step 3c: per-connection sync marks (sync: {snapshot_at, digest, state, reason}) and seed receipts (seeds: {fp, at, result})
 export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
-export const DEFAULT_MARK = "default"; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
+export const DEFAULT_MARK = "default";
+export const SNAP_MARK = "gate_snap"; // third review 5a: {snap, at} = the newest permissions-document version whose gate state AGREED with the shadow (orders gate snapshots only, never Stop / Resume hooks)
+export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
+const MIRROR_KINDS = ["stop", "resume", "reset", "delete", "gate"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
 const DIGEST = /^[0-9a-f]{32}$/; // fix 2: exactly what fingerprint() emits
 export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fenced", "stale_snapshot", "ambiguous", "unsynchronized"]);
@@ -93,10 +96,13 @@ export const SQL = Object.freeze({
   indexSeeds: "CREATE INDEX IF NOT EXISTS seeds_age ON seeds (tombstone, at_ms)",
   upsertSeed: "INSERT INTO seeds (id, at_ms, tombstone, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, body = excluded.body",
   expiredSeeds: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  // 3d: tombstones are dropped once no seed carrying their input could be accepted any more (snapshot window)
+  oldSeedTombstones: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 1 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  deleteSeed: "DELETE FROM seeds WHERE id = ?",
 });
 export const ALL_STATEMENTS = Object.freeze([
   ...["rows", "epochs", "events", ...SEED_KV].map(SQL.createKV), ...SEED_KV.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]),
-  SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
+  SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.oldSeedTombstones, SQL.deleteSeed, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
@@ -104,6 +110,27 @@ export const ALL_STATEMENTS = Object.freeze([
 ]);
 
 class Corrupt extends Error {}
+export function mirrorShape(o, now) {
+  if (!isObj(o) || !MIRROR_KINDS.includes(o.kind) || !ISO(o.observed_at) || Date.parse(o.observed_at) > now + 60000) return false;
+  const keys = Object.keys(o).sort().join(",");
+  if (o.kind === "stop" || o.kind === "resume") return keys === "kind,observed_at,stop_at" && ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.observed_at);
+  // review item 5: a verified snapshot of classic's gate (paused since stop_at, or open = stop_at null), sent by the reconcile
+  // re-review item 5: source_at = the permissions document's own last-write stamp (the VERSION the gate was read from);
+  // observed_at is only when it was read. A snapshot without a version is not accepted at all.
+  if (o.kind === "gate") return keys === "kind,observed_at,paused,source_at,stop_at" && typeof o.paused === "boolean" && ISO(o.source_at) && Date.parse(o.source_at) <= Date.parse(o.observed_at)
+    && (o.paused ? ISO(o.stop_at) && Date.parse(o.stop_at) <= Date.parse(o.source_at) : o.stop_at === null);
+  if (o.kind === "reset") return keys === "id,kind,live,observed_at" && CONN_ID.test(o.id) && typeof o.live === "boolean";
+  // re-review item 4: a reconcile delete names the grant it was decided for (the listing's key, "generation.seq")
+  if (keys === "grant,id,kind,observed_at") return o.kind === "delete" && CONN_ID.test(o.id) && typeof o.grant === "string" && o.grant.length <= 64 && /^\d+\.\d+(_\d+\.\d+)*$/.test(o.grant);
+  return keys === "id,kind,observed_at" && CONN_ID.test(o.id);
+}
+export function mirrorRid(o) {
+  const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
+  // reset: the live flag is part of the id (owner decision 2026-12-17): the same reset with the OTHER flag is another
+  // request, and the object refuses it (request_id_reused) instead of replaying the first result
+  const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
+  return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
+}
 
 // 3b-2 fix: the plain logic class (importable by Node tests). The bound Durable Object is TimedShadow in
 // timed-shadow-entry.js: it extends DurableObject (cloudflare:workers) for RPC and delegates read/command here.
@@ -267,11 +294,29 @@ export class TimedShadowCore {
   }
 
   // ---------- step 3c fix 1: strict stored shapes (sync marks, default mark, seed receipts) ----------
+  // ms of the newest agreeing gate snapshot noted (SNAP_MARK); -Infinity = none
+  #snapMs() {
+    const r = this.#rows(SQL.byId("sync"), SNAP_MARK);
+    if (!r.length) return -Infinity;
+    const m = this.#parse(r[0].body);
+    if (!isObj(m) || Object.keys(m).sort().join(",") !== "at,snap" || !ISO(m.snap) || !ISO(m.at)) throw new Corrupt("bad_sync");
+    return Date.parse(m.snap);
+  }
   #syncMark(id) {
     const r = this.#rows(SQL.byId("sync"), id);
     if (!r.length) return null;
     const m = this.#parse(r[0].body);
     if (!isObj(m)) throw new Corrupt("bad_sync");
+    if (id === STOP_MARK) {
+      // review item 5: seen = the instant of the newest gate observation applied (a Stop's stop_at, a Resume's / a gate
+      // snapshot's observed_at); optional in marks written before it existed (then = stop_at)
+      // fourth review: pend = true (only with state "resumed") = classic is KNOWN OPEN after this Stop (a later open
+      // document was noted), but the Stop's Resume has not been processed: the grants are settled through stop_at only
+      if (Object.keys(m).some((k) => !["stop_at", "state", "epoch", "at", "seen", "pend"].includes(k)) || Object.keys(m).length !== 4 + (own(m, "seen") ? 1 : 0) + (own(m, "pend") ? 1 : 0) || (own(m, "seen") && !ISO(m.seen))
+        || (own(m, "pend") && (m.pend !== true || m.state !== "resumed"))
+        || !ISO(m.stop_at) || !["stopped", "resumed", "gap"].includes(m.state) || !Number.isSafeInteger(m.epoch) || m.epoch < 0 || !ISO(m.at)) throw new Corrupt("bad_sync");
+      return m;
+    }
     if (id === DEFAULT_MARK) {
       // fix 2: last OBSERVATION (snapshot_at) vs last CHANGE (changed_at) of the shared default; "ambiguous" = two
       // observations at the same time disagreed (inherited rows are not comparable until a newer observation)
@@ -280,7 +325,12 @@ export class TimedShadowCore {
       return m;
     }
     const synced = m.state === "synced";
-    if (Object.keys(m).some((k) => !["snapshot_at", "digest", "state", "reason", "generation", "at"].includes(k)) || !ISO(m.snapshot_at) || !ISO(m.at)
+    // review item 6: lifecycle = true marks an observation written by a mirrored reset / delete (not by a seed): a seed
+    // may replace it only with classic content that is provably newer (its source_at), see #seed
+    // re-review item 6: src = the newest classic SOURCE VERSION this row has taken on (a mirrored reset / delete: its
+    // observation instant = the committing document's stamp; a seed: its source_at). It never goes back, it outlives
+    // the lifecycle flag, and it is what later seeds AND later-delivered lifecycle observations are ordered by.
+    if (Object.keys(m).some((k) => !["snapshot_at", "digest", "state", "reason", "generation", "at", "lifecycle", "src"].includes(k)) || (own(m, "lifecycle") && m.lifecycle !== true) || (own(m, "src") && !ISO(m.src)) || !ISO(m.snapshot_at) || !ISO(m.at)
       || (!synced && m.state !== "unsynchronized") || typeof m.digest !== "string" || !(DIGEST.test(m.digest) || (!synced && m.digest === "uncomparable"))
       || !(synced ? isVersion(m.generation) : m.generation === null || isVersion(m.generation))
       || (synced ? own(m, "reason") : typeof m.reason !== "string" || !m.reason)) throw new Corrupt("bad_sync");
@@ -289,6 +339,8 @@ export class TimedShadowCore {
   // Why a connection may not be compared / elevated now (null = fine). Its mark must belong to its CURRENT generation;
   // an inherited row whose last seed is older than the applied default must be re-seeded first.
   #syncBlock(id, row) {
+    const sm = this.#syncMark(STOP_MARK); // 3d: a missed Stop / Resume = the whole gate is not comparable
+    if (sm && sm.state === "gap") return "unsynchronized";
     const m = this.#syncMark(id);
     if (!m) return row && !row.deleted ? "unsynchronized" : null; // fix 2: a live row without sync evidence is never compared
     if (m.state !== "synced") return "unsynchronized";
@@ -328,6 +380,14 @@ export class TimedShadowCore {
       this.sql.exec(SQL.upsertSeed, r.id, born, 1, JSON.stringify({ fp: p.fp, at: p.at, tombstone: true }));
       n += 1;
     }
+    // 3d tombstone cap: a seed with an unknown id older than the window is refused (snapshot_expired), and a receipt
+    // is written after its snapshot. So once a tombstone is 2 windows old, no request carrying its input
+    // can be accepted again: dropping it cannot let that request run twice. Bounded: COMPACT_BATCH per pass.
+    for (const r of this.#rows(SQL.oldSeedTombstones, now - 2 * resolveLimits(this.limits).receipt_days * DAY_MS, COMPACT_BATCH)) {
+      const p = this.#seedReceipt(r.body, r.id);
+      if (p.tombstone !== true || Date.parse(p.at) !== r.at_ms || !(r.at_ms < now - 2 * resolveLimits(this.limits).receipt_days * DAY_MS)) continue;
+      this.sql.exec(SQL.deleteSeed, r.id); n += 1;
+    }
     return n;
   }
 
@@ -337,6 +397,29 @@ export class TimedShadowCore {
     const now = this.clock();
     const a = isObj(action) ? action : {};
     if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
+    if (a.type === "mirror") return this.#mirror(a, now); // step 3d (a committed classic lifecycle change)
+    if (a.type === "active_connections") { // step 3d reconcile: READ-ONLY, connections holding an active shadow grant
+      try {
+        if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
+        const L = this.#load({ rowIds: [], grants: "all" });
+        // 3d review items 2 + 4: the listing also states this object's seed limit (rows per seed command) and, per
+        // connection, which grant(s) are outstanding ("generation.seq", server-derived numbers only), so the reconcile
+        // can split its window and tell a NEW grant of a returned connection from the one it already asked to end
+        const bulk_rows = resolveLimits(this.limits).bulk_rows;
+        if (L.fresh) return { ok: true, shadow_only: true, ids: [], bulk_rows, grants: {}, gate: null };
+        // review item 5: the shadow gate, so the reconcile can compare it with classic's `paused`
+        const gm = this.#syncMark(STOP_MARK);
+        const gate = { stop_active: L.raw.stop_active === true, state: gm ? (gm.pend === true ? "gap" : gm.state) : null, stop_at: gm ? gm.stop_at : null, seen: ((ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null))(Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs())) }; // seen = the newest gate version held (round 3 item 5a)
+        const by = new Map();
+        for (const gid of L.raw.active_ids) {
+          const c = L.raw.grants[gid].connection_id, p = parseGrantId(gid);
+          if (!by.has(c)) by.set(c, []);
+          by.get(c).push(p ? `${p.generation}.${p.seq}` : "?");
+        }
+        const ids = [...by.keys()].sort();
+        return { ok: true, shadow_only: true, ids, bulk_rows, grants: Object.fromEntries(ids.map((c) => [c, by.get(c).sort().join("_")])), gate };
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
+    }
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -399,6 +482,12 @@ export class TimedShadowCore {
     const snapMs = typeof a.snapshot_at === "string" ? Date.parse(a.snapshot_at) : NaN;
     if (!Number.isFinite(snapMs) || new Date(snapMs).toISOString() !== a.snapshot_at || snapMs > now + 60000) return refuse("bad_snapshot_at");
     if (!TIERS_OK.includes(a.default_tier)) return refuse("bad_default_tier");
+    // Review item 6: source_at (optional) = when classic's document that these rows were read from was last WRITTEN
+    // (its own stamp), as opposed to snapshot_at = when it was read. A row whose last observation is a mirrored
+    // reset / delete is replaced only by content written at or after that observation; a seed without source_at
+    // cannot prove that and leaves such rows alone ("stale_snapshot"). Rows last observed by a seed are unaffected.
+    if (a.source_at !== undefined && (typeof a.source_at !== "string" || !ISO(a.source_at) || Date.parse(a.source_at) > snapMs)) return refuse("bad_source_at");
+    const srcMs = a.source_at === undefined ? NaN : Date.parse(a.source_at);
     const max = resolveLimits(this.limits).bulk_rows;
     if (!Array.isArray(a.rows) || a.rows.length < 1 || a.rows.length > max) return refuse("bad_rows");
     const ids = [];
@@ -408,7 +497,7 @@ export class TimedShadowCore {
     }
     if (new Set(ids).size !== ids.length) return refuse("duplicate_id");
     let fp;
-    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows }); } catch { return refuse("bad_rows"); }
+    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows, ...(a.source_at === undefined ? {} : { source_at: a.source_at }) }); } catch { return refuse("bad_rows"); }
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -430,6 +519,8 @@ export class TimedShadowCore {
           out = p.fp !== fp ? refuse("request_id_reused") : p.tombstone === true || !(now - born < window) || born > now ? refuse("request_id_expired") : { ...p.result, replay: true };
           return;
         }
+        // 3d (tombstone cap): a NEW seed older than the window is refused - so a dropped tombstone's input can never run
+        if (!(snapMs >= now - resolveLimits(this.limits).receipt_days * DAY_MS)) { out = refuse("snapshot_expired"); return; }
         // one request-id namespace: a command's id is never accepted by a seed
         if (this.#rows(SQL.byId("receipts"), a.request_id).length) { out = refuse("request_id_reused"); return; }
         const results = {}, events = [], syncWrites = [];
@@ -476,6 +567,9 @@ export class TimedShadowCore {
           const cur = own(raw.rows, id) ? raw.rows[id] : null;
           if (sync && sync.generation !== (cur ? cur.generation : null)) throw new Corrupt("sync_generation"); // damaged mark: refused
           if (sync && Date.parse(sync.snapshot_at) > snapMs) { results[id] = "stale_snapshot"; continue; }
+          // item 6 (+ re-review): content older than the row's source version never replaces it - also after an
+          // accepted seed cleared the lifecycle flag; a seed without a version cannot prove anything against one
+          if (sync && own(sync, "src") && !(srcMs >= Date.parse(sync.src))) { results[id] = "stale_snapshot"; continue; }
           if (inheritedStale && t.ok && inheritsTier(t.row)) { results[id] = "stale_snapshot"; continue; } // judged under a superseded default
           const sameSnap = !!sync && sync.snapshot_at === a.snapshot_at;
           // a duplicate observation reports the STORED outcome (an unsynchronized row stays unsynchronized)
@@ -502,7 +596,7 @@ export class TimedShadowCore {
           const row = own(raw.rows, id) ? raw.rows[id] : null;
           if (outcome !== "in_sync" && row) events.push({ type: "row-" + outcome, event_id: `row-${outcome}:${id}:${row.generation}:${row.row_rev}:${a.request_id}`, connection_id: id,
             generation: row.generation, row_rev: row.row_rev, snapshot_at: a.snapshot_at, operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
-          syncWrites.push([id, { snapshot_at: a.snapshot_at, digest, state, ...(reason ? { reason } : {}), generation: row ? row.generation : null, at }]);
+          syncWrites.push([id, { snapshot_at: a.snapshot_at, digest, state, ...(reason ? { reason } : {}), generation: row ? row.generation : null, ...(a.source_at !== undefined ? { src: a.source_at } : {}), at }]);
         }
         for (const id of outside) { // inherited rows outside this batch: fenced under the new default (re-seed to compare)
           const cur = raw.rows[id];
@@ -549,6 +643,213 @@ export class TimedShadowCore {
       });
     } catch (e) {
       return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
+    }
+    return out;
+  }
+
+  // ---------- step 3d: mirror a COMMITTED classic lifecycle change (timed-mirror.js observations) ----------
+  // action = { type: "mirror", request_id, observation } with request_id = mirror:<kind>:<id|all>:<ms> (content-derived)
+  //   stop    {stop_at}      first sight of this Stop: reducer stop (ends live grants, epoch + 1); the same Stop again =
+  //                          duplicate; a Stop while the shadow is still stopped (a Resume was missed) = "gap"
+  //   resume  {stop_at}      only when it lifts the Stop the gate mirrors (same stop_at, still stopped): reducer resume
+  //                          (never recreates a grant); anything else = "gap" (every connection unsynchronized until a
+  //                          later matching Stop/Resume)
+  //   reset   {id, live}     reducer reset at the object's OWN generation; the row's sync mark moves to observed_at
+  //   delete  {id}           reducer delete (or a deleted placeholder if unseen); sync mark at observed_at
+  // A row whose sync mark is newer than the observation is left alone ("stale"). Older seeds are stale afterwards.
+  #mirror(a, now) {
+    const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 });
+    if (!validClock(now)) return no("bad_clock");
+    const o = isObj(a.observation) ? a.observation : null;
+    if (Object.keys(a).sort().join(",") !== "observation,request_id,type" || !o || !mirrorShape(o, now) || a.request_id !== mirrorRid(o)) return no("bad_observation");
+    let out;
+    try {
+      this.storage.transactionSync(() => {
+        const id = o.id;
+        let L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
+        if (L.fresh) { out = no("not_seeded"); return; } // nothing mirrored yet: a later seed starts from classic
+        if (o.kind === "gate") { // gap recovery ends single grants: their rows are needed (bounded by the active ceiling)
+          const conns = [...new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id))];
+          if (conns.length) L = this.#load({ rowIds: conns, grants: "all", receiptId: a.request_id });
+        }
+        const raw = L.raw;
+        if (!loadState(raw).ok) throw new Corrupt("corrupt_state");
+        if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
+        // Review item 7: an identical retry returns the result RECORDED for this request id. The id is derived from the
+        // observation (kind, connection, instant - checked above), so the stored receipt belongs to this observation;
+        // the reducer is not asked again (its input would carry the generation / epoch the first delivery already
+        // moved, which read as request_id_reused). Also true for a row deleted since: its original receipt, never a
+        // made-up success. Past the retry window: request_expired, nothing executed. Zero writes in every case.
+        if (L.bodies.receipts.has(a.request_id)) {
+          const rec = raw.receipts[a.request_id];
+          const born = isObj(rec) ? Date.parse(rec.at) : NaN;
+          if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
+          else if (!isObj(rec.receipt) || (o.kind === "gate" ? !["stop", "resume"].includes(rec.receipt.action) : rec.receipt.action !== o.kind)) out = no("receipt_mismatch");
+          else out = { ok: rec.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
+          return;
+        }
+        // the same reset (connection, instant) already recorded with the OTHER live flag: a different request under the
+        // same observation - refused, never replayed and never applied a second time
+        if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
+        const at = new Date(now).toISOString();
+        const marks = [];
+        let action = null, outcome = "applied", recover = false, bind = false, recCut = null, recMark = null;
+        const sm = this.#syncMark(STOP_MARK);
+        if (o.kind === "stop" || o.kind === "resume" || o.kind === "gate") {
+          // Review item 5: gate observations are ORDERED by the instant they describe, never by arrival:
+          //   Stop = its stop_at, Resume / gate snapshot = its observed_at. The newest one applied is kept (mark.seen).
+          //   Anything not newer than it is "stale" (ignored, zero writes) - e.g. an old Stop delivered after a newer
+          //   Stop / Resume pair does not close the gate again.
+          // A newer observation is applied to what the shadow gate IS now (no dependence on having seen every step):
+          //   Stop  while open    -> reducer stop (ends live grants)      Stop  while stopped -> adopted (mark only)
+          //   Resume while stopped (of the mirrored Stop or a later one)  -> reducer resume (never recreates a grant)
+          //   Resume while open   -> a Stop was missed: "gap" (unsynchronized) until a gate snapshot or a newer Stop
+          //   gate snapshot (reconcile, classic's own `paused`): paused -> stop / adopt; open -> resume; open after a
+          //   gap -> the grants that STARTED at or before classic's gate change (the missed Stop's Resume) are ended
+          //   one by one; grants started after it stay, the epoch does not move, none is revived
+          // Third review 5a: TWO clocks. seenMs = the newest gate evidence APPLIED (a hook, or a snapshot that changed
+          // the gate): Stop / Resume hooks are ordered against it only. snapMs = the newest AGREEING document noted:
+          // it only rejects older gate-state snapshots; it never discards a delayed Stop / Resume, which is still
+          // needed to settle the grants from before it.
+          const seenMs = sm ? Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at) : -Infinity;
+          const snapMs = this.#snapMs(), highMs = Math.max(seenMs, snapMs);
+          const mark = (stop_at, state, seen) => marks.push([STOP_MARK, { stop_at, state, epoch: raw.stop_epoch, seen, at }]);
+          const stopAct = (rid) => ({ type: "stop", request_id: rid });
+          const resumeAct = (rid, epoch) => ({ type: "resume", request_id: rid, expected_epoch: epoch });
+          if (o.kind === "stop") {
+            if (sm && sm.stop_at === o.stop_at && sm.state !== "gap") outcome = "duplicate";
+            else if (Date.parse(o.stop_at) <= seenMs) outcome = "stale";
+            else if (raw.stop_active) { outcome = "adopted"; mark(o.stop_at, "stopped", o.stop_at); }
+            // a delayed Stop from BEFORE a document noted as open: classic reopened since. The gate stays open; the
+            // grants this Stop would have ended (started at or before it) are ended, later ones stay. Fourth review:
+            // that is "known open after this Stop", NOT "settled through its Resume" (mark.pend): the interval up to
+            // the Resume is settled when the Resume arrives (below), or by the next gate snapshot.
+            else if (Date.parse(o.stop_at) < snapMs) { recover = true; recCut = Date.parse(o.stop_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.stop_at, pend: true }; }
+            else action = stopAct(a.request_id);
+          } else if (o.kind === "resume") {
+            if (sm && sm.stop_at === o.stop_at && sm.state === "resumed" && sm.pend === true && !raw.stop_active) {
+              // the Resume of a Stop that was settled through stop_at only: the grants that started in the stopped
+              // interval, up to AND INCLUDING the Resume's commit instant, are ended now. The gate stays open, the
+              // epoch does not move, later grants stay.
+              recover = true; recCut = Date.parse(o.observed_at); recMark = { stop_at: o.stop_at, state: "resumed", seen: o.observed_at };
+            } else if (sm && sm.stop_at === o.stop_at && sm.state === "resumed") outcome = "duplicate";
+            else if (Date.parse(o.observed_at) <= seenMs || (sm && Date.parse(o.stop_at) < Date.parse(sm.stop_at))) outcome = "stale";
+            else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
+            else { outcome = "gap"; mark(o.stop_at, "gap", o.observed_at); }
+          // re-review item 5: a snapshot is ordered by the document VERSION it was read from, never by the read time
+          // (KV may serve an older document later). Older than the newest gate observation applied = not evidence of
+          // a change ("stale"). The same version is the document the newest observation came from: usable.
+          } else if (Date.parse(o.source_at) < highMs) outcome = "stale";
+          else if (o.paused) {
+            if (!raw.stop_active) action = stopAct(a.request_id);
+            else if (sm && sm.state === "stopped" && sm.stop_at === o.stop_at) { if (Date.parse(o.source_at) > highMs) { outcome = "noted"; marks.push([SNAP_MARK, { snap: o.source_at, at }]); } else outcome = "in_sync"; }
+            else { outcome = "adopted"; mark(o.stop_at, "stopped", o.source_at); }
+          } else if (raw.stop_active) action = resumeAct(a.request_id, raw.stop_epoch);
+          else if (sm && sm.state === "gap") recover = true;
+          // fourth review: the Resume of a delayed Stop never came (lost). Classic was open at the noted document
+          // version, so the Resume is not later than it: the interval is settled through that version (inclusive).
+          else if (sm && sm.pend === true) { recover = true; recCut = Math.max(Date.parse(sm.stop_at), Number.isFinite(snapMs) ? snapMs : Date.parse(sm.stop_at)); recMark = { stop_at: sm.stop_at, state: "resumed", seen: new Date(recCut).toISOString() }; }
+          // Round 3 item 5a: classic and the shadow AGREE, and the document is newer than the newest gate version held:
+          // only that version is recorded ("noted": the epoch does not move, no grant is ended, the reducer is not
+          // asked). An older contrary document arriving later is then "stale".
+          else if (Date.parse(o.source_at) > highMs) { outcome = "noted"; marks.push([SNAP_MARK, { snap: o.source_at, at }]); }
+          else outcome = "in_sync";
+        } else {
+          const cur = own(raw.rows, id) ? raw.rows[id] : null;
+          const m = this.#syncMark(id);
+          if (m && cur && m.generation !== cur.generation) throw new Corrupt("sync_generation");
+          // Re-review item 4: a delete decided for a LISTED grant applies only while that very grant is still the
+          // connection's outstanding one - checked here, in the transaction that would delete. Another grant (the
+          // row was restored and a new grant issued between the listing and this delivery) or none: nothing is
+          // written ("stale_grant"); the reconcile looks again at its next run.
+          if (o.kind === "delete" && own(o, "grant")) {
+            const have = raw.active_ids.filter((gid) => raw.grants[gid].connection_id === id).map((gid) => { const p = parseGrantId(gid); return p ? `${p.generation}.${p.seq}` : "?"; }).sort().join("_");
+            if (have !== o.grant) { out = { ok: false, shadow_only: true, mirror: "stale_grant", receipt: { ok: false, code: "stale_grant" }, events: 0, compacted: 0 }; return; }
+          }
+          // Re-review item 6: against a row that knows its source version, the observation is ordered by VERSION: it
+          // is stale only when the row already holds content from a newer document. A seed of older content that was
+          // merely READ later does not make a reset / delete stale (it is applied; the equal version = the reset's own
+          // commit, applied too so a grant from before it ends). No version on the row: the read-time order, as before.
+          const lateMs = (x, y) => (Date.parse(x) >= Date.parse(y) ? x : y);
+          const stamp = (extra) => ({ snapshot_at: m ? lateMs(m.snapshot_at, o.observed_at) : o.observed_at, ...extra, lifecycle: true, src: m && own(m, "src") ? lateMs(m.src, o.observed_at) : o.observed_at, at });
+          if (m && (own(m, "src") ? Date.parse(m.src) > Date.parse(o.observed_at) : Date.parse(m.snapshot_at) > Date.parse(o.observed_at))) outcome = "stale";
+          else if (!cur || cur.deleted) {
+            // Review item 6: no row to change, but the observation still MOVES the row's last-observed version (a
+            // reset or delete of a row the shadow never saw, a repeated delete of a deleted row), so a seed from an
+            // older snapshot cannot bring the row back. An unseen row gets a deleted placeholder to carry the mark.
+            if (!cur) raw.rows[id] = { generation: 1, deleted: true };
+            marks.push([id, stamp({ digest: fingerprint({ deleted: true }), state: "synced", generation: cur ? cur.generation : 1 })]);
+            if (!(o.kind === "delete" && !cur)) outcome = "no_row";
+            // Re-review item 7: this ACCEPTED outcome changes the store (the mark) without the reducer, so no receipt
+            // would exist for it. It is bound to its observation here (a receipt under the same request id, written in
+            // this transaction): the identical delivery replays THIS result also after a later seed, and the same
+            // reset with the other live flag finds it and is refused (request_id_reused).
+            bind = true;
+          } else if (o.kind === "reset") {
+            action = { type: "reset", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin",
+              ...(o.live ? { directory: { source: "oauth_directory", connection_id: id, generation: cur.generation, live: true, name: null } } : {}) };
+          } else action = { type: "delete", request_id: a.request_id, id, generation: cur.generation, actor_ref: "admin" };
+        }
+        let r = { state: raw, events: [], receipt: { ok: true } };
+        if (recover) {
+          // Owner decision 2026-12-17: classic is open again and the shadow missed the Stop. The gap mark holds the
+          // instant classic's gate changed (seen = the observed Resume). A grant that started at or before it would
+          // have been ended by the missed Stop -> ended now (reducer "end", one per grant). A grant that started
+          // after it was issued on classic's open gate -> stays, with its epoch. Nothing is recreated.
+          const cutoff = recCut !== null ? recCut : Date.parse(own(sm, "seen") ? sm.seen : sm.stop_at);
+          let st = raw, n = 0, failed = null;
+          const evs = [], ended = [];
+          for (const gid of raw.active_ids.slice().sort()) {
+            const gr = st.grants[gid];
+            if (!gr || gr.state !== "active" || !(Date.parse(gr.start_at) <= cutoff)) continue;
+            const row = own(st.rows, gr.connection_id) ? st.rows[gr.connection_id] : null;
+            const r1 = applyTimed(st, { type: "end", request_id: `${a.request_id}:end:${n++}`, id: gr.connection_id, generation: row ? row.generation : gr.generation, grant_id: gid, grant_rev: gr.grant_rev, actor_ref: "system/cron" }, { now, limits: this.limits });
+            if (r1.receipt && r1.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+            if (r1.receipt.ok !== true) {
+              // a record of a deleted / reset connection or one that already ended grants nothing (the admission
+              // check stops it): left to reconcile. ANY other refusal: nothing is written, the gap stays, and the
+              // caller sees "refused" - never a silent partial recovery.
+              if (["unknown_connection", "stale_generation", "not_active"].includes(r1.receipt.code)) continue;
+              failed = r1; break;
+            }
+            st = r1.state; evs.push(...r1.events); ended.push(gid);
+          }
+          if (failed) { r = { state: raw, events: [], receipt: failed.receipt }; outcome = "refused"; }
+          else {
+            r = { state: st, events: evs, receipt: { ok: true, action: "gate", ended } };
+            marks.push([STOP_MARK, recMark ? { ...recMark, epoch: st.stop_epoch, at } : { stop_at: sm.stop_at, state: "resumed", epoch: st.stop_epoch, seen: o.source_at, at }]);
+          }
+        } else if (action) {
+          r = applyTimed(raw, action, { now, limits: this.limits });
+          if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+        }
+        if (action && r.receipt.ok === true) {
+          if (o.kind === "stop") marks.push([STOP_MARK, { stop_at: o.stop_at, state: "stopped", epoch: r.state.stop_epoch, seen: o.stop_at, at }]);
+          else if (o.kind === "resume") marks.push([STOP_MARK, { stop_at: o.stop_at, state: "resumed", epoch: r.state.stop_epoch, seen: o.observed_at, at }]);
+          else if (o.kind === "gate") marks.push([STOP_MARK, { stop_at: o.paused ? o.stop_at : sm ? sm.stop_at : o.source_at, state: o.paused ? "stopped" : "resumed", epoch: r.state.stop_epoch, seen: o.source_at, at }]);
+          else {
+            const row = r.state.rows[id];
+            const digest = row.deleted ? fingerprint({ deleted: true }) : fingerprint({ stored: row.stored, raw: row.raw_base, tier: inheritsTier(row) ? r.state.default_tier : null });
+            const m0 = this.#syncMark(id), late = (x, y) => (Date.parse(x) >= Date.parse(y) ? x : y);
+            marks.push([id, { snapshot_at: m0 ? late(m0.snapshot_at, o.observed_at) : o.observed_at, digest, state: "synced", generation: row.generation, lifecycle: true,
+              src: m0 && own(m0, "src") ? late(m0.src, o.observed_at) : o.observed_at, at }]);
+          }
+        } else if (action) outcome = "refused";
+        if (bind) {
+          // the reducer's own receipt shape for the action (a reset names the generation: here the unchanged one of the placeholder / deleted row)
+          const receipt = { ok: true, action: o.kind, request_id: a.request_id, at, ...(o.kind === "reset" ? { generation: r.state.rows[o.id].generation } : {}) };
+          Object.defineProperty(r.state.receipts, a.request_id, { value: { fp: fingerprint({ mirror: o, outcome }), at, receipt }, writable: true, enumerable: true, configurable: true });
+          r = { ...r, receipt };
+        }
+        if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");
+        let compacted = this.#release(r.state, now);
+        this.#persist(L.bodies, r.state, r.events);
+        compacted += this.#compact(r.state, now);
+        for (const [k, body] of marks) this.sql.exec(SQL.upsertKV("sync"), k, JSON.stringify(body));
+        out = { ok: outcome !== "refused", shadow_only: true, mirror: outcome, receipt: r.receipt, events: r.events.length, compacted };
+      });
+    } catch (e) {
+      return unavailable(e instanceof Corrupt ? e.message : "storage_error");
     }
     return out;
   }
