@@ -25,6 +25,8 @@ export const NOT_COPIED = Object.freeze(["label"]);
 export const COPIED_FIELDS = Object.freeze(CLASSIC_FIELDS.filter((k) => !NOT_COPIED.includes(k)));
 
 const ID_RE = /^[a-f0-9]{16}$/;
+// step 3c: classic's tier list, for the shadow seed's default_tier check (the shadow object imports only this file)
+export const CLASSIC_TIERS = Object.freeze([...TIERS]);
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const MAX_MS = 8.64e15;
@@ -68,6 +70,11 @@ export function translateRow(classic, id, { generation = 1, default_tier = DEFAU
   }
   return { ok: true, id, row: { generation, policy_rev, row_rev, stored: true, raw_base: raw, profile: normalizeProfile(raw, def) } };
 }
+
+// step 3c fix 1: a translated row's tier INHERITS the default when it is not stored or its stored copy pins no valid
+// tier (classic profileFor: normalizeProfile(stored, DEFAULT_TIER)); retierProfile = that row's profile under a new default.
+export function inheritsTier(row) { return !row || row.stored !== true || !isObj(row.raw_base) || !TIERS.includes(row.raw_base.tier); }
+export function retierProfile(row, default_tier) { return normalizeProfile(row && row.stored === true && isObj(row.raw_base) ? row.raw_base : {}, validTierOrDefault(default_tier)); }
 
 // Classic's own input checks for a connection save (admin.js POST /admin/api/connection), in classic's order. Returns
 // the field classic refuses (400) or null. expires_at is checked by translateExpiry instead (stricter: see above).

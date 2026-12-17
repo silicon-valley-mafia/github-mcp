@@ -21,7 +21,10 @@
 // rows of loaded grants, and the ONE receipt of the request id. History is never loaded.
 // A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
 // COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
-import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS } from "./timed-access.js";
+import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS, permissionKey, fingerprint } from "./timed-access.js";
+import { translateRow, inheritsTier, retierProfile, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
+const SEED_RID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CONN_ID = /^[a-f0-9]{16}$/;
 
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
 export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
@@ -46,6 +49,16 @@ const unavailable = (reason) => ({ ok: false, available: false, shadow_only: tru
 // admission reasons that are VERIFIED baseline facts (only after the grant itself was verified, see read())
 export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_off", "stopped", "ended", "not_started", "connection_expired", "disabled"]);
 
+// step 3c: per-connection sync marks (sync: {snapshot_at, digest, state, reason}) and seed receipts (seeds: {fp, at, result})
+export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
+export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
+export const DEFAULT_MARK = "default"; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
+const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
+const DIGEST = /^[0-9a-f]{32}$/; // fix 2: exactly what fingerprint() emits
+export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fenced", "stale_snapshot", "ambiguous", "unsynchronized"]);
+const DAY_MS = 86400000;
+const isVersion = (v) => Number.isSafeInteger(v) && v >= 1;
+const SEED_RESULT_KEYS = ["ok", "shadow_only", "action", "request_id", "snapshot_at", "results", "counts", "settled", "noop"];
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
@@ -74,9 +87,16 @@ export const SQL = Object.freeze({
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
   upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, protected, grant_id, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, protected = excluded.protected, grant_id = excluded.grant_id, body = excluded.body",
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
+  // fix 1 item 5: seed receipts are bounded like command receipts (age from the stored creation time, tombstones keep
+  // the request id refused for ever)
+  createSeeds: "CREATE TABLE IF NOT EXISTS seeds (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, body TEXT NOT NULL)",
+  indexSeeds: "CREATE INDEX IF NOT EXISTS seeds_age ON seeds (tombstone, at_ms)",
+  upsertSeed: "INSERT INTO seeds (id, at_ms, tombstone, body) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, body = excluded.body",
+  expiredSeeds: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
 });
 export const ALL_STATEMENTS = Object.freeze([
-  ...["rows", "epochs", "events"].map(SQL.createKV), SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
+  ...["rows", "epochs", "events", ...SEED_KV].map(SQL.createKV), ...SEED_KV.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]),
+  SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
@@ -95,8 +115,8 @@ export class TimedShadowCore {
     this.sql = ctx.storage.sql;
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
-    for (const t of ["rows", "epochs", "events"]) this.sql.exec(SQL.createKV(t));
-    for (const q of [SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
+    for (const t of ["rows", "epochs", "events", ...SEED_KV]) this.sql.exec(SQL.createKV(t));
+    for (const q of [SQL.createSeeds, SQL.indexSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
   }
 
   // No public surface: only the Worker-held binding's RPC methods (later) may reach the records.
@@ -113,7 +133,7 @@ export class TimedShadowCore {
     const gates = this.#rows(SQL.gate);
     if (gates.length === 0) {
       // fresh only when EVERY table is empty (an events-only or rows-only database is damaged, never re-initialised)
-      for (const t of ["rows", "grants", "receipts", "events", "releases"]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
+      for (const t of ["rows", "grants", "receipts", "events", "releases", ...SEED_TABLES]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
       return { raw: emptyState(), bodies, fresh: true };
     }
     if (gates.length !== 1 || gates[0].id !== GATE) throw new Corrupt("bad_gate");
@@ -246,17 +266,91 @@ export class TimedShadowCore {
     return n;
   }
 
+  // ---------- step 3c fix 1: strict stored shapes (sync marks, default mark, seed receipts) ----------
+  #syncMark(id) {
+    const r = this.#rows(SQL.byId("sync"), id);
+    if (!r.length) return null;
+    const m = this.#parse(r[0].body);
+    if (!isObj(m)) throw new Corrupt("bad_sync");
+    if (id === DEFAULT_MARK) {
+      // fix 2: last OBSERVATION (snapshot_at) vs last CHANGE (changed_at) of the shared default; "ambiguous" = two
+      // observations at the same time disagreed (inherited rows are not comparable until a newer observation)
+      if (Object.keys(m).length !== 5 || Object.keys(m).some((k) => !["snapshot_at", "changed_at", "tier", "state", "at"].includes(k)) || !ISO(m.snapshot_at) || !ISO(m.changed_at)
+        || Date.parse(m.changed_at) > Date.parse(m.snapshot_at) || !TIERS_OK.includes(m.tier) || !["synced", "ambiguous"].includes(m.state) || !ISO(m.at)) throw new Corrupt("bad_sync");
+      return m;
+    }
+    const synced = m.state === "synced";
+    if (Object.keys(m).some((k) => !["snapshot_at", "digest", "state", "reason", "generation", "at"].includes(k)) || !ISO(m.snapshot_at) || !ISO(m.at)
+      || (!synced && m.state !== "unsynchronized") || typeof m.digest !== "string" || !(DIGEST.test(m.digest) || (!synced && m.digest === "uncomparable"))
+      || !(synced ? isVersion(m.generation) : m.generation === null || isVersion(m.generation))
+      || (synced ? own(m, "reason") : typeof m.reason !== "string" || !m.reason)) throw new Corrupt("bad_sync");
+    return m;
+  }
+  // Why a connection may not be compared / elevated now (null = fine). Its mark must belong to its CURRENT generation;
+  // an inherited row whose last seed is older than the applied default must be re-seeded first.
+  #syncBlock(id, row) {
+    const m = this.#syncMark(id);
+    if (!m) return row && !row.deleted ? "unsynchronized" : null; // fix 2: a live row without sync evidence is never compared
+    if (m.state !== "synced") return "unsynchronized";
+    if (!row || m.generation !== row.generation) throw new Corrupt("sync_generation");
+    const dm = this.#syncMark(DEFAULT_MARK);
+    if (dm && inheritsTier(row) && (dm.state !== "synced" || Date.parse(m.snapshot_at) < Date.parse(dm.changed_at))) return "unsynchronized";
+    return null;
+  }
+  #seedReceipt(body, rid) {
+    const p = this.#parse(body);
+    if (!isObj(p) || typeof p.fp !== "string" || !ISO(p.at)) throw new Corrupt("bad_seed_receipt");
+    if (own(p, "tombstone")) { if (p.tombstone !== true || Object.keys(p).length !== 3) throw new Corrupt("bad_seed_receipt"); return p; }
+    const r = p.result;
+    if (Object.keys(p).some((k) => !["fp", "at", "result"].includes(k)) || !isObj(r) || Object.keys(r).some((k) => !SEED_RESULT_KEYS.includes(k))
+      || r.ok !== true || r.shadow_only !== true || r.action !== "seed" || r.request_id !== rid || !ISO(r.snapshot_at) || !isObj(r.results) || !isObj(r.counts) || !Array.isArray(r.settled)
+      || (own(r, "noop") && r.noop !== true)) throw new Corrupt("bad_seed_receipt");
+    // fix 2: nested data too - outcomes per connection id, counts that are exactly those outcomes, canonical grant ids
+    const ids = Object.keys(r.results);
+    if (ids.length < 1 || !ids.every((k) => CONN_ID.test(k) && SEED_OUTCOMES.includes(r.results[k]))) throw new Corrupt("bad_seed_receipt");
+    const want = {};
+    for (const k of ids) want[r.results[k]] = (want[r.results[k]] || 0) + 1;
+    const ck = Object.keys(r.counts);
+    if (ck.length !== Object.keys(want).length || !ck.every((k) => Number.isSafeInteger(r.counts[k]) && r.counts[k] === want[k])) throw new Corrupt("bad_seed_receipt");
+    if (new Set(r.settled).size !== r.settled.length || !r.settled.every((g) => typeof g === "string" && parseGrantId(g) !== null)) throw new Corrupt("bad_seed_receipt");
+    return p;
+  }
+  // bounded: at most COMPACT_BATCH seed receipts per pass become tombstones {fp, at, tombstone}; age from the body
+  #compactSeeds(now) {
+    if (!validClock(now)) return 0;
+    const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
+    let n = 0;
+    for (const r of this.#rows(SQL.expiredSeeds, horizon, COMPACT_BATCH)) {
+      const p = this.#seedReceipt(r.body, r.id);
+      const born = Date.parse(p.at);
+      if (born !== r.at_ms || p.tombstone === true) { this.sql.exec(SQL.upsertSeed, r.id, born, p.tombstone === true ? 1 : 0, r.body); continue; } // stale index: repair
+      if (!(born < horizon) || born > now) continue;
+      this.sql.exec(SQL.upsertSeed, r.id, born, 1, JSON.stringify({ fp: p.fp, at: p.at, tombstone: true }));
+      n += 1;
+    }
+    return n;
+  }
+
   // One shadow command (start / extend / end / expire / reconcile / permanent_edit / reset / delete / revoke / stop /
   // resume / disable_feature / enable_feature) -> { ok, shadow_only, receipt, events, compacted } or unavailable.
   command(action) {
     const now = this.clock();
     const a = isObj(action) ? action : {};
+    if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
     let out;
     try {
       this.storage.transactionSync(() => {
         const L = this.#load({ rowIds: [a.id], grants: "all", grantId: a.grant_id, receiptId: a.request_id });
         if (!L.fresh && !loadState(L.raw).ok) throw new Corrupt("corrupt_state");
         const replay = typeof a.request_id === "string" && L.bodies.receipts.has(a.request_id);
+        const no = (c) => { out = { ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 }; };
+        // fix 1 item 4: ONE request-id namespace - an id used by a seed is never accepted by a command (zero writes)
+        if (!replay && typeof a.request_id === "string" && this.#rows(SQL.byId("seeds"), a.request_id).length) return no("request_id_reused");
+        // fix 1 item 2: no grant is issued or extended on a connection that is not verified in sync with classic
+        if (!replay && (a.type === "start" || a.type === "extend") && typeof a.id === "string") {
+          const why = this.#syncBlock(a.id, own(L.raw.rows, a.id) ? L.raw.rows[a.id] : null);
+          if (why) return no(why);
+        }
         const r = applyTimed(L.raw, action, { now, limits: this.limits });
         if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         let compacted = 0;
@@ -265,9 +359,193 @@ export class TimedShadowCore {
           // O(1) rows per grant (independent of how many receipts they protect)
           if (!L.fresh) compacted = this.#release(r.state, now);
           this.#persist(L.bodies, r.state, r.events);
+          if (typeof a.id === "string" && own(L.raw.rows, a.id) && own(r.state.rows, a.id) && r.state.rows[a.id].generation !== L.raw.rows[a.id].generation) {
+            const m = this.#syncMark(a.id); // fix 2: a reset / delete moves the generation; its sync evidence follows it
+            if (m) this.sql.exec(SQL.upsertKV("sync"), a.id, JSON.stringify({ ...m, generation: r.state.rows[a.id].generation }));
+          }
           if (!L.fresh) compacted += this.#compact(r.state, now); // #compact refuses an invalid clock itself
         }
         out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: replay ? 0 : r.events.length, compacted };
+      });
+    } catch (e) {
+      return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
+    }
+    return out;
+  }
+
+  // ---------- step 3c: seed / reconcile selected classic rows (shadow only) ----------
+  // action = { type: "seed", request_id, snapshot_at, default_tier, rows: [{ id, classic }] }
+  //   rows         selected connections from ONE read-only classic snapshot: classic = data.connections[id] as stored
+  //                (undefined / null = the row inherits); id is the server-derived connection id. At most bulk_rows.
+  //   snapshot_at  the server time the classic snapshot was read (orders seeds; arrival order is never used)
+  //   default_tier the deployment's default tier at that read
+  // Per row, translated on a copy with timed-classic.js translateRow (no labels, opaque extensions or credential
+  // values; stored vs inherited preserved), compared with the shadow row:
+  //   absent / deleted                    -> "seeded" (a new generation; grants are NEVER created by a seed)
+  //   same content                        -> "in_sync"
+  //   same permissions, other content     -> "updated" (row_rev + 1; a live grant is kept, like a rename)
+  //   different permissions               -> "fenced": generation + 1 with the classic content; the old grant can
+  //                                          never apply again and is settled ("revoked") in the same transaction
+  //   older snapshot than the last one    -> "stale_snapshot" (nothing changes)
+  //   same snapshot time, other content   -> "ambiguous": fenced (generation + 1, content kept) and UNSYNCHRONIZED
+  //   uncomparable classic data           -> "unsynchronized": fenced, content kept; read() answers unavailable
+  //                                          "unsynchronized" until a later valid seed
+  // A changed default tier fences every active grant of an inherited row (its permissions moved with the default).
+  // Idempotent by request_id (same request -> stored result, zero writes; other content -> request_id_reused).
+  #seed(a, now) {
+    const refuse = (c) => ({ ok: false, shadow_only: true, code: c });
+    if (!validClock(now)) return refuse("bad_clock");
+    if (typeof a.request_id !== "string" || !SEED_RID.test(a.request_id)) return refuse("request_id_required");
+    const snapMs = typeof a.snapshot_at === "string" ? Date.parse(a.snapshot_at) : NaN;
+    if (!Number.isFinite(snapMs) || new Date(snapMs).toISOString() !== a.snapshot_at || snapMs > now + 60000) return refuse("bad_snapshot_at");
+    if (!TIERS_OK.includes(a.default_tier)) return refuse("bad_default_tier");
+    const max = resolveLimits(this.limits).bulk_rows;
+    if (!Array.isArray(a.rows) || a.rows.length < 1 || a.rows.length > max) return refuse("bad_rows");
+    const ids = [];
+    for (const r of a.rows) {
+      if (!isObj(r) || typeof r.id !== "string" || !CONN_ID.test(r.id) || Object.keys(r).some((k) => k !== "id" && k !== "classic")) return refuse("bad_rows");
+      ids.push(r.id);
+    }
+    if (new Set(ids).size !== ids.length) return refuse("duplicate_id");
+    let fp;
+    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows }); } catch { return refuse("bad_rows"); }
+    let out;
+    try {
+      this.storage.transactionSync(() => {
+        // fix 1 item 4: the gate is checked BEFORE any cached result (a seeds-only store is damaged, never replayed)
+        const L = this.#load({ rowIds: ids, grants: "all" });
+        const raw = L.raw;
+        if (!L.fresh && !loadState(raw).ok) throw new Corrupt("corrupt_state");
+        const prev = this.#rows(SQL.byId("seeds"), a.request_id);
+        if (prev.length) { // replay: stored result (validated), zero writes
+          const p = this.#seedReceipt(prev[0].body, a.request_id);
+          // fix 3: a stored result is returned only for THIS input: same snapshot time and exactly the same connection ids
+          if (p.fp === fp && p.tombstone !== true) {
+            const got = Object.keys(p.result.results);
+            if (p.result.snapshot_at !== a.snapshot_at || got.length !== ids.length || !ids.every((x) => own(p.result.results, x))) throw new Corrupt("bad_seed_receipt");
+          }
+          const born = Date.parse(p.at), window = resolveLimits(this.limits).receipt_days * DAY_MS;
+          // fix 2: the id is bound to the hash of the FULL input; the retry window is measured from the stored creation
+          // time on replay itself (no write needed): past it -> request_id_expired, nothing executed
+          out = p.fp !== fp ? refuse("request_id_reused") : p.tombstone === true || !(now - born < window) || born > now ? refuse("request_id_expired") : { ...p.result, replay: true };
+          return;
+        }
+        // one request-id namespace: a command's id is never accepted by a seed
+        if (this.#rows(SQL.byId("receipts"), a.request_id).length) { out = refuse("request_id_reused"); return; }
+        const results = {}, events = [], syncWrites = [];
+        const at = new Date(now).toISOString();
+        const counted = () => { const c = {}; for (const v of Object.values(results)) c[v] = (c[v] || 0) + 1; return c; };
+        // fix 2 item 1: rows are ordered ONE BY ONE (a seed only judges the rows it carries). The shared default keeps
+        // its last observation and its last change separately; an older seed never touches it, and only the INHERITED
+        // rows it carries are judged against it (older than the last change, or contradicting it = stale).
+        const dmark = this.#syncMark(DEFAULT_MARK);
+        const dSeen = dmark ? Date.parse(dmark.snapshot_at) : -Infinity, dChanged = dmark ? Date.parse(dmark.changed_at) : -Infinity;
+        let newMark = null, defaultMoved = false, defaultAmbiguous = false;
+        if (!dmark || snapMs > dSeen) {
+          const changedNow = !dmark || dmark.state !== "synced" || dmark.tier !== a.default_tier;
+          newMark = { snapshot_at: a.snapshot_at, changed_at: changedNow ? a.snapshot_at : dmark.changed_at, tier: a.default_tier, state: "synced", at };
+          defaultMoved = raw.default_tier !== a.default_tier;
+        } else if (snapMs === dSeen && dmark.state === "synced" && dmark.tier !== a.default_tier) {
+          newMark = { ...dmark, state: "ambiguous", at }; defaultAmbiguous = true; // fenced below; re-sync needs a newer observation
+        }
+        const inheritedStale = !!dmark && (snapMs < dChanged || (snapMs <= dSeen && (dmark.tier !== a.default_tier || dmark.state !== "synced")));
+        const fenced = new Set(); // connections fenced by this seed: none of their grants may stay active
+        const bump = (id, row, content) => {
+          raw.rows[id] = { generation: row.generation + 1, policy_rev: row.policy_rev + 1, row_rev: row.row_rev + 1, stored: content.stored, raw_base: content.raw_base, profile: content.profile };
+          fenced.add(id);
+          return raw.rows[id];
+        };
+        const outside = new Set(); // inherited rows with a live grant whose permissions moved with the default
+        if (defaultMoved || defaultAmbiguous) {
+          for (const gid of raw.active_ids) {
+            const g = raw.grants[gid], r = g && raw.rows[g.connection_id];
+            if (r && !r.deleted && inheritsTier(r) && (defaultAmbiguous || permissionKey(retierProfile(r, a.default_tier)) !== permissionKey(r.profile))) outside.add(g.connection_id);
+          }
+          if (defaultMoved) raw.default_tier = a.default_tier;
+        }
+        const tierFor = raw.default_tier;
+        const probeBase = { ...raw, rows: {}, grants: {}, receipts: {}, active_ids: [] };
+        for (const r of [...a.rows].sort((x, y) => (x.id < y.id ? -1 : 1))) {
+          const id = r.id;
+          const sync = this.#syncMark(id);
+          let t;
+          try { t = translateRow(r.classic === undefined ? null : r.classic, id, { default_tier: a.default_tier }); } catch { t = { ok: false, code: "untranslatable" }; }
+          // fix 1 item 2: a row the model itself would refuse (non-normalizable values) is uncomparable -> fenced
+          if (t.ok) { let ok = false; try { ok = loadState({ ...probeBase, rows: { [id]: t.row } }).ok === true; } catch { ok = false; } if (!ok) t = { ok: false, code: "unrepresentable" }; }
+          const digest = t.ok ? fingerprint({ stored: t.row.stored, raw: t.row.raw_base, tier: inheritsTier(t.row) ? a.default_tier : null }) /* fix 2: the default only matters to inherited rows */ : "uncomparable";
+          const cur = own(raw.rows, id) ? raw.rows[id] : null;
+          if (sync && sync.generation !== (cur ? cur.generation : null)) throw new Corrupt("sync_generation"); // damaged mark: refused
+          if (sync && Date.parse(sync.snapshot_at) > snapMs) { results[id] = "stale_snapshot"; continue; }
+          if (inheritedStale && t.ok && inheritsTier(t.row)) { results[id] = "stale_snapshot"; continue; } // judged under a superseded default
+          const sameSnap = !!sync && sync.snapshot_at === a.snapshot_at;
+          // a duplicate observation reports the STORED outcome (an unsynchronized row stays unsynchronized)
+          if (sameSnap && sync.digest === digest && !outside.has(id)) { results[id] = sync.state === "synced" ? "in_sync" : "unsynchronized"; continue; }
+          let outcome, state = "synced", reason;
+          if (!t.ok || (sameSnap && sync.digest !== digest)) {
+            outcome = t.ok ? "ambiguous" : "unsynchronized"; state = "unsynchronized"; reason = t.ok ? "same_snapshot_other_content" : code(t.code || t.reason || "uncomparable") || "uncomparable";
+            if (cur && !cur.deleted) bump(id, cur, { ...cur, profile: retierProfile(cur, tierFor) }); // content kept
+          } else if (!cur || cur.deleted) {
+            raw.rows[id] = { ...t.row, generation: cur ? cur.generation : 1 };
+            outcome = "seeded";
+          } else if (sync && sync.state === "unsynchronized") {
+            bump(id, cur, t.row); outcome = "fenced"; // re-sync after a gap: anything from the gap is fenced, never revived
+          } else if (permissionKey(cur.profile) !== permissionKey(t.row.profile) || outside.has(id)) {
+            bump(id, cur, t.row); outcome = "fenced";
+          } else if (cur.stored === t.row.stored && fingerprint(cur.raw_base) === fingerprint(t.row.raw_base) && fingerprint(cur.profile) === fingerprint(t.row.profile)) {
+            outcome = "in_sync";
+          } else {
+            raw.rows[id] = { ...cur, row_rev: cur.row_rev + 1, stored: t.row.stored, raw_base: t.row.raw_base, profile: t.row.profile };
+            outcome = "updated";
+          }
+          outside.delete(id);
+          results[id] = outcome;
+          const row = own(raw.rows, id) ? raw.rows[id] : null;
+          if (outcome !== "in_sync" && row) events.push({ type: "row-" + outcome, event_id: `row-${outcome}:${id}:${row.generation}:${row.row_rev}:${a.request_id}`, connection_id: id,
+            generation: row.generation, row_rev: row.row_rev, snapshot_at: a.snapshot_at, operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
+          syncWrites.push([id, { snapshot_at: a.snapshot_at, digest, state, ...(reason ? { reason } : {}), generation: row ? row.generation : null, at }]);
+        }
+        for (const id of outside) { // inherited rows outside this batch: fenced under the new default (re-seed to compare)
+          const cur = raw.rows[id];
+          const row = bump(id, cur, { ...cur, profile: retierProfile(cur, tierFor) });
+          const m = this.#syncMark(id); // keep its (older) snapshot: compare/Start wait for a re-seed; follow the generation
+          if (m) syncWrites.push([id, { ...m, generation: row.generation }]);
+          events.push({ type: "row-fenced", event_id: `row-fenced:${id}:${row.generation}:${row.row_rev}:${a.request_id}`, connection_id: id, generation: row.generation,
+            reason: "default_tier", operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
+        }
+        const writes = syncWrites.length > 0 || fenced.size > 0 || newMark !== null;
+        if (!writes) { // only stale / duplicate observations: no state written, but the id is BOUND (one receipt row)
+          const result = { ok: true, shadow_only: true, action: "seed", request_id: a.request_id, snapshot_at: a.snapshot_at, results, counts: counted(), settled: [], noop: true };
+          this.sql.exec(SQL.upsertSeed, a.request_id, now, 0, JSON.stringify({ fp, at, result }));
+          out = result;
+          return;
+        }
+        // fix 1 item 3: settle EVERY fenced grant in this transaction (no batch: the pass covers every active record,
+        // which is bounded by the hard ceiling), then prove none is left active
+        // fix 2 NEW: the fenced set is settled IN FULL, unrelated overdue grants only within the configured
+        // reconcile_batch: pass 1 sees only the fenced grants, pass 2 the rest with the normal budget
+        const fencedIds = raw.active_ids.filter((gid) => fenced.has(raw.grants[gid].connection_id));
+        const hidden = {}, shown = {};
+        for (const [gid, g] of Object.entries(raw.grants)) (g.state === "active" && !fencedIds.includes(gid) ? hidden : shown)[gid] = g;
+        const rc1 = applyTimed({ ...raw, grants: shown, active_ids: fencedIds }, { type: "reconcile" }, { now, limits: { ...(this.limits || {}), reconcile_batch: LIMIT_CEILINGS.RECONCILE_BATCH_CEILING } });
+        if (!rc1.receipt || rc1.receipt.ok !== true) throw new Corrupt(rc1.receipt && rc1.receipt.code === "corrupt_state" ? "corrupt_state" : "seed_rejected");
+        const left = new Set(rc1.state.active_ids);
+        const rcIn = { ...rc1.state, grants: { ...rc1.state.grants, ...hidden }, active_ids: raw.active_ids.filter((gid) => !fencedIds.includes(gid) || left.has(gid)) };
+        const rc2 = applyTimed(rcIn, { type: "reconcile" }, { now, limits: this.limits });
+        if (!rc2.receipt || rc2.receipt.ok !== true) throw new Corrupt(rc2.receipt && rc2.receipt.code === "corrupt_state" ? "corrupt_state" : "seed_rejected");
+        const rc = { state: rc2.state, events: [...rc1.events, ...rc2.events], receipt: { ok: true, settled: [...(rc1.receipt.settled || []), ...(rc2.receipt.settled || [])] } };
+        for (const gid of rc.state.active_ids) if (fenced.has(rc.state.grants[gid].connection_id)) throw new Corrupt("fence_incomplete");
+        // fix 1 item 4: the state about to be stored must pass the model's own validation, else refused (zero writes)
+        if (!loadState(rc.state).ok) throw new Corrupt("seed_integrity");
+        // fix 1 item 5: the same bounded maintenance as commands (release first, compaction after)
+        let compacted = L.fresh ? 0 : this.#release(rc.state, now);
+        this.#persist(L.bodies, rc.state, [...events, ...rc.events]);
+        if (!L.fresh) compacted += this.#compact(rc.state, now);
+        compacted += this.#compactSeeds(now);
+        for (const [id, body] of syncWrites) this.sql.exec(SQL.upsertKV("sync"), id, JSON.stringify(body));
+        if (newMark) this.sql.exec(SQL.upsertKV("sync"), DEFAULT_MARK, JSON.stringify(newMark));
+        const result = { ok: true, shadow_only: true, action: "seed", request_id: a.request_id, snapshot_at: a.snapshot_at, results, counts: counted(), settled: rc.receipt.settled || [] };
+        this.sql.exec(SQL.upsertSeed, a.request_id, now, 0, JSON.stringify({ fp, at, result }));
+        out = { ...result, compacted };
       });
     } catch (e) {
       return unavailable(e instanceof Corrupt ? e.message : "storage_error"); // rolled back: nothing written
@@ -285,6 +563,11 @@ export class TimedShadowCore {
       const L = this.#load({ rowIds: [connection_id], grants: String(connection_id) });
       const S = loadState(L.raw);
       if (!S.ok) return unavailable("corrupt_state");
+      // step 3c: a connection marked unsynchronized (gap, ambiguous order, uncomparable classic data) is never
+      // compared until a later valid seed re-syncs it
+      const row0 = own(S.state.rows, connection_id) ? S.state.rows[connection_id] : null;
+      const why = this.#syncBlock(String(connection_id), row0); // strict shape, current generation, default order
+      if (why) return unavailable(why);
       const state = S.state;
       const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
       const g = row && !row.deleted ? activeGrantOf(state, connection_id) : null;

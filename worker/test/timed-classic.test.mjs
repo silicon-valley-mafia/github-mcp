@@ -315,6 +315,7 @@ test("3a purity: inputs never mutated; same input -> same output; no I/O; not im
   assert.doesNotMatch(src, /\bfetch\(|\benv\.|Date\.now\(|\.put\(|\.get\(|crypto\./);
   assert.doesNotMatch(src, /timed-access/, "must not import the model (its own not-wired test scans src)");
   const dir = new URL("../src/", import.meta.url);
-  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && f !== "timed-classic.js") assert.doesNotMatch(fs.readFileSync(new URL(f, dir), "utf8"), /timed-classic/, f);
+  // step 3c: the shadow object (timed-shadow-do.js) is the ONLY importer (its seed translates classic rows)
+  for (const f of fs.readdirSync(dir)) if (f.endsWith(".js") && f !== "timed-classic.js" && f !== "timed-shadow-do.js") assert.doesNotMatch(fs.readFileSync(new URL(f, dir), "utf8"), /timed-classic/, f);
   assert.ok(TIERS.includes(DEFAULT_TIER));
 });

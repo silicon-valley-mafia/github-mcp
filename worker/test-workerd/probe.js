@@ -17,6 +17,11 @@ export default {
     await step("replay", () => stub.command({ type: "enable_feature", request_id: "e1", expected_epoch: 0 }));
     await step("bad", () => stub.command({ type: "enable_feature", request_id: "e2", expected_epoch: 7 }));
     await step("readAfter", () => stub.read(ID));
+    // step 3c: seed selected classic rows over RPC (one stored with a label + opaque member, one inherited)
+    const snapshot_at = new Date(Date.now() - 1000).toISOString();
+    await step("seed", () => stub.command({ type: "seed", request_id: "sd-" + Date.now(), snapshot_at, default_tier: "read-only",
+      rows: [{ id: ID, classic: { tier: "read-only", label: "probe", repos: ["o/r"], expires_at: "", opaque: 1 } }, { id: "bbbbbbbbbbbbbbbb", classic: null }] }));
+    await step("readSeeded", () => stub.read(ID));
     await step("fetchStatus", async () => (await stub.fetch("https://shadow/anything")).status);
     await step("noOtherRpc", async () => { try { await stub.listRows(); return "callable"; } catch { return "refused"; } });
     return Response.json(out);
