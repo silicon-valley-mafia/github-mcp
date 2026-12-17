@@ -671,10 +671,9 @@ The card **Keep the events for good** sits under the event list on the Overview 
   cron jobs run first; the event files start only after them and use what is left (4 are kept spare, never more than
   20). With fewer than 4 left nothing is started in that run and the 10 minutes are not used up. The calls are
   counted by a fetch that the cron hands to each of its jobs - nothing global, and requests served at the same time
-  are not counted. **Limit of this version:** four older jobs (housekeeping, schedule backstop, schedule watch,
-  re-run of dropped jobs) do not take that fetch yet, so what is left is not known and **the cron does not write
-  event files at all** until they do (list `CRON_UNCOUNTED` in `worker/src/index.js`). Until then the events wait
-  in the queue and "Write now" writes them.
+  are not counted. Every cron job takes that fetch. If a future job is added that does not, list it in
+  `CRON_UNCOUNTED` in `worker/src/index.js`: then what is left is not known, the cron writes no event files, the
+  events wait in the queue and "Write now" writes them.
 - **A week file never grows past 2,000,000 bytes.** Before a write the size of the file as it would be (UTF-8
   bytes) is worked out; over the limit nothing is sent. Reading stops at the limit too (the announced size is
   looked at first, then the body is read in pieces and given up as soon as it is too long). That week's events stay
