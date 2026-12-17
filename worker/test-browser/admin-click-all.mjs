@@ -280,6 +280,9 @@ const valueFor = (c) => {
   return "clickall"; // 2c: fits the name rules of the page (a-z 0-9 _ -); "click-all test" was refused everywhere
 };
 const OPTIONAL_BOX = /^(default|off|none|optional)\b/i; // a box that says so is left empty before a Save
+// 3f: a filter / search box narrows the list the button sits in (the "choose…" pickers: "filter the choices"); it is not
+// data for a Save. Filling it before the click removed the very choice button that was to be clicked.
+const FILTER_BOX = /^(filter|search)\b/i;
 const NO_FILL = new Set(["checkbox", "radio", "file", "hidden", "button", "submit", "reset", "image", "range", "color"]);
 // Use one control. record=false: a replayed earlier click (only its outcome matters).
 const act = async (key) => {
@@ -315,15 +318,37 @@ const act = async (key) => {
       }, { selector: SELECTOR, index: c.index });
       for (const i of idx) {
         const f = list[i];
-        if (!f || !usable(f) || f.read_only || !f.empty || NO_FILL.has(f.type) || OPTIONAL_BOX.test(f.placeholder) || out.filled.length >= 12) continue;
+        if (!f || !usable(f) || f.read_only || !f.empty || NO_FILL.has(f.type) || OPTIONAL_BOX.test(f.placeholder) || FILTER_BOX.test(f.placeholder) || f.type === "search" || out.filled.length >= 12) continue;
         try { await page.locator(SELECTOR).nth(i).fill(valueFor(f), { timeout: 2000 }); out.filled.push(f.key); } catch {}
       }
     }
     // 3e: filling a box can add controls in front of the button (the editor draws a chip with a "×" button for every
     // value of a list box), so the position found before the filling may now be another element: find the button again by its key.
-    if (out.filled.length) { const again = (await live()).find((x) => x.key === key); if (again) loc = page.locator(SELECTOR).nth(again.index); else { out.ok = false; out.why = "control not found again after filling the boxes next to it"; return out; } }
+    // 3f: the filling can also take the button away (a list of choices is drawn again, a key moves to a hidden twin). Then the
+    // boxes are emptied again and the button is used without them; it fails only if that does not bring it back either.
+    const findKey = async () => (await live()).find((x) => x.key === key);
+    const emptyAgain = async () => {
+      for (const k of [...out.filled].reverse()) { const f = (await live()).find((x) => x.key === k); if (f) await page.locator(SELECTOR).nth(f.index).fill("", { timeout: 2000 }).catch(() => {}); }
+      out.filled = []; out.action = "click (the boxes next to it were emptied again: filling them hid it)";
+      return findKey();
+    };
+    if (out.filled.length) {
+      let again = await findKey();
+      if (!again || !usable(again)) again = await emptyAgain();
+      if (!again) { out.ok = false; out.why = "control not found again after filling the boxes next to it (also not after emptying them again)"; return out; }
+      if (!usable(again)) { out.ok = false; out.why = "control is not visible or disabled after filling the boxes next to it (also after emptying them again)"; return out; }
+      loc = page.locator(SELECTOR).nth(again.index);
+    }
     await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
-    await loc.click({ timeout: 3000 });
+    try { await loc.click({ timeout: 3000 }); }
+    catch (e) {
+      if (!out.filled.length) throw e;
+      const again = await emptyAgain();
+      if (!again || !usable(again)) throw e;
+      loc = page.locator(SELECTOR).nth(again.index);
+      await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await loc.click({ timeout: 3000 });
+    }
   } catch (e) { out.ok = false; out.why = "could not be used: " + String(e.message).split("\n")[0].slice(0, 200); }
   return out;
 };
