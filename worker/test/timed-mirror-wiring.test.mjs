@@ -18,7 +18,8 @@ const SALT = "00112233445566778899aabbccddeeff";
 const MASTER = "master-password-long-enough";
 function kv(init = {}) {
   const m = new Map(Object.entries(init).map(([k, v]) => [k, JSON.stringify(v)]));
-  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
+  return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); },
+    async list({ prefix = "" } = {}) { return { keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }; } };
 }
 const setup = (extra = {}) => { _resetMemory(); _resetSettings(); return { MCP_KEY: [KEY, KEY2].join(","), RUNNER_KEY, GH_REPO: "o/github-mcp", MCP_GH_PAT: "pat", ADMIN_MASTER_PASSWORD: MASTER, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv(), ...extra }; };
 globalThis.fetch = async () => new Response(null, { status: 204 });
@@ -26,7 +27,7 @@ globalThis.fetch = async () => new Response(null, { status: 204 });
 // A stand-in for the TIMED_SHADOW namespace. Every property read of the namespace is recorded (Proxy), so "zero binding
 // calls" means the namespace was not even looked at. The object models the one thing the reconcile relies on: live
 // shadow grants (active_connections) that a delete observation ends.
-function shadow({ hang = false } = {}) {
+function shadow({ hang = false, sticky = false, refuse = false } = {}) { // sticky: a delete does not end the grant
   const live = new Set(), log = [], touched = [];
   let done = 0, release;
   const barrier = new Promise((r) => { release = r; });
@@ -36,7 +37,8 @@ function shadow({ hang = false } = {}) {
       if (hang) await barrier;
       done += 1;
       if (c.type === "active_connections") return { ok: true, ids: [...live] };
-      if (c.type === "mirror" && c.observation && c.observation.kind === "delete") live.delete(c.observation.id);
+      if (c.type === "mirror" && refuse) return { ok: false, receipt: { ok: false, code: "stale" } };
+      if (c.type === "mirror" && c.observation && c.observation.kind === "delete" && !sticky) live.delete(c.observation.id);
       return { ok: true };
     },
   };
@@ -181,4 +183,82 @@ test("3b (d): mirror off (flag missing / '1' / 'off' / 'ON') = zero touches of t
   const f = await adminFlow(env);
   assert.deepEqual(f.out.map((x) => x.status), [200, 200, 200, 200]);
   assert.equal(await _timedReconcile(env), null);
+});
+
+test("3b-3 (1): two overlapping admin requests on ONE shared env (no AUTH_GUARD, no saved settings) both get their observations mirrored", async () => {
+  const s = shadow();
+  const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+  assert.equal(env.AUTH_GUARD, undefined);
+  const ctx = ctxOf();
+  const cookie = await loggedIn(env, ctx);
+  const [a, b] = [await keyId(KEY), await keyId(KEY2)];
+  // hold request A after its reset is committed AND noted: at its session write ("admin") that follows the "profiles" write
+  const put = env.STATE.put.bind(env.STATE);
+  let armed = true, committed = false, held = false, release;
+  const gate = new Promise((r) => { release = r; });
+  env.STATE.put = async (k, v, o) => {
+    if (armed && committed && k === "admin") { armed = false; held = true; await gate; }
+    await put(k, v, o);
+    if (armed && k === "profiles") committed = true;
+  };
+  const pA = call(env, ctx, "/admin/api/connection", { body: { id: a, reset: true }, cookie });
+  const until = Date.now() + 3000;
+  while (!held && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(held, "request A is held after its commit");
+  const rB = await call(env, ctx, "/admin/api/connection", { body: { id: b, reset: true }, cookie }); // B starts, notes, flushes
+  assert.equal(rB.status, 200);
+  release();
+  assert.equal((await pA).status, 200);
+  await settle(ctx);
+  const m = s.log.filter((c) => c.type === "mirror").map((c) => c.observation);
+  assert.deepEqual(m.map((o) => o.kind + ":" + o.id).sort(), ["reset:" + a, "reset:" + b].sort(), JSON.stringify(m));
+  assert.deepEqual(Object.getOwnPropertySymbols(env), [], "no per-request state on the shared env");
+});
+
+test("3b-3 (2): a live OAuth sign-in WITHOUT a profile row keeps its shadow grant; a revoked one is removed; an unlistable store ends nothing", async () => {
+  const s = shadow();
+  const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+  const [g1, g2] = ["a".repeat(32), "b".repeat(32)];
+  const liveConn = await keyId(`oauth:${g1}`), revokedConn = await keyId(`oauth:${g2}`);
+  env.STATE.m.set(`oauth_grant:${g1}`, JSON.stringify({ gid: g1 })); // g1 alive in classic's OAuth store, no row at all
+  s.live.add(liveConn); s.live.add(revokedConn);
+  const r = await _timedReconcile(env, Date.now());
+  assert.deepEqual([s.live.has(liveConn), s.live.has(revokedConn)], [true, false]);
+  assert.equal(r.deleted, 1);
+  assert.equal(env.STATE.m.has("profiles"), false, "classic rows untouched (still none)");
+  // the sign-in is revoked later (grant key gone): the next run removes it
+  env.STATE.m.delete(`oauth_grant:${g1}`);
+  await _timedReconcile(env, Date.now() + 300000);
+  assert.equal(s.live.has(liveConn), false);
+  // classic's OAuth store cannot be listed -> live-ness unknown -> no delete at all
+  const s2 = shadow();
+  const env2 = setup({ TIMED_SHADOW: s2.ns, TIMED_SHADOW_MIRROR: "on" });
+  delete env2.STATE.list;
+  s2.live.add(revokedConn);
+  await _timedReconcile(env2, Date.now());
+  assert.equal(s2.live.has(revokedConn), true);
+  assert.equal(s2.log.filter((c) => c.type === "mirror").length, 0);
+});
+
+test("3b-3 (3): reconcile deletes are idempotent per connection - an object that keeps listing the id gets no second delete", async () => {
+  for (const mode of ["sticky", "refused"]) {
+    const s = shadow({ sticky: true, refuse: mode === "refused" });
+    const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
+    const id = "c".repeat(16);
+    s.live.add(id);
+    const dels = () => s.log.filter((c) => c.type === "mirror" && c.observation.id === id).length;
+    const t0 = Date.UTC(2026, 11, 17, 12);
+    await _timedReconcile(env, t0);
+    assert.equal(dels(), 1, mode + ": first run sends the delete");
+    const r2 = await _timedReconcile(env, t0 + 300000);
+    assert.equal(dels(), 1, mode + ": second run sends no new delete");
+    assert.equal(r2.skipped, 1);
+    await _timedReconcile(env, t0 + 600000);
+    assert.equal(dels(), 1, mode + ": nor the third");
+    // still listed a day later: one bounded retry, then quiet again
+    await _timedReconcile(env, t0 + 86400000 + 1);
+    assert.equal(dels(), 2);
+    await _timedReconcile(env, t0 + 86400000 + 300001);
+    assert.equal(dels(), 2);
+  }
 });
