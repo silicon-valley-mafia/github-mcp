@@ -199,7 +199,7 @@ test("wiring: every profile/admin save path takes the lock", () => {
   assert.match(adm, /if \(await adminLockFree\(request, path\)\) return withNamedLock\(env, "admin-slow", \(\) => handleAdminLocked\(request, env, path, \{ \.\.\.deps, lockFree: true \}\)\);/);
   assert.match(adm, /const res = await withStateLock\(e2, \(e\) => handleAdminLocked\(request, e, path, deps\)\);/);
   assert.ok(adm.includes('const fresh = deps.lockFree || (path === "/admin/api/events" && request.method === "GET");'), "S2 / B6: which requests check the login against the newest admin doc");
-  assert.ok(adm.includes("const s = fresh ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);"), "S2: fresh login check");
+  assert.ok(adm.includes("const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);"), "S2: fresh login check (the event files' GET: only the read is under the lock, PR #435 piece 8d)");
   // Phase 0b: only these named routes skip the request-wide lock (they wait on GitHub / the runner); their KV writes
   // take it themselves. A new route is locked unless it is added here on purpose.
   assert.match(adm, /const LOCK_FREE_PATHS = new Set\(\["\/admin\/api\/listed", "\/admin\/api\/runner-settings", "\/admin\/api\/repos", "\/admin\/api\/wake", "\/admin\/api\/events"\]\);/);

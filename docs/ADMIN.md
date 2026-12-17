@@ -718,11 +718,12 @@ The card **Keep the events for good** sits under the event list on the Overview 
   have checked the week list" is the way back when asking cannot settle it: the card is read again and can be
   used again; the click is not sent again. The card never says "nothing was written" unless the server has a
   record that says so, and never concludes anything from the last write shown on the page - that may be someone
-  else's. *Save:* "Nothing was changed" is only said when the queue refused the save or the settings were read
-  back unchanged. When the queue's answer is lost, the server reads the settings back from it (it does not send
-  them again): saved -> the answer is "saved" with a note; unchanged -> "nothing was changed"; not readable ->
-  **"Outcome unknown ... reload to see the saved state"** (`unknown: true`), and the card reads the settings
-  back itself before anything can be saved again. If the settings can only be shown from the stored copy (not
+  else's. An answer about a click that is no longer the one on display (you acknowledged it, or clicked again) is
+  dropped; it never clears or reports another click. *Save:* "Nothing was changed" is only said when the server
+  refused the save. When the queue's answer is lost, the server reads the settings back from it (it does not
+  send them again): saved -> the answer is "saved" with a note; anything else -> **"Outcome unknown"**
+  (`unknown: true`). That includes a read-back that still shows the old revision: the save may still arrive, so
+  the message is "reload in a moment", Save stays off, and "Try again" reloads the card (it sends nothing). If the settings can only be shown from the stored copy (not
   confirmed), it says "the saved state is unconfirmed - reload" instead, and the line under the fields says
   "Saved state unconfirmed" rather than "Saved".
 - **Known limits of this version** (planned for the full-version PR): receipts are not kept when the page is
@@ -760,12 +761,12 @@ The card **Keep the events for good** sits under the event list on the Overview 
   once more, in the background; what does not arrive is counted as dropped. For DISABLE the admin doc is not read,
   so such events are not counted. Switching the page on again while it is still on carries the unconfirmed
   receipts into the new admin doc.
-- A timer that ran out deletes the page only if it is still the same page: one that was switched on again, or
-  whose timer was extended, in the meantime is left alone. When the cron or an ordinary page load notices the
-  timer, the KV delete runs without the sign-in lock (as before this feature), so a sign-in never waits for it.
-  The "same page" check uses the lock object's own copy of the page (it holds every save of the last 2 minutes):
-  it is looked at before and after the delete, and the sign-in lock is held only for those two looks - calls to
-  the lock object, no KV. A page that was switched on while the delete was on its way is written back.
+- A timer that ran out: the page is deleted exactly as before this feature - `delete admin`, then the clean-up
+  mark - and when the cron or a page load (also the load of this card) notices it, no sign-in lock is held for
+  that, so a sign-in never waits for it. The card's own load checks the login against the newest page under the
+  lock (that one read), gives the lock back, and only then does the delete. **Known limit, as before this
+  feature:** a page that is switched on again while that delete is on its way can be deleted by it; a guard for
+  that is on the list for the full version.
 - A saved preset is written to the event files as tier + number of repo patterns; Recent admin events shows the
   line as before.
 - "extra token: repository rules: N rule(s) saved" - the log names the operation and a count, not the text of the

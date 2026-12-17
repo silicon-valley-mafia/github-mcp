@@ -239,9 +239,10 @@ async function parity(M) {
     // and the page works again: sign in
     const lg = await post(env, "/admin/login", { passcode: PASSCODE, password: MASTER }, { "x-admin": "1" });
     out.enable_after_disable.login = lg.status; }
-  // 6. + 7. the timer ran out and the cron / an ordinary GET notices it, while the KV delete of the admin doc does
-  // not come back; an authorized OAuth code exchange at the same time
-  for (const how of ["cron", "get"]) {
+  // 6. - 11. the timer ran out and the cron / an ordinary GET of the page / the GET of the event files' route
+  // notices it, while the KV delete of the admin doc - or the put of the clean-up mark after it - does not come
+  // back; an authorized OAuth code exchange at the same time
+  for (const how of ["cron", "get", "get_events"]) for (const pause of ["delete", "mark"]) {
     M.resetOAuth();
     const { env, cookie } = await setup();
     const HOST = "https://github-mcp.example.workers.dev", CB = "https://claude.ai/api/mcp/auth_callback";
@@ -267,12 +268,15 @@ async function parity(M) {
     let release, waiting = 0;
     const hold = new Promise((r) => { release = r; });
     const del = env.STATE.delete;
-    env.STATE.delete = async (k) => { if (k === "admin") { waiting += 1; await hold; } return del(k); };
+    const put = env.STATE.put;
+    if (pause === "delete") env.STATE.delete = async (k) => { if (k === "admin") { waiting += 1; await hold; } return del(k); };
+    else env.STATE.put = async (k, ...a) => { if (k === "admin_cleanup") { waiting += 1; await hold; } return put(k, ...a); };
     const bg = [];
     const t = how === "cron"
       ? Promise.resolve(worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, env, { waitUntil: (p) => { bg.push(Promise.resolve(p).catch(() => {})); } })).then(() => Promise.all(bg)).then(() => ({ status: 0 }))
-      : worker.fetch(new Request("https://x.workers.dev/admin", { headers: { cookie } }), env, ctx).catch(() => ({ status: 599 }));
+      : worker.fetch(new Request("https://x.workers.dev/admin" + (how === "get" ? "" : "/api/events"), { headers: { cookie } }), env, ctx).catch(() => ({ status: 599 }));
     const reached = await within((async () => { while (!waiting) await new Promise((r) => setTimeout(r, 5)); })(), 1500);
+    const goneAtPause = !env.STATE.m.has("admin");
     const x = call("/oauth/token", form({ grant_type: "authorization_code", code, redirect_uri: CB, client_id: reg.client_id, code_verifier: VERIFIER }));
     const exchangeDone = await within(x, 1500);
     const expiryDone = await within(t, 50);
@@ -280,7 +284,7 @@ async function parity(M) {
     const tr = await t, xr = await x;
     const xb = await xr.clone().json().catch(() => ({}));
     await M.idle();
-    out["oauth_while_expiry_delete_hangs_" + how] = { delete_reached: reached, deletes_waiting: waiting, exchange_finished_meanwhile: exchangeDone, expiry_finished_meanwhile: expiryDone,
+    out["oauth_while_expiry_" + pause + "_hangs_" + how] = { pause_reached: reached, paused_calls: waiting, admin_gone_at_pause: goneAtPause, exchange_finished_meanwhile: exchangeDone, expiry_finished_meanwhile: expiryDone,
       trigger: tr.status, exchange: { status: xr.status, fields: Object.keys(xb).sort(), token: typeof xb.access_token },
       kv_writes: w.ops.filter((o) => /^kv (put|delete) /.test(o)).map((o) => o.replace(/(oauth_grant:|oauth_code:|oauth:|conn:)[A-Za-z0-9_-]+/g, "$1*")).sort(),
       keys: keys(env) };
@@ -420,8 +424,41 @@ const MAIN = {
   "login": 200
  },
  "oauth_while_expiry_delete_hangs_cron": {
-  "delete_reached": true,
-  "deletes_waiting": 1,
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": false,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 0,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put housekeeping_backstop",
+   "kv put oauth_grant:*",
+   "kv put oauth_sweep_at",
+   "kv put profiles",
+   "kv put rerun_dropped",
+   "kv put schedule_backstop:platform-e2e.yml",
+   "kv put schedule_backstop:token-expiry.yml"
+  ],
+  "keys": []
+ },
+ "oauth_while_expiry_mark_hangs_cron": {
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": true,
   "exchange_finished_meanwhile": true,
   "expiry_finished_meanwhile": false,
   "trigger": 0,
@@ -451,8 +488,90 @@ const MAIN = {
   "keys": []
  },
  "oauth_while_expiry_delete_hangs_get": {
-  "delete_reached": true,
-  "deletes_waiting": 1,
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": false,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 404,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put oauth_grant:*",
+   "kv put profiles"
+  ],
+  "keys": []
+ },
+ "oauth_while_expiry_mark_hangs_get": {
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": true,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 404,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put oauth_grant:*",
+   "kv put profiles"
+  ],
+  "keys": []
+ },
+ "oauth_while_expiry_delete_hangs_get_events": {
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": false,
+  "exchange_finished_meanwhile": true,
+  "expiry_finished_meanwhile": false,
+  "trigger": 404,
+  "exchange": {
+   "status": 200,
+   "fields": [
+    "access_token",
+    "expires_in",
+    "refresh_token",
+    "scope",
+    "token_type"
+   ],
+   "token": "string"
+  },
+  "kv_writes": [
+   "kv delete admin",
+   "kv delete admin_cleanup",
+   "kv put admin_cleanup",
+   "kv put oauth_grant:*",
+   "kv put profiles"
+  ],
+  "keys": []
+ },
+ "oauth_while_expiry_mark_hangs_get_events": {
+  "pause_reached": true,
+  "paused_calls": 1,
+  "admin_gone_at_pause": true,
   "exchange_finished_meanwhile": true,
   "expiry_finished_meanwhile": false,
   "trigger": 404,
@@ -494,11 +613,14 @@ test("B3: DISABLE with a failing read, DISABLE with writes refused, the timer ru
   assert.equal(got.oauth_while_admin_read_hangs.exchange_finished_meanwhile, true, "a sign-in does not wait behind DISABLE");
   assert.equal(got.oauth_while_admin_read_hangs.admin_reads_waiting, 0);
   assert.deepEqual(got.enable_after_disable.keys_after_disable, [], "nothing is left in KV after DISABLE");
-  // piece 8c: the timer ran out, the cron / an ordinary GET notices it, and the KV delete of the page hangs
-  for (const how of ["cron", "get"]) { const x = got["oauth_while_expiry_delete_hangs_" + how];
-    assert.equal(x.delete_reached, true, how); assert.equal(x.deletes_waiting, 1, how);
-    assert.equal(x.exchange_finished_meanwhile, true, how + ": the OAuth code exchange does not wait for the page's delete (as on main)");
-    assert.equal(x.exchange.status, 200, how); assert.deepEqual(x.keys, [], how); }
+  // piece 8d: the timer ran out; the cron, an ordinary GET of the page or the GET of the event files' route notices
+  // it; the KV delete of the page - or the put of the clean-up mark - hangs
+  for (const how of ["cron", "get", "get_events"]) for (const pause of ["delete", "mark"]) { const x = got["oauth_while_expiry_" + pause + "_hangs_" + how], l = how + " / " + pause;
+    assert.equal(x.pause_reached, true, l); assert.equal(x.paused_calls, 1, l);
+    assert.equal(x.admin_gone_at_pause, pause === "mark", l + ": delete first, then the mark - main's order");
+    assert.equal(x.exchange_finished_meanwhile, true, l + ": the OAuth code exchange does not wait for the page's expiry (as on main)");
+    assert.equal(x.expiry_finished_meanwhile, false, l);
+    assert.equal(x.exchange.status, 200, l); assert.deepEqual(x.keys, [], l); }
 });
 
 // ---------------------------------------------------------------- S8: redirects

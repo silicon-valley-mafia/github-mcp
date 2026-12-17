@@ -306,38 +306,12 @@ test("B6: switching off, the timer running out and switching on never wait for t
   await eventsIdle();
 });
 
-test("B6: a page switched on again while its expiry is being handled is never erased (cron and GET); a really expired page still goes", async () => {
-  // ---- the cron read the expired doc; before it deletes, ENABLE saves a fresh page
-  const a = await setup();
-  await eventsIdle();
-  await expire(a.env);
+// piece 8d (bridge decision, strict main parity): the guard that kept a page switched on again DURING its expiry is
+// not in this version - main has that window, and closing it is on the list for the full version. What is tested
+// here is main's behaviour; the parity scenarios in the piece 8 file compare it with main's sources.
+test("B6 (piece 8d): a page whose timer ran out goes, and the clean-up is started - seen by the cron and by a GET", async () => {
   let dispatches = 0;
   globalThis.fetch = async (u) => { if (/\/dispatches$/.test(String(u))) dispatches += 1; return new Response(null, { status: 204 }); };
-  let did = false;
-  const get = a.env.STATE.get;
-  a.env.STATE.get = async (k, t) => {
-    const v = await get.call(a.env.STATE, k, t);
-    if (k === "admin" && !did) { did = true; assert.equal((await control(a.env, { action: "enable", pass_hash: await hash(), salt: SALT })).status, 200); }
-    return v; // the cron goes on with the OLD, expired copy
-  };
-  const r = await adminCleanupTick(wrapState(a.env));
-  assert.equal(did, true);
-  assert.equal(a.env.STATE.m.has("admin"), true, "the renewed page is still there");
-  assert.equal(adminDoc(a.env).expires_at, null);
-  assert.equal(adminDoc(a.env).enabled, true);
-  assert.equal(a.env.STATE.m.has("admin_cleanup"), false, "no clean-up was started for it");
-  assert.equal(r, "none"); assert.equal(dispatches, 0);
-  // ---- a GET that reads an old, expired KV copy while the newest doc (timer extended) is not expired
-  const b = await setup();
-  await eventsIdle();
-  const fresh = adminDoc(b.env);
-  const old = { ...fresh, expires_at: new Date(Date.now() - 1000).toISOString() };
-  b.env.STATE.m.set("admin", JSON.stringify(old)); // this edge's KV lags
-  await obj(b.env, { op: "doc_put", name: "admin", text: JSON.stringify({ ...fresh, expires_at: new Date(Date.now() + 600000).toISOString() }) });
-  const g = await raw(b.env, "/admin/api/state", { method: "GET", cookie: b.cookie });
-  assert.equal(g.s, 200, "the page is on: the request is served from the newest doc");
-  assert.equal(b.env.STATE.m.has("admin"), true, "and nothing was deleted");
-  assert.equal(b.env.STATE.m.has("admin_cleanup"), false);
   // ---- really expired (KV and the newest doc agree): deleted, clean-up started, as before
   const c = await setup();
   await eventsIdle();

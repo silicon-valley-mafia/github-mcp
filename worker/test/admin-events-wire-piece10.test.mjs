@@ -1,9 +1,10 @@
-// Weekly admin-event files, piece 8c (gaOA01 re-review 34354751..543ecf9f: B3 sign-in parity on expiry, S12).
-//   B3  the timer ran out and the cron or an ordinary GET notices it: the KV delete runs WITHOUT the state lock, as
-//       on main - a sign-in never waits for it. The "is it still the same page" check uses the lock object's own
-//       copy, before and after the delete; a page switched on meanwhile is written back.
-//   S12 no record of a "Write now" click is "outcome unknown", never "it did not start a write". A lost answer of
-//       the queue to a settings save is never reported as "Nothing was changed".
+// Weekly admin-event files, pieces 8c + 8d (gaOA01 re-reviews 34354751..543ecf9f and c4877467: B3, S12).
+//   B3  the timer ran out and the cron, GET /admin or GET /admin/api/events notices it: exactly main's steps -
+//       delete admin, put admin_cleanup - with no state lock around them. (The guard for a page switched on again
+//       during that delete is not in this version; main has that window.)
+//   S12 no record of a "Write now" click is "outcome unknown"; an answer about a click that is no longer the one on
+//       display is dropped. A lost answer of the queue to a settings save is "saved" only when the read-back shows
+//       it; otherwise "outcome unknown" - never "Nothing was changed".
 // Sentinels are inert test values, never real secrets.
 import { readFileSync } from "node:fs";
 import { adminCleanupTick } from "../src/admin.js";
@@ -132,92 +133,52 @@ function watch(env) {
 const heldKv = (ops) => { let held = false; const out = []; for (const o of ops) { if (o === "o lock state") held = true; else if (o === "o unlock state") held = false; else if (held && o.startsWith("kv ")) out.push(o); } return out; };
 const within = (p, ms) => Promise.race([Promise.resolve(p).then(() => true), new Promise((r) => setTimeout(() => r(false), ms))]);
 
-test("B3 (piece 8c): when the cron or an ordinary GET notices the timer, NO KV call runs while the state lock is held - the KV work is main's delete + mark", async () => {
-  for (const how of ["cron", "get"]) for (const copy of ["none", "same"]) {
+test("B3 (piece 8d): the timer ran out - cron, GET /admin and GET /admin/api/events do main's steps: delete admin, put admin_cleanup, no state lock around any of it, nothing written back", async () => {
+  for (const how of ["cron", "get", "get_events"]) for (const copy of ["none", "same"]) {
     const { env, cookie } = await setup();
     await eventsIdle();
     await expire(env, copy);
     globalThis.fetch = async () => new Response(null, { status: 204 });
     const ops = watch(env);
     if (how === "cron") assert.equal(await adminCleanupTick(wrapState(env)), "dispatched");
-    else assert.equal((await worker.fetch(new Request("https://x.workers.dev/admin", { headers: { cookie } }), env, ctx)).status, 404);
+    else assert.equal((await worker.fetch(new Request("https://x.workers.dev/admin" + (how === "get" ? "" : "/api/events"), { headers: { cookie } }), env, ctx)).status, 404);
     await eventsIdle();
     const label = how + " / " + copy;
-    assert.deepEqual(heldKv(ops), [], label + ": nothing of KV under the sign-in lock");
+    assert.equal(heldKv(ops).some((o) => /^kv (put|delete) /.test(o)), false, label + ": no KV write while the state lock is held");
+    const locks = ops.filter((o) => o === "o lock state").length;
+    if (how === "get_events") {
+      // the login check of that route reads the newest doc under the lock - that one read, then the lock is given back
+      assert.equal(locks, 1, label);
+      const i = ops.indexOf("o lock state"), j = ops.indexOf("o unlock state");
+      assert.deepEqual(ops.slice(i + 1, j), copy === "same" ? ["o doc_get admin"] : ["o doc_get admin", "kv get admin"], label);
+      assert.ok(j < ops.indexOf("kv delete admin"), label + ": the lock is back before the delete");
+    } else assert.equal(locks, 0, label + ": no state lock at all, as on main");
     const writes = ops.filter((o) => /^kv (put|delete) /.test(o));
-    assert.deepEqual(writes.slice(0, 2), ["kv delete admin", "kv put admin_cleanup"], label + ": main's two writes, in main's order");
-    assert.equal(writes.filter((o) => o === "kv delete admin").length, 1, label);
-    assert.equal(writes.includes("kv put admin"), false, label + ": nothing is written back when nothing was switched on");
+    assert.deepEqual(writes, ["kv delete admin", "kv put admin_cleanup", "kv delete admin_cleanup"], label + ": main's writes in main's order (the last one: the clean-up was dispatched)");
     assert.equal(env.STATE.m.has("admin"), false, label);
-    assert.deepEqual(env.AUTH_GUARD.storage.get("doc:admin").gone, true, label + ": the lock object's copy says gone, as after main's delete");
-    // the lock is taken only around calls to the lock object itself: look - (delete in KV, no lock) - look + mark gone
-    const i = ops.indexOf("kv delete admin");
-    assert.deepEqual(ops.slice(0, i).filter((o) => o.startsWith("o ")), ["o lock state", "o doc_get admin", "o unlock state"], label);
-    assert.deepEqual(ops.slice(i + 1, i + 5), ["o lock state", "o doc_get admin", "o doc_put admin", "o unlock state"], label);
+    assert.deepEqual(ops.filter((o) => /^o doc_put/.test(o)), ["o doc_put admin"], label + ": the lock object's copy is marked gone by the delete, as on main");
   }
   globalThis.fetch = realFetch;
 });
 
-test("B3 (piece 8c): a page switched on WHILE the KV delete of the expired one is on its way is not lost - it is written back, no clean-up is started, the new login works; cron and GET", async () => {
-  for (const how of ["cron", "get"]) {
-    const { env, cookie } = await setup();
-    await eventsIdle();
-    const old = await expire(env, "none");
-    let dispatches = 0;
-    globalThis.fetch = async (u) => { if (/\/dispatches$/.test(String(u))) dispatches += 1; return new Response(null, { status: 204 }); };
-    let release, waiting = 0;
-    const hold = new Promise((r) => { release = r; });
-    const del = env.STATE.delete;
-    env.STATE.delete = async (k) => { if (k === "admin") { waiting += 1; await hold; } return del.call(env.STATE, k); };
-    const t = how === "cron" ? adminCleanupTick(wrapState(env)) : worker.fetch(new Request("https://x.workers.dev/admin", { headers: { cookie } }), env, ctx);
-    assert.equal(await within((async () => { while (!waiting) await new Promise((r) => setTimeout(r, 2)); })(), 1500), true, "the delete is on its way");
-    // ENABLE is not held up by it, and saves the new page
-    const en = enable(env);
-    assert.equal(await within(en, 1500), true, how + ": ENABLE does not wait for the delete");
-    assert.equal((await en).status, 200);
-    const fresh = JSON.parse(env.STATE.m.get("admin"));
-    assert.notEqual(fresh.enabled_at + "|" + fresh.expires_at, old.enabled_at + "|" + old.expires_at, "another page than the expired one");
-    release(); // now the delete of the OLD page lands - on top of the new one
-    const r = await t;
-    await eventsIdle();
-    assert.equal(env.STATE.m.has("admin"), true, how + ": the new page is back in KV");
-    assert.deepEqual(JSON.parse(env.STATE.m.get("admin")), fresh, how + ": exactly the page that was switched on");
-    assert.equal(env.STATE.m.has("admin_cleanup"), false, how + ": no clean-up for it");
-    assert.equal(dispatches, 0);
-    if (how === "cron") assert.equal(r, "none"); else assert.equal(r.status, 200, "the GET is served by the new page (its login screen)");
-    const lg = await worker.fetch(new Request("https://x.workers.dev/admin/login", { method: "POST", headers: { "content-type": "application/json", "x-admin": "1" }, body: JSON.stringify({ passcode: PASSCODE, password: MASTER }) }), env, ctx);
-    assert.equal(lg.status, 200, how + ": signing in to the new page works");
-  }
-  globalThis.fetch = realFetch;
-});
-
-test("B3 (piece 8c): source - the expiry code takes the state lock only through mirrorStep (no KV behind it); the KV delete is outside it", () => {
+test("B3 (piece 8d): source - the expiry step is main's two writes and one background offer; the only lock in that part of the file is around the fresh READ of the event files' GET", () => {
   const src = readFileSync(new URL("../src/admin.js", import.meta.url), "utf8");
   const part = src.slice(src.indexOf("async function loadState(env)"), src.indexOf("export async function adminCleanupTick"));
-  assert.equal(part.split("withStateLock(").length - 1, 1, "one use, in mirrorStep");
-  assert.match(part, /function mirrorStep\(env, fn\) \{\n  const none = \{ async get\(\) \{ return NO_COPY; \}, async put\(\) \{\}, async delete\(\) \{\} \};\n  const e2 = Object\.create\(env\);\n  e2\.__rawState = none;\n  return withStateLock\(e2, \(e\) => fn\(e\.STATE\)\);\n\}/);
-  assert.match(part, /\n  await kvs\.delete\("admin"\); \/\/ NOT under the state lock\n/);
-  const ls = part.slice(0, part.indexOf("\n}\n"));
-  assert.doesNotMatch(ls, /withStateLock/, "loadState takes no lock of its own");
+  assert.equal(part.split("withStateLock(").length - 1, 1);
+  assert.match(part, /\n  const s = await withStateLock\(env, \(e\) => e\.STATE\.get\("admin", "json"\)\);\n/);
+  assert.match(part, /async function deleteExpired\(env, s\) \{\n  await env\.STATE\.delete\("admin"\);\n  await env\.STATE\.put\("admin_cleanup", JSON\.stringify\(\{ at: new Date\(\)\.toISOString\(\), expired_at: s\.expires_at, tries: 0 \}\)\);\n  if \(!env\.__stateLocked\) lastOffer\(env, s\);\n  else if \(Array\.isArray\(env\.__afterLock\)\) env\.__afterLock\.push\(\(e\) => lastOffer\(e, s\)\);\n\}/);
+  assert.doesNotMatch(src, /sameAdmin|mirrorStep/, "the renewed-page guard is not in this version");
+  assert.match(src, /\n  const s = fresh \? \(deps\.lockFree \? await withStateLock\(env, \(e\) => loadState\(e\)\) : await loadStateFresh\(env\)\) : await loadState\(env\);\n/);
 });
 
-test("B3 (piece 8c): KV still shows an expired copy while the newest page (timer extended) is not expired - nothing is deleted at all, not even for a moment; cron and GET", async () => {
-  for (const how of ["cron", "get"]) {
-    const { env, cookie } = await setup();
-    await eventsIdle();
-    const fresh = JSON.parse(env.STATE.m.get("admin"));
-    const newest = { ...fresh, expires_at: new Date(Date.now() + 600000).toISOString() };
-    env.STATE.m.set("admin", JSON.stringify({ ...fresh, expires_at: new Date(Date.now() - 1000).toISOString() })); // this edge's KV lags
-    await lockObj(env, { op: "doc_put", name: "admin", text: JSON.stringify(newest) });
-    globalThis.fetch = async () => new Response(null, { status: 204 });
-    const ops = watch(env);
-    if (how === "cron") assert.equal(await adminCleanupTick(wrapState(env)), "none");
-    else assert.equal((await raw(env, "/admin/api/state", { method: "GET", cookie })).s, 200, "served by the newest page");
-    assert.equal(ops.some((o) => /^kv (delete|put) admin/.test(o)), false, how + ": no delete, no write of the page or a clean-up mark");
-    assert.deepEqual(heldKv(ops), [], how);
-    assert.equal(env.STATE.m.has("admin_cleanup"), false);
-  }
-  globalThis.fetch = realFetch;
+test("B3 (piece 8d): the event files' GET still checks the login against the NEWEST page - a page switched off a moment ago is refused though this edge's KV still shows it", async () => {
+  const { env, cookie } = await setup();
+  await eventsIdle();
+  assert.equal((await raw(env, "/admin/api/events", { method: "GET", cookie })).s, 200);
+  const doc = env.STATE.m.get("admin");
+  await lockObj(env, { op: "doc_put", name: "admin", gone: true }); // switched off; KV here lags
+  assert.equal((await raw(env, "/admin/api/events", { method: "GET", cookie })).s, 404);
+  assert.equal(env.STATE.m.get("admin"), doc, "and nothing was written for it");
 });
 
 // ---------------------------------------------------------------- S12: Save and the queue's acknowledgment
@@ -244,16 +205,18 @@ test("S12 (piece 8c): Save - a lost answer of the queue is never reported as 'No
     assert.equal(r.s, 200); assert.equal(r.d.ok, true); assert.equal(r.d.ack_lost, true);
     assert.deepEqual(r.d.cfg, { on: true, repo: REPO, branch: "main", identity: "main", rev: 1 });
     assert.match(r.d.note, /^Saved\. The queue's first answer was lost, so the settings were read back from it: they are saved\./);
+    assert.match(r.d.note, /whether 0 or 1 file had already been cleared for writing there is unknown; at most 1 more write there can still start, nothing after that\.$/);
     assert.doesNotMatch(r.text, /Nothing was changed|nothing was changed/);
     assert.equal(st.sets, 1, "sent once - never again"); assert.equal(st.gets, 1);
     assert.equal(queueCfg(env).rev, 1);
     assert.deepEqual(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)), r.d.cfg, "and the stored copy follows"); }
-  // (2) it never got there, the read-back shows the old settings -> "nothing was changed" is true and said
+  // (2) it has not got there (yet), the read-back shows the old settings -> unknown: it may still arrive
   { const { env, cookie } = await setup();
     const st = ackLoss(env, "before");
     const r = await save(env, cookie);
-    assert.equal(r.s, 503); assert.equal(r.d.unknown, undefined);
-    assert.match(r.d.error, /They were read back: nothing was changed\. Try again\.$/);
+    assert.equal(r.s, 503); assert.equal(r.d.unknown, true, "piece 8d: the old revision at the read-back is not a refusal");
+    assert.equal(r.d.error, "Outcome unknown: the queue did not answer. At the last read the settings were still at revision 0, but the save may still arrive. Reload in a moment to see the saved state before you save again.");
+    assert.doesNotMatch(r.text, /[Nn]othing was changed/);
     assert.equal(st.sets, 1); assert.equal(st.gets, 1);
     assert.equal(queueCfg(env) ? queueCfg(env).on : false, false);
     assert.equal(env.STATE.m.has(EVENTS_CFG_KEY), false); }
@@ -308,4 +271,27 @@ test("S12 (piece 8c): GET ?op= - no record of a click says known:false; only a r
   const docs = readFileSync(new URL("../../docs/ADMIN.md", import.meta.url), "utf8");
   assert.match(docs, /\*\*No record of the click is not\n  an answer\*\* \(`state: "none"`, `known: false`\)/);
   assert.doesNotMatch(docs, /it did not start a write/);
+});
+
+test("S12 (piece 8d): a save that was only delayed arrives AFTER the answer 'outcome unknown' - it is then saved, was sent once, and the answer never said 'nothing was changed'", async () => {
+  const { env, cookie } = await setup();
+  const real = env.AUTH_GUARD.get; let late = null, sets = 0;
+  env.AUTH_GUARD.get = (id) => { const s = real(id); return { fetch: async (u, init) => {
+    const b = JSON.parse(init.body);
+    if (b.op === "ev" && b.args.op === "cfg_set") { sets += 1; late = () => s.fetch(u, init); return new Response("lost", { status: 500 }); }
+    return s.fetch(u, init);
+  } }; };
+  const r = await save(env, cookie);
+  assert.equal(r.s, 503); assert.equal(r.d.unknown, true);
+  assert.match(r.d.error, /^Outcome unknown: .* still at revision 0, but the save may still arrive\./);
+  assert.equal(queueCfg(env).on, false, "not saved at that moment"); assert.equal(queueCfg(env).rev, 0);
+  await late(); // the delayed save lands in the queue
+  assert.equal(queueCfg(env).on, true); assert.equal(queueCfg(env).rev, 1);
+  assert.equal(sets, 1, "it was never sent a second time");
+  const g = await raw(env, "/admin/api/events", { method: "GET", cookie });
+  assert.equal(g.d.cfg.on, true); assert.equal(g.d.cfg.rev, 1, "a reload shows it");
+  // the op lookup's own failure names the click it was about
+  env.AUTH_GUARD.get = () => ({ fetch: async () => new Response("down", { status: 500 }) });
+  const q = await raw(env, "/admin/api/events?op=op-click-zz01", { method: "GET", cookie });
+  assert.equal(q.s, 503); assert.equal(q.d.op, "op-click-zz01");
 });

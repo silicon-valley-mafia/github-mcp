@@ -51,11 +51,18 @@ async function loadState(env) {
   const s = await env.STATE.get("admin", "json");
   if (!s || !s.enabled) return null;
   if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
-    const now = await expireAdmin(env, s);
-    // read without the lock, `s` may have been an old copy of a page that was switched on again or whose timer
-    // was extended: then nothing was deleted, and the newest doc (handed back by the expiry step) decides
-    return now && now.enabled && !(now.expires_at && Date.parse(now.expires_at) <= Date.now()) ? now : null;
+    await expireAdmin(env, s);
+    return null;
   }
+  return s;
+}
+
+// The newest admin doc decides (read under the state lock, where the lock object's copy is used); the lock is held
+// for that one read only. Expired -> no access, and the page is deleted as in loadState, WITHOUT the lock.
+async function loadStateFresh(env) {
+  const s = await withStateLock(env, (e) => e.STATE.get("admin", "json"));
+  if (!s || !s.enabled) return null;
+  if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) { await expireAdmin(env, s); return null; }
   return s;
 }
 
@@ -64,76 +71,30 @@ async function loadState(env) {
 // GitHub), so it starts the workflow "admin page - DISABLE", which deletes the file. A KV mark "admin_cleanup" keeps
 // the job until the dispatch succeeded; the cron trigger (wrangler.toml) retries it and also catches timers that
 // run out while nobody opens the page.
-// The SAME admin doc (not one that was switched on again in the meantime)?
-const sameAdmin = (a, b) => !!a && !!b && a.enabled_at === b.enabled_at && a.expires_at === b.expires_at && a.pass_hash === b.pass_hash;
-// Delete the admin doc `s` because its timer ran out - only if it is still that doc. -> { done, now }: done = it
-// was deleted; now = the newer doc that was found instead (a page switched on again), else null.
-// Under the state lock `s` was read in this same locked step, so nothing can have changed: exactly main's two KV
-// writes. Without the lock (a GET, the cron) the KV work is main's too, and NONE of it is done while the state
-// lock is held (piece 8c: a sign-in must never wait for this delete):
-//   1. the lock object's own copy of the admin doc is looked at (it holds every save of the last 2 minutes). A
-//      newer page there -> nothing is deleted.
-//   2. `delete admin` in KV - no lock held, however long it takes.
-//   3. the object's copy is looked at again. Still nothing newer -> it is marked gone (what main's delete does
-//      too). A page switched on while the delete was on its way -> it is written back to KV, nothing is cleaned up.
-// Steps 1 and 3 hold the state lock only for calls to the lock object itself (mirrorStep: the KV behind the locked
-// view is replaced by one that does nothing), so a slow KV can not make a sign-in wait here. Only the rare
-// write-back in step 3 is a KV put under the lock, like every save of the page.
-const NO_COPY = Object.freeze({});
-function mirrorStep(env, fn) {
-  const none = { async get() { return NO_COPY; }, async put() {}, async delete() {} };
-  const e2 = Object.create(env);
-  e2.__rawState = none;
-  return withStateLock(e2, (e) => fn(e.STATE));
-}
-const docOf = (text) => { try { return JSON.parse(text); } catch { return null; } };
+// The timer of the admin doc `s` ran out: main's two KV writes, in main's order, and nothing else - `delete admin`,
+// then `put admin_cleanup`. No state lock is taken here (piece 8d: exactly as on main 9db92a5d; a caller that
+// already holds the lock - a save - keeps it, as on main). A page that is switched on again while this delete is on
+// its way is not protected, as on main; that guard is on the list for the full version.
+// Event files: the page's receipts are not kept across this (smaller version). The copy this request had in hand
+// anyway is offered to the queue once more - AFTER main's two writes, never waited for, no KV call, no lock (with
+// the lock held: after it was given back; without an after-lock list it is left out). What does not get there is
+// counted as dropped when the queue can be told, else only logged.
 async function deleteExpired(env, s) {
-  const mark = () => env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
-  // Event files: the page's receipts are not kept across this (smaller version). The copy this request had in
-  // hand anyway is offered to the queue once more - never waited for, no KV call, and only AFTER the state lock
-  // was given back (with the lock held and no after-lock list it is left out). What does not get there is counted
-  // as dropped when the queue can be told, else only logged.
-  if (env.__stateLocked) {
-    await env.STATE.delete("admin");
-    await mark();
-    if (Array.isArray(env.__afterLock)) env.__afterLock.push((e) => lastOffer(e, s));
-    return { done: true, now: null };
-  }
-  if (!env.AUTH_GUARD) { // no lock object, no copy to compare with: main's steps as they are
-    await env.STATE.delete("admin");
-    await mark();
-    lastOffer(env, s);
-    return { done: true, now: null };
-  }
-  const kvs = env.__rawState || env.STATE;
-  const newer = (text) => typeof text === "string" && !sameAdmin(docOf(text), s);
-  const seen = await mirrorStep(env, (S) => S.get("admin"));
-  if (newer(seen)) return { done: false, now: docOf(seen) };
-  await kvs.delete("admin"); // NOT under the state lock
-  const after = await mirrorStep(env, async (S) => {
-    const text = await S.get("admin");
-    if (newer(text)) { await kvs.put("admin", text); return text; } // switched on meanwhile: KV gets it back
-    await S.delete("admin"); // the object's copy: gone (no KV call)
-    return null;
-  });
-  if (after !== null) return { done: false, now: docOf(after) };
-  await mark();
-  lastOffer(env, s);
-  return { done: true, now: null };
+  await env.STATE.delete("admin");
+  await env.STATE.put("admin_cleanup", JSON.stringify({ at: new Date().toISOString(), expired_at: s.expires_at, tries: 0 }));
+  if (!env.__stateLocked) lastOffer(env, s);
+  else if (Array.isArray(env.__afterLock)) env.__afterLock.push((e) => lastOffer(e, s));
 }
-// -> null, or the newer admin doc when `s` was not deleted because of it
 async function expireAdmin(env, s) {
-  const d = await deleteExpired(env, s);
-  if (!d.done) return d.now;
+  await deleteExpired(env, s);
   // B6 (review of PR #435): starting the workflow is a call to GitHub (up to 15 s). While the sign-in lock is held
   // it must not be waited for - every other sign-in and save would wait behind it. The page is off already and the
   // mark is stored, so the call runs right after the lock is given back, or (no such list) at the next cron run.
   if (env.__stateLocked) {
     if (Array.isArray(env.__afterLock) && !env.__afterLock.includes(adminCleanupTick)) env.__afterLock.push(adminCleanupTick);
-    return null;
+    return;
   }
   await adminCleanupTick(env);
-  return null;
 }
 
 // Returns "none" | "dispatched" | "error: ..". Safe to call often: does nothing without a mark.
@@ -655,7 +616,9 @@ async function handleAdminLocked(request, env, path, deps) {
   // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
   // decides (page on, timer, login) - no unlocked read before it. The lock is held for that read only.
   const fresh = deps.lockFree || (path === "/admin/api/events" && request.method === "GET");
-  const s = fresh ? await withStateLock(env, (e) => loadState(e)) : await loadState(env);
+  // piece 8d: for that GET only the READ is under the lock. A timer that ran out is handled after the lock was
+  // given back, by main's unlocked steps - on main a GET never holds the state lock while the page is deleted.
+  const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
@@ -1744,15 +1707,16 @@ $("evretry").onclick=async()=>{$("evmsg").textContent="loading…";const ok=awai
 /* S12: what did THIS click lead to? Asked by the id that was sent with it; anything short of a clear answer is "unknown". */
 async function evCheck(){if(!evPend)return;const op=evPend.op;evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Asking the server about this write…");
 const r=await evApi("/admin/api/events?op="+encodeURIComponent(op)),d=r.d,st=r.s===200&&d&&d.op===op&&typeof d.state==="string"?d.state:"",res=d&&d.result;let t,ok=false;
+if(!evPend||evPend.op!==op)return;/* piece 8d: meanwhile the owner acknowledged, or clicked again: this answer is about a click no longer shown - dropped, it changes nothing */
 if(st==="done"&&res&&Array.isArray(res.wrote)){ok=res.ok===true;t="The answer did not arrive, but this write is on record: it "+(ok?(res.wrote.length?"wrote "+res.wrote.join(", "):"had nothing new to write"):"failed"+(res.error?" ("+res.error+")":""))+"."}
 else if(st==="nothing"){ok=true;t="The answer did not arrive. On record for this click: nothing was waiting, so nothing was written."}
 else if(st==="running"){$("evretry").hidden=false;evSay("This write is still running. Wait a moment, then press Try again.");return}
 else if(st){/* the server answered, and has no record that settles it (none: not arrived yet, or no longer kept). Asking again can not settle it either. */
 $("evretry").hidden=false;$("evack").hidden=false;evSay("Outcome unknown - check the week list below. The server has no record that says what this click did: it may or may not have written. Try again asks the server once more. When you have looked at the files yourself, press I have checked the week list - nothing is sent again.");return}
 else{$("evretry").hidden=false;evSay("Outcome unknown - check the week list below before you write again. Then press Try again.");return}
-evPend=null;evUnk=false;$("evack").hidden=true;evGate();await evLoad();evSay(t,ok)}
+evPend=null;evUnk=false;$("evack").hidden=true;evGate();await evLoad();if(!evPend)evSay(t,ok)}
 /* the way back after an unknown outcome: the owner looked. Reads the card again (GET only); the click is NOT sent again. */
-$("evack").onclick=async()=>{evPend=null;$("evack").hidden=true;$("evmsg").textContent="loading…";if(await evLoad())evSay("The outcome of that click stays unknown. The card shows what is saved and waiting now.")};
+$("evack").onclick=async()=>{evPend=null;$("evack").hidden=true;$("evmsg").textContent="loading…";if((await evLoad())&&!evPend)evSay("The outcome of that click stays unknown. The card shows what is saved and waiting now.")};
 $("evsave").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed)return;const {on,repo,branch}=evForm(),identity="main",c=evD.cfg;
 if(on&&!repo){alert("Choose a repository first. The events need a place to go.");return}
 if(on&&(!c.on||c.repo!==repo||c.branch!==(branch||"main"))&&!confirm("Write every admin event to "+repo+" (branch "+(branch||"main")+")?\\n\\nThe files are kept for good. Everyone who can read that repository can read them, so use a private one."))return;
@@ -1760,7 +1724,7 @@ let r;evBusy=true;evGate();$("evmsg").textContent="saving…";try{r=await evApi(
 if(r.lost||(r.d&&r.d.unknown===true)||(r.s===200&&!(r.d&&r.d.cfg&&Number.isFinite(r.d.cfg.rev)))){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive. Checking what is saved…");
 if(!(await evLoad())){evUnk=true;evGate();evSay("Outcome unknown: the answer did not arrive, and what is saved could not be read. It may or may not be saved. Press Try again before you save again.");return}
 if(evD.cfg_unconfirmed){evSay("Outcome unknown: the answer did not arrive, and the saved state is unconfirmed just now - reload (press Try again) before you save again.");return}
-const n=evD.cfg;if(n.rev===c.rev)evSay("The answer did not arrive, and nothing is saved so far: the saved settings are unchanged. What you typed is still here; you can save again.");
+const n=evD.cfg;if(n.rev===c.rev){evUnk=true;$("evretry").hidden=false;evGate();evSay("Outcome unknown - the save may still arrive. At the last read the saved settings were still the old ones. Reload in a moment (press Try again) before you save again. What you typed is still here; nothing is sent again by itself.")}
 else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
 else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
 const {s,d}=r;if(s!==200){await evLoad();$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}

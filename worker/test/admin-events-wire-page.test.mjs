@@ -517,9 +517,17 @@ test("card S12: Save whose answer is lost - the card is not left busy, says 'out
   await c.$("evsave").onclick();
   await c.settle();
   assert.equal(env.STATE.m.get(EVENTS_CFG_KEY), stored);
-  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and nothing is saved so far: the saved settings are unchanged\. What you typed is still here; you can save again\.$/);
+  // piece 8d: the old revision at the read-back does not prove the save will not arrive - unknown, not "nothing is saved"
+  assert.equal(c.$("evmsg").textContent, "Outcome unknown - the save may still arrive. At the last read the saved settings were still the old ones. Reload in a moment (press Try again) before you save again. What you typed is still here; nothing is sent again by itself.");
+  assert.doesNotMatch(c.$("evmsg").textContent, /nothing is saved|unchanged|[Nn]othing was changed|you can save again/);
   assert.equal(c.$("evbranch").value, "history", "the typed value is kept");
-  assert.equal(c.$("evsave").disabled, false);
+  assert.equal(c.$("evsave").disabled, true, "no second save on top of one that may still arrive"); assert.equal(c.$("evretry").hidden, false);
+  { const sent = c.run("evSent.length"); await c.$("evsave").onclick(); assert.equal(c.run("evSent.length"), sent, "nothing is sent again"); }
+  net(c, `() => "ok"`);
+  await c.$("evretry").onclick(); // the reload the message asks for (a GET)
+  await c.settle();
+  assert.equal(c.$("evsave").disabled, false, "after the reload the card can be used again"); assert.equal(c.$("evretry").hidden, true);
+  assert.equal(c.$("evbranch").value, "history", "and what was typed is still there");
   // (c) the answer is lost AND what is saved cannot be read: unknown, both buttons off until a reload works
   net(c, `() => "down"`);
   const posts = c.t.posts.length;
@@ -718,7 +726,8 @@ test("card S12: after a Save whose answer is lost, a copy of the settings that c
   c.run(`api = async (p, b, ms) => { if (b && b.action === "config") return { s: 200, d: {} }; return api0(p, b, ms); }`);
   await c.$("evsave").onclick();
   await c.settle();
-  assert.match(c.$("evmsg").textContent, /^The answer did not arrive, and nothing is saved so far: the saved settings are unchanged\./, "read back from the confirmed settings: revision 3 still");
+  assert.match(c.$("evmsg").textContent, /^Outcome unknown - the save may still arrive\. At the last read the saved settings were still the old ones\./, "read back from the confirmed settings: revision 3 still - which is not proof");
+  assert.equal(c.$("evsave").disabled, true);
   assert.equal(JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY)).branch, "third");
 });
 
@@ -779,4 +788,65 @@ test("card S12 (piece 8c): Save when the queue's answer is lost - the card never
     await c.settle();
     assert.match(c.$("evnote").textContent, /: on, me\/site, branch main/, "the reload shows the truth: it was saved");
     assert.equal(c.run("evSent.length"), sent); }
+});
+
+test("card S12 (piece 8d): a late answer about an EARLIER click never clears or reports the click now on display", async () => {
+  const { env, cookie } = await setup();
+  const g = github();
+  globalThis.fetch = g.fetch;
+  const c = await card(env, cookie);
+  await c.run("evLoad()");
+  c.$("evon").checked = true; c.$("evrepo").value = "me/site";
+  await c.$("evsave").onclick();
+  await c.settle();
+  await c.run("evLoad()");
+  const puts = () => g.calls.filter((x) => x.startsWith("PUT ")).length;
+  // click A writes, its answer is lost. 1st question about it: the server can not say. 2nd (Try again): the true answer, HELD on its way back.
+  c.run(`var api0 = api, evSent = [], asked = 0, flushes = 0, rel, hold = new Promise((r) => { rel = r; });
+    api = async (p, b, ms) => { if (b) evSent.push(b);
+      if (b && b.action === "flush") { flushes += 1; if (flushes === 1) await api0(p, b, ms); throw new Error("network"); }
+      if (String(p).includes("?op=")) { asked += 1; if (asked === 1) return { s: 200, d: { op: decodeURIComponent(String(p).split("op=")[1]), state: "unknown", known: false } };
+        if (asked === 2) { const r = await api0(p, b, ms); await hold; return r; } }
+      return api0(p, b, ms); }`);
+  await c.$("evflush").onclick();
+  await c.settle();
+  assert.equal(puts(), 1, "A wrote one file");
+  const A = c.run("evSent.at(-1).op");
+  assert.equal(c.$("evack").hidden, false);
+  const late = c.$("evretry").onclick(); // asks about A; the answer is held
+  await c.settle();
+  assert.equal(c.run("asked"), 2);
+  await c.$("evack").onclick(); // the owner looked at the week list
+  await c.settle();
+  assert.equal(c.$("evflush").disabled, false);
+  await c.$("evflush").onclick(); // click B: never reaches the server
+  await c.settle();
+  const B = c.run("evSent.at(-1).op");
+  assert.notEqual(B, A);
+  assert.equal(puts(), 1, "B wrote nothing");
+  const shown = c.$("evmsg").textContent;
+  assert.match(shown, /^Outcome unknown - check the week list below\. The server has no record/);
+  assert.equal(c.run("evPend.op"), B);
+  c.run("rel()"); // now A's answer arrives: "done, wrote events/..."
+  await late;
+  await c.settle();
+  assert.equal(c.run("evPend && evPend.op"), B, "B is still the pending click");
+  assert.equal(c.$("evmsg").textContent, shown, "A's answer is not shown as B's");
+  assert.doesNotMatch(c.$("evmsg").textContent, /wrote|on record/);
+  assert.equal(c.$("evflush").disabled, true, "Write now stays off"); assert.equal(c.$("evsave").disabled, true);
+  assert.equal(c.$("evack").hidden, false); assert.equal(c.$("evretry").hidden, false);
+  // and the other way round: after "I have checked", with no new click, a late answer changes nothing either
+  await c.$("evack").onclick();
+  await c.settle();
+  const quiet = c.$("evmsg").textContent;
+  c.run(`asked = 1; hold = new Promise((r) => { rel = r; }); evPend = { op: "${"op-" + "a".repeat(24)}" }`);
+  const late2 = c.run("evCheck()");
+  await c.settle();
+  await c.$("evack").onclick();
+  await c.settle();
+  c.run("rel()"); await late2; await c.settle();
+  assert.equal(c.run("evPend"), null);
+  assert.equal(c.$("evmsg").textContent, quiet);
+  assert.equal(c.$("evflush").disabled, false);
+  globalThis.fetch = realFetch;
 });
