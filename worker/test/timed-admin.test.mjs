@@ -276,7 +276,12 @@ test("3e-1 on: preview compares classic with the model for one connection - shad
   assert.equal(r.status, 200);
   const t = await r.text(), b = JSON.parse(t);
   clean(t);
-  assert.deepEqual(Object.keys(b), ["shadow_only", "id", "at", "classic", "model", "comparison"]);
+  assert.deepEqual(Object.keys(b), ["shadow_only", "id", "at", "classic", "translation", "model", "comparison"]);
+  // 3e-2: the classic -> model translation of the row, redacted: field NAMES only (label is not copied at all)
+  assert.deepEqual(Object.keys(b.translation), ["ok", "stored", "tier", "enabled", "expires_at", "fields"]);
+  assert.deepEqual([b.translation.ok, b.translation.stored, b.translation.tier, b.translation.enabled, b.translation.expires_at], [true, true, "read-only", true, null]);
+  assert.ok(b.translation.fields.includes("tier") && b.translation.fields.includes("repos") && !b.translation.fields.includes("label"), JSON.stringify(b.translation.fields));
+  assert.ok(b.translation.fields.every((k) => /^[a-z_]+$/.test(k)));
   assert.equal(b.shadow_only, true);
   assert.equal(b.id, A);
   assert.deepEqual(b.classic, { stored: true, tier: "read-only", enabled: true, expires_at: null, expired: false });

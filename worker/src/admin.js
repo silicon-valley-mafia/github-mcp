@@ -17,7 +17,7 @@ import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES, settingsTable } from "./runner-settings.js";
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
-import { timedAdminOn, timedStatus, timedPreview, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
+import { timedAdminOn, timedStatus, timedPreview, timedGrants, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
@@ -612,7 +612,7 @@ export async function handleAdmin(request, env, path, deps) {
   // 3e (mirror on only; off = this line is skipped and the path is an unknown route as before): the shadow preview
   // holds NO lock while the shadow object is asked - neither the state lock nor "admin-slow". Its login is checked
   // against the newest admin doc like every lock-free request (the state lock is held for that read only).
-  if (timedAdminOn(env) && path === TIMED_PREVIEW_PATH && request.method === "POST") return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
+  if (timedAdminOn(env) && (path === TIMED_PREVIEW_PATH || path === TIMED_GRANTS_PATH) && request.method === "POST") return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
@@ -682,6 +682,8 @@ async function handleAdminLocked(request, env, path, deps) {
   // preview POST was routed lock-free above).
   if (timedAdminOn(env) && path === TIMED_STATUS_PATH && request.method === "GET") return timedStatus(env);
   if (timedAdminOn(env) && path === TIMED_PREVIEW_PATH && request.method === "POST") return timedPreview(env, await readBody(request));
+  // 3e-2: shadow-only grant commands (start / extend / end). Answered after the object committed; classic is not touched.
+  if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, await readBody(request));
 
   if (path === "/admin/api/state" && request.method === "GET") {
     return j({

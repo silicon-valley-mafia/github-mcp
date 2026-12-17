@@ -789,8 +789,8 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
     if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
     else assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f + ": no call site, no stub lookup (settings named TIMED_SHADOW_* are not the binding)");
     // 3e: timed-admin.js (shadow-only admin diagnostics, reached only while the mirror is on) names its own route
-    // paths (/admin/api/timed-shadow/...). It imports no model module (the 3a purity test scans for that) and gets
-    // the object only through timed-mirror.js (checked above).
+    // paths (/admin/api/timed-shadow/...) and, since 3e-2, imports the classic translation (timed-classic.js; the 3a
+    // purity test pins that single exception). It gets the object only through timed-mirror.js (checked above).
     if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js", "timed-mirror.js", "timed-admin.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
   }
 });
