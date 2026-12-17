@@ -38,6 +38,22 @@ jobs:
       - name: "Wrangler dry run (config, bindings, migrations, bundle)"
         working-directory: worker
         run: npx --yes wrangler@4.169.1 deploy --dry-run --outdir "$RUNNER_TEMP/wrangler-dry"
+      - name: "workerd: TimedShadow over RPC (test-only probe, wrangler dev local, no secrets)"
+        working-directory: worker/test-workerd
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          log="$RUNNER_TEMP/wrangler-dev.log"
+          npx --yes wrangler@4.169.1 dev --ip 127.0.0.1 --port 8799 > "$log" 2>&1 &
+          pid=$!
+          up=""
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8799/health > /dev/null 2>&1; then up=1; break; fi
+            sleep 2
+          done
+          [ -n "$up" ] || { echo "wrangler dev did not start"; cat "$log"; kill $pid || true; exit 1; }
+          node check.mjs http://127.0.0.1:8799 || { cat "$log"; kill $pid || true; exit 1; }
+          kill $pid || true
 
   deploy:
     needs: test

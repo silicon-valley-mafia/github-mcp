@@ -53,7 +53,6 @@ import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
 export { AuthGuard } from "./auth-guard.js"; // G9-G12 step 1
-export { TimedShadow } from "./timed-shadow-do.js"; // timed access 3b-2: class export for the binding only; no call site
 import { wrapState, withStateLock } from "./auth-guard.js"; // G9-G12 step 2
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
