@@ -135,9 +135,18 @@ one line saying why the tail is off.
 | Audit repository | `MCP_AUDIT_UPLOAD_AUTH` | `AUDIT_LOG_TOKEN` | `AUDIT_LOG_BRANCH` or repository default |
 | Console tail | `MCP_TAIL_UPLOAD_AUTH` | `LOG_KEEP_TOKEN` | `LOG_KEEP_BRANCH` or repository default |
 
-**Strict mode is opt-in per sink.** Set its selector to `token` to use only that sink's credential, or `main` to pin the primary token (not a reserve or extra token). Selecting `app` is not yet supported. An invalid selector or missing selected token pauses the sink without fallback. Setting an identity does not enable an upload or change file-only audit.
+**Strict mode is opt-in per sink.** Set its selector to `token` for that sink's credential, `main` for the primary token, or `app` for a repository-scoped GitHub App installation. None of these modes borrows a reserve or extra token. An invalid selector or missing selected credential pauses the sink without fallback. Selecting an identity does not enable an upload or change file-only audit.
 
-With explicit `token` or `main`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one re-read and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
+With explicit `token`, `main` or `app`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one credential refresh and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
+
+| Selector set to `app` | App ID | Installation ID | RSA private key file |
+|---|---|---|---|
+| `MCP_AUDIT_UPLOAD_AUTH` | `MCP_AUDIT_UPLOAD_APP_ID` | `MCP_AUDIT_UPLOAD_INSTALLATION_ID` | `MCP_AUDIT_UPLOAD_PRIVATE_KEY_FILE` |
+| `MCP_TAIL_UPLOAD_AUTH` | `MCP_TAIL_UPLOAD_APP_ID` | `MCP_TAIL_UPLOAD_INSTALLATION_ID` | `MCP_TAIL_UPLOAD_PRIVATE_KEY_FILE` |
+
+Install the App on the destination with **Contents: write** and **Metadata: read**. Each sink requests just its named repository and those permissions and checks the returned grant before using it. A missing installation (`app_installation`) or broader/mismatched grant (`app_scope`) pauses that sink. `app_config` means a missing or invalid ID or missing key-file setting; `app_key` means the file or key was refused. Use a regular PEM file, no symlinks, with mode `0400` or `0600` owned by the process user on POSIX. On Windows protect it with an owner-only ACL. The process reads the key once; restart to pick up a replacement.
+
+Installation tokens are kept only in memory. They normally last one hour; concurrent requests share one mint, refreshing 5 minutes before `expires_at`. A rejected installation token is re-minted once, not replaced by a tool token. `server_info.sinks` reports the App and installation IDs and `token_expires_at` (null before minting), not the PEM, JWT or installation token. App settings without an explicit `app` selector are ignored.
 
 **No selector means legacy behavior, even when a token is set:**
 
