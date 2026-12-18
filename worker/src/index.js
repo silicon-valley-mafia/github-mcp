@@ -42,7 +42,7 @@ import { runnerConnect, saveConnectStatus } from "./connect.js";
 import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, readSkillResource, skillResourceList } from "./skills.js";
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES } from "./runner-settings.js";
-import { mirrorOn, mirrorScope, flushMirror, reconcileTick } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
+import { mirrorOn, mirrorScope, flushMirror, reconcileTick, noteReconcile } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
@@ -1418,7 +1418,11 @@ async function timedReconcile(env, now = Date.now()) {
   // the validated saved value (KV settings, overlaid by withSettings while the mirror is on); anything else = default
   const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
   // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
-  return reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
+  const out = await reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
+  // 3e: the run's summary (counts and outcome codes only) is left in the shadow object for the admin status route.
+  // Best effort, mirror on only, after the run; a failure changes nothing.
+  await noteReconcile(env, out);
+  return out;
 }
 export { timedReconcile as _timedReconcile }; // tests
 

@@ -259,6 +259,18 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
   } catch { return null; }
 }
 
+// 3e: the ONE place a caller outside this module gets the shadow object from (the binding is named only here)
+export function shadowStub(env) { const ns = env.TIMED_SHADOW; return ns.get(ns.idFromName("timed-shadow")); }
+// 3e: the last run's summary (counts and outcome codes only) is left in the shadow object for the admin status route.
+// Best effort, mirror on only, after the run; a failure changes nothing and is never reported anywhere.
+export async function noteReconcile(env, out) {
+  try {
+    if (!mirrorOn(env)) return;
+    const ns = env.TIMED_SHADOW;
+    await ns.get(ns.idFromName("timed-shadow")).command({ type: "reconcile_note", summary: out && typeof out === "object" ? out : { failed: true } });
+  } catch { /* not noted */ }
+}
+
 export function flushMirror(env, ctx) {
   let q;
   try { q = mirrorOn(env) ? env[QUEUE] : null; } catch { q = null; }

@@ -53,6 +53,12 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
 export const DEFAULT_MARK = "default";
+export const RECON_MARK = "recon_last"; // 3e: {at, summary} = the last reconcile run's counts / outcome codes (admin status only; never read for a decision)
+const RECON_COUNT_KEYS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant"];
+const reconSummaryOk = (s) => isObj(s) && Object.keys(s).length >= 1 && Object.keys(s).every((k) => (RECON_COUNT_KEYS.includes(k) ? Number.isSafeInteger(s[k]) && s[k] >= 0 && s[k] <= 1e9
+  : k === "gate" ? RECON_GATE_OUTCOMES.includes(s[k]) : k === "failed" ? s[k] === true : false));
+// review of 3e, item 3: a CLOSED list - what a gate snapshot can answer (#mirror outcomes) plus the reconcile's own "refused"
+export const RECON_GATE_OUTCOMES = Object.freeze(["applied", "adopted", "noted", "in_sync", "stale", "gap", "duplicate", "replay", "refused"]);
 export const SNAP_MARK = "gate_snap"; // third review 5a: {snap, at} = the newest permissions-document version whose gate state AGREED with the shadow (orders gate snapshots only, never Stop / Resume hooks)
 export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
 const MIRROR_KINDS = ["stop", "resume", "reset", "delete", "gate"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
@@ -99,6 +105,7 @@ export const SQL = Object.freeze({
   // 3d: tombstones are dropped once no seed carrying their input could be accepted any more (snapshot window)
   oldSeedTombstones: "SELECT id, at_ms, body FROM seeds WHERE tombstone = 1 AND at_ms < ? ORDER BY at_ms LIMIT ?",
   deleteSeed: "DELETE FROM seeds WHERE id = ?",
+  countRows: "SELECT COUNT(*) AS n FROM rows", // 3e: admin status (one number)
 });
 export const ALL_STATEMENTS = Object.freeze([
   ...["rows", "epochs", "events", ...SEED_KV].map(SQL.createKV), ...SEED_KV.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]),
@@ -106,7 +113,7 @@ export const ALL_STATEMENTS = Object.freeze([
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
-  SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent,
+  SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent, SQL.countRows,
 ]);
 
 class Corrupt extends Error {}
@@ -294,6 +301,9 @@ export class TimedShadowCore {
   }
 
   // ---------- step 3c fix 1: strict stored shapes (sync marks, default mark, seed receipts) ----------
+  // review of 3e, item 2: SEEDED = a seed command was accepted. The first accepted seed always writes the default
+  // mark; nothing else does. A gate alone (written by any command of the generic path) is not a seeded object.
+  #seeded() { return this.#rows(SQL.byId("sync"), DEFAULT_MARK).length > 0; }
   // ms of the newest agreeing gate snapshot noted (SNAP_MARK); -Infinity = none
   #snapMs() {
     const r = this.#rows(SQL.byId("sync"), SNAP_MARK);
@@ -398,6 +408,75 @@ export class TimedShadowCore {
     const a = isObj(action) ? action : {};
     if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
     if (a.type === "mirror") return this.#mirror(a, now); // step 3d (a committed classic lifecycle change)
+    if (a.type === "status") { // step 3e: READ-ONLY numbers for the admin status route (no ids, no profiles)
+      try {
+        if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
+        const L = this.#load({ rowIds: [], grants: "all" });
+        const bulk_rows = resolveLimits(this.limits).bulk_rows;
+        if (L.fresh) return { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows, gate: null, last_reconcile: null };
+        if (!loadState(L.raw).ok) return unavailable("corrupt_state");
+        const gm = this.#syncMark(STOP_MARK);
+        const seenMs = Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs());
+        const gate = { stop_active: L.raw.stop_active === true, stop_epoch: L.raw.stop_epoch, feature_enabled: L.raw.feature_enabled === true,
+          state: gm ? (gm.pend === true ? "gap" : gm.state) : null, stop_at: gm ? gm.stop_at : null, seen: Number.isFinite(seenMs) ? new Date(seenMs).toISOString() : null };
+        const rl = this.#rows(SQL.byId("sync"), RECON_MARK);
+        let last = null;
+        if (rl.length) { const m = this.#parse(rl[0].body); if (!isObj(m) || Object.keys(m).sort().join(",") !== "at,summary" || !ISO(m.at) || !reconSummaryOk(m.summary)) throw new Corrupt("bad_sync"); last = m; }
+        const n = this.#rows(SQL.countRows);
+        return { ok: true, shadow_only: true, seeded: this.#seeded(), rows: Number(n.length ? n[0].n : 0), live_grants: L.raw.active_ids.length,
+          connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last };
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
+    }
+    if (a.type === "feature") { // step 3e-3: the shadow's own feature switch, by the admin route
+      // { type, request_id, enabled }. The caller names no epoch: the object reads its CURRENT gate epoch inside this
+      // transaction and hands the reducer enable_feature (bound to that epoch) or disable_feature (ends the live
+      // grants: ended, not deleted; nothing is ever recreated). An identical retry is answered from the recorded
+      // receipt BEFORE the reducer is asked (its epoch has moved since); the same id for the other direction is refused.
+      const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 });
+      if (!validClock(now)) return no("bad_clock");
+      if (Object.keys(a).sort().join(",") !== "enabled,request_id,type" || typeof a.enabled !== "boolean" || typeof a.request_id !== "string" || !/^admin:[A-Za-z0-9][A-Za-z0-9._-]{7,99}$/.test(a.request_id)) return no("bad_request");
+      const type = a.enabled ? "enable_feature" : "disable_feature";
+      let out;
+      try {
+        this.storage.transactionSync(() => {
+          const L = this.#load({ rowIds: [], grants: "all", receiptId: a.request_id });
+          if (L.fresh || !this.#seeded()) { out = no("not_seeded"); return; } // not seeded: nothing is written, seed first
+          if (!loadState(L.raw).ok) throw new Corrupt("corrupt_state");
+          if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
+          if (L.bodies.receipts.has(a.request_id)) {
+            const rec = L.raw.receipts[a.request_id];
+            const born = isObj(rec) ? Date.parse(rec.at) : NaN;
+            if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
+            else if (!isObj(rec.receipt) || rec.receipt.action !== type) out = no("request_id_reused");
+            else out = { ok: rec.receipt.ok === true, shadow_only: true, replay: true, receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
+            return;
+          }
+          const r = applyTimed(L.raw, a.enabled ? { type, request_id: a.request_id, expected_epoch: L.raw.stop_epoch, actor_ref: "admin" } : { type, request_id: a.request_id, actor_ref: "admin" }, { now, limits: this.limits });
+          if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
+          if (!loadState(r.state).ok) throw new Corrupt("feature_integrity");
+          let compacted = this.#release(r.state, now);
+          this.#persist(L.bodies, r.state, r.events);
+          compacted += this.#compact(r.state, now);
+          out = { ok: r.receipt && r.receipt.ok === true, shadow_only: true, receipt: r.receipt, events: r.events.length, compacted };
+        });
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
+      return out;
+    }
+    if (a.type === "reconcile_note") { // step 3e: the reconcile leaves its last summary (counts / codes) for the status route
+      const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c } });
+      try {
+        if (!validClock(now)) return no("bad_clock");
+        if (Object.keys(a).sort().join(",") !== "summary,type" || !reconSummaryOk(a.summary)) return no("bad_request");
+        let out;
+        this.storage.transactionSync(() => {
+          const L = this.#load({ rowIds: [], grants: "none" });
+          if (L.fresh || !this.#seeded()) { out = no("not_seeded"); return; } // an unseeded object is left as it is
+          this.sql.exec(SQL.upsertKV("sync"), RECON_MARK, JSON.stringify({ at: new Date(now).toISOString(), summary: Object.fromEntries(Object.keys(a.summary).sort().map((k) => [k, a.summary[k]])) }));
+          out = { ok: true, shadow_only: true, noted: true };
+        });
+        return out;
+      } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
+    }
     if (a.type === "active_connections") { // step 3d reconcile: READ-ONLY, connections holding an active shadow grant
       try {
         if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
@@ -429,10 +508,30 @@ export class TimedShadowCore {
         const no = (c) => { out = { ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 }; };
         // fix 1 item 4: ONE request-id namespace - an id used by a seed is never accepted by a command (zero writes)
         if (!replay && typeof a.request_id === "string" && this.#rows(SQL.byId("seeds"), a.request_id).length) return no("request_id_reused");
+        // review of 3e: commands of the admin grants route (request ids "admin:...")
+        const adminGrant = typeof a.request_id === "string" && a.request_id.startsWith("admin:") && ["start", "extend", "end"].includes(a.type);
+        // item 2: on an object no seed command was accepted by, an admin grant command writes NOTHING (no gate, no
+        // receipt): "not_seeded" is not an outcome of the request, it may be sent again once the object is seeded
+        if (!replay && adminGrant && (L.fresh || !this.#seeded())) return no("not_seeded");
         // fix 1 item 2: no grant is issued or extended on a connection that is not verified in sync with classic
         if (!replay && (a.type === "start" || a.type === "extend") && typeof a.id === "string") {
           const why = this.#syncBlock(a.id, own(L.raw.rows, a.id) ? L.raw.rows[a.id] : null);
-          if (why) return no(why);
+          if (why) {
+            // item 1: for the admin route this refusal is DEFINITIVE: it is recorded under the request id (the
+            // model's own fingerprint of the command + the refusal) in this transaction. The identical request sent
+            // again - also after the connection is back in sync - gets this refusal, never a grant; the same id
+            // with other content is request_id_reused (the model's replay check).
+            if (adminGrant && validClock(now)) {
+              const at = new Date(now).toISOString();
+              const receipt = { ok: false, action: a.type, request_id: a.request_id, at, code: why, error: "" };
+              Object.defineProperty(L.raw.receipts, a.request_id, { value: { fp: fingerprint(action), at, receipt }, writable: true, enumerable: true, configurable: true });
+              if (!loadState(L.raw).ok) throw new Corrupt("refusal_integrity");
+              this.#persist(L.bodies, L.raw, []);
+              out = { ok: false, shadow_only: true, receipt: JSON.parse(JSON.stringify(receipt)), events: 0, compacted: 0 };
+              return;
+            }
+            return no(why);
+          }
         }
         const r = applyTimed(L.raw, action, { now, limits: this.limits });
         if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");

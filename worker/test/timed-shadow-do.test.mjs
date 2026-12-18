@@ -25,6 +25,7 @@ function shimStorage() {
   H.set(SQL.indexSeeds, () => []);
   H.set(SQL.oldSeedTombstones, (h, lim) => [...tbl("seeds").values()].filter((r) => r.tombstone === 1 && r.at_ms < h).sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body })));
   H.set(SQL.deleteSeed, (id) => { tbl("seeds").delete(id); return []; });
+  H.set(SQL.countRows, () => [{ n: tbl("rows").size }]);
   H.set(SQL.upsertSeed, (id, at_ms, tombstone, body) => { if (typeof body !== "string" || !Number.isFinite(at_ms) || !Number.isInteger(tombstone)) throw new Error("NOT NULL"); tbl("seeds").set(id, { id, at_ms, tombstone, body }); return []; });
   H.set(SQL.byId("seeds"), (id) => (tbl("seeds").has(id) ? [{ id, body: tbl("seeds").get(id).body }] : []));
   H.set(SQL.anyRow("seeds"), () => [...tbl("seeds").keys()].slice(0, 1).map((id) => ({ id })));
@@ -101,6 +102,15 @@ function realStorage() {
   };
 }
 const BACKENDS = [["shim", shimStorage], ...(DatabaseSync ? [["node:sqlite", realStorage]] : [])];
+// 3e-3 guard: in CI the node:sqlite backend MUST run (every "[node:sqlite]" test of this file); a run without it fails
+// 3e-5: where node:sqlite is expected. Node 20 has no node:sqlite (its CI rows run the shim tests only), so the guard
+// applies in CI on Node >= 22.5, or anywhere when REQUIRE_NODE_SQLITE=1 is set.
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split(".").map(Number);
+const SQLITE_EXPECTED = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 5);
+const SQLITE_REQUIRED = process.env.REQUIRE_NODE_SQLITE === "1" || ((process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") && SQLITE_EXPECTED);
+test("3e-3 guard: the node:sqlite backend runs in CI (not skipped)", () => {
+  if (SQLITE_REQUIRED) assert.deepEqual(BACKENDS.map(([n]) => n), ["shim", "node:sqlite"], "node:sqlite is missing in CI (Node " + process.version + ")");
+});
 
 // count rows returned by SELECTs and every write statement (both backends): the Free plan meters rows read/written
 function meter(storage) {
@@ -787,7 +797,10 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
     // it imports nothing, so it cannot reach the model or the object's code
     if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
     else assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f + ": no call site, no stub lookup (settings named TIMED_SHADOW_* are not the binding)");
-    if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js", "timed-mirror.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
+    // 3e: timed-admin.js (shadow-only admin diagnostics, reached only while the mirror is on) names its own route
+    // paths (/admin/api/timed-shadow/...) and, since 3e-2, imports the classic translation (timed-classic.js; the 3a
+    // purity test pins that single exception). It gets the object only through timed-mirror.js (checked above).
+    if (!["worker-entry.js", "timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js", "timed-mirror.js", "timed-admin.js"].includes(f)) assert.doesNotMatch(t, /timed-(access|classic|shadow)|TimedShadow/, f);
   }
 });
 
@@ -2488,4 +2501,94 @@ for (const [name, make] of BACKENDS) {
       assert.equal(grantsOf(storage).filter((x) => x.state === "active").length, 1);
     });
   }
+}
+
+// ---------- step 3e-1: read-only "status" and the reconcile's "reconcile_note" ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3e-1: status = numbers, gate and the last reconcile note only; read-only; an empty object stays empty`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    // empty object
+    const e0 = d.command({ type: "status" });
+    assert.deepEqual({ ...e0, bulk_rows: 0 }, { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows: 0, gate: null, last_reconcile: null });
+    const before0 = dump(storage);
+    assert.equal(d.command({ type: "reconcile_note", summary: { deleted: 0, seeded: 0, skipped: 0, seed_refused: 0 } }).receipt.code, "not_seeded");
+    assert.equal(dump(storage), before0, "nothing written into an empty object");
+    // seeded, one live grant
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only", label: "SECRET-LABEL" } }, { id: ID2, classic: null }]));
+    enable(d);
+    const row = rowOf(storage, ID);
+    assert.equal(d.command({ type: "start", request_id: "g1", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } }).receipt.ok, true);
+    const before = dump(storage);
+    const s1 = d.command({ type: "status" });
+    assert.equal(dump(storage), before, "status writes nothing");
+    assert.deepEqual(Object.keys(s1).sort(), ["bulk_rows", "connections_with_grant", "gate", "last_reconcile", "live_grants", "ok", "rows", "seeded", "shadow_only"]);
+    assert.deepEqual([s1.ok, s1.shadow_only, s1.seeded, s1.rows, s1.live_grants, s1.connections_with_grant, s1.last_reconcile], [true, true, true, 2, 1, 1, null]);
+    assert.deepEqual(s1.gate, { stop_active: false, stop_epoch: 1, feature_enabled: true, state: null, stop_at: null, seen: null });
+    assert.doesNotMatch(JSON.stringify(s1), /SECRET-LABEL|aaaaaaaaaaaaaaaa|tg_/, "no label, no connection id, no grant id");
+    // the note: counts and codes only, strictly checked
+    for (const bad of [{}, { deleted: -1 }, { deleted: 1.5 }, { note: "x" }, { gate: "Not A Code" }, { gate: "zzcanaryvalue" }, { deleted: 0, gate: "unknown" }, { failed: false }, { deleted: "1" }, null, "x"]) {
+      assert.equal(d.command({ type: "reconcile_note", summary: bad }).receipt.code, "bad_request", JSON.stringify(bad));
+    }
+    assert.equal(d.command({ type: "reconcile_note", summary: { deleted: 0 }, extra: 1 }).receipt.code, "bad_request");
+    assert.equal(d.command({ type: "status", extra: 1 }).receipt.code, "bad_request");
+    assert.equal(dump(storage), before, "refused notes write nothing");
+    clock.t += 5 * MIN;
+    const n = d.command({ type: "reconcile_note", summary: { seeded: 2, deleted: 1, skipped: 0, seed_refused: 0, gate: "noted", stale_grant: 1 } });
+    assert.deepEqual(n, { ok: true, shadow_only: true, noted: true });
+    const s2 = d.command({ type: "status" });
+    assert.deepEqual(s2.last_reconcile, { at: ISOAT(clock.t), summary: { deleted: 1, gate: "noted", seed_refused: 0, seeded: 2, skipped: 0, stale_grant: 1 } });
+    assert.deepEqual({ ...s2, last_reconcile: null }, s1, "the note changes nothing else");
+    assert.equal(d.command({ type: "reconcile_note", summary: { failed: true } }).ok, true);
+    assert.deepEqual(d.command({ type: "status" }).last_reconcile.summary, { failed: true });
+    // the gate after a mirrored Stop
+    clock.t += MIN;
+    assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: ISOAT(clock.t - 1000) }, ISOAT(clock.t)))).mirror, "applied");
+    const s3 = d.command({ type: "status" });
+    assert.deepEqual([s3.gate.stop_active, s3.gate.state, s3.gate.stop_at, s3.live_grants, s3.connections_with_grant], [true, "stopped", ISOAT(clock.t - 1000), 0, 0]);
+    // the object still reads and decides as before (the note is not part of any decision)
+    assert.equal(d.read(ID).ok, true);
+  });
+}
+
+// ---------- step 3e-3: the "feature" command (the shadow's own switch, by the admin route) ----------
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3e-3: feature on / off - bound to the current epoch inside the transaction, replayed by request id, off ends live grants (ended, kept), never recreates`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const F = (enabled, rid, extra = {}) => d.command({ type: "feature", request_id: "admin:" + rid, enabled, ...extra });
+    // empty object: stays empty
+    assert.equal(F(true, "req-00000001").receipt.code, "not_seeded");
+    assert.equal(storage._tables().get("epochs") ? storage._tables().get("epochs").size : 0, 0);
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+    const before = dump(storage);
+    for (const bad of [{ type: "feature", request_id: "admin:req-00000001" }, { type: "feature", request_id: "req-00000001", enabled: true }, { type: "feature", request_id: "admin:short", enabled: true },
+      { type: "feature", request_id: "admin:req-00000001", enabled: 1 }, { type: "feature", request_id: "admin:req-00000001", enabled: true, expected_epoch: 0 }, { type: "feature", request_id: "mirror:stop:all:1", enabled: false }]) {
+      assert.equal(d.command(bad).receipt.code, "bad_request", JSON.stringify(bad));
+    }
+    assert.equal(dump(storage), before);
+    const on = F(true, "req-00000001");
+    assert.deepEqual([on.ok, on.receipt.action, on.receipt.feature_enabled, on.receipt.stop_epoch, on.events], [true, "enable_feature", true, 1, 1]);
+    const snap = dump(storage);
+    clock.t += MIN;
+    const rep = F(true, "req-00000001");
+    assert.deepEqual([rep.ok, rep.replay, rep.events, JSON.stringify(rep.receipt)], [true, true, 0, JSON.stringify(on.receipt)]);
+    assert.equal(F(false, "req-00000001").receipt.code, "request_id_reused");
+    assert.equal(F(true, "s1").receipt.code, "bad_request");
+    assert.equal(dump(storage), snap, "replay / refusals write nothing");
+    assert.equal(F(true, "req-00000002").receipt.code, "already_enabled");
+    const row = rowOf(storage, ID);
+    const g = d.command({ type: "start", request_id: "g1", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } });
+    assert.equal(g.receipt.ok, true, JSON.stringify(g));
+    const off = F(false, "req-00000003");
+    assert.deepEqual([off.ok, off.receipt.action, off.receipt.feature_enabled, off.receipt.stop_epoch, off.receipt.ended], [true, "disable_feature", false, 2, [g.receipt.grant_id]]);
+    const gr = grantsOf(storage).find((x) => x.grant_id === g.receipt.grant_id);
+    assert.deepEqual([gr.state, gr.reason], ["ended", "feature_disabled"], "ended, not deleted");
+    assert.equal(d.command({ type: "start", request_id: "g2", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 2, duration_minutes: 60, patch: { tier: "read-write" } }).receipt.code, "feature_disabled");
+    assert.equal(JSON.stringify(F(false, "req-00000003").receipt), JSON.stringify(off.receipt));
+    const on2 = F(true, "req-00000004");
+    assert.deepEqual([on2.ok, on2.receipt.stop_epoch], [true, 3]);
+    assert.equal(activeOn(storage, ID).length, 0, "switching on again recreates nothing");
+    assert.equal(d.command({ type: "status" }).gate.feature_enabled, true);
+  });
 }
