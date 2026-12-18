@@ -173,6 +173,11 @@ scenario('one commit contains exact audit multiplicity and schema-1 receipt',asy
   assert.deepEqual(f.paths(),[marker,day]);assert.deepEqual(f.get(day),Buffer.from(prior+line+line));
   assert.deepEqual(JSON.parse(f.get(marker)),expected(b));assert.equal(f.writes.length,5);
 });
+scenario('R5 missing final LF gets exactly one separator',async f=>{
+  f.advance({[day]:'{}'});
+  assert.equal((await f.publish(batch())).state,'published');
+  assert.deepEqual(f.get(day),Buffer.from('{}\n'+line+line));
+});
 scenario('UTC midnight splits two day files in one commit',async f=>{
   const b=batch('audit',true);assert.equal((await f.publish(b)).state,'published');
   assert.equal(f.get(day).toString(),'{"tool":"1"}\n');assert.equal(f.get(tomorrow).toString(),'{"tool":"2"}\n');

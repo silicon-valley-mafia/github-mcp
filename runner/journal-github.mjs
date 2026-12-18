@@ -1,5 +1,5 @@
 // Standalone projection: callers retain the sealed batch until row 10 verifies and acknowledges it.
-import {projectBytes,receiptPath,parseReceipt,verifyReceipt,frontier} from './journal-receipt.mjs';
+import {daySeparator,projectBytes,receiptPath,parseReceipt,verifyReceipt,frontier} from './journal-receipt.mjs';
 
 const halt=code=>({state:'halted',code});
 const retry=code=>({state:'retry',code});
@@ -103,7 +103,7 @@ export async function publishBatch(gh,batch){
       for(const [path,part] of files){
         const old=await read(path);
         if(old===false || (sink==='tail' && old!==null))return divergent();
-        updates.set(path,old?.length?Buffer.concat([old,old.at(-1)===10?Buffer.alloc(0):Buffer.from('\n'),part]):part);
+        updates.set(path,old?.length?Buffer.concat([old,daySeparator(old.at(-1)),part]):part);
       }
       updates.set(marker,Buffer.from(JSON.stringify(receipt)+'\n'));
       // Recheck privacy without ever addressing the repository by its mutable name.
