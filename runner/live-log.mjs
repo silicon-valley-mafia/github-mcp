@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readMemory, memoryPct } from "./memory-guard.mjs";
+import { runtimeId } from "./runtime-id.mjs";
 
 const MB = 1048576;
 const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
@@ -38,6 +39,41 @@ export function liveLogConfig(env = process.env) {
   else if (!/^[0-9]{1,20}$/.test(cfg.run_id)) cfg.why = "GITHUB_RUN_ID not set (not running in GitHub Actions)";
   else cfg.enabled = true;
   return cfg;
+}
+
+// Platform P3: the same live log for runner/local.mjs on a PC or in a container - OPT-IN (LOCAL_LOG_TAIL=on; anything
+// else = off, and then nothing here is used). There are no log files and no run id there, so the tail is the
+// process's own console lines (kept in memory by local.mjs, named LOCAL_TAIL_NAME) and the run key is the boot id of
+// runner/runtime-id.mjs: runner-logs/<yyyy-mm>/live/run-local-<12 hex>.txt. A numeric Actions run id never starts
+// with "local-", so such a file can never be a runner's run-<run_id>.txt. liveLogConfig above is unchanged.
+export const LOCAL_TAIL_NAME = "local-console.log";
+export function localTailConfig(env = process.env, runtime = runtimeId) {
+  const base = liveLogConfig(env);
+  const cfg = { enabled: false, local: true, dest: base.dest, files: [LOCAL_TAIL_NAME], every_min: base.every_min, max_bytes: base.max_bytes, run_id: "", folder: base.folder };
+  if (!["on", "1", "true", "yes"].includes(String(env.LOCAL_LOG_TAIL ?? "").trim().toLowerCase())) { cfg.why = "LOCAL_LOG_TAIL is not on"; return cfg; }
+  if (!base.dest) { cfg.why = base.why; return cfg; }
+  const rt = runtime(env);
+  // local.mjs started inside an Actions job (CI): still its own name, never the job's run-<run_id>.txt
+  cfg.run_id = rt.kind === "local" ? rt.id : `local-gha${rt.id}`;
+  if (!/^local-[0-9a-z]{1,40}$/.test(cfg.run_id)) { cfg.why = "no usable boot id"; return cfg; }
+  cfg.enabled = true;
+  return cfg;
+}
+
+// The newest console lines, at most maxBytes of them (the oldest go first; one line longer than that is cut).
+export function makeLineRing(maxBytes) {
+  const lines = [];
+  let bytes = 0, dropped = 0;
+  return {
+    add(line) {
+      let s = String(line);
+      if (Buffer.byteLength(s) > maxBytes) s = s.slice(0, Math.max(1, Math.floor(maxBytes / 4))) + " (... cut)";
+      lines.push(s); bytes += Buffer.byteLength(s) + 1;
+      while (bytes > maxBytes && lines.length > 1) { bytes -= Buffer.byteLength(lines.shift()) + 1; dropped++; }
+    },
+    text: () => (dropped ? `(... ${dropped} earlier line(s))\n` : "") + lines.join("\n"),
+    stats: () => ({ lines: lines.length, bytes, dropped }),
+  };
 }
 
 // One short line (<= 160 chars: the audit's msg field).

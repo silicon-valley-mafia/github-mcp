@@ -83,6 +83,7 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `MCP_SCRATCH_DIR` | `/tmp` (Linux, macOS), `%TEMP%` (Windows) | Git sessions and other scratch files. |
 | `UPLOAD_DIR` | `<scratch>/custom-mcp-uploads` | Where `upload_chunk` pieces wait. |
 | `MCP_DATA_DIR` | `%LOCALAPPDATA%\github-mcp` (Windows), `~/Library/Application Support/github-mcp` (macOS), `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` (Linux) | Files that should survive a restart (the file audit log). |
+| `LOCAL_LOG_TAIL` | off | `on` (with `LOG_KEEP_REPO`) = keep a copy of this server's console lines in your log repository; see "Console tail" below. |
 | `QUEUE`, `BRANCH_LOCK`, `OUTPUT_MAX_CHARS`, ... | as on the runner | The runner's other settings work the same ([OWNER-SETUP.md](OWNER-SETUP.md)). |
 
 The audit log records who / what / where (tool, repository, branch, path, result, duration), never file contents; an error no known kind fits also keeps a short cleaned message (see PERMISSIONS.md, "Audit log").
@@ -95,6 +96,17 @@ apart, never the key and not a guaranteed unique identifier.
 starts and kept until it stops (48 random bits, generated independently per process); it tells one start from the next and says nothing
 about your computer, you or your token. (On GitHub Actions it is the run id with `"kind": "actions"`.) `mode`
 (`"local"`), `run_id` (`null` here) and the audit lines' `conn` are unchanged; audit lines do not carry `boot`.
+
+### Console tail (off by default)
+
+Off unless you set **both** `LOCAL_LOG_TAIL=on` and `LOG_KEEP_REPO=owner/repo` (a private repository your token can
+write). Then the newest console lines of this server (what it prints to stderr; at most `LIVE_LOG_MAX_KB`, default
+256 KB, kept in memory) are written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` in that repository's default
+branch: every `LIVE_LOG_EVERY_MIN` minutes (default 30) and when the server stops. One file per start
+(`run-local-<12 hex>.txt`, the `boot` id above), replaced each time. The server's own tokens and keys are replaced by
+`[redacted: server secret]` and web addresses other than github.com by `<address>` before anything is written.
+It uses your main token, and it is a copy of log lines, not of tool arguments or file contents. A server that is
+killed (no clean stop) keeps only what the last timed write saved. `server_info` shows `local_log_tail` while it is on.
 
 ## Running programs: `run_command` (off by default)
 

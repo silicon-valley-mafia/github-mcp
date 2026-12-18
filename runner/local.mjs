@@ -64,6 +64,33 @@ setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 
+// Platform P3: opt-in console tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console
+// hook, no timer, no request. On: the newest console lines (this process only, in memory) go to
+// LOG_KEEP_REPO : runner-logs/<yyyy-mm>/live/run-<boot id>.txt every LIVE_LOG_EVERY_MIN minutes and when the server
+// stops, with the server's secrets scrubbed (the runner's own redactor) and addresses removed.
+let liveLog = null;
+{
+  const { localTailConfig, makeLiveLog, makeLineRing } = await import("./live-log.mjs");
+  const tailCfg = localTailConfig(env);
+  if (String(env.LOCAL_LOG_TAIL || "").trim() && !tailCfg.enabled) log(`local log tail: off (${tailCfg.why})`);
+  if (tailCfg.enabled) {
+    const { makeRedactor } = await import("./redact.mjs");
+    const { inspect } = await import("node:util");
+    const ring = makeLineRing(tailCfg.max_bytes);
+    const toStderr = console.error;
+    console.error = (...a) => {
+      toStderr(...a);
+      try { ring.add(`${new Date().toISOString()} ${a.map((x) => (typeof x === "string" ? x : inspect(x, { depth: 2, breakLength: 200 }))).join(" ")}`); } catch {}
+    };
+    const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
+    const redactor = makeRedactor({ extraSecrets: secrets });
+    liveLog = makeLiveLog({ gh, config: tailCfg, log, read: () => ring.text(), redact: (t) => redactor.redact(t, "live_log"),
+      commit: ({ owner, repo, branch, message, files }) => commitChanges(gh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
+    liveLog.start();
+    log(`local log tail: on (${tailCfg.run_id}; every ${tailCfg.every_min || "off"} min and on stop)`);
+  }
+}
+
 // The custom tools refuse every repository while ALLOWED_OWNERS is empty. Default: the token's own account.
 if (!String(env.ALLOWED_OWNERS || "").trim()) {
   try {
@@ -105,7 +132,9 @@ const httpInfo = { tool: { name: "http" }, enabled: false, stats: () => (front ?
 const runnerKey = crypto.randomBytes(24).toString("hex"); // in-process only; never leaves this process
 const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_URL : "local:none",
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
-  callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd, httpInfo] });
+  callOfficial: useGms ? null : localOfficial({ remote, log }),
+  // P3: server_info.local_log_tail only when the tail is on (an "extra" that adds no tool, like http)
+  extras: liveLog ? [runCmd, httpInfo, { tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [runCmd, httpInfo] });
 const keyOk = runnerKeyMatches(runnerKey);
 // #152: per-call `token` choice; the call context carries it (and #122 / #131 defaults) to the token pool.
 const { withCallContext } = await import("./call-context.mjs");
@@ -126,8 +155,12 @@ if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSe
 let finishing = null;
 function finish() {
   if (finishing) return finishing;
-  finishing = (audit.enabled
-    ? Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(env)))])
+  // P3: with the console tail on, its last upload runs beside the last audit flush, inside the same time limit.
+  const lastWrites = () => (liveLog
+    ? Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, liveLog.upload("stop").catch(() => {})])
+    : audit.flush().catch(() => {}));
+  finishing = (audit.enabled || liveLog
+    ? Promise.race([lastWrites(), new Promise((r) => setTimeout(r, shutdownMs(env)))])
     : Promise.resolve())
     .then(() => (closed ? null : flushStream(process.stdout, shutdownMs(env))))
     .finally(() => process.exit(0));
