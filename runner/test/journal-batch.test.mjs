@@ -69,7 +69,8 @@ check('two real producers share one contiguous sequence without duplicates',asyn
     const [dir,tmp,id,me,peer]=process.argv.slice(1),j=openJournalBatch({dir});fs.writeFileSync(path.join(tmp,me),'ready');
     const end=Date.now()+10000;while(!fs.existsSync(path.join(tmp,peer))){if(Date.now()>end)throw Error('barrier timeout');await delay(5);}
     const out=[];for(let i=0;i<32;i++){
-      out.push([j.append(id,'k',me+i),me+i]);
+      let seq;for(;;){try{seq=j.append(id,'k',me+i);break;}catch(e){if(e.code!=='JOURNAL_LOCKED'||Date.now()>end)throw e;await delay(5);}}
+      out.push([seq,me+i]);
       if(i===0){fs.writeFileSync(path.join(tmp,me+'-first'),'committed');
         while(!fs.existsSync(path.join(tmp,peer+'-first'))){if(Date.now()>end)throw Error('first-commit barrier timed out');await delay(5);}}
     }j.close();console.log(JSON.stringify(out));`;
