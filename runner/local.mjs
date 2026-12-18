@@ -64,12 +64,51 @@ setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 
+// Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
+// timer, no request. On: this process's DIAGNOSTIC RECORDS (live-log.mjs DIAG_EVENTS: fixed event names, numbers and
+// words of closed lists - never console text, which is only counted) go to
+// LOG_KEEP_REPO : runner-logs/<yyyy-mm>/live/run-<boot id>.txt every LIVE_LOG_EVERY_MIN minutes and when the server
+// stops. Only into a PRIVATE repository, only into its own file.
+let liveLog = null, stopTail = null, diag = () => {};
+{
+  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer, diagLine } = await import("./live-log.mjs");
+  const tailCfg = localTailConfig(env);
+  // Unset and the OFF values (off, 0, false, no) print nothing; only a switch-on that cannot work says why.
+  if (tailCfg.warn) log(`local log tail: off (${tailCfg.why})`);
+  if (tailCfg.enabled) {
+    const ring = makeLineRing(tailCfg.max_bytes);
+    let unrecorded = 0, open = true;
+    // the only way into the tail: a record of the allowlist
+    diag = (event, fields, level) => { if (!open) return; const l = diagLine(event, fields, level); if (l) ring.add(l); };
+    // console lines are free text: they are counted, never kept
+    const restoreConsole = captureConsole(console, () => { unrecorded++; });
+    // belt and braces: what is written is cleaned once more (secrets, addresses, home folder)
+    const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
+    const sanitize = makeTailSanitizer({ env, secrets });
+    // Clean stop: no more timed uploads, capture is detached, a running upload is waited for, then whatever is
+    // newer than it is uploaded - all inside the shutdown time limit.
+    // ms: what the caller has left of the one shutdown time limit (default: all of it).
+    stopTail = (ms = shutdownMs(env)) => { liveLog.stop(); open = false; restoreConsole(); return liveLog.drain("stop", { deadlineMs: ms }); };
+    // requirePrivate: nothing is uploaded unless the log repository answers private. claim: the file is this
+    // process's own - created, never taken over, never overwritten once someone else changed it.
+    liveLog = makeLiveLog({ gh, config: tailCfg, log, redact: sanitize, requirePrivate: true, claim: true,
+      read: () => ring.text() + (unrecorded ? `${ring.seq() ? "\n" : ""}${diagLine("unrecorded", { count: unrecorded })}` : ""),
+      version: () => ring.seq() + unrecorded,
+      onEvent: (e) => diag("tail_upload", e, "warn"),
+      commit: ({ owner, repo, branch, message, files, expectedHead }) => commitChanges(gh, { owner, repo, branch, message, expectedHead, build: async () => files, skipUnchanged: true }) });
+    liveLog.start();
+    diag("tail_on", { every_min: tailCfg.every_min, max_kb: Math.round(tailCfg.max_bytes / 1024) });
+    log(`local log tail: on (${tailCfg.run_id}; every ${tailCfg.every_min || "off"} min and on stop)`);
+  }
+}
+
 // The custom tools refuse every repository while ALLOWED_OWNERS is empty. Default: the token's own account.
 if (!String(env.ALLOWED_OWNERS || "").trim()) {
   try {
     const me = await Promise.race([gh("GET", "/user"), new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 10000))]);
     if (me && me.data && me.data.login) env.ALLOWED_OWNERS = me.data.login;
   } catch (e) {
+    diag("account_unreadable", {}, "warn");
     log(`could not read the token's account (${String(e.message || e).slice(0, 120)}); set ALLOWED_OWNERS, or the custom tools refuse every repository`);
   }
 }
@@ -105,7 +144,9 @@ const httpInfo = { tool: { name: "http" }, enabled: false, stats: () => (front ?
 const runnerKey = crypto.randomBytes(24).toString("hex"); // in-process only; never leaves this process
 const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_URL : "local:none",
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
-  callOfficial: useGms ? null : localOfficial({ remote, log }), extras: [runCmd, httpInfo] });
+  callOfficial: useGms ? null : localOfficial({ remote, log }),
+  // P3: server_info.local_log_tail only when the tail is on (an "extra" that adds no tool, like http)
+  extras: liveLog ? [runCmd, httpInfo, { tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [runCmd, httpInfo] });
 const keyOk = runnerKeyMatches(runnerKey);
 // #152: per-call `token` choice; the call context carries it (and #122 / #131 defaults) to the token pool.
 const { withCallContext } = await import("./call-context.mjs");
@@ -123,22 +164,60 @@ const UPLOADS = uploadDir();
 setInterval(() => { try { sweepUploads(UPLOADS); } catch {} }, 300000).unref();
 if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
 
+// Calls that were admitted and are still running (stdio lines, HTTP requests).
+const pending = new Set();
+const track = (p) => { pending.add(p); p.finally(() => pending.delete(p)); return p; };
 let finishing = null;
-function finish() {
+// left (optional; only finishAfterPending passes it): a function giving the milliseconds that remain of the ONE shutdown
+// time limit - left(true) for the last writes, left() for the stdout flush. Every other caller (a signal handler gets
+// the signal name, the others nothing) keeps a full shutdownMs(env) for each step, exactly as before.
+function finish(left) {
   if (finishing) return finishing;
-  finishing = (audit.enabled
-    ? Promise.race([audit.flush().catch(() => {}), new Promise((r) => setTimeout(r, shutdownMs(env)))])
+  if (typeof left !== "function") left = null;
+  // P3: with the console tail on, its last upload runs beside the last audit flush, inside the same time limit.
+  const lastWrites = () => (liveLog
+    ? Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, stopTail(left ? left(true) : undefined).catch(() => {})])
+    : audit.flush().catch(() => {}));
+  finishing = (audit.enabled || liveLog
+    ? Promise.race([lastWrites(), new Promise((r) => setTimeout(r, left ? left(true) : shutdownMs(env)))])
     : Promise.resolve())
-    .then(() => (closed ? null : flushStream(process.stdout, shutdownMs(env))))
+    .then(() => (closed ? null : flushStream(process.stdout, left ? left() : shutdownMs(env))))
     .finally(() => process.exit(0));
   return finishing;
+}
+// Tail on (re-review #459 blocker 3): an orderly signal first lets the admitted calls end and only then detaches
+// capture and writes the last tail - so their records are in it. Tail off: as before.
+// ONE time limit for all of it (final re-review): the deadline is set once, here. The calls may use up to half of it;
+// the last writes (audit flush + last tail) get what is left then, less a small reserve; the stdout flush runs to the
+// deadline. So a call that never ends cannot keep the tail from being written, and the whole stop takes at most one
+// shutdownMs. Called once: a repeated signal (or a signal after the end of input) gets the same promise - no second
+// wait, no second "stopping" record.
+let stopping = null;
+function finishAfterPending(signal) {
+  if (stopping) return stopping;
+  if (finishing) return finishing; // the last writes are already running
+  const total = shutdownMs(env), deadline = Date.now() + total, reserve = Math.min(1000, Math.round(total / 10));
+  const left = (forWrites) => Math.max(0, deadline - Date.now() - (forWrites ? reserve : 0));
+  diag("stopping", { signal, pending: pending.size });
+  stopping = (async () => {
+    if (pending.size) {
+      let t;
+      await Promise.race([Promise.allSettled([...pending]), new Promise((r) => { t = setTimeout(r, Math.floor(total / 2)); })]);
+      clearTimeout(t);
+    }
+    return finish(left);
+  })();
+  return stopping;
 }
 process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
 
 if (httpCfg.enabled) {
   front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: audit.enabled, version: SERVER_VERSION, log });
-  const srv = http.createServer((req, res) => { front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); });
+  const srv = http.createServer((req, res) => {
+    const t0 = Date.now();
+    track(front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }).then(() => diag("http_request", { status: res.statusCode, ms: Date.now() - t0 })));
+  });
   srv.requestTimeout = 0; // long tool calls (big pushes) must not be cut by Node's 5-minute default
   srv.on("error", (e) => { // port in use / no permission: a clear reason, never a stack trace
     log(`HTTP mode could not listen on ${httpCfg.host}:${httpCfg.port}: ${e.code || ""} ${String(e.message || e).slice(0, 200)}`);
@@ -148,22 +227,48 @@ if (httpCfg.enabled) {
     const a = srv.address();
     log(`${SERVER_VERSION} ready on http://${httpCfg.host}:${a.port}/mcp (HTTP mode, ${httpCfg.keys.length} key(s)). Token from ${from}; ` +
       `owners: ${env.ALLOWED_OWNERS || "(none)"}; audit: ${audit.enabled ? sink.mode : "off"}. Put HTTPS in front before exposing it.`);
+    diag("ready", { transport: "http", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
   });
-  const stop = () => { srv.close(); finish(); };
+  // no new connections; with the tail on, the requests already running may end first (bounded)
+  const stop = (signal) => () => { srv.close(); if (liveLog) finishAfterPending(signal); else finish(); };
   process.removeListener("SIGTERM", finish);
   process.removeListener("SIGINT", finish);
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop("sigterm"));
+  process.on("SIGINT", stop("sigint"));
 } else {
-const pending = new Set();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+// the record of one handled message: its method (a word of a closed list), how long, how it ended - nothing else
+const methodOf = (line) => { try { const m = JSON.parse(line); return typeof m.method === "string" ? (m.method.startsWith("notifications/") ? "notification" : m.method) : "other"; } catch { return "other"; } };
 rl.on("line", (line) => {
-  const p = handleLine(line).catch((e) => log(`message failed: ${String(e.message || e).slice(0, 200)}`));
-  pending.add(p);
-  p.finally(() => pending.delete(p));
+  const t0 = Date.now();
+  track(handleLine(line).then(
+    () => { if (liveLog) diag("message", { method: methodOf(line), outcome: "ok", ms: Date.now() - t0 }); },
+    (e) => { diag("message", { method: liveLog ? methodOf(line) : "other", outcome: "error", ms: Date.now() - t0 }, "error"); log(`message failed: ${String(e.message || e).slice(0, 200)}`); }));
 });
-rl.on("close", async () => { await Promise.allSettled([...pending]); finish(); });
+let stopSignal = "eof", readerClosed = false;
+rl.on("close", async () => {
+  readerClosed = true;
+  if (liveLog && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
+  if (liveLog) diag("stopping", { signal: "eof", pending: pending.size });
+  await Promise.allSettled([...pending]);
+  // a signal came while this was waiting: its stop owns the time limit - the last writes run inside what is left of
+  // it, never from here with a fresh one (the call may well have ended during the signal's wait)
+  if (stopping) return stopping;
+  finish();
+});
+if (liveLog) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
+  process.removeListener("SIGTERM", finish);
+  process.removeListener("SIGINT", finish);
+  for (const [sig, name] of [["SIGTERM", "sigterm"], ["SIGINT", "sigint"]]) process.on(sig, () => {
+    // the input already ended (its wait for the running calls has no limit): rl.close() would do nothing now, so the
+    // bounded stop starts here
+    if (readerClosed) return void finishAfterPending(name);
+    if (stopSignal === "eof") stopSignal = name;
+    rl.close();
+  });
+}
 
+diag("ready", { transport: "stdio", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
 log(`${SERVER_VERSION} ready on stdio. Token from ${from}; owners: ${env.ALLOWED_OWNERS || "(none)"}; official tools: ` +
   `${useGms ? "GMS_URL" : remote ? "GitHub hosted MCP" : "off"}; audit: ${audit.enabled ? sink.mode : "off"}; scratch: ${scratchRoot()}`);
 }
