@@ -44,8 +44,7 @@ const program=`
   const drain=openJournalDrain({journal,now:()=>${start},sleep:async()=>{},
     env:{MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:'fixture-only-token-7731'},
     point(name){if(kill===name)die();},
-    publishers:{github:record(github),file:record(b=>publishBatch(b,{point(name,p){
-      if(kill==='file:'+name&&(name==='before-receipt'||p.endsWith('.jsonl')))die();}}))}});
+    publishers:{github:record(github),file:record(b=>publishBatch(b,{point(name){if(kill==='file:'+name)die();}}))}});
   while(await drain.tick());
   console.log(JSON.stringify({results,streams:drain.status().streams}));
   journal.close();
@@ -71,6 +70,13 @@ function fixture(t,destination){
     fileLines:()=>fs.readFileSync(path.join(root,day),'utf8').trimEnd().split('\n').map(l=>JSON.parse(l).tool),
     remoteBodies:()=>JSON.parse(fs.readFileSync(remote,'utf8')).lines.map(l=>JSON.parse(l).body.tool)};
 }
+// Range receipts of one stream. Row 9 follow-up keeps its checkpoint (frontier.json) and
+// offset index (offsets.bin) in the same folder; nothing else may be there.
+function receipts(root,stream){
+  const names=fs.readdirSync(path.join(root,'.mcp-receipts/v1',stream)).sort();
+  assert.deepEqual(names.filter(n=>!/^[1-9]\d*-[1-9]\d*\.json$/.test(n)&&!['frontier.json','offsets.bin'].includes(n)),[]);
+  return names.filter(n=>/^[1-9]\d*-[1-9]\d*\.json$/.test(n));
+}
 const finished=(f,out,results)=>{
   assert.deepEqual(out.results,results.map(([range,state])=>[`${f.s}/${range}`,state]));
   const [st]=out.streams;
@@ -78,12 +84,21 @@ const finished=(f,out,results)=>{
   assert.deepEqual([f.state().sealed,f.state().uploaded,f.state().acked,f.state().unsealed],[0,0,0,0]);
 };
 
-// [kill point, journal state of batch 1-2 after the kill as sealed/uploaded/acked/frontier, answers after the restart]
+// [kill point, journal counts after the kill as sealed/uploaded/acked/frontier, answers after the restart].
+// A file hook kills at its first call. Batch 1-2 creates the day file (day-temp, day-rename); batch 3-3
+// appends to it in place, so mid-append fires only there, after 1-2 is published, acknowledged and pruned.
 const fileCases=[
   ['sealed',[1,0,0,0],[['1-2','published'],['3-3','published']]],
-  ['file:temp',[1,0,0,0],[['1-2','published'],['3-3','published']]],
-  ['file:mid-append',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:intent-temp',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:intent-link',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:day-temp',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:day-rename',[1,0,0,0],[['1-2','published'],['3-3','published']]],
   ['file:before-receipt',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:receipt-temp',[1,0,0,0],[['1-2','published'],['3-3','published']]],
+  ['file:receipt-link',[1,0,0,0],[['1-2','already_published'],['3-3','published']]],     // receipt is visible
+  ['file:frontier-temp',[1,0,0,0],[['1-2','already_published'],['3-3','published']]],
+  ['file:frontier-rename',[1,0,0,0],[['1-2','already_published'],['3-3','published']]],
+  ['file:mid-append',[1,0,0,2],[['3-3','published']]],                                   // torn append of batch 3-3
   ['published',[1,0,0,0],[['1-2','already_published'],['3-3','published']]],
   ['uploaded',[0,1,0,0],[['3-3','published']]],
   ['acked',[0,0,1,2],[['3-3','published']]],
@@ -95,7 +110,7 @@ for(const [kill,after,results] of fileCases)check(`file destination, SIGKILL at 
   const st=f.state();assert.deepEqual([st.sealed,st.uploaded,st.acked,st.frontier.seq],after);
   finished(f,f.run(),results);
   assert.deepEqual(f.fileLines(),['t1','t2','t3']);
-  assert.deepEqual(fs.readdirSync(path.join(f.root,'.mcp-receipts/v1',f.s)).sort(),['1-2.json','3-3.json']);
+  assert.deepEqual(receipts(f.root,f.s),['1-2.json','3-3.json']);
   finished(f,f.run(),[]);assert.deepEqual(f.fileLines(),['t1','t2','t3']);       // a third start is idle
 });
 
@@ -116,9 +131,20 @@ for(const [kill,after,visible,results] of githubCases)check(`GitHub-kind destina
   finished(f,f.run(),[]);assert.deepEqual(f.remoteBodies(),['t1','t2','t3']);
 });
 
-check('two kills in a row at different points still end with every record exactly once',t=>{
-  const f=fixture(t,'file');
-  assert.equal(f.run('file:mid-append'),null);assert.equal(f.run('published'),null);assert.equal(f.run('acked'),null);
-  finished(f,f.run(),[['3-3','published']]);
+check('four kills in a row at different points still end with every record exactly once',t=>{
+  const f=fixture(t,'file'),counts=()=>{const st=f.state();return [st.sealed,st.uploaded,st.acked,st.frontier.seq];};
+  const dayFile=path.join(f.root,day);
+  assert.equal(f.run('file:day-temp'),null);                   // batch 1-2: day file written to scratch, not yet visible
+  assert.deepEqual(counts(),[1,0,0,0]);assert.equal(fs.existsSync(dayFile),false);
+  assert.equal(f.run('file:mid-append'),null);                 // 1-2 completes; batch 3-3 dies half-way through its append
+  assert.deepEqual(counts(),[1,0,0,2]);assert.deepEqual(receipts(f.root,f.s),['1-2.json']);
+  const torn=fs.readFileSync(dayFile,'utf8');
+  assert.ok(!torn.endsWith('\n'));assert.deepEqual(torn.split('\n').slice(0,2).map(l=>JSON.parse(l).tool),['t1','t2']);
+  assert.equal(f.run('published'),null);                       // 3-3 repaired and published; dies before the local mark
+  assert.deepEqual(counts(),[1,0,0,2]);assert.deepEqual(receipts(f.root,f.s),['1-2.json','3-3.json']);
   assert.deepEqual(f.fileLines(),['t1','t2','t3']);
+  assert.equal(f.run('uploaded'),null);                        // receipt answers already_published; dies before the ack
+  assert.deepEqual(counts(),[0,1,0,2]);
+  finished(f,f.run(),[]);
+  assert.deepEqual(f.fileLines(),['t1','t2','t3']);assert.deepEqual(receipts(f.root,f.s),['1-2.json','3-3.json']);
 });

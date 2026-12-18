@@ -47,6 +47,13 @@ function remote(){
 }
 async function settle(d){let n=0;while(await d.tick())assert.ok(++n<100);return n;}
 const lines=(root,p=day)=>fs.readFileSync(path.join(root,p),'utf8').trimEnd().split('\n').map(l=>JSON.parse(l).tool);
+// Range receipts of one stream. Row 9 follow-up keeps its checkpoint (frontier.json) and
+// offset index (offsets.bin) in the same folder; nothing else may be there.
+function receipts(root,stream){
+  const names=fs.readdirSync(path.join(root,'.mcp-receipts/v1',stream)).sort();
+  assert.deepEqual(names.filter(n=>!/^[1-9]\d*-[1-9]\d*\.json$/.test(n)&&!['frontier.json','offsets.bin'].includes(n)),[]);
+  return names.filter(n=>/^[1-9]\d*-[1-9]\d*\.json$/.test(n));
+}
 const one=d=>{const s=d.status().streams;assert.equal(s.length,1);return s[0];};
 
 test('journal drain: without node:sqlite there is no drain and nothing is created',()=>{
@@ -181,7 +188,7 @@ check('7 frontier is stored before pruning: after a prune the next batch still p
   const next=j.seal(s);assert.deepEqual([next.first,next.last,next.id],[3,3,`${s}/3-3`]);
   await settle(d);
   assert.deepEqual(lines(root),['t1','t2','t3']);
-  assert.deepEqual(fs.readdirSync(path.join(root,'.mcp-receipts/v1',s)).sort(),['1-2.json','3-3.json']);
+  assert.deepEqual(receipts(root,s),['1-2.json','3-3.json']);
   assert.deepEqual(one(d).frontier,{seq:3,sha256:next.sha256});assert.deepEqual(rows(),[0,0]);
 });
 
@@ -366,5 +373,5 @@ check('11 switch on: local.mjs replays a journal left by an earlier run, once, w
   assert.deepEqual(lines(root),['t1','t2']);assert.equal(idle(),true);
   const again=await runLocal(on);                               // nothing left: a second start changes nothing
   assert.equal(again.code,0);assert.equal(again.out,base.out);assert.deepEqual(lines(root),['t1','t2']);
-  assert.deepEqual(fs.readdirSync(path.join(root,'.mcp-receipts/v1',s)),['1-2.json']);
+  assert.deepEqual(receipts(root,s),['1-2.json']);
 });
