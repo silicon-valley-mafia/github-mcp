@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# bash on all three (Git Bash on Windows), like every other workflow here
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: pc-audit-contract-${{ github.ref }}
   cancel-in-progress: true

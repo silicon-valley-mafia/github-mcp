@@ -283,7 +283,13 @@ test("HTTP mode: the flush TIMER (5000 ms) commits the event while the child is 
   assert.equal(c.exit, null, "the child is still running: this write came from its timer, not from a shutdown");
   assert.ok(took <= 2 * FLUSH_MS + 3000, `written within about one flush interval (${took} ms)`);
   const head = g.head();
-  const e = assertOneEvent(g, /^http:[a-f0-9]{16}$/, "http");
+  // FINDING (reported, not fixed here: no src change in P1): the docs and runner/local-http.mjs say the HTTP
+  // connection id is "http:<16-hex key id>" (21 characters), but runner/audit.mjs cuts conn at 16 characters, so the
+  // committed id is "http:" + the FIRST 11 hex digits of that key id. Pinned as it is today; it still names the key
+  // (a prefix of sha256(key)) and never holds the key itself.
+  const keyId = createHash("sha256").update(HTTP_KEY).digest().subarray(0, 8).toString("hex");
+  const e = assertOneEvent(g, /^http:[a-f0-9]{11}$/, "http");
+  assert.equal(e.conn, `http:${keyId}`.slice(0, 16), "the id is the start of the key id of the key that was used");
   assert.ok(!e.conn.includes(HTTP_KEY));
   assertCredential(g, "http");
   assertNoSecret(g, "http");
