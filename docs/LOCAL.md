@@ -83,6 +83,7 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `MCP_SCRATCH_DIR` | `/tmp` (Linux, macOS), `%TEMP%` (Windows) | Git sessions and other scratch files. |
 | `UPLOAD_DIR` | `<scratch>/custom-mcp-uploads` | Where `upload_chunk` pieces wait. |
 | `MCP_DATA_DIR` | `%LOCALAPPDATA%\github-mcp` (Windows), `~/Library/Application Support/github-mcp` (macOS), `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` (Linux) | Files that should survive a restart (the file audit log). |
+| `LOCAL_LOG_TAIL` | off | `on` (with `LOG_KEEP_REPO`) = keep a short diagnostic tail of this server (fixed records, no console text) in your private log repository; see "Console tail" below. |
 | `QUEUE`, `BRANCH_LOCK`, `OUTPUT_MAX_CHARS`, ... | as on the runner | The runner's other settings work the same ([OWNER-SETUP.md](OWNER-SETUP.md)). |
 
 The audit log records who / what / where (tool, repository, branch, path, result, duration), never file contents; an error no known kind fits also keeps a short cleaned message (see PERMISSIONS.md, "Audit log").
@@ -95,6 +96,36 @@ apart, never the key and not a guaranteed unique identifier.
 starts and kept until it stops (48 random bits, generated independently per process); it tells one start from the next and says nothing
 about your computer, you or your token. (On GitHub Actions it is the run id with `"kind": "actions"`.) `mode`
 (`"local"`), `run_id` (`null` here) and the audit lines' `conn` are unchanged; audit lines do not carry `boot`.
+
+### Console tail (off by default)
+
+Off unless you set **both** `LOCAL_LOG_TAIL=on` and `LOG_KEEP_REPO=owner/repo` (a private repository your token can
+write). Then a short diagnostic tail of this server (at most `LIVE_LOG_MAX_KB`, default 256 KB, kept in memory) is
+written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` in that repository's default branch: every
+`LIVE_LOG_EVERY_MIN` minutes (default 30) and when the server stops. One file per start (`run-local-<12 hex>.txt`,
+the `boot` id above), replaced each time. It uses your main token. `server_info` shows `local_log_tail` while it is on.
+
+**What is in it.** Not the console. Only diagnostic records the server itself makes, one per line:
+`<UTC time> <level> <event> key=value ...`, for example `2026-12-18T08:00:00.000Z info message method=tools/call
+outcome=ok ms=25`. The event is one of a fixed list (`ready`, `tail_on`, `message`, `http_request`, `tail_upload`,
+`account_unreadable`, `stopping`, `unrecorded`); every value is a number or a word from a fixed list (anything else
+is written as `other`); a failure is a code such as `http_403`, never its message. So no path, address, name, tool
+argument, file content, error text or token can be in the file. What the server prints to the console is only
+counted (`unrecorded count=N`).
+
+**Where it goes.** The repository must be **private**: the server asks GitHub before every write and, if the answer is
+not "private", writes nothing, says so once and stops the tail. The file belongs to one start of the server: it is
+created, never taken over (if the name exists, one new name with a random suffix is used), and if someone else
+changes or deletes it the server stops the tail instead of overwriting. If another writer moves the branch while the
+tail is being written, the server reads the branch again and writes on top of it (a few tries, never forced).
+
+**Stopping.** At a clean stop (end of input, Ctrl-C, SIGTERM) the server takes no new work, lets the calls that are
+already running end, stops the timed writes, waits for a write that is still running and then writes what is newer -
+all within the shutdown time limit. A server that is killed keeps only what the last timed write saved; on Windows
+a SIGTERM from another program is a kill. This tail lives in memory: it is a preview, not a durable log.
+
+Unset, `off`, `0`, `false` and `no` all mean off and print nothing; `on` without a usable `LOG_KEEP_REPO`, or any
+other value, prints one line saying why the tail is off.
 
 ## Running programs: `run_command` (off by default)
 
