@@ -44,13 +44,14 @@ function answer({ p, method, identity, body }, tokens, sha, denial=0) {
 function record(url,init,tokens){
   const value=new Headers(init.headers).get('authorization');
   const identity=Object.keys(tokens).find(k=>'Bearer '+tokens[k]===value)||'unknown';
-  return {p:new URL(url).pathname,method:init.method||'GET',identity,body:init.body?JSON.parse(init.body):null};
+  const u=new URL(url);
+  return {p:u.pathname,query:u.search,method:init.method||'GET',identity,body:init.body?JSON.parse(init.body):null};
 }
 async function listen(t, responder) {
   const s=http.createServer(async(req,res)=>{
     try {const b=[]; for await(const part of req)b.push(part);
-      const [status,data]=await responder(record('http://127.0.0.1'+req.url,{method:req.method,headers:req.headers,body:Buffer.concat(b).toString()},tokens));
-      res.writeHead(status,{'content-type':'application/json'}); res.end(JSON.stringify(data));
+      const [status,data,headers]=await responder(record('http://127.0.0.1'+req.url,{method:req.method,headers:req.headers,body:Buffer.concat(b).toString()},tokens));
+      res.writeHead(status,{'content-type':'application/json',...headers}); res.end(JSON.stringify(data));
     } catch {res.writeHead(500);res.end('{}');}
   });
   await new Promise((ok,no)=>s.once('error',no).listen(0,'127.0.0.1',ok));
@@ -131,14 +132,14 @@ for(const wire of [false,true]) {
     }
   });
   test(`${label}: privacy, one 401 retry, rotation, 403 pause and no pool fallback`,async t=>{
-    const root='/repos/fixture/private', seen=[], env={LOG_KEEP_TOKEN:tokens.tail}; let answerNow;
+    const root='/repos/fixture/private', seen=[], env={MCP_TAIL_UPLOAD_AUTH:'token',LOG_KEEP_TOKEN:tokens.tail}; let answerNow;
     const respond=r=>{seen.push([r.method,r.identity]);return answerNow(r);};
     const origin=wire?await listen(t,respond):null;
     const transport=async(u,i)=>{if(wire)return fetch(origin+new URL(u).pathname,{...i,redirect:'manual'});const [s,d]=respond(record(u,i,tokens));return new Response(JSON.stringify(d),{status:s});};
     const make=()=>makeSinkAuth({sink:'tail',repo:'fixture/private',enabled:true,env,legacyGh:()=>assert.fail('used pool'),fetchImpl:transport});
     for(const sink of ['audit','tail']) for(const flag of [false,undefined]) {
       seen.length=0; answerNow=()=>[200,{private:flag}];
-      const c=makeSinkAuth({sink,repo:'fixture/private',enabled:true,env:{AUDIT_LOG_TOKEN:tokens.audit,LOG_KEEP_TOKEN:tokens.tail},legacyGh:()=>assert.fail('used pool'),fetchImpl:transport});
+      const c=makeSinkAuth({sink,repo:'fixture/private',enabled:true,env:{MCP_AUDIT_UPLOAD_AUTH:'token',MCP_TAIL_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:tokens.audit,LOG_KEEP_TOKEN:tokens.tail},legacyGh:()=>assert.fail('used pool'),fetchImpl:transport});
       await assert.rejects(c.gh('POST',root+'/git/blobs',{})); assert.deepEqual(seen,[['GET',sink]]);
       assert.deepEqual(c.status(),{auth:'token',state:'paused',code:flag===false?'not_private':'private_unknown'});
     }
@@ -146,16 +147,68 @@ for(const wire of [false,true]) {
     seen.length=0;answerNow=r=>{if(r.method==='GET')return [200,{private:true}];if(r.identity==='tail'){env.LOG_KEEP_TOKEN=tokens.rotated;return [401,{}];}return [201,{}];};
     const c=make();await c.gh('POST',root+'/git/blobs',{});assert.deepEqual(seen,[['GET','tail'],['POST','tail'],['GET','rotated'],['POST','rotated']]);assert.equal(c.status().state,'ready');
   });
+  test(`${label}: AUDIT_LOG_TOKEN alone matches main through transient reads, denied writes and recovery`,async t=>{
+    const saved=process.env.GH_READ_RETRIES;
+    delete process.env.GH_READ_RETRIES; // exercise main's default, not the test host's override
+    t.after(()=>{if(saved!==undefined)process.env.GH_READ_RETRIES=saved;});
+    async function exercise(wrapped) {
+      _resetRecentHeads();
+      const repo='audit-owner/records',root='/repos/'+repo,trace=[],at='2026-12-18T12:00:00Z';
+      const once=new Map([[root,502],[root+'/git/ref/heads/audit-branch',503],[root+'/git/commits/'+'a'.repeat(40),504]]);
+      const denials=[403,401];
+      const respond=r=>{
+        let out;
+        if(r.method==='GET' && once.has(r.p)){
+          out=[once.get(r.p),{message:'transient'},{'retry-after':'0'}];once.delete(r.p);
+        }else if(r.p===root)out=[200,{private:false,default_branch:'audit-branch'}];
+        else if(r.method==='PATCH' && denials.length)out=[denials.shift(),{message:'fixture denied '+repo}];
+        else out=answer(r,tokens,sha);
+        trace.push({...r,status:out[0]}); return out;
+      };
+      const origin=wire?await listen(t,respond):null;
+      const transport=async(url,init)=>{
+        const u=new URL(url);
+        if(wire)return fetch(origin+u.pathname+u.search,{...init,redirect:'manual'});
+        const [status,data,headers]=respond(record(url,init,tokens));
+        return new Response(JSON.stringify(data),{status,headers});
+      };
+      const env={AUDIT_LOG_TOKEN:tokens.audit};
+      const main=makeGh(env.AUDIT_LOG_TOKEN,transport); // actual pre-row-5 construction
+      const c=wrapped?makeSinkAuth({sink:'audit',repo,enabled:true,env,legacyGh:()=>assert.fail('used the tool pool'),fetchImpl:transport}):
+        {gh:main,commit:commitChanges,runUpload:fn=>fn()};
+      const audit=makeAuditLog({repoSpec:repo,branch:'',usage:{on:false},now:()=>new Date(at),
+        appendText:makeAuditAppend(c.gh,c.commit), getDefaultBranch:async()=>(await c.gh('GET',root)).data.default_branch});
+      audit.add([{at,tool:'fixture',decision:'allow'}]);
+      const outcomes=[];
+      for(let i=0;i<3;i++){
+        const {written}=await c.runUpload(()=>audit.flush());
+        outcomes.push([written,audit.size(),audit.stats().last_error]);
+      }
+      if(wrapped)assert.deepEqual(c.status(),{auth:'token',state:'ready'});
+      return {trace,outcomes};
+    }
+    const main=await exercise(false), actual=await exercise(true);
+    assert.deepEqual(actual,main); // ordered method, path, query, identity, body, status and last_error
+    assert.deepEqual(actual.outcomes.slice(0,2),[[0,1,'GitHub API 403: fixture denied <audit repo>'],[0,1,'GitHub API 401: fixture denied <audit repo>']]);
+    assert.deepEqual(actual.outcomes[2].slice(0,2),[1,0]);
+    assert.ok(actual.trace.every(r=>r.identity==='audit'));
+    assert.deepEqual(actual.trace.filter(r=>r.p==='/repos/audit-owner/records').map(r=>r.status),[502,200]);
+    for(const status of [502,503,504]){
+      const i=actual.trace.findIndex(r=>r.status===status);
+      assert.ok(i>=0);assert.deepEqual(actual.trace[i+1],{...actual.trace[i],status:200});
+    }
+    assert.deepEqual(actual.trace.filter(r=>r.method==='PATCH').map(r=>r.status),[403,401,200]);
+  });
 }
-test('explicit main is pinned; absent token, reserved App and ambiguous configs never issue requests',async()=>{
+test('explicit main is pinned; missing selected token, reserved App and invalid selector never issue requests',async()=>{
   const seen=[],logs=[];const make=env=>makeSinkAuth({sink:'audit',repo:'o/r',enabled:true,env,log:m=>logs.push(m),legacyGh:()=>assert.fail('used pool'),fetchImpl:async(u,i)=>{seen.push(record(u,i,tokens));return new Response('{"private":true}');}});
-  for(const env of [{MCP_AUDIT_UPLOAD_AUTH:'app'},{MCP_AUDIT_UPLOAD_AUTH:'token'},{AUDIT_LOG_TOKEN:tokens.audit,MCP_AUDIT_UPLOAD_APP_ID:'1'},{MCP_AUDIT_UPLOAD_AUTH:'bogus'}]){const c=make(env);assert.equal(c.status().state,'paused');await assert.rejects(c.gh('GET','/repos/o/r'));}
+  for(const env of [{MCP_AUDIT_UPLOAD_AUTH:'app'},{MCP_AUDIT_UPLOAD_AUTH:'token'},{MCP_AUDIT_UPLOAD_AUTH:'bogus'}]){const c=make(env);assert.equal(c.status().state,'paused');await assert.rejects(c.gh('GET','/repos/o/r'));}
   assert.equal(seen.length,0);assert.ok(logs.some(m=>m.includes('not yet supported')));
   const c=make({MCP_AUDIT_UPLOAD_AUTH:'main',MCP_GH_PAT:tokens.tools,AUDIT_LOG_TOKEN:tokens.audit});await c.gh('GET','/repos/o/r');assert.deepEqual(seen.map(r=>r.identity),['tools']);
 });
 test('isolated oversized uploads cannot invoke the process-wide tool git pusher',async()=>{
   let pushes=0; const prev=bigBlobPusher();setBigBlobPusher(guardToolBlobPusher(()=>{pushes++;throw Error('unexpected git');}));
-  try {const c=makeSinkAuth({sink:'audit',repo:'audit-owner/records',enabled:true,env:{AUDIT_LOG_TOKEN:tokens.audit},fetchImpl:async(u,i)=>{const [s,d]=answer(record(u,i,tokens),tokens,sha);return new Response(JSON.stringify(d),{status:s});}});
+  try {const c=makeSinkAuth({sink:'audit',repo:'audit-owner/records',enabled:true,env:{MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:tokens.audit},fetchImpl:async(u,i)=>{const [s,d]=answer(record(u,i,tokens),tokens,sha);return new Response(JSON.stringify(d),{status:s});}});
     await assert.rejects(c.commit(c.gh,{owner:'audit-owner',repo:'records',branch:'audit-branch',message:'fixture',build:async()=>[{path:'large',bytes:Buffer.alloc(30*1048576)}]}),{code:'sink_requires_rest_blob'});assert.equal(pushes,0);
   }finally{setBigBlobPusher(prev);}
 });
@@ -238,4 +291,17 @@ test('default ownSecrets includes the tail token and its git basic-auth form',()
   const secrets=ownSecrets({LOG_KEEP_TOKEN:tokens.tail});
   assert.ok(secrets.includes(tokens.tail));
   assert.ok(secrets.includes(Buffer.from(`x-access-token:${tokens.tail}`).toString('base64')));
+});
+
+test('legacy tail ignores LOG_KEEP_TOKEN, announces the selector once and never sends the token',async()=>{
+  const lines=[],seen=[];
+  const pool=makeGh(tokens.tools,async(url,init)=>{seen.push(record(url,init,tokens));return new Response('{"private":true}');});
+  const client=makeSinkAuth({sink:'tail',repo:'o/r',enabled:true,env:{LOG_KEEP_TOKEN:tokens.tail,MCP_TAIL_UPLOAD_APP_ID:'1'},
+    log:m=>lines.push(m),legacyGh:pool,fetchImpl:()=>assert.fail('used strict transport')});
+  assert.equal(client.gh,pool);assert.equal(client.commit,commitChanges);
+  for(let i=0;i<2;i++)await client.gh('GET','/repos/o/r');
+  assert.deepEqual(seen.map(r=>r.identity),['tools','tools']);
+  assert.deepEqual(client.status(),{auth:'main',state:'ready'});
+  assert.equal(lines.length,1);assert.match(lines[0],/LOG_KEEP_TOKEN ignored.*MCP_TAIL_UPLOAD_AUTH=token/);
+  assert.ok(!lines[0].includes(tokens.tail)); assert.ok(client.secrets().includes(tokens.tail));
 });

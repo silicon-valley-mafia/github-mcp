@@ -17,10 +17,11 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const tokenKey = audit ? 'AUDIT_LOG_TOKEN' : 'LOG_KEEP_TOKEN';
   const readToken = () => String(env[tokenKey] || '').trim();
   const requested = String(env[prefix + 'AUTH'] || '').trim().toLowerCase();
-  const appSet = ['APP_ID','INSTALLATION_ID','PRIVATE_KEY_FILE','APP_INSTALLATION_ID','APP_PRIVATE_KEY_FILE'].some(k => !!env[prefix + k]);
-  const inferred = appSet ? (readToken() ? 'invalid' : 'app') : readToken() ? 'token' : 'main';
-  const mode = requested || inferred, auth = ['main','token','app'].includes(mode) ? mode : 'invalid';
-  const legacy = !requested && auth === 'main';
+  const legacy = !requested;
+  const initialToken = env[tokenKey];
+  // auth describes the identity; only a selector opts into the strict upload policy.
+  const mode = requested || (audit && initialToken ? 'token' : 'main');
+  const auth = ['main','token','app'].includes(mode) ? mode : 'invalid';
   const branch = !audit && String(env.LOG_KEEP_BRANCH || '').trim();
   const spec = String(repo || '').trim();
   const root = `/repos/${spec}`;
@@ -36,16 +37,20 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const ready = () => { if (!enabled || code) throw failure(code || 'sink_off'); };
   const status = () => ({ auth, state: !enabled ? 'off' : code ? 'paused' : 'ready', ...(code ? { code } : {}) });
   if (legacy) {
-    // Nothing selected: preserve the pool, the publisher's own checks, and its original errors.
+    // Main captured AUDIT_LOG_TOKEN at startup with the ordinary makeGh defaults.
+    // A selector-less audit keeps that client (including its read retries and errors).
+    const client = audit && initialToken ? makeGh(initialToken, fetchImpl) : legacyGh;
+    const capturedSecret = readToken();
+    if (!audit && capturedSecret) log('LOG_KEEP_TOKEN ignored: set MCP_TAIL_UPLOAD_AUTH=token to use it for tail uploads.');
     // A branch override changes only the answer to the tail's existing metadata lookup.
     if (enabled && invalidBranch) pause('invalid_branch');
     return {
       gh: branch ? async (method, url, ...args) => {
         ready();
-        const r = await legacyGh(method, url, ...args);
+        const r = await client(method, url, ...args);
         return method === 'GET' && url === root ? overrideBranch(r) : r;
-      } : legacyGh,
-      commit: commitChanges, runUpload: fn => fn(), status, secrets: () => [readToken()].filter(Boolean),
+      } : client,
+      commit: commitChanges, runUpload: fn => fn(), status, secrets: () => [capturedSecret, readToken()].filter(Boolean),
     };
   }
   const owner = Symbol(sink);

@@ -124,8 +124,9 @@ already running end, stops the timed writes, waits for a write that is still run
 all within the shutdown time limit. A server that is killed keeps only what the last timed write saved; on Windows
 a SIGTERM from another program is a kill. This tail lives in memory: it is a preview, not a durable log.
 
-Unset, `off`, `0`, `false` and `no` all mean off and print nothing; `on` without a usable `LOG_KEEP_REPO`, or any
-other value, prints one line saying why the tail is off.
+Unset, `off`, `0`, `false` and `no` all mean off and do not announce the tail. A separately configured but unused
+`LOG_KEEP_TOKEN` gets the startup notice below. `on` without a usable `LOG_KEEP_REPO`, or any other value, prints
+one line saying why the tail is off.
 
 ### Upload identities (PC only)
 
@@ -134,11 +135,16 @@ other value, prints one line saying why the tail is off.
 | Audit repository | `MCP_AUDIT_UPLOAD_AUTH` | `AUDIT_LOG_TOKEN` | `AUDIT_LOG_BRANCH` or repository default |
 | Console tail | `MCP_TAIL_UPLOAD_AUTH` | `LOG_KEEP_TOKEN` | `LOG_KEEP_BRANCH` or repository default |
 
-`token` uses only that sink's credential. `main` explicitly uses the primary token, not a reserve or extra token. With the selector unset, a dedicated token alone selects `token`; with neither dedicated token nor App configuration the existing tool-client routing is preserved. `app` is not yet supported; missing, ambiguous or invalid credentials never fall back to another identity. Setting an identity does not enable an upload or change file-only audit.
+**Strict mode is opt-in per sink.** Set its selector to `token` to use only that sink's credential, or `main` to pin the primary token (not a reserve or extra token). Selecting `app` is not yet supported. An invalid selector or missing selected token pauses the sink without fallback. Setting an identity does not enable an upload or change file-only audit.
 
-With a dedicated token or explicit `main`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one re-read and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
+With explicit `token` or `main`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one re-read and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
 
-**Legacy mode:** with no selector or dedicated configuration, audit keeps its original requests and GitHub error text. It does **not** check repository visibility: configure a private `AUDIT_LOG_REPO` for confidential audit data. The console tail keeps its existing private-repository check, even in legacy mode; `LOG_KEEP_BRANCH` changes only its target branch. These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the auth mode, `off`, `ready` or `paused`, and a reason code when paused; they never report token values.
+**No selector means legacy behavior, even when a token is set:**
+
+- **Audit:** `AUDIT_LOG_TOKEN` still selects the original audit client; without it, audit uses the tool client as before. Reads retain `GH_READ_RETRIES` (default 2 retries) on 502, 503 and 504; the client does not retry writes on these responses. `audit_log.last_error` retains GitHub's error text, and a 403 does not pause subsequent flushes. Legacy audit does **not** enforce repository privacy: configure a private `AUDIT_LOG_REPO` for confidential audit data.
+- **Tail:** uploads still use the existing tool client and require a private repository. A nonempty `LOG_KEEP_TOKEN` without a selector is ignored for authentication, with one startup notice to set `MCP_TAIL_UPLOAD_AUTH=token`. `LOG_KEEP_BRANCH` changes only the target branch.
+
+These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the identity (`auth`), state (`off`, `ready` or `paused`), and a reason code when paused; they never report token values. `auth: token` for a selector-less audit describes its existing credential, not strict mode.
 
 ## Running programs: `run_command` (off by default)
 
