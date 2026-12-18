@@ -49,9 +49,10 @@ function prepareFile(dir, name) {
   catch (e) { if (e.code !== "EEXIST") throw e; }
   checkPath(file);
   syncDir(root);
-  if (first) for (let p = root; ; p = path.dirname(p)) {
-    syncDir(path.dirname(p));
-    if (p === first) break;
+  if (posix && first) for (let p = root; ; p = path.dirname(p)) {
+    const parent = path.dirname(p);
+    syncDir(parent);
+    if (p === first || p === parent) break;
   }
   return file;
 }
