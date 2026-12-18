@@ -2089,7 +2089,9 @@ function wiringProblems(inputs, entry = "src/worker-entry.js") {
   const importers = (n) => files.filter((p) => edges(p).some((e) => base(e.path) === n));
   for (const n of ["timed-shadow-entry.js", "timed-shadow-do.js", "timed-access.js", "timed-classic.js"]) if (find(n).length !== 1) bad.push(n + " present " + find(n).length + "x");
   for (const [from, to] of CHAIN) {
-    const imp = importers(to);
+    // 3e-2 (owner decision): timed-admin.js (shadow-only admin preview) is the ONE extra importer of the classic
+    // translation; of nothing else in the chain
+    const imp = importers(to).filter((p) => !(to === "timed-classic.js" && base(p) === "timed-admin.js"));
     const want = from === "worker-entry.js" ? entry : find(from)[0];
     if (imp.length !== 1 || imp[0] !== want) bad.push(to + " imported by " + JSON.stringify(imp));
     const src = want && inputs[want] ? edges(want).filter((e) => base(e.path) === to) : [];
@@ -2121,7 +2123,11 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   // the Worker module itself (what the Node tests and admin-browser bundle) contains no timed module at all
   const idxNames = Object.keys(await bundleInputs("src/index.js")).map(base);
   // (3d: except timed-mirror.js, the sanctioned post-commit mirror that imports nothing)
-  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js");
+  // (3e: and timed-admin.js, the shadow-only admin diagnostics: it imports no model / translation / object module -
+  //  asserted on its source below - and reaches the object only through timed-mirror.js)
+  // (3e-2: timed-admin.js imports the classic TRANSLATION, so timed-classic.js is in this bundle too; the model
+  //  timed-access.js and the object timed-shadow-do.js / timed-shadow-entry.js still are not)
+  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js" && n !== "timed-classic.js");
   assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
   // only timed-mirror.js (the one 3d call site, imports nothing) names the binding; only the chain files name the model /
   // classic translation / object modules
@@ -2133,6 +2139,10 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
     if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
   }
+  // 3e: timed-admin.js is in the Worker bundle, so its imports are pinned: timed-mirror.js and classic's own modules only
+  const adminImports = [...codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")).matchAll(/^\s*import\b[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]).sort();
+  assert.deepEqual(adminImports, ["./profiles.js", "./runner-settings.js", "./timed-classic.js", "./timed-mirror.js"]);
+  assert.doesNotMatch(codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")), /\bimport\(/, "no dynamic import");
   // negative controls: the same check SEES an extra route to the model or to the classic translation
   const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));
   try {
@@ -2159,6 +2169,12 @@ test("3b-2 wiringProblems (pure): accepts only the one allowed chain", () => {
   };
   assert.deepEqual(wiringProblems(ok), []);
   const clone = () => JSON.parse(JSON.stringify(ok));
+  { // 3e-2: timed-admin.js importing the classic translation is accepted; importing the model or the object is not
+    const withAdmin = (extra) => { const x = clone(); x["src/index.js"].imports.push(st("src/admin.js")); x["src/admin.js"] = { imports: [st("src/timed-admin.js")] }; x["src/timed-admin.js"] = { imports: [st("src/profiles.js"), st("src/timed-classic.js"), ...extra] }; return x; };
+    assert.deepEqual(wiringProblems(withAdmin([])), []);
+    assert.ok(wiringProblems(withAdmin([st("src/timed-access.js")])).some((p) => /timed-access\.js imported by/.test(p)));
+    assert.ok(wiringProblems(withAdmin([st("src/timed-shadow-do.js")])).some((p) => /timed-shadow-do\.js imported by/.test(p)));
+  }
   const m = {
     profilesImportsDo: (x) => x["src/profiles.js"].imports.push(st("src/timed-shadow-do.js")),
     dynamicModel: (x) => x["src/profiles.js"].imports.push({ path: "src/timed-access.js", kind: "dynamic-import" }),
