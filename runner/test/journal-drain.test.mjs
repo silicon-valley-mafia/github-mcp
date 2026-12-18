@@ -13,7 +13,8 @@ import {openJournalDrain} from '../journal-drain.mjs';
 const supported=journalAvailable().ok;
 const check=(name,fn)=>test('journal drain: '+name,{skip:!supported&&'requires unflagged node:sqlite',timeout:60000},fn);
 const github={kind:'github',repo_id:42,full_name:'owner/private',branch:'ops/logs'};
-const pinned={MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:'fixture-only-token-7731',MCP_TAIL_UPLOAD_AUTH:'token',LOG_KEEP_TOKEN:'fixture-only-token-7731'};
+// MCP_UPLOAD_BATCH_MIN_AGE_S=0 is the eager sealing of row 10; the sealing-policy tests set their own value.
+const pinned={MCP_UPLOAD_BATCH_MIN_AGE_S:'0',MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:'fixture-only-token-7731',MCP_TAIL_UPLOAD_AUTH:'token',LOG_KEEP_TOKEN:'fixture-only-token-7731'};
 const start=Date.parse('2026-12-18T10:00:00.000Z'),day='github-mcp-audit/2026-12/2026-12-18.jsonl';
 const offline={state:'retry',code:'github_request_failed'};
 const event=n=>({conn:'pc',tool:'t'+n,decision:'allow'});
@@ -211,7 +212,7 @@ check('7 acknowledgement is ordered and prune never removes an un-acked batch',a
 
 check('8 a selector-less (tool-pool) client is refused with unpinned_client before any request',async t=>{
   const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),requests=[];
-  const d=f.drain(j,r,{env:{AUDIT_LOG_TOKEN:'fixture-only-token-7731'},fetchImpl:async url=>{requests.push(url);throw Error('none');}});
+  const d=f.drain(j,r,{env:{MCP_UPLOAD_BATCH_MIN_AGE_S:'0',AUDIT_LOG_TOKEN:'fixture-only-token-7731'},fetchImpl:async url=>{requests.push(url);throw Error('none');}});
   j.append(s,'event',1);
   for(let i=0;i<5;i++){await d.tick();f.clock+=3600000;}
   assert.deepEqual([one(d).halted,one(d).last_error,one(d).sealed],[true,'unpinned_client',1]);
@@ -298,7 +299,7 @@ check('10 a stop that runs out of time leaves the batch sealed; the restart publ
 check('status reports every bound stream, and start() drains on its own timer',async t=>{
   const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
   const d=f.drain(j,r,{pollMs:10});
-  assert.deepEqual(d.status(),{running:false,lock_retries:0,streams:[{stream:s,sink:'audit',active:true,destination:github,
+  assert.deepEqual(d.status(),{running:false,code:null,lock_retries:0,streams:[{stream:s,sink:'audit',active:true,destination:github,
     pending:0,sealed:0,uploaded:0,frontier:{seq:0,sha256:null},last_published:null,last_error:null,halted:false,next_retry_at:null}]});
   j.append(s,'event',1);d.start();d.start();assert.equal(d.status().running,true);
   for(let i=0;i<200&&!r.bodies.length;i++)await new Promise(done=>setTimeout(done,10));
@@ -374,4 +375,204 @@ check('11 switch on: local.mjs replays a journal left by an earlier run, once, w
   const again=await runLocal(on);                               // nothing left: a second start changes nothing
   assert.equal(again.code,0);assert.equal(again.out,base.out);assert.deepEqual(lines(root),['t1','t2']);
   assert.deepEqual(receipts(root,s),['1-2.json']);
+});
+
+// ---- hardening B ----
+const counts=(j,s)=>{const i=j.status(s);return [i.unsealed,i.sealed,i.uploaded,i.acked];};
+check('D1 acknowledged rows are pruned on the next idle poll (kill between ack and prune on the last batch)',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),points=[];
+  j.append(s,'event',1);const b=j.seal(s);j.markUploaded(b.id,{ok:1});j.ack(b.id);   // as left by a kill after ack
+  assert.deepEqual([counts(j,s),j.status(s).frontier.seq],[[0,0,0,1],1]);
+  const d=f.drain(j,r,{point:n=>points.push(n)});
+  assert.equal(await d.tick(),false);                         // one idle poll
+  assert.deepEqual([counts(j,s),j.status(s).frontier.seq],[[0,0,0,0],1]);assert.deepEqual(r.calls,[]);
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file,{readOnly:true}));
+  assert.deepEqual([db.prepare('SELECT count(*) n FROM batches').get().n,db.prepare('SELECT count(*) n FROM records').get().n],[0,0]);
+  assert.equal(await d.tick(),false);assert.deepEqual(points,['pruned']);   // nothing left: no second prune
+});
+check('D1 a halted stream still gives its acknowledged rows back',async t=>{
+  const f=fixture(t),r=remote(),j=f.open({MCP_UPLOAD_BATCH_EVENTS:'1'}),s=j.bind('audit',github),d=f.drain(j,r);
+  j.append(s,'event',1);j.append(s,'event',2);
+  r.mode={state:'halted',code:'receipt_divergent'};
+  await d.tick();assert.deepEqual([one(d).halted,counts(j,s)],[true,[1,1,0,0]]);
+  j.markUploaded(`${s}/1-1`,{ok:1});j.ack(`${s}/1-1`);         // (an operator finished the batch by hand)
+  await d.tick();
+  assert.deepEqual([one(d).halted,counts(j,s),j.status(s).frontier.seq],[true,[1,0,0,0],1]);
+});
+
+check('D2 resume() rebuilds the client: a 401 pause and a 403 pause both recover with a rotated token',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),seen=[],logs=[];
+  const env={...pinned,AUDIT_LOG_TOKEN:'old-token-000001'};
+  const answers={old:401,mid:403,new:200};
+  const fetchImpl=async(url,init)=>{
+    const who=/(old|mid|new)-token-/.exec(new Headers(init.headers).get('authorization'))[1];seen.push(who);
+    return new Response(JSON.stringify(answers[who]===200?{id:42,private:true,full_name:'owner/private'}:{message:'no'}),
+      {status:answers[who],headers:{'content-type':'application/json'}});
+  };
+  // The drain's own sink-auth client is real; the publisher asks for the repository, then applies.
+  const viaClient=async(gh,b)=>{
+    try{await gh('GET','/repositories/42');}catch(e){return {state:'halted',code:e.code};}
+    return r.apply(b);
+  };
+  const d=f.drain(j,null,{env,fetchImpl,publishers:{github:viaClient},log:m=>logs.push(m)});
+  j.append(s,'event',1);
+  await d.tick();assert.deepEqual([one(d).halted,one(d).last_error],[true,'http_401']);
+  const first=seen.length;assert.ok(first>=1);assert.deepEqual(new Set(seen),new Set(['old']));
+  env.AUDIT_LOG_TOKEN='mid-token-000002';
+  for(let i=0;i<3;i++)await d.tick();assert.equal(seen.length,first);       // rotated but not resumed: no request
+  d.resume(s);await d.tick();
+  assert.deepEqual(seen.slice(first),['mid']);assert.deepEqual([one(d).halted,one(d).last_error],[true,'http_403']);
+  d.resume(s);await d.tick();
+  assert.deepEqual(seen.slice(first),['mid','mid']);                         // resumed, same token: one more try, no loop
+  assert.deepEqual([one(d).halted,one(d).last_error],[true,'http_403']);
+  env.AUDIT_LOG_TOKEN='new-token-000003';d.resume(s);await settle(d);
+  assert.deepEqual(seen.slice(first+2),['new']);assert.deepEqual(r.bodies,[1]);
+  assert.deepEqual([one(d).halted,one(d).last_error,one(d).frontier.seq],[false,null,1]);
+  assert.ok(!JSON.stringify([logs,d.status()]).includes('-token-'));
+});
+
+check('D7 JOURNAL_IO during mark, ack and prune backs off with journal_io and repeats; it never halts',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const fail={markUploaded:1,ack:1,prune:1},calls=[],flaky={...j};
+  for(const name of Object.keys(fail))flaky[name]=(...a)=>{
+    calls.push(name);
+    if(fail[name]-->0)throw Object.assign(Error('journal operation failed'),{code:'JOURNAL_IO'});
+    return j[name](...a);
+  };
+  const d=f.drain(flaky,r);
+  j.append(s,'event',1);
+  for(const [failed,state] of [['markUploaded',[0,1,0,0]],['ack',[0,0,1,0]],['prune',[0,0,0,1]]]){
+    assert.equal(await d.tick(),false);assert.equal(calls.at(-1),failed);
+    assert.deepEqual([one(d).last_error,one(d).halted],['journal_io',false]);assert.ok(one(d).next_retry_at);
+    assert.deepEqual(counts(j,s),state);
+    const n=calls.length,sent=r.calls.length;await d.tick();
+    assert.deepEqual([calls.length,r.calls.length],[n,sent]);              // waits for the retry time
+    f.clock+=600000;
+  }
+  await d.tick();
+  assert.deepEqual(r.bodies,[1]);assert.equal(r.calls.length,2);            // the second call was answered already_published
+  assert.deepEqual([one(d).last_error,one(d).halted,one(d).next_retry_at,counts(j,s),j.status(s).frontier.seq],
+    [null,false,null,[0,0,0,0],1]);
+});
+check('D7 other journal errors (corrupt) still halt the stream',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const d=f.drain({...j,markUploaded(){throw Object.assign(Error('x'),{code:'JOURNAL_CORRUPT'});}},r);
+  j.append(s,'event',1);await d.tick();
+  assert.deepEqual([one(d).halted,one(d).last_error,counts(j,s)],[true,'journal_corrupt',[0,1,0,0]]);
+});
+
+const claimFiles=dir=>fs.readdirSync(dir).filter(n=>n.startsWith('.drain-claim-'));
+check('D4 a second drainer on the same journal reports drain_locked, does nothing and halts nothing',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),a=f.drain(j,r),b=f.drain(j,r);
+  j.append(s,'event',1);
+  assert.deepEqual(claimFiles(f.dir),[]);r.mode=offline;
+  assert.equal(await a.tick(),false);assert.equal(claimFiles(f.dir).length,1);assert.equal(a.status().code,null);
+  r.mode=null;
+  for(let i=0;i<5;i++){assert.equal(await b.tick(),false);f.clock+=600000;}
+  assert.equal(b.status().code,'drain_locked');assert.equal(r.calls.length,1);assert.equal(claimFiles(f.dir).length,1);
+  assert.deepEqual([one(b).halted,one(b).last_error,one(b).sealed],[false,null,1]);
+  assert.deepEqual(await a.stop(),{clean:true});              // (its clean-stop pass publishes the waiting batch)
+  assert.deepEqual(claimFiles(f.dir),[]);assert.deepEqual(r.bodies,[1]);
+  j.append(s,'event',2);await settle(b);                      // the first is gone: the second takes over
+  assert.equal(b.status().code,null);assert.deepEqual(r.bodies,[1,2]);assert.equal(claimFiles(f.dir).length,1);
+  await b.stop();assert.deepEqual(claimFiles(f.dir),[]);
+});
+check('D4 a claim of a dead process, or of this PID from an earlier start, is stale; an unreadable claim blocks',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const born=Math.floor(performance.timeOrigin),id='11111111-2222-3333-4444-555555555555';
+  let dead=4194000;for(;;dead--){try{process.kill(dead,0);}catch(e){if(e.code==='ESRCH')break;}}
+  const stale=[`.drain-claim-${dead}-${born}-${id}`,`.drain-claim-${process.pid}-${born-5000}-${id}`];
+  for(const n of stale)fs.writeFileSync(path.join(f.dir,n),'');
+  j.append(s,'event',1);
+  const d=f.drain(j,r);await settle(d);
+  assert.deepEqual(r.bodies,[1]);assert.equal(d.status().code,null);
+  for(const n of stale)assert.equal(fs.existsSync(path.join(f.dir,n)),false);
+  await d.stop();
+  const odd=path.join(f.dir,'.drain-claim-not-a-claim');fs.writeFileSync(odd,'');
+  const e=f.drain(j,r);j.append(s,'event',2);
+  assert.equal(await e.tick(),false);assert.equal(e.status().code,'drain_locked');assert.equal(fs.existsSync(odd),true);
+  assert.deepEqual(claimFiles(f.dir),['.drain-claim-not-a-claim']);
+  fs.unlinkSync(odd);await settle(e);assert.deepEqual(r.bodies,[1,2]);await e.stop();
+});
+
+const aged=(extra={})=>{const env={...pinned,...extra};if(!('MCP_UPLOAD_BATCH_MIN_AGE_S' in extra))delete env.MCP_UPLOAD_BATCH_MIN_AGE_S;return env;};
+const size=b=>b.bytes.toString().trimEnd().split('\n').length;
+check('D5 trickle of one record per 5 s for 2 minutes becomes 4 commits (default 30 s), not 24',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),d=f.drain(j,r,{env:aged()}),sizes=[];
+  r.mode=b=>{sizes.push(size(b));return r.apply(b);};
+  for(let i=0;i<24;i++){j.append(s,'event',i+1);await settle(d);f.clock+=5000;}
+  assert.equal(f.clock-start,120000);assert.deepEqual(sizes,[7,7,7]);
+  assert.deepEqual([one(d).pending,one(d).sealed],[3,0]);     // the last three are 15 s old at most
+  assert.deepEqual(await d.stop(),{clean:true});              // clean stop seals and sends what waits
+  assert.deepEqual(sizes,[7,7,7,3]);assert.deepEqual(r.bodies,range(24));
+  assert.deepEqual([one(d).pending,one(d).sealed,one(d).frontier.seq],[0,0,24]);
+});
+check('D5 MCP_UPLOAD_BATCH_MIN_AGE_S=0 is the old eager behaviour; other values move the wait; bad values are refused',async t=>{
+  for(const [age,expected] of [['0',24],['10',8],['60',1]]){
+    const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),d=f.drain(j,r,{env:aged({MCP_UPLOAD_BATCH_MIN_AGE_S:age})});
+    for(let i=0;i<24;i++){j.append(s,'event',i+1);await settle(d);f.clock+=5000;}
+    assert.equal(r.calls.length,expected,`age ${age}`);
+    await d.stop();assert.deepEqual(r.bodies,range(24));
+  }
+  const f=fixture(t),j=f.open();
+  for(const bad of ['','-1','1.5','x','86401',' 5'])
+    assert.throws(()=>f.drain(j,null,{env:aged({MCP_UPLOAD_BATCH_MIN_AGE_S:bad})}),{code:'JOURNAL_ARGUMENT'});
+});
+check('D5 a full batch (event or byte limit) is sealed at once; a clock that went backwards does not hold records',async t=>{
+  const f=fixture(t),r=remote(),j=f.open({MCP_UPLOAD_BATCH_EVENTS:'4',MCP_UPLOAD_BATCH_KIB:'1'}),s=j.bind('audit',github);
+  const d=f.drain(j,r,{env:aged()});
+  for(const n of [1,2,3]){j.append(s,'event',n);await settle(d);}
+  assert.deepEqual(r.calls,[]);assert.equal(j.status(s).full,false);
+  j.append(s,'event',4);assert.equal(j.status(s).full,true);await settle(d);
+  assert.deepEqual(r.bodies,[1,2,3,4]);                        // full by count, age 0
+  j.append(s,'event','x'.repeat(900));assert.equal(j.status(s).full,true);await settle(d);
+  assert.equal(r.calls.length,2);                              // full by bytes, age 0
+  j.append(s,'event',6);await settle(d);assert.equal(r.calls.length,2);
+  assert.deepEqual([j.status(s).oldest_ms,j.status(s).full],[f.clock,false]);
+  f.clock-=3600000;await settle(d);assert.equal(r.calls.length,3);
+});
+check('D5 while a young record waits the drain sends nothing and writes nothing to the journal',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),d=f.drain(j,r,{env:aged()});
+  j.append(s,'event',1);
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file,{readOnly:true}));
+  const version=()=>db.prepare('PRAGMA data_version').get().data_version,before=version();
+  for(let i=0;i<5;i++){f.clock+=5000;assert.equal(await d.tick(),false);}
+  assert.deepEqual(r.calls,[]);assert.equal(version(),before);assert.deepEqual([one(d).pending,one(d).sealed],[1,0]);
+  f.clock+=5000;await settle(d);assert.deepEqual(r.bodies,[1]);
+});
+
+check('D6 drain.bind resolves a file root once (bindFileRoot), stores realPath and hands it to the publisher',async t=>{
+  const f=fixture(t),j=f.open(),root=path.join(f.tmp,'made','by-bind');
+  let seenDestination;const real=(await import('../journal-file.mjs')).publishBatch;
+  const d=f.drain(j,null,{publishers:{file:b=>{seenDestination=b.destination;return real(b);}}});
+  const s=await d.bind('audit',{kind:'file',path:root});
+  assert.equal(fs.statSync(root).isDirectory(),true);
+  const [info]=j.streams('audit');
+  assert.deepEqual([info.destination,info.realPath],[{kind:'file',path:root},fs.realpathSync.native(root)]);
+  assert.equal(await d.bind('audit',{kind:'file',path:root}),s);                    // same root: same stream
+  j.append(s,'event',event(1));await settle(d);
+  assert.deepEqual(seenDestination,{kind:'file',path:root,realPath:fs.realpathSync.native(root)});
+  assert.deepEqual(lines(root),['t1']);
+  assert.equal(await d.bind('tail',github),j.streams('tail')[0].id);                // other kinds pass through
+  await assert.rejects(d.bind('audit',{kind:'file',path:'relative'}));
+  const notDir=path.join(f.tmp,'plain');fs.writeFileSync(notDir,'');
+  await assert.rejects(d.bind('audit',{kind:'file',path:notDir}));
+  assert.equal(j.streams('audit').length,1);
+});
+check('D6 a root path that later leads elsewhere halts with dest_mismatch; a new bind starts a new stream',async t=>{
+  const f=fixture(t),j=f.open(),d=f.drain(j,null),a=f.root('a'),b=f.root('b'),link=path.join(f.tmp,'link');
+  for(const p of [a,b])fs.mkdirSync(path.join(p,'logs'));
+  try{fs.symlinkSync(a,link,'junction');}catch(e){if(process.platform==='win32')return t.skip('cannot create a junction here');throw e;}
+  const root=path.join(link,'logs'),A=fs.realpathSync.native(path.join(a,'logs')),B=fs.realpathSync.native(path.join(b,'logs'));
+  const s=await d.bind('audit',{kind:'file',path:root});
+  assert.equal(j.streams('audit')[0].realPath,A);
+  j.append(s,'event',event(1));await settle(d);assert.deepEqual(lines(A),['t1']);
+  fs.rmSync(link,{force:true});fs.symlinkSync(b,link,'junction');                     // same path, another place
+  j.append(s,'event',event(2));await settle(d);
+  assert.deepEqual([one(d).halted,one(d).last_error,one(d).sealed],[true,'dest_mismatch',1]);
+  assert.deepEqual(fs.readdirSync(B),[]);assert.deepEqual(lines(A),['t1']);
+  const next=await d.bind('audit',{kind:'file',path:root});assert.notEqual(next,s);
+  assert.deepEqual(j.streams('audit').map(x=>[x.id,x.active,x.realPath]),[[s,false,A],[next,true,B]]);
+  j.append(next,'event',event(3));await settle(d);
+  assert.deepEqual(lines(B),['t3']);assert.deepEqual(j.pending(s),[`${s}/2-2`]);        // old data kept, never re-routed
 });
