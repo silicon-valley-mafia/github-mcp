@@ -111,7 +111,8 @@ export function openJournal({ dir, name = "spool.sqlite3", log = console.warn } 
   try {
     db = new DatabaseSync(prepareFile(dir, name));
     db.exec("PRAGMA busy_timeout=750; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON");
-    version(); // refuse an unrelated or newer DB before changing its journal mode
+    // Must precede WAL and the first table. Never rebuild a populated v1 journal on open.
+    if (!version()) db.exec("PRAGMA auto_vacuum=INCREMENTAL");
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
     if (process.platform === "darwin") db.exec("PRAGMA fullfsync=ON");
     const pragma = (k) => Object.values(stmt(`PRAGMA ${k}`).get())[0]; // busy_timeout's column is named "timeout"
@@ -168,7 +169,14 @@ export function openJournal({ dir, name = "spool.sqlite3", log = console.warn } 
     // Absolute epoch-ms cutoff, exclusive, applied to seal time. Cascades only to this batch's records.
     prune(olderThanMs) {
       argument(Number.isSafeInteger(olderThanMs), "expected epoch milliseconds");
-      return tx(() => stmt("DELETE FROM batches WHERE state='acked' AND sealed_ms<?").run(olderThanMs).changes);
+      return tx(() => {
+        const n = stmt("DELETE FROM batches WHERE state='acked' AND sealed_ms<?").run(olderThanMs).changes;
+        // exec steps the pragma to completion. The smaller image reaches the main file at checkpoint.
+        // Legacy NONE files reuse freed pages immediately; to reclaim disk there, close clients and
+        // run PRAGMA auto_vacuum=INCREMENTAL; VACUUM; once, with room for SQLite's temporary copy.
+        if (n) db.exec("PRAGMA incremental_vacuum");
+        return n;
+      });
     },
     stats: () => run(() => ({ ...settings, version: 1, ...stmt(`SELECT
       (SELECT count(*) FROM records) AS records, (SELECT count(*) FROM records WHERE batch_id IS NULL) AS unsealed,
