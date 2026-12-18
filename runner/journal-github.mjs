@@ -15,6 +15,43 @@ function contains(data,part){
   return false;
 }
 
+const incomplete=Symbol('incomplete'),unsafe=Symbol('unsafe');
+const permanent=new Set(['http_401','http_403','http_404','missing_token','invalid_auth','invalid_branch',
+  'app_key','app_config','app_installation','app_scope','app_grant','sink_off']);
+function refusal(e){
+  if(['invalid_destination','not_private','private_unknown','dest_mismatch'].includes(e?.code))return halt('dest_mismatch');
+  if(permanent.has(e?.code))return halt(e.code);
+  if([401,403,404].includes(e?.status))return halt(`http_${e.status}`);
+}
+
+// Cache only within this head. Missing directories are empty; incomplete ones never are.
+function walker(api,base){
+  const cache=new Map();
+  return async dir=>{
+    let sha=base;
+    for(const part of [...dir.split('/'),null]){
+      if(!cache.has(sha)){
+        const listing=await api('GET','/git/trees/'+sha);
+        if(listing?.truncated!==false || !Array.isArray(listing.tree))throw incomplete;
+        const map=new Map();
+        for(const e of listing.tree){
+          if(!e || typeof e.path!=='string' || !e.path || e.path.includes('/') || map.has(e.path))throw incomplete;
+          map.set(e.path,e);
+        }
+        cache.set(sha,map);
+      }
+      const entries=cache.get(sha);
+      if(part===null)return entries;
+      const child=entries.get(part);
+      if(!child)return new Map();
+      if(child.type!=='tree' || child.mode!=='040000')throw unsafe;
+      sha=oid(child.sha);
+    }
+  };
+}
+
+// After reconciliation commit_sha is the head proving publication, not necessarily
+// the commit that introduced the receipt.
 // gh is the destination's own client, never the default tool pool. Use the same
 // pinned head for the inventory and every contents read, including recovery.
 export async function publishBatch(gh,batch){
@@ -31,29 +68,21 @@ export async function publishBatch(gh,batch){
     for(let attempt=0;attempt<=5;attempt++){
       let repo;
       try{repo=(await gh('GET',`/repositories/${repo_id}`)).data;}
-      catch(e){if(e?.status===404)return halt('dest_mismatch');throw e;}
+      catch(e){if(e?.status===404 || e?.code==='http_404')return halt('dest_mismatch');throw e;}
       if(repo?.id!==repo_id || repo.private!==true || typeof repo.full_name!=='string' ||
         !/^[\w-]+\/[\w.-]+$/.test(repo.full_name) || ['.','..'].includes(repo.full_name.split('/')[1]))return halt('dest_mismatch');
-      const root='/repos/'+repo.full_name;
+      const root='/repositories/'+repo_id;
       const api=async(method,path,body)=>(await gh(method,root+path,body)).data;
       const head=oid((await api('GET','/git/ref/heads/'+ref))?.object?.sha);
       const base=oid((await api('GET','/git/commits/'+head))?.tree?.sha);
-      const listing=await api('GET',`/git/trees/${base}?recursive=1`);
-      if(listing?.truncated!==false || !Array.isArray(listing.tree))return retry('incomplete_tree');
-      const entries=new Map(listing.tree.map(e=>[e.path,e]));
-      if(entries.size!==listing.tree.length)return retry('incomplete_tree');
-      // Do not turn a non-directory (including a symlink) into a subtree.
-      for(const path of [marker,...files.keys()]){
-        const parts=path.split('/');
-        for(let i=1;i<parts.length;i++){
-          const entry=entries.get(parts.slice(0,i).join('/'));
-          if(entry && entry.type!=='tree')return divergent();
-        }
-      }
-      const status=frontier(entries.keys(),receipt);
+      const directory=walker(api,base),folder=marker.slice(0,marker.lastIndexOf('/'));
+      const receipts=await directory(folder);
+      for(const e of receipts.values())if(e.type!=='blob'||e.mode!=='100644')return divergent();
+      const status=frontier([...receipts.keys()].map(p=>folder+'/'+p),receipt);
       if(status==='divergent')return divergent();
       const read=async path=>{
-        const entry=entries.get(path);
+        const slash=path.lastIndexOf('/');
+        const entry=(await directory(path.slice(0,slash))).get(path.slice(slash+1));
         if(!entry)return null;
         if(entry.type!=='blob' || entry.mode!=='100644')return false;
         try{return Buffer.from(await gh('GET',`${root}/contents/${encode(path)}?ref=${head}`,undefined,
@@ -77,7 +106,7 @@ export async function publishBatch(gh,batch){
         updates.set(path,old?.length?Buffer.concat([old,old.at(-1)===10?Buffer.alloc(0):Buffer.from('\n'),part]):part);
       }
       updates.set(marker,Buffer.from(JSON.stringify(receipt)+'\n'));
-      // Recheck the resolved name immediately before writing; never repurpose a recycled name.
+      // Recheck privacy without ever addressing the repository by its mutable name.
       const named=await api('GET','');
       if(named?.id!==repo_id || named.private!==true)return halt('dest_mismatch');
       const tree=[];
@@ -94,14 +123,15 @@ export async function publishBatch(gh,batch){
         if(result?.object?.sha===sha)return success('published',sha);
         uncertain=true;
       }catch(e){
+        if(refusal(e))throw e;
         if(e?.status===409 || e?.status===422)continue;
         if(e?.status && e.status<500 && e.status!==408)throw e;
         uncertain=true;
       }
     }
   }catch(e){
-    if(['invalid_destination','not_private','private_unknown','dest_mismatch'].includes(e?.code))return halt('dest_mismatch');
-    if(e?.status===401 || e?.status===403)return halt(`http_${e.status}`);
-    return retry('github_request_failed');
+    if(e===unsafe)return divergent();
+    if(e===incomplete)return retry('incomplete_tree');
+    return refusal(e)??retry('github_request_failed');
   }
 }

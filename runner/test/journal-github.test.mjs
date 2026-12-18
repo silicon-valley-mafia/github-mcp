@@ -4,6 +4,14 @@ import http from 'node:http';
 import {createHash} from 'node:crypto';
 import {makeSinkAuth} from '../sink-auth.mjs';
 import {publishBatch} from '../journal-github.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {generateKeyPairSync} from 'node:crypto';
+import {auditEventFor} from '../local-core.mjs';
+import {makeAuditLog} from '../audit.mjs';
+import {openJournalBatch} from '../journal-batch.mjs';
+import {journalAvailable} from '../journal-store.mjs';
 
 const stream='0123456789abcdef'.repeat(2), name='owner/private', token='fixture-only-no-output-8826';
 const destination={kind:'github',repo_id:42,full_name:name,branch:'ops/logs'};
@@ -23,7 +31,7 @@ async function fixture(t,wire){
   let serial=0;
   const id=()=>(++serial).toString(16).padStart(40,'0');
   const commits=new Map(),trees=new Map(),blobs=new Map(),refs=new Map();
-  const active=destination.branch, root='/repos/'+name;
+  const active=destination.branch, root='/repositories/42',dirs=new Map();
   function put(map,value){const sha=id();map.set(sha,value);return sha;}
   function snapshot(branch=active){return trees.get(commits.get(refs.get(branch)).tree);}
   function advance(files={},branch=active){
@@ -32,26 +40,48 @@ async function fixture(t,wire){
     const sha=put(commits,{tree:put(trees,tree),parent});refs.set(branch,sha);return sha;
   }
   const initial=advance(),unrelated=advance({'keep.txt':'untouched'},'main');
-  const f={refs,initial,unrelated,advance,active,commits,trees,seen:[],writes:[],patches:[],logs:[],invalid:[],
+  const f={refs,initial,unrelated,advance,active,commits,trees,seen:[],writes:[],patches:[],logs:[],invalid:[],walk:[],modes:{},meta:0,
     get:p=>blobs.get(snapshot().get(p)),paths:()=>[...snapshot().keys()].sort(),
     repo:{id:42,private:true,full_name:name}};
   function answer(method,url,headers,raw){
     const u=new URL(url,'https://api.github.com'),p=u.pathname,body=raw?JSON.parse(raw):null;
     const denied=[403,{message:'upstream echoed '+token}];
-    if(new Headers(headers).get('authorization')!=='Bearer '+token){f.invalid.push('identity');return denied;}
+    const auth=new Headers(headers).get('authorization');
+    if(p==='/app/installations/123/access_tokens' && f.app){
+      f.mint=body;
+      if(method!=='POST'||!auth?.startsWith('Bearer eyJ'))f.invalid.push('App JWT');
+      return [201,{token,expires_at:new Date(Date.now()+3600000).toISOString(),
+        repositories:[f.repo],permissions:{contents:'write',metadata:'read'}}];
+    }
+    if(auth!=='Bearer '+(f.current??token)){f.invalid.push('identity');return denied;}
     f.seen.push([method,p,u.search]);if(method!=='GET')f.writes.push(p);
-    if(p==='/repositories/42' && method==='GET')return [200,f.repo];
-    if(p===root && method==='GET')return [200,f.named??f.repo];
+    if(p===root && method==='GET'){
+      if(f.rotate && !f.current){f.current=f.env.AUDIT_LOG_TOKEN='rotated-'+token;return [401,{}];}
+      if(f.deny)return [f.deny,{message:token}];
+      return [200,f.meta++===0?f.repo:f.named??f.repo];
+    }
     if(!p.startsWith(root+'/')){f.invalid.push('route');return denied;}
     const route=p.slice(root.length);
     if(method==='GET'){
-      if(route==='/git/ref/heads/'+active)return [200,{object:{sha:refs.get(active)}}];
+      if(route==='/git/ref/heads/'+active)return f.noBranch?[404,{}]:[200,{object:{sha:refs.get(active)}}];
       if(route.startsWith('/git/commits/')){
         const c=commits.get(route.split('/').at(-1));return [200,{tree:{sha:c.tree}}];
       }
-      if(route.startsWith('/git/trees/') && u.search==='?recursive=1'){
-        const map=trees.get(route.split('/').at(-1));
-        return [200,{truncated:!!f.truncated,tree:[...map].map(([path,sha])=>({path,sha,type:'blob',mode:'100644'}))}];
+      if(route.startsWith('/git/trees/')){
+        const key=route.split('/').at(-1),[map,prefix]=dirs.get(key)??[trees.get(key),''];
+        if(u.search)return [200,{truncated:true,tree:[]}];
+        f.walk.push(prefix);
+        const tree=new Map();
+        for(const [file,sha] of map){
+          if(!file.startsWith(prefix))continue;
+          const sub=file.slice(prefix.length),leaf=sub.split('/')[0];
+          if(tree.has(leaf))continue;
+          if(sub.includes('/')){
+            const child=put(dirs,[map,prefix+leaf+'/']);
+            tree.set(leaf,{path:leaf,sha:child,type:'tree',mode:'040000'});
+          }else tree.set(leaf,{path:leaf,sha,type:'blob',mode:f.modes[file]??'100644'});
+        }
+        return [200,{truncated:f.truncated===true||f.truncated===prefix,tree:[...tree.values()]}];
       }
       if(route.startsWith('/contents/')){
         const c=commits.get(u.searchParams.get('ref')),key=decodeURIComponent(route.slice(10));
@@ -86,6 +116,7 @@ async function fixture(t,wire){
       if(typeof action==='number')return [action,{message:token}];
       if(commits.get(body.sha)?.parent!==refs.get(active))return [409,{}];
       refs.set(active,body.sha);
+      if(action==='408')return [408,{message:token}];
       if(action==='lost')return null;
       if(action==='advance'){advance({[day]:f.get(day).toString()+other});return [503,{message:token}];}
       return [200,{object:{sha:body.sha}}];
@@ -117,16 +148,18 @@ async function fixture(t,wire){
   const clients={};
   f.publish=async(b=batch())=>{
     const client=clients[b.sink]??=makeSinkAuth({sink:b.sink,repo:name,repoId:42,enabled:true,
-      env:{MCP_AUDIT_UPLOAD_AUTH:'token',MCP_TAIL_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:token,LOG_KEEP_TOKEN:token},
+      env:Object.assign({MCP_AUDIT_UPLOAD_AUTH:'token',MCP_TAIL_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:token,LOG_KEEP_TOKEN:token},f.env),
       legacyGh:()=>{f.invalid.push('pool');throw Error('pool');},fetchImpl:transport,log:m=>f.logs.push(m)});
     const result=await publishBatch(client.gh,b);
     assert.ok(!JSON.stringify([result,f.logs]).includes(token));return result;
   };
+  f.transport=transport;
   return f;
 }
-function scenario(title,fn){
-  for(const wire of [false,true])test(`projection ${wire?'HTTP':'local'}: ${title}`,{timeout:30000},async t=>{
-    const f=await fixture(t,wire);await fn(f);
+function scenario(title,fn,{skip=false,offline=false}={}){
+  for(const wire of [false,true])test(`projection ${wire?'HTTP':'local'}: ${title}`,{timeout:30000,skip},async t=>{
+    const f=await fixture(t,wire);await fn(f,t);
+    if(offline){assert.deepEqual(f.seen,[]);assert.deepEqual(f.invalid,[]);return;}
     assert.deepEqual(f.invalid,[]);assert.ok(f.seen.length>0);
     assert.deepEqual(f.seen[0],['GET','/repositories/42','']);
     assert.ok(f.patches.every(p=>p.force===false));
@@ -237,4 +270,133 @@ scenario('later contiguous range publishes identical events without content dedu
   b.sha256=createHash('sha256').update(b.bytes).digest('hex');
   assert.equal((await f.publish(b)).state,'published');assert.equal(f.get(day).toString(),line.repeat(4));
   assert.equal((await f.publish()).state,'already_published');assert.equal(f.patches.length,2);
+});
+
+const folder=marker.slice(0,marker.lastIndexOf('/')+1);
+const digest=b=>{b.sha256=createHash('sha256').update(b.bytes).digest('hex');return b;};
+function events(...bodies){
+  const b=batch();b.last=bodies.length;
+  b.bytes=Buffer.from(bodies.map((body,i)=>JSON.stringify({at:'2026-12-18T00:00:00.000Z',
+    body,kind:'event',seq:i+1,sink:'audit',stream})+'\n').join(''));
+  return digest(b);
+}
+async function twice(f,code){
+  for(let i=0;i<2;i++)assert.deepEqual(await f.publish(),{state:'halted',code});
+  assert.equal(f.writes.length,0);
+}
+scenario('large archive ignores truncated recursive view and unrelated subtrees',async f=>{
+  const files=Object.fromEntries(Array.from({length:10001},(_,i)=>['archive/'+i,'old']));
+  f.advance({...files,[day]:prior,[`.mcp-receipts/v1/${'f'.repeat(32)}/1-1.json`]:'other'});
+  assert.equal((await f.publish()).state,'published');assert.equal((await f.publish()).state,'already_published');
+  assert.equal(f.paths().length,10004);assert.equal(f.get(day).toString(),prior+line+line);
+  assert.deepEqual([...new Set(f.walk)].sort(),['','.mcp-receipts/','.mcp-receipts/v1/',folder,
+    'github-mcp-audit/','github-mcp-audit/2026-12/'].sort());
+  assert.ok(!f.seen.some(([,p,q])=>p.includes('/git/trees/')&&q));assert.equal(f.patches.length,1);
+});
+for(const [what,dir] of [['receipt',folder],['day','github-mcp-audit/2026-12/']])
+  scenario(`truncated required ${what} directory fails closed`,async f=>{
+    f.advance({[marker]:JSON.stringify(expected(batch())),[day]:line+line});f.truncated=dir;
+    assert.deepEqual(await f.publish(),{state:'retry',code:'incomplete_tree'});assert.equal(f.writes.length,0);
+  });
+for(const status of [401,403])scenario(`paused ${status} stays halted on second publish`,async f=>{
+  f.deny=status;await twice(f,'http_'+status);assert.equal(f.logs.length,1);
+  assert.equal(f.seen.length,status===401?2:1);
+});
+scenario('repository ID 404 stays halted on second publish',async f=>{
+  f.deny=404;await twice(f,'dest_mismatch');assert.equal(f.seen.length,1);
+});
+scenario('missing branch stays halted on second publish',async f=>{
+  f.noBranch=true;await twice(f,'http_404');assert.equal(f.seen.filter(([,p])=>p.includes('/git/ref/')).length,2);
+});
+for(const [code,env] of [['missing_token',{AUDIT_LOG_TOKEN:''}],['invalid_auth',{MCP_AUDIT_UPLOAD_AUTH:'bad'}],
+  ['app_config',{MCP_AUDIT_UPLOAD_AUTH:'app'}]])
+  scenario(`${code} stays halted without requests`,async f=>{f.env=env;await twice(f,code);assert.equal(f.logs.length,1);},{offline:true});
+for(const full_name of ['OWNER/Private','new-owner/renamed'])scenario(`same ID accepts ${full_name} without name routing`,async f=>{
+  f.repo.full_name=full_name;assert.equal((await f.publish()).state,'published');
+  assert.equal((await f.publish()).state,'already_published');assert.equal(f.patches.length,1);
+  assert.ok(f.seen.every(([,p])=>/^\/repositories\/42(?:\/|$)/.test(p)));
+});
+function temp(t){
+  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'project-')));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:5}));return dir;
+}
+scenario('401 rotation retries with only the refreshed sink identity',async f=>{
+  f.rotate=true;f.env={MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:token};
+  const c=makeSinkAuth({sink:'audit',repo:name,repoId:42,enabled:true,env:f.env,fetchImpl:f.transport});
+  const result=await publishBatch(c.gh,batch());
+  assert.equal(result.state,'published');assert.equal(f.patches.length,1);assert.ok(f.current);
+  assert.deepEqual(f.seen.slice(0,2).map(r=>r[1]),['/repositories/42','/repositories/42']);
+});
+function appFixture(f,t){
+  const file=path.join(temp(t),'key.pem');
+  fs.writeFileSync(file,generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs1'}),{mode:0o600});
+  f.repo.full_name='owner/renamed';f.app=true;
+  f.env={MCP_AUDIT_UPLOAD_AUTH:'app',MCP_AUDIT_UPLOAD_APP_ID:'100',MCP_AUDIT_UPLOAD_INSTALLATION_ID:'123',
+    MCP_AUDIT_UPLOAD_PRIVATE_KEY_FILE:file,AUDIT_LOG_TOKEN:''};
+}
+scenario('renamed App destination mints by repository ID and verifies the grant',async(f,t)=>{
+  appFixture(f,t);assert.equal((await f.publish()).state,'published');
+  assert.deepEqual(f.mint,{repository_ids:[42],permissions:{contents:'write',metadata:'read'}});
+});
+scenario('wrong App grant ID stays halted before repository access',async(f,t)=>{
+  appFixture(f,t);f.repo.id=99;await twice(f,'dest_mismatch');assert.equal(f.logs.length,1);
+  assert.deepEqual(f.mint.repository_ids,[42]);
+},{offline:true});
+scenario('legacy audit writer and projected sorted event are byte identical',async f=>{
+  const now=new Date('2026-12-18T10:00:00.000Z');
+  const ev=auditEventFor({method:'tools/call',params:{name:'fetch',arguments:{owner:'a',repo:'b',branch:'main',path:'x'},
+    _meta:{traceparent:'00-'+'a'.repeat(32)+'-'+'b'.repeat(16)+'-01'}}},now);
+  Object.assign(ev,{outcome:'ok',ms:8,gh:2,src:'primary=2'});
+  const writes=[],log=makeAuditLog({repoSpec:name,branch:'main',usage:{on:false},flushAt:0,now:()=>now,appendText:async x=>writes.push(x)});
+  log.add([ev]);await log.flush();
+  const sorted=Object.fromEntries(Object.keys(ev).sort().map(k=>[k,ev[k]]));
+  assert.notEqual(JSON.stringify(sorted)+'\n',writes[0].text);
+  assert.equal((await f.publish(events(sorted))).state,'published');
+  assert.deepEqual(f.get(day),Buffer.from(writes[0].text));assert.match(writes[0].text,/^{"at":"[^"]+","conn":"local","tool":"fetch","decision":"allow"/);
+});
+scenario('unzoned legacy audit time keeps its calendar date and bytes',async f=>{
+  const ev={at:'2026-12-19T00:00:01',conn:'local',tool:'fetch',decision:'allow'};
+  assert.equal((await f.publish(events(ev))).state,'published');assert.equal(f.get(tomorrow).toString(),JSON.stringify(ev)+'\n');
+});
+for(const kind of ['digest','sequence'])scenario(`invalid ${kind} gives invalid_batch before any request`,async f=>{
+  const b=batch();
+  if(kind==='digest')b.sha256='0'.repeat(64);
+  else{b.bytes=Buffer.from(b.bytes.toString().replace('"seq":1','"seq":9'));digest(b);}
+  assert.deepEqual(await f.publish(b),{state:'halted',code:'invalid_batch'});
+},{offline:true});
+scenario('malformed receipt is divergent',async f=>{
+  f.advance({[marker]:'{bad',[day]:line+line});assert.deepEqual(await f.publish(),halted);assert.equal(f.writes.length,0);
+});
+scenario('unterminated day file gets exactly one separator',async f=>{
+  f.advance({[day]:prior.trimEnd()});assert.equal((await f.publish()).state,'published');assert.equal(f.get(day).toString(),prior+line+line);
+});
+for(const conflict of [false,true])scenario(`same-stream 409 winner has ${conflict?'divergent':'matching'} receipt`,async f=>{
+  const r=expected(batch());if(conflict)r.sha256='1'.repeat(64);let winner;
+  f.fault=()=>{winner=f.advance({[day]:line+line,[marker]:JSON.stringify(r)});return 409;};
+  const result=await f.publish();
+  assert.deepEqual(result,conflict?halted:{state:'already_published',code:'already_published',commit_sha:winner});
+  assert.equal(f.patches.length,1);assert.equal(f.writes.length,5);assert.equal(f.refs.get(f.active),winner);
+  assert.equal(f.get(day).toString(),line+line);
+});
+scenario('applied PATCH 408 reconciles the receipt without resending',async f=>{
+  f.fault=()=> '408';const r=await f.publish();assert.equal(r.state,'published');assert.equal(f.patches.length,1);
+  assert.ok(f.seen.some(([,p,q])=>p.endsWith(marker)&&q==='?ref='+r.commit_sha));assert.equal(f.get(day).toString(),line+line);
+});
+scenario('row 7 SQLite seal publishes and replays without acknowledging locally',async(f,t)=>{
+  const j=openJournalBatch({dir:path.join(temp(t),'journal'),env:{},now:()=>Date.parse('2026-12-18T00:00:00Z')});
+  try{
+    const id=j.bind('audit',destination),ev={at:'2026-12-18T00:00:00.000Z',conn:'local',tool:'fetch',decision:'allow'};
+    j.append(id,'event',ev);const key=j.seal(id).id,b=j.read(key);
+    assert.equal((await f.publish(b)).state,'published');assert.equal((await f.publish(j.read(key))).state,'already_published');
+    assert.equal(f.get(day).toString(),JSON.stringify(ev)+'\n');assert.deepEqual(j.pending(id),[key]);assert.equal(f.patches.length,1);
+    assert.equal(JSON.parse(f.get(`.mcp-receipts/v1/${key}.json`)).sha256,b.sha256);
+  }finally{j.close();}
+},{skip:!journalAvailable().ok});
+for(const [label,p,mode] of [['symlink parent','github-mcp-audit','120000'],['symlink leaf',day,'120000'],
+  ['executable day',day,'100755'],['symlink receipt',marker,'120000'],['blob parent','.mcp-receipts/v1','100644']])
+  scenario(`${label} refuses publication`,async f=>{
+    f.modes[p]=mode;f.advance({[p]:'not a regular target'});assert.deepEqual(await f.publish(),halted);assert.equal(f.writes.length,0);
+  });
+for(const leaf of ['3-4.json','foreign.txt'])scenario(`receipt folder refuses ${leaf}`,async f=>{
+  f.advance({[folder+leaf]:'{}'});assert.deepEqual(await f.publish(),halted);assert.equal(f.writes.length,0);
 });

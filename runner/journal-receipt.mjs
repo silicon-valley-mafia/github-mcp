@@ -1,5 +1,6 @@
 // Row 8: closed receipt schema. Never use a remote path as an instruction to write.
 import {createHash} from 'node:crypto';
+import {cleanEvent} from './audit.mjs';
 
 const hex=(s,n)=>typeof s==='string' && s.length===n && /^[0-9a-f]+$/.test(s);
 const positive=n=>Number.isSafeInteger(n) && n>0;
@@ -59,14 +60,21 @@ export function projectBytes(batch) {
     // The audit event may predate journal admission. Keep its original timestamp
     // in the legacy body; use the envelope time only when it has no event time.
     const when=sink==='audit' && typeof row.body?.at==='string'?row.body.at:row.at;
-    if(!/(?:Z|[+-]\d\d:\d\d)$/i.test(when))throw Error('invalid_batch');
-    const day=new Date(when).toISOString().slice(0,10),month=day.slice(0,7);
+    const parsed=Date.parse(when);
+    // Legacy unzoned timestamps retain their written calendar day on every host.
+    const day=Number.isFinite(parsed) && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(when) && /^\d{4}-\d\d-\d\d/.test(when)
+      ? when.slice(0,10) : new Date(Number.isFinite(parsed)?parsed:row.at).toISOString().slice(0,10);
+    const month=day.slice(0,7);
     if(sink==='tail'){
       if(!i)groups.set(`runner-logs/${month}/pc/${stream}/${first}-${last}.jsonl`,bytes);
     }else{
       const path=`github-mcp-audit/${month}/${day}.jsonl`;
       if(!groups.has(path))groups.set(path,[]);
-      groups.get(path).push(JSON.stringify(row.body)+'\n');
+      // cleanEvent is the legacy writer's field order. Never use its wall-clock
+      // fallback during replay; fill missing event time from the frozen envelope.
+      const legacy=row.body?.tool && row.body?.decision
+        ? cleanEvent({...row.body,at:Number.isFinite(parsed)&&when.length<=40?when:row.at}) : row.body;
+      groups.get(path).push(JSON.stringify(legacy)+'\n');
     }
   }
   if(sink==='audit')for(const [path,lines] of groups)groups.set(path,Buffer.from(lines.join('')));
