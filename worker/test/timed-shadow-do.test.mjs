@@ -2796,3 +2796,44 @@ for (const [name, make] of BACKENDS) {
     assert.deepEqual(w.counts(), { ...ZERO, sampled: 1, compared: 1, matched: 1 }, "the failed write counted nothing");
   });
 }
+
+// ---------- step 3f-2 (bridge answer 4): a row synchronized AFTER the decision's clock = "uncomparable" (row_changed), never a false baseline_drift ----------
+import { OBSERVE_UNCOMPARABLE, OBSERVE_CLASSES } from "../src/timed-shadow-do.js";
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] 3f-2 observe (Q4): a classic edit that reached the shadow between the decision and the comparison is "uncomparable" (why: row_changed) - counter only, no sample, nothing else written; a decision at or after the sync is compared as before`, () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const at = (min) => new Date(T0 + min * MIN).toISOString();
+    const obs = (extra = {}) => ({ type: "observe", observation: { id: ID, generation: null, kind: "call", tool: "list_files", decision: "allow", reason: "ok", at: at(30), ...extra } });
+    const status = () => d.command({ type: "status" }).observe;
+    assert.deepEqual([...OBSERVE_UNCOMPARABLE], ["row_changed"], "the closed list");
+    assert.ok(!OBSERVE_CLASSES.includes("row_changed"), "not a difference class: it is never a mismatch");
+    // minute 1: the connection is seeded ON
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
+    enable(d);
+    assert.equal(rowOf(storage, ID).profile.enabled, true);
+    assert.deepEqual(d.command(obs()), { ok: true, shadow_only: true, observed: "matched" });
+    // minute 27: classic ALLOWED a call (the connection was on). Minute 28: an admin switched it off. Minute 29: the
+    // reconcile seeded that edit. Minute 30: the sampled observation of minute 27 arrives.
+    d.command(seedCmd("s2", 29, [{ id: ID, classic: { tier: "read-only", enabled: false } }]));
+    assert.equal(rowOf(storage, ID).profile.enabled, false, "the edit reached the shadow copy");
+    assert.equal(d.read(ID).available, true, "the row itself is synchronized");
+    const before = restOf(storage);
+    assert.deepEqual(d.command(obs({ at: at(27) })), { ok: true, shadow_only: true, observed: "uncomparable", why: "row_changed" }, "was a false baseline_drift before 3f-2");
+    assert.deepEqual(d.command(obs({ at: at(28), decision: "deny", reason: "tier_too_low" })), { ok: true, shadow_only: true, observed: "uncomparable", why: "row_changed" });
+    assert.deepEqual(d.command(obs({ at: at(28), kind: "wake", tool: null })), { ok: true, shadow_only: true, observed: "uncomparable", why: "row_changed" });
+    assert.deepEqual(status().samples, [], "no sample");
+    // a decision made at the sync instant or later is compared as before: a real disagreement is still drift ...
+    assert.deepEqual(d.command(obs({ at: at(29) })), { ok: true, shadow_only: true, observed: "mismatched" });
+    // ... and agreement still matches
+    assert.deepEqual(d.command(obs({ at: at(30), decision: "deny", reason: "connection_disabled" })), { ok: true, shadow_only: true, observed: "matched" });
+    const { samples, ...counts } = status();
+    assert.deepEqual(counts, { ...ZERO, sampled: 6, compared: 3, matched: 2, mismatched: 1, uncomparable: 3 });
+    assert.deepEqual(samples.map((x) => [x.at, x.class, x.field, x.classic, x.reason]), [[at(29), "baseline_drift", "off_state", "allow", "ok"]]);
+    assert.equal(restOf(storage), before, "nothing but the counter record was written");
+    assert.equal(obsRows(storage).length, 1);
+    assert.ok(!JSON.stringify(obsRows(storage)).includes("row_changed"), "the reason is in the reply only; the record keeps the count");
+    // other uncomparable cases carry no reason (unchanged)
+    assert.deepEqual(d.command(obs({ id: "dddddddddddddddd" })), { ok: true, shadow_only: true, observed: "uncomparable" });
+  });
+}
