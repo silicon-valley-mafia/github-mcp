@@ -30,6 +30,7 @@ import { OV_TOOLS, makeOverviewTools } from "./overview-tools.mjs";
 import { RELEASE_TOOLS, makeReleaseTools } from "./release-tools.mjs";
 import { ISSUE_TOOLS, makeIssueTools } from "./issue-tools.mjs";
 import { RESEARCH_TOOLS, makeResearchTools } from "./research-tools.mjs";
+import { runtimeId } from "./runtime-id.mjs";
 import { WIKI_TOOLS, makeWikiTools } from "./wiki-tools.mjs";
 import { UNDO_TOOLS, makeUndoTools } from "./undo-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings, makeCallTally } from "./audit.mjs";
@@ -431,6 +432,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     // #82 step 2: "local" = runner/local.mjs on the user's own machine (stdio), "runner" = behind the Worker.
     mode: process.env.MCP_MODE === "local" ? "local" : "runner",
     run_id: process.env.GITHUB_RUN_ID || null, started_at: STARTED_AT,
+    // Platform P2 (additive; mode and run_id above are unchanged): this start of the server. On Actions the run id,
+    // elsewhere "local-<12 hex>", new at every start.
+    boot: runtimeId(),
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
