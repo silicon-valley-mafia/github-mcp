@@ -19,6 +19,9 @@ const incomplete=Symbol('incomplete'),unsafe=Symbol('unsafe');
 const permanent=new Set(['http_401','http_403','http_404','missing_token','invalid_auth','invalid_branch',
   'app_key','app_config','app_installation','app_scope','app_grant','sink_off']);
 function refusal(e){
+  // Throttling is transient and the request was not applied: never a halt, never uncertain.
+  if(e?.code==='rate_limited')return {...retry('rate_limited'),
+    ...(Number.isSafeInteger(e.retry_after) && e.retry_after>=0?{retry_after:Math.min(e.retry_after,3600)}:{})};
   if(['invalid_destination','not_private','private_unknown','dest_mismatch'].includes(e?.code))return halt('dest_mismatch');
   if(permanent.has(e?.code))return halt(e.code);
   if([401,403,404].includes(e?.status))return halt(`http_${e.status}`);
