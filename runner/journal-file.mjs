@@ -69,13 +69,21 @@ async function identity(pid) {
       return /^\d+$/.test(ticks) ? `linux${ticks}` : null;
     }
     const win=process.platform==='win32';
-    const args=win ? ['-NoProfile','-NonInteractive','-Command',
-      `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`]
-      : ['-p',String(pid),'-o','lstart='];
-    const {stdout}=await run(win?'powershell.exe':'/bin/ps',args,
-      {timeout:5000,windowsHide:true,env:{...process.env,LC_ALL:'C',TZ:'UTC'}});
-    const value=stdout.trim();
-    if (value) return win?`win${value}`:`ps${hash(value)}`;
+    if (win) {
+      // Avoid cmdlet discovery and emulated Windows PowerShell startup on
+      // ARM. A slow observer may defer to the lease; never infer death.
+      const args=['-NoLogo','-NoProfile','-NonInteractive','-Command',
+        `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().Ticks`];
+      const opts={timeout:pid===process.pid?5000:30000,windowsHide:true};
+      const {stdout}=await run('pwsh.exe',args,opts).catch(e=>{
+        if (e.code!=='ENOENT') throw e;
+        return run('powershell.exe',args,opts);
+      });
+      return /^\d+$/.test(stdout.trim()) ? `win${stdout.trim()}` : null;
+    }
+    const {stdout}=await run('/bin/ps',['-p',String(pid),'-o','lstart='],
+      {timeout:5000,env:{...process.env,LC_ALL:'C',TZ:'UTC'}});
+    if (stdout.trim()) return `ps${hash(stdout.trim())}`;
   } catch { /* OS query restricted or owner exited */ }
   return null;
 }

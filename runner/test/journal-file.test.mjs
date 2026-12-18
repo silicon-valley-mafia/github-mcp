@@ -239,7 +239,7 @@ test('R1 50 MiB existing day: bounded tail reads and only appended bytes written
   assert.equal(writes,Buffer.byteLength(line.repeat(2)));
   assert.equal(after.size-before.size,writes);
 });
-test('R2 live process owns root; contender retries; dead owner reclaimed',{timeout:30000},async t=>{
+test('R2 live process owns root; contender retries; dead owner reclaimed',{timeout:90000},async t=>{
   const dir=root(t), b=seal(dir);
   const code=`
     import {publishBatch} from ${JSON.stringify(new URL('../journal-file.mjs',import.meta.url).href)};
@@ -248,7 +248,7 @@ test('R2 live process owns root; contender retries; dead owner reclaimed',{timeo
     const result=await publishBatch(b,{point(name){
       if(name==='locked') {
         process.stdout.write('held');
-        return new Promise(resolve=>{process.stdin.once('data',resolve);setTimeout(resolve,15000).unref();});
+        return new Promise(resolve=>{process.stdin.once('data',resolve);setTimeout(resolve,60000).unref();});
       }
     }});
     process.exit(result.state==='published'?0:1);`;
@@ -553,9 +553,12 @@ test('Windows native 8.3 short-name binding and long spelling share a receipt',
   {skip:win?false:'Requires Windows Scripting.FileSystemObject'},async t=>{
     const dir=path.join(root(t),'Journal hardening long folder name');
     fs.mkdirSync(dir);
-    const ps=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
-      "$ErrorActionPreference='Stop'; $p=$env:ROW9_ROOT; (New-Object -ComObject Scripting.FileSystemObject).GetFolder($p).ShortPath"],
-      {encoding:'utf8',env:{...process.env,ROW9_ROOT:dir},timeout:15000});
+    const args=['-NoLogo','-NoProfile','-NonInteractive','-Command',
+      "$ErrorActionPreference='Stop'; $p=$env:ROW9_ROOT; (New-Object -ComObject Scripting.FileSystemObject).GetFolder($p).ShortPath"];
+    const opts={encoding:'utf8',env:{...process.env,ROW9_ROOT:dir},timeout:60000};
+    let ps=spawnSync('pwsh.exe',args,opts);
+    if (ps.error?.code==='ENOENT') ps=spawnSync('powershell.exe',args,opts);
+    assert.ifError(ps.error);
     assert.equal(ps.status,0,ps.stderr);
     const short=ps.stdout.trim();
     assert.ok(short);
