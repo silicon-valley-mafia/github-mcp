@@ -103,6 +103,14 @@ function migrateStreams(db) {
       BEGIN SELECT RAISE(ABORT,'journal stream mismatch'); END;
     UPDATE journal_schema SET version=2;`);
 }
+// v3 (row 10): the acknowledged frontier survives pruning, so the next seal still proves
+// contiguity. real_path is the resolved file root recorded when a file stream is bound.
+function migrateFrontier(db) {
+  db.exec(`ALTER TABLE streams ADD COLUMN real_path TEXT;
+    ALTER TABLE streams ADD COLUMN frontier_seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE streams ADD COLUMN frontier_sha TEXT;
+    UPDATE journal_schema SET version=3;`);
+}
 function json(value) {
   const out = JSON.stringify(value);
   argument(out !== undefined, "expected a JSON value");
@@ -139,7 +147,7 @@ export function openJournalConnection({ dir, name = "spool.sqlite3", log = conso
     if (!tables.length) return 0;
     if (!tables.some((r) => r.name === "journal_schema")) throw error("JOURNAL_SCHEMA", "not a journal database");
     const rows = stmt("SELECT version FROM journal_schema").all();
-    if (rows.length !== 1 || ![1,2].includes(rows[0].version)) throw error("JOURNAL_SCHEMA", "unsupported journal schema");
+    if (rows.length !== 1 || ![1,2,3].includes(rows[0].version)) throw error("JOURNAL_SCHEMA", "unsupported journal schema");
     return rows[0].version;
   }
   let settings;
@@ -159,6 +167,7 @@ export function openJournalConnection({ dir, name = "spool.sqlite3", log = conso
       const v=version(); if (!v) db.exec(schema);
       if (v<2) migrateStreams(db);
       else db.exec("DROP INDEX IF EXISTS stream_unsealed"); // early v2; stream_record serves the range seek
+      if (v<3) migrateFrontier(db);
     });
     if (stmt("PRAGMA quick_check(1)").get().quick_check !== "ok") throw error("JOURNAL_CORRUPT", "journal integrity check failed");
   } catch (e) { try { db?.close(); } catch {} throw classified(e); }
@@ -236,7 +245,7 @@ export function openJournal(options) {
         return n;
       });
     },
-    stats: () => run(() => ({ ...settings, version: 2, ...stmt(`SELECT
+    stats: () => run(() => ({ ...settings, version: 3, ...stmt(`SELECT
       (SELECT count(*) FROM records) AS records, (SELECT count(*) FROM records WHERE batch_id IS NULL) AS unsealed,
       count(*) AS batches, count(*) FILTER(WHERE state='sealed') AS sealed,
       count(*) FILTER(WHERE state='uploaded') AS uploaded, count(*) FILTER(WHERE state='acked') AS acked FROM batches`).get() })),

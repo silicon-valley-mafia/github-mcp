@@ -45,7 +45,7 @@ storeTest("WAL/FULL, busy timeout, schema and private permissions survive reopen
   const { dir, open } = fixture(t);
   const j = open();
   assert.equal(j.append("audit", "event", {}), 1);
-  assert.deepEqual(j.stats(), { version: 2, journal_mode: "wal", synchronous: 2, busy_timeout: 750,
+  assert.deepEqual(j.stats(), { version: 3, journal_mode: "wal", synchronous: 2, busy_timeout: 750,
     records: 1, unsealed: 1, batches: 0, sealed: 0, uploaded: 0, acked: 0 });
   const file = path.join(dir, "spool.sqlite3");
   if (process.platform !== "win32") {
@@ -58,7 +58,7 @@ storeTest("WAL/FULL, busy timeout, schema and private permissions survive reopen
   assert.equal(again.stats().records, 1);
   const { DatabaseSync } = await import("node:sqlite");
   const reader = new DatabaseSync(file, { readOnly: true });
-  try { assert.equal(reader.prepare("SELECT version FROM journal_schema").get().version, 2); }
+  try { assert.equal(reader.prepare("SELECT version FROM journal_schema").get().version, 3); }
   finally { reader.close(); }
 });
 
@@ -173,7 +173,7 @@ storeTest("refuses other schemas, unsafe names, symlinks and public POSIX direct
   }
   const file = path.join(dir, "spool.sqlite3");
   const { DatabaseSync } = await import("node:sqlite");
-  const newer = new DatabaseSync(file); newer.exec("UPDATE journal_schema SET version=3"); newer.close();
+  const newer = new DatabaseSync(file); newer.exec("UPDATE journal_schema SET version=4"); newer.close();
   assert.throws(() => open(), { code: "JOURNAL_SCHEMA" });
   if (process.platform !== "win32") {
     fs.symlinkSync(file, path.join(dir, "link"));
