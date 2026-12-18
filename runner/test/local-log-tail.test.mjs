@@ -168,6 +168,9 @@ globalThis.fetch = async (input, init = {}) => {
   try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
   const token = (/^(?:Bearer|token)\s+(.+)$/i.exec(String(headers.get("authorization") || "")) || [])[1] || "";
   if (MODE === "slow" && u.pathname.startsWith("/search/")) { fs.writeFileSync(OUT + ".slow", "1"); await sleep(1500); }
+  // stuck: the search request never comes back; stuckall: neither does any write to the log repository
+  if ((MODE === "stuck" || MODE === "stuckall") && u.pathname.startsWith("/search/")) { fs.writeFileSync(OUT + ".slow", "1"); await sleep(600000); }
+  if (MODE === "stuckall" && method !== "GET" && u.pathname.startsWith("/repos/" + SPEC)) { fs.writeFileSync(OUT + ".write", "1"); await sleep(600000); }
   let res;
   if (SHARED) {
     // two servers, ONE repository: the first ref update of each waits until both have reached theirs, so both were
@@ -795,6 +798,87 @@ test("SIGTERM with a call still running: the call ends, is answered, and its rec
   assert.ok(callAt > stopAt, "the call's record comes AFTER the stop and is in the final tail: " + body.join(" | "));
   assert.ok(Number(/ms=(\d+)$/.exec(body[callAt])[1]) >= 1000, "it is the held call");
   assert.equal(r.state.history.length, 1, "one final upload");
+});
+
+// ---- final re-review #459 blocker 3: a signal AFTER the end of input, one time limit, repeated signals ----
+// All three send a real SIGTERM / SIGINT to the child and need the server's own handler to run. Windows cannot deliver
+// such a signal to a child process (child.kill() ends it at once, no handler runs), so they are skipped there.
+const NO_SIGNALS = process.platform === "win32" ? "Windows has no orderly SIGTERM / SIGINT for a child process" : false;
+const SEARCH = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "p3 held", kinds: ["repos"], limit: 1 } } };
+const waitFor = async (what, ok, ms = 20000) => {
+  for (const t0 = Date.now(); !ok(); ) {
+    if (Date.now() - t0 > ms) throw new Error("never happened: " + what);
+    await new Promise((res) => setTimeout(res, 20));
+  }
+};
+
+test("end of input FIRST with a call that never ends, then SIGTERM: the stop is bounded by the one time limit and the tail is written", { skip: NO_SIGNALS }, async (t) => {
+  const LIMIT = 3000;
+  let killedAt = 0, exitedAt = 0;
+  const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_MODE: "stuck", AUDIT_SHUTDOWN_MS: String(LIMIT) }, { drive: async (child, { state, send }) => {
+    child.once("close", () => { exitedAt = Date.now(); });
+    send(SEARCH);
+    await waitFor("the search request", () => fs.existsSync(state + ".slow"));
+    child.stdin.end(); // the end of input comes first: the server now waits for the running call, without a limit
+    await new Promise((res) => setTimeout(res, 400));
+    assert.equal(child.exitCode, null, "the end of input alone does not stop a server whose call is still running");
+    killedAt = Date.now();
+    child.kill("SIGTERM");
+    setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 100).unref(); // a second one changes nothing
+  } });
+  assert.equal(r.code, 0, r.err.slice(-400));
+  assert.equal(r.signal, null, "the server ended by itself, it was not killed");
+  const took = exitedAt - killedAt;
+  assert.ok(took <= LIMIT, `stopped ${took} ms after the signal (limit ${LIMIT} ms)`);
+  assert.ok(took >= LIMIT / 2 - 100, `the held call was waited for, for its share of the limit (${took} ms)`);
+  assert.ok(!r.replies.some((m) => m.id === 1), "the held call was never answered");
+  assert.equal(r.state.history.length, 1, "the final tail was written: one commit");
+  const body = bodyOf(Object.values(r.files)[0]);
+  for (const l of body) assert.match(l, DIAG_LINE, l);
+  const eofAt = body.findIndex((l) => / info stopping signal=eof pending=1$/.test(l));
+  const sigAt = body.findIndex((l) => / info stopping signal=sigterm pending=1$/.test(l));
+  assert.ok(eofAt >= 0 && sigAt > eofAt, "the end of input came first, then the signal - both on record: " + body.join(" | "));
+  assert.equal(body.filter((l) => / stopping signal=sigterm /.test(l)).length, 1, "two SIGTERMs, one record");
+  assert.ok(!body.some((l) => / message method=tools\/call /.test(l)), "the held call has no record: it never ended");
+});
+
+test("one time limit for the whole stop: a call that never ends AND a last upload that never ends take one shutdown limit together, not two", { skip: NO_SIGNALS }, async (t) => {
+  const LIMIT = 3000;
+  let killedAt = 0, exitedAt = 0;
+  const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_MODE: "stuckall", AUDIT_SHUTDOWN_MS: String(LIMIT) }, { drive: async (child, { state, send }) => {
+    child.once("close", () => { exitedAt = Date.now(); });
+    send(SEARCH);
+    await waitFor("the search request", () => fs.existsSync(state + ".slow"));
+    killedAt = Date.now();
+    child.kill("SIGTERM"); // stdin stays open
+  } });
+  assert.equal(r.code, 0, r.err.slice(-400));
+  assert.equal(r.signal, null);
+  const took = exitedAt - killedAt;
+  assert.ok(fs.existsSync(r.statePath + ".write"), "the last upload was started (and held)");
+  assert.ok(took <= LIMIT, `the whole stop took ${took} ms: at most ONE limit of ${LIMIT} ms`);
+  assert.ok(took >= LIMIT / 2 - 100, `both waits really ran (${took} ms)`);
+  assert.equal(r.state.head, r.state.root, "nothing reached the branch");
+});
+
+test("repeated signals: SIGTERM, SIGTERM, SIGINT with a call still running -> one stop, one 'stopping' record, one final upload", { skip: NO_SIGNALS }, async (t) => {
+  const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_MODE: "slow" }, { drive: async (child, { state, send }) => {
+    send(SEARCH);
+    await waitFor("the search request", () => fs.existsSync(state + ".slow"));
+    child.kill("SIGTERM"); // stdin stays open
+    await new Promise((res) => setTimeout(res, 150));
+    child.kill("SIGTERM");
+    child.kill("SIGINT");
+  } });
+  assert.equal(r.code, 0, r.err.slice(-400));
+  assert.equal(r.signal, null);
+  const reply = r.replies.find((m) => m.id === 1);
+  assert.ok(reply && reply.result && !reply.result.isError, "the running call was still answered");
+  assert.equal(r.state.history.length, 1, "one final upload");
+  const body = bodyOf(Object.values(r.files)[0]);
+  for (const l of body) assert.match(l, DIAG_LINE, l);
+  assert.deepEqual(body.filter((l) => / stopping /.test(l)).map((l) => l.split(" ").slice(1).join(" ")), ["info stopping signal=sigterm pending=1"], body.join(" | "));
+  assert.equal(body.filter((l) => / message method=tools\/call outcome=ok /.test(l)).length, 1, "the call is recorded once");
 });
 
 // ---- re-review #459 blocker 2: two servers stop at the same moment against ONE repository ----

@@ -87,7 +87,8 @@ let liveLog = null, stopTail = null, diag = () => {};
     const sanitize = makeTailSanitizer({ env, secrets });
     // Clean stop: no more timed uploads, capture is detached, a running upload is waited for, then whatever is
     // newer than it is uploaded - all inside the shutdown time limit.
-    stopTail = () => { liveLog.stop(); open = false; restoreConsole(); return liveLog.drain("stop", { deadlineMs: shutdownMs(env) }); };
+    // ms: what the caller has left of the one shutdown time limit (default: all of it).
+    stopTail = (ms = shutdownMs(env)) => { liveLog.stop(); open = false; restoreConsole(); return liveLog.drain("stop", { deadlineMs: ms }); };
     // requirePrivate: nothing is uploaded unless the log repository answers private. claim: the file is this
     // process's own - created, never taken over, never overwritten once someone else changed it.
     liveLog = makeLiveLog({ gh, config: tailCfg, log, redact: sanitize, requirePrivate: true, claim: true,
@@ -167,29 +168,46 @@ if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSe
 const pending = new Set();
 const track = (p) => { pending.add(p); p.finally(() => pending.delete(p)); return p; };
 let finishing = null;
-function finish() {
+// left (optional; only finishAfterPending passes it): a function giving the milliseconds that remain of the ONE shutdown
+// time limit - left(true) for the last writes, left() for the stdout flush. Every other caller (a signal handler gets
+// the signal name, the others nothing) keeps a full shutdownMs(env) for each step, exactly as before.
+function finish(left) {
   if (finishing) return finishing;
+  if (typeof left !== "function") left = null;
   // P3: with the console tail on, its last upload runs beside the last audit flush, inside the same time limit.
   const lastWrites = () => (liveLog
-    ? Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, stopTail().catch(() => {})])
+    ? Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, stopTail(left ? left(true) : undefined).catch(() => {})])
     : audit.flush().catch(() => {}));
   finishing = (audit.enabled || liveLog
-    ? Promise.race([lastWrites(), new Promise((r) => setTimeout(r, shutdownMs(env)))])
+    ? Promise.race([lastWrites(), new Promise((r) => setTimeout(r, left ? left(true) : shutdownMs(env)))])
     : Promise.resolve())
-    .then(() => (closed ? null : flushStream(process.stdout, shutdownMs(env))))
+    .then(() => (closed ? null : flushStream(process.stdout, left ? left() : shutdownMs(env))))
     .finally(() => process.exit(0));
   return finishing;
 }
-// Tail on (re-review #459 blocker 3): an orderly signal first lets the admitted calls end, inside the shutdown time
-// limit, and only then detaches capture and writes the last tail - so their records are in it. Tail off: as before.
-async function finishAfterPending(signal) {
+// Tail on (re-review #459 blocker 3): an orderly signal first lets the admitted calls end and only then detaches
+// capture and writes the last tail - so their records are in it. Tail off: as before.
+// ONE time limit for all of it (final re-review): the deadline is set once, here. The calls may use up to half of it;
+// the last writes (audit flush + last tail) get what is left then, less a small reserve; the stdout flush runs to the
+// deadline. So a call that never ends cannot keep the tail from being written, and the whole stop takes at most one
+// shutdownMs. Called once: a repeated signal (or a signal after the end of input) gets the same promise - no second
+// wait, no second "stopping" record.
+let stopping = null;
+function finishAfterPending(signal) {
+  if (stopping) return stopping;
+  if (finishing) return finishing; // the last writes are already running
+  const total = shutdownMs(env), deadline = Date.now() + total, reserve = Math.min(1000, Math.round(total / 10));
+  const left = (forWrites) => Math.max(0, deadline - Date.now() - (forWrites ? reserve : 0));
   diag("stopping", { signal, pending: pending.size });
-  if (pending.size) {
-    let t;
-    await Promise.race([Promise.allSettled([...pending]), new Promise((r) => { t = setTimeout(r, shutdownMs(env)); })]);
-    clearTimeout(t);
-  }
-  return finish();
+  stopping = (async () => {
+    if (pending.size) {
+      let t;
+      await Promise.race([Promise.allSettled([...pending]), new Promise((r) => { t = setTimeout(r, Math.floor(total / 2)); })]);
+      clearTimeout(t);
+    }
+    return finish(left);
+  })();
+  return stopping;
 }
 process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
@@ -227,8 +245,9 @@ rl.on("line", (line) => {
     () => { if (liveLog) diag("message", { method: methodOf(line), outcome: "ok", ms: Date.now() - t0 }); },
     (e) => { diag("message", { method: liveLog ? methodOf(line) : "other", outcome: "error", ms: Date.now() - t0 }, "error"); log(`message failed: ${String(e.message || e).slice(0, 200)}`); }));
 });
-let stopSignal = "eof";
+let stopSignal = "eof", readerClosed = false;
 rl.on("close", async () => {
+  readerClosed = true;
   if (liveLog && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
   if (liveLog) diag("stopping", { signal: "eof", pending: pending.size });
   await Promise.allSettled([...pending]);
@@ -237,7 +256,13 @@ rl.on("close", async () => {
 if (liveLog) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
   process.removeListener("SIGTERM", finish);
   process.removeListener("SIGINT", finish);
-  for (const [sig, name] of [["SIGTERM", "sigterm"], ["SIGINT", "sigint"]]) process.on(sig, () => { if (stopSignal === "eof") stopSignal = name; rl.close(); });
+  for (const [sig, name] of [["SIGTERM", "sigterm"], ["SIGINT", "sigint"]]) process.on(sig, () => {
+    // the input already ended (its wait for the running calls has no limit): rl.close() would do nothing now, so the
+    // bounded stop starts here
+    if (readerClosed) return void finishAfterPending(name);
+    if (stopSignal === "eof") stopSignal = name;
+    rl.close();
+  });
 }
 
 diag("ready", { transport: "stdio", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
