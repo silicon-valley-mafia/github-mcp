@@ -39,7 +39,7 @@ function loadKey(file, remember) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-export function makeSinkApp({ prefix, env, repo, enabled, fetchImpl, now, remember }) {
+export function makeSinkApp({ prefix, env, repo, repoId, enabled, fetchImpl, now, remember }) {
   const appId = id(env[prefix+'APP_ID']), installation = id(env[prefix+'INSTALLATION_ID']);
   let key, error = null, cached = null, pending = null;
   if (enabled) {
@@ -56,7 +56,7 @@ export function makeSinkApp({ prefix, env, repo, enabled, fetchImpl, now, rememb
       method:'POST', redirect:'error', signal:AbortSignal.timeout(10000),
       headers:{ authorization:`Bearer ${jwt}`, accept:'application/vnd.github+json',
         'content-type':'application/json', 'user-agent':'custom-github-mcp', 'x-github-api-version':'2022-11-28' },
-      body:JSON.stringify({ repositories:[repo.split('/')[1]], permissions:{ contents:'write', metadata:'read' } }),
+      body:JSON.stringify({ ...(repoId?{repository_ids:[repoId]}:{repositories:[repo.split('/')[1]]}), permissions:{ contents:'write', metadata:'read' } }),
     });
     if (res.status !== 201) {
       await res.body?.cancel().catch(()=>{});
@@ -68,8 +68,9 @@ export function makeSinkApp({ prefix, env, repo, enabled, fetchImpl, now, rememb
     }
     const d = await res.json(), p = d?.permissions, list = d?.repositories;
     if (typeof d?.token === 'string' && d.token) remember(d.token); // even a refused grant must not be echoed
+    if (repoId && list?.length===1 && list[0]?.id!==repoId) throw fail('dest_mismatch');
     if (!Array.isArray(list) || list.length !== 1 || typeof list[0]?.full_name !== 'string' ||
-        list[0].full_name.toLowerCase() !== repo.toLowerCase() ||
+        (repoId ? list[0].id!==repoId : list[0].full_name.toLowerCase() !== repo.toLowerCase()) ||
         (d.repository_selection !== undefined && d.repository_selection !== 'selected') ||
         (d.installation_id !== undefined && String(d.installation_id) !== installation) ||
         !p || p.contents !== 'write' || p.metadata !== 'read' ||
