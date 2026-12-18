@@ -19,7 +19,7 @@ const marker = `.mcp-receipts/v1/${stream}/1-2.json`;
 const segment = `runner-logs/2026-12/pc/${stream}/1-2.jsonl`;
 const win = process.platform === 'win32';
 function root(t) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'row9-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'row9-')));
   t.after(() => fs.rmSync(dir,{recursive:true,force:true,maxRetries:5}));
   return dir;
 }
@@ -229,8 +229,8 @@ test('R1 50 MiB existing day: bounded tail reads and only appended bytes written
   const before=fs.statSync(file);
   let reads=0,writes=0;
   const r=await publishBatch(seal(dir),{point(op,p,n){
-    if (p===file && op==='read') reads+=n;
-    if (p===file && op==='write') writes+=n;
+    if (path.relative(p,file)==='' && op==='read') reads+=n;
+    if (path.relative(p,file)==='' && op==='write') writes+=n;
   }});
   assert.equal(r.state,'published');
   const after=fs.statSync(file);
@@ -295,13 +295,29 @@ test('R5 missing final LF gets exactly one separator',async t=>{
   await check(b,'already_published');
   assert.equal(read(dir,day),'{}\n'+line+line);
 });
+test('R6 Windows differently cased binding and path-only alias share one receipt',
+  {skip:win?false:'Requires a case-insensitive Windows filesystem'},async t=>{
+    const dir=root(t);
+    const alias=path.join(path.dirname(dir),path.basename(dir).toUpperCase());
+    assert.notEqual(alias,dir);
+    const destination=bindFileRoot(alias);
+    const batch=seal(alias);
+    await check(batch);
+    const saved=JSON.parse(JSON.stringify(destination));
+    saved.path=dir;
+    saved.realPath=saved.realPath.toUpperCase();
+    assert.notEqual(saved.realPath,fs.realpathSync.native(dir));
+    await check({...batch,destination:saved},'already_published');
+    assert.equal(read(dir,day),line.repeat(2));
+  });
 test('R6 linked ancestor allowed; persisted binding rejects redirected ancestor',async t=>{
   const a=root(t), b=root(t), alias=path.join(root(t),'alias');
   for (const d of [a,b]) fs.mkdirSync(path.join(d,'root'));
   fs.symlinkSync(a,alias,win?'junction':'dir');
   const dir=path.join(alias,'root')+path.sep;
   const batch={...seal(dir),destination:JSON.parse(JSON.stringify(bindFileRoot(dir)))};
-  await check(batch);
+  await check(seal(dir));
+  await check(batch,'already_published');
   assert.equal(read(path.join(a,'root'),day),line.repeat(2));
   fs.unlinkSync(alias);
   fs.symlinkSync(b,alias,win?'junction':'dir');

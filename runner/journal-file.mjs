@@ -19,6 +19,7 @@ const match = ok => { if (!ok) fail('receipt_divergent'); };
 const stat = p => fs.lstat(p).catch(e => { if (e.code!=='ENOENT') throw e; });
 const ignoreGone = e => { if (e.code!=='ENOENT') throw e; };
 const started = Math.floor(performance.timeOrigin);
+const rootKey = p => process.platform==='win32' ? p.toLowerCase() : p;
 
 // Persist this result with the stream, not a freshly resolved path on retry.
 export function bindFileRoot(dir) {
@@ -303,11 +304,11 @@ export async function publishBatch(batch,{point=()=>{}}={}) {
       if (realPath) return halt('dest_mismatch');
       await fs.mkdir(p,{recursive:true,mode:0o700});
     }
-    const bound=bindFileRoot(p);
-    // Row 7 path-only bindings must already be canonical. New bindings keep
-    // both the configured path and the native result across restarts.
-    if ((realPath??p)!==bound.realPath) return halt('dest_mismatch');
-    const root=bound.realPath;
+    // A saved native path is a snapshot: never resolve it again through a
+    // possibly redirected ancestor. Legacy path-only batches bind on entry.
+    const pinned=realPath===undefined ? bindFileRoot(p).realPath : realPath;
+    const root=bindFileRoot(p).realPath;
+    if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
     return await locked(root,async()=>{
       await point('locked',root);
       return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
