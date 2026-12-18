@@ -45,6 +45,9 @@ export function frontier(paths,r) {
   return found?'present':next===r.first?'new':'divergent';
 }
 
+// Only the final byte is needed, including for large local days.
+export const daySeparator = last => last === undefined || last === 10 ? Buffer.alloc(0) : Buffer.from('\n');
+
 export function projectBytes(batch) {
   const {stream,first,last,sha256,sink}=batch;
   const bytes=Buffer.from(batch.bytes);

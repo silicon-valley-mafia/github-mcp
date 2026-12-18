@@ -1,200 +1,319 @@
-// File projection only. The caller serializes writers per private root (including
-// recovery before another batch); no live legacy writer or directory mutations.
-// Retain a range intent with original sizes and prefix hashes. Rebuild a day
-// from its verified prefix plus frozen bytes in a fresh sibling, fsync, rename,
-// sync directory. A killed append leaves only disposable scratch. Replay accepts
-// an exact completed span or repairs a matching torn suffix, never guesses from
-// line contents. Tail, intent and final receipt use link for atomic no-replace
-// publication. Receipt last; retain offsets to verify replays after later appends.
-// Windows has no portable directory fsync in Node; sharing violations retry.
+// One private, local filesystem root. Acquire a process claim before checking
+// the single pending intent. Existing days append in place; only new days use
+// rename. A retry verifies the pre-tail and the exact span before truncating a
+// matching partial append. Sync data and offsets, link receipt, replace frontier,
+// then unlink intent. No ack here. Windows lacks portable directory fsync.
 import fs from 'node:fs/promises';
+import {realpathSync,lstatSync} from 'node:fs';
 import path from 'node:path';
-import {createHash, randomUUID} from 'node:crypto';
-import {projectBytes, receiptPath, parseReceipt, verifyReceipt, frontier} from './journal-receipt.mjs';
+import {createHash,randomUUID} from 'node:crypto';
+import {projectBytes,receiptPath,parseReceipt,verifyReceipt,daySeparator,frontier} from './journal-receipt.mjs';
 
-const chunk = 64 * 1024;
-const halt = code => ({state:'halted', code});
-function requireMatch(ok) {
-  if (!ok) throw Error('receipt_divergent');
+const chunk = 65536;
+const hash = data => createHash('sha256').update(data).digest('hex');
+const json = x => JSON.stringify(x)+'\n';
+const halt = code => ({state:'halted',code});
+const retry = code => ({state:'retry',code});
+const fail = code => { throw Object.assign(Error(code),{reason:code}); };
+const match = ok => { if (!ok) fail('receipt_divergent'); };
+const stat = p => fs.lstat(p).catch(e => { if (e.code!=='ENOENT') throw e; });
+const ignoreGone = e => { if (e.code!=='ENOENT') throw e; };
+const started = Math.floor(performance.timeOrigin);
+const rootKey = p => process.platform==='win32' ? p.toLowerCase() : p;
+
+// Persist this result with the stream, not a freshly resolved path on retry.
+export function bindFileRoot(dir) {
+  const p = path.resolve(dir);
+  if (!lstatSync(p).isDirectory()) fail('unsafe_path');
+  return {kind:'file',path:p,realPath:realpathSync.native(p)};
 }
-const stat = p => fs.lstat(p).catch(e => {
-  if (e.code !== 'ENOENT') throw e;
-});
+
+function classify(e) {
+  if (e.reason==='root_locked') return retry(e.reason);
+  if (e.reason) return halt(e.reason);
+  if (e instanceof SyntaxError) return halt('receipt_divergent');
+  switch (e.code) {
+    case 'ENOSPC': case 'EDQUOT': return halt('disk_full');
+    case 'EROFS': return halt('read_only');
+    case 'EACCES': return halt('access_denied');
+    case 'EPERM':
+      if (e.syscall==='link') return halt('fs_unsupported');
+      return process.platform==='win32' && ['open','rename','unlink','write','ftruncate'].includes(e.syscall)
+        ? retry('file_io') : halt('access_denied');
+    case 'ENOSYS': case 'ENOTSUP': case 'EOPNOTSUPP': case 'EXDEV': return halt('fs_unsupported');
+    case 'EBUSY': case 'EAGAIN': case 'EINTR': case 'EMFILE': case 'ENFILE':
+    case 'ENOENT': case 'EEXIST': case 'EIO': return retry('file_io');
+    default: return halt('file_io');
+  }
+}
 
 async function syncDir(dir) {
-  if (process.platform === 'win32') return;
-  const h = await fs.open(dir, 'r');
+  if (process.platform==='win32') return;
+  const h=await fs.open(dir,'r');
   try { await h.sync(); } finally { await h.close(); }
 }
 
-// Walk components before opening or creating anything under the bound root.
-async function directory(dir, create = false) {
-  const parent = path.dirname(dir);
-  if (parent === dir) return true;
-  if (!await directory(parent, create)) return false;
-  const s = await stat(dir);
-  if (s) {
-    if (!s.isDirectory()) throw Error('unsafe_path');
-  } else {
-    if (!create) return false;
-    await fs.mkdir(dir, {mode:0o700});
-    await syncDir(parent);
+// Publish an exclusive, uniquely named claim BEFORE listing contenders. Of
+// simultaneous claimants at most one can see no other live claim. Never steal
+// a shared pathname (two stale-lock cleaners cannot remove a new owner's lock).
+// Unknown live PIDs, including possible PID reuse, conservatively block.
+async function locked(root,work) {
+  const name=`.mcp-lock-${process.pid}-${started}-${randomUUID()}`;
+  const claim=path.join(root,name);
+  const h=await fs.open(claim,'wx',0o600);
+  try {
+    await h.close();
+    for (const other of await fs.readdir(root)) {
+      if (other===name || !other.startsWith('.mcp-lock-')) continue;
+      const m=/^\.mcp-lock-(\d+)-(\d+)-[a-f0-9-]+$/.exec(other);
+      if (!m) fail('root_locked');
+      const pid=Number(m[1]);
+      if (pid!==process.pid || Number(m[2])>=started) {
+        try { process.kill(pid,0); fail('root_locked'); }
+        catch (e) { if (e.code!=='ESRCH') fail('root_locked'); }
+      }
+      await fs.unlink(path.join(root,other)).catch(ignoreGone);
+    }
+    return await work();
+  } finally { await fs.unlink(claim); }
+}
+
+// Resolve ancestors only at binding. Refuse links below the canonical root.
+async function regular(p) {
+  const s=await stat(p);
+  if (s && !s.isFile()) fail('unsafe_path');
+  return s;
+}
+async function parents(root,p,create=false) {
+  let dir=root;
+  for (const part of path.relative(root,path.dirname(p)).split(path.sep).filter(Boolean)) {
+    if (part==='..') fail('unsafe_path');
+    const parent=dir;
+    dir=path.join(dir,part);
+    const s=await stat(dir);
+    if (s && !s.isDirectory()) fail('unsafe_path');
+    if (!s) {
+      if (!create) return false;
+      await fs.mkdir(dir,{mode:0o700});
+      await syncDir(parent);
+    }
   }
   return true;
 }
 
-async function regular(p) {
-  if (!await directory(path.dirname(p))) return;
-  const s = await stat(p);
-  if (s && !s.isFile()) throw Error('unsafe_path');
-  return s;
-}
-
-async function ranges(root, folder, receipt) {
-  const dir = path.join(root, folder, receipt.stream);
-  const names = await directory(dir) ? await fs.readdir(dir) : [];
-  return frontier(names.map(n => `.mcp-receipts/v1/${receipt.stream}/${n}`), receipt);
-}
-
-async function atomic(p, replace, write, point) {
-  const dir = path.dirname(p);
-  await directory(dir, true);
-  // Scratch is outside receipt/intent listings, on the same filesystem.
-  const scratch = replace ? dir : path.dirname(dir);
-  const tmp = path.join(scratch, `.mcp-${randomUUID()}.tmp`);
-  const h = await fs.open(tmp, 'wx', 0o600);
+async function atomic(ctx,p,data,kind,replace=false) {
+  const {root,point}=ctx;
+  await parents(root,p,true);
+  const dir=path.dirname(p);
+  const tmp=path.join(root,`.mcp-${randomUUID()}.tmp`);
+  const h=await fs.open(tmp,'wx',0o600);
   try {
-    try {
-      await write(h);
-      await h.sync();
-    } finally { await h.close(); }
-    point('temp', p);
-    if (replace) await fs.rename(tmp, p);
-    else await fs.link(tmp, p);
-    point(replace ? 'rename' : 'link', p);
+    try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
+    point(`${kind}-temp`,p);
+    if (replace) await fs.rename(tmp,p);
+    else await fs.link(tmp,p);
+    point(`${kind}-${replace?'rename':'link'}`,p);
     await syncDir(dir);
-  } finally {
-    await fs.unlink(tmp).catch(e => { if (e.code !== 'ENOENT') throw e; });
-  }
+  } finally { await fs.unlink(tmp).catch(ignoreGone); }
 }
 
-// Hash and optionally copy exactly the old prefix without buffering a day.
-async function prefix(p, size, out) {
-  const hash = createHash('sha256');
-  if (size) {
-    const h = await fs.open(p, 'r');
-    try {
-      const buf = Buffer.alloc(chunk);
-      let pos = 0, last;
-      while (pos < size) {
-        const {bytesRead:n} = await h.read(buf, 0, Math.min(chunk, size-pos), pos);
-        requireMatch(n);
-        const part = buf.subarray(0,n);
-        hash.update(part);
-        if (out) await out.writeFile(part);
-        pos += n;
-        last = part.at(-1);
+async function slice(p,pos,len,point) {
+  if (!len) return Buffer.alloc(0);
+  const h=await fs.open(p,'r');
+  try {
+    const buf=Buffer.alloc(len);
+    let n=0;
+    while (n<len) {
+      const {bytesRead}=await h.read(buf,n,len-n,pos+n);
+      match(bytesRead);
+      n+=bytesRead;
+      point('read',p,bytesRead);
+    }
+    return buf;
+  } finally { await h.close(); }
+}
+
+// One 8-byte slot per sequence, not one file per intent. Sorted target i
+// uses slot first+i (there cannot be more targets than records). Slot zero
+// caches the receipt directory change stamp to detect out-of-band additions.
+async function writeAt(p,pos,buf) {
+  const h=await fs.open(p,await regular(p)?'r+':'wx+',0o600);
+  try {
+    let n=0;
+    while (n<buf.length) {
+      const {bytesWritten}=await h.write(buf,n,buf.length-n,pos+n);
+      match(bytesWritten);
+      n+=bytesWritten;
+    }
+    await h.sync();
+  } finally { await h.close(); }
+}
+const stamp=async dir => {
+  const buf=Buffer.alloc(8);
+  buf.writeBigInt64LE((await fs.stat(dir,{bigint:true})).mtimeNs);
+  return buf;
+};
+
+async function inspect(ctx,rel,bytes,saved,offset) {
+  const {root,point,tail,published}=ctx;
+  const p=path.join(root,rel);
+  await parents(root,p);
+  const s=await regular(p);
+  const size=s?.size??0;
+  if (published) {
+    match(s && Number.isSafeInteger(offset) && offset>=0 && size>=offset+bytes.length);
+    match(!tail || (offset===0 && size===bytes.length));
+    if (offset) match((await slice(p,offset-1,1,point))[0]===10);
+    match(hash(await slice(p,offset,bytes.length,point))===hash(bytes));
+    return;
+  }
+  const pre=saved?saved.size:size;
+  match(Number.isSafeInteger(pre) && pre>=0 && pre<=size);
+  if (tail) match(!pre && (saved || !s));
+  const n=Math.min(pre,4096);
+  const end=await slice(p,pre-n,n,point);
+  const sep=daySeparator(end.at(-1));
+  const data=Buffer.concat([sep,bytes]);
+  const base={day:rel,size:pre,tailHash:hash(end),appendSha:hash(data),fresh:saved?saved.fresh:!s};
+  if (saved) {
+    match(typeof saved.fresh==='boolean' && json(saved)===json(base));
+    match(saved.fresh ? pre===0 : !!s);
+  }
+  const length=size-pre;
+  match(length<=data.length);
+  const complete=length===data.length;
+  if (length) {
+    const actual=await slice(p,pre,length,point);
+    match(complete ? hash(actual)===base.appendSha : actual.equals(data.subarray(0,length)));
+  }
+  match(!base.fresh || !s || complete);
+  return {base,p,data,complete,offset:pre+sep.length};
+}
+
+async function apply(ctx,{base,p,data,complete}) {
+  const {root,point,tail}=ctx;
+  if (base.fresh && !complete) {
+    await atomic(ctx,p,data,tail?'segment':'day',!tail);
+    return;
+  }
+  const h=await fs.open(p,'r+');
+  try {
+    if (!complete) {
+      await h.truncate(base.size);
+      let n=0;
+      while (n<data.length) {
+        const len=n?data.length-n:Math.ceil(data.length/2);
+        const {bytesWritten}=await h.write(data,n,len,base.size+n);
+        match(bytesWritten);
+        n+=bytesWritten;
+        point('write',p,bytesWritten);
+        if (n<data.length) point('mid-append',p);
       }
-      requireMatch(last === 10);
-    } finally { await h.close(); }
-  }
-  return hash.digest('hex');
+    }
+    await h.sync();
+  } finally { await h.close(); }
+  if (base.fresh) await syncDir(path.dirname(p));
 }
 
-async function inspect(p, bytes, base, published, tail) {
-  const s = await regular(p);
-  const {size, hash} = base;
-  requireMatch(Number.isSafeInteger(size) && size >= 0 && (!tail || !size));
-  const length = (s?.size ?? 0) - size;
-  requireMatch(length >= 0 && (length <= bytes.length || (published && !tail)));
-  requireMatch(await prefix(p, size) === hash);
-  const n = Math.min(length, bytes.length);
-  if (n) {
-    const h = await fs.open(p, 'r');
-    try {
-      const buf = Buffer.alloc(n);
-      let pos = 0;
-      while (pos < n) {
-        const {bytesRead:k} = await h.read(buf,pos,n-pos,size+pos);
-        requireMatch(k);
-        pos += k;
-      }
-      requireMatch(buf.equals(bytes.subarray(0,n)));
-    } finally { await h.close(); }
+async function project(ctx,{files,receipt},state) {
+  const {root,point}=ctx;
+  const {first,last,stream,sha256,paths}=receipt;
+  const marker=path.join(root,receiptPath(receipt));
+  const dir=path.dirname(marker);
+  const checkpoint=path.join(dir,'frontier.json');
+  const index=path.join(dir,'offsets.bin');
+  const intent=path.join(root,'.mcp-pending.json');
+  const exists=await parents(root,marker);
+  const hasIntent=await regular(intent);
+  const pending=hasIntent ? JSON.parse(await fs.readFile(intent,'utf8')) : null;
+  if (hasIntent) match(pending && parseReceipt(Buffer.from(json(pending.receipt))));
+  if (pending) {
+    if (pending.receipt?.stream!==stream) fail('root_locked');
+    match(verifyReceipt(pending.receipt,receipt) && Array.isArray(pending.bases) &&
+      pending.bases.length===paths.length && pending.bases.every(Boolean));
   }
-  const complete = n === bytes.length;
-  requireMatch(complete || (!published && !(tail && s)));
-  return complete;
+  const hasFrontier=await regular(checkpoint);
+  const f=hasFrontier?JSON.parse(await fs.readFile(checkpoint,'utf8')):null;
+  if (hasFrontier) match(f && Object.keys(f).sort().join()==='count,sha,through');
+  const through=f?.through??0;
+  if (f) match(Number.isSafeInteger(through) && through>0 && Number.isSafeInteger(f.count) &&
+    f.count>0 && f.count<=through && /^[a-f0-9]{64}$/.test(f.sha));
+  const published=!!await regular(marker);
+  ctx.published=published;
+  const indexed=await regular(index);
+  if (f) match(indexed && indexed.size>=8*(f.count+1));
+  // Only an outstanding root intent can be beyond the committed frontier.
+  // Normal lookups probe the exact receipt, never enumerate historical names.
+  // Reconcile an external directory change or interrupted metadata update.
+  if (exists && (!f || !indexed || indexed.size<8 ||
+      !(await slice(index,0,8,point)).equals(await stamp(dir)))) {
+    point('rescan',dir);
+    const names=(await fs.readdir(dir)).filter(n=>n!=='frontier.json' && n!=='offsets.bin');
+    const ranges=names.map(n=>`.mcp-receipts/v1/${stream}/${n}`);
+    match(frontier(ranges,receipt)===(published?'present':'new'));
+    match(names.length===(f?.count??0)+Number(published && last>through));
+  }
+  match(last<=through ? published : first===through+1 && (!published || pending));
+  if (last===through) match(f.sha===sha256);
+  if (published) match(verifyReceipt(parseReceipt(await fs.readFile(marker)),receipt) && indexed);
+  else match(state==='sealed');
+  const offsets=published ? await slice(index,8*first,8*paths.length,point) : Buffer.alloc(8*paths.length);
+  const targets=[];
+  for (const [i,rel] of paths.entries()) {
+    const t=await inspect(ctx,rel,files.get(rel),pending?.bases[i],offsets.readDoubleLE(i*8));
+    if (!published) { targets.push(t); offsets.writeDoubleLE(t.offset,i*8); }
+  }
+  if (!published) {
+    if (!pending) await atomic(ctx,intent,json({receipt,bases:targets.map(t=>t.base)}),'intent');
+    else await syncDir(root);
+    for (const t of targets) {
+      await apply(ctx,t);
+      point('after-target',t.p);
+    }
+    await parents(root,marker,true);
+    await writeAt(index,8*first,offsets);
+    point('before-receipt',marker);
+    await atomic(ctx,marker,json(receipt),'receipt');
+  } else if (pending) await syncDir(dir);
+  if (last>through) {
+    await atomic(ctx,checkpoint,json({through:last,sha:sha256,count:(f?.count??0)+1}),'frontier',true);
+  }
+  if (!published || pending) {
+    await syncDir(dir);
+    await writeAt(index,0,await stamp(dir));
+    await fs.unlink(intent);
+    await syncDir(root);
+  }
+  const result=published?'already_published':'published';
+  return {state:result,code:result};
 }
 
-export async function publishBatch(batch, {point = () => {}} = {}) {
-  const {kind, path:root} = batch?.destination ?? {};
-  if (kind !== 'file' || typeof root !== 'string' || !path.isAbsolute(root) ||
-      root.includes('\0') || path.resolve(root) !== root) return halt('dest_mismatch');
+export async function publishBatch(batch,{point=()=>{}}={}) {
+  const {kind,path:dir,realPath}=batch?.destination??{};
+  if (kind!=='file' || typeof dir!=='string' || !path.isAbsolute(dir) || dir.includes('\0'))
+    return halt('dest_mismatch');
   let projection;
   try {
-    if (batch.state !== 'sealed' || batch.id !== `${batch.stream}/${batch.first}-${batch.last}`)
-      return halt('invalid_batch');
-    projection = projectBytes(batch);
+    if (!['sealed','uploaded','acked'].includes(batch.state) ||
+        batch.id!==`${batch.stream}/${batch.first}-${batch.last}`) return halt('invalid_batch');
+    projection=projectBytes(batch);
   } catch { return halt('invalid_batch'); }
-  const {receipt, files, sink} = projection;
-  const tail = sink === 'tail';
-  const marker = path.join(root, receiptPath(receipt));
-  const intent = path.join(root, '.mcp-intents/v1', receipt.stream, path.basename(marker));
-  const json = x => JSON.stringify(x) + '\n';
   try {
-    const status = await ranges(root, '.mcp-receipts/v1', receipt);
-    const stage = await ranges(root, '.mcp-intents/v1', receipt);
-    const published = status === 'present';
-    requireMatch(status !== 'divergent' && stage !== 'divergent');
-    if (published) {
-      requireMatch(stage === 'present' && await regular(marker));
-      requireMatch(verifyReceipt(parseReceipt(await fs.readFile(marker)), receipt));
+    const p=path.resolve(dir);
+    if (!await stat(p)) {
+      if (realPath) return halt('dest_mismatch');
+      await fs.mkdir(p,{recursive:true,mode:0o700});
     }
-    const targets = receipt.paths.map(rel => ({p:path.join(root,rel), bytes:files.get(rel)}));
-    let bases = [];
-    if (stage === 'present') {
-      requireMatch(await regular(intent));
-      const saved = JSON.parse(await fs.readFile(intent,'utf8'));
-      requireMatch(verifyReceipt(saved?.receipt,receipt) && Array.isArray(saved.bases) &&
-        saved.bases.length === targets.length && saved.bases.every(b => b && typeof b.hash === 'string'));
-      bases = saved.bases;
-    } else {
-      for (const {p} of targets) {
-        const existing = await regular(p);
-        requireMatch(!tail || !existing);
-        const size = existing?.size ?? 0;
-        bases.push({size,hash:await prefix(p,size)});
-      }
-    }
-    // Validate every target before changing even the first one.
-    for (const [i,t] of targets.entries()) {
-      t.complete = await inspect(t.p,t.bytes,bases[i],published,tail);
-    }
-    if (published) return {state:'already_published',code:null};
-    if (stage === 'new') {
-      await atomic(intent,false,h => h.writeFile(json({receipt,bases})),point);
-    }
-    for (const [i,{p,bytes,complete}] of targets.entries()) {
-      if (complete) { await syncDir(path.dirname(p)); continue; }
-      await atomic(p,!tail,async h => {
-        if (!tail) {
-          requireMatch(await prefix(p,bases[i].size,h) === bases[i].hash);
-          const cut = Math.floor(bytes.length/2);
-          await h.writeFile(bytes.subarray(0,cut));
-          point('mid-append',p);
-          await h.writeFile(bytes.subarray(cut));
-        } else await h.writeFile(bytes);
-      },point);
-    }
-    point('before-receipt',marker);
-    await atomic(marker,false,h => h.writeFile(json(receipt)),point);
-    return {state:'published',code:null};
-  } catch (e) {
-    if (e.message === 'unsafe_path') return halt('unsafe_path');
-    if (e.message === 'receipt_divergent' || e instanceof SyntaxError) return halt('receipt_divergent');
-    return {state:'retry',code:'file_io'};
-  }
+    // A saved native path is a snapshot: never resolve it again through a
+    // possibly redirected ancestor. Legacy path-only batches bind on entry.
+    const pinned=realPath===undefined ? bindFileRoot(p).realPath : realPath;
+    const root=bindFileRoot(p).realPath;
+    if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
+    return await locked(root,async()=>{
+      await point('locked',root);
+      return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
+    });
+  } catch (e) { return classify(e); }
 }
 
 // Existing JSONL only. Backpressure at each yield; memory O(chunk + largest row).
