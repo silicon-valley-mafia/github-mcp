@@ -50,6 +50,7 @@ check('byte threshold, payload snapshot and closing the last group',async t=>{
   const obj={x:1},a=w.append('tail','r',obj); obj.x=2;
   const b=w.append('tail','r',obj); assert.equal(w.stats().commits,1);
   w.close(); w.close(); assert.deepEqual(await Promise.all([a,b]),[1,2]);
+  assert.throws(()=>w.stats(),{code:'journal_closed'});
   assert.deepEqual(rows(s.seal('tail',2)).map(r=>r.body.x),[1,2]); await assert.rejects(w.append('tail','r',3),{code:'journal_closed'});
 });
 check('persistent shared quotas include old rows and UTF-8 bytes; prune alone releases capacity',async t=>{
@@ -65,6 +66,39 @@ check('persistent shared quotas include old rows and UTF-8 bytes; prune alone re
   await assert.rejects(next.append('audit','k','雪'),full); assert.equal(s.prune(Number.MAX_SAFE_INTEGER),1);
   assert.equal(next.stats().sinks.audit.usedBytes,0); await next.append('audit','k','雪');
   assert.equal(next.stats().sinks.tail.usedRecords,1); await assert.rejects(next.append('unknown','k',1),{code:'journal_argument'});
+});
+check('a sealed store above the page cap opens; ack and prune shrink it and restore admission',async t=>{
+  const f=fixture(t),s=f.store(),file=path.join(f.dir,'spool.sqlite3'),MiB=1024*1024;
+  const payload='x'.repeat(MiB),ids=[];
+  // Row 3 creates this file without writer tables or triggers. Seal in small batches to
+  // exceed the real default page cap without allocating the whole backlog in JS.
+  for(let i=0;i<60;i++){
+    s.append('audit','k',payload);
+    if(i%4===3) ids.push(s.seal('audit',4).id);
+  }
+  s.close(); // checkpoint: the main file itself, not just its WAL, is oversize
+  const {DatabaseSync}=await import('node:sqlite'),probe=new DatabaseSync(file);
+  try {
+    const pageSize=probe.prepare('PRAGMA page_size').get().page_size;
+    const pages=Math.floor((256*MiB-16*MiB-8*MiB)/(2*pageSize+24));
+    assert.ok(fs.statSync(file).size>pages*pageSize,'fixture exceeds the writer ceiling');
+    const w=f.writer({groupMs:0}),drain=f.store(); // first writer on an already oversized file
+    assert.equal(probe.prepare('PRAGMA auto_vacuum').get().auto_vacuum,2);
+    assert.equal(w.stats().sinks.audit.usedRecords,60);
+    assert.ok(7*Object.values(w.stats().sinks).reduce((n,s)=>n+s.maxBytes,0)<pages*pageSize);
+    // Tail is empty and below its quota, so this refusal is physical, not a quota-trigger abort.
+    await assert.rejects(w.append('tail','k',payload),full);
+    assert.equal(w.stats().sinks.tail.usedRecords,0);
+    assert.equal(drain.prune(Number.MAX_SAFE_INTEGER),0);
+    for(const id of ids){ drain.markUploaded(id,'fixture'); drain.ack(id); }
+    assert.equal(drain.prune(Number.MAX_SAFE_INTEGER),ids.length);
+    assert.equal(probe.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy,0);
+    assert.ok(fs.statSync(file).size<pages*pageSize,'prune returned disk pages');
+    assert.equal(w.stats().sinks.audit.usedBytes,0);
+    assert.equal(await w.append('tail','k',payload),61);
+    w.close();
+    assert.equal(await f.writer({groupMs:0}).append('audit','k','after restart'),62);
+  } finally { probe.close(); }
 });
 check('lock and failed COMMIT reject every waiter and roll back all charges',async t=>{
   const f=fixture(t),w=f.writer({groupSize:2}),s=f.store(),{DatabaseSync}=await import('node:sqlite');

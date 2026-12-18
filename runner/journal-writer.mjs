@@ -4,7 +4,11 @@ import path from 'node:path';
 import { journalAvailable, openJournal } from './journal-store.mjs';
 const SQLite = journalAvailable().ok ? (await import('node:sqlite')).DatabaseSync : null;
 const KiB = 1024, MiB = KiB * KiB;
-const defaults = Object.fromEntries(['audit','tail'].map(s => [s, {maxBytes: 64*MiB, maxRecords: 100000}]));
+// Both sinks together: 12 MiB charged, plus the sealed JSONL copy. Even if every
+// charged byte is in a kind that JSON escapes sixfold, both copies cost <= 84 MiB.
+// Leave space for envelopes, indexes and page slack; bound single-record batches too.
+// Existing files retain their stored policy. Receipts supplied to the store are separate.
+const defaults = Object.fromEntries(['audit','tail'].map(s => [s, {maxBytes: 6*MiB, maxRecords: 8192}]));
 const err = (code, message, cause) => Object.assign(new Error(message, {cause}), {code});
 const full = () => err('journal_full', 'journal capacity exhausted; no record evicted');
 function integer(n, lo, hi) {
@@ -52,9 +56,10 @@ export function openJournalWriter({dir, name='spool.sqlite3', log, groupSize=64,
   limits, walHighWaterBytes=8*MiB} = {}) {
   if (!SQLite) return openJournal({dir,name,log}); // row 3: one clear warning, no file, null
   integer(groupSize,1,4096); integer(groupMs,0,60000); integer(groupBytes,1,4*MiB); integer(walHighWaterBytes,64*KiB,16*MiB);
-  const store = openJournal({dir,name,log}); // applies row 3 path/permissions/schema/integrity checks
+  // Store-open checks retain their JOURNAL_* codes; writer operations report lower-case journal_*.
+  const store = openJournal({dir,name,log});
   const file = path.resolve(dir,name);
-  let db, policy, put, usage;
+  let db, policy, put, usage, applyPageLimit;
   const tx = fn => {
     db.exec('BEGIN IMMEDIATE'); // bounded busy handler spans processes; quota and INSERT share this lock
     try { const r=fn(); db.exec('COMMIT'); return r; }
@@ -68,11 +73,18 @@ export function openJournalWriter({dir, name='spool.sqlite3', log, groupSize=64,
     // Bound the main DB and leave room for a pinned WAL plus a whole transaction. With
     // cache_spill off, dirty pages are emitted at commit. Leave 16 MiB for shared overhead/headroom.
     const pages = Math.floor((256*MiB-16*MiB-walHighWaterBytes)/(2*pragma('page_size')+24));
-    if (pragma(`max_page_count=${pages}`)!==pages) throw full();
+    const setLimit = db.prepare(`PRAGMA max_page_count=${pages}`);
+    // SQLite clamps this connection's ceiling to at least the current size. An oversize
+    // store can open and reuse pages; inserts needing new pages still get SQLITE_FULL.
+    applyPageLimit = () => { if (setLimit.get().max_page_count < pages) throw full(); };
     if (pragma('journal_mode')!=='wal' || pragma('synchronous')!==2 || pragma('foreign_keys')!==1 ||
       pragma('busy_timeout')!==750 || pragma('cache_spill')!==0 || (process.platform==='darwin' && pragma('fullfsync')!==1))
       throw err('journal_config','could not verify durable writer settings');
-    policy=tx(()=>configure(db,limits));
+    policy=tx(()=>{
+      // A store-only backlog may have no free pages for the initial quota table/index.
+      // Install and seed it before clamping the connection, under the same write lock.
+      const result=configure(db,limits); applyPageLimit(); return result;
+    });
     put=db.prepare('INSERT INTO records(sink,kind,body,created_ms) VALUES(?,?,?,?)');
     usage=db.prepare('SELECT * FROM writer_capacity ORDER BY sink');
   } catch(e) { try { db?.close(); } catch {} throw classify(e); }
@@ -87,6 +99,7 @@ export function openJournalWriter({dir, name='spool.sqlite3', log, groupSize=64,
       if (walSize()>walHighWaterBytes) db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       const results=tx(()=>{
         // Recheck under the write lock: another process may have advanced the WAL meanwhile.
+        applyPageLimit(); // ratchet back down after another connection prunes an oversize file
         const free=fs.statfsSync(path.dirname(file));
         if (walSize()>walHighWaterBytes || free.bavail*free.bsize < 64*MiB) throw full();
         return group.map(r=>{
@@ -116,7 +129,9 @@ export function openJournalWriter({dir, name='spool.sqlite3', log, groupSize=64,
       else if (!timer) timer=setTimeout(flush,groupMs); // referenced: an outstanding acknowledgement keeps Node alive
     }); },
     flush,
-    stats() { return {commits, queuedRecords:queue.length, queuedBytes, walBytes:walSize(), walHighWaterBytes,
+    stats() {
+      if (closed) throw err('journal_closed','journal writer is closed');
+      return {commits, queuedRecords:queue.length, queuedBytes, walBytes:walSize(), walHighWaterBytes,
       sinks:Object.fromEntries(usage.all().map(r=>[r.sink,{usedBytes:r.used_bytes,maxBytes:r.max_bytes,usedRecords:r.used_records,maxRecords:r.max_records}]))}; },
     close() { if (!closed) { closed=true; flush(); db.close(); } },
   };
