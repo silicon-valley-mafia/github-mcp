@@ -101,9 +101,9 @@ about your computer, you or your token. (On GitHub Actions it is the run id with
 
 Off unless you set **both** `LOCAL_LOG_TAIL=on` and `LOG_KEEP_REPO=owner/repo` (a private repository your token can
 write). Then a short diagnostic tail of this server (at most `LIVE_LOG_MAX_KB`, default 256 KB, kept in memory) is
-written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` in that repository's default branch: every
+written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` on `LOG_KEEP_BRANCH` (default: the repository's default branch): every
 `LIVE_LOG_EVERY_MIN` minutes (default 30) and when the server stops. One file per start (`run-local-<12 hex>.txt`,
-the `boot` id above), replaced each time. It uses your main token. `server_info` shows `local_log_tail` while it is on.
+the `boot` id above), replaced each time. Its upload identity is configured separately below. `server_info` shows `local_log_tail` while it is on.
 
 **What is in it.** Not the console. Only diagnostic records the server itself makes, one per line:
 `<UTC time> <level> <event> key=value ...`, for example `2026-12-18T08:00:00.000Z info message method=tools/call
@@ -126,6 +126,17 @@ a SIGTERM from another program is a kill. This tail lives in memory: it is a pre
 
 Unset, `off`, `0`, `false` and `no` all mean off and print nothing; `on` without a usable `LOG_KEEP_REPO`, or any
 other value, prints one line saying why the tail is off.
+
+### Upload identities (PC only)
+
+| Upload | Select identity | Dedicated credential | Destination branch |
+|---|---|---|---|
+| Audit repository | `MCP_AUDIT_UPLOAD_AUTH` | `AUDIT_LOG_TOKEN` | `AUDIT_LOG_BRANCH` or repository default |
+| Console tail | `MCP_TAIL_UPLOAD_AUTH` | `LOG_KEEP_TOKEN` | `LOG_KEEP_BRANCH` or repository default |
+
+`token` uses only that sink's credential. `main` explicitly uses the primary token, not a reserve or extra token. With the selector unset, a dedicated token alone selects `token`; with neither dedicated token nor App configuration the existing tool-client routing is preserved. `app` is not yet supported; missing, ambiguous or invalid credentials never fall back to another identity. Setting an identity does not enable an upload or change file-only audit.
+
+Each destination must answer `private: true` before uploading. A 401 on a selected credential allows one re-read and retry of that sink's credential; a second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. These logs remain RAM previews, not durable queues. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher. `server_info.sinks.audit` and `.tail` report the auth mode, `off`, `ready` or `paused`, and a reason code when paused; they never report token values.
 
 ## Running programs: `run_command` (off by default)
 
