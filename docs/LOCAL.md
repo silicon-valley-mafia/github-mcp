@@ -136,7 +136,9 @@ other value, prints one line saying why the tail is off.
 
 `token` uses only that sink's credential. `main` explicitly uses the primary token, not a reserve or extra token. With the selector unset, a dedicated token alone selects `token`; with neither dedicated token nor App configuration the existing tool-client routing is preserved. `app` is not yet supported; missing, ambiguous or invalid credentials never fall back to another identity. Setting an identity does not enable an upload or change file-only audit.
 
-Each destination must answer `private: true` before uploading. A 401 on a selected credential allows one re-read and retry of that sink's credential; a second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. These logs remain RAM previews, not durable queues. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher. `server_info.sinks.audit` and `.tail` report the auth mode, `off`, `ready` or `paused`, and a reason code when paused; they never report token values.
+With a dedicated token or explicit `main`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one re-read and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
+
+**Legacy mode:** with no selector or dedicated configuration, audit keeps its original requests and GitHub error text. It does **not** check repository visibility: configure a private `AUDIT_LOG_REPO` for confidential audit data. The console tail keeps its existing private-repository check, even in legacy mode; `LOG_KEEP_BRANCH` changes only its target branch. These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the auth mode, `off`, `ready` or `paused`, and a reason code when paused; they never report token values.
 
 ## Running programs: `run_command` (off by default)
 

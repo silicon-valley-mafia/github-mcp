@@ -243,8 +243,10 @@ export function scrubAddresses(s) {
 //                   name with a fresh 12-hex suffix is tried; later writes need the file to still hold the blob we
 //                   wrote, else uploads stop for good and the file is never overwritten. The check and the commit are
 //                   tied to one branch head (expectedHead), so nobody can slip in between.
+//   runUpload       lets the PC sink reuse this upload's privacy lookup for its commit only
 export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogConfig(), log = () => {}, now = () => new Date(), read, version = null, timers = globalThis,
-  requirePrivate = false, claim = false, random = () => crypto.randomBytes(6).toString("hex"), onEvent = null } = {}) {
+  requirePrivate = false, claim = false, random = () => crypto.randomBytes(6).toString("hex"), onEvent = null,
+  runUpload = fn => fn() } = {}) {
   const safe = requirePrivate || claim; // the local tail: failures are kept and printed as codes, never as error text
   const tell = (status, reason, code) => { try { if (onEvent) onEvent({ status, reason, code }); } catch {} };
   let timer = null, branch = null, busy = null, stopping = false, sent = null, blocked = null, ours = null;
@@ -262,7 +264,7 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
     if (!config.enabled) return { skipped: config.why };
     if (blocked) return { skipped: blocked };
     if (busy) return busy;
-    busy = (async () => {
+    busy = runUpload(async () => {
       try {
         const d = config.dest;
         if (requirePrivate) {
@@ -315,7 +317,7 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
         if (safe) tell("failed", reason, st.last_error);
         return { ok: false, error: st.last_error };
       } finally { busy = null; }
-    })();
+    });
     return busy;
   }
   // Clean stop (P3 review finding 3): no more timed uploads; wait for an upload that is already running (it holds an
