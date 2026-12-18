@@ -1,0 +1,676 @@
+{
+ "_generated": {
+  "what": "Classic replies of pinned main for the fixed-clock / fixed-entropy scenario: status, headers, raw body bytes (base64), waitUntil counts, KV operations, outside calls.",
+  "from_commit": "62bdef517bcbc8f4e5080834f13559a32604dbc1",
+  "script": "worker/test/fixtures/gen-timed-main-parity.mjs",
+  "scenario": "worker/test/fixtures/timed-parity-scenario.mjs",
+  "regenerate": "node worker/test/fixtures/gen-timed-main-parity.mjs <checkout of from_commit>/worker/src 62bdef517bcbc8f4e5080834f13559a32604dbc1",
+  "node": "v24.23.0",
+  "do_not_edit": "generated; never produced from the head tree"
+ },
+ "binding": {
+  "idFromName": 0,
+  "get": 0,
+  "command": 0
+ },
+ "steps": [
+  {
+   "name": "tools/list (on)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjEsInJlc3VsdCI6eyJ0b29scyI6W3sibmFtZSI6ImdldF9maWxlX2NvbnRlbnRzIiwiaW5wdXRTY2hlbWEiOnsidHlwZSI6Im9iamVjdCIsInByb3BlcnRpZXMiOnsib3duZXIiOnsidHlwZSI6InN0cmluZyJ9LCJyZXBvIjp7InR5cGUiOiJzdHJpbmcifSwicGF0aCI6eyJ0eXBlIjoic3RyaW5nIn19fSwidGl0bGUiOiJHZXQgZmlsZSBjb250ZW50cyIsImFubm90YXRpb25zIjp7InJlYWRPbmx5SGludCI6dHJ1ZSwiZGVzdHJ1Y3RpdmVIaW50IjpmYWxzZSwiaWRlbXBvdGVudEhpbnQiOnRydWUsIm9wZW5Xb3JsZEhpbnQiOnRydWUsInRpdGxlIjoiR2V0IGZpbGUgY29udGVudHMifSwiaWNvbnMiOlt7InNyYyI6Imh0dHBzOi8vZ2l0aHViLW1jcC5leGFtcGxlLndvcmtlcnMuZGV2L2ljb25zL3JlYWQuc3ZnIiwibWltZVR5cGUiOiJpbWFnZS9zdmcreG1sIiwic2l6ZXMiOlsiYW55Il19XX0seyJuYW1lIjoid2FrZV9ydW5uZXIiLCJkZXNjcmlwdGlvbiI6IlN0YXJ0IHRoZSBjdXN0b20gR2l0SHViIE1DUCBydW5uZXIgYWhlYWQgb2YgdGltZSAoaXQgc2xlZXBzIGFmdGVyIDE1IGlkbGUgbWludXRlcyBhbmQgbmVlZHMgfjEgbWludXRlIHRvIHN0YXJ0KS4gUmV0dXJucyB3aGV0aGVyIGl0IGlzIHVwLiBPdGhlciB0b29scyBzdGFydCBpdCBhdXRvbWF0aWNhbGx5IHRvby4iLCJpbnB1dFNjaGVtYSI6eyJ0eXBlIjoib2JqZWN0IiwicHJvcGVydGllcyI6e30sImFkZGl0aW9uYWxQcm9wZXJ0aWVzIjpmYWxzZX0sInRpdGxlIjoiV2FrZSBydW5uZXIiLCJhbm5vdGF0aW9ucyI6eyJyZWFkT25seUhpbnQiOnRydWUsImRlc3RydWN0aXZlSGludCI6ZmFsc2UsImlkZW1wb3RlbnRIaW50Ijp0cnVlLCJvcGVuV29ybGRIaW50Ijp0cnVlLCJ0aXRsZSI6Ildha2UgcnVubmVyIn0sImljb25zIjpbeyJzcmMiOiJodHRwczovL2dpdGh1Yi1tY3AuZXhhbXBsZS53b3JrZXJzLmRldi9pY29ucy9yZWFkLnN2ZyIsIm1pbWVUeXBlIjoiaW1hZ2Uvc3ZnK3htbCIsInNpemVzIjpbImFueSJdfV19XSwicmVzdWx0VHlwZSI6ImNvbXBsZXRlIiwiX21ldGEiOnsiaW8ubW9kZWxjb250ZXh0cHJvdG9jb2wvc2VydmVySW5mbyI6eyJuYW1lIjoiY3VzdG9tLWdpdGh1Yi1tY3AiLCJ2ZXJzaW9uIjoiMC40Mi4wIn19LCJ0dGxNcyI6NjAwMDAsImNhY2hlU2NvcGUiOiJwcml2YXRlIn19",
+   "body_sha256": "8bc175a70aa855477df9c2d48e31d92c2f4c1aa67bbf844a2b306efb2ada25e0",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get settings",
+    "get profiles",
+    "get tools"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/call allowed",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjIsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJ7XCJyYW5cIjpcImdldF9maWxlX2NvbnRlbnRzXCJ9In1dLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX19fQ==",
+   "body_sha256": "5118da3e79f8f1f3e7645e1289ae9966b1fbbba4df1ae46af023873d05db603c",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get runner"
+   ],
+   "net": [
+    {
+     "url": "https://quiet-marble-otter.trycloudflare.com/mcp",
+     "method": "POST",
+     "headers": [
+      [
+       "accept",
+       "application/json, text/event-stream"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "mcp-protocol-version",
+       "2025-06-18"
+      ],
+      [
+       "x-mcp-code-guard",
+       "o/github-mcp:runner,scripts,worker"
+      ],
+      [
+       "x-mcp-conn",
+       "48fa7fd1f4668733"
+      ],
+      [
+       "x-mcp-read-only",
+       "1"
+      ],
+      [
+       "x-mcp-token-access",
+       "*"
+      ],
+      [
+       "x-mcp-token-pin",
+       "auto"
+      ],
+      [
+       "x-mcp-tokens",
+       "-"
+      ],
+      [
+       "x-runner-key",
+       "runner-key-bbbbbbbbbbbbbbbb"
+      ]
+     ],
+     "body": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_file_contents\",\"arguments\":{\"owner\":\"o\",\"repo\":\"r\",\"path\":\"a.txt\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}}"
+    }
+   ]
+  },
+  {
+   "name": "tools/call denied (level)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjMsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJQRVJNSVNTSU9OX0RFTklFRCAodGllcl90b29fbG93LCBjb25uZWN0aW9uIDQ4ZmE3ZmQxZjQ2Njg3MzMpOiBUaGlzIGNvbm5lY3Rpb24gaXMgXCJyZWFkLW9ubHlcIjsgXCJjcmVhdGVfb3JfdXBkYXRlX2ZpbGVcIiB3aXRoIHRoZXNlIGFyZ3VtZW50cyBpcyBhIHdyaXRlIGFjdGlvbi4gQW4gYWRtaW4gY2FuIHJhaXNlIHRoZSBsZXZlbCAoYWRtaW4gcGFnZSDihpIgbGV2ZWw6IHJlYWQtd3JpdGUpLiBOb3RoaW5nIHdhcyByZWFkIG9yIGNoYW5nZWQuIn1dLCJpc0Vycm9yIjp0cnVlLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX19fQ==",
+   "body_sha256": "5acff94c1f00dacee8f668c751a6d7edd9da34789dacca02294bda82f281f79b",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/call denied (off)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjQsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJQRVJNSVNTSU9OX0RFTklFRCAoY29ubmVjdGlvbl9kaXNhYmxlZCwgY29ubmVjdGlvbiBjMjk0MTE5OWM0MDE5NmZlKTogVGhpcyBjb25uZWN0aW9uIGlzIHN3aXRjaGVkIG9mZi4gQW4gYWRtaW4gY2FuIHN3aXRjaCBpdCBvbiAoYWRtaW4gcGFnZSDihpIgY29ubmVjdGlvbiDihpIgZW5hYmxlZCkuIE5vdGhpbmcgd2FzIHJlYWQgb3IgY2hhbmdlZC4ifV0sImlzRXJyb3IiOnRydWUsInJlc3VsdFR5cGUiOiJjb21wbGV0ZSIsIl9tZXRhIjp7ImlvLm1vZGVsY29udGV4dHByb3RvY29sL3NlcnZlckluZm8iOnsibmFtZSI6ImN1c3RvbS1naXRodWItbWNwIiwidmVyc2lvbiI6IjAuNDIuMCJ9fX19",
+   "body_sha256": "e21575bff547c7bcef526917c05417a910fd3ee68bf172eafb060375fbd5b429",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/list (off)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjUsInJlc3VsdCI6eyJ0b29scyI6W10sInJlc3VsdFR5cGUiOiJjb21wbGV0ZSIsIl9tZXRhIjp7ImlvLm1vZGVsY29udGV4dHByb3RvY29sL3NlcnZlckluZm8iOnsibmFtZSI6ImN1c3RvbS1naXRodWItbWNwIiwidmVyc2lvbiI6IjAuNDIuMCJ9fSwidHRsTXMiOjYwMDAwLCJjYWNoZVNjb3BlIjoicHJpdmF0ZSJ9fQ==",
+   "body_sha256": "986d2023eebee34a35fe0f60ff833728daffd2c6f01b25a2d1978340fc3264e8",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get tools"
+   ],
+   "net": []
+  },
+  {
+   "name": "github_tools",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjYsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJ7XG4gXCJ0b3RhbFwiOiAxLFxuIFwidG9vbHNcIjogW1xuICB7XG4gICBcIm5hbWVcIjogXCJnZXRfZmlsZV9jb250ZW50c1wiLFxuICAgXCJkZXNjcmlwdGlvblwiOiBcIlwiLFxuICAgXCJyZWFkX29ubHlcIjogdHJ1ZVxuICB9XG4gXSxcbiBcIm5leHRcIjogXCJnZXQgZnVsbCBhcmd1bWVudCBzY2hlbWFzIHdpdGggZ2l0aHViIHtzY2hlbWE6Wy4uLl19LCB0aGVuIHJ1biBnaXRodWIge3Rvb2wsIGFyZ3VtZW50c31cIlxufSJ9XSwiaXNFcnJvciI6ZmFsc2UsInJlc3VsdFR5cGUiOiJjb21wbGV0ZSIsIl9tZXRhIjp7ImlvLm1vZGVsY29udGV4dHByb3RvY29sL3NlcnZlckluZm8iOnsibmFtZSI6ImN1c3RvbS1naXRodWItbWNwIiwidmVyc2lvbiI6IjAuNDIuMCJ9fX19",
+   "body_sha256": "860baaf6bca149a2750f385aa8387b38a015cbdab8f10adf6863d0dfbe66322d",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get tools"
+   ],
+   "net": []
+  },
+  {
+   "name": "/wake (off)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZCJ9",
+   "body_sha256": "cfb78717bbd51b90fc33d3bd5c3eb933c210920d1dc78cd399c27fcf794cd094",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "/wake (on)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJzdGFydGVkIn0=",
+   "body_sha256": "bebbd845fe41313ccebe94aa9988a7430ad7abf4d33225bba6bff02cf8cd227a",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get waking",
+    "put waking a584769cb2f31df095dd9e2b1267dc76203ee6d602f77300eeaef636010a8f59 {\"expirationTtl\":600}",
+    "put last_wake 523f7890129e733d9aa3d533dd1f78fc608573703da46e05e2f8397cfc80dba0 {\"expirationTtl\":604800}"
+   ],
+   "net": [
+    {
+     "url": "https://api.github.com/repos/o/github-mcp/actions/workflows/runner.yml/runs?per_page=30&exclude_pull_requests=true",
+     "method": "GET",
+     "headers": [
+      [
+       "accept",
+       "application/vnd.github+json"
+      ],
+      [
+       "authorization",
+       "Bearer pat"
+      ],
+      [
+       "user-agent",
+       "custom-github-mcp"
+      ],
+      [
+       "x-github-api-version",
+       "2022-11-28"
+      ]
+     ],
+     "body": null
+    },
+    {
+     "url": "https://api.github.com/repos/o/github-mcp/actions/workflows/runner.yml/dispatches",
+     "method": "POST",
+     "headers": [
+      [
+       "accept",
+       "application/vnd.github+json"
+      ],
+      [
+       "authorization",
+       "Bearer pat"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "user-agent",
+       "custom-github-mcp"
+      ],
+      [
+       "x-github-api-version",
+       "2022-11-28"
+      ]
+     ],
+     "body": "{\"ref\":\"main\",\"inputs\":{\"reason\":\"wake\"}}"
+    }
+   ]
+  },
+  {
+   "name": "files link (off)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZDsgdGhlIGxpbmsgbm8gbG9uZ2VyIHdvcmtzIn0=",
+   "body_sha256": "e3b92388fb6524860f36b14937a3cb6990a2e12dbaa89cfcea4408460ff3cf36",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "files link (on)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "rate: first call (allowed)",
+   "at": "2026-12-18T00:00:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjcsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJ7XCJyYW5cIjpcImdldF9maWxlX2NvbnRlbnRzXCJ9In1dLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX19fQ==",
+   "body_sha256": "f5601da5f919a3ad80729b648808d68ede78435fee636c302241dca356927d07",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": [
+    {
+     "url": "https://quiet-marble-otter.trycloudflare.com/mcp",
+     "method": "POST",
+     "headers": [
+      [
+       "accept",
+       "application/json, text/event-stream"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "mcp-protocol-version",
+       "2025-06-18"
+      ],
+      [
+       "x-mcp-code-guard",
+       "o/github-mcp:runner,scripts,worker"
+      ],
+      [
+       "x-mcp-conn",
+       "db6d8c39a93ed2fc"
+      ],
+      [
+       "x-mcp-read-only",
+       "1"
+      ],
+      [
+       "x-mcp-token-access",
+       "*"
+      ],
+      [
+       "x-mcp-token-pin",
+       "auto"
+      ],
+      [
+       "x-mcp-tokens",
+       "-"
+      ],
+      [
+       "x-runner-key",
+       "runner-key-bbbbbbbbbbbbbbbb"
+      ]
+     ],
+     "body": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_file_contents\",\"arguments\":{\"owner\":\"o\",\"repo\":\"r\",\"path\":\"a.txt\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}}"
+    }
+   ]
+  },
+  {
+   "name": "rate: second call (refused)",
+   "at": "2026-12-18T00:00:01.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjgsInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJSQVRFX0xJTUlURUQgKGNvbm5lY3Rpb24gZGI2ZDhjMzlhOTNlZDJmYyk6IG1vcmUgdGhhbiAxIGNhbGxzIGluIHRoZSBsYXN0IG1pbnV0ZSBmb3IgdGhpcyBjb25uZWN0aW9uLiBXYWl0IGFib3V0IDYwIHNlY29uZHMgYW5kIHJlcGVhdCB0aGUgc2FtZSBjYWxsLiBOb3RoaW5nIHdhcyByZWFkIG9yIGNoYW5nZWQuIn1dLCJpc0Vycm9yIjp0cnVlLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX19fQ==",
+   "body_sha256": "5cdbb58c83096eb3e0de45c100516887c43a387d0c3bbe9f04ecda4abe765756",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "/wake 1 ms before the expiry",
+   "at": "2026-12-18T00:00:59.999Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get settings",
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "files link 1 ms before the expiry",
+   "at": "2026-12-18T00:00:59.999Z",
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get runner"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/call 1 ms before the expiry",
+   "at": "2026-12-18T00:00:59.999Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjksInJlc3VsdCI6eyJjb250ZW50IjpbeyJ0eXBlIjoidGV4dCIsInRleHQiOiJ7XCJyYW5cIjpcImdldF9maWxlX2NvbnRlbnRzXCJ9In1dLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX19fQ==",
+   "body_sha256": "28c7fd12fba326ad3e42e39fa084ef1d94cf8a2d391f6d6ca76bc0eb71959eca",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": [
+    {
+     "url": "https://quiet-marble-otter.trycloudflare.com/mcp",
+     "method": "POST",
+     "headers": [
+      [
+       "accept",
+       "application/json, text/event-stream"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "mcp-protocol-version",
+       "2025-06-18"
+      ],
+      [
+       "x-mcp-code-guard",
+       "o/github-mcp:runner,scripts,worker"
+      ],
+      [
+       "x-mcp-conn",
+       "865b3ceff8776c9c"
+      ],
+      [
+       "x-mcp-read-only",
+       "1"
+      ],
+      [
+       "x-mcp-token-access",
+       "*"
+      ],
+      [
+       "x-mcp-token-pin",
+       "auto"
+      ],
+      [
+       "x-mcp-tokens",
+       "-"
+      ],
+      [
+       "x-runner-key",
+       "runner-key-bbbbbbbbbbbbbbbb"
+      ]
+     ],
+     "body": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"get_file_contents\",\"arguments\":{\"owner\":\"o\",\"repo\":\"r\",\"path\":\"a.txt\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}}"
+    }
+   ]
+  },
+  {
+   "name": "/wake AT the expiry instant",
+   "at": "2026-12-18T00:01:00.000Z",
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZCJ9",
+   "body_sha256": "cfb78717bbd51b90fc33d3bd5c3eb933c210920d1dc78cd399c27fcf794cd094",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "files link AT the expiry instant",
+   "at": "2026-12-18T00:01:00.000Z",
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZDsgdGhlIGxpbmsgbm8gbG9uZ2VyIHdvcmtzIn0=",
+   "body_sha256": "e3b92388fb6524860f36b14937a3cb6990a2e12dbaa89cfcea4408460ff3cf36",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/call AT the expiry instant",
+   "at": "2026-12-18T00:01:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjEwLCJyZXN1bHQiOnsiY29udGVudCI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiUEVSTUlTU0lPTl9ERU5JRUQgKGNvbm5lY3Rpb25fZXhwaXJlZCwgY29ubmVjdGlvbiA4NjViM2NlZmY4Nzc2YzljKTogVGhpcyBjb25uZWN0aW9uIGV4cGlyZWQgYXQgMjAyNi0xMi0xOFQwMDowMTowMC4wMDBaLiBBbiBhZG1pbiBjYW4gZXh0ZW5kIGl0IChhZG1pbiBwYWdlIOKGkiBleHBpcmVzKS4gTm90aGluZyB3YXMgcmVhZCBvciBjaGFuZ2VkLiJ9XSwiaXNFcnJvciI6dHJ1ZSwicmVzdWx0VHlwZSI6ImNvbXBsZXRlIiwiX21ldGEiOnsiaW8ubW9kZWxjb250ZXh0cHJvdG9jb2wvc2VydmVySW5mbyI6eyJuYW1lIjoiY3VzdG9tLWdpdGh1Yi1tY3AiLCJ2ZXJzaW9uIjoiMC40Mi4wIn19fX0=",
+   "body_sha256": "c4ffa21b284ffb3228b8b0853257ae0245dd9baa5bca022ec1ac31a1ca3160f7",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "tools/list AT the expiry instant",
+   "at": "2026-12-18T00:01:00.000Z",
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjExLCJyZXN1bHQiOnsidG9vbHMiOltdLCJyZXN1bHRUeXBlIjoiY29tcGxldGUiLCJfbWV0YSI6eyJpby5tb2RlbGNvbnRleHRwcm90b2NvbC9zZXJ2ZXJJbmZvIjp7Im5hbWUiOiJjdXN0b20tZ2l0aHViLW1jcCIsInZlcnNpb24iOiIwLjQyLjAifX0sInR0bE1zIjo2MDAwMCwiY2FjaGVTY29wZSI6InByaXZhdGUifX0=",
+   "body_sha256": "a95b387e05991109eddcd41edb624854ae9a496ba41a0102d6b74b9ca3d1a181",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get tools"
+   ],
+   "net": []
+  },
+  {
+   "name": "/wake 1 ms after the expiry",
+   "at": "2026-12-18T00:01:00.001Z",
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZCJ9",
+   "body_sha256": "cfb78717bbd51b90fc33d3bd5c3eb933c210920d1dc78cd399c27fcf794cd094",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  }
+ ]
+}
