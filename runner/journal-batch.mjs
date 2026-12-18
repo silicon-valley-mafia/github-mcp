@@ -37,7 +37,14 @@ function canonical(v) {
   return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}';
 }
 const streamInfo = r => ({id:r.id,sink:r.sink,active:!!r.active,last_seq:r.last_seq,
-  destination:r.destination===null ? null : JSON.parse(r.destination)});
+  destination:r.destination===null ? null : JSON.parse(r.destination),...(r.real_path ? {realPath:r.real_path} : {})});
+// The resolved root of a file destination, recorded once at binding (row 9 follow-up bindFileRoot).
+function resolvedRoot(config) {
+  if (config?.kind!=='file' || config.realPath===undefined) return null;
+  const p=config.realPath;
+  requireArg(typeof p==='string' && !p.includes('\0') && path.isAbsolute(p) && path.resolve(p)===p);
+  return p;
+}
 const timestamp = now => {
   const ms=now();
   requireArg(Number.isSafeInteger(ms) && Number.isFinite(new Date(ms).getTime())); return ms;
@@ -57,24 +64,37 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
     return r;
   };
   function read(id) {
-    const r=stmt(`SELECT b.*,s.destination FROM batches b JOIN streams s ON s.id=b.stream_id
+    const r=stmt(`SELECT b.*,s.destination,s.real_path FROM batches b JOIN streams s ON s.id=b.stream_id
       WHERE b.id=? AND s.destination IS NOT NULL`).get(id);
     if (!r) return null;
     const bytes=Buffer.from(r.jsonl);
     if (hash(bytes)!==r.sha256) throw fail('JOURNAL_CORRUPT','sealed batch checksum mismatch');
     return {id:r.id,stream:r.stream_id,sink:r.sink,first:r.first_seq,last:r.last_seq,
-      sealed_ms:r.sealed_ms,sha256:r.sha256,state:r.state,destination:JSON.parse(r.destination),bytes};
+      sealed_ms:r.sealed_ms,sha256:r.sha256,state:r.state,
+      destination:{...JSON.parse(r.destination),...(r.real_path ? {realPath:r.real_path} : {})},bytes};
   }
+  const batchRow = id => {
+    const r=stmt(`SELECT b.id,b.stream_id,b.state,b.receipt,b.first_seq,b.last_seq,b.sha256,s.frontier_seq
+      FROM batches b JOIN streams s ON s.id=b.stream_id WHERE b.id=? AND s.destination IS NOT NULL`).get(id);
+    if (!r) throw fail('JOURNAL_STATE','unknown batch');
+    return r;
+  };
+  // The sealed prefix ends at the newest batch or, after pruning, at the acknowledged frontier.
+  const sealedThrough = s => Math.max(s.frontier_seq,
+    stmt('SELECT last_seq FROM batches WHERE stream_id=? ORDER BY first_seq DESC LIMIT 1').get(s.id)?.last_seq ?? 0);
   return {
     bind(sink,config) {
       requireArg(validSink(sink));
-      const d=destination(config), encoded=JSON.stringify(d);
+      const d=destination(config), encoded=JSON.stringify(d), real=resolvedRoot(config);
       return tx(()=>{
         const old=stmt('SELECT * FROM streams WHERE sink=? AND active=1').get(sink);
         if (old) {
           const prior=JSON.parse(old.destination);
-          if (prior.kind===d.kind && (d.kind==='file' ? prior.path===d.path :
+          // A file root that now resolves elsewhere is another destination, even under the same path.
+          if (prior.kind===d.kind && (d.kind==='file' ? prior.path===d.path &&
+              (real===null || old.real_path===null || old.real_path===real) :
               prior.repo_id===d.repo_id && prior.branch===d.branch)) {
+            if (real!==null && old.real_path===null) stmt('UPDATE streams SET real_path=? WHERE id=?').run(real,old.id);
             // A rename of the same GitHub repository is display metadata, not a reroute.
             if (old.destination!==encoded) stmt('UPDATE streams SET destination=? WHERE id=?').run(encoded,old.id);
             return old.id;
@@ -82,7 +102,7 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
           stmt('UPDATE streams SET active=0 WHERE id=?').run(old.id);
         }
         const id=randomBytes(16).toString('hex');
-        stmt('INSERT INTO streams(id,sink,destination,active) VALUES(?,?,?,1)').run(id,sink,encoded);
+        stmt('INSERT INTO streams(id,sink,destination,active,real_path) VALUES(?,?,?,1,?)').run(id,sink,encoded,real);
         return id;
       });
     },
@@ -109,7 +129,7 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
     seal(id) {
       return tx(()=>{
         const s=lookup(id), parts=[]; let first,last,size=0;
-        const prior=stmt('SELECT last_seq FROM batches WHERE stream_id=? ORDER BY first_seq DESC LIMIT 1').get(id)?.last_seq ?? 0;
+        const prior=sealedThrough(s);
         if(prior>s.last_seq)throw fail('JOURNAL_CORRUPT','sealed range exceeds stream sequence');
         // Seek past the sealed prefix via the unique (stream_id,stream_seq) index.
         const rows=stmt(`SELECT stream_seq,batch_id,kind,created_ms,body FROM records WHERE stream_id=?
@@ -140,6 +160,38 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
     read: id=>run(()=>read(id)),
     pending: id=>run(()=>{lookup(id);return stmt("SELECT id FROM batches WHERE stream_id=? AND state!='acked' ORDER BY first_seq")
       .all(id).map(r=>r.id);}),
+    // Row 10 lifecycle: sealed -> uploaded (publication proven) -> acked -> pruned.
+    bound: ()=>run(()=>stmt('SELECT * FROM streams WHERE destination IS NOT NULL ORDER BY rowid').all().map(streamInfo)),
+    markUploaded(id,receipt) {
+      const value=receipt==null ? undefined : JSON.stringify(receipt); requireArg(typeof value==='string');
+      return tx(()=>{
+        const b=batchRow(id);
+        if (b.state==='sealed') stmt("UPDATE batches SET state='uploaded',receipt=? WHERE id=?").run(value,id);
+        else if (b.receipt!==value) throw fail('JOURNAL_STATE','conflicting upload receipt');
+      });
+    },
+    // Acknowledge strictly in order and move the frontier in the same transaction.
+    ack: id=>tx(()=>{
+      const b=batchRow(id);
+      if (b.state==='acked') return;
+      if (b.state!=='uploaded') throw fail('JOURNAL_STATE','cannot acknowledge before upload');
+      if (b.first_seq!==b.frontier_seq+1) throw fail('JOURNAL_STATE','earlier batch is not acknowledged');
+      stmt("UPDATE batches SET state='acked' WHERE id=?").run(id);
+      stmt('UPDATE streams SET frontier_seq=?,frontier_sha=? WHERE id=?').run(b.last_seq,b.sha256,b.stream_id);
+    }),
+    // Only acknowledged batches at or below the stored frontier; their records cascade.
+    prune: id=>tx(()=>{
+      const s=lookup(id);
+      const n=stmt("DELETE FROM batches WHERE stream_id=? AND state='acked' AND last_seq<=?").run(id,s.frontier_seq).changes;
+      if (n) stmt('PRAGMA incremental_vacuum').all();
+      return n;
+    }),
+    status: id=>run(()=>{
+      const s=lookup(id);
+      const c=stmt(`SELECT count(*) FILTER(WHERE state='sealed') AS sealed,count(*) FILTER(WHERE state='uploaded') AS uploaded,
+        count(*) FILTER(WHERE state='acked') AS acked FROM batches WHERE stream_id=?`).get(id);
+      return {...streamInfo(s),unsealed:s.last_seq-sealedThrough(s),...c,frontier:{seq:s.frontier_seq,sha256:s.frontier_sha}};
+    }),
     close,
   };
 }

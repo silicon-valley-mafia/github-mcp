@@ -147,7 +147,7 @@ check('migration preserves #461 bytes, receipt, quotas and rows; backfills isola
   const batchCols='id,sink,sealed_ms,first_seq,last_seq,sha256,state,receipt,jsonl';
   const old=one('SELECT '+batchCols+' FROM batches'),rows=all('SELECT seq,sink,kind,body,created_ms,batch_id FROM records ORDER BY seq');
   const policy=all('SELECT * FROM writer_capacity ORDER BY sink'),j=f.open();
-  assert.equal(one('SELECT version FROM journal_schema').version,2);
+  assert.equal(one('SELECT version FROM journal_schema').version,3);
   assert.deepEqual(one('SELECT '+batchCols+' FROM batches'),old);
   assert.deepEqual(all('SELECT seq,sink,kind,body,created_ms,batch_id FROM records ORDER BY seq'),rows);
   assert.deepEqual(all('SELECT * FROM writer_capacity ORDER BY sink'),policy);
@@ -210,7 +210,7 @@ check('SIGKILL inside migration rolls back to intact v1 before retry',async t=>{
     assert.equal(raw.prepare('SELECT version FROM journal_schema').get().version,1);assert.deepEqual(tables(raw),snapshot);
     assert.equal(raw.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='streams'").get().n,0);
     assert.ok(!raw.prepare('PRAGMA table_info(records)').all().some(r=>r.name==='stream_seq'));
-    const j=f.open();assert.equal(raw.prepare('SELECT version FROM journal_schema').get().version,2);
+    const j=f.open();assert.equal(raw.prepare('SELECT version FROM journal_schema').get().version,3);
     assert.deepEqual(tables(raw),snapshot);assert.equal(j.streams('audit')[0].last_seq,3);
   }finally{raw.close();}
 });
@@ -240,7 +240,7 @@ check('migration preserves pruned v1 history and multiple batch states',async t=
   const before=tables(db);assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,1);
   assert.deepEqual(before.rows.map(r=>r.seq),[2,4,5,6,7,8]);
   assert.deepEqual(before.batches.map(r=>r.state).sort(),['acked','sealed','sealed','uploaded']);
-  const j=f.open();assert.deepEqual(tables(db),before);assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,2);
+  const j=f.open();assert.deepEqual(tables(db),before);assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,3);
   for(const b of before.batches)assert.equal(hash(b.jsonl),b.sha256);
   assert.deepEqual(db.prepare('SELECT stream_seq FROM records ORDER BY seq').all().map(r=>r.stream_seq),[1,1,2,3,4,5]);
   assert.equal(j.streams('audit')[0].last_seq,5);assert.equal(j.streams('tail')[0].last_seq,1);
@@ -331,3 +331,53 @@ test('journal batch: Node 20 unavailable path emits one line and creates no file
 // Deflated, checkpointed database made by the unmodified #461 store and group writer:
 // audit 1, tail 2, audit 3; seal/upload audit; append audit 4. No production data.
 const v1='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';
+
+// Row 10 (schema v3): acknowledged frontier + resolved file root.
+check('v2 journal migrates forward to v3 with data, IDs and sealed bytes intact',async t=>{
+  const f=fixture(t);let j=f.open();const s=j.bind('audit',dest);
+  j.append(s,'k',1);j.append(s,'k',2);const sealed=j.seal(s);j.append(s,'k',3);j.close();
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file));
+  // Take the file back to the exact v2 shape: no row 10 columns, version 2.
+  db.exec(`ALTER TABLE streams DROP COLUMN real_path;ALTER TABLE streams DROP COLUMN frontier_seq;
+    ALTER TABLE streams DROP COLUMN frontier_sha;UPDATE journal_schema SET version=2;`);
+  const cols=()=>db.prepare('PRAGMA table_info(streams)').all().map(r=>r.name);
+  assert.deepEqual(cols(),['id','sink','destination','active','last_seq']);
+  const before={rows:db.prepare('SELECT * FROM records ORDER BY seq').all(),batches:db.prepare('SELECT * FROM batches').all(),
+    streams:db.prepare('SELECT * FROM streams').all()};
+  j=f.open();
+  assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,3);
+  assert.deepEqual(cols(),['id','sink','destination','active','last_seq','real_path','frontier_seq','frontier_sha']);
+  assert.deepEqual(db.prepare('SELECT * FROM records ORDER BY seq').all(),before.rows);
+  assert.deepEqual(db.prepare('SELECT * FROM batches').all(),before.batches);
+  assert.deepEqual(db.prepare('SELECT id,sink,destination,active,last_seq FROM streams').all(),before.streams);
+  assert.deepEqual({...db.prepare('SELECT real_path,frontier_seq,frontier_sha FROM streams').get()},{real_path:null,frontier_seq:0,frontier_sha:null});
+  assert.equal(j.bind('audit',dest),s);assert.deepEqual(j.pending(s),[sealed.id]);assert.deepEqual(j.read(sealed.id).bytes,sealed.bytes);
+  assert.deepEqual(lines(j.seal(s)).map(r=>r.seq),[3]);
+  j.close();j=f.open();assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,3);   // second open: no-op
+  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+});
+check('a v1 journal reaches v3 in one open',async t=>{
+  const f=fixture(t);installV1(f);const j=f.open();
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file));
+  assert.equal(db.prepare('SELECT version FROM journal_schema').get().version,3);
+  const s=j.bind('audit',dest);assert.deepEqual(j.status(s).frontier,{seq:0,sha256:null});
+});
+check('file binding persists the resolved root; a root that resolves elsewhere is a new stream',t=>{
+  const f=fixture(t),root=path.join(f.tmp,'out'),real=path.join(f.tmp,'real'),other=path.join(f.tmp,'other');
+  let j=f.open();const plain=j.bind('audit',{kind:'file',path:root});
+  assert.deepEqual(j.streams('audit')[0].destination,{kind:'file',path:root});assert.equal('realPath' in j.streams('audit')[0],false);
+  assert.equal(j.bind('audit',{kind:'file',path:root,realPath:real}),plain);            // first resolved root is recorded
+  assert.equal(j.streams('audit')[0].realPath,real);
+  j.append(plain,'k',1);const b=j.seal(plain);
+  assert.deepEqual(b.destination,{kind:'file',path:root,realPath:real});
+  j.close();j=f.open();
+  assert.equal(j.bind('audit',{kind:'file',path:root,realPath:real}),plain);assert.equal(j.bind('audit',{kind:'file',path:root}),plain);
+  assert.equal(j.streams('audit')[0].realPath,real);
+  const moved=j.bind('audit',{kind:'file',path:root,realPath:other});assert.notEqual(moved,plain);
+  assert.deepEqual(j.streams('audit').map(r=>[r.id,r.active,r.realPath]),[[plain,false,real],[moved,true,other]]);
+  assert.deepEqual(j.read(b.id).destination,{kind:'file',path:root,realPath:real});      // old backlog stays pinned
+  for(const bad of ['relative','',7,null,real+path.sep+'..'+path.sep+'x'])
+    assert.throws(()=>j.bind('tail',{kind:'file',path:root,realPath:bad}),{code:'JOURNAL_ARGUMENT'});
+  assert.deepEqual(j.streams('tail'),[]);
+  const g=j.bind('tail',{...dest,realPath:real});assert.equal('realPath' in j.streams('tail')[0],false);assert.ok(g);
+});

@@ -77,6 +77,8 @@ const sink = auditSink(), tailCfg = localTailConfig(env);
 const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enabled: sink.mode === "repo", env, legacyGh: gh, log });
 const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
 sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
+// Row 10: internal test switch, default off. Without it nothing here runs and journal-drain.mjs is not loaded.
+if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });
 const secrets = () => [...pool.secrets(), token, ...sinkSecrets(), ...(httpCfg.enabled ? httpCfg.keys : [])].filter(x => typeof x === "string" && x.length >= 4);
 
 // Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
