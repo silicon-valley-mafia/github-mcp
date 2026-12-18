@@ -333,3 +333,33 @@ test("3f-3 Free-tier guard: the rate is capped at 0.01 and an isolate sends at m
   // the budget uses no storage and no extra binding property beyond the RPC path
   assert.deepEqual(b.calls.command.every((c) => c.type === "observe"), true);
 });
+
+test("3f-9 budget on the hand-over clock: a fresh batch then a DELAYED batch (old, out-of-order decision clocks) in the same real minute sends at most TAP_PER_MIN", async () => {
+  _resetTapBudget();
+  let mono = 5_000;
+  _setTapClock(() => mono);
+  try {
+    const b = binding(), env = envOf(b, { TIMED_SHADOW_SAMPLE: "1" });
+    const now = Date.now();
+    const fresh = Array.from({ length: TAP_PER_MIN }, () => ctxOf());
+    for (const c of fresh) observe(c, env, OBS({ at: now }), () => 0);
+    mono += 30_000; // half a real minute later, decisions made 2 minutes ago (and in reverse order) arrive
+    const delayed = Array.from({ length: TAP_PER_MIN }, () => ctxOf());
+    delayed.forEach((c, i) => observe(c, env, OBS({ at: now - 120_000 - i }), () => 0));
+    await tick(); await tick();
+    assert.equal(fresh.filter((c) => c.jobs.length).length, TAP_PER_MIN);
+    assert.equal(delayed.filter((c) => c.jobs.length).length, 0, "old decision clocks do not free the window");
+    assert.equal(b.calls.command.length, TAP_PER_MIN, "at most TAP_PER_MIN RPCs in one real minute");
+    mono += 30_000; // a full real minute after the first batch: the window frees
+    const next = ctxOf(); observe(next, env, OBS({ at: now - 999_999 }), () => 0);
+    await tick(); await tick();
+    assert.equal(next.jobs.length, 1);
+    // a hand-over clock that throws or is not a number = not sent (never an error)
+    _setTapClock(() => { throw new Error("clock"); });
+    const c1 = ctxOf(); assert.equal(observe(c1, env, OBS(), () => 0), undefined);
+    _setTapClock(() => NaN);
+    const c2 = ctxOf(); observe(c2, env, OBS(), () => 0);
+    await tick();
+    assert.deepEqual([c1.jobs.length, c2.jobs.length], [0, 0]);
+  } finally { _setTapClock(null); _resetTapBudget(); }
+});
