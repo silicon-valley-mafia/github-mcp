@@ -32,7 +32,7 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const pause = (reason, announce = true) => {
     if (!code) {
       code = reason;
-      const help = reason === 'app_config' ? ` (check ${prefix}APP_ID, ${prefix}INSTALLATION_ID and ${prefix}PRIVATE_KEY_FILE)` :
+      const help = reason === 'app_config' ? ` (automatic credential discovery is not yet supported; set ${prefix}APP_ID, ${prefix}INSTALLATION_ID and ${prefix}PRIVATE_KEY_FILE explicitly)` :
         reason === 'app_key' ? ' (expected a private, regular RSA PEM file, no symlinks)' : '';
       if (announce) log(`${sink} upload paused: ${reason}${help}`);
     }
