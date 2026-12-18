@@ -22,13 +22,13 @@ const call = (id,name,args) => rpc(id,'tools/call',{name,arguments:args});
 const start = fileURLToPath(new URL('../local.mjs',import.meta.url));
 const sha = bytes => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 // Pure GitHub endpoint fixture shared by both transports. No caller-supplied URL is fetched.
-function answer({ p, method, identity, body }, tokens, sha, denial=0) {
+function answer({ p, method, identity, body }, tokens, sha, denial=0, legacy=false) {
   const root='a'.repeat(40), tree='b'.repeat(40), next='c'.repeat(40);
   if(p==='/rate_limit') return [200,{resources:{core:{limit:5000,remaining:4900,reset:0}},rate:{limit:5000,remaining:4900,reset:0}}];
   if(p==='/user') return [200,{login:identity,id:1}];
   if(p==='/search/repositories' && identity==='tools') return [200,{total_count:1,items:[{full_name:'tool-owner/fixture',description:'searched '+tokens.audit+' '+tokens.tail,html_url:'https://github.com/tool-owner/fixture'}]}];
   const m=/^\/repos\/(audit-owner\/records|tail-owner\/logs)(\/.*)?$/.exec(p);
-  if(!m || identity!==(m[1]==='audit-owner/records'?'audit':'tail')) return [403,{message:'denied '+tokens.tail}];
+  if(!m || identity!==(m[1]==='audit-owner/records'?'audit':legacy?'tools':'tail')) return [403,{message:'denied '+tokens.tail}];
   const route=m[2]||'', branch=identity==='audit'?'audit-branch':'logs/pc';
   if(denial && identity==='audit' && route==='/git/blobs') return [denial,{message:'upstream-echo '+tokens.audit+' '+tokens.tail}];
   if(!route && method==='GET') return [200,{private:true,default_branch:identity==='audit'?'audit-branch':'wrong-branch'}];
@@ -58,21 +58,32 @@ async function listen(t, responder) {
   t.after(()=>new Promise(r=>{s.closeAllConnections();s.close(r);}));
   return 'http://127.0.0.1:'+s.address().port;
 }
-async function child(t, wire, enabled, denial=0) {
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'sink-client-')); t.after(()=>fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5}));
+async function child(t, wire, enabled, denial=0, parity=false, entry=start, sharedTmp=null) {
+  const tmp=sharedTmp||fs.mkdtempSync(path.join(os.tmpdir(),'sink-client-'));
+  if(!sharedTmp)t.after(()=>fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5}));
   const trace=[], logFile=path.join(tmp,'requests'), preload=path.join(tmp,'fixture.mjs');
-  const origin=wire?await listen(t,r=>{trace.push(r);return answer(r,tokens,sha,denial);}):null;
+  if(sharedTmp && !wire)fs.writeFileSync(logFile,'');
+  const origin=wire?await listen(t,r=>{trace.push(r);return answer(r,tokens,sha,denial,parity);}):null;
   const pre=wire?`const real=fetch; globalThis.fetch=(u,i)=>{const a=new URL(u);if(a.origin!=='https://api.github.com') throw Error('unexpected origin');return real(${JSON.stringify(origin)}+a.pathname+a.search,{...i,redirect:'manual'});};`:
-    `import fs from 'node:fs';import {createHash} from 'node:crypto';const tokens=${JSON.stringify(tokens)},sha=${sha.toString()}; const record=${record.toString()},answer=${answer.toString()};globalThis.fetch=async(u,i={})=>{if(new URL(u).origin!=='https://api.github.com')throw Error('unexpected origin');const r=record(u,i,tokens);fs.appendFileSync(${JSON.stringify(logFile)},JSON.stringify(r)+'\\n');const [s,d]=answer(r,tokens,sha,${denial});return new Response(JSON.stringify(d),{status:s});};`;
+    `import fs from 'node:fs';import {createHash} from 'node:crypto';const tokens=${JSON.stringify(tokens)},sha=${sha.toString()}; const record=${record.toString()},answer=${answer.toString()};globalThis.fetch=async(u,i={})=>{if(new URL(u).origin!=='https://api.github.com')throw Error('unexpected origin');const r=record(u,i,tokens);fs.appendFileSync(${JSON.stringify(logFile)},JSON.stringify(r)+'\\n');const [s,d]=answer(r,tokens,sha,${denial},${parity});return new Response(JSON.stringify(d),{status:s});};`;
   fs.writeFileSync(preload,pre);
   const env={};for(const k of ['PATH','Path','PATHEXT','SystemRoot','windir','TEMP','TMP','TMPDIR','HOME','USERPROFILE','LANG']) if(process.env[k])env[k]=process.env[k];
   Object.assign(env,{REMOTE_MCP_URL:'off',ALLOWED_OWNERS:'tool-owner',MCP_GH_PAT:tokens.tools,MCP_SCRATCH_DIR:tmp,UPLOAD_DIR:path.join(tmp,'uploads'),MCP_DATA_DIR:path.join(tmp,'data')});
   if(enabled)Object.assign(env,{MCP_AUDIT_UPLOAD_AUTH:'token',MCP_TAIL_UPLOAD_AUTH:'token',AUDIT_LOG_REPO:'audit-owner/records',AUDIT_LOG_BRANCH:'audit-branch',AUDIT_LOG_TOKEN:tokens.audit,LOCAL_LOG_TAIL:'on',LOG_KEEP_REPO:'tail-owner/logs',LOG_KEEP_BRANCH:'logs/pc',LOG_KEEP_TOKEN:tokens.tail,RESERVE_PAT:tokens.reserve,USAGE_ROLLUP:'off'});
   if(denial)env.AUDIT_FLUSH_AT='10';
   else delete env.AUDIT_LOG_BRANCH; // discovery and the first audit commit must share one privacy lookup
-  const proc=spawn(process.execPath,['--import',pathToFileURL(preload).href,start],{env,stdio:['pipe','pipe','pipe']});
+  if(parity){
+    delete env.LOG_KEEP_TOKEN;delete env.RESERVE_PAT;
+    Object.assign(env,{GITHUB_ACTIONS:'true',GITHUB_RUN_ID:'464',LIVE_LOG_EVERY_MIN:'0',AUDIT_LOG_BRANCH:'audit-branch'});
+    for(const sink of ['AUDIT','TAIL']){
+      const p=`MCP_${sink}_UPLOAD_`;delete env[p+'AUTH'];
+      env[p+'APP_ID']='101';env[p+'INSTALLATION_ID']='111';env[p+'PRIVATE_KEY_FILE']=path.join(tmp,'absent.pem');
+    }
+  }
+  const proc=spawn(process.execPath,['--import',pathToFileURL(preload).href,entry],{env,stdio:['pipe','pipe','pipe']});
   const exited=once(proc,'close'), parts=[],errs=[];proc.stdout.on('data',x=>parts.push(x));proc.stderr.on('data',x=>errs.push(x));
-  const msgs=enabled?[call(1,'server_info',{}),call(2,'search',{query:'fixture',kinds:['repos'],limit:1})]:[rpc(1,'initialize',{protocolVersion:'2025-06-18'}),rpc(2,'ping')];
+  const search=call(2,'search',{query:'fixture',kinds:['repos'],limit:1});
+  const msgs=parity?[search]:enabled?[call(1,'server_info',{}),search]:[rpc(1,'initialize',{protocolVersion:'2025-06-18'}),rpc(2,'ping')];
   const watchdog=setTimeout(()=>proc.kill('SIGKILL'),30000);
   try {
     if(denial){
@@ -88,7 +99,7 @@ async function child(t, wire, enabled, denial=0) {
   }finally{clearTimeout(watchdog);if(proc.exitCode===null && proc.signalCode===null)proc.kill('SIGKILL');}
   const stdout=Buffer.concat(parts).toString(),stderr=Buffer.concat(errs).toString();
   if(!wire && fs.existsSync(logFile))trace.push(...fs.readFileSync(logFile,'utf8').trimEnd().split('\n').map(l=>JSON.parse(l)));
-  return {trace,stdout,stderr,tmp};
+  return {trace,stdout,stderr,tmp,stdoutBytes:Buffer.concat(parts),stderrBytes:Buffer.concat(errs)};
 }
 
 test('unset auth: initialize, ping and startup stderr match the main byte fixture',async t=>{
@@ -100,6 +111,24 @@ test('unset auth: initialize, ping and startup stderr match the main byte fixtur
 
 for(const wire of [false,true]) {
   const label=wire?'loopback HTTP':'in-process';
+  test(`${label}: selector-less App variables and AUDIT_LOG_TOKEN match main stdio bytes`,async t=>{
+    const r=await child(t,wire,true,0,true);
+    // Independent golden captured from main@693e32ec with both sinks ON.
+    // Compare the entire streams, including their terminating newlines.
+    assert.equal(createHash('sha256').update(r.stdoutBytes).digest('hex'),'730a5841c97c6ff4d9fa076c3f7e7b84fc95b9bf65e22a8c11e2182e874e6fca');
+    assert.deepEqual(r.stderrBytes,Buffer.from(`[custom-github-mcp local] local log tail: on (local-gha464; every off min and on stop)\n[custom-github-mcp local] ${SERVER_VERSION} ready on stdio. Token from MCP_GH_PAT; owners: tool-owner; official tools: off; audit: repo; scratch: ${r.tmp}\n`));
+    // A second checkout can be supplied for a live differential. The golden still
+    // enforces main's transcript in shallow/offline CI without that checkout.
+    if(process.env.SINK_APP_TEST_MAIN_LOCAL){
+      const base=await child(t,wire,true,0,true,process.env.SINK_APP_TEST_MAIN_LOCAL,r.tmp);
+      assert.deepEqual(r.stdoutBytes,base.stdoutBytes);assert.deepEqual(r.stderrBytes,base.stderrBytes);
+    }
+    for(const [repo,identity] of [['audit-owner/records','audit'],['tail-owner/logs','tools']]){
+      const traffic=r.trace.filter(x=>x.p.startsWith('/repos/'+repo));
+      assert.ok(traffic.some(x=>x.method==='PATCH'));assert.ok(traffic.every(x=>x.identity===identity));
+    }
+    assert.ok(!r.trace.some(x=>x.p.startsWith('/app/')));
+  });
   test(`${label}: real stdio child commits each sink using only its own identity`,async t=>{
     const {stdout,stderr,trace}=await child(t,wire,true),replies=stdout.trimEnd().split('\n').map(l=>JSON.parse(l));
     const info=JSON.parse(replies.find(x=>x.id===1).result.content[0].text);assert.deepEqual(info.sinks,{audit:{auth:'token',state:'ready'},tail:{auth:'token',state:'ready'}});
@@ -200,10 +229,10 @@ for(const wire of [false,true]) {
     assert.deepEqual(actual.trace.filter(r=>r.method==='PATCH').map(r=>r.status),[403,401,200]);
   });
 }
-test('explicit main is pinned; missing selected token, reserved App and invalid selector never issue requests',async()=>{
+test('explicit main is pinned; missing selected token, incomplete App and invalid selector never issue requests',async()=>{
   const seen=[],logs=[];const make=env=>makeSinkAuth({sink:'audit',repo:'o/r',enabled:true,env,log:m=>logs.push(m),legacyGh:()=>assert.fail('used pool'),fetchImpl:async(u,i)=>{seen.push(record(u,i,tokens));return new Response('{"private":true}');}});
   for(const env of [{MCP_AUDIT_UPLOAD_AUTH:'app'},{MCP_AUDIT_UPLOAD_AUTH:'token'},{MCP_AUDIT_UPLOAD_AUTH:'bogus'}]){const c=make(env);assert.equal(c.status().state,'paused');await assert.rejects(c.gh('GET','/repos/o/r'));}
-  assert.equal(seen.length,0);assert.ok(logs.some(m=>m.includes('not yet supported')));
+  assert.equal(seen.length,0);assert.ok(logs.some(m=>/app_config.*MCP_AUDIT_UPLOAD_APP_ID.*MCP_AUDIT_UPLOAD_INSTALLATION_ID.*MCP_AUDIT_UPLOAD_PRIVATE_KEY_FILE/.test(m)));
   const c=make({MCP_AUDIT_UPLOAD_AUTH:'main',MCP_GH_PAT:tokens.tools,AUDIT_LOG_TOKEN:tokens.audit});await c.gh('GET','/repos/o/r');assert.deepEqual(seen.map(r=>r.identity),['tools']);
 });
 test('isolated oversized uploads cannot invoke the process-wide tool git pusher',async()=>{

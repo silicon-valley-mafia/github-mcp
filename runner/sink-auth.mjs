@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { makeGh, commitChanges } from './aggregator.mjs';
 import { tokenFromEnv } from './local-core.mjs';
+import { makeSinkApp } from './sink-app.mjs';
 
 // commitChanges normally uses the process-wide tool git pusher for oversized blobs (also
 // after a REST 422). Never let an isolated upload use that pusher, even on parallel calls.
@@ -12,7 +13,7 @@ export const guardToolBlobPusher = push => (...args) => {
   return push(...args);
 };
 
-export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch }) {
+export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch, now = Date.now }) {
   const audit = sink === 'audit', prefix = `MCP_${audit ? 'AUDIT' : 'TAIL'}_UPLOAD_`;
   const tokenKey = audit ? 'AUDIT_LOG_TOKEN' : 'LOG_KEEP_TOKEN';
   const readToken = () => String(env[tokenKey] || '').trim();
@@ -27,15 +28,20 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const root = `/repos/${spec}`;
   const overrideBranch = r => branch && r?.data ? { ...r, data: { ...r.data, default_branch: branch } } : r;
   const invalidBranch = branch && (!/^[\w./-]{1,200}$/.test(branch) || branch.includes('..') || branch.split('/').some(s => !s || s.startsWith('.') || s.endsWith('.lock')) || branch.endsWith('.'));
-  let code = null;
+  let code = null, app = null;
   const pause = (reason, announce = true) => {
     if (!code) {
       code = reason;
-      if (announce) log(`${sink} upload paused: ${reason === 'app_not_supported' ? 'app is not yet supported' : reason}`);
+      const help = reason === 'app_config' ? ` (set ${prefix}APP_ID and ${prefix}INSTALLATION_ID to positive numeric IDs and ${prefix}PRIVATE_KEY_FILE to the RSA PEM path)` :
+        reason === 'app_key' ? ' (expected a private, regular RSA PEM file, no symlinks)' :
+        reason === 'app_scope' ? ' (check the installation repository and Contents: write / Metadata: read permissions)' :
+        auth === 'app' && reason === 'http_401' ? ' (check the system clock, App ID and signing key)' :
+        auth === 'app' && reason === 'http_403' ? ' (check the installation access and permissions)' : '';
+      if (announce) log(`${sink} upload paused: ${reason}${help}`);
     }
   };
   const ready = () => { if (!enabled || code) throw failure(code || 'sink_off'); };
-  const status = () => ({ auth, state: !enabled ? 'off' : code ? 'paused' : 'ready', ...(code ? { code } : {}) });
+  const status = () => ({ auth, state: !enabled ? 'off' : code ? 'paused' : 'ready', ...app?.status(), ...(code ? { code } : {}) });
   if (legacy) {
     // Main captured AUDIT_LOG_TOKEN at startup with the ordinary makeGh defaults.
     // A selector-less audit keeps that client (including its read retries and errors).
@@ -55,16 +61,26 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   }
   const owner = Symbol(sink);
   const currentScope = () => { const s = uploadScope.getStore(); return s?.owner === owner ? s : null; };
-  const readIdentity = () => auth === 'token' ? readToken() : tokenFromEnv(env).token;
+  const readIdentity = () => auth === 'token' ? readToken() : auth === 'main' ? tokenFromEnv(env).token : null;
   const seen = new Set([readToken()].filter(Boolean));
   let credential = readIdentity();
   if (credential) seen.add(credential);
   if (enabled) {
-    if (auth === 'app') pause('app_not_supported');
-    else if (auth === 'invalid') pause('invalid_auth');
+    if (auth === 'invalid') pause('invalid_auth');
     else if (!/^[\w-]+\/[\w.-]+$/.test(spec) || ['.','..'].includes(spec.split('/')[1])) pause('invalid_destination');
     else if (invalidBranch) pause('invalid_branch');
-    else if (!credential) pause('missing_token');
+    else if (auth !== 'app' && !credential) pause('missing_token');
+  }
+  if (auth === 'app') {
+    app = makeSinkApp({ prefix, env, repo:spec, enabled:enabled && !code, now, fetchImpl, remember:s => seen.add(s) });
+    if (app.error) pause(app.error);
+  }
+  async function appToken() {
+    try { const token = await app.get(); ready(); return token; }
+    catch (e) {
+      if (['app_scope','app_installation','app_grant','http_401','http_403'].includes(e?.code)) pause(e.code);
+      throw failure(code || 'app_mint_failed');
+    }
   }
   // Reuse the audited JSON/raw response handling, but not pool routing, automatic identity
   // changes or redirects. Never expose a remote error body in local audit status or stderr.
@@ -79,7 +95,8 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
     if (!url.startsWith(root) || (path !== root && !path.startsWith(root + '/'))) throw failure('invalid_destination');
     const meta = method === 'GET' && url === root;
     for (let attempt = 0; ; attempt++) {
-      const used = credential, client = direct(used), scope = currentScope();
+      const used = app ? await appToken() : credential, client = direct(used), scope = currentScope();
+      if (app) credential = used;
       let checking = meta;
       try {
         if (method !== 'GET' && method !== 'HEAD') {
@@ -104,6 +121,7 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
           // A rejected privacy lookup must be retried. A successful proof is still
           // usable for the same credential; a replacement will never match its token.
           if (checking && scope?.proof?.token === used) scope.proof = null;
+          if (app) { app.invalidate(used); continue; }
           const next = readIdentity(); // only this sink's configured source; at most one retry
           if (next) { seen.add(next); credential = next; continue; }
         }
@@ -131,7 +149,7 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
       catch (e) {
         // Tail claim retries need only the conflict class, not the upstream message or branch.
         if (/not the expected|moved while writing/.test(String(e.message))) throw new Error('branch moved while writing');
-        throw failure(code || (e.code === 'sink_requires_rest_blob' ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
+        throw failure(code || (e.code === 'sink_requires_rest_blob' || (app && e.code === 'app_mint_failed') ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
       }
     },
     status,
