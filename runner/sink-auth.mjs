@@ -13,6 +13,17 @@ export const guardToolBlobPusher = push => (...args) => {
   return push(...args);
 };
 
+// GitHub throttles with 403 or 429: primary limit (x-ratelimit-remaining: 0), secondary limit
+// (retry-after and/or its message). Only the bounded wait in seconds leaves this module.
+function rateLimit(e, res) {
+  if (e?.status !== 403 && e?.status !== 429) return null;
+  const header = name => { try { return res?.headers?.get(name) ?? null; } catch { return null; } };
+  const wait = header('retry-after');
+  if (header('x-ratelimit-remaining')?.trim() !== '0' && wait === null &&
+      !/secondary rate limit|abuse detection/i.test(String(e.message))) return null;
+  return /^\s*\d{1,9}\s*$/.test(wait ?? '') ? { retry_after: Math.min(Number(wait), 3600) } : {};
+}
+
 export function makeSinkAuth({ sink, repo, repoId, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch, now = Date.now }) {
   const audit = sink === 'audit', prefix = `MCP_${audit ? 'AUDIT' : 'TAIL'}_UPLOAD_`;
   const tokenKey = audit ? 'AUDIT_LOG_TOKEN' : 'LOG_KEEP_TOKEN';
@@ -85,7 +96,16 @@ export function makeSinkAuth({ sink, repo, repoId, enabled, env = process.env, l
   }
   // Reuse the audited JSON/raw response handling, but not pool routing, automatic identity
   // changes or redirects. Never expose a remote error body in local audit status or stderr.
-  const direct = t => makeGh(t, (url, init) => fetchImpl(url, { ...init, redirect: 'error' }), { retries: 0 });
+  // Each request sees its own response, so a shared privacy proof rejects with one classified error.
+  const direct = t => async (...args) => {
+    let res;
+    try { return await makeGh(t, async (url, init) => (res = await fetchImpl(url, { ...init, redirect: 'error' })), { retries: 0 })(...args); }
+    catch (e) {
+      const limit = byId && rateLimit(e, res);
+      if (limit) e.rateLimit = limit;
+      throw e;
+    }
+  };
   function inspect(response, announce = true) {
     if (repoId !== undefined && response?.data?.id !== repoId) pause('dest_mismatch', announce);
     if (response?.data?.private !== true) pause(response?.data?.private === false ? 'not_private' : 'private_unknown', announce);
@@ -128,6 +148,8 @@ export function makeSinkAuth({ sink, repo, repoId, enabled, env = process.env, l
           const next = readIdentity(); // only this sink's configured source; at most one retry
           if (next) { seen.add(next); credential = next; continue; }
         }
+        // Throttling says nothing about the identity or its access: no pause, ask again later.
+        if (e.rateLimit) throw Object.assign(failure('rate_limited', e.status), e.rateLimit);
         if (e.status === 401 || e.status === 403) pause(`http_${e.status}`);
         else if (checking && e.status === 404) pause('private_unknown');
         throw failure(code || (Number.isInteger(e.status) ? `http_${e.status}` : 'sink_request_failed'), e.status);

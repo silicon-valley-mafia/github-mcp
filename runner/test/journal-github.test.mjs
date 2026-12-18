@@ -12,6 +12,7 @@ import {auditEventFor} from '../local-core.mjs';
 import {makeAuditLog} from '../audit.mjs';
 import {openJournalBatch} from '../journal-batch.mjs';
 import {journalAvailable} from '../journal-store.mjs';
+import {spawnSync} from 'node:child_process';
 
 const stream='0123456789abcdef'.repeat(2), name='owner/private', token='fixture-only-no-output-8826';
 const destination={kind:'github',repo_id:42,full_name:name,branch:'ops/logs'};
@@ -40,7 +41,7 @@ async function fixture(t,wire){
     const sha=put(commits,{tree:put(trees,tree),parent});refs.set(branch,sha);return sha;
   }
   const initial=advance(),unrelated=advance({'keep.txt':'untouched'},'main');
-  const f={refs,initial,unrelated,advance,active,commits,trees,seen:[],writes:[],patches:[],logs:[],invalid:[],walk:[],modes:{},meta:0,
+  const f={refs,initial,unrelated,advance,active,commits,trees,seen:[],writes:[],patches:[],logs:[],invalid:[],walk:[],modes:{},meta:0,mints:0,cap:10000,
     get:p=>blobs.get(snapshot().get(p)),paths:()=>[...snapshot().keys()].sort(),
     repo:{id:42,private:true,full_name:name}};
   function answer(method,url,headers,raw){
@@ -48,13 +49,14 @@ async function fixture(t,wire){
     const denied=[403,{message:'upstream echoed '+token}];
     const auth=new Headers(headers).get('authorization');
     if(p==='/app/installations/123/access_tokens' && f.app){
-      f.mint=body;
+      f.mint=body;f.mints++;
       if(method!=='POST'||!auth?.startsWith('Bearer eyJ'))f.invalid.push('App JWT');
       return [201,{token,expires_at:new Date(Date.now()+3600000).toISOString(),
         repositories:[f.repo],permissions:{contents:'write',metadata:'read'}}];
     }
     if(auth!=='Bearer '+(f.current??token)){f.invalid.push('identity');return denied;}
     f.seen.push([method,p,u.search]);if(method!=='GET')f.writes.push(p);
+    const limited=f.limit?.(method,p);if(limited)return limited;
     if(p===root && method==='GET'){
       if(f.rotate && !f.current){f.current=f.env.AUDIT_LOG_TOKEN='rotated-'+token;return [401,{}];}
       if(f.deny)return [f.deny,{message:token}];
@@ -69,6 +71,19 @@ async function fixture(t,wire){
       }
       if(route.startsWith('/git/trees/')){
         const key=route.split('/').at(-1),[map,prefix]=dirs.get(key)??[trees.get(key),''];
+        if(u.searchParams.has('recursive')){
+          // Like GitHub: the whole subtree in path order, cut off at a fixed number of entries.
+          const all=[],known=new Set();
+          for(const file of [...map.keys()].filter(k=>k.startsWith(prefix)).sort()){
+            const parts=file.slice(prefix.length).split('/');
+            for(let i=1;i<parts.length;i++){
+              const dir=parts.slice(0,i).join('/');
+              if(!known.has(dir)){known.add(dir);all.push({path:dir,sha:put(dirs,[map,prefix+dir+'/']),type:'tree',mode:'040000'});}
+            }
+            all.push({path:parts.join('/'),sha:map.get(file),type:'blob',mode:f.modes[file]??'100644'});
+          }
+          return [200,{truncated:all.length>f.cap,tree:all.slice(0,f.cap)}];
+        }
         if(u.search)return [200,{truncated:true,tree:[]}];
         f.walk.push(prefix);
         const tree=new Map();
@@ -130,7 +145,7 @@ async function fixture(t,wire){
         const chunks=[];for await(const c of req)chunks.push(c);
         const out=answer(req.method,req.url,req.headers,Buffer.concat(chunks).toString());
         if(!out){res.destroy();return;}
-        res.writeHead(out[0]);res.end(Buffer.isBuffer(out[1])?out[1]:JSON.stringify(out[1]));
+        res.writeHead(out[0],out[2]??{});res.end(Buffer.isBuffer(out[1])?out[1]:JSON.stringify(out[1]));
       }catch{f.invalid.push('fixture');res.writeHead(500);res.end('{}');}
     });
     await new Promise((ok,no)=>server.once('error',no).listen(0,'127.0.0.1',ok));
@@ -143,7 +158,7 @@ async function fixture(t,wire){
     if(wire)return fetch(origin+u.pathname+u.search,init);
     const out=answer(init.method,url,init.headers,init.body);
     if(!out)throw Error('socket lost '+token);
-    return new Response(Buffer.isBuffer(out[1])?out[1]:JSON.stringify(out[1]),{status:out[0]});
+    return new Response(Buffer.isBuffer(out[1])?out[1]:JSON.stringify(out[1]),{status:out[0],headers:out[2]});
   }
   const clients={};
   f.publish=async(b=batch())=>{
@@ -154,6 +169,9 @@ async function fixture(t,wire){
     assert.ok(!JSON.stringify([result,f.logs]).includes(token));return result;
   };
   f.transport=transport;
+  // The fixture's own view, outside the client under test.
+  f.ask=async url=>(await transport('https://api.github.com'+url,{method:'GET',redirect:'error',
+    headers:{authorization:'Bearer '+(f.current??token)}})).json();
   return f;
 }
 function scenario(title,fn,{skip=false,offline=false}={}){
@@ -289,14 +307,24 @@ async function twice(f,code){
   for(let i=0;i<2;i++)assert.deepEqual(await f.publish(),{state:'halted',code});
   assert.equal(f.writes.length,0);
 }
-scenario('large archive ignores truncated recursive view and unrelated subtrees',async f=>{
-  const files=Object.fromEntries(Array.from({length:10001},(_,i)=>['archive/'+i,'old']));
-  f.advance({...files,[day]:prior,[`.mcp-receipts/v1/${'f'.repeat(32)}/1-1.json`]:'other'});
+scenario('large archive: a recursive listing is cut off by entry count, and the walk never asks for one',async f=>{
+  const elsewhere=`.mcp-receipts/v1/${'f'.repeat(32)}/1-1.json`;
+  const small=f.commits.get(f.advance({[day]:prior,[elsewhere]:'other'})).tree;
+  f.advance(Object.fromEntries(Array.from({length:10001},(_,i)=>['.archive/'+i,'old'])));
   assert.equal((await f.publish()).state,'published');assert.equal((await f.publish()).state,'already_published');
   assert.equal(f.paths().length,10004);assert.equal(f.get(day).toString(),prior+line+line);
   assert.deepEqual([...new Set(f.walk)].sort(),['','.mcp-receipts/','.mcp-receipts/v1/',folder,
     'github-mcp-audit/','github-mcp-audit/2026-12/'].sort());
   assert.ok(!f.seen.some(([,p,q])=>p.includes('/git/trees/')&&q));assert.equal(f.patches.length,1);
+  // Control, asked of the fixture directly: at this head a recursive listing stops at the entry limit,
+  // before the receipt and the day file, so a recursive walk would have seen neither. The same request
+  // on the small tree is complete: the cut comes from the size, not from the query.
+  const cut=await f.ask(`/repositories/42/git/trees/${f.commits.get(f.refs.get(f.active)).tree}?recursive=1`);
+  assert.equal(cut.truncated,true);assert.equal(cut.tree.length,f.cap);
+  assert.ok(cut.tree.every(e=>e.path==='.archive'||e.path.startsWith('.archive/')));
+  const whole=await f.ask(`/repositories/42/git/trees/${small}?recursive=1`);
+  assert.equal(whole.truncated,false);
+  assert.deepEqual(whole.tree.filter(e=>e.type==='blob').map(e=>e.path),[elsewhere,day]);
 });
 for(const [what,dir] of [['receipt',folder],['day','github-mcp-audit/2026-12/']])
   scenario(`truncated required ${what} directory fails closed`,async f=>{
@@ -342,10 +370,11 @@ function appFixture(f,t){
 scenario('renamed App destination mints by repository ID and verifies the grant',async(f,t)=>{
   appFixture(f,t);assert.equal((await f.publish()).state,'published');
   assert.deepEqual(f.mint,{repository_ids:[42],permissions:{contents:'write',metadata:'read'}});
+  assert.equal((await f.publish()).state,'already_published');assert.equal(f.mints,1);
 });
 scenario('wrong App grant ID stays halted before repository access',async(f,t)=>{
   appFixture(f,t);f.repo.id=99;await twice(f,'dest_mismatch');assert.equal(f.logs.length,1);
-  assert.deepEqual(f.mint.repository_ids,[42]);
+  assert.deepEqual(f.mint.repository_ids,[42]);assert.equal(f.mints,1);
 },{offline:true});
 scenario('legacy audit writer and projected sorted event are byte identical',async f=>{
   const now=new Date('2026-12-18T10:00:00.000Z');
@@ -359,10 +388,33 @@ scenario('legacy audit writer and projected sorted event are byte identical',asy
   assert.equal((await f.publish(events(sorted))).state,'published');
   assert.deepEqual(f.get(day),Buffer.from(writes[0].text));assert.match(writes[0].text,/^{"at":"[^"]+","conn":"local","tool":"fetch","decision":"allow"/);
 });
-scenario('unzoned legacy audit time keeps its calendar date and bytes',async f=>{
-  const ev={at:'2026-12-19T00:00:01',conn:'local',tool:'fetch',decision:'allow'};
-  assert.equal((await f.publish(events(ev))).state,'published');assert.equal(f.get(tomorrow).toString(),JSON.stringify(ev)+'\n');
+// Sorted keys in, legacy field order out. Converting the unzoned time to UTC moves 00:00:01 to the day
+// before east of Greenwich and 23:59:59 to the day after west of it; the written day must win in both.
+const unzoned=at=>({at,conn:'local',decision:'allow',tool:'fetch'});
+const legacyLine=at=>`{"at":"${at}","conn":"local","tool":"fetch","decision":"allow"}\n`;
+for(const clock of ['00:00:01','23:59:59'])scenario(`unzoned legacy audit time ${clock} keeps its calendar date and legacy bytes`,async f=>{
+  const at='2026-12-19T'+clock,ev=unzoned(at);assert.notEqual(JSON.stringify(ev)+'\n',legacyLine(at));
+  assert.equal((await f.publish(events(ev))).state,'published');
+  assert.deepEqual(f.paths(),[marker.replace('1-2','1-1'),tomorrow]);assert.equal(f.get(tomorrow).toString(),legacyLine(at));
 });
+// CI hosts run in UTC, where both readings give the same day. Pin the zone in a child process.
+const probe=`import {projectBytes} from ${JSON.stringify(new URL('../journal-receipt.mjs',import.meta.url).href)};
+const b=JSON.parse(process.env.PROJECTION_BATCH);b.bytes=Buffer.from(b.bytes,'base64');
+const at=JSON.parse(b.bytes.toString().split('\\n')[0]).body.at;
+console.log(JSON.stringify({offset:new Date(at).getTimezoneOffset(),converted:new Date(at).toISOString().slice(0,10),
+  files:[...projectBytes(b).files].map(([p,bytes])=>[p,bytes.toString()])}));`;
+for(const [zone,offset,clock,converted] of [['Asia/Kolkata',-330,'00:00:01','2026-12-18'],
+  ['America/Los_Angeles',480,'23:59:59','2026-12-20']])
+  test(`projection TZ=${zone}: unzoned ${clock} keeps the written day although UTC conversion gives ${converted}`,{timeout:30000},()=>{
+    const at='2026-12-19T'+clock,b=events(unzoned(at)),env={...process.env,TZ:zone,
+      PROJECTION_BATCH:JSON.stringify({...b,bytes:b.bytes.toString('base64')})};
+    delete env.NODE_TEST_CONTEXT;
+    const run=spawnSync(process.execPath,['--input-type=module'],{input:probe,env,encoding:'utf8',timeout:20000});
+    assert.equal(run.status,0,run.stderr);const out=JSON.parse(run.stdout);
+    // Control: the child really runs in that zone, and there a UTC conversion would file under another day.
+    assert.equal(out.offset,offset);assert.equal(out.converted,converted);
+    assert.deepEqual(out.files,[[tomorrow,legacyLine(at)]]);
+  });
 for(const kind of ['digest','sequence'])scenario(`invalid ${kind} gives invalid_batch before any request`,async f=>{
   const b=batch();
   if(kind==='digest')b.sha256='0'.repeat(64);
@@ -404,4 +456,62 @@ for(const [label,p,mode] of [['symlink parent','github-mcp-audit','120000'],['sy
   });
 for(const leaf of ['3-4.json','foreign.txt'])scenario(`receipt folder refuses ${leaf}`,async f=>{
   f.advance({[folder+leaf]:'{}'});assert.deepEqual(await f.publish(),halted);assert.equal(f.writes.length,0);
+});
+
+// Rate limiting is transient: retry/rate_limited, and the sink is not paused, so the next call asks again.
+const quota={'x-ratelimit-limit':'5000','x-ratelimit-remaining':'0','x-ratelimit-reset':'1797650000'};
+const throttled={state:'retry',code:'rate_limited'};
+async function recovers(f){
+  assert.deepEqual(f.logs,[]);assert.equal(f.refs.get(f.active),f.initial);assert.deepEqual(f.paths(),[]);
+  f.limit=null;assert.equal((await f.publish()).state,'published');assert.equal(f.get(day).toString(),line+line);
+}
+scenario('primary rate limit 403 is retry and does not pause the sink',async f=>{
+  f.limit=()=>[403,{message:'API rate limit exceeded for installation ID 123. '+token},quota];
+  for(const n of [1,2]){assert.deepEqual(await f.publish(),throttled);assert.equal(f.seen.length,n);}
+  assert.equal(f.writes.length,0);await recovers(f);
+});
+scenario('secondary rate limit 403 with retry-after on a write is retry with the wait',async f=>{
+  f.limit=method=>method==='POST'&&[403,{message:'You have exceeded a secondary rate limit. '+token},
+    {'retry-after':'60','x-ratelimit-remaining':'4990'}];
+  for(const n of [1,2]){assert.deepEqual(await f.publish(),{...throttled,retry_after:60});assert.equal(f.writes.length,n);}
+  assert.equal(f.patches.length,0);await recovers(f);
+});
+for(const [label,status,message,headers,extra] of [
+  ['secondary rate limit 403 by message only',403,'You have exceeded a secondary rate limit. Please wait.',undefined,{}],
+  ['403 with only a retry-after header',403,'Forbidden',{'retry-after':'7'},{retry_after:7}],
+  ['429 with retry-after',429,'Too Many Requests',{'retry-after':'30'},{retry_after:30}],
+  ['429 with an oversized retry-after (bounded to one hour)',429,'slow down',{'retry-after':'86400'},{retry_after:3600}],
+  ['429 with a date retry-after (no seconds exposed)',429,'slow down',{'retry-after':'Fri, 18 Dec 2026 23:59:59 GMT'},{}],
+  ['429 at the exhausted primary limit',429,'API rate limit exceeded',quota,{}]])
+  scenario(`${label} is retry on a read`,async f=>{
+    f.limit=(method,p)=>p.includes('/git/ref/')&&[status,{message:message+' '+token},headers];
+    for(const n of [1,2]){assert.deepEqual(await f.publish(),{...throttled,...extra});assert.equal(f.seen.length,2*n);}
+    assert.equal(f.writes.length,0);await recovers(f);
+  });
+for(const status of [403,429])scenario(`rate-limited PATCH ${status} is retry without a rebuild or a visible commit`,async f=>{
+  f.limit=method=>method==='PATCH'&&[status,{message:'You have exceeded a secondary rate limit. '+token},{'retry-after':'5'}];
+  assert.deepEqual(await f.publish(),{...throttled,retry_after:5});
+  assert.equal(f.writes.filter(p=>p.includes('/git/refs/')).length,1);assert.equal(f.patches.length,0);
+  await recovers(f);assert.equal(f.patches.length,1);
+});
+scenario('permission 403 with quota left and no retry-after stays halted and paused',async f=>{
+  f.limit=()=>[403,{message:'Resource not accessible by integration '+token},{'x-ratelimit-limit':'5000','x-ratelimit-remaining':'4999'}];
+  await twice(f,'http_403');assert.equal(f.seen.length,1);assert.equal(f.logs.length,1);
+});
+scenario('401 stays halted even with rate-limit headers',async f=>{
+  f.limit=()=>[401,{message:'Bad credentials '+token},{...quota,'retry-after':'60'}];
+  await twice(f,'http_401');assert.equal(f.seen.length,2);assert.equal(f.logs.length,1);
+});
+scenario('429 without rate-limit evidence keeps its previous answer',async f=>{
+  f.limit=(method,p)=>p.includes('/git/ref/')&&[429,{message:token}];
+  assert.deepEqual(await f.publish(),{state:'retry',code:'github_request_failed'});assert.deepEqual(f.logs,[]);
+});
+// Existing callers address the repository by name and pass no repoId: for them nothing changes.
+test('projection: a name-addressed strict sink still pauses on a rate-limit 403',async()=>{
+  const logs=[],c=makeSinkAuth({sink:'audit',repo:name,enabled:true,env:{MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:token},
+    log:m=>logs.push(m),fetchImpl:async()=>new Response(JSON.stringify({message:'API rate limit exceeded'}),
+      {status:403,headers:{...quota,'retry-after':'60'}})});
+  for(let i=0;i<2;i++)await assert.rejects(c.gh('GET','/repos/'+name),
+    e=>e.code==='http_403'&&e.retry_after===undefined&&!Object.hasOwn(e,'rateLimit'));
+  assert.deepEqual([c.status().state,c.status().code,logs.length],['paused','http_403',1]);
 });
