@@ -65,7 +65,7 @@ export function capture(obs) {
   } catch { return null; }
 }
 
-export function observe(ctx, env, obs, random = Math.random, now = Date.now) {
+export function observe(ctx, env, obs, random = Math.random) {
   try {
     const cfg = tapConfig(env);
     if (!cfg.on) return;
@@ -74,7 +74,7 @@ export function observe(ctx, env, obs, random = Math.random, now = Date.now) {
     if (!ctx || typeof ctx.waitUntil !== "function" || done.has(ctx)) return;
     const o = capture(obs);
     if (!o) return;
-    if (!budgetOk(now())) return; // 3f-3: per-isolate ceiling, checked before dispatch
+    if (!budgetOk(obs.at)) return; // 3f-3: per-isolate ceiling, checked before dispatch; 3f-8: on the decision's own clock (the tap reads no clock)
     done.add(ctx);
     // the RPC is issued from a later microtask, inside a promise whose every outcome is swallowed
     const p = Promise.resolve().then(() => observeShadow(env, o)).then(() => {}, () => {});
