@@ -23,8 +23,14 @@ export const TAP_COHORT_MAX = 200; // connection ids in TIMED_SHADOW_COHORT
 // Live sampling stays OFF by default (TIMED_SHADOW_SAMPLE unset); a canary needs the owner's opt-in (step 3g).
 export const TAP_RATE_MAX = 0.01;
 export const TAP_PER_MIN = 60;
-const sent = []; // send times (ms) of this isolate, newest last, at most TAP_PER_MIN entries
+// 3f-9 (gaOA01 re-review item 6): the window runs on the HAND-OVER time, read from a monotonic clock
+// (performance.now, never Date.now: classic's clock reads stay exactly main's). Decision clocks can be old or out of
+// order (delayed batches) and must not widen the window.
+const sent = []; // hand-over times (monotonic ms) of this isolate, newest last, at most TAP_PER_MIN entries
+const MONO = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function" ? performance.now() : 0);
+let tapClock = MONO;
 export function _resetTapBudget() { sent.length = 0; }
+export function _setTapClock(f) { tapClock = typeof f === "function" ? f : MONO; } // tests only
 function budgetOk(now) {
   while (sent.length && now - sent[0] >= 60000) sent.shift();
   if (sent.length >= TAP_PER_MIN) return false;
@@ -74,7 +80,9 @@ export function observe(ctx, env, obs, random = Math.random) {
     if (!ctx || typeof ctx.waitUntil !== "function" || done.has(ctx)) return;
     const o = capture(obs);
     if (!o) return;
-    if (!budgetOk(obs.at)) return; // 3f-3: per-isolate ceiling, checked before dispatch; 3f-8: on the decision's own clock (the tap reads no clock)
+    let mono;
+    try { mono = Number(tapClock()); } catch { return; }
+    if (!Number.isFinite(mono) || !budgetOk(mono)) return; // 3f-3 / 3f-9: per-isolate ceiling on the hand-over time, checked before dispatch
     done.add(ctx);
     // the RPC is issued from a later microtask, inside a promise whose every outcome is swallowed
     const p = Promise.resolve().then(() => observeShadow(env, o)).then(() => {}, () => {});

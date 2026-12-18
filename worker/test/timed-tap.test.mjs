@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { tapConfig, observe, capture, TAP_COHORT_MAX, TAP_RATE_MAX, TAP_PER_MIN, _resetTapBudget } from "../src/timed-tap.js";
+import { tapConfig, observe, capture, TAP_COHORT_MAX, TAP_RATE_MAX, TAP_PER_MIN, _resetTapBudget, _setTapClock } from "../src/timed-tap.js";
 import { OBSERVE_KINDS, OBSERVE_REASONS, observeShadow } from "../src/timed-mirror.js";
 import * as DO from "../src/timed-shadow-do.js";
 import { timedStatus, _vocab } from "../src/timed-admin.js";
@@ -318,16 +318,18 @@ test("3f-3 Free-tier guard: the rate is capped at 0.01 and an isolate sends at m
   // per-isolate budget: 60 more in the same minute would make 61 -> only 59 more are sent
   _resetTapBudget();
   let t = 1_000_000;
+  _setTapClock(() => t); // 3f-9: the window runs on the hand-over clock
   const ctxs = Array.from({ length: TAP_PER_MIN + 5 }, () => ctxOf());
-  for (const c of ctxs) observe(c, env, OBS({ at: t }), () => 0);
+  for (const c of ctxs) observe(c, env, OBS(), () => 0);
   await tick(); await tick();
   assert.equal(ctxs.filter((c) => c.jobs.length).length, TAP_PER_MIN, "over the budget = not handed over");
   assert.equal(b.calls.command.length, 1 + TAP_PER_MIN, "no RPC beyond the budget");
   // a request over the budget may still be its own request later: the ctx was not marked as used
   t += 60_000;
-  const late = ctxOf(); observe(late, env, OBS({ at: t }), () => 0);
+  const late = ctxOf(); observe(late, env, OBS(), () => 0);
   await tick(); await tick();
   assert.equal(late.jobs.length, 1, "the rolling minute frees the budget");
+  _setTapClock(null);
   // the budget uses no storage and no extra binding property beyond the RPC path
   assert.deepEqual(b.calls.command.every((c) => c.type === "observe"), true);
 });
