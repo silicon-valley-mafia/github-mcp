@@ -13,7 +13,7 @@ export const guardToolBlobPusher = push => (...args) => {
   return push(...args);
 };
 
-export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch, now = Date.now }) {
+export function makeSinkAuth({ sink, repo, repoId, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch, now = Date.now }) {
   const audit = sink === 'audit', prefix = `MCP_${audit ? 'AUDIT' : 'TAIL'}_UPLOAD_`;
   const tokenKey = audit ? 'AUDIT_LOG_TOKEN' : 'LOG_KEEP_TOKEN';
   const readToken = () => String(env[tokenKey] || '').trim();
@@ -86,13 +86,15 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   // changes or redirects. Never expose a remote error body in local audit status or stderr.
   const direct = t => makeGh(t, (url, init) => fetchImpl(url, { ...init, redirect: 'error' }), { retries: 0 });
   function inspect(response, announce = true) {
+    if (repoId !== undefined && response?.data?.id !== repoId) pause('dest_mismatch', announce);
     if (response?.data?.private !== true) pause(response?.data?.private === false ? 'not_private' : 'private_unknown', announce);
     return overrideBranch(response);
   }
   async function gh(method, url, body, opts) {
     ready();
     const path = new URL(url, 'https://api.github.com').pathname;
-    if (!url.startsWith(root) || (path !== root && !path.startsWith(root + '/'))) throw failure('invalid_destination');
+    const pinned = method === 'GET' && Number.isSafeInteger(repoId) && repoId > 0 && url === `/repositories/${repoId}`;
+    if (!pinned && (!url.startsWith(root) || (path !== root && !path.startsWith(root + '/')))) throw failure('invalid_destination');
     const meta = method === 'GET' && url === root;
     for (let attempt = 0; ; attempt++) {
       const used = app ? await appToken() : credential, client = direct(used), scope = currentScope();
