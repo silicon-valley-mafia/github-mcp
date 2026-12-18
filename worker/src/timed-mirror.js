@@ -271,6 +271,14 @@ export async function noteReconcile(env, out) {
   } catch { /* not noted */ }
 }
 
+// 3f-1: the sampled-observation RPC of timed-tap.js. Returns the object's promise (or throws); the tap catches both
+// and never awaits it on the request path. The vocabularies are the object's own (pinned by a test).
+export const OBSERVE_KINDS = Object.freeze(["list", "call", "files", "wake"]);
+export const OBSERVE_REASONS = Object.freeze(["ok", "connection_off", "connection_disabled", "connection_expired", "tool_denied", "tool_not_allowed", "tier_too_low", "repo_not_allowed",
+  "branch_not_allowed", "path_denied", "workflow_not_allowed", "api_not_allowed", "bad_arguments", "code_locked", "full_app_off", "full_app_not_allowed", "full_app_policy", "user_signin_off",
+  "rate_limited", "other"]);
+export function observeShadow(env, obs) { return shadowStub(env).command({ type: "observe", observation: obs }); }
+
 export function flushMirror(env, ctx) {
   let q;
   try { q = mirrorOn(env) ? env[QUEUE] : null; } catch { q = null; }

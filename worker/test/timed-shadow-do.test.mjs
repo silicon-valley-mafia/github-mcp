@@ -30,7 +30,7 @@ function shimStorage() {
   H.set(SQL.byId("seeds"), (id) => (tbl("seeds").has(id) ? [{ id, body: tbl("seeds").get(id).body }] : []));
   H.set(SQL.anyRow("seeds"), () => [...tbl("seeds").keys()].slice(0, 1).map((id) => ({ id })));
   H.set(SQL.expiredSeeds, (h, lim) => [...tbl("seeds").values()].filter((r) => r.tombstone === 0 && r.at_ms < h).sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body })));
-  for (const t of ["rows", "epochs", "events", ...SEED_KV]) {
+  for (const t of ["rows", "epochs", "events", ...SEED_KV, "observe"]) { // 3f-1: + the observation counters table
     H.set(SQL.createKV(t), () => { if (!tables.has(t)) tables.set(t, new Map()); return []; });
     H.set(SQL.upsertKV(t), (id, body) => { if (typeof body !== "string") throw new Error("NOT NULL"); tbl(t).set(id, { id, body }); return []; });
     H.set(SQL.byId(t), (id) => out(tbl(t).has(id) ? [tbl(t).get(id)] : []).map(({ id: i, body }) => ({ id: i, body })));
@@ -2510,7 +2510,8 @@ for (const [name, make] of BACKENDS) {
     const d = mk(storage, clock);
     // empty object
     const e0 = d.command({ type: "status" });
-    assert.deepEqual({ ...e0, bulk_rows: 0 }, { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows: 0, gate: null, last_reconcile: null });
+    assert.deepEqual({ ...e0, bulk_rows: 0 }, { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows: 0, gate: null, last_reconcile: null,
+      observe: { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0, samples: [] } }); // 3f-1: + the observation counters
     const before0 = dump(storage);
     assert.equal(d.command({ type: "reconcile_note", summary: { deleted: 0, seeded: 0, skipped: 0, seed_refused: 0 } }).receipt.code, "not_seeded");
     assert.equal(dump(storage), before0, "nothing written into an empty object");
@@ -2522,7 +2523,7 @@ for (const [name, make] of BACKENDS) {
     const before = dump(storage);
     const s1 = d.command({ type: "status" });
     assert.equal(dump(storage), before, "status writes nothing");
-    assert.deepEqual(Object.keys(s1).sort(), ["bulk_rows", "connections_with_grant", "gate", "last_reconcile", "live_grants", "ok", "rows", "seeded", "shadow_only"]);
+    assert.deepEqual(Object.keys(s1).sort(), ["bulk_rows", "connections_with_grant", "gate", "last_reconcile", "live_grants", "observe", "ok", "rows", "seeded", "shadow_only"]);
     assert.deepEqual([s1.ok, s1.shadow_only, s1.seeded, s1.rows, s1.live_grants, s1.connections_with_grant, s1.last_reconcile], [true, true, true, 2, 1, 1, null]);
     assert.deepEqual(s1.gate, { stop_active: false, stop_epoch: 1, feature_enabled: true, state: null, stop_at: null, seen: null });
     assert.doesNotMatch(JSON.stringify(s1), /SECRET-LABEL|aaaaaaaaaaaaaaaa|tg_/, "no label, no connection id, no grant id");
@@ -2590,5 +2591,208 @@ for (const [name, make] of BACKENDS) {
     assert.deepEqual([on2.ok, on2.receipt.stop_epoch], [true, 3]);
     assert.equal(activeOn(storage, ID).length, 0, "switching on again recreates nothing");
     assert.equal(d.command({ type: "status" }).gate.feature_enabled, true);
+  });
+}
+
+// ---------- step 3f-1: "observe" - a sampled, already-made classic decision is compared; counters + bounded samples only ----------
+const OBS_ID3 = "cccccccccccccccc", OBS_CANARY = "zzcanaryvalue";
+// the observation record(s), on both backends (the real backend keeps it out of _tables: it is not shadow state)
+const obsRows = (storage) => (storage.db ? storage.db.prepare("SELECT id, body FROM observe").all().map((r) => [r.id, r.body]) : [...(storage._tables().get("observe") || new Map())]);
+const obsPut = (storage, body) => storage.sql.exec(SQL.upsertKV("observe"), "stats", typeof body === "string" ? body : JSON.stringify(body));
+// everything EXCEPT the observation record (every table, every column)
+const restOf = (storage) => JSON.stringify([...storage._raw()].filter(([k]) => !k.startsWith("observe/")).sort());
+const ZERO = { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0 };
+for (const [name, make] of BACKENDS) {
+  const world3f = () => {
+    const storage = make(), clock = { t: T0 + 30 * MIN };
+    const d = mk(storage, clock);
+    const obs = (extra = {}) => ({ type: "observe", observation: { id: ID, generation: null, kind: "call", tool: "list_files", decision: "allow", reason: "ok", at: new Date(clock.t).toISOString(), ...extra } });
+    const deny = (reason, extra = {}) => obs({ decision: "deny", reason, ...extra });
+    const counts = () => { const { samples, ...c } = d.command({ type: "status" }).observe; return c; };
+    const samples = () => d.command({ type: "status" }).observe.samples;
+    const seed = () => { d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only", label: "SECRET-LABEL" } }, { id: ID2, classic: null }])); enable(d); };
+    const grant = () => { const row = rowOf(storage, ID); assert.equal(d.command({ type: "start", request_id: "g1", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } }).receipt.ok, true); };
+    return { storage, clock, d, obs, deny, counts, samples, seed, grant };
+  };
+
+  test(`[${name}] 3f-1 observe: an UNSEEDED object counts "uncomparable" and writes nothing but the one counter record; it is still empty for everything else and can be seeded later`, () => {
+    const w = world3f();
+    const before = restOf(w.storage);
+    assert.deepEqual(w.d.command(w.obs()), { ok: true, shadow_only: true, observed: "uncomparable" });
+    assert.deepEqual(w.d.command(w.deny("tier_too_low")), { ok: true, shadow_only: true, observed: "uncomparable" });
+    assert.equal(restOf(w.storage), before, "no gate, row, grant, receipt, event or sync mark was written");
+    assert.equal(obsRows(w.storage).length, 1, "one record");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 2, uncomparable: 2 });
+    assert.deepEqual(w.samples(), [], "uncomparable leaves no sample");
+    const st = w.d.command({ type: "status" });
+    assert.deepEqual([st.ok, st.seeded, st.rows, st.gate], [true, false, 0, null], "the object is still an empty one");
+    assert.equal(w.d.read(ID).available, false);
+    w.seed();
+    assert.equal(w.d.read(ID).available, true, "the counter record did not make the object look damaged: the seed was accepted");
+    assert.deepEqual(w.d.command(w.obs()).observed, "matched");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 3, uncomparable: 2, compared: 1, matched: 1 });
+  });
+
+  test(`[${name}] 3f-1 observe: match, baseline drift, grant difference - compared at the decision's own clock; only the counter record is written; shadow state is never touched`, () => {
+    const w = world3f();
+    w.seed();
+    const before = restOf(w.storage);
+    const ok = (c, want) => assert.deepEqual(w.d.command(c), { ok: true, shadow_only: true, observed: want }, JSON.stringify(c.observation));
+    // baseline, no grant: classic allowed / refused for a tool reason on a connection that is on in both -> matched
+    ok(w.obs(), "matched");
+    ok(w.obs({ kind: "list", tool: null }), "matched");
+    ok(w.deny("tier_too_low", { tool: "create_or_update_file" }), "matched");
+    ok(w.deny("rate_limited"), "matched");
+    ok(w.obs({ generation: 1 }), "matched");
+    // baseline drift: classic says the connection is off, the seeded copy says on
+    ok(w.deny("connection_disabled"), "mismatched");
+    ok(w.deny("connection_off", { kind: "wake", tool: null }), "mismatched");
+    ok(w.deny("connection_expired", { kind: "files", tool: null }), "mismatched");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 8, compared: 8, matched: 5, mismatched: 3 });
+    assert.deepEqual(w.samples().map((x) => [x.kind, x.class, x.field, x.classic, x.reason, x.model]), [
+      ["call", "baseline_drift", "off_state", "deny", "connection_disabled", "no_grant"],
+      ["wake", "baseline_drift", "off_state", "deny", "connection_off", "no_grant"],
+      ["files", "baseline_drift", "off_state", "deny", "connection_expired", "no_grant"]]);
+    assert.equal(restOf(w.storage), before, "comparing wrote nothing but the counter record");
+    // a live SHADOW grant (read-only -> read-write): classic still refuses; that is an EXPECTED difference, counted apart
+    w.grant();
+    const withGrant = restOf(w.storage);
+    ok(w.deny("tier_too_low", { tool: "create_or_update_file" }), "mismatched");
+    ok(w.obs(), "matched"); // classic allowed: a raise cannot refuse it
+    ok(w.deny("rate_limited"), "matched"); // not a permission refusal: no grant changes it
+    ok(w.deny("bad_arguments"), "matched");
+    assert.deepEqual(w.samples().at(-1), { at: new Date(w.clock.t).toISOString(), kind: "call", class: "grant_difference", field: "elevated", classic: "deny", reason: "tier_too_low", model: "active" });
+    // the decision's OWN clock decides: before the grant started the model had no grant either
+    ok(w.deny("tier_too_low", { at: new Date(w.clock.t - 2 * MIN).toISOString() }), "matched");
+    // after the grant ended (61 minutes on) the same refusal matches again
+    w.clock.t += 61 * MIN;
+    ok(w.deny("tier_too_low"), "matched");
+    assert.equal(restOf(w.storage), withGrant, "the grant, its row and the gate are exactly as they were: an observation settles / ends nothing");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 14, compared: 14, matched: 10, mismatched: 4 });
+    assert.equal(obsRows(w.storage).length, 1);
+    // a restart keeps the numbers
+    const d2 = mk(w.storage, w.clock);
+    assert.deepEqual(d2.command({ type: "status" }).observe.mismatched, 4);
+  });
+
+  test(`[${name}] 3f-1 observe: unsynchronized, unknown row, another generation, a stale or future clock, a Stop = "uncomparable" (counter only, no sample)`, () => {
+    const w = world3f();
+    w.seed();
+    // a row whose classic data cannot be compared (expiry false) is unsynchronized
+    w.d.command(seedCmd("s2", 2, [{ id: OBS_ID3, classic: { tier: "read-only", expires_at: false } }]));
+    assert.equal(w.d.read(OBS_ID3).available, false);
+    const before = restOf(w.storage);
+    const unc = (c, why) => assert.deepEqual(w.d.command(c), { ok: true, shadow_only: true, observed: "uncomparable" }, why);
+    unc(w.obs({ id: OBS_ID3 }), "unsynchronized row");
+    unc(w.deny("connection_disabled", { id: OBS_ID3 }), "unsynchronized row, refusal");
+    unc(w.obs({ id: "dddddddddddddddd" }), "a connection the shadow has no row for");
+    unc(w.obs({ generation: 2 }), "classic decided for another generation");
+    unc(w.obs({ at: new Date(w.clock.t - 6 * MIN).toISOString() }), "a decision older than the window");
+    unc(w.obs({ at: new Date(w.clock.t + 2 * MIN).toISOString() }), "a decision from the future");
+    assert.deepEqual(w.d.command(w.obs({ at: new Date(w.clock.t - 4 * MIN).toISOString() })).observed, "matched", "inside the window");
+    // a mirrored Stop: classic switched rows off outside the seeded copy -> nothing is compared while it lasts
+    const stopAt = new Date(w.clock.t - MIN).toISOString();
+    const o = { kind: "stop", stop_at: stopAt, observed_at: stopAt };
+    assert.equal(w.d.command({ type: "mirror", request_id: `mirror:stop:all:${Date.parse(stopAt)}`, observation: o }).ok, true);
+    const stopped = restOf(w.storage);
+    unc(w.deny("connection_disabled"), "during a Stop");
+    unc(w.obs(), "during a Stop");
+    assert.equal(restOf(w.storage), stopped);
+    assert.notEqual(stopped, before);
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 9, uncomparable: 8, compared: 1, matched: 1 });
+    assert.deepEqual(w.samples(), []);
+  });
+
+  test(`[${name}] 3f-1 observe: redaction canary - a refused shape is dropped unwritten; nothing stored or reported carries an id, tool name, label or free text`, () => {
+    const w = world3f();
+    w.seed(); w.grant();
+    const before = restOf(w.storage), rows0 = JSON.stringify(obsRows(w.storage));
+    const base = w.obs().observation;
+    const bad = [
+      { ...base, label: OBS_CANARY }, { ...base, body: OBS_CANARY }, { ...base, headers: { authorization: OBS_CANARY } }, { ...base, arguments: { path: OBS_CANARY } },
+      { ...base, reason: OBS_CANARY, decision: "deny" }, { ...base, kind: OBS_CANARY }, { ...base, decision: OBS_CANARY }, { ...base, tool: "has space " + OBS_CANARY }, { ...base, tool: "x".repeat(65) },
+      { ...base, tool: 7 }, { ...base, id: OBS_CANARY }, { ...base, id: ID.toUpperCase() }, { ...base, generation: 0 }, { ...base, generation: "1" }, { ...base, generation: 1.5 },
+      { ...base, at: OBS_CANARY }, { ...base, at: w.clock.t }, { ...base, at: "2026-12-16" }, { ...base, decision: "allow", reason: "tier_too_low" }, { ...base, decision: "deny", reason: "ok" },
+      (({ tool, ...r }) => r)(base), (({ generation, ...r }) => r)(base), null, OBS_CANARY, [base], {},
+    ];
+    for (const b of bad) assert.deepEqual(w.d.command({ type: "observe", observation: b }), { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } }, JSON.stringify(b));
+    assert.equal(w.d.command({ type: "observe", observation: base, extra: OBS_CANARY }).receipt.code, "bad_request");
+    assert.equal(w.d.command({ type: "observe" }).receipt.code, "bad_request");
+    assert.equal(JSON.stringify(obsRows(w.storage)), rows0, "refused observations write NOTHING");
+    assert.equal(restOf(w.storage), before);
+    assert.deepEqual(w.counts(), { ...ZERO, dropped: bad.length + 2 }, "they are counted as dropped (in memory until the next write)");
+    // valid observations carrying a canary where a bounded field allows text: accepted, but none of it is kept
+    assert.equal(w.d.command(w.deny("tier_too_low", { tool: OBS_CANARY })).observed, "mismatched");
+    assert.equal(w.d.command(w.deny("connection_disabled", { tool: "SECRET-TOOL" })).observed, "mismatched");
+    assert.equal(w.d.command(w.obs({ tool: OBS_CANARY })).observed, "matched");
+    const stored = JSON.stringify(obsRows(w.storage)), reported = JSON.stringify(w.d.command({ type: "status" }));
+    for (const t of [stored, reported]) assert.doesNotMatch(t, new RegExp(`${OBS_CANARY}|SECRET|${ID}|${ID2}|tg_|list_files|read-only|read-write`), "no id, tool, label, tier or free text");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 3, compared: 3, matched: 1, mismatched: 2, dropped: bad.length + 2 }, "the dropped count was carried into the record by the next write");
+    const rec = JSON.parse(obsRows(w.storage)[0][1]);
+    assert.deepEqual(Object.keys(rec).sort(), ["counts", "day", "day_n", "samples"]);
+    assert.equal(rec.counts.dropped, bad.length + 2);
+    for (const x of rec.samples) assert.deepEqual(Object.keys(x).sort(), ["at", "class", "classic", "field", "kind", "model", "reason"]);
+    assert.equal(restOf(w.storage), before);
+  });
+
+  test(`[${name}] 3f-1 observe: bounded - one record, the newest 20 samples, a daily budget (over it = dropped, no write), a damaged record is unavailable and harms nothing else`, async () => {
+    const { OBSERVE_SAMPLES_MAX, OBSERVE_DAY_MAX, OBSERVE_COUNTERS } = await import("../src/timed-shadow-do.js");
+    assert.deepEqual([OBSERVE_SAMPLES_MAX, OBSERVE_DAY_MAX], [20, 5000]);
+    const w = world3f();
+    w.seed();
+    const before = restOf(w.storage);
+    for (let i = 0; i < 55; i++) assert.equal(w.d.command(w.deny("connection_disabled", { at: new Date(w.clock.t - i * 1000).toISOString() })).observed, "mismatched");
+    assert.equal(obsRows(w.storage).length, 1, "one record however many observations");
+    const s = w.samples();
+    assert.equal(s.length, OBSERVE_SAMPLES_MAX);
+    assert.deepEqual([s[0].at, s.at(-1).at], [new Date(w.clock.t - 35 * 1000).toISOString(), new Date(w.clock.t - 54 * 1000).toISOString()], "the newest arrivals are kept");
+    assert.ok(obsRows(w.storage)[0][1].length < 6000, "the record stays small: " + obsRows(w.storage)[0][1].length);
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 55, compared: 55, mismatched: 55 });
+    // the daily budget: the record says today's budget is used up -> dropped, not written
+    const rec = JSON.parse(obsRows(w.storage)[0][1]);
+    obsPut(w.storage, { ...rec, day_n: OBSERVE_DAY_MAX });
+    const full = JSON.stringify(obsRows(w.storage));
+    for (let i = 0; i < 7; i++) assert.deepEqual(w.d.command(w.obs()), { ok: true, shadow_only: true, observed: "dropped" });
+    assert.equal(JSON.stringify(obsRows(w.storage)), full, "over the budget nothing is written");
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 55, compared: 55, mismatched: 55, dropped: 7 });
+    // the next UTC day: taken again, and the dropped count is carried into the record
+    w.clock.t += DAY;
+    assert.equal(w.d.command(w.obs()).observed, "matched");
+    const rec2 = JSON.parse(obsRows(w.storage)[0][1]);
+    assert.deepEqual([rec2.day_n, rec2.counts.dropped, rec2.counts.sampled], [1, 7, 56]);
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 56, compared: 56, matched: 1, mismatched: 55, dropped: 7 });
+    // counters saturate, they never overflow or go fractional
+    obsPut(w.storage, { ...rec2, counts: Object.fromEntries(OBSERVE_COUNTERS.map((k) => [k, 1e15])) });
+    assert.equal(w.d.command(w.obs()).observed, "matched");
+    assert.ok(Object.values(w.counts()).every((n) => n === 1e15));
+    // a damaged record: observe and its numbers are unavailable; the shadow itself is untouched and works
+    for (const junk of ["not json", "{}", JSON.stringify({ ...rec2, extra: 1 }), JSON.stringify({ ...rec2, counts: { ...rec2.counts, sampled: -1 } }), JSON.stringify({ ...rec2, day_n: OBSERVE_DAY_MAX + 1 }),
+      JSON.stringify({ ...rec2, samples: [{ ...rec2.samples[0], reason: OBS_CANARY }] }), JSON.stringify({ ...rec2, samples: [{ ...rec2.samples[0], id: ID }] }), JSON.stringify({ ...rec2, samples: Array.from({ length: 21 }, () => rec2.samples[0]) })]) {
+      obsPut(w.storage, junk);
+      const kept = JSON.stringify(obsRows(w.storage));
+      assert.deepEqual(w.d.command(w.obs()), { ok: false, available: false, shadow_only: true, reason: "unavailable", detail: junk === "not json" ? "bad_json" : "bad_record" }, junk.slice(0, 60));
+      assert.equal(JSON.stringify(obsRows(w.storage)), kept, "never written over");
+      const st = w.d.command({ type: "status" });
+      assert.deepEqual([st.ok, st.seeded, st.observe], [true, true, null]);
+      assert.equal(w.d.read(ID).available, true);
+    }
+    assert.equal(restOf(w.storage), before, "after all of it the shadow state is byte-identical");
+  });
+
+  test(`[${name}] 3f-1 observe: a storage failure is "unavailable" (never a throw); the statements used are declared`, () => {
+    const w = world3f();
+    w.seed();
+    const exec = w.storage.sql.exec.bind(w.storage.sql);
+    const seen = new Set();
+    w.storage.sql.exec = (q, ...a) => { seen.add(q); return exec(q, ...a); };
+    assert.equal(w.d.command(w.obs()).observed, "matched");
+    w.d.command({ type: "status" });
+    for (const q of seen) assert.ok(ALL_STATEMENTS.includes(q), q);
+    assert.ok(seen.has(SQL.upsertKV("observe")) && seen.has(SQL.byId("observe")));
+    assert.equal([...seen].filter((q) => /^(INSERT|UPDATE|DELETE)/.test(q)).length, 1, "exactly one writing statement: the counter record");
+    w.storage.sql.exec = (q, ...a) => { if (q === SQL.upsertKV("observe")) throw new Error("quota exceeded " + OBS_CANARY); return exec(q, ...a); };
+    assert.deepEqual(w.d.command(w.obs()), { ok: false, available: false, shadow_only: true, reason: "unavailable", detail: "storage_error" });
+    w.storage.sql.exec = exec;
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 1, compared: 1, matched: 1 }, "the failed write counted nothing");
   });
 }

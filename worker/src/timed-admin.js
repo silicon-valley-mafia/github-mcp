@@ -10,7 +10,7 @@
 //   - the shadow object is asked outside every lock (admin.js calls this with no lock held); an unavailable shadow is
 //     a diagnostic of THIS route (status: 200 with available:false; preview: 503), never an error anywhere else
 //   - classic is only READ (the permissions document); no classic write, no KV write, no shadow write
-import { mirrorOn, shadowStub, RECON_DELETES_KEY, RECON_OAUTH_KEY, RECON_PENDING_KEY } from "./timed-mirror.js";
+import { mirrorOn, shadowStub, RECON_DELETES_KEY, RECON_OAUTH_KEY, RECON_PENDING_KEY, OBSERVE_KINDS, OBSERVE_REASONS } from "./timed-mirror.js";
 import { loadProfiles, profileFor, TIERS } from "./profiles.js";
 import { translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS } from "./runner-settings.js";
@@ -76,6 +76,18 @@ function gateView(g) {
   return { stop_active: bool(g.stop_active), stop_epoch: count(g.stop_epoch), feature_enabled: bool(g.feature_enabled),
     state: typeof g.state === "string" ? (GATE_STATES.includes(g.state) ? g.state : "other") : null, stop_at: iso(g.stop_at), seen: iso(g.seen) };
 }
+// 3f-1: the sampled observations (counts + redacted mismatch samples). Every value from a closed list or a number.
+const OBS_COUNTS = ["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"];
+const OBS_CLASSES = ["baseline_drift", "grant_difference"], OBS_FIELDS = ["off_state", "elevated"]; // = the object's lists (pinned by a test)
+const pick = (v, list) => (typeof v === "string" && list.includes(v) ? v : "other");
+function observeView(v) {
+  if (!isObj(v)) return null;
+  const out = {};
+  for (const k of OBS_COUNTS) out[k] = count(v[k]);
+  out.differences = (Array.isArray(v.samples) ? v.samples : []).slice(-20).filter(isObj).map((x) => ({ at: iso(x.at), kind: pick(x.kind, OBSERVE_KINDS), class: pick(x.class, OBS_CLASSES),
+    field: OBS_FIELDS.includes(x.field) ? x.field : "unknown_field", classic: x.classic === "allow" ? "allow" : x.classic === "deny" ? "deny" : "other", reason: pick(x.reason, OBSERVE_REASONS), model: code(x.model) }));
+  return out;
+}
 async function listSize(env, key, kind) {
   try {
     const v = await env.STATE.get(key, "json");
@@ -95,6 +107,8 @@ export async function timedStatus(env, now = Date.now()) {
     sync: { state: "unknown", last_reconcile_at: null, lag_s: null, late: null },
     last_reconcile: null,
     // the reconcile's own KV lists: sizes only
+    // 3f-1: sampled observations of classic decisions (null until the shadow answers; all zero while the tap is off)
+    observations: null,
     lists: { oauth_recorded: await listSize(env, RECON_OAUTH_KEY, "array"), oauth_pending: await listSize(env, RECON_PENDING_KEY, "array"), deletes_outstanding: await listSize(env, RECON_DELETES_KEY, "object") },
   };
   const a = await ask(env, (stub) => stub.command({ type: "status" }));
@@ -105,6 +119,7 @@ export async function timedStatus(env, now = Date.now()) {
   out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), gate };
   out.mode.feature = gate ? (gate.feature_enabled ? "on" : "off") : "off"; // an unseeded shadow has no gate yet: off
   out.last_reconcile = reconView(r.last_reconcile);
+  out.observations = observeView(r.observe);
   const last = out.last_reconcile ? Date.parse(out.last_reconcile.at) : NaN;
   const lag = Number.isFinite(last) ? Math.max(0, Math.floor((now - last) / 1000)) : null;
   out.sync = {
@@ -257,4 +272,4 @@ export async function timedGrants(env, body) {
     ...(typeof rc.field === "string" ? { field: fieldName(rc.field) } : {}), ...(Object.keys(cur).length ? { current: cur } : {}) });
 }
 
-export const _vocab = Object.freeze({ GATE_STATES, RECON_GATE, END_REASONS }); // tests: pinned against the model / the object
+export const _vocab = Object.freeze({ GATE_STATES, RECON_GATE, END_REASONS, OBS_COUNTS, OBS_CLASSES, OBS_FIELDS }); // tests: pinned against the model / the object

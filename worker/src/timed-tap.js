@@ -1,0 +1,67 @@
+// Timed access step 3f-1: the sampled observation tap (plan sections 1 and 3). DARK: nothing imports this module yet
+// (the hook in index.js is 3f-2). Shadow only: classic alone decides; nothing here can change a reply.
+//
+//   tapConfig(env)            { on: false } unless ALL hold: the lifecycle mirror is on (TIMED_SHADOW_MIRROR exactly
+//                             "on" and the binding present - asked through the mirror module, the only file that names
+//                             the binding), TIMED_SHADOW_SAMPLE is a plain decimal rate in (0, 1] (default: unset = 0 =
+//                             off), and TIMED_SHADOW_COHORT is empty / unset (= every connection) or a comma list of
+//                             connection ids. Any invalid value = off.
+//   observe(ctx, env, obs)    returns undefined, always. obs = an ALREADY-MADE classic decision:
+//                             { id, generation?, kind: "list" | "call" | "files" | "wake", tool?, allow, reason?, at }
+//                             (at = the decision's own clock, ms). Off / outside the cohort / not sampled = no work at
+//                             all: no capture, no binding call, no waitUntil. Sampled = a bounded copy (closed
+//                             vocabularies; never a body, header, token, argument or path) handed to ctx.waitUntil.
+//                             Never awaited; throws and rejections are swallowed; at most ONE shadow RPC per request
+//                             (per ctx). It reads no stream, clones nothing, and touches no lock, OAuth, rate counter
+//                             or runner. No ctx.waitUntil = nothing sent (best effort; a lost observation is nothing).
+import { mirrorOn, observeShadow, OBSERVE_KINDS, OBSERVE_REASONS } from "./timed-mirror.js";
+
+export const TAP_COHORT_MAX = 200; // connection ids in TIMED_SHADOW_COHORT
+const OFF = Object.freeze({ on: false });
+const RATE = /^(?:0?\.\d{1,6}|0|1(?:\.0{1,6})?)$/; // a plain decimal; no sign, exponent, percent or spaces
+const CONN = /^[a-f0-9]{16}$/;
+const TOOL = /^[A-Za-z0-9_.:\/-]{1,64}$/;
+const done = new WeakSet(); // ctx objects that already handed one observation over
+
+export function tapConfig(env) {
+  try {
+    if (!mirrorOn(env)) return OFF;
+    const raw = env.TIMED_SHADOW_SAMPLE;
+    if (typeof raw !== "string" || !RATE.test(raw)) return OFF;
+    const rate = Number(raw);
+    if (!(rate > 0 && rate <= 1)) return OFF;
+    const c = env.TIMED_SHADOW_COHORT;
+    if (c === undefined || c === null || c === "") return { on: true, rate, cohort: null };
+    if (typeof c !== "string" || c.length > TAP_COHORT_MAX * 18) return OFF;
+    const ids = c.split(",").map((x) => x.trim());
+    if (ids.length > TAP_COHORT_MAX || !ids.every((x) => CONN.test(x))) return OFF;
+    return { on: true, rate, cohort: new Set(ids) };
+  } catch { return OFF; }
+}
+
+// the bounded copy: null = not an observation (nothing is sent)
+export function capture(obs) {
+  try {
+    if (!obs || typeof obs !== "object" || typeof obs.id !== "string" || !CONN.test(obs.id) || !OBSERVE_KINDS.includes(obs.kind) || typeof obs.allow !== "boolean") return null;
+    if (typeof obs.at !== "number" || !Number.isFinite(obs.at) || Math.abs(obs.at) > 8.64e15 - 60000) return null;
+    const reason = obs.allow ? "ok" : typeof obs.reason === "string" && obs.reason !== "ok" && OBSERVE_REASONS.includes(obs.reason) ? obs.reason : "other";
+    return { id: obs.id, generation: Number.isSafeInteger(obs.generation) && obs.generation >= 1 ? obs.generation : null, kind: obs.kind,
+      tool: typeof obs.tool === "string" && TOOL.test(obs.tool) ? obs.tool : null, decision: obs.allow ? "allow" : "deny", reason, at: new Date(obs.at).toISOString() };
+  } catch { return null; }
+}
+
+export function observe(ctx, env, obs, random = Math.random) {
+  try {
+    const cfg = tapConfig(env);
+    if (!cfg.on) return;
+    if (cfg.cohort && !(obs && cfg.cohort.has(obs.id))) return;
+    if (!(random() < cfg.rate)) return; // not sampled: zero work
+    if (!ctx || typeof ctx.waitUntil !== "function" || done.has(ctx)) return;
+    const o = capture(obs);
+    if (!o) return;
+    done.add(ctx);
+    // the RPC is issued from a later microtask, inside a promise whose every outcome is swallowed
+    const p = Promise.resolve().then(() => observeShadow(env, o)).then(() => {}, () => {});
+    ctx.waitUntil(p);
+  } catch { /* never affects classic */ }
+}

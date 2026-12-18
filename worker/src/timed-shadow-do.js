@@ -68,6 +68,39 @@ export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fen
 const DAY_MS = 86400000;
 const isVersion = (v) => Number.isSafeInteger(v) && v >= 1;
 const SEED_RESULT_KEYS = ["ok", "shadow_only", "action", "request_id", "snapshot_at", "results", "counts", "settled", "noop"];
+// step 3f-1: sampled observations of ALREADY-MADE classic decisions (the "observe" command). Stored: counters and a
+// bounded ring of mismatch samples, in ONE record of their own table (so an unseeded object can count "uncomparable"
+// without looking damaged to #load). Never read for a decision; no ids, tool names, bodies, headers, tokens, paths.
+export const OBSERVE_TABLE = "observe";
+export const OBSERVE_MARK = "stats";
+export const OBSERVE_KINDS = Object.freeze(["list", "call", "files", "wake"]);
+// classic outcome codes (closed): "ok" = allowed; the rest = why classic refused (checkCall codes, connection_off =
+// the /wake and files check, rate_limited, other = anything else)
+export const OBSERVE_REASONS = Object.freeze(["ok", "connection_off", "connection_disabled", "connection_expired", "tool_denied", "tool_not_allowed", "tier_too_low", "repo_not_allowed",
+  "branch_not_allowed", "path_denied", "workflow_not_allowed", "api_not_allowed", "bad_arguments", "code_locked", "full_app_off", "full_app_not_allowed", "full_app_policy", "user_signin_off",
+  "rate_limited", "other"]);
+export const OBSERVE_COUNTERS = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"]);
+export const OBSERVE_CLASSES = Object.freeze(["baseline_drift", "grant_difference"]); // drift = classic and the seeded copy disagree; grant = an expected difference of a live shadow grant
+export const OBSERVE_FIELDS = Object.freeze(["off_state", "elevated"]);
+export const OBSERVE_SAMPLES_MAX = 20; // newest mismatch samples kept
+export const OBSERVE_DAY_MAX = 5000; // observations taken per UTC day (each = one row written); the rest is dropped unwritten
+export const OBSERVE_SKEW_MS = 5 * 60000; // a decision older than this (or from the future) is not compared
+const OBSERVE_COUNT_MAX = 1e15;
+const OBSERVE_TOOL = /^[A-Za-z0-9_.:\/-]{1,64}$/;
+const OBSERVE_OFF = ["connection_off", "connection_disabled", "connection_expired"];
+const OBSERVE_NOT_PERMISSION = ["rate_limited", "bad_arguments", "code_locked"]; // refusals no grant could change
+export function observeShape(o) {
+  return isObj(o) && Object.keys(o).sort().join(",") === "at,decision,generation,id,kind,reason,tool" && typeof o.id === "string" && CONN_ID.test(o.id)
+    && (o.generation === null || (Number.isSafeInteger(o.generation) && o.generation >= 1)) && OBSERVE_KINDS.includes(o.kind)
+    && (o.tool === null || (typeof o.tool === "string" && OBSERVE_TOOL.test(o.tool)))
+    && (o.decision === "allow" || o.decision === "deny") && typeof o.reason === "string" && OBSERVE_REASONS.includes(o.reason) && (o.decision === "allow") === (o.reason === "ok") && ISO(o.at);
+}
+const observeEmpty = () => ({ counts: Object.fromEntries(OBSERVE_COUNTERS.map((k) => [k, 0])), day: "", day_n: 0, samples: [] });
+const observeSampleOk = (x) => isObj(x) && Object.keys(x).sort().join(",") === "at,class,classic,field,kind,model,reason" && ISO(x.at) && OBSERVE_CLASSES.includes(x.class) && (x.classic === "allow" || x.classic === "deny")
+  && OBSERVE_FIELDS.includes(x.field) && OBSERVE_KINDS.includes(x.kind) && VERIFIED_REASONS.includes(x.model) && OBSERVE_REASONS.includes(x.reason);
+const observeStatsOk = (m) => isObj(m) && Object.keys(m).sort().join(",") === "counts,day,day_n,samples" && isObj(m.counts) && Object.keys(m.counts).sort().join(",") === [...OBSERVE_COUNTERS].sort().join(",")
+  && OBSERVE_COUNTERS.every((k) => Number.isSafeInteger(m.counts[k]) && m.counts[k] >= 0 && m.counts[k] <= OBSERVE_COUNT_MAX) && typeof m.day === "string" && /^(\d{4}-\d{2}-\d{2})?$/.test(m.day)
+  && Number.isSafeInteger(m.day_n) && m.day_n >= 0 && m.day_n <= OBSERVE_DAY_MAX && Array.isArray(m.samples) && m.samples.length <= OBSERVE_SAMPLES_MAX && m.samples.every(observeSampleOk);
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
   createGrants: "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL, due_ms INTEGER, body TEXT NOT NULL)",
@@ -114,6 +147,7 @@ export const ALL_STATEMENTS = Object.freeze([
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
   SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent, SQL.countRows,
+  SQL.createKV(OBSERVE_TABLE), SQL.byId(OBSERVE_TABLE), SQL.upsertKV(OBSERVE_TABLE), // 3f-1
 ]);
 
 class Corrupt extends Error {}
@@ -149,7 +183,8 @@ export class TimedShadowCore {
     this.sql = ctx.storage.sql;
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = opts.limits;
-    for (const t of ["rows", "epochs", "events", ...SEED_KV]) this.sql.exec(SQL.createKV(t));
+    for (const t of ["rows", "epochs", "events", ...SEED_KV, OBSERVE_TABLE]) this.sql.exec(SQL.createKV(t));
+    this.observeDropped = 0; // 3f-1: observations dropped without a write (refused shape, daily budget); added to the stored count by the next write
     for (const q of [SQL.createSeeds, SQL.indexSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
   }
 
@@ -408,12 +443,13 @@ export class TimedShadowCore {
     const a = isObj(action) ? action : {};
     if (a.type === "seed") return this.#seed(a, now); // step 3c (not a reducer action: rows come from classic)
     if (a.type === "mirror") return this.#mirror(a, now); // step 3d (a committed classic lifecycle change)
+    if (a.type === "observe") return this.#observe(a, now); // step 3f-1 (a sampled, already-made classic decision; counters only)
     if (a.type === "status") { // step 3e: READ-ONLY numbers for the admin status route (no ids, no profiles)
       try {
         if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
         const L = this.#load({ rowIds: [], grants: "all" });
         const bulk_rows = resolveLimits(this.limits).bulk_rows;
-        if (L.fresh) return { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows, gate: null, last_reconcile: null };
+        if (L.fresh) return { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows, gate: null, last_reconcile: null, observe: this.#observeView() };
         if (!loadState(L.raw).ok) return unavailable("corrupt_state");
         const gm = this.#syncMark(STOP_MARK);
         const seenMs = Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs());
@@ -424,7 +460,7 @@ export class TimedShadowCore {
         if (rl.length) { const m = this.#parse(rl[0].body); if (!isObj(m) || Object.keys(m).sort().join(",") !== "at,summary" || !ISO(m.at) || !reconSummaryOk(m.summary)) throw new Corrupt("bad_sync"); last = m; }
         const n = this.#rows(SQL.countRows);
         return { ok: true, shadow_only: true, seeded: this.#seeded(), rows: Number(n.length ? n[0].n : 0), live_grants: L.raw.active_ids.length,
-          connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last };
+          connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last, observe: this.#observeView() };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
     if (a.type === "feature") { // step 3e-3: the shadow's own feature switch, by the admin route
@@ -951,6 +987,81 @@ export class TimedShadowCore {
       return unavailable(e instanceof Corrupt ? e.message : "storage_error");
     }
     return out;
+  }
+
+  // ---------- step 3f-1: observe ----------
+  #observeStats() {
+    const r = this.#rows(SQL.byId(OBSERVE_TABLE), OBSERVE_MARK);
+    if (!r.length) return observeEmpty();
+    const m = this.#parse(r[0].body);
+    if (!observeStatsOk(m)) throw new Corrupt("bad_record");
+    return m;
+  }
+  // status: the counters (+ what was dropped since the last write) and the samples; null = the record cannot be read
+  #observeView() {
+    try {
+      const m = this.#observeStats();
+      return { ...m.counts, dropped: Math.min(OBSERVE_COUNT_MAX, m.counts.dropped + this.observeDropped), samples: m.samples.map((x) => ({ ...x })) };
+    } catch { return null; }
+  }
+  #drop() { if (this.observeDropped < OBSERVE_COUNT_MAX) this.observeDropped += 1; }
+  // classic's decision against the seeded copy (baseline) and then against admit() at the decision's own clock.
+  // Pure reads only. -> { result: "matched" | "mismatched" | "uncomparable", sample? }. Anything that cannot be
+  // matched (unseeded, unsynchronized, Stop, no row, another generation, a stale clock, damaged state) = uncomparable.
+  #compare(o, now) {
+    const unc = { result: "uncomparable" };
+    try {
+      const clock = Date.parse(o.at);
+      if (!validClock(clock) || clock > now + 60000 || now - clock > OBSERVE_SKEW_MS) return unc;
+      const L = this.#load({ rowIds: [o.id], grants: o.id });
+      if (L.fresh || !this.#seeded()) return unc;
+      const S = loadState(L.raw);
+      if (!S.ok || S.state.stop_active !== false) return unc; // a Stop switches classic rows off outside the seeded copy
+      const row = own(S.state.rows, o.id) ? S.state.rows[o.id] : null;
+      if (!row || row.deleted || !isObj(row.profile) || this.#syncBlock(o.id, row)) return unc;
+      if (o.generation !== null && o.generation !== row.generation) return unc;
+      const a = admit(L.raw, o.id, clock);
+      if (!a.available || !VERIFIED_REASONS.includes(a.reason)) return unc;
+      const p = row.profile;
+      const baseOff = p.enabled !== true || !!(p.expires_at && !(Date.parse(p.expires_at) > clock));
+      const sample = (cls, field) => ({ result: "mismatched", sample: { at: o.at, kind: o.kind, class: cls, field, classic: o.decision, reason: o.reason, model: a.reason } });
+      // 1. baseline: is the connection off (switched off / expired)? An elevated expiry is the grant's business (2).
+      if (baseOff !== OBSERVE_OFF.includes(o.reason) && !(a.elevated === true && baseOff)) return sample("baseline_drift", "off_state");
+      // 2. the grant: the model would use a raised profile where classic refused for a permission reason
+      if (a.elevated === true && o.decision === "deny" && !OBSERVE_NOT_PERMISSION.includes(o.reason)) return sample("grant_difference", "elevated");
+      return { result: "matched" };
+    } catch { return unc; }
+  }
+  // { type: "observe", observation: { id, generation | null, kind, tool | null, decision, reason, at } }
+  // -> { ok, shadow_only, observed: "matched" | "mismatched" | "uncomparable" | "dropped" }. Writes at most the ONE
+  // stats record. A refused shape and anything over the daily budget are dropped WITHOUT a write.
+  #observe(a, now) {
+    const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c } });
+    try {
+      if (!validClock(now)) return no("bad_clock");
+      if (Object.keys(a).sort().join(",") !== "observation,type" || !observeShape(a.observation)) { this.#drop(); return no("bad_request"); }
+      const o = a.observation;
+      let out;
+      this.storage.transactionSync(() => {
+        const m = this.#observeStats();
+        const day = new Date(now).toISOString().slice(0, 10);
+        if (m.day !== day) { m.day = day; m.day_n = 0; }
+        if (m.day_n >= OBSERVE_DAY_MAX) { this.#drop(); out = { ok: true, shadow_only: true, observed: "dropped" }; return; }
+        const v = this.#compare(o, now);
+        const add = (k, n = 1) => { m.counts[k] = Math.min(OBSERVE_COUNT_MAX, m.counts[k] + n); };
+        m.day_n += 1;
+        add("sampled");
+        if (v.result === "uncomparable") add("uncomparable");
+        else { add("compared"); add(v.result); }
+        if (v.sample) m.samples = [...m.samples, v.sample].slice(-OBSERVE_SAMPLES_MAX);
+        const carried = this.observeDropped;
+        add("dropped", carried);
+        this.sql.exec(SQL.upsertKV(OBSERVE_TABLE), OBSERVE_MARK, JSON.stringify(m));
+        this.observeDropped -= carried;
+        out = { ok: true, shadow_only: true, observed: v.result };
+      });
+      return out;
+    } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
   }
 
   // One consistent read for comparison. Never returns a profile to act on: only versions and the decision class.

@@ -188,7 +188,7 @@ test("3e-1 on: status = mode, sync / lag, counts, gate, the last reconcile (coun
   assert.equal(r0.headers.get("cache-control"), "no-store");
   const t0 = await r0.text(), b0 = JSON.parse(t0);
   clean(t0);
-  assert.deepEqual(Object.keys(b0), ["shadow_only", "mode", "shadow", "sync", "last_reconcile", "lists"]);
+  assert.deepEqual(Object.keys(b0), ["shadow_only", "mode", "shadow", "sync", "last_reconcile", "observations", "lists"]);
   assert.equal(b0.shadow_only, true);
   assert.deepEqual(b0.mode, { mirror: "on", enforcement: "off", feature: "on", reconcile_batch: 50 });
   assert.deepEqual(b0.shadow, { available: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50,
