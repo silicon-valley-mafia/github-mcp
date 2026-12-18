@@ -102,23 +102,22 @@ for (const mode of Object.keys(OFF_MODES)) {
   });
 }
 
-test("3f-7 stepped clock, tap ON: status, headers and body bytes are main's at every step; the tap reads the clock exactly once more per request; the same KV keys and outside calls", async () => {
+test("3f-7 / 3f-8 stepped clock, tap ON: status, headers and body bytes are main's at every step; the tap reads NO clock (same clock reads as main); the same KV operations and values and outside calls", async () => {
   const got = await run(head, ON_MODE, { stepped: true });
   for (let i = 0; i < fixture.stepped.length; i++) {
     const want = fixture.stepped[i], g = got.steps[i], at = "on / " + want.name;
     assert.equal(g.status, want.status, at + ": status");
     assert.deepEqual(g.headers, want.headers, at + ": headers");
     assert.ok(Buffer.from(g.body_base64, "base64").equals(Buffer.from(want.body_base64, "base64")), `${at}: body bytes differ\nmain: ${text(want)}\nhead: ${text(g)}`);
-    assert.equal(g.clock_reads, want.clock_reads + 1, at + ": ONE extra clock read (the tap's own, for its per-minute budget), after the decision");
+    assert.equal(g.clock_reads, want.clock_reads, at + ": the tap reads no clock of its own (3f-8: its budget uses the decision's clock)");
     assert.deepEqual(g.net.map((c) => [c.url, c.method]), want.net.map((c) => [c.url, c.method]), at + ": outside calls");
-    // KV: the same operations on the same keys with the same options. The WRITTEN VALUE of a time-stamped record
-    // (waking / last_wake, written after the tap's clock read) is 1 ms later under this test clock - a stamp, not a decision.
-    assert.deepEqual(putKeys(g.kv), putKeys(want.kv), at + ": KV operations");
+    // KV: the same operations, keys, options AND values (3f-8: no tap clock read shifts the waking / last_wake stamps)
+    assert.deepEqual(g.kv, want.kv, at + ": KV operations and values");
     assert.equal(g.waits + g.waits_after, want.waits + want.waits_after + 1, at + ": one hand-over");
   }
   assert.equal(got.binding.command, fixture.stepped.length, "one observation per request");
   const stamped = got.steps.filter((g, i) => JSON.stringify(g.kv) !== JSON.stringify(fixture.stepped[i].kv)).map((g) => g.name);
-  assert.deepEqual(stamped, ["stepped /wake, first read 2 ms before the expiry"], "only the one request that starts a runner writes time-stamped records");
+  assert.deepEqual(stamped, [], "no request writes a different KV value than main");
 });
 
 test("3f-6 control: the same scenario with the tap ON does touch the binding and adds waitUntil calls - the spies above can see a tap", async () => {
