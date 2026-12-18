@@ -77,7 +77,7 @@ function gateView(g) {
     state: typeof g.state === "string" ? (GATE_STATES.includes(g.state) ? g.state : "other") : null, stop_at: iso(g.stop_at), seen: iso(g.seen) };
 }
 // 3f-1: the sampled observations (counts + redacted mismatch samples). Every value from a closed list or a number.
-const OBS_COUNTS = ["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"];
+const OBS_COUNTS = ["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped", "baseline_drift", "grant_difference"]; // 3f-5: + the two class totals
 const OBS_CLASSES = ["baseline_drift", "grant_difference"], OBS_FIELDS = ["off_state", "elevated"]; // = the object's lists (pinned by a test)
 const pick = (v, list) => (typeof v === "string" && list.includes(v) ? v : "other");
 function observeView(v) {

@@ -79,7 +79,10 @@ export const OBSERVE_KINDS = Object.freeze(["list", "call", "files", "wake"]);
 export const OBSERVE_REASONS = Object.freeze(["ok", "connection_off", "connection_disabled", "connection_expired", "tool_denied", "tool_not_allowed", "tier_too_low", "repo_not_allowed",
   "branch_not_allowed", "path_denied", "workflow_not_allowed", "api_not_allowed", "bad_arguments", "code_locked", "full_app_off", "full_app_not_allowed", "full_app_policy", "user_signin_off",
   "rate_limited", "other"]);
-export const OBSERVE_COUNTERS = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"]);
+// 3f-5 (review #453 finding 4): the two difference classes have their own totals (mismatched = their sum for
+// everything counted since); a record written before them (OBSERVE_COUNTERS_V1 only) is read with both = 0
+export const OBSERVE_COUNTERS = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped", "baseline_drift", "grant_difference"]);
+export const OBSERVE_COUNTERS_V1 = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"]);
 export const OBSERVE_CLASSES = Object.freeze(["baseline_drift", "grant_difference"]); // drift = classic and the seeded copy disagree; grant = an expected difference of a live shadow grant
 export const OBSERVE_FIELDS = Object.freeze(["off_state", "elevated"]);
 export const OBSERVE_SAMPLES_MAX = 20; // newest mismatch samples kept
@@ -88,10 +91,12 @@ export const OBSERVE_SKEW_MS = 5 * 60000; // a decision older than this (or from
 const OBSERVE_COUNT_MAX = 1e15;
 const OBSERVE_TOOL = /^[A-Za-z0-9_.:\/-]{1,64}$/;
 const OBSERVE_OFF = ["connection_off", "connection_disabled", "connection_expired"];
-const OBSERVE_NOT_PERMISSION = ["rate_limited", "bad_arguments", "code_locked"]; // refusals no grant could change
+// 3f-5: refusals no grant of one connection can change (server-wide switches, the limiter, the request itself, an
+// unnamed cause). Never a grant_difference; closed list, no tool policy is replayed.
+export const OBSERVE_NOT_GRANTABLE = Object.freeze(["rate_limited", "bad_arguments", "code_locked", "full_app_off", "user_signin_off", "other"]);
 // 3f-2 (bridge answer 4): the named reasons an observation is not compared (closed). Reported in the command's reply
 // only ("why"); the stored record keeps the count.
-export const OBSERVE_UNCOMPARABLE = Object.freeze(["row_changed", "bad_grant", "state_changed"]);
+export const OBSERVE_UNCOMPARABLE = Object.freeze(["row_changed", "bad_grant", "state_changed", "not_grantable"]);
 // 3f-4 (review #453 finding 2): the instant of the newest comparison-relevant change, kept in the sync table (already
 // keyed by connection; the observe table stays id-free) and written by #persist in the SAME transaction as the change itself: one mark per connection
 // (its newest grant start / extension / end) and one for the gate (Stop, Resume, feature switch = any gate epoch
@@ -116,8 +121,8 @@ export function observeShape(o) {
 const observeEmpty = () => ({ counts: Object.fromEntries(OBSERVE_COUNTERS.map((k) => [k, 0])), day: "", day_n: 0, samples: [] });
 const observeSampleOk = (x) => isObj(x) && Object.keys(x).sort().join(",") === "at,class,classic,field,kind,model,reason" && ISO(x.at) && OBSERVE_CLASSES.includes(x.class) && (x.classic === "allow" || x.classic === "deny")
   && OBSERVE_FIELDS.includes(x.field) && OBSERVE_KINDS.includes(x.kind) && VERIFIED_REASONS.includes(x.model) && OBSERVE_REASONS.includes(x.reason);
-const observeStatsOk = (m) => isObj(m) && Object.keys(m).sort().join(",") === "counts,day,day_n,samples" && isObj(m.counts) && Object.keys(m.counts).sort().join(",") === [...OBSERVE_COUNTERS].sort().join(",")
-  && OBSERVE_COUNTERS.every((k) => Number.isSafeInteger(m.counts[k]) && m.counts[k] >= 0 && m.counts[k] <= OBSERVE_COUNT_MAX) && typeof m.day === "string" && /^(\d{4}-\d{2}-\d{2})?$/.test(m.day)
+const observeStatsOk = (m) => isObj(m) && Object.keys(m).sort().join(",") === "counts,day,day_n,samples" && isObj(m.counts) && [OBSERVE_COUNTERS, OBSERVE_COUNTERS_V1].some((l) => Object.keys(m.counts).sort().join(",") === [...l].sort().join(","))
+  && Object.keys(m.counts).every((k) => Number.isSafeInteger(m.counts[k]) && m.counts[k] >= 0 && m.counts[k] <= OBSERVE_COUNT_MAX) && typeof m.day === "string" && /^(\d{4}-\d{2}-\d{2})?$/.test(m.day)
   && Number.isSafeInteger(m.day_n) && m.day_n >= 0 && m.day_n <= OBSERVE_DAY_MAX && Array.isArray(m.samples) && m.samples.length <= OBSERVE_SAMPLES_MAX && m.samples.every(observeSampleOk);
 export const SQL = Object.freeze({
   createKV: (t) => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
@@ -1040,6 +1045,7 @@ export class TimedShadowCore {
     if (!r.length) return observeEmpty();
     const m = this.#parse(r[0].body);
     if (!observeStatsOk(m)) throw new Corrupt("bad_record");
+    for (const k of OBSERVE_COUNTERS) if (!own(m.counts, k)) m.counts[k] = 0; // 3f-5: the older shape has no class totals
     return m;
   }
   // status: the counters (+ what was dropped since the last write) and the samples; null = the record cannot be read
@@ -1087,10 +1093,17 @@ export class TimedShadowCore {
       const p = row.profile;
       const baseOff = p.enabled !== true || !!(p.expires_at && !(Date.parse(p.expires_at) > clock));
       const sample = (cls, field) => ({ result: "mismatched", sample: { at: o.at, kind: o.kind, class: cls, field, classic: o.decision, reason: o.reason, model: a.reason } });
-      // 1. baseline: is the connection off (switched off / expired)? An elevated expiry is the grant's business (2).
-      if (baseOff !== OBSERVE_OFF.includes(o.reason) && !(a.elevated === true && baseOff)) return sample("baseline_drift", "off_state");
-      // 2. the grant: the model would use a raised profile where classic refused for a permission reason
-      if (a.elevated === true && o.decision === "deny" && !OBSERVE_NOT_PERMISSION.includes(o.reason)) return sample("grant_difference", "elevated");
+      const classicOff = OBSERVE_OFF.includes(o.reason);
+      // 3f-5 (finding 4). 0. a refusal no grant can change says nothing about this connection's permissions: it
+      // matches when the seeded copy has the connection on as well; where the copy has it off, what classic saw of
+      // the connection cannot be told from that refusal -> uncomparable (never a difference class)
+      if (o.decision === "deny" && OBSERVE_NOT_GRANTABLE.includes(o.reason)) return baseOff ? { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[3] } : { result: "matched" };
+      // 1. baseline FIRST, unconditionally: classic and the seeded copy disagree on off (switched off / expired) -
+      // whatever a live grant does to the effective expiry
+      if (baseOff !== classicOff) return sample("baseline_drift", "off_state");
+      // 2. the grant: the model would use a raised profile where classic refused (a permission reason, or an expiry
+      // the grant extends)
+      if (a.elevated === true && o.decision === "deny") return sample("grant_difference", "elevated");
       return { result: "matched" };
     } catch { return unc; }
   }
@@ -1114,7 +1127,7 @@ export class TimedShadowCore {
         m.day_n += 1;
         add("sampled");
         if (v.result === "uncomparable") add("uncomparable");
-        else { add("compared"); add(v.result); }
+        else { add("compared"); add(v.result); if (v.sample) add(v.sample.class); }
         if (v.sample) m.samples = [...m.samples, v.sample].slice(-OBSERVE_SAMPLES_MAX);
         const carried = this.observeDropped;
         add("dropped", carried);
