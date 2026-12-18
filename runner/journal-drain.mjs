@@ -227,7 +227,7 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
       stopping = true;
       clearTimeout(timer); timer = null;
       let t;
-      const timeout = new Promise(done => { t = setTimeout(() => done(false), stopMs); t.unref?.(); });
+      const timeout = new Promise(done => { t = setTimeout(() => done(false), stopMs); });
       const work = (async () => {
         if (current) await current;
         while (!stopped && await run(true));

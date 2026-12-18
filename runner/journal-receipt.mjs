@@ -26,6 +26,28 @@ export function verifyReceipt(actual,expected) {
 }
 export const receiptPath=r=>`.mcp-receipts/v1/${r.stream}/${r.first}-${r.last}.json`;
 
+// GitHub destination (hardening B, R1): receipts are sharded so that no folder grows without
+// bound, and frontier.json (written in the same commit as each batch) says how far the stream
+// is published. Publication reads the checkpoint and one receipt; it never lists them all.
+// The flat layout above is "legacy": listed only while frontier.json does not exist yet.
+export const RECEIPT_BUCKET=4096;
+export const shardedReceiptPath=r=>
+  `.mcp-receipts/v1/${r.stream}/${String(Math.floor(r.first/RECEIPT_BUCKET)).padStart(8,'0')}/${r.first}-${r.last}.json`;
+export const checkpointPath=stream=>`.mcp-receipts/v1/${stream}/frontier.json`;
+const validCheckpoint=c=>c?.schema===1 && Object.keys(c).sort().join()==='receipts,schema,sha256,through' &&
+  positive(c.through) && positive(c.receipts) && c.receipts<=c.through && hex(c.sha256,64);
+export function buildCheckpoint({through,sha256,receipts}) {
+  const c={schema:1,through,sha256,receipts};
+  if(!validCheckpoint(c))throw Error('invalid_checkpoint');
+  return c;
+}
+export function parseCheckpoint(bytes) {
+  try {
+    const c=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    return validCheckpoint(c)?c:null;
+  } catch {return null;}
+}
+
 // Require a complete, non-overlapping stream prefix. A truncated listing is not proof of absence.
 export function frontier(paths,r) {
   const prefix=`.mcp-receipts/v1/${r.stream}/`, ranges=[];
