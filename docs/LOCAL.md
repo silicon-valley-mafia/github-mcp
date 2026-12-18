@@ -188,6 +188,12 @@ Rules the server enforces whatever the AI asks:
 Example (Claude Desktop `env`): `"RUN_COMMAND": "on", "RUN_COMMAND_ALLOW": "npm,node", "RUN_COMMAND_DIR": "/home/me/code"`.
 Check with `server_info`: the `run_command` section shows whether it is on, why not, and what is allowed.
 
+### Journal staging (not wired into local mode)
+
+The standalone batch API defaults to 128 events and 256 KiB. `MCP_UPLOAD_BATCH_EVENTS` and `MCP_UPLOAD_BATCH_KIB` each accept decimal integers from `1` to `4096`; invalid values fail opening the batch API with `JOURNAL_ARGUMENT`.
+
+TODO (row 10, before wiring): acknowledge and prune destination-bound streams only after receipt verification. Persist the sealed sequence frontier before deleting batches so restart cannot lose it. Until then, sealed bound records remain on disk and charged to the sink.
+
 ## How it differs from the hosted server
 
 - **No Worker in front.** The Worker's per-connection profiles, read-only connections and its yes / no question

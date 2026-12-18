@@ -89,7 +89,6 @@ function migrateStreams(db) {
     UPDATE batches SET stream_id=(SELECT id FROM streams WHERE streams.sink=batches.sink);
     UPDATE streams SET last_seq=(SELECT count(*) FROM records WHERE records.sink=streams.sink);
     CREATE UNIQUE INDEX stream_record ON records(stream_id,stream_seq);
-    CREATE INDEX stream_unsealed ON records(stream_id,stream_seq) WHERE batch_id IS NULL;
     CREATE INDEX stream_batch ON batches(stream_id,first_seq);
     CREATE TRIGGER legacy_record AFTER INSERT ON records WHEN NEW.stream_id IS NULL BEGIN
       INSERT INTO streams(id,sink,active) SELECT lower(hex(randomblob(16))),NEW.sink,0
@@ -156,7 +155,11 @@ export function openJournalConnection({ dir, name = "spool.sqlite3", log = conso
     if (settings.journal_mode !== "wal" || settings.synchronous !== 2 || settings.busy_timeout !== 750 ||
         pragma("foreign_keys") !== 1 || (process.platform === "darwin" && pragma("fullfsync") !== 1))
       throw error("JOURNAL_CONFIG", "could not enable durable SQLite settings");
-    tx(() => { const v=version(); if (!v) db.exec(schema); if (v<2) migrateStreams(db); });
+    tx(() => {
+      const v=version(); if (!v) db.exec(schema);
+      if (v<2) migrateStreams(db);
+      else db.exec("DROP INDEX IF EXISTS stream_unsealed"); // early v2; stream_record serves the range seek
+    });
     if (stmt("PRAGMA quick_check(1)").get().quick_check !== "ok") throw error("JOURNAL_CORRUPT", "journal integrity check failed");
   } catch (e) { try { db?.close(); } catch {} throw classified(e); }
 
@@ -226,7 +229,7 @@ export function openJournal(options) {
       argument(Number.isSafeInteger(olderThanMs), "expected epoch milliseconds");
       return tx(() => {
         const n = stmt(`DELETE FROM batches WHERE state='acked' AND ${legacy} AND sealed_ms<?`).run(olderThanMs).changes;
-        // exec steps the pragma to completion. The smaller image reaches the main file at checkpoint.
+        // all() steps the pragma to completion. The smaller image reaches the main file at checkpoint.
         // Legacy NONE files reuse freed pages immediately; to reclaim disk there, close clients and
         // run PRAGMA auto_vacuum=INCREMENTAL; VACUUM; once, with room for SQLite's temporary copy.
         if (n) stmt("PRAGMA incremental_vacuum").all();

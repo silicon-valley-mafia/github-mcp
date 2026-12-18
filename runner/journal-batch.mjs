@@ -8,19 +8,25 @@ import { journalAvailable, openJournalConnection } from './journal-store.mjs';
 const fail = (code, message) => Object.assign(new Error(message), {code});
 const requireArg = ok => { if (!ok) throw fail('JOURNAL_ARGUMENT','invalid journal batch argument'); };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-function limit(raw, fallback, factor=1) {
-  const n=raw===undefined ? fallback : Number(raw);
-  requireArg(Number.isSafeInteger(n*factor) && Number.isSafeInteger(n) && n>0);
-  return n*factor;
+function limit(env, key, fallback) {
+  const raw=env[key]; if(raw===undefined)return fallback;
+  const n=(typeof raw==='number' || typeof raw==='string' && /^\d+$/.test(raw)) ? Number(raw) : NaN;
+  if(!Number.isInteger(n) || n<1 || n>4096)
+    throw fail('JOURNAL_ARGUMENT',`${key} must be a decimal integer from 1 to 4096`);
+  return n;
 }
+const validSink = sink => typeof sink==='string' && /^[a-z][a-z0-9_-]{0,31}$/.test(sink);
 function destination(d) {
   if (d?.kind==='file') {
     requireArg(typeof d.path==='string' && !d.path.includes('\0') && path.isAbsolute(d.path));
     return {kind:'file',path:path.resolve(d.path)};
   }
   requireArg(d?.kind==='github' && Number.isSafeInteger(d.repo_id) && d.repo_id>0 &&
-    typeof d.full_name==='string' && /^[\w.-]+\/[\w.-]+$/.test(d.full_name) &&
-    typeof d.branch==='string' && d.branch.length>0 && !/[\x00-\x20\x7f]/.test(d.branch));
+    typeof d.full_name==='string' && /^[a-z0-9-]{1,39}\/[\w.-]{1,100}$/i.test(d.full_name) &&
+    !['.','..'].includes(d.full_name.split('/')[1]) &&
+    typeof d.branch==='string' && d.branch.length>0 && d.branch!=='@' && !d.branch.startsWith('-') &&
+    !/[\x00-\x20\x7f~^:?*\\[]|\.\.|@\{/.test(d.branch) && !d.branch.endsWith('.') &&
+    d.branch.split('/').every(p=>p && !p.startsWith('.') && !p.endsWith('.lock')));
   return {kind:'github',repo_id:d.repo_id,full_name:d.full_name,branch:d.branch};
 }
 // Canonicalize parsed JSON, not the caller's live object. Arrays retain order;
@@ -43,7 +49,7 @@ const timestamp = now => {
 // and can only be drained through the v1 API: nobody can infer their destination.
 export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={}) {
   if (!journalAvailable().ok) return openJournalConnection({dir,name,log});
-  const events=limit(env.MCP_UPLOAD_BATCH_EVENTS,128), bytesLimit=limit(env.MCP_UPLOAD_BATCH_KIB,256,1024);
+  const events=limit(env,'MCP_UPLOAD_BATCH_EVENTS',128), bytesLimit=1024*limit(env,'MCP_UPLOAD_BATCH_KIB',256);
   const {stmt,run,tx,close}=openJournalConnection({dir,name,log});
   const lookup = id => {
     const r=stmt('SELECT * FROM streams WHERE id=?').get(id);
@@ -61,7 +67,7 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
   }
   return {
     bind(sink,config) {
-      requireArg(typeof sink==='string' && /^[a-z][a-z0-9_-]{0,31}$/.test(sink));
+      requireArg(validSink(sink));
       const d=destination(config), encoded=JSON.stringify(d);
       return tx(()=>{
         const old=stmt('SELECT * FROM streams WHERE sink=? AND active=1').get(sink);
@@ -80,34 +86,48 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
         return id;
       });
     },
-    streams: sink=>run(()=>stmt('SELECT * FROM streams WHERE sink=? ORDER BY rowid').all(sink).map(streamInfo)),
+    streams: sink=>run(()=>{requireArg(validSink(sink));return stmt('SELECT * FROM streams WHERE sink=? ORDER BY rowid').all(sink).map(streamInfo);}),
     append(id,kind,value) {
       requireArg(typeof kind==='string' && kind.length>0);
       const body=JSON.stringify(value), at=timestamp(now); requireArg(typeof body==='string');
-      return tx(()=>{
+      try { return tx(()=>{
         const s=lookup(id); if (!s.active) throw fail('JOURNAL_STATE','destination changed; bind the producer explicitly');
         const n=s.last_seq+1; requireArg(Number.isSafeInteger(n));
         stmt('UPDATE streams SET last_seq=? WHERE id=?').run(n,id);
         stmt('INSERT INTO records(sink,kind,body,created_ms,stream_id,stream_seq) VALUES(?,?,?,?,?,?)')
           .run(s.sink,kind,body,at,id,n);
         return n;
-      });
+      }); } catch(e) {
+        // Preserve row 4's capacity contract, without relabelling other constraints or I/O errors.
+        const cause=e.cause, rc=cause?.errcode & 255;
+        if(e.code==='JOURNAL_IO' && (rc===13 || cause?.code==='ENOSPC' ||
+          (rc===19 && cause?.message==='journal_full')))
+          throw fail('journal_full','journal capacity exhausted; no record evicted');
+        throw e;
+      }
     },
     seal(id) {
       return tx(()=>{
         const s=lookup(id), parts=[]; let first,last,size=0;
-        const rows=stmt(`SELECT stream_seq,kind,created_ms,body FROM records WHERE stream_id=?
-          AND batch_id IS NULL ORDER BY stream_seq LIMIT ?`);
-        for (const r of rows.iterate(id,events)) {
+        const prior=stmt('SELECT last_seq FROM batches WHERE stream_id=? ORDER BY first_seq DESC LIMIT 1').get(id)?.last_seq ?? 0;
+        if(prior>s.last_seq)throw fail('JOURNAL_CORRUPT','sealed range exceeds stream sequence');
+        // Seek past the sealed prefix via the unique (stream_id,stream_seq) index.
+        const rows=stmt(`SELECT stream_seq,batch_id,kind,created_ms,body FROM records WHERE stream_id=?
+          AND stream_seq>? ORDER BY stream_seq LIMIT ?`);
+        for (const r of rows.iterate(id,prior,events)) {
           const seq=r.stream_seq;
+          if(r.batch_id!==null || seq!==(last??prior)+1 || seq>s.last_seq)
+            throw fail('JOURNAL_CORRUPT','gap or overlapping membership in stream');
           const line=Buffer.from(canonical({stream:id,seq,sink:s.sink,kind:r.kind,
             at:new Date(r.created_ms).toISOString(),body:JSON.parse(r.body)})+'\n');
           if (parts.length && size+line.length>bytesLimit) break;
-          if (parts.length && seq!==last+1) throw fail('JOURNAL_CORRUPT','gap in batch');
           first??=seq; last=seq; parts.push(line); size+=line.length;
           if (size>=bytesLimit) break;
         }
-        if (!parts.length) return null;
+        if (!parts.length) {
+          if(prior!==s.last_seq)throw fail('JOURNAL_CORRUPT','missing unsealed records');
+          return null;
+        }
         const batchId=`${id}/${first}-${last}`, bytes=Buffer.concat(parts,size);
         stmt(`INSERT INTO batches(id,sink,stream_id,sealed_ms,first_seq,last_seq,sha256,state,jsonl)
           VALUES(?,?,?,?,?,?,?,'sealed',?)`).run(batchId,s.sink,id,timestamp(now),first,last,hash(bytes),bytes);
