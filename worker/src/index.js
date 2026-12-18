@@ -43,6 +43,7 @@ import { SKILLS_EXT, SKILLS_CACHE, skillsOn, listSkills, getSkill, isSkillUri, r
 import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "./listing.js";
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES } from "./runner-settings.js";
 import { mirrorOn, mirrorScope, flushMirror, reconcileTick, noteReconcile } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
+import { observe as tapObserve } from "./timed-tap.js"; // 3f-2: sampled tap of already-made classic decisions (shadow only, off by default)
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
@@ -96,6 +97,13 @@ export async function safeEqual(a, b) {
 export function connectionOff(profile, now = Date.now()) {
   if (!profile) return false;
   return !profile.enabled || !!(profile.expires_at && !(Date.parse(profile.expires_at) > now));
+}
+// 3f-2 (timed access, shadow only): hands an ALREADY-MADE classic decision to the sampled tap (src/timed-tap.js).
+// Returns nothing, is never awaited and has no way back into the reply. Off (the default) = one flag check, no other
+// work. Called only after classic decided, never inside a lock. It carries the connection id, the kind, the tool name,
+// allow / the refusal code and the decision's clock - never a body, header, token, argument or path.
+function tapDecision(ctx, env, conn, kind, tool, allow, reason, at) {
+  try { if (conn && mirrorOn(env)) tapObserve(ctx, env, { id: conn.id, generation: null, kind, tool, allow, reason, at }); } catch { /* never affects classic */ }
 }
 // MCP_KEY may hold several client keys separated by commas / whitespace (one per agent or platform).
 export async function clientKeyOk(request, env) {
@@ -784,13 +792,17 @@ async function handleMcp(request, env, ctx) {
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
-    let visible = conn ? filterTools(conn.profile, tools) : tools;
+    const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
+    let visible = conn ? filterTools(conn.profile, tools, listAt) : tools;
     // full_app: hidden while switched off for the server or for this connection
     // (gaOA01 #11: the connection's own "off" is checked first, so connections without App commands never read KV)
     if (visible.some((t) => t.name === "full_app")) {
       const connOff = !!(conn && (!conn.profile.full_app || conn.profile.full_app === "off"));
       if (connOff || !(await loadFullAppCfg(env)).on) visible = visible.filter((t) => t.name !== "full_app");
     }
+    // 3f-2: the listing is decided (filtered); observed for tools/list and github_tools alike
+    // (3f-3: guarded first, so with the mirror off not even the pure connectionOff predicate runs for the tap)
+    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
@@ -814,7 +826,8 @@ async function handleMcp(request, env, ctx) {
     // G8: server code is guarded like workflow files; "Lock code" (admin page) = nobody may write either, at once.
     const cg = conn.codeGuard || codeGuardOf(null, env);
     const prof = cg.lock ? { ...conn.profile, workflow_writes: "off" } : conn.profile;
-    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, Date.now(), { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
+    const callAt = Date.now(); // the clock this call is decided at (3f-2: the tap gets the same one)
+    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
       fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
@@ -826,12 +839,16 @@ async function handleMcp(request, env, ctx) {
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
     if (!verdict.ok) refuse(verdict.code);
+    if (!verdict.ok) tapDecision(ctx, env, conn, "call", String(name || ""), false, verdict.code, callAt); // 3f-2: a refusal is observed too
     // github_api / gh_run argument refusals already end with the sentence (profiles.js); live 2026-12-09 it was doubled.
     if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason}${/Nothing was read or changed\.\s*$/.test(String(verdict.reason)) ? "" : " Nothing was read or changed."}`, true);
-    if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
+    const rateAt = Date.now(); // 3f-3: the limiter's own clock (a settings read may lie between checkCall and here)
+    if (!rateOk(conn.id, conn.profile.calls_per_minute, rateAt)) {
       refuse("rate_limited");
+      tapDecision(ctx, env, conn, "call", String(name || ""), false, "rate_limited", rateAt); // 3f-2 / 3f-3: stamped at the limiter
       return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
+    tapDecision(ctx, env, conn, "call", String(name || ""), true, "ok", callAt); // 3f-2: allowed by checkCall and the rate limit
   }
   // F2 (src/confirm.js, MCP 2026-07-28 MRTR): a modern client that declares form elicitation gets a person's yes / no
   // before a destructive call runs (input_required + signed requestState; the retry carries inputResponses). Legacy
@@ -1117,7 +1134,7 @@ async function handleMcp(request, env, ctx) {
 
 // F3: <MCP address>/files/u/<token> (PUT, upload) and /files/d/<token> (GET, download). Same keys as /mcp; the signed
 // token names the connection, the bytes and the expiry (src/files.js). The bytes stream through to the runner.
-async function handleFilesRoute(request, env, path) {
+async function handleFilesRoute(request, env, path, ctx) {
   if (!filesOn(env)) return json({ error: "not found" }, 404);
   if (!originAllowed(request, env)) return json({ error: "Forbidden: this Origin is not allowed" }, 403);
   let clientKey = await clientKeyMatch(request, env);
@@ -1131,7 +1148,10 @@ async function handleFilesRoute(request, env, path) {
   // Agent review G31 (2026-12-13): a link issued before an emergency stop / switch-off / expiry kept working for its
   // 15 minutes. The connection's CURRENT state decides (OAuth sign-ins included: connectionProfile covers both).
   const fc = await connectionProfile(env, clientKey);
-  if (fc && connectionOff(fc.profile)) return json({ error: "this connection is switched off or expired; the link no longer works" }, 403);
+  const fAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
+  const fOff = !!(fc && connectionOff(fc.profile, fAt));
+  tapDecision(ctx, env, fc, "files", null, !fOff, "connection_off", fAt); // 3f-2: observes the decision just made
+  if (fOff) return json({ error: "this connection is switched off or expired; the link no longer works" }, 403);
   const runner = await getRunner(env, false, roleFor(env, up ? "write_binary" : "read_file_any_size"));
   if (!runner || !Array.isArray(runner.caps) || !runner.caps.includes("files")) {
     return json({ error: "the runner is starting or changing; try again in a minute" }, 503, { "retry-after": "30" });
@@ -1458,7 +1478,7 @@ export default {
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
-      if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path); // F3
+      if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
       if (path === "/runner/task" && request.method === "POST") { // F1: a runner reports a finished task
@@ -1500,7 +1520,12 @@ export default {
         if (wk === null) return json({ error: "unauthorized" }, 401);
         // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
         const wc = await connectionProfile(env, wk);
-        if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
+        const wAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
+        let wOff = true;
+        try {
+          if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
+          wOff = false;
+        } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {

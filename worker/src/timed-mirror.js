@@ -18,6 +18,15 @@
 //                                          since stop_at, or open (stop_at null); source_at = that document's updated_at
 // Each carries observed_at: the committed document's own stamp (obs.at = data.updated_at) when given and readable,
 // else the Worker's clock right after the classic commit (orders it against delayed seeds).
+//
+// Variables (deploy-time Worker variables; none of them is in wrangler.toml, the settings table or the admin page):
+//   TIMED_SHADOW_MIRROR   exactly "on" (and the binding present) = the mirror, the reconcile and the shadow admin
+//                         routes are on; anything else = off (the default).
+//   TIMED_SHADOW_SAMPLE   3f: the share of already-made classic decisions (tools/list, tools/call, /wake, files links)
+//                         handed to the shadow object for comparison (src/timed-tap.js): a plain decimal in (0, 1],
+//                         e.g. "0.05"; unset, "0" or anything else = no sampling (the default). Needs the mirror on.
+//   TIMED_SHADOW_COHORT   3f: empty / unset = every connection; else a comma list of at most 200 connection ids
+//                         (16 hex each) that may be sampled; an invalid list = no sampling.
 
 export const MIRROR_MAX = 64; // observations per request (an emergency Stop is ONE observation, not one per row)
 const QUEUE = Symbol.for("timed.mirror.queue");
@@ -270,6 +279,14 @@ export async function noteReconcile(env, out) {
     await ns.get(ns.idFromName("timed-shadow")).command({ type: "reconcile_note", summary: out && typeof out === "object" ? out : { failed: true } });
   } catch { /* not noted */ }
 }
+
+// 3f-1: the sampled-observation RPC of timed-tap.js. Returns the object's promise (or throws); the tap catches both
+// and never awaits it on the request path. The vocabularies are the object's own (pinned by a test).
+export const OBSERVE_KINDS = Object.freeze(["list", "call", "files", "wake"]);
+export const OBSERVE_REASONS = Object.freeze(["ok", "connection_off", "connection_disabled", "connection_expired", "tool_denied", "tool_not_allowed", "tier_too_low", "repo_not_allowed",
+  "branch_not_allowed", "path_denied", "workflow_not_allowed", "api_not_allowed", "bad_arguments", "code_locked", "full_app_off", "full_app_not_allowed", "full_app_policy", "user_signin_off",
+  "rate_limited", "other"]);
+export function observeShadow(env, obs) { return shadowStub(env).command({ type: "observe", observation: obs }); }
 
 export function flushMirror(env, ctx) {
   let q;

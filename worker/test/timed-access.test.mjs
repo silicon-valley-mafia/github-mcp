@@ -2106,7 +2106,9 @@ function wiringProblems(inputs, entry = "src/worker-entry.js") {
   const idx = inputs["src/index.js"];
   if (!idx) bad.push("index.js missing from the bundle");
   // 3d: the ONE sanctioned timed import of index.js is timed-mirror.js (post-commit mirror, off by default)
-  else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)) && base(e.path) !== "timed-mirror.js")) bad.push("index.js imports a timed module");
+  // 3f-2: ... and timed-tap.js (the sampled tap, off by default), which itself imports only timed-mirror.js
+  else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)) && !["timed-mirror.js", "timed-tap.js"].includes(base(e.path)))) bad.push("index.js imports a timed module");
+  for (const f of find("timed-tap.js")) if (edges(f).some((e) => base(e.path) !== "timed-mirror.js")) bad.push("timed-tap.js imports " + JSON.stringify(edges(f).map((e) => e.path)));
   // ... and timed-mirror.js imports nothing, so it cannot reach the model, the classic translation or the object
   for (const f of find("timed-mirror.js")) if ((inputs[f].imports || []).length) bad.push("timed-mirror.js imports " + JSON.stringify(inputs[f].imports.map((e) => e.path)));
   return bad;
@@ -2127,7 +2129,8 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   //  asserted on its source below - and reaches the object only through timed-mirror.js)
   // (3e-2: timed-admin.js imports the classic TRANSLATION, so timed-classic.js is in this bundle too; the model
   //  timed-access.js and the object timed-shadow-do.js / timed-shadow-entry.js still are not)
-  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js" && n !== "timed-classic.js");
+  // (3f-2: and timed-tap.js, the sampled tap: it imports only timed-mirror.js - asserted in wiringProblems)
+  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js" && n !== "timed-classic.js" && n !== "timed-tap.js");
   assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
   // only timed-mirror.js (the one 3d call site, imports nothing) names the binding; only the chain files name the model /
   // classic translation / object modules
