@@ -92,7 +92,7 @@ Each line of a stdio call has `"conn": "local"`. In HTTP mode ([HOSTING.md](HOST
 apart, never the key and not a guaranteed unique identifier.
 
 `server_info` also has `boot`: `{ "id": "local-<12 hex>", "kind": "local" }`. The id is random, made when the server
-starts and kept until it stops, so two starts never share it; it tells one start from the next and says nothing
+starts and kept until it stops (48 random bits, generated independently per process); it tells one start from the next and says nothing
 about your computer, you or your token. (On GitHub Actions it is the run id with `"kind": "actions"`.) `mode`
 (`"local"`), `run_id` (`null` here) and the audit lines' `conn` are unchanged; audit lines do not carry `boot`.
 
