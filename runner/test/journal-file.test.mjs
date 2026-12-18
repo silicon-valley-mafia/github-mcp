@@ -157,7 +157,7 @@ test('09 Windows exclusive day handle retries then publishes once',
     } finally { ps.stdin.end('\n'); await closed; }
     await check(b);
     await check(b,'already_published');
-    assert.equal(read(dir,day),line.repeat(stop.startsWith('day-')?2:3));
+    assert.equal(read(dir,day),line.repeat(3));
     assert.ok(!fs.existsSync(path.join(dir,'.mcp-pending.json')));
   });
 test('10 stream at least 50 MiB in order with bounded chunks',async t => {
