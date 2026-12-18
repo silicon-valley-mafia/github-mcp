@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: platform-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   host:
@@ -85,7 +85,8 @@ jobs:
           if [ -n "${{ matrix.node_stream }}" ]; then dnf -y module reset nodejs || true; dnf -y module enable "nodejs:${{ matrix.node_stream }}" || true; fi
           dnf -y install nodejs git tar gzip findutils
           dnf -y install jq || echo "::notice::${{ matrix.name }}: jq not in the enabled repositories - cf-vpc.sh tests are skipped, its missing-jq message is tested"
-          node --version; git --version; jq --version || true; cat /etc/os-release | head -3
+          command -v npx >/dev/null || dnf -y install npm || echo "::notice::${{ matrix.name }}: npm package not available"
+          node --version; npx --version || true; git --version; jq --version || true; cat /etc/os-release | head -3
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Full test suite
         run: node --test --test-reporter=spec worker/test/*.test.mjs runner/test/*.test.mjs

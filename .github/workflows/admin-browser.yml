@@ -14,7 +14,7 @@ permissions:
   contents: read
 concurrency:
   group: admin-browser-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
