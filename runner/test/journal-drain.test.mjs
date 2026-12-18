@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {spawn} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {journalAvailable} from '../journal-store.mjs';
 import {openJournalWriter} from '../journal-writer.mjs';
 import {openJournalBatch} from '../journal-batch.mjs';
@@ -298,4 +300,71 @@ check('status reports every bound stream, and start() drains on its own timer',a
   assert.deepEqual(await d.stop(),{clean:true});
   assert.deepEqual(r.bodies,[1,2]);
   assert.deepEqual(one(d).last_published,{batch:`${s}/2-2`,at:new Date(f.clock).toISOString(),state:'published',commit_sha:'c'.repeat(40)});
+});
+
+// ---- 11: the local.mjs test switch. The real entry point as a child process, no network needed. ----
+const LOCAL=fileURLToPath(new URL('../local.mjs',import.meta.url));
+const hello=[{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'t',version:'1'}}},
+  {jsonrpc:'2.0',method:'notifications/initialized'},{jsonrpc:'2.0',id:2,method:'tools/list'}].map(m=>JSON.stringify(m));
+// Ends the input once `until()` is true (or at once when there is nothing to wait for).
+function runLocal(extra,until=()=>true){
+  return new Promise(resolve=>{
+    const env={PATH:process.env.PATH,SYSTEMROOT:process.env.SYSTEMROOT,TEMP:process.env.TEMP,TMP:process.env.TMP,
+      HOME:process.env.HOME,USERPROFILE:process.env.USERPROFILE,MCP_GH_PAT:'not-a-real-token',REMOTE_MCP_URL:'off',
+      ALLOWED_OWNERS:'probe',AUDIT_SINK:'off',...extra};
+    const child=spawn(process.execPath,[LOCAL],{env,stdio:['pipe','pipe','pipe']});
+    let out='',err='',waited=0;
+    child.stdout.on('data',c=>{out+=c;});child.stderr.on('data',c=>{err+=c;});
+    child.on('close',code=>resolve({code,out,err}));
+    for(const l of hello)child.stdin.write(l+'\n');
+    const poll=setInterval(()=>{if(until()||(waited+=50)>=30000){clearInterval(poll);child.stdin.end();}},50);
+  });
+}
+const temp=t=>{
+  const tmp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'switch-')));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5}));return tmp;
+};
+
+test('journal drain: 11 local.mjs names the drain once, behind the exact test switch',()=>{
+  const source=fs.readFileSync(LOCAL,'utf8'),hits=source.split('\n').filter(l=>/journal/i.test(l)&&!l.trim().startsWith('//'));
+  assert.deepEqual(hits,['if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });']);
+});
+test('journal drain: 11 switch off (unset or any value but "1"): same stdout and stderr, no journal created',{timeout:120000},async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),base=await runLocal({});
+  assert.equal(base.code,0);assert.equal(base.out.trimEnd().split('\n').length,2);assert.equal(JSON.parse(base.out.split('\n')[0]).id,1);
+  for(const value of [undefined,'','0','true','on','1 ','01']){
+    const r=await runLocal({MCP_JOURNAL_DIR:dir,...(value===undefined?{}:{MCP_JOURNAL_DRAIN_TEST:value})});
+    assert.equal(r.code,0);assert.equal(r.out,base.out);assert.equal(r.err,base.err);
+    assert.equal(fs.existsSync(dir),false);
+  }
+  assert.ok(!/journal/i.test(base.err));
+});
+test('journal drain: 11 switch on without MCP_JOURNAL_DIR: says so on stderr, stdout unchanged',{timeout:60000},async()=>{
+  const base=await runLocal({}),r=await runLocal({MCP_JOURNAL_DRAIN_TEST:'1'});
+  assert.equal(r.code,0);assert.equal(r.out,base.out);
+  assert.match(r.err,/journal drain \(test switch\): MCP_JOURNAL_DIR is not set; drain not started/);
+});
+test('journal drain: 11 switch on without node:sqlite: one notice, no journal, stdout unchanged',
+  {skip:supported&&'unsupported runtime only',timeout:60000},async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),base=await runLocal({});
+  const r=await runLocal({MCP_JOURNAL_DRAIN_TEST:'1',MCP_JOURNAL_DIR:dir});
+  assert.equal(r.code,0);assert.equal(r.out,base.out);assert.equal(fs.existsSync(dir),false);
+  assert.match(r.err,/journal: unavailable/);assert.ok(!/drain \(test switch\): started/.test(r.err));
+});
+check('11 switch on: local.mjs replays a journal left by an earlier run, once, while serving the same stdout',async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),root=path.join(tmp,'out');fs.mkdirSync(root);
+  const j=openJournalBatch({dir,env:{},now:()=>start}),s=j.bind('audit',{kind:'file',path:root});
+  j.append(s,'event',event(1));j.append(s,'event',event(2));j.close();
+  const receipt=path.join(root,'.mcp-receipts/v1',s,'1-2.json'),base=await runLocal({});
+  const on={MCP_JOURNAL_DRAIN_TEST:'1',MCP_JOURNAL_DIR:dir};
+  const idle=()=>{                                              // published, acknowledged and pruned
+    if(!fs.existsSync(receipt))return false;
+    const k=openJournalBatch({dir,env:{}});try{return k.status(s).frontier.seq===2&&k.status(s).acked===0;}catch{return false;}finally{k.close();}
+  };
+  const r=await runLocal(on,idle);
+  assert.equal(r.code,0);assert.equal(r.out,base.out);assert.match(r.err,/journal drain \(test switch\): started/);
+  assert.deepEqual(lines(root),['t1','t2']);assert.equal(idle(),true);
+  const again=await runLocal(on);                               // nothing left: a second start changes nothing
+  assert.equal(again.code,0);assert.equal(again.out,base.out);assert.deepEqual(lines(root),['t1','t2']);
+  assert.deepEqual(fs.readdirSync(path.join(root,'.mcp-receipts/v1',s)),['1-2.json']);
 });
