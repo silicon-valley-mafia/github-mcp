@@ -71,11 +71,25 @@ export const stepsOf = (githubTools) => [
   ["/wake 1 ms after the expiry", EXPIRY + 1, () => wake(KEY_EXP)],
 ];
 
+// 3f-7 (finding 5 part B, item 3): the STEPPED clock - every Date.now() / new Date() read advances the clock by 1 ms.
+// /wake and the files link of the expiring connection are asked with the first read at EXPIRY - k (k = 0..STEPPED_K),
+// so the expiry instant falls on the 1st, 2nd, ... read of the request: a decision that reads the clock twice would
+// answer differently from main for some k.
+export const STEPPED_K = 9;
+export const steppedStepsOf = () => Array.from({ length: STEPPED_K + 1 }, (_, k) => [
+  [`stepped /wake, first read ${k} ms before the expiry`, EXPIRY - k, () => wake(KEY_EXP)],
+  [`stepped files link, first read ${k} ms before the expiry`, EXPIRY - k, () => files(KEY_EXP)]]).flat();
+// the tap fully ON (never part of the fixture: main has no tap)
+export const ON_MODE = (s) => ({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on", TIMED_SHADOW_SAMPLE: "1" });
+
 // Runs the whole scenario once on one tree with one env addition. -> { steps: [...], binding: {idFromName, get, command} }
-export async function run(mods, mode = "none") {
+// mode = a key of OFF_MODES or an env function (ON_MODE); opts.stepped = the stepped-clock scenario instead.
+export async function run(mods, mode = "none", opts = {}) {
+  const stepped = opts.stepped === true;
   const RealDate = globalThis.Date, realFetch = globalThis.fetch, realRandom = Math.random, realUUID = crypto.randomUUID, realGRV = crypto.getRandomValues;
   let clock = T0, n = 0;
-  class FixedDate extends RealDate { constructor(...a) { if (a.length) super(...a); else super(clock); } static now() { return clock; } }
+  const read = () => { const t = clock; if (stepped) clock += 1; return t; };
+  class FixedDate extends RealDate { constructor(...a) { if (a.length) super(...a); else super(read()); } static now() { return read(); } }
   const net = [];
   try {
     globalThis.Date = FixedDate;
@@ -120,9 +134,9 @@ export async function run(mods, mode = "none") {
     const stub = { command() { binding.command += 1; return Promise.resolve({ ok: true, shadow_only: true }); } };
     const s = { ns: { idFromName(x) { binding.idFromName += 1; return "id:" + x; }, get() { binding.get += 1; return stub; } } };
     const env = { MCP_KEY: [KEY_RO, KEY_OFF, KEY_EXP, KEY_RATE].join(","), RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", STATE, OAUTH: "on", ADMIN_MASTER_PASSWORD: PW, TOOL_LISTING: "full",
-      AUDIT: "off", PROFILE_SNAPSHOTS: "off", WAKE_WAIT_MS: "0", ...OFF_MODES[mode](s) };
+      AUDIT: "off", PROFILE_SNAPSHOTS: "off", WAKE_WAIT_MS: "0", ...(typeof mode === "function" ? mode : OFF_MODES[mode])(s) };
     const steps = [];
-    for (const [name, at, makeReq] of stepsOf(listing.GITHUB_TOOLS_TOOL.name)) {
+    for (const [name, at, makeReq] of (stepped ? steppedStepsOf() : stepsOf(listing.GITHUB_TOOLS_TOOL.name))) {
       clock = at;
       const jobs = [], ctx = { waitUntil(p) { jobs.push(Promise.resolve(p).catch(() => {})); } };
       const k0 = ops.length, n0 = net.length;
@@ -130,7 +144,8 @@ export async function run(mods, mode = "none") {
       const bytes = Buffer.from(await r.arrayBuffer());
       const waits = jobs.length; // counted when the reply is complete
       await Promise.allSettled(jobs);
-      steps.push({ name, at: new RealDate(at).toISOString(), status: r.status, headers: [...r.headers].sort(), body_base64: bytes.toString("base64"), body_sha256: sha(bytes), waits, waits_after: jobs.length - waits, kv: ops.slice(k0), net: net.slice(n0) });
+      const reads = clock - at; // stepped clock: how often the request read the clock
+      steps.push({ name, at: new RealDate(at).toISOString(), ...(stepped ? { clock_reads: reads } : {}), status: r.status, headers: [...r.headers].sort(), body_base64: bytes.toString("base64"), body_sha256: sha(bytes), waits, waits_after: jobs.length - waits, kv: ops.slice(k0), net: net.slice(n0) });
     }
     return { steps, binding };
   } finally {

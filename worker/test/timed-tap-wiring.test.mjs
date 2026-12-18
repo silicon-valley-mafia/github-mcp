@@ -1,16 +1,19 @@
 // Timed access step 3f-2: the sampled tap WIRED into the real index.js fetch (dark by default).
 // Gates of the brief (plan sections 3 and 5), all through `worker.fetch` of ../src/index.js:
-//   a. OFF parity   - mirror off / sample 0 / unset / invalid / binding missing / outside the cohort: the same requests
-//                     give byte-identical status, headers and body as an env with no timed variable at all, with the
-//                     same KV operations, the same calls to other servers, the same number of waitUntil calls and
-//                     0 calls on the binding.
+//   a. OFF = unset  - HEAD against HEAD: mirror off / sample 0 / unset / invalid / binding missing / outside the
+//                     cohort give byte-identical status, headers and body as THIS tree run with no timed variable at
+//                     all, with the same KV operations, the same calls to other servers, the same number of waitUntil
+//                     calls and 0 calls on the binding. It does NOT compare with main: that is
+//                     timed-main-parity.test.mjs (pinned main bytes, incl. the expiry instant and a rate refusal).
 //   b. ON + barrier - the shadow RPC is held unresolved: every reply (allowed call, denied call, tools/list, /wake,
 //                     files link, an OAuth sign-in + refresh, the admin sign-in) finishes BEFORE the barrier is
 //                     released; reply bytes are identical to OFF; a shadow that claims a write grant changes nothing.
 //   c. failures     - the RPC throws / rejects / reports quota / the object cannot be reached: replies unchanged.
 //   d. spies        - no extra KV read or write, no extra call to the runner or GitHub, at most 1 RPC per request,
 //                     exactly 1 extra waitUntil per sampled request; the hook sites are outside every lock.
-// The reference for "as main" is an env WITHOUT any timed variable or binding (main's index.js itself is not loaded).
+// The reference in THIS file (named MAIN / "main" below for historical reasons) is the HEAD tree with an env WITHOUT
+// any timed variable or binding; main's index.js is not loaded here. The real main comparison: timed-main-parity.test.mjs.
+// The pre-armed barrier and the runtime lock spies: timed-tap-barrier.test.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -73,7 +76,7 @@ function shadow({ hold = false, fail = null } = {}) {
   return { ns, log, touches, released: () => open, release: () => { open = true; release(); } };
 }
 const MODES = {
-  main: () => ({}), // no timed variable, no binding: the reference
+  main: () => ({}), // no timed variable, no binding: the reference (HEAD without the feature, not the main branch)
   "mirror off": (s) => ({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "off", TIMED_SHADOW_SAMPLE: "1" }),
   "mirror '1'": (s) => ({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "1", TIMED_SHADOW_SAMPLE: "1" }),
   "mirror unset": (s) => ({ TIMED_SHADOW: s.ns, TIMED_SHADOW_SAMPLE: "1" }),
@@ -189,7 +192,7 @@ async function reference() {
   return b;
 }
 
-test("3f-2 (a) OFF parity: mirror off / '1' / unset, sample 0 / unset / invalid, binding missing, outside the cohort - byte-identical replies, the same KV operations and outside calls, the same waitUntil count, 0 binding calls", async () => {
+test("3f-2 (a) OFF = unset (head against head; main itself: timed-main-parity.test.mjs): mirror off / '1' / unset, sample 0 / unset / invalid, binding missing, outside the cohort - byte-identical to this tree without any timed variable, the same KV operations and outside calls, the same waitUntil count, 0 binding calls", async () => {
   const main = await reference();
   // the reference is stable: a second run without any timed variable gives the same bytes
   const again = setup("main");
@@ -199,7 +202,7 @@ test("3f-2 (a) OFF parity: mirror off / '1' / unset, sample 0 / unset / invalid,
     const w = setup(mode);
     const b = await battery(w);
     await Promise.allSettled(w.jobs);
-    assert.deepEqual(classic(b), classic(main), mode + ": status, headers, body, KV operations and outside calls are those of main");
+    assert.deepEqual(classic(b), classic(main), mode + ": status, headers, body, KV operations and outside calls are those of the tree without any timed variable");
     assert.deepEqual(b.map((x) => x.waits), main.map((x) => x.waits), mode + ": no extra waitUntil");
     assert.deepEqual(w.s.touches, { idFromName: 0, get: 0, command: 0 }, mode + ": the binding is never called");
     assert.deepEqual(w.s.log, [], mode);

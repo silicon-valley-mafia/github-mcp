@@ -7,7 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { load, run, OFF_MODES, stepsOf, EXPIRY } from "./fixtures/timed-parity-scenario.mjs";
+import { load, run, OFF_MODES, ON_MODE, stepsOf, steppedStepsOf, STEPPED_K, EXPIRY } from "./fixtures/timed-parity-scenario.mjs";
 
 const BASE = "62bdef517bcbc8f4e5080834f13559a32604dbc1";
 const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/timed-main-parity.json", import.meta.url), "utf8"));
@@ -69,6 +69,57 @@ for (const mode of Object.keys(OFF_MODES)) {
     assert.deepEqual(got.steps, fixture.steps, mode + ": nothing else differs either");
   });
 }
+
+// ---------- 3f-7 (finding 5 part B, item 3): the STEPPED clock (1 ms per clock read) around the expiry instant ----------
+const putKeys = (kv) => kv.map((o) => o.replace(/^(put \S+) [0-9a-f]{64}/, "$1")); // a put without the hash of what was written
+test("3f-7 stepped clock, fixture: main answers /wake and the files link by ONE clock read - as the first read moves from the expiry instant backwards the answer flips exactly once, for both routes at the same step", () => {
+  assert.deepEqual(fixture.stepped.map((s) => s.name), steppedStepsOf().map((s) => s[0]));
+  assert.equal(fixture.stepped.length, 2 * (STEPPED_K + 1));
+  for (const s of fixture.stepped) assert.ok(Number.isSafeInteger(s.clock_reads) && s.clock_reads >= 1, s.name + ": the request read the stepping clock");
+  const off = (s) => text(s).includes("switched off or expired");
+  const wakes = fixture.stepped.filter((s) => s.name.startsWith("stepped /wake")), links = fixture.stepped.filter((s) => s.name.startsWith("stepped files"));
+  for (const list of [wakes, links]) {
+    const flips = list.map(off).filter((v, i, a) => i > 0 && v !== a[i - 1]).length;
+    assert.equal(off(list[0]), true, "first read AT the expiry instant: refused");
+    assert.equal(off(list.at(-1)), false, "first read well before it: passed the connection check");
+    assert.equal(flips, 1, "one boundary: " + list.map(off).join(","));
+  }
+  assert.deepEqual(wakes.map(off), links.map(off), "/wake and the files link decide at the same read");
+  assert.deepEqual(wakes.map((s) => s.status), wakes.map((s) => (off(s) ? 403 : 200)));
+});
+
+for (const mode of Object.keys(OFF_MODES)) {
+  test(`3f-7 stepped clock, OFF parity with pinned main [${mode}]: byte-identical at every step, the same number of clock reads, KV operations, outside calls and waitUntil calls; 0 binding calls`, async () => {
+    const got = await run(head, mode, { stepped: true });
+    for (let i = 0; i < fixture.stepped.length; i++) {
+      const want = fixture.stepped[i], g = got.steps[i], at = `${mode} / ${want.name}`;
+      assert.equal(g.status, want.status, at + ": status (a second clock read would answer differently here)");
+      assert.ok(Buffer.from(g.body_base64, "base64").equals(Buffer.from(want.body_base64, "base64")), `${at}: body bytes differ\nmain: ${text(want)}\nhead: ${text(g)}`);
+      assert.equal(g.clock_reads, want.clock_reads, at + ": clock reads");
+    }
+    assert.deepEqual(got.steps, fixture.stepped, mode + ": everything recorded is main's");
+    assert.deepEqual(got.binding, { idFromName: 0, get: 0, command: 0 }, mode);
+  });
+}
+
+test("3f-7 stepped clock, tap ON: status, headers and body bytes are main's at every step; the tap reads the clock exactly once more per request; the same KV keys and outside calls", async () => {
+  const got = await run(head, ON_MODE, { stepped: true });
+  for (let i = 0; i < fixture.stepped.length; i++) {
+    const want = fixture.stepped[i], g = got.steps[i], at = "on / " + want.name;
+    assert.equal(g.status, want.status, at + ": status");
+    assert.deepEqual(g.headers, want.headers, at + ": headers");
+    assert.ok(Buffer.from(g.body_base64, "base64").equals(Buffer.from(want.body_base64, "base64")), `${at}: body bytes differ\nmain: ${text(want)}\nhead: ${text(g)}`);
+    assert.equal(g.clock_reads, want.clock_reads + 1, at + ": ONE extra clock read (the tap's own, for its per-minute budget), after the decision");
+    assert.deepEqual(g.net.map((c) => [c.url, c.method]), want.net.map((c) => [c.url, c.method]), at + ": outside calls");
+    // KV: the same operations on the same keys with the same options. The WRITTEN VALUE of a time-stamped record
+    // (waking / last_wake, written after the tap's clock read) is 1 ms later under this test clock - a stamp, not a decision.
+    assert.deepEqual(putKeys(g.kv), putKeys(want.kv), at + ": KV operations");
+    assert.equal(g.waits + g.waits_after, want.waits + want.waits_after + 1, at + ": one hand-over");
+  }
+  assert.equal(got.binding.command, fixture.stepped.length, "one observation per request");
+  const stamped = got.steps.filter((g, i) => JSON.stringify(g.kv) !== JSON.stringify(fixture.stepped[i].kv)).map((g) => g.name);
+  assert.deepEqual(stamped, ["stepped /wake, first read 2 ms before the expiry"], "only the one request that starts a runner writes time-stamped records");
+});
 
 test("3f-6 control: the same scenario with the tap ON does touch the binding and adds waitUntil calls - the spies above can see a tap", async () => {
   const ON = "__on";

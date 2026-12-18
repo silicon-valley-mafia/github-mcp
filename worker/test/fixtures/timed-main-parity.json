@@ -672,5 +672,511 @@
    ],
    "net": []
   }
+ ],
+ "stepped": [
+  {
+   "name": "stepped /wake, first read 0 ms before the expiry",
+   "at": "2026-12-18T00:01:00.000Z",
+   "clock_reads": 2,
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZCJ9",
+   "body_sha256": "cfb78717bbd51b90fc33d3bd5c3eb933c210920d1dc78cd399c27fcf794cd094",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get settings",
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 0 ms before the expiry",
+   "at": "2026-12-18T00:01:00.000Z",
+   "clock_reads": 2,
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZDsgdGhlIGxpbmsgbm8gbG9uZ2VyIHdvcmtzIn0=",
+   "body_sha256": "e3b92388fb6524860f36b14937a3cb6990a2e12dbaa89cfcea4408460ff3cf36",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 1 ms before the expiry",
+   "at": "2026-12-18T00:00:59.999Z",
+   "clock_reads": 2,
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZCJ9",
+   "body_sha256": "cfb78717bbd51b90fc33d3bd5c3eb933c210920d1dc78cd399c27fcf794cd094",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 1 ms before the expiry",
+   "at": "2026-12-18T00:00:59.999Z",
+   "clock_reads": 2,
+   "status": 403,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InRoaXMgY29ubmVjdGlvbiBpcyBzd2l0Y2hlZCBvZmYgb3IgZXhwaXJlZDsgdGhlIGxpbmsgbm8gbG9uZ2VyIHdvcmtzIn0=",
+   "body_sha256": "e3b92388fb6524860f36b14937a3cb6990a2e12dbaa89cfcea4408460ff3cf36",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 2 ms before the expiry",
+   "at": "2026-12-18T00:00:59.998Z",
+   "clock_reads": 8,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJzdGFydGVkIn0=",
+   "body_sha256": "bebbd845fe41313ccebe94aa9988a7430ad7abf4d33225bba6bff02cf8cd227a",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get waking",
+    "put waking ac4e1ae9f53da3d106fee5313c9e2ee7bf5766e84d825dc35c7a5c29782c57d2 {\"expirationTtl\":600}",
+    "put last_wake de7c14a83c3f694798ffbfec6fa9037758c7cbdc64b3cef84c3b3e95ae8bd4f1 {\"expirationTtl\":604800}"
+   ],
+   "net": [
+    {
+     "url": "https://api.github.com/repos/o/github-mcp/actions/workflows/runner.yml/runs?per_page=30&exclude_pull_requests=true",
+     "method": "GET",
+     "headers": [
+      [
+       "accept",
+       "application/vnd.github+json"
+      ],
+      [
+       "authorization",
+       "Bearer pat"
+      ],
+      [
+       "user-agent",
+       "custom-github-mcp"
+      ],
+      [
+       "x-github-api-version",
+       "2022-11-28"
+      ]
+     ],
+     "body": null
+    },
+    {
+     "url": "https://api.github.com/repos/o/github-mcp/actions/workflows/runner.yml/dispatches",
+     "method": "POST",
+     "headers": [
+      [
+       "accept",
+       "application/vnd.github+json"
+      ],
+      [
+       "authorization",
+       "Bearer pat"
+      ],
+      [
+       "content-type",
+       "application/json"
+      ],
+      [
+       "user-agent",
+       "custom-github-mcp"
+      ],
+      [
+       "x-github-api-version",
+       "2022-11-28"
+      ]
+     ],
+     "body": "{\"ref\":\"main\",\"inputs\":{\"reason\":\"wake\"}}"
+    }
+   ]
+  },
+  {
+   "name": "stepped files link, first read 2 ms before the expiry",
+   "at": "2026-12-18T00:00:59.998Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles",
+    "get runner"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 3 ms before the expiry",
+   "at": "2026-12-18T00:00:59.997Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 3 ms before the expiry",
+   "at": "2026-12-18T00:00:59.997Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 4 ms before the expiry",
+   "at": "2026-12-18T00:00:59.996Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 4 ms before the expiry",
+   "at": "2026-12-18T00:00:59.996Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 5 ms before the expiry",
+   "at": "2026-12-18T00:00:59.995Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 5 ms before the expiry",
+   "at": "2026-12-18T00:00:59.995Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 6 ms before the expiry",
+   "at": "2026-12-18T00:00:59.994Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 6 ms before the expiry",
+   "at": "2026-12-18T00:00:59.994Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 7 ms before the expiry",
+   "at": "2026-12-18T00:00:59.993Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 7 ms before the expiry",
+   "at": "2026-12-18T00:00:59.993Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 8 ms before the expiry",
+   "at": "2026-12-18T00:00:59.992Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 8 ms before the expiry",
+   "at": "2026-12-18T00:00:59.992Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped /wake, first read 9 ms before the expiry",
+   "at": "2026-12-18T00:00:59.991Z",
+   "clock_reads": 3,
+   "status": 200,
+   "headers": [
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJyZXN1bHQiOiJhbHJlYWR5LXN0YXJ0aW5nIn0=",
+   "body_sha256": "525361a530891b4c9a1afc81de74c695988e34ee318d1bedfbb819bde0e89b76",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  },
+  {
+   "name": "stepped files link, first read 9 ms before the expiry",
+   "at": "2026-12-18T00:00:59.991Z",
+   "clock_reads": 4,
+   "status": 403,
+   "headers": [
+    [
+     "content-type",
+     "application/json"
+    ]
+   ],
+   "body_base64": "eyJlcnJvciI6InVua25vd24gb3IgZXhwaXJlZCBkb3dubG9hZCB0YXJnZXQifQ==",
+   "body_sha256": "7b00c9a16db81e1e209402e0d498a65552ebbf4a29f3980f8a2c0afb1fa092d5",
+   "waits": 0,
+   "waits_after": 0,
+   "kv": [
+    "get profiles"
+   ],
+   "net": []
+  }
  ]
 }
