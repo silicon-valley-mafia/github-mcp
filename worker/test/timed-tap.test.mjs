@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { tapConfig, observe, capture, TAP_COHORT_MAX, TAP_RATE_MAX, TAP_PER_MIN, _resetTapBudget } from "../src/timed-tap.js";
+import { tapConfig, observe, capture, TAP_COHORT_MAX, TAP_RATE_MAX, TAP_PER_MIN, _resetTapBudget, _setTapClock } from "../src/timed-tap.js";
 import { OBSERVE_KINDS, OBSERVE_REASONS, observeShadow } from "../src/timed-mirror.js";
 import * as DO from "../src/timed-shadow-do.js";
 import { timedStatus, _vocab } from "../src/timed-admin.js";
@@ -318,16 +318,48 @@ test("3f-3 Free-tier guard: the rate is capped at 0.01 and an isolate sends at m
   // per-isolate budget: 60 more in the same minute would make 61 -> only 59 more are sent
   _resetTapBudget();
   let t = 1_000_000;
+  _setTapClock(() => t); // 3f-9: the window runs on the hand-over clock
   const ctxs = Array.from({ length: TAP_PER_MIN + 5 }, () => ctxOf());
-  for (const c of ctxs) observe(c, env, OBS({ at: t }), () => 0);
+  for (const c of ctxs) observe(c, env, OBS(), () => 0);
   await tick(); await tick();
   assert.equal(ctxs.filter((c) => c.jobs.length).length, TAP_PER_MIN, "over the budget = not handed over");
   assert.equal(b.calls.command.length, 1 + TAP_PER_MIN, "no RPC beyond the budget");
   // a request over the budget may still be its own request later: the ctx was not marked as used
   t += 60_000;
-  const late = ctxOf(); observe(late, env, OBS({ at: t }), () => 0);
+  const late = ctxOf(); observe(late, env, OBS(), () => 0);
   await tick(); await tick();
   assert.equal(late.jobs.length, 1, "the rolling minute frees the budget");
+  _setTapClock(null);
   // the budget uses no storage and no extra binding property beyond the RPC path
   assert.deepEqual(b.calls.command.every((c) => c.type === "observe"), true);
+});
+
+test("3f-9 budget on the hand-over clock: a fresh batch then a DELAYED batch (old, out-of-order decision clocks) in the same real minute sends at most TAP_PER_MIN", async () => {
+  _resetTapBudget();
+  let mono = 5_000;
+  _setTapClock(() => mono);
+  try {
+    const b = binding(), env = envOf(b, { TIMED_SHADOW_SAMPLE: "1" });
+    const now = Date.now();
+    const fresh = Array.from({ length: TAP_PER_MIN }, () => ctxOf());
+    for (const c of fresh) observe(c, env, OBS({ at: now }), () => 0);
+    mono += 30_000; // half a real minute later, decisions made 2 minutes ago (and in reverse order) arrive
+    const delayed = Array.from({ length: TAP_PER_MIN }, () => ctxOf());
+    delayed.forEach((c, i) => observe(c, env, OBS({ at: now - 120_000 - i }), () => 0));
+    await tick(); await tick();
+    assert.equal(fresh.filter((c) => c.jobs.length).length, TAP_PER_MIN);
+    assert.equal(delayed.filter((c) => c.jobs.length).length, 0, "old decision clocks do not free the window");
+    assert.equal(b.calls.command.length, TAP_PER_MIN, "at most TAP_PER_MIN RPCs in one real minute");
+    mono += 30_000; // a full real minute after the first batch: the window frees
+    const next = ctxOf(); observe(next, env, OBS({ at: now - 999_999 }), () => 0);
+    await tick(); await tick();
+    assert.equal(next.jobs.length, 1);
+    // a hand-over clock that throws or is not a number = not sent (never an error)
+    _setTapClock(() => { throw new Error("clock"); });
+    const c1 = ctxOf(); assert.equal(observe(c1, env, OBS(), () => 0), undefined);
+    _setTapClock(() => NaN);
+    const c2 = ctxOf(); observe(c2, env, OBS(), () => 0);
+    await tick();
+    assert.deepEqual([c1.jobs.length, c2.jobs.length], [0, 0]);
+  } finally { _setTapClock(null); _resetTapBudget(); }
 });
