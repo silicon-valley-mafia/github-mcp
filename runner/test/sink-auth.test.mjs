@@ -32,7 +32,7 @@ function answer({ p, method, identity, body }, tokens, sha) {
   if(route==='/git/commits/'+root && method==='GET') return [200,{tree:{sha:tree}}];
   if(route.startsWith('/contents') && method==='GET') return [404,{message:'absent'}];
   if(route==='/git/blobs' && method==='POST') return [201,{sha:sha(Buffer.from(body.content,'base64'))}];
-  if(route==='/git/trees' && method==='POST') return [201,{sha:tree}];
+  if(route==='/git/trees' && method==='POST') return [201,{sha:sha(Buffer.from(JSON.stringify(body.tree)))}];
   if(route==='/git/commits' && method==='POST') return [201,{sha:next}];
   if(route==='/git/refs/heads/'+branch && method==='PATCH' && body.sha===next && body.force===false) return [200,{object:{sha:next}}];
   return [404,{message:'unexpected route'}];
@@ -105,7 +105,12 @@ for(const wire of [false,true]) {
     const origin=wire?await listen(t,respond):null;
     const transport=async(u,i)=>{if(wire)return fetch(origin+new URL(u).pathname,{...i,redirect:'manual'});const [s,d]=respond(record(u,i,tokens));return new Response(JSON.stringify(d),{status:s});};
     const make=()=>makeSinkAuth({sink:'tail',repo:'fixture/private',enabled:true,env,legacyGh:()=>assert.fail('used pool'),fetchImpl:transport});
-    for(const flag of [false,undefined]){seen.length=0;answerNow=()=>[200,{private:flag}];const c=make();await assert.rejects(c.gh('POST',root+'/git/blobs',{}));assert.deepEqual(seen,[['GET','tail']]);assert.equal(c.status().state,'paused');}
+    for(const sink of ['audit','tail']) for(const flag of [false,undefined]) {
+      seen.length=0; answerNow=()=>[200,{private:flag}];
+      const c=makeSinkAuth({sink,repo:'fixture/private',enabled:true,env:{AUDIT_LOG_TOKEN:tokens.audit,LOG_KEEP_TOKEN:tokens.tail},legacyGh:()=>assert.fail('used pool'),fetchImpl:transport});
+      await assert.rejects(c.gh('POST',root+'/git/blobs',{})); assert.deepEqual(seen,[['GET',sink]]);
+      assert.deepEqual(c.status(),{auth:'token',state:'paused',code:flag===false?'not_private':'private_unknown'});
+    }
     for(const [status,n] of [[401,2],[403,1]]){seen.length=0;answerNow=()=>[status,{message:tokens.tail}];const c=make();for(let i=0;i<2;i++)await assert.rejects(c.gh('GET',root),{message:`http_${status}`});assert.deepEqual(c.status(),{auth:'token',state:'paused',code:`http_${status}`});assert.deepEqual(seen,Array(n).fill(['GET','tail']));}
     seen.length=0;answerNow=r=>{if(r.method==='GET')return [200,{private:true}];if(r.identity==='tail'){env.LOG_KEEP_TOKEN=tokens.rotated;return [401,{}];}return [201,{}];};
     const c=make();await c.gh('POST',root+'/git/blobs',{});assert.deepEqual(seen,[['GET','tail'],['POST','tail'],['GET','rotated'],['POST','rotated']]);assert.equal(c.status().state,'ready');

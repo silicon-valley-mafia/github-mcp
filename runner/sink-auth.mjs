@@ -25,10 +25,10 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const spec = String(repo || '').trim();
   const root = `/repos/${spec}`;
   let code = null;
-  const pause = reason => {
+  const pause = (reason, announce = true) => {
     if (!code) {
       code = reason;
-      log(`${sink} upload paused: ${reason === 'app_not_supported' ? 'app is not yet supported' : reason}`);
+      if (announce) log(`${sink} upload paused: ${reason === 'app_not_supported' ? 'app is not yet supported' : reason}`);
     }
   };
   const ready = () => { if (!enabled || code) throw failure(code || 'sink_off'); };
@@ -46,8 +46,8 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   // Reuse the audited JSON/raw response handling, but not pool routing, automatic identity
   // changes or redirects. Never expose a remote error body in local audit status or stderr.
   const direct = t => makeGh(t, (url, init) => fetchImpl(url, { ...init, redirect: 'error' }), { retries: 0 });
-  function inspect(response) {
-    if (response?.data?.private !== true) pause(response?.data?.private === false ? 'not_private' : 'private_unknown');
+  function inspect(response, announce = true) {
+    if (response?.data?.private !== true) pause(response?.data?.private === false ? 'not_private' : 'private_unknown', announce);
     return branch && response?.data ? { ...response, data: { ...response.data, default_branch: branch } } : response;
   }
   async function gh(method, url, body, opts) {
@@ -63,7 +63,8 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
           checking = true; inspect(await client('GET', root)); ready(); checking = false;
         }
         const result = await client(method, url, body, opts);
-        return meta ? inspect(result) : result;
+        // The existing tail privacy check already prints the stop reason for this metadata GET.
+        return meta ? inspect(result, audit) : result;
       } catch (e) {
         if (!code && !legacy && e.status === 401 && !attempt) {
           const next = readIdentity(); // only this sink's configured source; at most one retry
@@ -77,7 +78,19 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   }
   return {
     gh,
-    commit: (_gh, options) => isolatedCommit.run(!legacy, () => commitChanges(gh, options)),
+    async commit(_gh, options) {
+      ready();
+      if (`${options.owner}/${options.repo}` !== spec) throw failure('invalid_destination');
+      // Audit may already know its branch. Check privacy before even building the batch:
+      // legacy large-blob writes can bypass the REST client and go straight to git.
+      if (audit) { await gh('GET', root); ready(); }
+      try { return await isolatedCommit.run(!legacy, () => commitChanges(gh, options)); }
+      catch (e) {
+        // Tail claim retries need only the conflict class, not the upstream message or branch.
+        if (/not the expected|moved while writing/.test(String(e.message))) throw new Error('branch moved while writing');
+        throw failure(code || (e.code === 'sink_requires_rest_blob' ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
+      }
+    },
     status: () => ({ auth, state: !enabled ? 'off' : code ? 'paused' : 'ready', ...(code ? { code } : {}) }),
     secrets: () => [...seen, readToken()].filter(Boolean),
   };
