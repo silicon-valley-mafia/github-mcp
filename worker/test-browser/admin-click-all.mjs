@@ -41,6 +41,12 @@
 // stored-state watch leaves out the bookkeeping fields of the admin doc (ADMIN_DOC_BOOKKEEPING).
 // Silent refusal (piece 3b): a 4xx answer whose server text is not visible on the page is a medium finding; with
 // CLICK_ALL_FAIL_SILENT=1 (set in the workflow) it fails the run (guard for the Repos card fix, #444).
+// Error gate: with CLICK_ALL_FAIL_ERRORS=1 (set in the workflow) any page error (uncaught JS), CSP violation, HTTP 5xx
+// answer or Worker exception seen during the clicks, the visits or the viewport / theme views fails the run. Console
+// warnings / console errors and low / info click findings stay report-only. An error that is right by design can be
+// excused by an EXPECTED entry of the form { kind: "pageerror" | "csp" | "http5xx" | "crash", text: RegExp, page?: RegExp,
+// reason }; EVERY EXPECTED entry (also the 4xx ones) must carry a one-line reason, else the run fails. The self-test
+// proves a 5xx and a page error trip the gate (and that a console warning does not).
 // Report: <OUT_DIR>/admin-click-all-report.md (summary, per-page table, viewport table, findings by severity with repro).
 // Exit code: 1 if the login fails, a page does not open or the inventory is empty; CLICK_ALL_STRICT=1 also fails on any collected problem.
 import { createRequire } from "node:module";
@@ -667,6 +673,25 @@ const EXPECTED = [
 ];
 const expectedFor = (rec, h) => EXPECTED.find((e) => e.control === rec.key && e.status === h.status && e.method === h.method && h.url.split("?")[0] === e.path && h.said === e.said
   && h.said_visible && /^http:\/\/localhost:\d+$/.test(rec.origin || "")); // 3d: only the VISIBLE refusal on the http://localhost test server
+// Error gate (CLICK_ALL_FAIL_ERRORS): page errors, CSP violations, HTTP 5xx and Worker exceptions from the visits, the
+// clicks and the views. An EXPECTED entry with a matching kind + text (+ page) excuses one; it is listed with its reason.
+const GATE_KINDS = ["pageerror", "csp", "http5xx", "crash"];
+const missingReason = (list) => list.filter((e) => typeof e.reason !== "string" || !e.reason.trim() || /[\r\n]/.test(e.reason));
+const expectedError = (err, list) => list.find((e) => e.kind === err.kind && e.text instanceof RegExp && e.text.test(err.text) && (!e.page || e.page.test(err.page)));
+function gateErrors({ problems, clicks, crashes }, list = EXPECTED) {
+  const all = [];
+  for (const p of problems) if (GATE_KINDS.includes(p.kind)) all.push({ kind: p.kind, page: p.page, where: "visit / view", text: String(p.text) });
+  for (const c of clicks) {
+    for (const e of c.events || []) if (GATE_KINDS.includes(e.kind)) all.push({ kind: e.kind, page: c.page, where: `click ${c.key}`, text: String(e.text) });
+    for (const h of c.http || []) if (h.status >= 500) all.push({ kind: "http5xx", page: c.page, where: `click ${c.key}`, text: `${h.status} ${h.method} ${h.url}` });
+  }
+  for (const x of crashes) all.push({ kind: "crash", page: "(server)", where: "worker.fetch", text: String(x) });
+  const errors = [], allowed = [];
+  for (const e of all) { const x = expectedError(e, list); if (x) allowed.push({ ...e, reason: x.reason }); else errors.push(e); }
+  return { errors, allowed };
+}
+{ const bad = missingReason(EXPECTED);
+  step("allow-list: every EXPECTED entry has a one-line reason", bad.length === 0, bad.map((e) => e.control || e.kind || "?").join(", ")); }
 function buildFindings() {
   for (const c of clicks) c.outcome = c.skipped ? "skipped" : c.error ? "failed" : "succeeded";
   const add = (severity, what, rec, detail) => findings.push({ severity, what, page: rec.page, control: rec.key, pass: rec.pass, click: rec.n, detail: redact(detail).slice(0, 400),
@@ -759,6 +784,31 @@ pko.addEventListener("click", (ev) => { if (ev.target.closest("[data-pkv]")) win
   step("self-test: a picker choice hidden by the filling is clicked after the box is emptied again",
     c.ok === true && sc.c === 1 && sc.c_box === 0 && (c.filled || []).length === 1 && (c.emptied || []).length === 1 && !!c.populated_failure,
     `ok=${c.ok} clicks=${sc.c} filled=${(c.filled || []).length} emptied=${(c.emptied || []).length} first try: ${c.populated_failure || "-"}${c.why ? " why=" + c.why : ""}`);
+  // (d) error gate: a made-up page on the test origin (answered by the browser, never by the Worker) throws, logs a
+  // warning and fetches a URL that answers 500. Both must be caught by the real listeners and must trip the gate; the
+  // warning must not. The same for a click record; an allow-list entry with a reason excuses, one without is flagged.
+  const n0 = problems.length, ST = "/__click_all_self_test";
+  const stRoute = (u) => u.pathname.startsWith(ST);
+  await page.route(stRoute, (r) => new URL(r.request().url()).pathname === ST + "/500"
+    ? r.fulfill({ status: 500, contentType: "text/plain", body: "self-test 500" })
+    : r.fulfill({ status: 200, contentType: "text/html", body: `<!doctype html><html><head><title>st</title></head><body>self-test
+<script>console.warn("self-test warning"); fetch("${ST}/500").then(() => { document.title = "fetched"; });
+setTimeout(() => { throw new Error("self-test page error"); }, 0);</script></body></html>` }));
+  await page.goto(base + ST + "/page").catch(() => {});
+  await until(async () => (await page.title()) === "fetched" && problems.slice(n0).some((p) => p.kind === "pageerror"), 5000);
+  await page.unroute(stRoute).catch(() => {});
+  const mine = problems.splice(n0); // the made-up errors never count for the real run
+  const gv = gateErrors({ problems: mine, clicks: [], crashes: [] }, []), kinds = gv.errors.map((e) => e.kind).sort().join(",");
+  step("self-test (error gate): a page error and an HTTP 5xx while visiting fail CLICK_ALL_FAIL_ERRORS, a console warning does not",
+    kinds === "http5xx,pageerror" && gv.errors.some((e) => /^500 GET /.test(e.text)) && gv.errors.some((e) => /self-test page error/.test(e.text)),
+    `gate saw: ${kinds || "nothing"}; collected: ${mine.map((p) => p.kind).join(",") || "nothing"}`);
+  const rec = { page: "(self-test)", key: "#st-x", events: [{ kind: "pageerror", text: "boom" }, { kind: "console", text: "warn" }], http: [{ status: 502, method: "POST", url: "/x" }, { status: 404, method: "GET", url: "/y" }] };
+  const gc = gateErrors({ problems: [], clicks: [rec], crashes: ["Error: worker threw"] }, []);
+  const ga = gateErrors({ problems: [], clicks: [rec], crashes: [] }, [{ kind: "http5xx", text: /^502 POST \/x$/, reason: "self-test" }]);
+  step("self-test (error gate): a click's page error, 5xx and a Worker exception fail it; a reasoned allow-list entry excuses; a reasonless one is flagged",
+    gc.errors.map((e) => e.kind).sort().join(",") === "crash,http5xx,pageerror" && ga.errors.length === 1 && ga.allowed.length === 1
+      && missingReason([{ kind: "http5xx", text: /x/ }, { kind: "csp", text: /x/, reason: "two\nlines" }]).length === 2,
+    `click: ${gc.errors.map((e) => e.kind).join(",")}; with allow-list: ${ga.errors.length} error, ${ga.allowed.length} excused`);
   await page.goto("about:blank").catch(() => {});
 }
 try { await selfTest(); } catch (e) { step("self-test of act() ran", false, String(e.message).split("\n")[0]); }
@@ -853,6 +903,12 @@ if (!NO_VIEWS) { // re-review: EVERY expected page x viewport x theme view must 
 const silentOnes = findings.filter((f) => f.silent);
 if (process.env.CLICK_ALL_FAIL_SILENT) step("no silent refusal (every 4xx text of the server is shown on the page)", silentOnes.length === 0,
   silentOnes.length ? `${silentOnes.length}: ` + silentOnes.slice(0, 6).map((f) => `${f.page} ${f.control}`).join("; ") : "");
+const gate = gateErrors({ problems, clicks, crashes });
+console.log(`\nERROR GATE (page errors, CSP violations, HTTP 5xx, Worker exceptions): ${gate.errors.length}` + (process.env.CLICK_ALL_FAIL_ERRORS ? "" : " (report only: CLICK_ALL_FAIL_ERRORS is not set)"));
+for (const e of gate.errors) console.log(oneLine(`  [${e.kind}] ${e.page} | ${e.where} | ${redact(e.text).slice(0, 300)}`));
+if (gate.allowed.length) { console.log(`excused by the allow-list (${gate.allowed.length}):`); for (const e of gate.allowed) console.log(oneLine(`  [${e.kind}] ${e.page} | ${e.where} | ${redact(e.text).slice(0, 200)} | why: ${e.reason}`)); }
+if (process.env.CLICK_ALL_FAIL_ERRORS) step("no page error, CSP violation, HTTP 5xx or Worker exception (clicks, visits, views)", gate.errors.length === 0,
+  gate.errors.length ? `${gate.errors.length}: ` + gate.errors.slice(0, 6).map((e) => `[${e.kind}] ${e.page} ${e.where}: ${redact(e.text).slice(0, 140)}`).join("; ") : "");
 if (process.env.CLICK_ALL_STRICT) step("no high / medium click finding", !findings.some((f) => f.severity === "high" || f.severity === "medium"), `${clickTotals.high} high, ${clickTotals.medium} medium`);
 if (process.env.CLICK_ALL_STRICT) step("no console / page / CSP / request problems, no server crash", problems.length === 0 && crashes.length === 0, `${problems.length} problems, ${crashes.length} crashes`);
 
