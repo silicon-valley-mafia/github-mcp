@@ -1,0 +1,34 @@
+# Platform P1: the direct local -> GitHub audit path (runner/local.mjs, stdio and local HTTP) proved end to end on a
+# PC of each kind. The test starts real child processes of runner/local.mjs against a fake GitHub Git Data API on
+# loopback: zero real GitHub writes, zero Worker traffic, no secret, no token of this job reaches the children.
+name: "pc: audit contract (Linux / Windows / macOS)"
+
+on:
+  pull_request:
+    paths: ["runner/**", ".github/workflows/pc-audit-contract.yml", "runner/test/local-repo-audit.test.mjs"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pc-audit-contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: Local -> GitHub audit contract
+        run: node --test --test-reporter=spec runner/test/local-repo-audit.test.mjs
