@@ -801,7 +801,8 @@ async function handleMcp(request, env, ctx) {
       if (connOff || !(await loadFullAppCfg(env)).on) visible = visible.filter((t) => t.name !== "full_app");
     }
     // 3f-2: the listing is decided (filtered); observed for tools/list and github_tools alike
-    if (conn) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
+    // (3f-3: guarded first, so with the mirror off not even the pure connectionOff predicate runs for the tap)
+    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
@@ -841,9 +842,10 @@ async function handleMcp(request, env, ctx) {
     if (!verdict.ok) tapDecision(ctx, env, conn, "call", String(name || ""), false, verdict.code, callAt); // 3f-2: a refusal is observed too
     // github_api / gh_run argument refusals already end with the sentence (profiles.js); live 2026-12-09 it was doubled.
     if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason}${/Nothing was read or changed\.\s*$/.test(String(verdict.reason)) ? "" : " Nothing was read or changed."}`, true);
-    if (!rateOk(conn.id, conn.profile.calls_per_minute)) {
+    const rateAt = Date.now(); // 3f-3: the limiter's own clock (a settings read may lie between checkCall and here)
+    if (!rateOk(conn.id, conn.profile.calls_per_minute, rateAt)) {
       refuse("rate_limited");
-      tapDecision(ctx, env, conn, "call", String(name || ""), false, "rate_limited", callAt); // 3f-2
+      tapDecision(ctx, env, conn, "call", String(name || ""), false, "rate_limited", rateAt); // 3f-2 / 3f-3: stamped at the limiter
       return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
     tapDecision(ctx, env, conn, "call", String(name || ""), true, "ok", callAt); // 3f-2: allowed by checkCall and the rate limit
@@ -1146,8 +1148,8 @@ async function handleFilesRoute(request, env, path, ctx) {
   // Agent review G31 (2026-12-13): a link issued before an emergency stop / switch-off / expiry kept working for its
   // 15 minutes. The connection's CURRENT state decides (OAuth sign-ins included: connectionProfile covers both).
   const fc = await connectionProfile(env, clientKey);
-  const fAt = Date.now(); // 3f-2: the clock read just before the (unchanged) check; only the tap gets it
-  const fOff = !!(fc && connectionOff(fc.profile));
+  const fAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
+  const fOff = !!(fc && connectionOff(fc.profile, fAt));
   tapDecision(ctx, env, fc, "files", null, !fOff, "connection_off", fAt); // 3f-2: observes the decision just made
   if (fOff) return json({ error: "this connection is switched off or expired; the link no longer works" }, 403);
   const runner = await getRunner(env, false, roleFor(env, up ? "write_binary" : "read_file_any_size"));
@@ -1518,10 +1520,10 @@ export default {
         if (wk === null) return json({ error: "unauthorized" }, 401);
         // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
         const wc = await connectionProfile(env, wk);
-        const wAt = Date.now(); // 3f-2: the clock read just before the (unchanged) check; only the tap gets it
+        const wAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
         let wOff = true;
         try {
-          if (wc && connectionOff(wc.profile)) return json({ error: "this connection is switched off or expired" }, 403);
+          if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
           wOff = false;
         } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
         return json({ result: await wake(env) });

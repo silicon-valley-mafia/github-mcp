@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { tapConfig, observe, capture, TAP_COHORT_MAX } from "../src/timed-tap.js";
+import { tapConfig, observe, capture, TAP_COHORT_MAX, TAP_RATE_MAX, TAP_PER_MIN, _resetTapBudget } from "../src/timed-tap.js";
 import { OBSERVE_KINDS, OBSERVE_REASONS, observeShadow } from "../src/timed-mirror.js";
 import * as DO from "../src/timed-shadow-do.js";
 import { timedStatus, _vocab } from "../src/timed-admin.js";
@@ -29,6 +29,11 @@ const OBS = (extra = {}) => ({ id: ID, generation: 1, kind: "call", tool: "list_
 const tick = () => new Promise((r) => setImmediate(r));
 const unhandled = [];
 process.on("unhandledRejection", (e) => unhandled.push(e));
+// 3f-3: the sample rate is capped at TAP_RATE_MAX (0.01) and each isolate sends at most TAP_PER_MIN per minute.
+// These tests ask for "every request sampled": the default random source returns 0 (< any rate) and the
+// per-isolate budget is reset before each test. The cap and the budget have their own test at the end.
+Math.random = () => 0;
+test.beforeEach(() => _resetTapBudget());
 
 test("3f-1 config: off unless TIMED_SHADOW_MIRROR is exactly 'on' AND the binding is present AND TIMED_SHADOW_SAMPLE is a rate in (0, 1]; invalid = off", () => {
   const b = binding();
@@ -51,9 +56,11 @@ test("3f-1 config: off unless TIMED_SHADOW_MIRROR is exactly 'on' AND the bindin
   ];
   for (const [name, env] of off) assert.deepEqual(tapConfig(env), { on: false }, name);
   const on = [
-    [base, 0.25, null], [{ ...base, TIMED_SHADOW_SAMPLE: "1" }, 1, null], [{ ...base, TIMED_SHADOW_SAMPLE: "1.0" }, 1, null], [{ ...base, TIMED_SHADOW_SAMPLE: ".5" }, 0.5, null],
-    [{ ...base, TIMED_SHADOW_SAMPLE: "0.000001" }, 0.000001, null], [{ ...base, TIMED_SHADOW_COHORT: "" }, 0.25, null],
-    [{ ...base, TIMED_SHADOW_COHORT: ID }, 0.25, [ID]], [{ ...base, TIMED_SHADOW_COHORT: `${ID}, ${ID2}` }, 0.25, [ID, ID2]],
+    // 3f-3: any valid rate above TAP_RATE_MAX counts as TAP_RATE_MAX (0.01)
+    [base, 0.01, null], [{ ...base, TIMED_SHADOW_SAMPLE: "1" }, 0.01, null], [{ ...base, TIMED_SHADOW_SAMPLE: "1.0" }, 0.01, null], [{ ...base, TIMED_SHADOW_SAMPLE: ".5" }, 0.01, null],
+    [{ ...base, TIMED_SHADOW_SAMPLE: "0.01" }, 0.01, null], [{ ...base, TIMED_SHADOW_SAMPLE: "0.005" }, 0.005, null],
+    [{ ...base, TIMED_SHADOW_SAMPLE: "0.000001" }, 0.000001, null], [{ ...base, TIMED_SHADOW_COHORT: "" }, 0.01, null],
+    [{ ...base, TIMED_SHADOW_COHORT: ID }, 0.01, [ID]], [{ ...base, TIMED_SHADOW_COHORT: `${ID}, ${ID2}` }, 0.01, [ID, ID2]],
   ];
   for (const [env, rate, cohort] of on) {
     const c = tapConfig(env);
@@ -171,10 +178,11 @@ test("3f-1 unselected requests: OFF, outside the cohort, or not sampled = 0 bind
     assert.equal(b.touched.includes("get"), false);
   }
   // the sampler decides per request: 1 in 4 here -> exactly those are sent, one RPC each
+  // (3f-3: rate "0.008" stays under the 0.01 cap; draws 0.007 = sampled, 0.009 = not)
   {
     const b = binding(); let i = 0;
     const ctxs = Array.from({ length: 40 }, () => ctxOf());
-    for (const ctx of ctxs) observe(ctx, envOf(b, { TIMED_SHADOW_SAMPLE: "0.25" }), OBS(), () => (i++ % 4 === 0 ? 0.2 : 0.3));
+    for (const ctx of ctxs) observe(ctx, envOf(b, { TIMED_SHADOW_SAMPLE: "0.008" }), OBS(), () => (i++ % 4 === 0 ? 0.007 : 0.009));
     await tick();
     assert.deepEqual([b.calls.command.length, ctxs.filter((c) => c.jobs.length === 1).length, ctxs.filter((c) => c.jobs.length > 1).length], [10, 10, 0]);
   }
@@ -296,4 +304,31 @@ test("3f-1 status route: sampled / compared / matched / mismatched / uncomparabl
   // read-only: exactly one status command, as before
   const one = mk(good); await body(one);
   assert.deepEqual(one.log, [{ type: "status" }]);
+});
+
+test("3f-3 Free-tier guard: the rate is capped at 0.01 and an isolate sends at most TAP_PER_MIN observations per rolling minute, decided BEFORE any RPC", async () => {
+  assert.equal(TAP_RATE_MAX, 0.01);
+  assert.equal(TAP_PER_MIN, 60);
+  const b = binding(), env = envOf(b, { TIMED_SHADOW_SAMPLE: "1" });
+  // rate cap: with "1" asked, a random draw of 0.0101 is NOT sampled, 0.0099 is
+  const c1 = ctxOf(); observe(c1, env, OBS(), () => 0.0101);
+  const c2 = ctxOf(); observe(c2, env, OBS(), () => 0.0099);
+  await tick(); await tick();
+  assert.deepEqual([c1.jobs.length, c2.jobs.length, b.calls.command.length], [0, 1, 1]);
+  // per-isolate budget: 60 more in the same minute would make 61 -> only 59 more are sent
+  _resetTapBudget();
+  let t = 1_000_000;
+  const clock = () => t;
+  const ctxs = Array.from({ length: TAP_PER_MIN + 5 }, () => ctxOf());
+  for (const c of ctxs) observe(c, env, OBS(), () => 0, clock);
+  await tick(); await tick();
+  assert.equal(ctxs.filter((c) => c.jobs.length).length, TAP_PER_MIN, "over the budget = not handed over");
+  assert.equal(b.calls.command.length, 1 + TAP_PER_MIN, "no RPC beyond the budget");
+  // a request over the budget may still be its own request later: the ctx was not marked as used
+  t += 60_000;
+  const late = ctxOf(); observe(late, env, OBS(), () => 0, clock);
+  await tick(); await tick();
+  assert.equal(late.jobs.length, 1, "the rolling minute frees the budget");
+  // the budget uses no storage and no extra binding property beyond the RPC path
+  assert.deepEqual(b.calls.command.every((c) => c.type === "observe"), true);
 });

@@ -19,6 +19,10 @@ import { _resetOAuth } from "../src/oauth.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId, _resetRate, _resetProfilesMemo } from "../src/profiles.js";
 import { GITHUB_TOOLS_TOOL } from "../src/listing.js";
+import { _resetTapBudget } from "../src/timed-tap.js";
+// 3f-3: the rate is capped at 0.01: these gates ask for "every request sampled", so the random source returns 0;
+// the per-isolate budget (60 / minute) is reset with the other memories before each scenario.
+Math.random = () => 0;
 
 const KEY_RO = "client-key-aaaaaaaaaaaaaaaa"; // a read-only connection that is on
 const KEY_OFF = "client-key-cccccccccccccccc"; // a connection that is switched off
@@ -81,7 +85,7 @@ const MODES = {
   on: (s) => ({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on", TIMED_SHADOW_SAMPLE: "1" }),
 };
 function setup(mode, shadowOpts = {}) {
-  _resetMemory(); _resetSettings(); _resetOAuth(); _resetRate(); _resetProfilesMemo();
+  _resetMemory(); _resetSettings(); _resetOAuth(); _resetRate(); _resetProfilesMemo(); _resetTapBudget();
   net = [];
   const STATE = kv();
   STATE.m.set("tools", JSON.stringify({ hash: "h", at: 1, tools: [READ_TOOL, WRITE_TOOL] }));

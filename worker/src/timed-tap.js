@@ -4,7 +4,7 @@
 //   tapConfig(env)            { on: false } unless ALL hold: the lifecycle mirror is on (TIMED_SHADOW_MIRROR exactly
 //                             "on" and the binding present - asked through the mirror module, the only file that names
 //                             the binding), TIMED_SHADOW_SAMPLE is a plain decimal rate in (0, 1] (default: unset = 0 =
-//                             off), and TIMED_SHADOW_COHORT is empty / unset (= every connection) or a comma list of
+//                             off; capped at TAP_RATE_MAX = 0.01), and TIMED_SHADOW_COHORT is empty / unset (= every connection) or a comma list of
 //                             connection ids. Any invalid value = off.
 //   observe(ctx, env, obs)    returns undefined, always. obs = an ALREADY-MADE classic decision:
 //                             { id, generation?, kind: "list" | "call" | "files" | "wake", tool?, allow, reason?, at }
@@ -17,6 +17,20 @@
 import { mirrorOn, observeShadow, OBSERVE_KINDS, OBSERVE_REASONS } from "./timed-mirror.js";
 
 export const TAP_COHORT_MAX = 200; // connection ids in TIMED_SHADOW_COHORT
+// 3f-3 Free-tier guard (gaOA01 review #6), enforced BEFORE any RPC, without storage, lock or extra call:
+//   - the sample rate is capped at TAP_RATE_MAX (a higher valid TIMED_SHADOW_SAMPLE counts as TAP_RATE_MAX);
+//   - each Worker isolate sends at most TAP_PER_MIN observations per rolling minute (in-memory; over it = not sent).
+// Live sampling stays OFF by default (TIMED_SHADOW_SAMPLE unset); a canary needs the owner's opt-in (step 3g).
+export const TAP_RATE_MAX = 0.01;
+export const TAP_PER_MIN = 60;
+const sent = []; // send times (ms) of this isolate, newest last, at most TAP_PER_MIN entries
+export function _resetTapBudget() { sent.length = 0; }
+function budgetOk(now) {
+  while (sent.length && now - sent[0] >= 60000) sent.shift();
+  if (sent.length >= TAP_PER_MIN) return false;
+  sent.push(now);
+  return true;
+}
 const OFF = Object.freeze({ on: false });
 const RATE = /^(?:0?\.\d{1,6}|0|1(?:\.0{1,6})?)$/; // a plain decimal; no sign, exponent, percent or spaces
 const CONN = /^[a-f0-9]{16}$/;
@@ -30,12 +44,13 @@ export function tapConfig(env) {
     if (typeof raw !== "string" || !RATE.test(raw)) return OFF;
     const rate = Number(raw);
     if (!(rate > 0 && rate <= 1)) return OFF;
+    const capped = Math.min(rate, TAP_RATE_MAX);
     const c = env.TIMED_SHADOW_COHORT;
-    if (c === undefined || c === null || c === "") return { on: true, rate, cohort: null };
+    if (c === undefined || c === null || c === "") return { on: true, rate: capped, cohort: null };
     if (typeof c !== "string" || c.length > TAP_COHORT_MAX * 18) return OFF;
     const ids = c.split(",").map((x) => x.trim());
     if (ids.length > TAP_COHORT_MAX || !ids.every((x) => CONN.test(x))) return OFF;
-    return { on: true, rate, cohort: new Set(ids) };
+    return { on: true, rate: capped, cohort: new Set(ids) };
   } catch { return OFF; }
 }
 
@@ -50,7 +65,7 @@ export function capture(obs) {
   } catch { return null; }
 }
 
-export function observe(ctx, env, obs, random = Math.random) {
+export function observe(ctx, env, obs, random = Math.random, now = Date.now) {
   try {
     const cfg = tapConfig(env);
     if (!cfg.on) return;
@@ -59,6 +74,7 @@ export function observe(ctx, env, obs, random = Math.random) {
     if (!ctx || typeof ctx.waitUntil !== "function" || done.has(ctx)) return;
     const o = capture(obs);
     if (!o) return;
+    if (!budgetOk(now())) return; // 3f-3: per-isolate ceiling, checked before dispatch
     done.add(ctx);
     // the RPC is issued from a later microtask, inside a promise whose every outcome is swallowed
     const p = Promise.resolve().then(() => observeShadow(env, o)).then(() => {}, () => {});
