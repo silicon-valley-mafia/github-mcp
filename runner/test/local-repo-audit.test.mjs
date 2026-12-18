@@ -150,7 +150,7 @@ async function fakeGitHub() {
     if ((x = /^\/git\/refs\/heads\/(.+)$/.exec(rest)) && req.method === "PATCH") {
       const key = `${SPEC}:${x[1]}`;
       if (!refs.has(key)) return send(404, { message: "Reference does not exist" });
-      if (g.failRefUpdates) { g.refused += 1; g.refusedShas.push(String(body && body.sha)); return send(503, { message: "Temporary service failure" }); // auth denials now pause; this test exercises transient recovery }
+      if (g.failRefUpdates) { g.refused += 1; g.refusedShas.push(String(body && body.sha)); return send(503, { message: "Temporary service failure" }); } // auth denials now pause; this test exercises transient recovery
       const c = commits.get(body.sha);
       if (!c) return send(422, { message: "Object does not exist" });
       if (!body.force && c.parents[0] !== refs.get(key)) return send(422, { message: "Update is not a fast forward" });
