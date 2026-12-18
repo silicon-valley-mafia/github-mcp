@@ -21,7 +21,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { liveLogConfig, localTailConfig, makeLineRing, makeLiveLog, captureConsole, LOCAL_TAIL_NAME } from "../live-log.mjs";
+import { liveLogConfig, localTailConfig, makeLineRing, makeLiveLog, captureConsole, makeTailSanitizer, gitBlobSha, LOCAL_TAIL_NAME } from "../live-log.mjs";
 import { LOCAL_ID } from "../runtime-id.mjs";
 
 const LOCAL = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "local.mjs");
@@ -38,13 +38,27 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 const OUT = process.env.P3_FAKE_STATE, MODE = process.env.P3_FAKE_MODE || "", SPEC = "log-owner/log-repo";
 const MAIN = process.env.MCP_GH_PAT || "";
+const PRIVATE = process.env.P3_FAKE_PRIVATE || "true", SEED = process.env.P3_FAKE_SEED || "";
 const sha1 = (b) => createHash("sha1").update(b).digest("hex");
 const blobs = new Map(), trees = new Map(), commits = new Map(), refs = new Map(), log = [];
 let refused = 0, n = 0;
 const emptyTree = sha1(Buffer.from("tree:"));
 trees.set(emptyTree, new Map());
-const root = sha1(Buffer.from("commit:root"));
+let root = sha1(Buffer.from("commit:root"));
 commits.set(root, { tree: emptyTree, parents: [], message: "root" });
+if (SEED) { // the repository already holds the files another process wrote
+  const t = new Map();
+  for (const [p, b64] of Object.entries(JSON.parse(fs.readFileSync(SEED, "utf8")).files)) {
+    const b = Buffer.from(b64, "base64");
+    const sha = sha1(Buffer.concat([Buffer.from("blob " + b.length + "\0"), b]));
+    blobs.set(sha, b); t.set(p, sha);
+  }
+  const ts = sha1(Buffer.from("tree:seed:" + [...t.keys()].join(",")));
+  trees.set(ts, t);
+  const cs = sha1(Buffer.from("commit:seed"));
+  commits.set(cs, { tree: ts, parents: [root], message: "seed" });
+  root = cs;
+}
 refs.set("main", root);
 function save() {
   const head = refs.get("main");
@@ -67,7 +81,7 @@ function answer(method, u, body) {
   if (!p.startsWith("/repos/" + SPEC)) return json(404, { message: "Not Found" });
   const rest = p.slice(("/repos/" + SPEC).length);
   let x;
-  if (rest === "" && method === "GET") return json(200, { full_name: SPEC, default_branch: "main", private: true });
+  if (rest === "" && method === "GET") return json(200, { full_name: SPEC, default_branch: "main", ...(PRIVATE === "missing" ? {} : { private: PRIVATE !== "false" }) });
   if ((x = /^\/git\/ref\/heads\/(.+)$/.exec(rest)) && method === "GET") {
     const sha = refs.get(x[1]);
     return sha ? json(200, { ref: "refs/heads/" + x[1], object: { sha, type: "commit" } }) : json(404, { message: "Not Found" });
@@ -171,7 +185,7 @@ function runLocal(t, extraEnv = {}, { lines = [{ jsonrpc: "2.0", id: 1, method: 
         const r1 = replies.find((m) => m.id === 1);
         const s = JSON.parse(fs.readFileSync(state, "utf8"));
         const text = (b64) => Buffer.from(b64, "base64").toString("utf8");
-        resolve({ code, signal, out, err, ms: Date.now() - t0, info: r1 && r1.result ? JSON.parse(r1.result.content[0].text) : null, state: s,
+        resolve({ code, signal, out, err, statePath: state, ms: Date.now() - t0, info: r1 && r1.result ? JSON.parse(r1.result.content[0].text) : null, state: s,
           files: Object.fromEntries(Object.entries(s.files).map(([p, b]) => [p, text(b)])),
           stored: [...s.blobs.map(text), ...s.messages, ...s.paths].join("\n"),
           logRepo: s.log.filter((r) => r.path.startsWith(`/repos/${SPEC}`)) });
@@ -484,4 +498,193 @@ test("captureConsole: lines are printed first, then kept; restore gives the cons
   captureConsole(t3, () => { throw new Error("x"); });
   t3.error("still printed");
   assert.deepEqual(printed.at(-1), ["still printed"]);
+});
+
+// ---- review finding 1: clean before cutting, private destination only ----
+test("sanitizer: own secrets (also rotated-out ones), secret shapes whatever REDACT_PATTERNS says, addresses, tunnel hosts, home paths", () => {
+  let current = ["first-secret-AAAA1111bbbb"];
+  const clean = makeTailSanitizer({ env: { REDACT_PATTERNS: "off", MCP_GH_PAT: "env-token-CCCC2222dddd" }, secrets: () => current, home: "/home/alice" });
+  assert.equal(clean("a first-secret-AAAA1111bbbb b env-token-CCCC2222dddd c"), "a [redacted: server secret] b [redacted: server secret] c");
+  // rotation: the old value is no longer reported by secrets(), and is still removed; the new one is removed too
+  current = ["second-secret-EEEE3333ffff"];
+  assert.equal(clean("old first-secret-AAAA1111bbbb new second-secret-EEEE3333ffff"), "old [redacted: server secret] new [redacted: server secret]");
+  // git basic-auth form of a secret
+  assert.ok(!clean(Buffer.from("x-access-token:second-secret-EEEE3333ffff").toString("base64")).includes("eC1hY2Nlc3M"));
+  // shapes: REDACT_PATTERNS=off and no tool name - still removed
+  const ghp = "ghp_" + "a1B2".repeat(9);
+  assert.equal(clean(`token ${ghp} end`), "token [redacted: github-token] end");
+  assert.match(clean("key AKIAABCDEFGHIJKLMNOP"), /\[redacted: aws-key-id\]/);
+  // addresses: other sites, tunnel / Worker hosts without a scheme, IPv4; github.com stays
+  assert.equal(clean("at https://my-tunnel.trycloudflare.com/mcp and https://github.com/o/r"), "at <address> and https://github.com/o/r");
+  assert.equal(clean("host quick-brown-fox.trycloudflare.com or my-worker.someone.workers.dev down"), "host <address> or <address> down");
+  assert.equal(clean("connect ECONNREFUSED 192.168.1.20:8443"), "connect ECONNREFUSED <address>");
+  // private machine paths
+  assert.equal(clean("ENOENT /home/alice/projects/x.txt"), "ENOENT <home>/projects/x.txt");
+  assert.equal(clean("ENOENT /Users/bob/x and C:\\Users\\Carol Smith\\AppData and /home/dave/y"), "ENOENT <home>/x and <home> Smith\\AppData and <home>/y");
+  // cleaning twice changes nothing more
+  const once = clean(`x ${ghp} https://a.example/b /home/alice/z`);
+  assert.equal(clean(once), once);
+});
+
+test("sanitizer runs BEFORE the cut: a secret lying across the cut point of a very long line leaves no piece behind", () => {
+  const SECRET = "straddle-SECRET-0123456789abcdef";
+  const clean = makeTailSanitizer({ env: {}, secrets: () => [SECRET], home: "" });
+  const max = 400, cut = Math.floor(max / 4); // makeLineRing cuts a too-long line at max/4 characters
+  for (let before = cut - SECRET.length; before <= cut; before++) { // every position of the secret across the cut
+    const ring = makeLineRing(max);
+    ring.add(clean("x".repeat(before) + SECRET + "y".repeat(1000)));
+    const kept = ring.text();
+    assert.ok(Buffer.byteLength(kept) <= max);
+    for (let n = 6; n <= SECRET.length; n++) assert.ok(!kept.includes(SECRET.slice(0, n)), `a ${n}-character piece of the secret was kept (secret at ${before})`);
+  }
+  // what would happen the other way round (cut first): a piece of the secret survives - the reason for the order
+  const raw = makeLineRing(max);
+  raw.add("x".repeat(cut - 10) + SECRET + "y".repeat(1000));
+  assert.ok(clean(raw.text()).includes(SECRET.slice(0, 10)), "cut-then-clean leaves the first characters of the secret");
+});
+
+// a small GitHub for makeLiveLog: one repository, files by path, a head that moves with every commit
+function tinyRepo({ isPrivate = true } = {}) {
+  const r = { files: new Map(), head: 1, commits: [], asked: [], log: [], isPrivate, moveOnce: false };
+  r.gh = async (method, p) => {
+    r.asked.push(p);
+    if (p === "/repos/o/r") return { data: { default_branch: "main", ...(r.isPrivate === "missing" ? {} : { private: r.isPrivate }) } };
+    if (p === "/repos/o/r/git/ref/heads/main") return { data: { object: { sha: `head${r.head}` } } };
+    const m = /^\/repos\/o\/r\/contents\/(.+)\?ref=(.+)$/.exec(p);
+    if (m) {
+      if (!r.files.has(m[1])) throw Object.assign(new Error("Not Found"), { status: 404 });
+      return { data: { sha: gitBlobSha(r.files.get(m[1])) } };
+    }
+    throw new Error("unexpected " + p);
+  };
+  r.commit = async ({ files, expectedHead }) => {
+    if (r.moveOnce) { r.moveOnce = false; r.head++; }
+    if (expectedHead !== `head${r.head}`) throw new Error(`branch main is at head${r.head}, not the expected ${expectedHead}; nothing written`);
+    for (const f of files) r.files.set(f.path, f.bytes);
+    r.head++; r.commits.push(files.map((f) => f.path));
+  };
+  r.live = (extra = {}) => makeLiveLog({ gh: r.gh, commit: r.commit, log: (m) => r.log.push(m), read: () => `tail ${r.commits.length}`, requirePrivate: true, claim: true,
+    config: localTailConfig({ LOCAL_LOG_TAIL: "on", LOG_KEEP_REPO: "o/r" }, () => ({ id: "424242", kind: "actions" })), now: () => new Date("2026-12-18T07:00:00Z"), ...extra });
+  return r;
+}
+const NAME = "runner-logs/2026-12/live/run-local-gha424242.txt";
+
+test("private destination: public or unknown -> one line, uploads stop for good, no commit; private -> uploaded, and checked again before every upload", async () => {
+  for (const [isPrivate, why] of [[false, "the log repository is not private"], ["missing", "could not confirm that the log repository is private"], [null, "could not confirm that the log repository is private"]]) {
+    const r = tinyRepo({ isPrivate });
+    const live = r.live();
+    assert.deepEqual(await live.upload("timer"), { ok: false, blocked: why });
+    assert.deepEqual(await live.upload("timer"), { skipped: why });
+    assert.deepEqual(await live.drain("stop"), { ok: true, waited: false, flushed: true, timed_out: false });
+    assert.deepEqual(r.commits, [], "nothing was committed");
+    assert.deepEqual(r.asked, ["/repos/o/r"], "only the repository was asked, once: no ref, no content, no blob");
+    assert.deepEqual(r.log, [`local log tail: uploads stopped (${why})`], "one line");
+    assert.equal(live.stats().blocked, why);
+    assert.equal(live.start(), false, "and no timer is started any more");
+  }
+  const r = tinyRepo();
+  const live = r.live();
+  assert.equal((await live.upload("timer")).ok, true);
+  r.isPrivate = false; // the repository is made public later
+  assert.deepEqual(await live.upload("timer"), { ok: false, blocked: "the log repository is not private" });
+  assert.equal(r.commits.length, 1, "no second write");
+  // the hosted runner's call (no requirePrivate, no claim) is as before: one repository question, then the commit
+  const h = tinyRepo({ isPrivate: false });
+  const hosted = makeLiveLog({ gh: h.gh, commit: async (c) => { h.commits.push(c); }, read: () => "x", config: liveLogConfig({ LOG_KEEP_REPO: "o/r", RUNNER_LOG_FILES: "/tmp/a.log", GITHUB_RUN_ID: "77" }) });
+  assert.equal((await hosted.upload("timer")).ok, true);
+  assert.equal((await hosted.upload("timer")).ok, true);
+  assert.deepEqual(h.asked, ["/repos/o/r"]);
+  assert.equal(h.commits.length, 2);
+  assert.ok(!("expectedHead" in h.commits[0]), "no new field in the hosted commit call");
+  assert.match(h.commits[0].files[0].path, /\/live\/run-77\.txt$/);
+});
+
+// ---- review finding 2: the file belongs to one process ----
+test("name ownership: create-only; an existing name -> one fresh name; taken twice -> stop; our own file is updated; a changed file is never overwritten", async () => {
+  { // free name: created, then updated while it is still ours
+    const r = tinyRepo();
+    const live = r.live();
+    assert.deepEqual((await live.upload("timer")).path, NAME);
+    assert.equal((await live.upload("timer")).ok, true);
+    assert.deepEqual(r.commits, [[NAME], [NAME]]);
+    assert.equal(r.files.get(NAME).toString(), "# live runner log (#194), written 2026-12-18T07:00:00.000Z; last 256 KB of each file\n\n===== local-console.log =====\ntail 1\n");
+  }
+  { // the name exists (another process of the same Actions run): a fresh suffix, the other file untouched
+    const r = tinyRepo();
+    r.files.set(NAME, Buffer.from("someone else's tail"));
+    const live = r.live({ random: () => "0123456789ab" });
+    const FRESH = "runner-logs/2026-12/live/run-local-gha424242-0123456789ab.txt";
+    assert.equal((await live.upload("timer")).path, FRESH);
+    assert.equal((await live.upload("timer")).path, FRESH, "and it stays with that name");
+    assert.equal(r.files.get(NAME).toString(), "someone else's tail");
+    assert.deepEqual(r.commits, [[FRESH], [FRESH]]);
+    assert.deepEqual(r.log, []);
+  }
+  { // forced clash: the fresh name exists too -> stop, nothing written
+    const r = tinyRepo();
+    r.files.set(NAME, Buffer.from("A"));
+    r.files.set("runner-logs/2026-12/live/run-local-gha424242-0123456789ab.txt", Buffer.from("B"));
+    const live = r.live({ random: () => "0123456789ab" });
+    const why = "the tail file name is already taken, twice; nothing is overwritten";
+    assert.deepEqual(await live.upload("timer"), { ok: false, blocked: why });
+    assert.deepEqual(await live.upload("stop"), { skipped: why });
+    assert.deepEqual(r.commits, []);
+    assert.deepEqual([...r.files.values()].map(String), ["A", "B"]);
+    assert.deepEqual(r.log, [`local log tail: uploads stopped (${why})`]);
+  }
+  { // our file was changed by someone else -> stop, never overwritten; deleted counts the same
+    for (const change of ["edit", "delete"]) {
+      const r = tinyRepo();
+      const live = r.live();
+      await live.upload("timer");
+      if (change === "edit") r.files.set(NAME, Buffer.from("changed by another writer")); else r.files.delete(NAME);
+      const why = "the tail file is no longer the one this server wrote; it is not overwritten";
+      assert.deepEqual(await live.upload("timer"), { ok: false, blocked: why }, change);
+      assert.equal(r.commits.length, 1, change);
+      if (change === "edit") assert.equal(r.files.get(NAME).toString(), "changed by another writer"); else assert.ok(!r.files.has(NAME));
+      assert.deepEqual(r.log, [`local log tail: uploads stopped (${why})`]);
+    }
+  }
+  { // the branch moves between the check and the commit: checked again, then written (still create-only)
+    const r = tinyRepo();
+    const live = r.live();
+    r.moveOnce = true;
+    assert.equal((await live.upload("timer")).ok, true);
+    assert.deepEqual(r.commits, [[NAME]]);
+    assert.equal(r.asked.filter((p) => p.includes("/git/ref/")).length, 2, "the head was read twice");
+  }
+});
+
+test("children: a public or unknown log repository gets nothing - not one object - and the server says so once and exits cleanly", async (t) => {
+  for (const [mode, why] of [["false", "the log repository is not private"], ["missing", "could not confirm that the log repository is private"]]) {
+    const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_PRIVATE: mode });
+    assert.equal(r.code, 0, r.err.slice(-400));
+    assert.equal(r.info.mode, "local");
+    assert.equal(r.state.blobs.length, 0, mode + ": no blob was uploaded");
+    assert.equal(r.state.log.filter((x) => x.method !== "GET").length, 0, mode + ": no write request");
+    assert.equal(r.state.head, r.state.root);
+    assert.equal(r.err.split("\n").filter((l) => l.includes("local log tail: uploads stopped")).length, 1, mode + ": one line");
+    assert.ok(r.err.includes(`uploads stopped (${why})`), r.err.slice(-300));
+  }
+});
+
+test("children: two servers in ONE Actions run (same GITHUB_RUN_ID) write two different files; the first one's file is not touched", async (t) => {
+  const env = { LOCAL_LOG_TAIL: "on", GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "424242" };
+  const month = new Date().toISOString().slice(0, 7);
+  const first = `runner-logs/${month}/live/run-local-gha424242.txt`;
+  const a = await runLocal(t, env);
+  assert.equal(a.code, 0, a.err.slice(-400));
+  assert.deepEqual(Object.keys(a.files), [first]);
+  // the second server starts against the repository as the first one left it
+  const b = await runLocal(t, { ...env, P3_FAKE_SEED: a.statePath });
+  assert.equal(b.code, 0, b.err.slice(-400));
+  const names = Object.keys(b.files).sort();
+  assert.equal(names.length, 2, names.join(", "));
+  assert.ok(names.includes(first));
+  names.sort((x, y) => x.length - y.length); // the first server's (shorter) name first
+  assert.match(names[1], new RegExp(`^runner-logs/${month}/live/run-local-gha424242-[0-9a-f]{12}\\.txt$`));
+  assert.equal(b.files[first], a.files[first], "the first server's file is byte for byte what it wrote");
+  assert.notEqual(b.files[names[1]], a.files[first]);
+  assert.equal(b.state.history.length, 1, "one commit by the second server");
+  assert.ok(!/uploads stopped/.test(b.err));
 });

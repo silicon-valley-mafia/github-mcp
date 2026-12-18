@@ -107,6 +107,12 @@ branch: every `LIVE_LOG_EVERY_MIN` minutes (default 30) and when the server stop
 `[redacted: server secret]` and web addresses other than github.com by `<address>` before anything is written.
 It uses your main token, and it is a copy of log lines, not of tool arguments or file contents. A server that is
 killed (no clean stop) keeps only what the last timed write saved. `server_info` shows `local_log_tail` while it is on.
+The repository must be **private**: the server asks GitHub before every write and, if the answer is not "private",
+writes nothing, says so once and stops the tail. Each line is cleaned before it is kept (and again when written):
+the server's tokens and keys (also ones replaced since), well-known secret shapes, web addresses, tunnel host names,
+IP addresses and your home folder. The file belongs to one start of the server: it is created, never taken over (if
+the name exists, one new name with a random suffix is used), and if someone else changes or deletes it the server
+stops the tail instead of overwriting.
 At a clean stop the server stops the timed writes, waits for a write that is still running and then writes the lines
 printed since, all within the shutdown time limit. Unset, `off`, `0`, `false` and `no` all mean off and print
 nothing; `on` without a usable `LOG_KEEP_REPO`, or any other value, prints one line saying why the tail is off.

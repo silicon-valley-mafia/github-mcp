@@ -67,24 +67,26 @@ const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 // Platform P3: opt-in console tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console
 // hook, no timer, no request. On: the newest console lines (this process only, in memory) go to
 // LOG_KEEP_REPO : runner-logs/<yyyy-mm>/live/run-<boot id>.txt every LIVE_LOG_EVERY_MIN minutes and when the server
-// stops, with the server's secrets scrubbed (the runner's own redactor) and addresses removed.
+// stops, cleaned line by line (secrets, addresses, home folder). Only into a PRIVATE repository, only into its own file.
 let liveLog = null, stopTail = null;
 {
-  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole } = await import("./live-log.mjs");
+  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer } = await import("./live-log.mjs");
   const tailCfg = localTailConfig(env);
   // Unset and the OFF values (off, 0, false, no) print nothing; only a switch-on that cannot work says why.
   if (tailCfg.warn) log(`local log tail: off (${tailCfg.why})`);
   if (tailCfg.enabled) {
-    const { makeRedactor } = await import("./redact.mjs");
+    // Every line is cleaned (secrets, addresses, home folder) BEFORE it is cut or kept, and again when it is written.
+    const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
+    const sanitize = makeTailSanitizer({ env, secrets });
     const ring = makeLineRing(tailCfg.max_bytes);
-    const restoreConsole = captureConsole(console, (line) => ring.add(line));
+    const restoreConsole = captureConsole(console, (line) => ring.add(sanitize(line)));
     // Clean stop: no more timed uploads, the console is given back, a running upload is waited for, then whatever
     // is newer than it is uploaded - all inside the shutdown time limit.
     stopTail = () => { liveLog.stop(); restoreConsole(); return liveLog.drain("stop", { deadlineMs: shutdownMs(env) }); };
-    const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
-    const redactor = makeRedactor({ extraSecrets: secrets });
-    liveLog = makeLiveLog({ gh, config: tailCfg, log, read: () => ring.text(), version: () => ring.seq(), redact: (t) => redactor.redact(t, "live_log"),
-      commit: ({ owner, repo, branch, message, files }) => commitChanges(gh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
+    // requirePrivate: nothing is uploaded unless the log repository answers private. claim: the file is this
+    // process's own - created, never taken over, never overwritten once someone else changed it.
+    liveLog = makeLiveLog({ gh, config: tailCfg, log, read: () => ring.text(), version: () => ring.seq(), redact: sanitize, requirePrivate: true, claim: true,
+      commit: ({ owner, repo, branch, message, files, expectedHead }) => commitChanges(gh, { owner, repo, branch, message, expectedHead, build: async () => files, skipUnchanged: true }) });
     liveLog.start();
     log(`local log tail: on (${tailCfg.run_id}; every ${tailCfg.every_min || "off"} min and on stop)`);
   }
