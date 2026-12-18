@@ -64,30 +64,39 @@ setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 
-// Platform P3: opt-in console tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console
-// hook, no timer, no request. On: the newest console lines (this process only, in memory) go to
+// Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
+// timer, no request. On: this process's DIAGNOSTIC RECORDS (live-log.mjs DIAG_EVENTS: fixed event names, numbers and
+// words of closed lists - never console text, which is only counted) go to
 // LOG_KEEP_REPO : runner-logs/<yyyy-mm>/live/run-<boot id>.txt every LIVE_LOG_EVERY_MIN minutes and when the server
-// stops, cleaned line by line (secrets, addresses, home folder). Only into a PRIVATE repository, only into its own file.
-let liveLog = null, stopTail = null;
+// stops. Only into a PRIVATE repository, only into its own file.
+let liveLog = null, stopTail = null, diag = () => {};
 {
-  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer } = await import("./live-log.mjs");
+  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer, diagLine } = await import("./live-log.mjs");
   const tailCfg = localTailConfig(env);
   // Unset and the OFF values (off, 0, false, no) print nothing; only a switch-on that cannot work says why.
   if (tailCfg.warn) log(`local log tail: off (${tailCfg.why})`);
   if (tailCfg.enabled) {
-    // Every line is cleaned (secrets, addresses, home folder) BEFORE it is cut or kept, and again when it is written.
+    const ring = makeLineRing(tailCfg.max_bytes);
+    let unrecorded = 0, open = true;
+    // the only way into the tail: a record of the allowlist
+    diag = (event, fields, level) => { if (!open) return; const l = diagLine(event, fields, level); if (l) ring.add(l); };
+    // console lines are free text: they are counted, never kept
+    const restoreConsole = captureConsole(console, () => { unrecorded++; });
+    // belt and braces: what is written is cleaned once more (secrets, addresses, home folder)
     const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
     const sanitize = makeTailSanitizer({ env, secrets });
-    const ring = makeLineRing(tailCfg.max_bytes);
-    const restoreConsole = captureConsole(console, (line) => ring.add(sanitize(line)));
-    // Clean stop: no more timed uploads, the console is given back, a running upload is waited for, then whatever
-    // is newer than it is uploaded - all inside the shutdown time limit.
-    stopTail = () => { liveLog.stop(); restoreConsole(); return liveLog.drain("stop", { deadlineMs: shutdownMs(env) }); };
+    // Clean stop: no more timed uploads, capture is detached, a running upload is waited for, then whatever is
+    // newer than it is uploaded - all inside the shutdown time limit.
+    stopTail = () => { liveLog.stop(); open = false; restoreConsole(); return liveLog.drain("stop", { deadlineMs: shutdownMs(env) }); };
     // requirePrivate: nothing is uploaded unless the log repository answers private. claim: the file is this
     // process's own - created, never taken over, never overwritten once someone else changed it.
-    liveLog = makeLiveLog({ gh, config: tailCfg, log, read: () => ring.text(), version: () => ring.seq(), redact: sanitize, requirePrivate: true, claim: true,
+    liveLog = makeLiveLog({ gh, config: tailCfg, log, redact: sanitize, requirePrivate: true, claim: true,
+      read: () => ring.text() + (unrecorded ? `${ring.seq() ? "\n" : ""}${diagLine("unrecorded", { count: unrecorded })}` : ""),
+      version: () => ring.seq() + unrecorded,
+      onEvent: (e) => diag("tail_upload", e, "warn"),
       commit: ({ owner, repo, branch, message, files, expectedHead }) => commitChanges(gh, { owner, repo, branch, message, expectedHead, build: async () => files, skipUnchanged: true }) });
     liveLog.start();
+    diag("tail_on", { every_min: tailCfg.every_min, max_kb: Math.round(tailCfg.max_bytes / 1024) });
     log(`local log tail: on (${tailCfg.run_id}; every ${tailCfg.every_min || "off"} min and on stop)`);
   }
 }
@@ -98,6 +107,7 @@ if (!String(env.ALLOWED_OWNERS || "").trim()) {
     const me = await Promise.race([gh("GET", "/user"), new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 10000))]);
     if (me && me.data && me.data.login) env.ALLOWED_OWNERS = me.data.login;
   } catch (e) {
+    diag("account_unreadable", {}, "warn");
     log(`could not read the token's account (${String(e.message || e).slice(0, 120)}); set ALLOWED_OWNERS, or the custom tools refuse every repository`);
   }
 }
@@ -153,6 +163,9 @@ const UPLOADS = uploadDir();
 setInterval(() => { try { sweepUploads(UPLOADS); } catch {} }, 300000).unref();
 if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
 
+// Calls that were admitted and are still running (stdio lines, HTTP requests).
+const pending = new Set();
+const track = (p) => { pending.add(p); p.finally(() => pending.delete(p)); return p; };
 let finishing = null;
 function finish() {
   if (finishing) return finishing;
@@ -167,12 +180,26 @@ function finish() {
     .finally(() => process.exit(0));
   return finishing;
 }
+// Tail on (re-review #459 blocker 3): an orderly signal first lets the admitted calls end, inside the shutdown time
+// limit, and only then detaches capture and writes the last tail - so their records are in it. Tail off: as before.
+async function finishAfterPending(signal) {
+  diag("stopping", { signal, pending: pending.size });
+  if (pending.size) {
+    let t;
+    await Promise.race([Promise.allSettled([...pending]), new Promise((r) => { t = setTimeout(r, shutdownMs(env)); })]);
+    clearTimeout(t);
+  }
+  return finish();
+}
 process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
 
 if (httpCfg.enabled) {
   front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: audit.enabled, version: SERVER_VERSION, log });
-  const srv = http.createServer((req, res) => { front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); });
+  const srv = http.createServer((req, res) => {
+    const t0 = Date.now();
+    track(front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }).then(() => diag("http_request", { status: res.statusCode, ms: Date.now() - t0 })));
+  });
   srv.requestTimeout = 0; // long tool calls (big pushes) must not be cut by Node's 5-minute default
   srv.on("error", (e) => { // port in use / no permission: a clear reason, never a stack trace
     log(`HTTP mode could not listen on ${httpCfg.host}:${httpCfg.port}: ${e.code || ""} ${String(e.message || e).slice(0, 200)}`);
@@ -182,22 +209,38 @@ if (httpCfg.enabled) {
     const a = srv.address();
     log(`${SERVER_VERSION} ready on http://${httpCfg.host}:${a.port}/mcp (HTTP mode, ${httpCfg.keys.length} key(s)). Token from ${from}; ` +
       `owners: ${env.ALLOWED_OWNERS || "(none)"}; audit: ${audit.enabled ? sink.mode : "off"}. Put HTTPS in front before exposing it.`);
+    diag("ready", { transport: "http", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
   });
-  const stop = () => { srv.close(); finish(); };
+  // no new connections; with the tail on, the requests already running may end first (bounded)
+  const stop = (signal) => () => { srv.close(); if (liveLog) finishAfterPending(signal); else finish(); };
   process.removeListener("SIGTERM", finish);
   process.removeListener("SIGINT", finish);
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop("sigterm"));
+  process.on("SIGINT", stop("sigint"));
 } else {
-const pending = new Set();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+// the record of one handled message: its method (a word of a closed list), how long, how it ended - nothing else
+const methodOf = (line) => { try { const m = JSON.parse(line); return typeof m.method === "string" ? (m.method.startsWith("notifications/") ? "notification" : m.method) : "other"; } catch { return "other"; } };
 rl.on("line", (line) => {
-  const p = handleLine(line).catch((e) => log(`message failed: ${String(e.message || e).slice(0, 200)}`));
-  pending.add(p);
-  p.finally(() => pending.delete(p));
+  const t0 = Date.now();
+  track(handleLine(line).then(
+    () => { if (liveLog) diag("message", { method: methodOf(line), outcome: "ok", ms: Date.now() - t0 }); },
+    (e) => { diag("message", { method: liveLog ? methodOf(line) : "other", outcome: "error", ms: Date.now() - t0 }, "error"); log(`message failed: ${String(e.message || e).slice(0, 200)}`); }));
 });
-rl.on("close", async () => { await Promise.allSettled([...pending]); finish(); });
+let stopSignal = "eof";
+rl.on("close", async () => {
+  if (liveLog && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
+  if (liveLog) diag("stopping", { signal: "eof", pending: pending.size });
+  await Promise.allSettled([...pending]);
+  finish();
+});
+if (liveLog) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
+  process.removeListener("SIGTERM", finish);
+  process.removeListener("SIGINT", finish);
+  for (const [sig, name] of [["SIGTERM", "sigterm"], ["SIGINT", "sigint"]]) process.on(sig, () => { if (stopSignal === "eof") stopSignal = name; rl.close(); });
+}
 
+diag("ready", { transport: "stdio", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
 log(`${SERVER_VERSION} ready on stdio. Token from ${from}; owners: ${env.ALLOWED_OWNERS || "(none)"}; official tools: ` +
   `${useGms ? "GMS_URL" : remote ? "GitHub hosted MCP" : "off"}; audit: ${audit.enabled ? sink.mode : "off"}; scratch: ${scratchRoot()}`);
 }

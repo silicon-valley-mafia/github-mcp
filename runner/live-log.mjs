@@ -107,6 +107,48 @@ export function makeTailSanitizer({ env = process.env, secrets = () => [], home 
     return s.replace(HOME_PATH, "<home>");
   };
 }
+// Re-review #459 blocker 1: the local tail is an ALLOWLIST. It never holds console text. It holds diagnostic records
+// only: "<UTC time> <level> <event> key=value ...", where the event is one of DIAG_EVENTS and every value is a number,
+// or a word of that field's closed list (anything else becomes "other"), or matches that field's fixed pattern.
+// Unknown events and unknown fields are dropped. So no path, address, name, message or secret can be written:
+// there is no free text in a record at all.
+export const DIAG_LEVELS = ["info", "warn", "error"];
+export const DIAG_CODE = /^(?:http_[1-5][0-9]{2}|not_private|private_unknown|name_taken|not_ours|ref_conflict|error)$/;
+export const DIAG_EVENTS = {
+  ready: { transport: ["stdio", "http"], audit: ["off", "file", "repo"], official: ["off", "hosted", "gms"], owners: "number" },
+  tail_on: { every_min: "number", max_kb: "number" },
+  account_unreadable: {},
+  message: { method: ["initialize", "ping", "tools/list", "tools/call", "resources/list", "prompts/list", "notification"], outcome: ["ok", "error"], ms: "number" },
+  http_request: { status: "number", ms: "number" },
+  tail_upload: { status: ["failed", "blocked"], reason: ["timer", "stop"], code: DIAG_CODE },
+  stopping: { signal: ["eof", "sigterm", "sigint", "epipe"], pending: "number" },
+  unrecorded: { count: "number" },
+};
+// One record line, or null when the event is not on the list.
+export function diagLine(event, fields = {}, level = "info", now = new Date()) {
+  const spec = Object.prototype.hasOwnProperty.call(DIAG_EVENTS, event) ? DIAG_EVENTS[event] : null;
+  if (!spec) return null;
+  const parts = [now.toISOString(), DIAG_LEVELS.includes(level) ? level : "info", event];
+  for (const [k, rule] of Object.entries(spec)) {
+    if (!fields || !Object.prototype.hasOwnProperty.call(fields, k)) continue;
+    const v = fields[k];
+    let out;
+    if (rule === "number") { if (typeof v !== "number" || !Number.isFinite(v)) continue; out = String(Math.max(-1e12, Math.min(1e12, Math.round(v)))); }
+    else if (Array.isArray(rule)) out = typeof v === "string" && rule.includes(v) ? v : "other";
+    else out = typeof v === "string" && v.length <= 32 && rule.test(v) ? v : "other";
+    parts.push(`${k}=${out}`);
+  }
+  return parts.join(" ");
+}
+// What a stored record line looks like (tests and readers): nothing else may be in the tail's body.
+export const DIAG_LINE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z (?:info|warn|error) [a-z_]{1,24}(?: [a-z_]{1,16}=[a-z0-9_\/-]{1,32})*$/;
+// A failure as a code of DIAG_CODE - never the error's text.
+export function errorCode(e) {
+  if (/not the expected|moved while writing/.test(String((e && e.message) || ""))) return "ref_conflict";
+  const st = e && Number(e.status);
+  return Number.isInteger(st) && st >= 100 && st <= 599 ? `http_${st}` : "error";
+}
+
 export const gitBlobSha = (bytes) => crypto.createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes])).digest("hex");
 
 // Copies every target.error(...) line to add(), after printing it. Returns restore(): the original function is put
@@ -202,12 +244,15 @@ export function scrubAddresses(s) {
 //                   wrote, else uploads stop for good and the file is never overwritten. The check and the commit are
 //                   tied to one branch head (expectedHead), so nobody can slip in between.
 export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogConfig(), log = () => {}, now = () => new Date(), read, version = null, timers = globalThis,
-  requirePrivate = false, claim = false, random = () => crypto.randomBytes(6).toString("hex") } = {}) {
+  requirePrivate = false, claim = false, random = () => crypto.randomBytes(6).toString("hex"), onEvent = null } = {}) {
+  const safe = requirePrivate || claim; // the local tail: failures are kept and printed as codes, never as error text
+  const tell = (status, reason, code) => { try { if (onEvent) onEvent({ status, reason, code }); } catch {} };
   let timer = null, branch = null, busy = null, stopping = false, sent = null, blocked = null, ours = null;
   const st = { uploads: 0, failures: 0, last: null, last_error: null, path: null };
   const target = (suffix = "") => `${config.folder}/${now().toISOString().slice(0, 7)}/live/run-${config.run_id}${suffix}.txt`;
-  function block(why) {
+  function block(why, code, reason) {
     blocked = why;
+    tell("blocked", reason, code);
     if (timer) timers.clearInterval(timer);
     timer = null;
     try { log(`local log tail: uploads stopped (${why})`); } catch {}
@@ -222,7 +267,7 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
         const d = config.dest;
         if (requirePrivate) {
           const info = (await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {};
-          if (info.private !== true) return block(info.private === false ? "the log repository is not private" : "could not confirm that the log repository is private");
+          if (info.private !== true) return info.private === false ? block("the log repository is not private", "not_private", reason) : block("could not confirm that the log repository is private", "private_unknown", reason);
           branch = info.default_branch || "main";
         } else if (!branch) branch = ((await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {}).default_branch || "main";
         let head = null, p = null;
@@ -233,13 +278,13 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
             try { return String((await gh("GET", `${repo}/contents/${q}?ref=${head}`)).data.sha || "unknown"); } catch (e) { if (e && e.status === 404) return null; throw e; }
           };
           if (ours) { // an update: the file must still be exactly what we wrote
-            if ((await shaAt(st.path)) !== ours) return block("the tail file is no longer the one this server wrote; it is not overwritten");
+            if ((await shaAt(st.path)) !== ours) return block("the tail file is no longer the one this server wrote; it is not overwritten", "not_ours", reason);
             p = st.path;
           } else { // the first write: create-only
             p = st.path || target();
             if ((await shaAt(p)) !== null) {
               p = target(`-${random()}`);
-              if ((await shaAt(p)) !== null) return block("the tail file name is already taken, twice; nothing is overwritten");
+              if ((await shaAt(p)) !== null) return block("the tail file name is already taken, twice; nothing is overwritten", "name_taken", reason);
             }
           }
           const snapC = version ? version() : null;
@@ -248,7 +293,7 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
             await commit({ owner: d.owner, repo: d.repo, branch, message: `runner live log: run ${config.run_id} (${reason})`, files: [{ path: p, bytes: bytesC }], expectedHead: head });
           } catch (e) {
             // the branch moved between the check and the commit (another writer of the log repository): check again
-            if (i < 2 && /not the expected/.test(String((e && e.message) || e))) continue;
+            if (i < 4 && errorCode(e) === "ref_conflict") continue; // also a LATE conflict: the ref update itself lost (422 / 409)
             throw e;
           }
           st.path = p; ours = gitBlobSha(bytesC);
@@ -265,8 +310,9 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
         if (version) sent = snap;
         return { ok: true, path: p, bytes: Buffer.byteLength(text) };
       } catch (e) {
-        st.failures++; st.last_error = String((e && e.message) || e).slice(0, 160);
+        st.failures++; st.last_error = safe ? errorCode(e) : String((e && e.message) || e).slice(0, 160);
         try { log(`live log upload failed: ${st.last_error}`); } catch {}
+        if (safe) tell("failed", reason, st.last_error);
         return { ok: false, error: st.last_error };
       } finally { busy = null; }
     })();

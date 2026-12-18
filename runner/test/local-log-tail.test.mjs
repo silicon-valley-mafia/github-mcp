@@ -21,7 +21,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { liveLogConfig, localTailConfig, makeLineRing, makeLiveLog, captureConsole, makeTailSanitizer, gitBlobSha, LOCAL_TAIL_NAME } from "../live-log.mjs";
+import { liveLogConfig, localTailConfig, makeLineRing, makeLiveLog, captureConsole, makeTailSanitizer, gitBlobSha, diagLine, errorCode, DIAG_EVENTS, DIAG_LINE, LOCAL_TAIL_NAME } from "../live-log.mjs";
 import { LOCAL_ID } from "../runtime-id.mjs";
 
 const LOCAL = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "local.mjs");
@@ -30,6 +30,7 @@ const AUDIT_TOKEN = "audit-token-CANARY-9c3e5a7b1d2f4680";
 const RESERVE = "reserve-CANARY-6f2a8c4e0b1d3597";
 const SECRETS = [MAIN_TOKEN, AUDIT_TOKEN, RESERVE];
 const SPEC = "log-owner/log-repo";
+const bodyOf = (text) => text.split("===== local-console.log =====")[1].split("\n").filter(Boolean);
 const LIVE_PATH = /^runner-logs\/(\d{4}-\d{2})\/live\/run-(local-[0-9a-z]+)\.txt$/;
 
 // ---- the preload: fetch -> an in-memory GitHub (no backticks / template text inside: it is written to a file) ----
@@ -38,7 +39,9 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 const OUT = process.env.P3_FAKE_STATE, MODE = process.env.P3_FAKE_MODE || "", SPEC = "log-owner/log-repo";
 const MAIN = process.env.MCP_GH_PAT || "";
-const PRIVATE = process.env.P3_FAKE_PRIVATE || "true", SEED = process.env.P3_FAKE_SEED || "";
+const PRIVATE = process.env.P3_FAKE_PRIVATE || "true", SEED = process.env.P3_FAKE_SEED || "", SHARED = process.env.P3_FAKE_SHARED || "";
+let conflicts = 0, atBarrier = false;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha1 = (b) => createHash("sha1").update(b).digest("hex");
 const blobs = new Map(), trees = new Map(), commits = new Map(), refs = new Map(), log = [];
 let refused = 0, n = 0;
@@ -70,14 +73,31 @@ function save() {
     blobs: [...blobs.values()].map((b) => b.toString("base64")), messages: [...commits.values()].map((c) => c.message),
     paths: [...trees.values()].flatMap((t) => [...t.keys()]) }));
 }
+function loadShared() {
+  if (!fs.existsSync(SHARED + "/store.json")) return;
+  const s = JSON.parse(fs.readFileSync(SHARED + "/store.json", "utf8"));
+  blobs.clear(); trees.clear(); commits.clear(); refs.clear();
+  for (const [k, v] of Object.entries(s.blobs)) blobs.set(k, Buffer.from(v, "base64"));
+  for (const [k, v] of Object.entries(s.trees)) trees.set(k, new Map(Object.entries(v)));
+  for (const [k, v] of Object.entries(s.commits)) commits.set(k, v);
+  for (const [k, v] of Object.entries(s.refs)) refs.set(k, v);
+  conflicts = s.conflicts;
+}
+function saveShared() {
+  const o = { root, conflicts, refs: Object.fromEntries(refs), commits: Object.fromEntries(commits),
+    trees: Object.fromEntries([...trees].map(([k, v]) => [k, Object.fromEntries(v)])), blobs: Object.fromEntries([...blobs].map(([k, v]) => [k, v.toString("base64")])) };
+  fs.writeFileSync(SHARED + "/store.tmp-" + process.pid, JSON.stringify(o));
+  fs.renameSync(SHARED + "/store.tmp-" + process.pid, SHARED + "/store.json");
+}
 const json = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 function answer(method, u, body) {
   const p = decodeURIComponent(u.pathname);
   if (u.host !== "api.github.com") return json(404, { message: "Not Found (not GitHub's API: answered by the test)" });
   if (p === "/user") return MODE === "usererror"
-    ? json(422, { message: "bad " + MAIN + " at http://10.1.2.3:8080/hook" })
+    ? json(422, { message: "bad 2001:db8::7 zzUNKNOWNSHAPE7781qq " + MAIN + " at http://10.1.2.3:8080/hook" })
     : json(200, { login: "local-user", id: 1 });
   if (p === "/rate_limit") return json(200, { resources: { core: { limit: 5000, remaining: 4999, reset: 0, used: 1 } }, rate: { limit: 5000, remaining: 4999, reset: 0, used: 1 } });
+  if (p === "/search/repositories") return json(200, { total_count: 1, incomplete_results: false, items: [{ full_name: "local-user/fixture", description: "p3 fixture", html_url: "https://github.com/local-user/fixture" }] });
   if (!p.startsWith("/repos/" + SPEC)) return json(404, { message: "Not Found" });
   const rest = p.slice(("/repos/" + SPEC).length);
   let x;
@@ -132,7 +152,7 @@ function answer(method, u, body) {
     if (MODE === "refuse") { refused += 1; return json(403, { message: "Resource not accessible by personal access token" }); }
     const c = commits.get(body.sha);
     if (!c) return json(422, { message: "Object does not exist" });
-    if (!body.force && c.parents[0] !== refs.get(x[1])) return json(422, { message: "Update is not a fast forward" });
+    if (!body.force && c.parents[0] !== refs.get(x[1])) { conflicts += 1; return json(422, { message: "Update is not a fast forward" }); }
     refs.set(x[1], body.sha);
     return json(200, { ref: "refs/heads/" + x[1], object: { sha: body.sha } });
   }
@@ -147,7 +167,19 @@ globalThis.fetch = async (input, init = {}) => {
   let body = null;
   try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
   const token = (/^(?:Bearer|token)\s+(.+)$/i.exec(String(headers.get("authorization") || "")) || [])[1] || "";
-  const res = answer(method, u, body);
+  if (MODE === "slow" && u.pathname.startsWith("/search/")) { fs.writeFileSync(OUT + ".slow", "1"); await sleep(1500); }
+  let res;
+  if (SHARED) {
+    // two servers, ONE repository: the first ref update of each waits until both have reached theirs, so both were
+    // built on the same head and exactly one of them must lose
+    if (method === "PATCH" && !atBarrier) {
+      atBarrier = true;
+      fs.writeFileSync(SHARED + "/patch-" + process.pid, "1");
+      for (const t0 = Date.now(); fs.readdirSync(SHARED).filter((n) => n.startsWith("patch-")).length < 2 && Date.now() - t0 < 10000;) await sleep(20);
+    }
+    for (;;) { try { fs.mkdirSync(SHARED + "/lock"); break; } catch { await sleep(5); } }
+    try { loadShared(); res = answer(method, u, body); saveShared(); } finally { fs.rmdirSync(SHARED + "/lock"); }
+  } else res = answer(method, u, body);
   log.push({ host: u.host, method, path: decodeURIComponent(u.pathname), token, status: res.status });
   save();
   return res;
@@ -155,7 +187,7 @@ globalThis.fetch = async (input, init = {}) => {
 save();
 `;
 
-function runLocal(t, extraEnv = {}, { lines = [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "server_info", arguments: {} } }] } = {}) {
+function runLocal(t, extraEnv = {}, { lines = [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "server_info", arguments: {} } }], drive = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "p3-tail-"));
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch {} });
   const preload = path.join(dir, "p3-preload.mjs"), state = path.join(dir, "state.json");
@@ -184,13 +216,15 @@ function runLocal(t, extraEnv = {}, { lines = [{ jsonrpc: "2.0", id: 1, method: 
         const replies = out.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
         const r1 = replies.find((m) => m.id === 1);
         const s = JSON.parse(fs.readFileSync(state, "utf8"));
+        r1 && r1.result && r1.result.content; // (the reply of message 1, when it was a tool call)
         const text = (b64) => Buffer.from(b64, "base64").toString("utf8");
-        resolve({ code, signal, out, err, statePath: state, ms: Date.now() - t0, info: r1 && r1.result ? JSON.parse(r1.result.content[0].text) : null, state: s,
+        resolve({ code, signal, out, err, statePath: state, replies, ms: Date.now() - t0, info: (() => { try { return JSON.parse(r1.result.content[0].text); } catch { return null; } })(), state: s,
           files: Object.fromEntries(Object.entries(s.files).map(([p, b]) => [p, text(b)])),
           stored: [...s.blobs.map(text), ...s.messages, ...s.paths].join("\n"),
           logRepo: s.log.filter((r) => r.path.startsWith(`/repos/${SPEC}`)) });
       } catch (e) { reject(e); }
     });
+    if (drive) { drive(child, { state, send: (m) => child.stdin.write(JSON.stringify(m) + "\n") }).catch(reject); return; }
     for (const l of lines) child.stdin.write((typeof l === "string" ? l : JSON.stringify(l)) + "\n");
     child.stdin.end();
   });
@@ -323,8 +357,13 @@ test("ON: at the end of input one commit writes run-<boot id>.txt with the conso
     const text = r.files[paths[0]];
     assert.match(text, /^# live runner log \(#194\), written \d{4}-/);
     assert.match(text, /===== local-console\.log =====/);
-    assert.match(text, /local log tail: on \(local-[0-9a-f]{12}; every 30 min and on stop\)/);
-    assert.match(text, /ready on stdio/, "the console lines of this process are in it");
+    // the body is diagnostic records only (re-review #459 blocker 1): no console line is in it
+    const body = bodyOf(text);
+    for (const l of body) assert.match(l, DIAG_LINE, "not a diagnostic record: " + l);
+    assert.deepEqual(body.map((l) => l.split(" ").slice(1).join(" ").replace(/ ms=\d+$/, " ms=N")), [
+      "info tail_on every_min=30 max_kb=256", "info ready transport=stdio audit=off official=off owners=1",
+      "info message method=tools/call outcome=ok ms=N", "info stopping signal=eof pending=0", "info unrecorded count=2"]);
+    assert.ok(!/local log tail|ready on stdio|custom-github-mcp/.test(text), "no console text");
     assert.ok(r.logRepo.length > 0 && r.logRepo.every((x) => x.token === MAIN_TOKEN), "written with the server's own GitHub token");
     assert.deepEqual([...new Set(r.state.log.map((x) => x.host))], ["api.github.com"], "no request to any other host");
     noSecret(r, "on");
@@ -334,18 +373,64 @@ test("ON: at the end of input one commit writes run-<boot id>.txt with the conso
   assert.notEqual(Object.keys(a.files)[0], Object.keys(b.files)[0], "two starts never write the same file");
 });
 
-test("ON: a token and an address that reached the console are scrubbed before the upload", async (t) => {
-  // ALLOWED_OWNERS unset -> the server reads /user, the fake refuses with a message holding the token and an address,
-  // and the server prints that message: the console now really holds both.
+test("ON, allowlist: console text never reaches the commit - a token, an address, a bare IPv6, a secret of an unknown shape, a scratch path outside the home folder", async (t) => {
+  // ALLOWED_OWNERS unset -> the server reads /user, the fake refuses with a message holding all of these, and the
+  // server prints that message; the start-up line prints the scratch folder. So the console really holds them.
   const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", ALLOWED_OWNERS: null, P3_FAKE_MODE: "usererror" });
   assert.equal(r.code, 0, r.err.slice(-400));
-  assert.ok(r.err.includes(MAIN_TOKEN) && r.err.includes("http://10.1.2.3:8080/hook"), "precondition: the console (stderr) held the token and the address: " + r.err.slice(0, 600));
+  const canaries = [MAIN_TOKEN, "http://10.1.2.3:8080/hook", "2001:db8::7", "zzUNKNOWNSHAPE7781qq", "p3-tail-"];
+  for (const c of canaries) assert.ok(r.err.includes(c), `precondition: the console (stderr) held ${c}: ` + r.err.slice(0, 700));
+  assert.match(r.err, /could not read the token's account/);
   const text = Object.values(r.files)[0];
-  assert.match(text, /could not read the token's account/);
-  assert.match(text, /\[redacted: server secret\]/);
-  assert.match(text, /<address>/);
-  assert.ok(!text.includes("10.1.2.3"));
-  noSecret(r, "scrub");
+  for (const c of [...canaries, "10.1.2.3", "2001:", "UNKNOWNSHAPE", "could not read", "scratch"]) assert.ok(!r.stored.includes(c), `${c} is in a stored byte`);
+  const body = bodyOf(text);
+  for (const l of body) assert.match(l, DIAG_LINE, "not a diagnostic record: " + l);
+  // what IS kept: that it happened (a fixed event name), and how many console lines were not recorded
+  assert.ok(body.some((l) => / warn account_unreadable$/.test(l)));
+  assert.ok(body.some((l) => / info unrecorded count=3$/.test(l)), body.join(" | "));
+  noSecret(r, "allowlist");
+});
+
+test("diagLine: only listed events and fields; numbers, words of the field's closed list or its fixed pattern; everything else is dropped or 'other'", () => {
+  const at = new Date("2026-12-18T08:00:00Z");
+  assert.equal(diagLine("ready", { transport: "stdio", audit: "repo", official: "hosted", owners: 2 }, "info", at), "2026-12-18T08:00:00.000Z info ready transport=stdio audit=repo official=hosted owners=2");
+  // free text can never get in: not as an event, a level, a field name or a value
+  assert.equal(diagLine("/tmp/secret path 2001:db8::7", {}, "info", at), null, "an unknown event is not recorded");
+  assert.equal(diagLine("constructor", {}, "info", at), null);
+  assert.equal(diagLine("ready", { transport: "/srv/scratch/x", audit: "ghp_whatever", official: "2001:db8::7", owners: "12; rm" }, "LOUD /tmp", at), "2026-12-18T08:00:00.000Z info ready transport=other audit=other official=other");
+  assert.equal(diagLine("ready", { "evil key": "x", note: "free text", owners: 1.6 }, "warn", at), "2026-12-18T08:00:00.000Z warn ready owners=2");
+  assert.equal(diagLine("message", { method: "tools/call", outcome: "ok", ms: Infinity }, "info", at), "2026-12-18T08:00:00.000Z info message method=tools/call outcome=ok");
+  assert.equal(diagLine("message", { method: "x/../../etc", outcome: { toString: () => "ok" }, ms: 1e99 }, "info", at), "2026-12-18T08:00:00.000Z info message method=other outcome=other ms=1000000000000");
+  // codes: a fixed pattern
+  for (const c of ["http_403", "http_502", "not_private", "private_unknown", "name_taken", "not_ours", "ref_conflict", "error"]) assert.equal(diagLine("tail_upload", { status: "failed", reason: "stop", code: c }, "warn", at), `2026-12-18T08:00:00.000Z warn tail_upload status=failed reason=stop code=${c}`);
+  for (const c of ["http_999", "http_403 /home/x", "Resource not accessible", "ghp_x", ""]) assert.match(diagLine("tail_upload", { code: c }, "warn", at), / code=other$/);
+  // every line it can make matches the stored-line shape
+  for (const [ev, spec] of Object.entries(DIAG_EVENTS)) {
+    const fields = Object.fromEntries(Object.entries(spec).map(([k, rule]) => [k, rule === "number" ? -12 : Array.isArray(rule) ? rule[rule.length - 1] : "http_404"]));
+    for (const l of [diagLine(ev, fields, "error", at), diagLine(ev, {}, "info", at), diagLine(ev, Object.fromEntries(Object.keys(spec).map((k) => [k, "\u0000 free text"])), "info", at)]) assert.match(l, DIAG_LINE, l);
+  }
+  // errorCode: the status or a fixed word - never the message
+  assert.equal(errorCode(Object.assign(new Error("Resource not accessible by /home/x token"), { status: 403 })), "http_403");
+  assert.equal(errorCode(new Error("branch main moved while writing (GitHub 422)")), "ref_conflict");
+  assert.equal(errorCode(new Error("branch main is at abc, not the expected def; nothing written")), "ref_conflict");
+  assert.equal(errorCode(new Error("getaddrinfo ENOTFOUND my-tunnel.example")), "error");
+  assert.equal(errorCode(null), "error");
+});
+
+test("local tail failures are kept as codes: last_error, the console line and the event carry no error text", async () => {
+  const events = [], lines = [];
+  const live = makeLiveLog({ gh: async () => ({ data: { default_branch: "main", private: true, } }), requirePrivate: true, read: () => "x", log: (m) => lines.push(m), onEvent: (e) => events.push(e),
+    commit: async () => { throw Object.assign(new Error("Resource not accessible at https://secret.example/x for /srv/data"), { status: 403 }); },
+    config: localTailConfig({ LOCAL_LOG_TAIL: "on", LOG_KEEP_REPO: "o/r" }, () => ({ id: "local-0a1b2c3d4e5f", kind: "local" })) });
+  assert.deepEqual(await live.upload("timer"), { ok: false, error: "http_403" });
+  assert.equal(live.stats().last_error, "http_403");
+  assert.deepEqual(lines, ["live log upload failed: http_403"]);
+  assert.deepEqual(events, [{ status: "failed", reason: "timer", code: "http_403" }]);
+  // the hosted runner keeps its text (unchanged)
+  const hosted = makeLiveLog({ gh: async () => ({ data: { default_branch: "main" } }), read: () => "x", commit: async () => { throw new Error("boom text"); },
+    config: liveLogConfig({ LOG_KEEP_REPO: "o/r", RUNNER_LOG_FILES: "/tmp/a.log", GITHUB_RUN_ID: "77" }) });
+  await hosted.upload("timer");
+  assert.equal(hosted.stats().last_error, "boom text");
 });
 
 test("ON inside an Actions job: the file is run-local-gha<run id>.txt, never the job's run-<run id>.txt", async (t) => {
@@ -687,4 +772,49 @@ test("children: two servers in ONE Actions run (same GITHUB_RUN_ID) write two di
   assert.notEqual(b.files[names[1]], a.files[first]);
   assert.equal(b.state.history.length, 1, "one commit by the second server");
   assert.ok(!/uploads stopped/.test(b.err));
+});
+
+// ---- re-review #459 blocker 3: an orderly signal lets the running calls end before capture is detached ----
+test("SIGTERM with a call still running: the call ends, is answered, and its record is in the final tail", { skip: process.platform === "win32" ? "Windows has no orderly SIGTERM for a child process" : false }, async (t) => {
+  const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_MODE: "slow" }, { drive: async (child, { state, send }) => {
+    send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "p3 slow", kinds: ["repos"], limit: 1 } } });
+    for (const t0 = Date.now(); !fs.existsSync(state + ".slow"); ) { // the call is running: its GitHub request is being held
+      if (Date.now() - t0 > 20000) throw new Error("the search request never started");
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    child.kill("SIGTERM"); // stdin stays open: only the signal stops the server
+  } });
+  assert.equal(r.code, 0, r.err.slice(-400));
+  const reply = r.replies.find((m) => m.id === 1);
+  assert.ok(reply && reply.result && !reply.result.isError && JSON.stringify(reply.result).includes("local-user/fixture"), "the running call was answered: " + JSON.stringify(reply).slice(0, 300));
+  const body = bodyOf(Object.values(r.files)[0]);
+  for (const l of body) assert.match(l, DIAG_LINE, l);
+  const stopAt = body.findIndex((l) => / info stopping signal=sigterm pending=1$/.test(l));
+  const callAt = body.findIndex((l) => / info message method=tools\/call outcome=ok ms=\d+$/.test(l));
+  assert.ok(stopAt >= 0, "the stop is on record, with one call running: " + body.join(" | "));
+  assert.ok(callAt > stopAt, "the call's record comes AFTER the stop and is in the final tail: " + body.join(" | "));
+  assert.ok(Number(/ms=(\d+)$/.exec(body[callAt])[1]) >= 1000, "it is the held call");
+  assert.equal(r.state.history.length, 1, "one final upload");
+});
+
+// ---- re-review #459 blocker 2: two servers stop at the same moment against ONE repository ----
+test("two servers stopping together on one repository: one ref update loses (422), is rebuilt on the new head, and BOTH files are there with their last lines", async (t) => {
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), "p3-shared-"));
+  t.after(() => { try { fs.rmSync(shared, { recursive: true, force: true, maxRetries: 5 }); } catch {} });
+  const [a, b] = await Promise.all([runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_SHARED: shared }), runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_SHARED: shared })]);
+  for (const r of [a, b]) { assert.equal(r.code, 0, r.err.slice(-400)); assert.ok(!/uploads stopped|upload failed/.test(r.err), r.err.slice(-300)); }
+  const store = JSON.parse(fs.readFileSync(path.join(shared, "store.json"), "utf8"));
+  assert.ok(store.conflicts >= 1, "the two final ref updates really collided (a 422 was answered)");
+  const head = store.commits[store.refs.main];
+  const files = Object.fromEntries(Object.entries(store.trees[head.tree]).map(([p, sha]) => [p, Buffer.from(store.blobs[sha], "base64").toString("utf8")]));
+  const month = new Date().toISOString().slice(0, 7);
+  assert.deepEqual(Object.keys(files).sort(), [a, b].map((r) => `runner-logs/${month}/live/run-${r.info.boot.id}.txt`).sort(), "two files, one per server");
+  for (const text of Object.values(files)) {
+    const body = bodyOf(text);
+    assert.ok(body.some((l) => / info stopping signal=eof pending=0$/.test(l)), "its last lines are in it: " + body.join(" | "));
+    assert.ok(body.some((l) => / info message method=tools\/call outcome=ok ms=\d+$/.test(l)));
+  }
+  let n = 0;
+  for (let c = store.refs.main; c !== store.root; c = store.commits[c].parents[0]) n++;
+  assert.equal(n, 2, "two commits, one on top of the other: nothing was forced, nothing lost");
 });
