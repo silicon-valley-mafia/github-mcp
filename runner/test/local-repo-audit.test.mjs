@@ -243,7 +243,11 @@ function assertCredential(g, what) {
   const reqs = g.auditRequests();
   assert.ok(reqs.length > 0, what + ": the audit repository was used");
   assert.deepEqual([...new Set(reqs.map((r) => r.token))], [AUDIT_TOKEN], what + ": every request about the audit repository carried the separate AUDIT_LOG_TOKEN");
-  assert.equal(g.log.filter((r) => r.token === MAIN_TOKEN && r.path.startsWith("/repos/")).length, 0, what + ": the main token was never used on any repository");
+  // the main token: never on the audit repository, and it never writes (a tool such as search may READ other
+  // repositories with it - that is its job)
+  const main = g.log.filter((r) => r.token === MAIN_TOKEN);
+  assert.deepEqual(main.filter((r) => r.path.startsWith(`/repos/${SPEC}`) || r.path.toLowerCase().includes(REPO)).map((r) => `${r.method} ${r.path}`), [], what + ": the main token was never used on the audit repository");
+  assert.deepEqual(main.filter((r) => r.method !== "GET").map((r) => `${r.method} ${r.path}`), [], what + ": the main token made no write request");
   assert.deepEqual([...new Set(g.log.map((r) => r.host))].filter((h) => h !== "api.github.com"), [], what + ": no request to any other host");
 }
 function assertOneEvent(g, conn, what) {
