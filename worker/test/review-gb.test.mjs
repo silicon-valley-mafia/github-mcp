@@ -62,7 +62,7 @@ test("G7 / G31: connectionOff = switched off or expired", () => {
 });
 
 test("G7 / G31: /wake, file links and tools/list are wired to the checks", () => {
-  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 600);
+  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 1000); // 3f-2: the tap lines made the block longer
   assert.match(w, /connectionProfile\(env, wk\)/);
   assert.match(w, /connectionOff\(wc\.profile\)\) return json\(\{ error: "this connection is switched off or expired" \}, 403\)/);
   const f = SRC.slice(SRC.indexOf("async function handleFilesRoute"), SRC.indexOf("async function handleRegister"));
