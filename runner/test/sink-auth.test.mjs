@@ -67,7 +67,6 @@ async function child(t, wire, enabled, denial=0) {
   fs.writeFileSync(preload,pre);
   const env={};for(const k of ['PATH','Path','PATHEXT','SystemRoot','windir','TEMP','TMP','TMPDIR','HOME','USERPROFILE','LANG']) if(process.env[k])env[k]=process.env[k];
   Object.assign(env,{REMOTE_MCP_URL:'off',ALLOWED_OWNERS:'tool-owner',MCP_GH_PAT:tokens.tools,MCP_SCRATCH_DIR:tmp,UPLOAD_DIR:path.join(tmp,'uploads'),MCP_DATA_DIR:path.join(tmp,'data')});
-  if(!enabled)Object.assign(env,{MCP_AUDIT_UPLOAD_APP_ID:'101',MCP_TAIL_UPLOAD_PRIVATE_KEY_FILE:path.join(tmp,'absent.pem')}); // no selector: byte parity, no key access
   if(enabled)Object.assign(env,{MCP_AUDIT_UPLOAD_AUTH:'token',MCP_TAIL_UPLOAD_AUTH:'token',AUDIT_LOG_REPO:'audit-owner/records',AUDIT_LOG_BRANCH:'audit-branch',AUDIT_LOG_TOKEN:tokens.audit,LOCAL_LOG_TAIL:'on',LOG_KEEP_REPO:'tail-owner/logs',LOG_KEEP_BRANCH:'logs/pc',LOG_KEEP_TOKEN:tokens.tail,RESERVE_PAT:tokens.reserve,USAGE_ROLLUP:'off'});
   if(denial)env.AUDIT_FLUSH_AT='10';
   else delete env.AUDIT_LOG_BRANCH; // discovery and the first audit commit must share one privacy lookup
@@ -201,10 +200,10 @@ for(const wire of [false,true]) {
     assert.deepEqual(actual.trace.filter(r=>r.method==='PATCH').map(r=>r.status),[403,401,200]);
   });
 }
-test('explicit main is pinned; missing selected token, incomplete App and invalid selector never issue requests',async()=>{
+test('explicit main is pinned; missing selected token, reserved App and invalid selector never issue requests',async()=>{
   const seen=[],logs=[];const make=env=>makeSinkAuth({sink:'audit',repo:'o/r',enabled:true,env,log:m=>logs.push(m),legacyGh:()=>assert.fail('used pool'),fetchImpl:async(u,i)=>{seen.push(record(u,i,tokens));return new Response('{"private":true}');}});
   for(const env of [{MCP_AUDIT_UPLOAD_AUTH:'app'},{MCP_AUDIT_UPLOAD_AUTH:'token'},{MCP_AUDIT_UPLOAD_AUTH:'bogus'}]){const c=make(env);assert.equal(c.status().state,'paused');await assert.rejects(c.gh('GET','/repos/o/r'));}
-  assert.equal(seen.length,0);assert.ok(logs.some(m=>m.includes('app_config')));
+  assert.equal(seen.length,0);assert.ok(logs.some(m=>m.includes('not yet supported')));
   const c=make({MCP_AUDIT_UPLOAD_AUTH:'main',MCP_GH_PAT:tokens.tools,AUDIT_LOG_TOKEN:tokens.audit});await c.gh('GET','/repos/o/r');assert.deepEqual(seen.map(r=>r.identity),['tools']);
 });
 test('isolated oversized uploads cannot invoke the process-wide tool git pusher',async()=>{
