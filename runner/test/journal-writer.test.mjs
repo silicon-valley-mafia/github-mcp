@@ -30,12 +30,18 @@ test('journal writer: capability and visible RAM fallback without touching disk'
 });
 check('count and timer coalesce appends; no settled promise or visible row before flush',async t=>{
   const f=fixture(t),s=f.store(),w=f.writer({groupSize:4,groupMs:25});
+  const {DatabaseSync}=await import('node:sqlite'), original=DatabaseSync.prototype.exec;
+  let actualCommits=0;
+  const spy=t.mock.method(DatabaseSync.prototype,'exec',function(sql){
+    const result=original.call(this,sql); if(sql==='COMMIT') actualCommits++; return result;
+  });
   let acks=0; const add=i=>w.append('audit','n',{i}).then(seq=>{acks++;return seq;});
   const p=[add(1),add(2)]; await Promise.resolve();
   assert.equal(acks,0); assert.equal(s.stats().records,0); assert.equal(w.stats().queuedRecords,2);
   for(let i=3;i<=10;i++) p.push(add(i));
   assert.equal(w.stats().commits,2); assert.equal(s.stats().records,8);
   assert.deepEqual(await Promise.all(p),Array.from({length:10},(_,i)=>i+1)); assert.equal(w.stats().commits,3);
+  assert.equal(actualCommits,3); spy.mock.restore();
   const immediate=f.writer({groupMs:0}); await Promise.all([1,2,3].map(x=>immediate.append('tail','n',x)));
   assert.equal(immediate.stats().commits,3);
 });
@@ -72,18 +78,21 @@ check('lock and failed COMMIT reject every waiter and roll back all charges',asy
   assert.equal(count,1); assert.equal(s.stats().records,0); assert.equal(w.stats().sinks.audit.usedBytes,0);
   assert.deepEqual(await Promise.all([w.append('audit','k',5),w.append('audit','k',6)]),[1,2]);
 });
-check('SIGKILL before COMMIT or after acknowledgement yields no partial group',t=>{
-  for(const when of ['before','after']) {
+check('SIGKILL before COMMIT, between COMMIT and acknowledgement, or after acknowledgement yields no partial group',t=>{
+  for(const when of ['before','committed','after']) {
     const f=fixture(t);
     const src=`import fs from 'node:fs'; import {DatabaseSync} from 'node:sqlite'; import {openJournalWriter} from ${JSON.stringify(url)};
       const [dir,phase]=process.argv.slice(1),w=openJournalWriter({dir,groupSize:8,groupMs:60000});
       const die=m=>{fs.writeSync(1,m);process.kill(process.pid,'SIGKILL');throw Error('kill returned');};
-      if(phase==='before'){const exec=DatabaseSync.prototype.exec;DatabaseSync.prototype.exec=function(sql){if(sql==='COMMIT')die('before');return exec.call(this,sql);};}
+      if(phase!=='after'){const exec=DatabaseSync.prototype.exec;DatabaseSync.prototype.exec=function(sql){
+        if(sql==='COMMIT'&&phase==='before')die('before');
+        const result=exec.call(this,sql);if(sql==='COMMIT')die('committed');return result;};}
       const ids=await Promise.all(Array.from({length:8},(_,i)=>w.append('audit','n',i))); die(JSON.stringify(ids));`;
     const p=spawnSync(process.execPath,['--input-type=module','-e',src,f.dir,when],{encoding:'utf8',timeout:15000});
     assert.ifError(p.error); assert.ok(p.signal==='SIGKILL'||process.platform==='win32'&&p.status===1,p.stderr);
     const s=f.store(); if(when==='before'){assert.equal(p.stdout,'before');assert.equal(s.stats().records,0);}
-    else {assert.deepEqual(JSON.parse(p.stdout),[1,2,3,4,5,6,7,8]);assert.deepEqual(rows(s.seal('audit',8)).map(r=>r.body),[0,1,2,3,4,5,6,7]);}
+    else {if(when==='committed') assert.equal(p.stdout,'committed'); else assert.deepEqual(JSON.parse(p.stdout),[1,2,3,4,5,6,7,8]);
+      assert.deepEqual(rows(s.seal('audit',8)).map(r=>r.body),[0,1,2,3,4,5,6,7]);}
   }
 });
 check('two real producers share a limit; whole groups get contiguous seqs and no duplicates',async t=>{
@@ -95,11 +104,14 @@ check('two real producers share a limit; whole groups get contiguous seqs and no
       const r=await Promise.allSettled(Array.from({length:8},(_,i)=>w.append('audit','n',me+':'+phase+':'+i)));
       out.push(r.map(x=>x.status==='fulfilled'?x.value:x.reason.code));} w.close();console.log(JSON.stringify(out));`;
   const run=(a,b)=>exec(process.execPath,['--input-type=module','-e',src,f.dir,f.tmp,a,b],{timeout:20000}).then(r=>JSON.parse(r.stdout));
-  const groups=(await Promise.all([run('A','B'),run('B','A')])).flat(); const accepted=groups.filter(g=>Number.isInteger(g[0]));
+  const replies=await Promise.all([run('A','B'),run('B','A')]);
+  const groups=replies.flat(), accepted=groups.filter(g=>Number.isInteger(g[0]));
   assert.equal(accepted.length,3); assert.ok(groups.find(g=>g.every(x=>x==='journal_full')));
   for(const g of accepted) assert.deepEqual(g,Array.from({length:8},(_,i)=>g[0]+i));
   const actual=rows(f.store().seal('audit',24)); assert.deepEqual(actual.map(r=>r.seq),Array.from({length:24},(_,i)=>i+1));
-  assert.equal(new Set(actual.map(r=>r.body)).size,24); assert.equal(w.stats().sinks.audit.usedRecords,24);
+  const acked=replies.flatMap((phases,p)=>phases.flatMap((ids,phase)=>ids.flatMap((id,i)=>
+    Number.isInteger(id)?[[id,`${p?'B':'A'}:${phase}:${i}`]]:[]))).sort((a,b)=>a[0]-b[0]);
+  assert.deepEqual(actual.map(r=>[r.seq,r.body]),acked); assert.equal(w.stats().sinks.audit.usedRecords,24);
 });
 check('pinned reader stops WAL growth; releasing it lets the writer resume',async t=>{
   const f=fixture(t),w=f.writer({groupMs:0,walHighWaterBytes:65536}),{DatabaseSync}=await import('node:sqlite');

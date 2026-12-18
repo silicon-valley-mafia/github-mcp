@@ -87,7 +87,7 @@ export function openJournalWriter({dir, name='spool.sqlite3', log, groupSize=64,
       if (walSize()>walHighWaterBytes) db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       const results=tx(()=>{
         // Recheck under the write lock: another process may have advanced the WAL meanwhile.
-        const free=fs.statfsSync(file);
+        const free=fs.statfsSync(path.dirname(file));
         if (walSize()>walHighWaterBytes || free.bavail*free.bsize < 64*MiB) throw full();
         return group.map(r=>{
           try { return put.run(r.sink,r.kind,r.body,r.at).lastInsertRowid; }
