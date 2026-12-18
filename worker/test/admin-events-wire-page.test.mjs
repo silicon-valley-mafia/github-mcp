@@ -112,6 +112,17 @@ async function card(env, cookie) {
   return { $, t, run, settle, els, html, js };
 }
 const shown = (c) => [...c.els.values()].map((e) => e.h + " " + e.value).join("\n");
+// Waits for a REAL condition instead of a fixed number of timer ticks: a click that is deliberately not awaited
+// (its last request is held by the test) does asynchronous work (digests, the lock, KV) that settle()'s five 0 ms
+// timers do not cover. Polls up to ms; the caller's assertions follow unchanged, so a condition that never comes
+// true still fails there (and here, with its name).
+async function until(cond, what, ms = 15000) {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) assert.fail(`waited ${ms} ms for: ${what}`);
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
 
 test("page: the card is on the Overview page, under Recent admin events, with every control", async () => {
   const { env, cookie } = await setup();
@@ -802,11 +813,11 @@ test("card S12 (piece 8d): a late answer about an EARLIER click never clears or 
   await c.run("evLoad()");
   const puts = () => g.calls.filter((x) => x.startsWith("PUT ")).length;
   // click A writes, its answer is lost. 1st question about it: the server can not say. 2nd (Try again): the true answer, HELD on its way back.
-  c.run(`var api0 = api, evSent = [], asked = 0, flushes = 0, rel, hold = new Promise((r) => { rel = r; });
+  c.run(`var api0 = api, evSent = [], asked = 0, flushes = 0, parked = false, rel, hold = new Promise((r) => { rel = r; });
     api = async (p, b, ms) => { if (b) evSent.push(b);
       if (b && b.action === "flush") { flushes += 1; if (flushes === 1) await api0(p, b, ms); throw new Error("network"); }
       if (String(p).includes("?op=")) { asked += 1; if (asked === 1) return { s: 200, d: { op: decodeURIComponent(String(p).split("op=")[1]), state: "unknown", known: false } };
-        if (asked === 2) { const r = await api0(p, b, ms); await hold; return r; } }
+        if (asked === 2) { const r = await api0(p, b, ms); parked = true; await hold; return r; } }
       return api0(p, b, ms); }`);
   await c.$("evflush").onclick();
   await c.settle();
@@ -814,6 +825,7 @@ test("card S12 (piece 8d): a late answer about an EARLIER click never clears or 
   const A = c.run("evSent.at(-1).op");
   assert.equal(c.$("evack").hidden, false);
   const late = c.$("evretry").onclick(); // asks about A; the answer is held
+  await until(() => c.run("parked"), "the 2nd question about A was answered by the server and is held on its way back");
   await c.settle();
   assert.equal(c.run("asked"), 2);
   await c.$("evack").onclick(); // the owner looked at the week list
@@ -839,8 +851,9 @@ test("card S12 (piece 8d): a late answer about an EARLIER click never clears or 
   await c.$("evack").onclick();
   await c.settle();
   const quiet = c.$("evmsg").textContent;
-  c.run(`asked = 1; hold = new Promise((r) => { rel = r; }); evPend = { op: "${"op-" + "a".repeat(24)}" }`);
+  c.run(`asked = 1; parked = false; hold = new Promise((r) => { rel = r; }); evPend = { op: "${"op-" + "a".repeat(24)}" }`);
   const late2 = c.run("evCheck()");
+  await until(() => c.run("parked"), "the late question was answered by the server and is held on its way back");
   await c.settle();
   await c.$("evack").onclick();
   await c.settle();
@@ -853,12 +866,14 @@ test("card S12 (piece 8d): a late answer about an EARLIER click never clears or 
 
 // ---- piece 8e (gaOA01 re-review d3211276): the card's FINAL refresh after an operation is tied to that operation
 // holds the n-th plain GET of the card (its refresh) AFTER the server answered it, until rel() is called
-const holdRefresh = (c) => c.run(`var api0 = api, gets = 0, holdAt = 0, rel = null, hold = null, lostFlush = false;
+// (parked = that GET was answered by the server and is now being held: everything the click did before it is done)
+const holdRefresh = (c) => c.run(`var api0 = api, gets = 0, holdAt = 0, rel = null, hold = null, lostFlush = false, parked = false;
   api = async (p, b, ms) => {
     if (b && b.action === "flush" && lostFlush) { lostFlush = false; await api0(p, b, ms); throw new Error("network"); }
-    if (!b && p === "/admin/api/events") { gets += 1; if (gets === holdAt) { const r = await api0(p, b, ms); await hold; return r; } }
+    if (!b && p === "/admin/api/events") { gets += 1; if (gets === holdAt) { const r = await api0(p, b, ms); parked = true; await hold; return r; } }
     return api0(p, b, ms); }`);
-const holdNext = (c) => c.run("holdAt = gets + 1; hold = new Promise((r) => { rel = r; })");
+const holdNext = (c) => c.run("holdAt = gets + 1; parked = false; hold = new Promise((r) => { rel = r; })");
+const untilHeld = (c, what) => until(() => c.run("parked"), what + ": its final refresh was answered by the server and is held");
 
 test("card S12 (piece 8e): the late refresh of an EARLIER Write now never replaces the result of a later one - A wrote, B was refused: the card keeps B's refusal (A answered normally, or A's answer was lost and found by its id)", async () => {
   for (const how of ["normal", "lost"]) {
@@ -875,6 +890,7 @@ test("card S12 (piece 8e): the late refresh of an EARLIER Write now never replac
     holdNext(c);
     if (how === "lost") c.run("lostFlush = true");
     const a = c.$("evflush").onclick(); // A: writes one file; its final refresh is on its way
+    await untilHeld(c, how + ": Write now A");
     await c.settle();
     assert.equal(puts(), 1, how + ": A wrote");
     assert.match(c.$("evmsg").textContent, how === "normal" ? /^written to events\// : /^The answer did not arrive, but this write is on record: it wrote events\//, how + ": A's result is shown at once, before its refresh");
@@ -916,7 +932,9 @@ test("card S12 (piece 8e): the late refresh of an earlier Write now never puts t
     holdNext(c);
     if (how === "lost") c.run("lostFlush = true");
     const a = c.$("evflush").onclick(); // A: one write by hand; its refresh (answered with OFF, revision 1) is held
+    await untilHeld(c, how + ": Write now A");
     await c.settle();
+    assert.equal(c.run("gets === holdAt && parked"), true, how + ": it is A's refresh that is held (answered before the Save below)");
     assert.equal(g.calls.filter((x) => x.startsWith("PUT ")).length, 1);
     c.$("evon").checked = true; c.$("evon").on.input();
     const posts = c.t.posts.length;
