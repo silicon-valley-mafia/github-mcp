@@ -9,13 +9,17 @@
 // What is proved (the brief's list):
 //   - one tools/call (server_info) -> exactly ONE attributed JSONL event at github-mcp-audit/YYYY-MM/YYYY-MM-DD.jsonl
 //     on the configured branch (AUDIT_LOG_REPO + AUDIT_LOG_BRANCH), committed through blobs -> tree -> commit -> ref;
-//   - no token, no argument payload and no secret canary in ANY committed byte;
+//   - no token, no argument payload and no secret canary in ANY committed byte: one canary travels in params._meta
+//     of the server_info call, another one is the VALUE of a real argument (search.query) of a call that succeeds;
+//     the only requests that may carry the argument canary are the search requests themselves (main token);
 //   - every request about the audit repo carried the separate AUDIT_LOG_TOKEN, never the main token;
 //   - AUDIT_SINK=off and AUDIT_SINK=file controls: nothing is written to GitHub;
-//   - a failed write (the ref update is refused) writes nothing; after recovery the SAME event is committed once -
-//     counted from the fake repository's branch, never from the child's memory;
-//   - stdio: end of input flushes before the child exits; HTTP: the flush TIMER (5000 ms, the smallest valid value)
-//     writes while the child is alive, checked before the child is killed.
+//   - a failed write (the ref update is refused) writes nothing; after recovery the SAME event (matched by its trace
+//     id against the refused candidate commit) is committed exactly once - counted from the fake repository's
+//     branch, never from the child's memory;
+//   - stdio: end of input flushes before the child exits (flush interval 600000 ms there, so only the end of input
+//     can explain the commit); HTTP: the flush TIMER (5000 ms, the smallest valid value) writes while the child is
+//     alive, checked before the child is killed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -32,7 +36,10 @@ const AUDIT_TOKEN = "audit-token-CANARY-8e6c4a2f0b1d3f57"; // AUDIT_LOG_TOKEN: t
 const HTTP_KEY = "http-key-CANARY-5d7f9b1c3e2a4068"; // MCP_KEY of the HTTP mode
 const ARG_CANARY = "argument-CANARY-zq7731-payload"; // sent with the tool call (params._meta)
 const ENV_CANARY = "env-secret-CANARY-77aa55cc33ee11"; // a secret-looking variable of the child (RESERVE_PAT)
-const SECRETS = [MAIN_TOKEN, AUDIT_TOKEN, HTTP_KEY, ARG_CANARY, ENV_CANARY];
+const QUERY_CANARY = "querycanary8842kd91payload"; // the VALUE of a real tool argument (search.query)
+const SECRETS = [MAIN_TOKEN, AUDIT_TOKEN, HTTP_KEY, ARG_CANARY, ENV_CANARY, QUERY_CANARY];
+const EOF_FLUSH_MS = 600000; // stdio case: the timer cannot fire during the test, so only end of input can flush
+const TRACE_A = "a1b2c3d4e5f60718293a4b5c6d7e8f90", TRACE_B = "0f9e8d7c6b5a41322314051607180919";
 const OWNER = "audit-owner", REPO = "audit-logs", BRANCH = "audit-branch", SPEC = `${OWNER}/${REPO}`;
 const FLUSH_MS = 5000; // the smallest value auditSettings() accepts
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -52,7 +59,7 @@ async function until(cond, what, ms = 30000) {
 async function fakeGitHub() {
   const blobs = new Map(), trees = new Map(), commits = new Map(), refs = new Map();
   const log = []; // every request: { host, method, path, token }
-  const g = { blobs, trees, commits, refs, log, failRefUpdates: false, refused: 0, n: 0 };
+  const g = { blobs, trees, commits, refs, log, failRefUpdates: false, refused: 0, refusedShas: [], n: 0 };
   const emptyTree = sha1(Buffer.from("tree:"));
   trees.set(emptyTree, new Map());
   const root = sha1(Buffer.from("commit:root"));
@@ -72,11 +79,16 @@ async function fakeGitHub() {
     const u = new URL(req.url, "http://x");
     const host = String(req.headers["x-p1-host"] || "(direct)");
     const token = (/^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "")) || [])[1] || "";
-    log.push({ host, method: req.method, path: u.pathname, token });
+    // seen = everything of the request a value could hide in (decoded path + query, and the body)
+    let seen = req.url;
+    try { seen = decodeURIComponent(req.url); } catch {}
+    log.push({ host, method: req.method, path: u.pathname, token, seen: seen + "\n" + raw.toString("latin1") });
     const send = (status, obj, type = "application/json") => { res.writeHead(status, { "content-type": type }); res.end(Buffer.isBuffer(obj) ? obj : JSON.stringify(obj)); };
     if (host !== "api.github.com") return send(404, { message: "Not Found (not GitHub's API: answered by the test)" });
     if (u.pathname === "/user") return send(200, { login: "local-user", id: 1 });
     if (u.pathname === "/rate_limit") return send(200, { resources: { core: { limit: 5000, remaining: 4999, reset: 0, used: 1 } }, rate: { limit: 5000, remaining: 4999, reset: 0, used: 1 } });
+    // the fixture answer of the search tool (a read with the MAIN token, nothing to do with the audit repository)
+    if (u.pathname === "/search/repositories" && req.method === "GET") return send(200, { total_count: 1, incomplete_results: false, items: [{ full_name: "local-user/fixture", description: "p1 fixture", html_url: "https://github.com/local-user/fixture" }] });
     const m = new RegExp(`^/repos/${OWNER}/${REPO}(/.*)?$`).exec(decodeURIComponent(u.pathname));
     if (!m) return send(404, { message: "Not Found" });
     if (token !== AUDIT_TOKEN) return send(404, { message: "Not Found" }); // a private repo the main token cannot see
@@ -138,7 +150,7 @@ async function fakeGitHub() {
     if ((x = /^\/git\/refs\/heads\/(.+)$/.exec(rest)) && req.method === "PATCH") {
       const key = `${SPEC}:${x[1]}`;
       if (!refs.has(key)) return send(404, { message: "Reference does not exist" });
-      if (g.failRefUpdates) { g.refused += 1; return send(403, { message: "Resource not accessible by personal access token" }); }
+      if (g.failRefUpdates) { g.refused += 1; g.refusedShas.push(String(body && body.sha)); return send(403, { message: "Resource not accessible by personal access token" }); }
       const c = commits.get(body.sha);
       if (!c) return send(422, { message: "Object does not exist" });
       if (!body.force && c.parents[0] !== refs.get(key)) return send(422, { message: "Update is not a fast forward" });
@@ -194,8 +206,22 @@ globalThis.fetch = (input, init = {}) => {
 }
 // server_info takes no arguments (additionalProperties: false), so the payload canary travels beside them, in the
 // call's _meta: it reaches the child with the call and must not reach the audit repository.
-const CALL = (id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "server_info", arguments: {}, _meta: { "p1-payload": ARG_CANARY } } });
+// trace: a W3C trace id (32 hex) the audit event keeps, so one call can be told from another on the branch.
+const CALL = (id, trace) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "server_info", arguments: {}, _meta: { "p1-payload": ARG_CANARY, ...(trace ? { traceparent: `00-${trace}-00f067aa0ba902b7-01` } : {}) } } });
+// A real argument VALUE: search.query (not one of the audited fields owner / repo / branch / path). The fake answers
+// the search with a fixture, so the call succeeds.
+const SEARCH = (id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "search", arguments: { query: `p1 ${QUERY_CANARY}`, kinds: ["repos"], limit: 1 } } });
 const infoOf = (reply) => JSON.parse(reply.result.content[0].text);
+// the child's exit, or null after ms (the losing timer is cleared, so it cannot keep the test process alive)
+function exitWithin(c, ms = 30000) {
+  let timer;
+  return Promise.race([c.exited, new Promise((r) => { timer = setTimeout(() => r(null), ms); })]).finally(() => clearTimeout(timer));
+}
+const eventsAt = (g, commitSha) => {
+  const out = [];
+  for (const [p, bytes] of g.filesAt(commitSha)) if (p.endsWith(".jsonl")) for (const line of bytes.toString("utf8").split("\n").filter(Boolean)) out.push({ path: p, event: JSON.parse(line) });
+  return out;
+};
 
 // ---- what the fake repository holds ----
 const today = () => new Date().toISOString().slice(0, 10);
@@ -244,20 +270,36 @@ function assertOneEvent(g, conn, what) {
 test("stdio: one tools/call -> exactly one attributed event on the configured branch, written with the separate token; end of input flushes before exit", async (t) => {
   const g = await fakeGitHub();
   t.after(() => g.close());
-  const c = startLocal(t, g, workDir(t));
+  // flush interval 600000 ms: the timer cannot fire while this test runs, so only the end of input explains a commit
+  const c = startLocal(t, g, workDir(t), { AUDIT_FLUSH_MS: String(EOF_FLUSH_MS) });
   await c.ready();
   assert.match(c.err, /audit: repo/, "the repo sink is on");
   c.send(CALL(1));
   const info = infoOf(await c.reply(1));
   assert.equal(info.mode, "local");
-  assert.equal(g.head(), g.root, "nothing is written at call time: the event waits for a flush");
+  // a second call whose ARGUMENT VALUE is a canary; it must succeed (the fixture result comes back)
+  c.send(SEARCH(2));
+  const sr = await c.reply(2);
+  assert.ok(sr.result && !sr.result.isError && JSON.stringify(sr.result).includes("local-user/fixture"), "the search call succeeded: " + JSON.stringify(sr).slice(0, 400));
+  assert.ok(g.log.some((r) => r.path === "/search/repositories" && r.seen.includes(QUERY_CANARY)), "the argument value really reached the tool (it is in the search request)");
+  assert.equal(g.head(), g.root, "nothing is written at call time: the events wait for a flush");
+  assert.equal(g.auditRequests().filter((r) => r.method !== "GET").length, 0, "no write to the audit repository before the end of input");
   const t0 = Date.now();
   c.child.stdin.end(); // the MCP client went away
-  const exit = await Promise.race([c.exited, sleep(30000).then(() => null)]);
+  const exit = await exitWithin(c, 30000);
   assert.ok(exit, "the child exits after end of input");
   assert.equal(exit.code, 0, c.err.slice(-400));
-  assert.ok(Date.now() - t0 < FLUSH_MS, "flushed by the end of input, not by the timer");
+  assert.ok(Date.now() - t0 < EOF_FLUSH_MS / 10, "flushed by the end of input: far inside the 600000 ms interval");
   const e = assertOneEvent(g, /^local$/, "stdio");
+  // the search call is on record too, once, with no trace of its argument value
+  const sev = eventsOn(g).filter((x) => x.event.tool === "search");
+  assert.equal(sev.length, 1, "exactly one search event");
+  assert.deepEqual([sev[0].event.conn, sev[0].event.decision, sev[0].event.outcome], ["local", "allow", "ok"]);
+  assert.ok(!("query" in sev[0].event) && !("arguments" in sev[0].event), "the search event has no argument field: " + JSON.stringify(sev[0].event));
+  // the argument value went to GitHub's search only (main token): never to the audit repository, in path, query or body
+  const carriers = g.log.filter((r) => r.seen.includes(QUERY_CANARY));
+  assert.ok(carriers.length >= 1 && carriers.every((r) => r.method === "GET" && r.path.startsWith("/search/") && r.token !== AUDIT_TOKEN), "only the search requests carry the argument value: " + JSON.stringify(carriers.map((r) => [r.method, r.path])));
+  for (const r of g.auditRequests()) for (const s of [QUERY_CANARY, ARG_CANARY]) assert.ok(!r.seen.includes(s), `no request about the audit repository carries a payload canary (${r.method} ${r.path})`);
   assert.equal(g.history().length, 1, "one commit");
   assert.equal(g.refused, 0);
   assertCredential(g, "stdio");
@@ -278,10 +320,8 @@ test("HTTP mode: the flush TIMER (5000 ms) commits the event while the child is 
   assert.equal(r.status, 200);
   assert.equal(infoOf(await r.json()).mode, "local");
   assert.equal(g.head(), g.root, "nothing is written at call time");
-  await until(() => g.head() !== g.root, "the timer flush moved the branch", 4 * FLUSH_MS);
-  const took = Date.now() - t0;
-  assert.equal(c.exit, null, "the child is still running: this write came from its timer, not from a shutdown");
-  assert.ok(took <= 2 * FLUSH_MS + 3000, `written within about one flush interval (${took} ms)`);
+  await until(() => g.head() !== g.root, "the timer flush moved the branch", 4 * FLUSH_MS); // the one deadline
+  assert.equal(c.exit, null, `the child is still running: this write came from its timer, not from a shutdown (${Date.now() - t0} ms)`);
   const head = g.head();
   // FINDING (reported, not fixed here: no src change in P1): the docs and runner/local-http.mjs say the HTTP
   // connection id is "http:<16-hex key id>" (21 characters), but runner/audit.mjs cuts conn at 16 characters, so the
@@ -307,27 +347,47 @@ test("a refused write keeps the event and writes nothing; after recovery the sam
   g.failRefUpdates = true; // GitHub refuses the ref update (blobs, tree and commit objects are still accepted)
   const c = startLocal(t, g, workDir(t));
   await c.ready();
-  c.send(CALL(1));
+  c.send(CALL(1, TRACE_A)); // the call whose write is refused: trace A
   await c.reply(1);
   await until(() => g.refused >= 1, "the first flush tried and was refused", 4 * FLUSH_MS);
   assert.equal(c.exit, null);
   assert.equal(g.head(), g.root, "the branch did not move: nothing is on record yet");
   assert.equal(eventsOn(g).length, 0, "no event is readable on the branch (dangling objects do not count)");
-  // the child knows it failed and still holds the event
-  c.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "server_info", arguments: {} } });
-  const a = infoOf(await c.reply(2)).audit_log;
-  assert.ok(a && a.failures >= 1 && a.buffered >= 1 && a.written === 0, "server_info reports the failure: " + JSON.stringify(a));
+  // the candidate commit GitHub refused: it holds the first call's event (trace A), and only that call
+  const candidate = calls(eventsAt(g, g.refusedShas[0]));
+  assert.equal(candidate.length, 1, "the refused commit held exactly the first call");
+  const first = candidate[0];
+  assert.equal(first.event.trace, TRACE_A, "the refused event is the first call: " + JSON.stringify(first.event));
+  // the child knows it failed and still holds the event. The refusal is counted by the fake before the child has
+  // read the answer, so the status is asked again (status calls carry no trace) until the failure shows.
+  let a = null, polls = 0;
+  await until(async () => {
+    polls += 1;
+    c.send(CALL(100 + polls));
+    a = infoOf(await c.reply(100 + polls)).audit_log;
+    if (a && a.failures >= 1 && a.buffered >= 1) return true;
+    await sleep(200);
+    return false;
+  }, "server_info reports the failed write", 10000);
+  assert.equal(a.written, 0, "nothing is counted as written: " + JSON.stringify(a));
   assert.ok(!JSON.stringify(a).includes(SPEC) && !JSON.stringify(a).includes(AUDIT_TOKEN), "the reported error names neither the repository nor the token");
+  c.send(CALL(2, TRACE_B)); // a later call: trace B
+  await c.reply(2);
   // recovery
   const refused = g.refused;
   g.failRefUpdates = false;
   c.child.stdin.end();
-  const exit = await Promise.race([c.exited, sleep(30000).then(() => null)]);
+  const exit = await exitWithin(c, 30000);
   assert.ok(exit && exit.code === 0, "clean exit after the flush: " + c.err.slice(-300));
   assert.equal(g.refused, refused, "no further refusal");
   const evs = calls(eventsOn(g));
-  assert.equal(evs.length, 2, "both calls are on the branch: the one whose write was refused, and the status call");
-  assert.equal(new Set(evs.map((x) => x.event.at + "|" + x.event.ms)).size, 2, "each exactly once (no duplicate from the retry)");
+  const withTrace = (tr) => evs.filter((x) => x.event.trace === tr);
+  assert.equal(withTrace(TRACE_A).length, 1, "the refused call is on the branch exactly once (no loss, no duplicate from the retry)");
+  assert.deepEqual(withTrace(TRACE_A)[0].event, first.event, "it is the SAME event, field for field, as in the refused commit");
+  assert.equal(withTrace(TRACE_A)[0].path, first.path, "in the same day file");
+  assert.equal(withTrace(TRACE_B).length, 1, "the later call is on the branch exactly once");
+  assert.equal(evs.length, 2 + polls, `every call once: the refused one, ${polls} status call(s), the later one`);
+  assert.equal(evs.filter((x) => !x.event.trace).length, polls, "the status calls carry no trace");
   assert.ok(evs.every((x) => AUDIT_PATH.test(x.path) && x.event.conn === "local" && x.event.outcome === "ok"));
   assert.notEqual(g.head(), g.root, "the ref update really succeeded");
   assert.equal(g.head("main"), g.root);
@@ -346,7 +406,7 @@ test("controls: AUDIT_SINK=off writes nothing anywhere; AUDIT_SINK=file writes t
     c.send(CALL(1));
     assert.equal(infoOf(await c.reply(1)).mode, "local");
     c.child.stdin.end();
-    const exit = await Promise.race([c.exited, sleep(30000).then(() => null)]);
+    const exit = await exitWithin(c, 30000);
     assert.ok(exit && exit.code === 0, mode + ": clean exit");
     assert.equal(g.auditRequests().length, 0, mode + ": the audit repository was never contacted, although AUDIT_LOG_REPO and AUDIT_LOG_TOKEN are set");
     assert.equal(g.log.filter((r) => r.method !== "GET").length, 0, mode + ": no write request of any kind");

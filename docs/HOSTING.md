@@ -37,7 +37,7 @@ Check: `curl http://127.0.0.1:8080/health` answers `{"ok":true,...,"mode":"local
 | Variable | Default | What it does |
 |---|---|---|
 | `MCP_HTTP_PORT` | unset = stdio mode | Port for HTTP mode. `0` = any free port (printed at start). |
-| `MCP_KEY` | **required** | Client keys, comma separated, each 16+ characters. Clients send `Authorization: Bearer <key>`. HTTP mode refuses to start without one. One key per client: audit lines show `conn: "http:<16-hex id>"` (first 16 hex of the key's SHA-256), never the key. |
+| `MCP_KEY` | **required** | Client keys, comma separated, each 16+ characters. Clients send `Authorization: Bearer <key>`. HTTP mode refuses to start without one. One key per client: audit lines show `conn: "http:<11-hex id>"` (the key id is the first 16 hex of the key's SHA-256; the audit log keeps 16 characters of `conn`, so `http:` + its first 11 hex), never the key. |
 | `MCP_HTTP_HOST` | `127.0.0.1` | Address to listen on. Keep the default and let an HTTPS proxy on the same machine forward to it. `0.0.0.0` only inside a container or a private network. |
 | `MCP_ALLOWED_ORIGINS` | none | Browser pages allowed to call `/mcp` (a request **with** an `Origin` header is refused otherwise; server-side clients send none). `*` = check off. |
 | `MCP_MAX_BODY_MB` | `8` | Largest call accepted (1..100, or `off`). Bigger ones get HTTP 413 before they are read; send big files with `upload_chunk`. |

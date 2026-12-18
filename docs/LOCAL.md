@@ -86,7 +86,10 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `QUEUE`, `BRANCH_LOCK`, `OUTPUT_MAX_CHARS`, ... | as on the runner | The runner's other settings work the same ([OWNER-SETUP.md](OWNER-SETUP.md)). |
 
 The audit log records who / what / where (tool, repository, branch, path, result, duration), never file contents; an error no known kind fits also keeps a short cleaned message (see PERMISSIONS.md, "Audit log").
-Each line has `"conn": "local"`.
+Each line of a stdio call has `"conn": "local"`. In HTTP mode ([HOSTING.md](HOSTING.md)) the line has
+`"conn": "http:<11 hex>"`: the audit log keeps at most 16 characters of a connection id, so of the key id (the first
+16 hex digits of the key's SHA-256) only the first 11 are stored after `http:`. It is a label that tells clients
+apart, never the key and not a guaranteed unique identifier.
 
 ## Running programs: `run_command` (off by default)
 
