@@ -1,0 +1,370 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {spawn} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {journalAvailable} from '../journal-store.mjs';
+import {openJournalWriter} from '../journal-writer.mjs';
+import {openJournalBatch} from '../journal-batch.mjs';
+import {openJournalDrain} from '../journal-drain.mjs';
+
+const supported=journalAvailable().ok;
+const check=(name,fn)=>test('journal drain: '+name,{skip:!supported&&'requires unflagged node:sqlite',timeout:60000},fn);
+const github={kind:'github',repo_id:42,full_name:'owner/private',branch:'ops/logs'};
+const pinned={MCP_AUDIT_UPLOAD_AUTH:'token',AUDIT_LOG_TOKEN:'fixture-only-token-7731',MCP_TAIL_UPLOAD_AUTH:'token',LOG_KEEP_TOKEN:'fixture-only-token-7731'};
+const start=Date.parse('2026-12-18T10:00:00.000Z'),day='github-mcp-audit/2026-12/2026-12-18.jsonl';
+const offline={state:'retry',code:'github_request_failed'};
+const event=n=>({conn:'pc',tool:'t'+n,decision:'allow'});
+const range=n=>Array.from({length:n},(_,i)=>i+1);
+
+function fixture(t){
+  const tmp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'drain-'))),dir=path.join(tmp,'journal'),handles=[];
+  t.after(()=>{try{for(const h of handles)h.close();}finally{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5});}});
+  const f={tmp,dir,file:path.join(dir,'spool.sqlite3'),clock:start,track:h=>(handles.push(h),h),
+    root:name=>{const p=path.join(tmp,name);fs.mkdirSync(p);return p;},
+    open:(env={})=>f.track(openJournalBatch({dir,env,now:()=>f.clock})),
+    drain:(journal,r,opts={})=>openJournalDrain({journal,env:pinned,now:()=>f.clock,sleep:async()=>{},random:()=>1,
+      publishers:{github:r?.github},...opts})};
+  return f;
+}
+// A destination that keeps receipts: the same batch twice is reported, never appended twice.
+function remote(){
+  const r={calls:[],receipts:new Map(),bodies:[],mode:null};
+  r.apply=b=>{
+    const done=r.receipts.has(b.id);
+    if(done)assert.equal(r.receipts.get(b.id),b.sha256);
+    else{r.receipts.set(b.id,b.sha256);r.bodies.push(...b.bytes.toString().trimEnd().split('\n').map(l=>JSON.parse(l).body));}
+    const state=done?'already_published':'published';
+    return {state,code:state,commit_sha:'c'.repeat(40)};
+  };
+  r.github=async(gh,b)=>{
+    assert.equal(typeof gh,'function');r.calls.push(b.id);
+    return typeof r.mode==='function'?r.mode(b):r.mode??r.apply(b);
+  };
+  return r;
+}
+async function settle(d){let n=0;while(await d.tick())assert.ok(++n<100);return n;}
+const lines=(root,p=day)=>fs.readFileSync(path.join(root,p),'utf8').trimEnd().split('\n').map(l=>JSON.parse(l).tool);
+const one=d=>{const s=d.status().streams;assert.equal(s.length,1);return s[0];};
+
+test('journal drain: without node:sqlite there is no drain and nothing is created',()=>{
+  assert.equal(openJournalDrain({journal:null}),null);
+});
+
+check('1 offline for several batches, restart while offline, reconnect: all published once without another call',async t=>{
+  const f=fixture(t),r=remote(),env={MCP_UPLOAD_BATCH_EVENTS:'2'};
+  let j=f.open(env),s=j.bind('audit',github),d=f.drain(j,r);
+  for(const n of range(5))j.append(s,'event',n);
+  r.mode=offline;
+  for(let i=0;i<4;i++){assert.equal(await d.tick(),false);f.clock+=600000;}
+  assert.equal(r.calls.length,4);assert.equal(new Set(r.calls).size,1);assert.deepEqual(r.bodies,[]);
+  assert.deepEqual([one(d).pending,one(d).sealed,one(d).last_error],[3,1,'github_request_failed']);
+  await d.stop();j.close();
+  j=f.open(env);d=f.drain(j,r);                               // restart, still offline
+  assert.equal(await d.tick(),false);assert.deepEqual(r.bodies,[]);assert.deepEqual(j.pending(s),[`${s}/1-2`]);
+  r.mode=null;f.clock+=600000;                                // reconnect: no append, no tool call
+  assert.equal(await settle(d),3);
+  assert.deepEqual(r.bodies,range(5));assert.deepEqual([...r.receipts.keys()],[`${s}/1-2`,`${s}/3-4`,`${s}/5-5`]);
+  const st=one(d);
+  assert.deepEqual([st.pending,st.sealed,st.uploaded,st.last_error,st.halted,st.next_retry_at],[0,0,0,null,false,null]);
+  assert.deepEqual(st.frontier.seq,5);assert.equal(st.last_published.batch,`${s}/5-5`);
+  const calls=r.calls.length;assert.equal(await d.tick(),false);assert.equal(r.calls.length,calls);
+});
+
+check('3 nothing un-acked is evicted; a full quota refuses the append with journal_full and keeps the data',async t=>{
+  const f=fixture(t),r=remote();
+  f.track(openJournalWriter({dir:f.dir,groupMs:0,limits:{audit:{maxRecords:2,maxBytes:65536}}}));
+  const j=f.open(),s=j.bind('audit',github),d=f.drain(j,r);
+  assert.equal(await d.append(s,'event',1),1);assert.equal(await d.append(s,'event',2),2);
+  await assert.rejects(d.append(s,'event',3),{code:'journal_full'});
+  r.mode=offline;
+  for(let i=0;i<20;i++){await d.tick();f.clock+=600000;}      // hours offline at the quota: still nothing dropped
+  await assert.rejects(d.append(s,'event',3),{code:'journal_full'});
+  assert.deepEqual(j.streams('audit')[0].last_seq,2);assert.deepEqual(j.pending(s),[`${s}/1-2`]);
+  assert.deepEqual(j.read(`${s}/1-2`).bytes.toString().trimEnd().split('\n').map(l=>JSON.parse(l).body),[1,2]);
+  r.mode=null;f.clock+=600000;await settle(d);                // published and acknowledged: only now is room freed
+  assert.deepEqual(r.bodies,[1,2]);assert.equal(await d.append(s,'event',3),3);
+  await settle(d);assert.deepEqual(r.bodies,[1,2,3]);
+});
+
+check('4 retry backs off with a cap and jitter, never busy-loops, and honours retry_after',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  let roll=1;const d=f.drain(j,r,{random:()=>roll,baseMs:1000,capMs:60000});
+  j.append(s,'event',1);r.mode=offline;
+  const waits=[];
+  for(let i=0;i<9;i++){
+    assert.equal(await d.tick(),false);
+    const wait=Date.parse(one(d).next_retry_at)-f.clock;waits.push(wait);
+    const calls=r.calls.length;
+    for(let k=0;k<50;k++)await d.tick();                      // before the retry time: no request at all
+    f.clock+=wait-1;await d.tick();assert.equal(r.calls.length,calls);
+    f.clock+=1;
+  }
+  assert.deepEqual(waits,[1000,2000,4000,8000,16000,32000,60000,60000,60000]);assert.equal(r.calls.length,9);
+  roll=0;await d.tick();assert.equal(Date.parse(one(d).next_retry_at)-f.clock,30000);   // jitter: half to full
+  f.clock+=30000;roll=1;
+  r.mode={state:'retry',code:'rate_limited',retry_after:900};
+  await d.tick();assert.equal(Date.parse(one(d).next_retry_at)-f.clock,900000);assert.equal(one(d).last_error,'rate_limited');
+  f.clock+=899999;await d.tick();const calls=r.calls.length;
+  r.mode={state:'retry',code:'rate_limited',retry_after:999999};
+  f.clock+=1;await d.tick();assert.equal(r.calls.length,calls+1);
+  assert.equal(Date.parse(one(d).next_retry_at)-f.clock,3600000);                        // bounded to one hour
+  r.mode=null;f.clock+=3600000;await settle(d);
+  assert.deepEqual(r.bodies,[1]);assert.deepEqual([one(d).last_error,one(d).next_retry_at],[null,null]);
+});
+
+check('4 halted stops only that stream, keeps its data and exposes the code until resumed',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),a=j.bind('audit',github),b=j.bind('tail',github),logs=[];
+  const d=f.drain(j,r,{log:m=>logs.push(m)});
+  j.append(a,'event',1);j.append(b,'line',2);
+  r.mode=x=>x.sink==='audit'?{state:'halted',code:'receipt_divergent'}:r.apply(x);
+  await settle(d);for(let i=0;i<20;i++){await d.tick();f.clock+=3600000;}
+  assert.equal(r.calls.filter(id=>id.startsWith(a)).length,1);assert.deepEqual(r.bodies,[2]);
+  const [sa,sb]=d.status().streams;
+  assert.deepEqual([sa.halted,sa.last_error,sa.sealed,sa.next_retry_at],[true,'receipt_divergent',1,null]);
+  assert.deepEqual([sb.halted,sb.last_error,sb.sealed],[false,null,0]);
+  assert.deepEqual(j.pending(a),[`${a}/1-1`]);assert.equal(j.read(`${a}/1-1`).state,'sealed');
+  assert.equal(logs.length,1);assert.match(logs[0],/halted: receipt_divergent \(data kept\)/);
+  r.mode=null;await d.tick();assert.deepEqual(r.bodies,[2]);  // still halted
+  d.resume(a);await settle(d);assert.deepEqual(r.bodies,[2,1]);
+});
+
+check('5 idle: zero requests, zero publishes and zero journal writes over a fake-clock hour',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),requests=[];
+  const d=f.drain(j,r,{fetchImpl:async url=>{requests.push(url);throw Error('no network in this test');}});
+  j.append(s,'event',1);await settle(d);assert.equal(r.calls.length,1);
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file,{readOnly:true}));
+  const version=()=>db.prepare('PRAGMA data_version').get().data_version,before=version();
+  for(let i=0;i<720;i++){f.clock+=5000;assert.equal(await d.tick(),false);}
+  assert.equal(f.clock-start,3600000);assert.equal(r.calls.length,1);assert.deepEqual(requests,[]);
+  assert.equal(version(),before);
+  const empty=fixture(t),k=empty.open(),e=empty.drain(k,r);k.bind('audit',github);
+  for(let i=0;i<720;i++){empty.clock+=5000;assert.equal(await e.tick(),false);}
+  assert.equal(r.calls.length,1);
+});
+
+check('6 old stream drains to its own destination while the new stream uses the new one (real file publisher)',async t=>{
+  const f=fixture(t),oldRoot=f.root('old'),newRoot=f.root('new'),j=f.open(),d=f.drain(j,null);
+  const a=j.bind('audit',{kind:'file',path:oldRoot});
+  j.append(a,'event',event(1));j.append(a,'event',event(2));
+  const b=j.bind('audit',{kind:'file',path:newRoot});assert.notEqual(a,b);
+  assert.throws(()=>j.append(a,'event',event(9)),{code:'JOURNAL_STATE'});
+  j.append(b,'event',event(3));
+  await settle(d);
+  assert.deepEqual(lines(oldRoot),['t1','t2']);assert.deepEqual(lines(newRoot),['t3']);
+  assert.deepEqual(fs.readdirSync(path.join(oldRoot,'.mcp-receipts/v1')),[a]);
+  assert.deepEqual(fs.readdirSync(path.join(newRoot,'.mcp-receipts/v1')),[b]);
+  const [sa,sb]=d.status().streams;
+  assert.deepEqual([sa.active,sa.destination.path,sa.pending,sa.sealed,sa.frontier.seq],[false,oldRoot,0,0,2]);
+  assert.deepEqual([sb.active,sb.destination.path,sb.pending,sb.sealed,sb.frontier.seq],[true,newRoot,0,0,1]);
+  j.append(b,'event',event(4));await settle(d);
+  assert.deepEqual(lines(oldRoot),['t1','t2']);assert.deepEqual(lines(newRoot),['t3','t4']);
+});
+
+check('7 frontier is stored before pruning: after a prune the next batch still proves contiguity',async t=>{
+  const f=fixture(t),root=f.root('out'),order=[];
+  let j=f.open(),s=j.bind('audit',{kind:'file',path:root});
+  const {DatabaseSync}=await import('node:sqlite'),db=f.track(new DatabaseSync(f.file,{readOnly:true}));
+  const rows=()=>[db.prepare('SELECT count(*) n FROM batches').get().n,db.prepare('SELECT count(*) n FROM records').get().n];
+  const stored=()=>db.prepare('SELECT frontier_seq,frontier_sha FROM streams WHERE id=?').get(s);
+  let d=f.drain(j,null,{point(name,id){order.push(name);
+    if(name==='acked')assert.deepEqual([stored().frontier_seq,rows()[0]],[2,1]);}});  // frontier committed, batch not yet pruned
+  j.append(s,'event',event(1));j.append(s,'event',event(2));
+  const sha=j.seal(s).sha256;await settle(d);
+  assert.deepEqual(order,['published','uploaded','acked','pruned']);
+  assert.deepEqual(rows(),[0,0]);assert.deepEqual({...stored()},{frontier_seq:2,frontier_sha:sha});
+  assert.equal(j.seal(s),null);                                // empty tables: the frontier still says "sealed through 2"
+  await d.stop();j.close();j=f.open();d=f.drain(j,null);      // and survives a restart
+  j.append(s,'event',event(3));
+  const next=j.seal(s);assert.deepEqual([next.first,next.last,next.id],[3,3,`${s}/3-3`]);
+  await settle(d);
+  assert.deepEqual(lines(root),['t1','t2','t3']);
+  assert.deepEqual(fs.readdirSync(path.join(root,'.mcp-receipts/v1',s)).sort(),['1-2.json','3-3.json']);
+  assert.deepEqual(one(d).frontier,{seq:3,sha256:next.sha256});assert.deepEqual(rows(),[0,0]);
+});
+
+check('7 acknowledgement is ordered and prune never removes an un-acked batch',async t=>{
+  const f=fixture(t),j=f.open({MCP_UPLOAD_BATCH_EVENTS:'1'}),s=j.bind('audit',github);
+  for(const n of range(3))j.append(s,'event',n);
+  const ids=range(3).map(()=>j.seal(s).id);
+  assert.throws(()=>j.ack(ids[0]),{code:'JOURNAL_STATE'});                    // not uploaded
+  assert.throws(()=>j.markUploaded(ids[0],null),{code:'JOURNAL_ARGUMENT'});
+  j.markUploaded(ids[1],{ok:1});assert.throws(()=>j.ack(ids[1]),{code:'JOURNAL_STATE'});   // earlier batch not acked
+  assert.equal(j.prune(s),0);
+  j.markUploaded(ids[0],{ok:1});j.markUploaded(ids[0],{ok:1});
+  assert.throws(()=>j.markUploaded(ids[0],{ok:2}),{code:'JOURNAL_STATE'});
+  j.ack(ids[0]);j.ack(ids[0]);j.ack(ids[1]);
+  assert.deepEqual(j.status(s).frontier.seq,2);assert.equal(j.prune(s),2);assert.equal(j.prune(s),0);
+  assert.deepEqual(j.pending(s),[ids[2]]);assert.equal(j.read(ids[2]).state,'sealed');
+  assert.deepEqual([j.status(s).sealed,j.status(s).uploaded,j.status(s).acked,j.status(s).unsealed],[1,0,0,0]);
+  assert.throws(()=>j.ack('nope'),{code:'JOURNAL_STATE'});assert.throws(()=>j.prune('nope'),{code:'JOURNAL_STATE'});
+});
+
+check('8 a selector-less (tool-pool) client is refused with unpinned_client before any request',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),requests=[];
+  const d=f.drain(j,r,{env:{AUDIT_LOG_TOKEN:'fixture-only-token-7731'},fetchImpl:async url=>{requests.push(url);throw Error('none');}});
+  j.append(s,'event',1);
+  for(let i=0;i<5;i++){await d.tick();f.clock+=3600000;}
+  assert.deepEqual([one(d).halted,one(d).last_error,one(d).sealed],[true,'unpinned_client',1]);
+  assert.deepEqual(r.calls,[]);assert.deepEqual(requests,[]);assert.deepEqual(j.pending(s),[`${s}/1-1`]);
+});
+
+check('8 the drain builds its own repository-ID client: every request goes to /repositories/<id> with the sink token',async t=>{
+  const f=fixture(t),j=f.open(),s=j.bind('audit',github),seen=[],logs=[];
+  const d=openJournalDrain({journal:j,env:pinned,now:()=>f.clock,sleep:async()=>{},log:m=>logs.push(m),
+    fetchImpl:async(url,init)=>{
+      seen.push([init.method,new URL(url).pathname,new Headers(init.headers).get('authorization'),init.redirect]);
+      return new Response(JSON.stringify({message:'Resource not accessible'}),{status:403});
+    }});
+  j.append(s,'event',event(1));
+  await d.tick();await d.tick();
+  assert.deepEqual(seen,[['GET','/repositories/42','Bearer '+pinned.AUDIT_LOG_TOKEN,'error']]);   // real row 8 publisher
+  assert.deepEqual([one(d).halted,one(d).last_error],[true,'http_403']);
+  assert.ok(!JSON.stringify([logs,d.status()]).includes(pinned.AUDIT_LOG_TOKEN));
+  assert.deepEqual(j.pending(s),[`${s}/1-1`]);
+});
+
+check('9 JOURNAL_LOCKED on append and during a drain is retried after a short delay, with no loss or duplicate',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const {DatabaseSync}=await import('node:sqlite'),other=f.track(new DatabaseSync(f.file));
+  let held=false;const delays=[];
+  const hold=()=>{other.exec('BEGIN IMMEDIATE');held=true;};
+  const d=f.drain(j,r,{lockDelayMs:20,sleep:async ms=>{delays.push(ms);if(held){other.exec('COMMIT');held=false;}}});
+  hold();assert.equal(await d.append(s,'event',1),1);
+  assert.deepEqual(delays,[20]);assert.equal(d.status().lock_retries,1);
+  r.mode=b=>{hold();return r.apply(b);};                      // another process takes the lock right after the publish
+  assert.equal(await d.tick(),true);
+  assert.equal(d.status().lock_retries,2);assert.deepEqual(r.bodies,[1]);assert.equal(r.calls.length,1);
+  assert.deepEqual([one(d).sealed,one(d).uploaded,one(d).frontier.seq,one(d).last_error],[0,0,1,null]);
+});
+
+check('9 a journal that stays locked refuses the append with JOURNAL_LOCKED and delays the drain; nothing is lost',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const {DatabaseSync}=await import('node:sqlite'),other=f.track(new DatabaseSync(f.file));
+  const d=f.drain(j,r,{lockTries:2,lockDelayMs:1});
+  j.append(s,'event',1);
+  other.exec('BEGIN IMMEDIATE');
+  await assert.rejects(d.append(s,'event',2),{code:'JOURNAL_LOCKED'});
+  r.mode=b=>{const out=r.apply(b);other.exec('BEGIN IMMEDIATE');return out;};
+  other.exec('COMMIT');
+  assert.equal(await d.tick(),false);                         // published remotely, local mark refused by the lock
+  assert.deepEqual([one(d).last_error,one(d).halted],['journal_locked',false]);assert.ok(one(d).next_retry_at);
+  other.exec('COMMIT');
+  assert.deepEqual(j.streams('audit')[0].last_seq,1);assert.equal(j.read(`${s}/1-1`).state,'sealed');
+  r.mode=null;f.clock+=600000;await settle(d);                // replay: the receipt answers already_published
+  assert.deepEqual(r.bodies,[1]);assert.equal(r.calls.length,2);assert.equal(one(d).frontier.seq,1);
+  assert.equal(await d.append(s,'event',2),2);await settle(d);assert.deepEqual(r.bodies,[1,2]);
+});
+
+check('10 clean stop waits for the in-flight publish and its acknowledgement; no half-acked batch',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),d=f.drain(j,r);
+  j.append(s,'event',1);j.append(s,'event',2);
+  let release;const entered=new Promise(ok=>{r.mode=b=>new Promise(done=>{release=()=>done(r.apply(b));ok();});});
+  const running=d.tick();await entered;
+  let stopped=false;const stop=d.stop().then(x=>{stopped=true;return x;});
+  await new Promise(done=>setTimeout(done,50));assert.equal(stopped,false);
+  release();assert.deepEqual(await stop,{clean:true});await running;
+  assert.deepEqual([one(d).sealed,one(d).uploaded,one(d).frontier.seq,d.status().running],[0,0,2,false]);
+  r.mode=null;j.append(s,'event',3);
+  assert.equal(await d.tick(),false);assert.equal(r.calls.length,1);     // stopped: nothing new starts
+  const again=f.drain(j,r);await settle(again);assert.deepEqual(r.bodies,[1,2,3]);
+});
+
+check('10 a stop that runs out of time leaves the batch sealed; the restart publishes it exactly once',async t=>{
+  const f=fixture(t),r=remote(),env={};let j=f.open(env),s=j.bind('audit',github);
+  const d=f.drain(j,r,{stopMs:30});
+  j.append(s,'event',1);
+  let release;const entered=new Promise(ok=>{r.mode=b=>new Promise(done=>{const out=r.apply(b);release=()=>done(out);ok();});});
+  const running=d.tick();await entered;                       // applied remotely, answer still on the wire
+  assert.deepEqual(await d.stop(),{clean:false});
+  assert.equal(j.read(`${s}/1-1`).state,'sealed');
+  j.close();release();await running;                          // the late answer meets a closed journal: no half state
+  j=f.open(env);r.mode=null;
+  assert.equal(j.read(`${s}/1-1`).state,'sealed');
+  const again=f.drain(j,r);await settle(again);
+  assert.deepEqual(r.bodies,[1]);assert.equal(r.receipts.size,1);
+  assert.deepEqual([one(again).sealed,one(again).frontier.seq,one(again).last_published.state],[0,1,'already_published']);
+});
+
+check('status reports every bound stream, and start() drains on its own timer',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
+  const d=f.drain(j,r,{pollMs:10});
+  assert.deepEqual(d.status(),{running:false,lock_retries:0,streams:[{stream:s,sink:'audit',active:true,destination:github,
+    pending:0,sealed:0,uploaded:0,frontier:{seq:0,sha256:null},last_published:null,last_error:null,halted:false,next_retry_at:null}]});
+  j.append(s,'event',1);d.start();d.start();assert.equal(d.status().running,true);
+  for(let i=0;i<200&&!r.bodies.length;i++)await new Promise(done=>setTimeout(done,10));
+  j.append(s,'event',2);
+  for(let i=0;i<200&&r.bodies.length<2;i++)await new Promise(done=>setTimeout(done,10));
+  assert.deepEqual(await d.stop(),{clean:true});
+  assert.deepEqual(r.bodies,[1,2]);
+  assert.deepEqual(one(d).last_published,{batch:`${s}/2-2`,at:new Date(f.clock).toISOString(),state:'published',commit_sha:'c'.repeat(40)});
+});
+
+// ---- 11: the local.mjs test switch. The real entry point as a child process, no network needed. ----
+const LOCAL=fileURLToPath(new URL('../local.mjs',import.meta.url));
+const hello=[{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'t',version:'1'}}},
+  {jsonrpc:'2.0',method:'notifications/initialized'},{jsonrpc:'2.0',id:2,method:'tools/list'}].map(m=>JSON.stringify(m));
+// Ends the input once `until()` is true (or at once when there is nothing to wait for).
+function runLocal(extra,until=()=>true){
+  return new Promise(resolve=>{
+    const env={PATH:process.env.PATH,SYSTEMROOT:process.env.SYSTEMROOT,TEMP:process.env.TEMP,TMP:process.env.TMP,
+      HOME:process.env.HOME,USERPROFILE:process.env.USERPROFILE,MCP_GH_PAT:'not-a-real-token',REMOTE_MCP_URL:'off',
+      ALLOWED_OWNERS:'probe',AUDIT_SINK:'off',...extra};
+    const child=spawn(process.execPath,[LOCAL],{env,stdio:['pipe','pipe','pipe']});
+    let out='',err='',waited=0;
+    child.stdout.on('data',c=>{out+=c;});child.stderr.on('data',c=>{err+=c;});
+    child.on('close',code=>resolve({code,out,err}));
+    for(const l of hello)child.stdin.write(l+'\n');
+    const poll=setInterval(()=>{if(until()||(waited+=50)>=30000){clearInterval(poll);child.stdin.end();}},50);
+  });
+}
+const temp=t=>{
+  const tmp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'switch-')));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5}));return tmp;
+};
+
+test('journal drain: 11 local.mjs names the drain once, behind the exact test switch',()=>{
+  const source=fs.readFileSync(LOCAL,'utf8'),hits=source.split('\n').filter(l=>/journal/i.test(l)&&!l.trim().startsWith('//'));
+  assert.deepEqual(hits,['if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });']);
+});
+test('journal drain: 11 switch off (unset or any value but "1"): same stdout and stderr, no journal created',{timeout:120000},async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),base=await runLocal({});
+  assert.equal(base.code,0);assert.equal(base.out.trimEnd().split('\n').length,2);assert.equal(JSON.parse(base.out.split('\n')[0]).id,1);
+  for(const value of [undefined,'','0','true','on','1 ','01']){
+    const r=await runLocal({MCP_JOURNAL_DIR:dir,...(value===undefined?{}:{MCP_JOURNAL_DRAIN_TEST:value})});
+    assert.equal(r.code,0);assert.equal(r.out,base.out);assert.equal(r.err,base.err);
+    assert.equal(fs.existsSync(dir),false);
+  }
+  assert.ok(!/journal/i.test(base.err));
+});
+test('journal drain: 11 switch on without MCP_JOURNAL_DIR: says so on stderr, stdout unchanged',{timeout:60000},async()=>{
+  const base=await runLocal({}),r=await runLocal({MCP_JOURNAL_DRAIN_TEST:'1'});
+  assert.equal(r.code,0);assert.equal(r.out,base.out);
+  assert.match(r.err,/journal drain \(test switch\): MCP_JOURNAL_DIR is not set; drain not started/);
+});
+test('journal drain: 11 switch on without node:sqlite: one notice, no journal, stdout unchanged',
+  {skip:supported&&'unsupported runtime only',timeout:60000},async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),base=await runLocal({});
+  const r=await runLocal({MCP_JOURNAL_DRAIN_TEST:'1',MCP_JOURNAL_DIR:dir});
+  assert.equal(r.code,0);assert.equal(r.out,base.out);assert.equal(fs.existsSync(dir),false);
+  assert.match(r.err,/journal: unavailable/);assert.ok(!/drain \(test switch\): started/.test(r.err));
+});
+check('11 switch on: local.mjs replays a journal left by an earlier run, once, while serving the same stdout',async t=>{
+  const tmp=temp(t),dir=path.join(tmp,'journal'),root=path.join(tmp,'out');fs.mkdirSync(root);
+  const j=openJournalBatch({dir,env:{},now:()=>start}),s=j.bind('audit',{kind:'file',path:root});
+  j.append(s,'event',event(1));j.append(s,'event',event(2));j.close();
+  const receipt=path.join(root,'.mcp-receipts/v1',s,'1-2.json'),base=await runLocal({});
+  const on={MCP_JOURNAL_DRAIN_TEST:'1',MCP_JOURNAL_DIR:dir};
+  const idle=()=>{                                              // published, acknowledged and pruned
+    if(!fs.existsSync(receipt))return false;
+    const k=openJournalBatch({dir,env:{}});try{return k.status(s).frontier.seq===2&&k.status(s).acked===0;}catch{return false;}finally{k.close();}
+  };
+  const r=await runLocal(on,idle);
+  assert.equal(r.code,0);assert.equal(r.out,base.out);assert.match(r.err,/journal drain \(test switch\): started/);
+  assert.deepEqual(lines(root),['t1','t2']);assert.equal(idle(),true);
+  const again=await runLocal(on);                               // nothing left: a second start changes nothing
+  assert.equal(again.code,0);assert.equal(again.out,base.out);assert.deepEqual(lines(root),['t1','t2']);
+  assert.deepEqual(fs.readdirSync(path.join(root,'.mcp-receipts/v1',s)),['1-2.json']);
+});
