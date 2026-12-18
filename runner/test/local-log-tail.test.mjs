@@ -171,6 +171,10 @@ globalThis.fetch = async (input, init = {}) => {
   // stuck: the search request never comes back; stuckall: neither does any write to the log repository
   if ((MODE === "stuck" || MODE === "stuckall") && u.pathname.startsWith("/search/")) { fs.writeFileSync(OUT + ".slow", "1"); await sleep(600000); }
   if (MODE === "stuckall" && method !== "GET" && u.pathname.startsWith("/repos/" + SPEC)) { fs.writeFileSync(OUT + ".write", "1"); await sleep(600000); }
+  // release: the search request is held until the test lets it go (the file OUT.release); releaseall: and every write
+  // to the log repository never comes back
+  if ((MODE === "release" || MODE === "releaseall") && u.pathname.startsWith("/search/")) { fs.writeFileSync(OUT + ".slow", "1"); while (!fs.existsSync(OUT + ".release")) await sleep(10); }
+  if (MODE === "releaseall" && method !== "GET" && u.pathname.startsWith("/repos/" + SPEC)) { fs.writeFileSync(OUT + ".write", "1"); await sleep(600000); }
   let res;
   if (SHARED) {
     // two servers, ONE repository: the first ref update of each waits until both have reached theirs, so both were
@@ -859,6 +863,50 @@ test("one time limit for the whole stop: a call that never ends AND a last uploa
   assert.ok(took <= LIMIT, `the whole stop took ${took} ms: at most ONE limit of ${LIMIT} ms`);
   assert.ok(took >= LIMIT / 2 - 100, `both waits really ran (${took} ms)`);
   assert.equal(r.state.head, r.state.root, "nothing reached the branch");
+});
+
+test("end of input, then SIGTERM, and the held call ends DURING the signal's wait: the last writes still run inside the ONE time limit, and the tail is written", { skip: NO_SIGNALS }, async (t) => {
+  // The end of input started its own wait for the call (no limit); the signal started the bounded one. When the call
+  // ends, both waits end together - the last writes must get what is left of the signal's limit, not a fresh one.
+  const LIMIT = 3000, RELEASE = 600;
+  const run = async (mode) => {
+    let killedAt = 0, exitedAt = 0;
+    const r = await runLocal(t, { LOCAL_LOG_TAIL: "on", P3_FAKE_MODE: mode, AUDIT_SHUTDOWN_MS: String(LIMIT) }, { drive: async (child, { state, send }) => {
+      child.once("close", () => { exitedAt = Date.now(); });
+      send(SEARCH);
+      await waitFor("the search request", () => fs.existsSync(state + ".slow"));
+      child.stdin.end();
+      await new Promise((res) => setTimeout(res, 300));
+      assert.equal(child.exitCode, null);
+      killedAt = Date.now();
+      child.kill("SIGTERM");
+      await new Promise((res) => setTimeout(res, RELEASE));
+      fs.writeFileSync(state + ".release", "1"); // the call ends now, in the middle of the signal's wait
+    } });
+    assert.equal(r.code, 0, mode + ": " + r.err.slice(-400));
+    assert.equal(r.signal, null, mode);
+    return { r, took: exitedAt - killedAt };
+  };
+  { // the last upload never comes back: the whole stop still ends inside one limit
+    const { r, took } = await run("releaseall");
+    assert.ok(fs.existsSync(r.statePath + ".write"), "the last upload was started (and held)");
+    assert.ok(took >= RELEASE, `the call was waited for (${took} ms)`);
+    assert.ok(took <= LIMIT + 150, `the whole stop took ${took} ms: at most ONE limit of ${LIMIT} ms`);
+    assert.ok(r.replies.some((m) => m.id === 1 && m.result && !m.result.isError), "the call was answered");
+    assert.equal(r.state.head, r.state.root, "nothing reached the branch");
+  }
+  { // the last upload works: it is written, once, with the call's record in it, soon after the call ended
+    const { r, took } = await run("release");
+    assert.ok(took >= RELEASE && took < LIMIT / 2 + 500, `no waiting after the call ended (${took} ms)`);
+    assert.ok(r.replies.some((m) => m.id === 1 && m.result && !m.result.isError), "the call was answered");
+    assert.equal(r.state.history.length, 1, "the final tail was written: one commit");
+    const body = bodyOf(Object.values(r.files)[0]);
+    for (const l of body) assert.match(l, DIAG_LINE, l);
+    const sigAt = body.findIndex((l) => / info stopping signal=sigterm pending=1$/.test(l));
+    const callAt = body.findIndex((l) => / info message method=tools\/call outcome=ok ms=\d+$/.test(l));
+    assert.ok(sigAt >= 0 && callAt > sigAt, "the call's record comes after the stop and is in the final tail: " + body.join(" | "));
+    assert.equal(body.filter((l) => / stopping /.test(l)).length, 2, "one record for the end of input, one for the signal");
+  }
 });
 
 test("repeated signals: SIGTERM, SIGTERM, SIGINT with a call still running -> one stop, one 'stopping' record, one final upload", { skip: NO_SIGNALS }, async (t) => {

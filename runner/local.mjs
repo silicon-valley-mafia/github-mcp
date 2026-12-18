@@ -251,6 +251,9 @@ rl.on("close", async () => {
   if (liveLog && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
   if (liveLog) diag("stopping", { signal: "eof", pending: pending.size });
   await Promise.allSettled([...pending]);
+  // a signal came while this was waiting: its stop owns the time limit - the last writes run inside what is left of
+  // it, never from here with a fresh one (the call may well have ended during the signal's wait)
+  if (stopping) return stopping;
   finish();
 });
 if (liveLog) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
