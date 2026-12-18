@@ -2610,7 +2610,9 @@ for (const [name, make] of BACKENDS) {
     const deny = (reason, extra = {}) => obs({ decision: "deny", reason, ...extra });
     const counts = () => { const { samples, ...c } = d.command({ type: "status" }).observe; return c; };
     const samples = () => d.command({ type: "status" }).observe.samples;
-    const seed = () => { d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only", label: "SECRET-LABEL" } }, { id: ID2, classic: null }])); enable(d); };
+    // 3f-4: seeded and switched on ten minutes BEFORE the test clock, so that decisions inside the 5-minute window are
+    // not older than the gate change (a decision older than the newest gate / grant change is "state_changed")
+    const seed = () => { const t = clock.t; clock.t = t - 10 * MIN; d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only", label: "SECRET-LABEL" } }, { id: ID2, classic: null }])); enable(d); clock.t = t; };
     const grant = () => { const row = rowOf(storage, ID); assert.equal(d.command({ type: "start", request_id: "g1", id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: 1, duration_minutes: 60, patch: { tier: "read-write" } }).receipt.ok, true); };
     return { storage, clock, d, obs, deny, counts, samples, seed, grant };
   };
@@ -2662,13 +2664,14 @@ for (const [name, make] of BACKENDS) {
     ok(w.deny("rate_limited"), "matched"); // not a permission refusal: no grant changes it
     ok(w.deny("bad_arguments"), "matched");
     assert.deepEqual(w.samples().at(-1), { at: new Date(w.clock.t).toISOString(), kind: "call", class: "grant_difference", field: "elevated", classic: "deny", reason: "tier_too_low", model: "active" });
-    // the decision's OWN clock decides: before the grant started the model had no grant either
-    ok(w.deny("tier_too_low", { at: new Date(w.clock.t - 2 * MIN).toISOString() }), "matched");
+    // 3f-4 (review finding 2): a decision made BEFORE the grant started is not classified against the later grant
+    // state (it used to be compared as "no grant then" from state that had changed since): uncomparable, state_changed
+    assert.deepEqual(w.d.command(w.deny("tier_too_low", { at: new Date(w.clock.t - 2 * MIN).toISOString() })), { ok: true, shadow_only: true, observed: "uncomparable", why: "state_changed" });
     // after the grant ended (61 minutes on) the same refusal matches again
     w.clock.t += 61 * MIN;
     ok(w.deny("tier_too_low"), "matched");
     assert.equal(restOf(w.storage), withGrant, "the grant, its row and the gate are exactly as they were: an observation settles / ends nothing");
-    assert.deepEqual(w.counts(), { ...ZERO, sampled: 14, compared: 14, matched: 10, mismatched: 4 });
+    assert.deepEqual(w.counts(), { ...ZERO, sampled: 14, compared: 13, matched: 9, mismatched: 4, uncomparable: 1 });
     assert.equal(obsRows(w.storage).length, 1);
     // a restart keeps the numbers
     const d2 = mk(w.storage, w.clock);
@@ -2806,11 +2809,13 @@ for (const [name, make] of BACKENDS) {
     const at = (min) => new Date(T0 + min * MIN).toISOString();
     const obs = (extra = {}) => ({ type: "observe", observation: { id: ID, generation: null, kind: "call", tool: "list_files", decision: "allow", reason: "ok", at: at(30), ...extra } });
     const status = () => d.command({ type: "status" }).observe;
-    assert.deepEqual([...OBSERVE_UNCOMPARABLE], ["row_changed"], "the closed list");
+    assert.deepEqual([...OBSERVE_UNCOMPARABLE], ["row_changed", "bad_grant", "state_changed"], "the closed list (3f-4 added two)");
     assert.ok(!OBSERVE_CLASSES.includes("row_changed"), "not a difference class: it is never a mismatch");
-    // minute 1: the connection is seeded ON
+    // minute 1: the connection is seeded ON (3f-4: the feature switch is set at minute 20, before every decision below)
+    clock.t = T0 + 20 * MIN;
     d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }]));
     enable(d);
+    clock.t = T0 + 30 * MIN;
     assert.equal(rowOf(storage, ID).profile.enabled, true);
     assert.deepEqual(d.command(obs()), { ok: true, shadow_only: true, observed: "matched" });
     // minute 27: classic ALLOWED a call (the connection was on). Minute 28: an admin switched it off. Minute 29: the
@@ -2835,5 +2840,155 @@ for (const [name, make] of BACKENDS) {
     assert.ok(!JSON.stringify(obsRows(storage)).includes("row_changed"), "the reason is in the reply only; the record keeps the count");
     // other uncomparable cases carry no reason (unchanged)
     assert.deepEqual(d.command(obs({ id: "dddddddddddddddd" })), { ok: true, shadow_only: true, observed: "uncomparable" });
+  });
+}
+
+// ---------- step 3f-4 (review #453 findings 2 + 3): never classified against LATER state, never against a damaged grant ----------
+import { CHANGE_GATE, changeKey, grantIntegrity } from "../src/timed-shadow-do.js";
+for (const [name, make] of BACKENDS) {
+  const world3f4 = () => {
+    const storage = make(), clock = { t: T0 + 20 * MIN };
+    const d = mk(storage, clock);
+    const at = (min) => new Date(T0 + min * MIN).toISOString();
+    const go = (min) => { clock.t = T0 + min * MIN; };
+    const obs = (extra = {}) => ({ type: "observe", observation: { id: ID, generation: null, kind: "call", tool: "list_files", decision: "allow", reason: "ok", at: new Date(clock.t).toISOString(), ...extra } });
+    const deny = (reason, extra = {}) => obs({ decision: "deny", reason, ...extra });
+    const see = (c) => d.command(c);
+    const status = () => d.command({ type: "status" }).observe;
+    d.command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }, { id: ID2, classic: { tier: "read-only" } }]));
+    enable(d); // minute 20: the gate's last change before the tests
+    const grant = (rid = "g1") => { const row = rowOf(storage, ID); const r = d.command({ type: "start", request_id: rid, id: ID, generation: row.generation, base_rev: row.row_rev, stop_epoch: gateOf(storage).stop_epoch, duration_minutes: 60, patch: { tier: "read-write" } }); assert.equal(r.receipt.ok, true); return r.receipt.grant_id; };
+    return { storage, clock, d, at, go, obs, deny, see, status, grant };
+  };
+  const UNC = (why) => ({ ok: true, shadow_only: true, observed: "uncomparable", ...(why ? { why } : {}) });
+  const SEEN = (observed) => ({ ok: true, shadow_only: true, observed });
+
+  test(`[${name}] 3f-4 finding 2: a grant ended one minute AFTER the decision - the same observation is "grant_difference" when delivered before the end and "uncomparable" (state_changed) after it, never "matched"`, () => {
+    for (const order of ["before the end", "after the end"]) {
+      const w = world3f4();
+      w.go(30); const gid = w.grant();
+      // minute 40: classic refused a write (tier_too_low) while the shadow grant was live
+      const decision = w.deny("tier_too_low", { tool: "create_or_update_file", at: w.at(40) });
+      if (order === "before the end") { w.go(40.5); assert.deepEqual(w.see(decision), SEEN("mismatched"), order); assert.equal(w.status().samples.at(-1).class, "grant_difference"); }
+      // minute 41: the owner ends the grant
+      w.go(41);
+      assert.equal(w.d.command({ type: "end", request_id: "e1", id: ID, generation: 1, grant_id: gid, grant_rev: 1 }).ok, true);
+      assert.equal(activeOn(w.storage, ID).length, 0);
+      assert.deepEqual(syncOf(w.storage, changeKey(ID)), { at: w.at(41) }, "the change mark was written with the end");
+      const before = restOf(w.storage), samples = w.status().samples.length;
+      w.go(42);
+      assert.deepEqual(w.see(decision), UNC("state_changed"), order + ": was 'matched' before 3f-4");
+      assert.deepEqual(w.see(w.obs({ at: w.at(40) })), UNC("state_changed"), "any decision older than the end");
+      assert.deepEqual(w.see(w.deny("connection_disabled", { at: w.at(40.9) })), UNC("state_changed"), "also a would-be baseline drift");
+      // a decision made AT the end instant or later is compared against the state it saw
+      assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(41) })), SEEN("matched"));
+      assert.deepEqual(w.see(w.deny("tier_too_low")), SEEN("matched"));
+      // another connection is not affected by this connection's grant
+      assert.deepEqual(w.see(w.obs({ id: ID2, at: w.at(40) })), SEEN("matched"));
+      assert.equal(w.status().samples.length, samples, "uncomparable leaves no sample");
+      assert.equal(restOf(w.storage), before, "comparing wrote nothing but the counter record");
+      assert.equal(obsRows(w.storage).length, 1, "the observe table holds the one stats record (the change marks are not in it)");
+      assert.doesNotMatch(JSON.stringify(obsRows(w.storage)), new RegExp(`${ID}|chg:|state_changed`));
+    }
+  });
+
+  test(`[${name}] 3f-4 finding 2: a decision made before the grant started, and one made before a cutoff that was recorded later, are "uncomparable" (state_changed)`, () => {
+    const w = world3f4();
+    w.go(30); w.grant();
+    assert.deepEqual(syncOf(w.storage, changeKey(ID)), { at: w.at(30) }, "start = a grant change of this connection");
+    w.go(31);
+    assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(29) })), UNC("state_changed"), "before the start");
+    assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(30) })), SEEN("mismatched"), "at the start instant: the grant was live");
+    // the cutoff passes at minute 90 without anything recorded: decisions after it still compare (ended, not elevated)
+    w.go(91);
+    assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(90.5) })), SEEN("matched"));
+    assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(89) })), SEEN("mismatched"), "before the cutoff the grant was live, and nothing has changed since");
+  });
+
+  test(`[${name}] 3f-4 finding 2: a /wake refusal made during a Stop is "uncomparable" in both delivery orders - during the Stop, and (state_changed) after the Resume; never baseline_drift`, () => {
+    const w = world3f4();
+    const mirror = (o) => { const r = w.d.command({ type: "mirror", request_id: mirrorRid(o), observation: o }); assert.equal(r.ok, true, JSON.stringify(r)); return r; };
+    w.go(30);
+    mirror({ kind: "stop", stop_at: w.at(30), observed_at: w.at(30) });
+    // minute 31: classic refused /wake because of the Stop
+    const refusal = w.deny("connection_off", { kind: "wake", tool: null, at: w.at(31) });
+    w.go(32);
+    assert.deepEqual(w.see(refusal), UNC(), "delivered during the Stop");
+    w.go(33);
+    mirror({ kind: "resume", stop_at: w.at(30), observed_at: w.at(33) });
+    assert.equal(gateOf(w.storage).stop_active, false);
+    const before = restOf(w.storage);
+    w.go(34);
+    assert.deepEqual(w.see(refusal), UNC("state_changed"), "delivered after the Resume: was baseline_drift before 3f-4");
+    assert.deepEqual(w.see(w.obs({ at: w.at(32.9) })), UNC("state_changed"));
+    // a decision made before the Stop (minute 29.5) is older than the Stop: not compared either
+    assert.deepEqual(w.see(w.obs({ at: w.at(29.5) })), UNC("state_changed"));
+    // from the Resume on, decisions are compared again
+    assert.deepEqual(w.see(w.obs({ at: w.at(33) })), SEEN("matched"));
+    assert.deepEqual(w.see(w.deny("connection_off", { kind: "wake", tool: null })), SEEN("mismatched"), "a real disagreement after the Resume is still drift");
+    assert.deepEqual(w.status().samples.map((x) => x.at), [w.at(34)], "only the real one left a sample");
+    assert.equal(restOf(w.storage), before);
+  });
+
+  test(`[${name}] 3f-4 finding 2: the feature switch / a gate epoch move after the decision = "uncomparable" (state_changed); the mark is written with the change and only moves forward; a damaged mark is never "no change"`, () => {
+    const w = world3f4();
+    assert.deepEqual(syncOf(w.storage, CHANGE_GATE), { at: w.at(20) }, "written by the switch-on of minute 20");
+    assert.equal(syncOf(w.storage, changeKey(ID)), null, "no grant change yet: no connection mark");
+    w.go(30);
+    assert.deepEqual(w.see(w.obs({ at: w.at(26) })), SEEN("matched"), "control: nothing changed since minute 20");
+    w.go(32);
+    const epoch = gateOf(w.storage).stop_epoch;
+    const off = w.d.command({ type: "feature", request_id: "admin:feature-off-1", enabled: false });
+    assert.equal(off.ok, true, JSON.stringify(off));
+    assert.equal(gateOf(w.storage).feature_enabled, false);
+    assert.equal(gateOf(w.storage).stop_epoch, epoch + 1);
+    assert.deepEqual(syncOf(w.storage, CHANGE_GATE), { at: w.at(32) });
+    w.go(33);
+    assert.deepEqual(w.see(w.obs({ at: w.at(31) })), UNC("state_changed"));
+    assert.deepEqual(w.see(w.obs({ at: w.at(32) })), SEEN("matched"), "at the change instant or later: compared");
+    // a damaged change mark: nothing is compared (and nothing is written over)
+    for (const junk of ["not json", "{}", JSON.stringify({ at: "soon" }), JSON.stringify({ at: w.at(1), extra: 1 }), "[]"]) {
+      for (const key of [CHANGE_GATE, changeKey(ID)]) {
+        const kept = w.storage._tables().get("sync").get(key);
+        w.storage.sql.exec(SQL.upsertKV("sync"), key, junk);
+        assert.deepEqual(w.see(w.obs()), UNC(), key + " " + junk);
+        if (kept === undefined) w.storage._drop("sync", key); else w.storage.sql.exec(SQL.upsertKV("sync"), key, kept);
+      }
+    }
+    assert.deepEqual(w.see(w.obs()), SEEN("matched"));
+    assert.deepEqual(w.status().samples, []);
+  });
+
+  test(`[${name}] 3f-4 finding 3: a stored grant with damaged terms is "uncomparable" (bad_grant) before its start, while live and after its cutoff - exactly where read() says terms_mismatch; never "matched"`, () => {
+    assert.equal(typeof grantIntegrity, "function", "the one shared at-issuance check");
+    for (const [what, tamper] of [["other hash", (g) => { g.terms_hash = "0".repeat(32); }], ["other patch", (g) => { g.patch = { tier: "full" }; }]]) {
+      const w = world3f4();
+      w.go(30); const gid = w.grant();
+      // control (undamaged): after the cutoff the refusal matches
+      w.go(31);
+      assert.deepEqual(w.see(w.deny("tier_too_low")), SEEN("mismatched"), what + ": control, live grant");
+      const g = JSON.parse(w.storage._tables().get("grants").get(gid)); tamper(g);
+      w.storage.sql.exec(SQL.upsertGrant, gid, g.connection_id, g.state, null, JSON.stringify(g));
+      const before = restOf(w.storage), n = w.status().samples.length;
+      // minute 31: a decision made BEFORE the grant's start (admit alone says "not started" and hides the damage)
+      assert.equal(w.d.read(ID).detail, "terms_mismatch", what);
+      assert.deepEqual(w.see(w.deny("tier_too_low", { at: w.at(29) })), UNC("bad_grant"), what + ": before start");
+      assert.deepEqual(w.see(w.obs({ at: w.at(29) })), UNC("bad_grant"), what + ": before start, allowed");
+      // while live
+      assert.deepEqual(w.see(w.deny("tier_too_low")), UNC("bad_grant"), what + ": live");
+      // after the cutoff (minute 90): admit alone says "ended" and hides the damage - it used to be "matched"
+      for (const min of [90, 91, 600]) {
+        w.go(min);
+        assert.equal(w.d.read(ID).detail, "terms_mismatch", what + " @" + min);
+        assert.deepEqual(w.see(w.deny("tier_too_low")), UNC("bad_grant"), what + ": after cutoff @" + min);
+        assert.deepEqual(w.see(w.obs()), UNC("bad_grant"), what + ": after cutoff @" + min + ", allowed");
+        assert.deepEqual(w.see(w.deny("connection_disabled")), UNC("bad_grant"), what + ": no drift sample either");
+      }
+      assert.equal(w.status().samples.length, n, "no sample");
+      assert.equal(w.status().matched, 0, "never matched");
+      assert.equal(restOf(w.storage), before, "nothing but the counter record was written");
+      // the other connection (no grant) still compares
+      assert.deepEqual(w.see(w.obs({ id: ID2 })), SEEN("matched"));
+    }
   });
 }

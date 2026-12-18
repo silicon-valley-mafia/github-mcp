@@ -91,7 +91,22 @@ const OBSERVE_OFF = ["connection_off", "connection_disabled", "connection_expire
 const OBSERVE_NOT_PERMISSION = ["rate_limited", "bad_arguments", "code_locked"]; // refusals no grant could change
 // 3f-2 (bridge answer 4): the named reasons an observation is not compared (closed). Reported in the command's reply
 // only ("why"); the stored record keeps the count.
-export const OBSERVE_UNCOMPARABLE = Object.freeze(["row_changed"]);
+export const OBSERVE_UNCOMPARABLE = Object.freeze(["row_changed", "bad_grant", "state_changed"]);
+// 3f-4 (review #453 finding 2): the instant of the newest comparison-relevant change, kept in the sync table (already
+// keyed by connection; the observe table stays id-free) and written by #persist in the SAME transaction as the change itself: one mark per connection
+// (its newest grant start / extension / end) and one for the gate (Stop, Resume, feature switch = any gate epoch
+// move). {at}; it only moves forward. #compare reads two of them (one row each) - never the ended grants.
+export const CHANGE_GATE = "chg:gate";
+export const changeKey = (connection_id) => "chg:" + connection_id;
+// 3f-4 (finding 3): the ONE at-issuance integrity check of a stored grant, shared by read() and #compare: at its own
+// start instant, with this row's versions and the STORED gate epoch, it must be a fully valid elevation (identity,
+// versions, interval, liveness at issuance, canonical patch, terms hash). -> "active" or the reason it is not.
+export function grantIntegrity(state, row, g, connection_id) {
+  return timedDecision({ ...row.profile, enabled: true }, g, {
+    now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev,
+    stop_epoch: state.stop_epoch, stop_active: false, feature_enabled: true, // fix 3: the STORED gate epoch
+  }).reason;
+}
 export function observeShape(o) {
   return isObj(o) && Object.keys(o).sort().join(",") === "at,decision,generation,id,kind,reason,tool" && typeof o.id === "string" && CONN_ID.test(o.id)
     && (o.generation === null || (Number.isSafeInteger(o.generation) && o.generation >= 1)) && OBSERVE_KINDS.includes(o.kind)
@@ -259,7 +274,18 @@ export class TimedShadowCore {
   #persist(bodies, state, events) {
     const { rows, grants, receipts, ...gate } = state;
     const gateBody = JSON.stringify(gate);
-    if (bodies.epochs.get(GATE) !== gateBody) this.sql.exec(SQL.upsertKV("epochs"), GATE, gateBody);
+    // 3f-4: when this change was recorded = the newest stamp of its own events (every reducer change emits one)
+    let evAt = -Infinity;
+    for (const ev of events) if (ev && ISO(ev.recorded_at)) evAt = Math.max(evAt, Date.parse(ev.recorded_at));
+    const recAt = () => (Number.isFinite(evAt) ? evAt : this.#nowMs());
+    const changes = new Map(); // mark id -> instant (ms)
+    const note = (k, ms) => { if (Number.isFinite(ms) && !(changes.get(k) >= ms)) changes.set(k, ms); };
+    if (bodies.epochs.get(GATE) !== gateBody) {
+      this.sql.exec(SQL.upsertKV("epochs"), GATE, gateBody);
+      let old = null;
+      try { old = bodies.epochs.has(GATE) ? JSON.parse(bodies.epochs.get(GATE)) : null; } catch { old = null; }
+      if (!isObj(old) || ["stop_epoch", "stop_active", "feature_enabled"].some((k) => old[k] !== gate[k])) note(CHANGE_GATE, recAt());
+    }
     for (const [id, rec] of Object.entries(rows)) { const b = JSON.stringify(rec); if (bodies.rows.get(id) !== b) this.sql.exec(SQL.upsertKV("rows"), id, b); }
     for (const [id, rec] of Object.entries(receipts)) if (bodies.receipts.get(id) !== JSON.stringify(rec)) this.#putReceipt(id, rec, state);
     for (const [id, g] of Object.entries(grants)) {
@@ -271,6 +297,13 @@ export class TimedShadowCore {
       // fix 5: leaving "active" queues ONE row; the flags are released later in bounded batches (#release). A grant
       // never becomes active again (no resurrection), and receipts written with an active grant get the flag at write.
       if (before === "active" && g.state !== "active") this.sql.exec(SQL.enqueueRelease, id);
+      // 3f-4: an ended grant changed the connection at its end instant (and when that was recorded, if later: a
+      // lapsed cutoff recorded late is still a change of the stored state); a started / extended one when recorded
+      note(changeKey(g.connection_id), g.state === "active" ? Math.max(recAt(), before === null && ISO(g.start_at) ? Date.parse(g.start_at) : -Infinity)
+        : Math.max(ISO(g.ended_at) ? Date.parse(g.ended_at) : -Infinity, ISO(g.recorded_at) ? Date.parse(g.recorded_at) : recAt()));
+    }
+    for (const [k, ms] of changes) {
+      if (!(this.#changeAt(k) >= ms)) this.sql.exec(SQL.upsertKV("sync"), k, JSON.stringify({ at: new Date(ms).toISOString() }));
     }
     for (const ev of events) {
       if (!ev || typeof ev.event_id !== "string" || !ev.event_id) throw new Error("event without id");
@@ -993,6 +1026,15 @@ export class TimedShadowCore {
   }
 
   // ---------- step 3f-1: observe ----------
+  #nowMs() { try { const t = this.clock(); return validClock(t) ? t : NaN; } catch { return NaN; } }
+  // 3f-4: one change mark (ms; -Infinity = never written). A damaged mark is damage, never "no change".
+  #changeAt(k) {
+    const r = this.#rows(SQL.byId("sync"), k);
+    if (!r.length) return -Infinity;
+    const m = this.#parse(r[0].body);
+    if (!isObj(m) || Object.keys(m).join(",") !== "at" || !ISO(m.at)) throw new Corrupt("bad_record");
+    return Date.parse(m.at);
+  }
   #observeStats() {
     const r = this.#rows(SQL.byId(OBSERVE_TABLE), OBSERVE_MARK);
     if (!r.length) return observeEmpty();
@@ -1028,6 +1070,18 @@ export class TimedShadowCore {
       // (it used to show as a false baseline_drift until the next reconcile)
       const sm = this.#syncMark(o.id);
       if (!sm || Math.max(Date.parse(sm.snapshot_at), own(sm, "src") ? Date.parse(sm.src) : -Infinity) > clock) return { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[0] };
+      // 3f-4 (finding 3): a stored grant that fails the at-issuance integrity check read() uses is never compared
+      // (admit() alone masks the damage before the grant's start and after its cutoff)
+      const g = activeGrantOf(S.state, o.id);
+      if (g && grantIntegrity(S.state, row, g, o.id) !== "active") return { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[1] };
+      // 3f-4 (finding 2): never classify against state that changed AFTER the decision's clock - the active grant
+      // started after it, the connection's newest grant change (start / extension / end) or the gate (the mirrored
+      // Stop / Resume, the feature switch, any gate epoch move) is newer than it. Bounded: three single-row reads.
+      const changed = { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[2] };
+      if (g && !(Date.parse(g.start_at) <= clock)) return changed;
+      const gm = this.#syncMark(STOP_MARK);
+      if (gm && Math.max(Date.parse(gm.stop_at), own(gm, "seen") ? Date.parse(gm.seen) : -Infinity) > clock) return changed;
+      if (this.#changeAt(CHANGE_GATE) > clock || this.#changeAt(changeKey(o.id)) > clock) return changed;
       const a = admit(L.raw, o.id, clock);
       if (!a.available || !VERIFIED_REASONS.includes(a.reason)) return unc;
       const p = row.profile;
@@ -1091,11 +1145,8 @@ export class TimedShadowCore {
       const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
       const g = row && !row.deleted ? activeGrantOf(state, connection_id) : null;
       if (g) {
-        const check = timedDecision({ ...row.profile, enabled: true }, g, {
-          now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev,
-          stop_epoch: state.stop_epoch, stop_active: false, feature_enabled: true, // fix 3: the STORED gate epoch
-        });
-        if (check.reason !== "active") return unavailable(check.reason);
+        const check = grantIntegrity(state, row, g, connection_id); // 3f-4: the helper #compare shares
+        if (check !== "active") return unavailable(check);
       }
       const a = admit(L.raw, connection_id, now);
       if (!a.available) return a.reason === "corrupt_state" ? unavailable("corrupt_state") : { ok: false, available: false, shadow_only: true, reason: code(a.reason) };
