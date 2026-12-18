@@ -251,10 +251,12 @@ test("3f-1 purity: timed-tap.js imports only the mirror module, names no binding
   const p = observeShadow({ TIMED_SHADOW: b.ns }, { x: 1 });
   assert.ok(p instanceof Promise);
   assert.deepEqual(b.calls.command, [{ type: "observe", observation: { x: 1 } }]);
-  // dark: no other source file (index.js included) names the tap module or its entry points
+  // 3f-2 (wired): index.js is the ONLY other source file that names the tap module, and it uses observe() alone;
+  // no file but the mirror module and the tap names the RPC helper
   for (const f of fs.readdirSync(dir).filter((x) => /\.m?js$/.test(x) && x !== "timed-tap.js")) {
     const s = codeOnly(fs.readFileSync(new URL(f, dir), "utf8"));
-    assert.doesNotMatch(s, /timed-tap|tapConfig/, f + ": 3f-1 adds no hook");
+    if (f !== "index.js") assert.doesNotMatch(s, /timed-tap/, f + ": only index.js imports the tap");
+    assert.doesNotMatch(s, /tapConfig/, f);
     if (f !== "timed-mirror.js") assert.doesNotMatch(s, /observeShadow/, f);
   }
 });

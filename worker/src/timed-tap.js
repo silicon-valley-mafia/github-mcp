@@ -1,5 +1,5 @@
-// Timed access step 3f-1: the sampled observation tap (plan sections 1 and 3). DARK: nothing imports this module yet
-// (the hook in index.js is 3f-2). Shadow only: classic alone decides; nothing here can change a reply.
+// Timed access step 3f-1: the sampled observation tap (plan sections 1 and 3). Since 3f-2 index.js (and
+// nothing else) calls observe() at its already-made decisions; off by default. Shadow only: classic alone decides; nothing here can change a reply.
 //
 //   tapConfig(env)            { on: false } unless ALL hold: the lifecycle mirror is on (TIMED_SHADOW_MIRROR exactly
 //                             "on" and the binding present - asked through the mirror module, the only file that names

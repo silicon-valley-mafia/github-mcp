@@ -18,6 +18,15 @@
 //                                          since stop_at, or open (stop_at null); source_at = that document's updated_at
 // Each carries observed_at: the committed document's own stamp (obs.at = data.updated_at) when given and readable,
 // else the Worker's clock right after the classic commit (orders it against delayed seeds).
+//
+// Variables (deploy-time Worker variables; none of them is in wrangler.toml, the settings table or the admin page):
+//   TIMED_SHADOW_MIRROR   exactly "on" (and the binding present) = the mirror, the reconcile and the shadow admin
+//                         routes are on; anything else = off (the default).
+//   TIMED_SHADOW_SAMPLE   3f: the share of already-made classic decisions (tools/list, tools/call, /wake, files links)
+//                         handed to the shadow object for comparison (src/timed-tap.js): a plain decimal in (0, 1],
+//                         e.g. "0.05"; unset, "0" or anything else = no sampling (the default). Needs the mirror on.
+//   TIMED_SHADOW_COHORT   3f: empty / unset = every connection; else a comma list of at most 200 connection ids
+//                         (16 hex each) that may be sampled; an invalid list = no sampling.
 
 export const MIRROR_MAX = 64; // observations per request (an emergency Stop is ONE observation, not one per row)
 const QUEUE = Symbol.for("timed.mirror.queue");

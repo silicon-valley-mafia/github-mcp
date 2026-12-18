@@ -89,6 +89,9 @@ const OBSERVE_COUNT_MAX = 1e15;
 const OBSERVE_TOOL = /^[A-Za-z0-9_.:\/-]{1,64}$/;
 const OBSERVE_OFF = ["connection_off", "connection_disabled", "connection_expired"];
 const OBSERVE_NOT_PERMISSION = ["rate_limited", "bad_arguments", "code_locked"]; // refusals no grant could change
+// 3f-2 (bridge answer 4): the named reasons an observation is not compared (closed). Reported in the command's reply
+// only ("why"); the stored record keeps the count.
+export const OBSERVE_UNCOMPARABLE = Object.freeze(["row_changed"]);
 export function observeShape(o) {
   return isObj(o) && Object.keys(o).sort().join(",") === "at,decision,generation,id,kind,reason,tool" && typeof o.id === "string" && CONN_ID.test(o.id)
     && (o.generation === null || (Number.isSafeInteger(o.generation) && o.generation >= 1)) && OBSERVE_KINDS.includes(o.kind)
@@ -1020,6 +1023,11 @@ export class TimedShadowCore {
       const row = own(S.state.rows, o.id) ? S.state.rows[o.id] : null;
       if (!row || row.deleted || !isObj(row.profile) || this.#syncBlock(o.id, row)) return unc;
       if (o.generation !== null && o.generation !== row.generation) return unc;
+      // 3f-2 (bridge answer 4): the row was last synchronized (seed / reconcile / mirrored lifecycle change) AFTER the
+      // decision's clock, so the seeded copy may already hold a classic edit that decision never saw: not comparable
+      // (it used to show as a false baseline_drift until the next reconcile)
+      const sm = this.#syncMark(o.id);
+      if (!sm || Math.max(Date.parse(sm.snapshot_at), own(sm, "src") ? Date.parse(sm.src) : -Infinity) > clock) return { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[0] };
       const a = admit(L.raw, o.id, clock);
       if (!a.available || !VERIFIED_REASONS.includes(a.reason)) return unc;
       const p = row.profile;
@@ -1058,7 +1066,7 @@ export class TimedShadowCore {
         add("dropped", carried);
         this.sql.exec(SQL.upsertKV(OBSERVE_TABLE), OBSERVE_MARK, JSON.stringify(m));
         this.observeDropped -= carried;
-        out = { ok: true, shadow_only: true, observed: v.result };
+        out = { ok: true, shadow_only: true, observed: v.result, ...(v.why ? { why: v.why } : {}) };
       });
       return out;
     } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "storage_error"); }
