@@ -9,6 +9,8 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { generateKeyPairSync, verify, createHash } from 'node:crypto';
 import { makeSinkAuth } from '../sink-auth.mjs';
+import { makeAuditLog, makeAuditAppend } from '../audit.mjs';
+import { _resetRecentHeads } from '../aggregator.mjs';
 
 const start=Date.UTC(2026,11,18,12), ids={audit:'101',tail:'202'}, installs={audit:'111',tail:'222'};
 const repos={audit:'owner-a/audit',tail:'owner-b/tail'}, perms={contents:'write',metadata:'read'};
@@ -28,9 +30,9 @@ function fixture(t) {
     const u=new URL(url,'https://api.github.com'), name=u.pathname, bearer=new Headers(headers).get('authorization')?.replace(/^Bearer /,'');
     const body=raw?JSON.parse(raw):{}, mint=/^\/app\/installations\/(\d+)\/access_tokens$/.exec(name);
     if(mint){
-      const s=Object.keys(installs).find(k=>installs[k]===mint[1]);
-      if(!s)return [404,{}];
       const [h,b,sig]=String(bearer).split('.'), payload=JSON.parse(Buffer.from(b,'base64url'));
+      const s=Object.keys(ids).find(k=>ids[k]===payload.iss);
+      if(!s){state.invalid.push('mint identity');return [401,{}];}
       const good=JSON.parse(Buffer.from(h,'base64url')).alg==='RS256' && payload.iss===ids[s] &&
         payload.iat===Math.floor(state.now/1000)-60 && payload.exp===Math.floor(state.now/1000)+540 &&
         verify('RSA-SHA256',Buffer.from(h+'.'+b),keys[s].publicKey,Buffer.from(sig,'base64url'));
@@ -40,6 +42,8 @@ function fixture(t) {
         state.invalid.push('mint');return [403,{}];
       }
       state.jwts.push(bearer);state.mints.push(s);state.mintBodies.push({method,name,body});
+      if(installs[s]!==mint[1])return [404,{}];
+      if(state.redirectMint)return [307,{}, {location:'/unexpected-redirect-target'}];
       if(state.mintFailure)return [state.mintFailure,{message:'upstream-echo '+bearer}];
       const token=`fixture-installation-${s}-${state.mints.length}`, expiry=new Date(state.now+3600000).toISOString();
       state.issued.push({s,token});
@@ -72,11 +76,19 @@ function fixture(t) {
     return [404,{}];
   }
   const hold=u=>u.endsWith('/access_tokens')?state.holdMint?.():undefined;
-  const mem=async(url,init)=>{const [s,d]=answer(init.method,url,init.headers,init.body);await hold(url);return new Response(JSON.stringify(d),{status:s});};
+  const mem=async(url,init)=>{
+    const [s,d,headers]=answer(init.method,url,init.headers,init.body), wait=hold(url);
+    if(wait && init.signal) {
+      const signal=init.signal;signal.throwIfAborted();let reject;
+      const abort=new Promise((_,no)=>{reject=()=>no(signal.reason);signal.addEventListener('abort',reject,{once:true});});
+      try{await Promise.race([wait,abort]);}finally{signal.removeEventListener('abort',reject);}
+    }else await wait;
+    return new Response(JSON.stringify(d),{status:s,headers});
+  };
   async function listen(){
     const srv=http.createServer(async(req,res)=>{try{
       const chunks=[];for await(const c of req)chunks.push(c);
-      const [s,d]=answer(req.method,req.url,req.headers,Buffer.concat(chunks).toString());await hold(req.url);res.writeHead(s,{'content-type':'application/json'});res.end(JSON.stringify(d));
+      const [s,d,headers]=answer(req.method,req.url,req.headers,Buffer.concat(chunks).toString());await hold(req.url);res.writeHead(s,{'content-type':'application/json',...headers});res.end(JSON.stringify(d));
     }catch{res.writeHead(500);res.end('{}');}});
     await new Promise((ok,no)=>srv.once('error',no).listen(0,'127.0.0.1',ok));
     t.after(()=>new Promise(r=>{srv.closeAllConnections();srv.close(r);}));
@@ -92,7 +104,10 @@ function fixture(t) {
 function networkCase(name,run) {
   for(const wire of [false,true])test(`App ${wire?'HTTP':'local'}: ${name}`,{timeout:20000},async t=>{
     const f=fixture(t),s=f.state,origin=wire?await f.listen():null;
-    const tx=wire?(u,i)=>fetch(origin+new URL(u).pathname,i):f.mem;
+    const tx=(u,i)=>{
+      if(u.endsWith('/access_tokens'))assert.equal(i.redirect,'error');
+      return wire?fetch(origin+new URL(u).pathname,i):f.mem(u,i);
+    };
     const client=(sink='audit',opts)=>f.client(sink,tx,opts);
     await run({f,s,client,root:'/repos/'+repos.audit});
     assert.deepEqual(s.invalid,[]);assert.equal(s.poolCalls,0);
@@ -146,23 +161,60 @@ for(const [status,title,n] of [[401,'401 re-mints once then pauses',2],[403,'403
     assert.deepEqual(s.requests.map(r=>r[3]),Array.from({length:n},(_,i)=>i));
     assert.equal(s.logs.length,1);assert.ok(!s.logs[0].includes('upstream-echo'));
   });
-networkCase('404 wrong installation pauses before repository access',async({client,s,root})=>{
-  s.mintFailure=404;const c=client();
+networkCase('404 wrong installation pauses before repository access',async({f,client,s,root})=>{
+  f.env.MCP_AUDIT_UPLOAD_INSTALLATION_ID='999';const c=client();
   for(let i=0;i<2;i++)await assert.rejects(c.gh('GET',root),{code:'app_installation'});
   assert.equal(c.status().state,'paused');assert.deepEqual(s.mints,['audit']);assert.equal(s.requests.length,0);
+  assert.deepEqual(s.mintBodies.map(m=>m.name),['/app/installations/999/access_tokens']);
+});
+for(const [http,code,hint] of [[422,'app_scope',/repository.*Contents: write/],[401,'http_401',/system clock/],[403,'http_403',/installation access/]]){
+  networkCase(`mint ${http} pauses once with ${code}`,async({client,s,root})=>{
+    s.mintFailure=http;const c=client();
+    for(let i=0;i<2;i++)await assert.rejects(c.gh('GET',root),{code});
+    assert.equal(c.status().state,'paused');assert.equal(c.status().code,code);
+    assert.deepEqual(s.mints,['audit']);assert.equal(s.requests.length,0);assert.equal(s.logs.length,1);
+    assert.ok(s.logs[0].startsWith('audit upload paused: '+code+' '));assert.match(s.logs[0],hint);
+    assert.ok(!s.logs[0].includes('\n') && !s.logs[0].includes('upstream-echo') && !s.logs[0].includes(s.jwts[0]));
+  });
+}
+networkCase('mint redirect is refused without contacting its target',async({client,s,root})=>{
+  s.redirectMint=true;const c=client();await assert.rejects(c.gh('GET',root),{code:'app_mint_failed'});
+  assert.deepEqual(s.mints,['audit']);assert.deepEqual(s.requests,[]);assert.equal(c.status().token_expires_at,null);
+});
+for(const kind of ['503','timeout'])networkCase(`mint ${kind} keeps the batch for the next flush`,async({client,s})=>{
+  _resetRecentHeads();
+  const c=client(),audit=makeAuditLog({repoSpec:repos.audit,branch:'main',flushAt:0,usage:{on:false},
+    now:()=>new Date(start),appendText:makeAuditAppend(c.gh,c.commit)});
+  audit.add([{at:new Date(start).toISOString(),tool:'recover-on-next-flush',decision:'allow'}]);
+  // The timeout case holds the response past the real production fetch deadline.
+  let release,timer;
+  if(kind==='503')s.mintFailure=503;
+  else s.holdMint=()=>new Promise(r=>{release=r;timer=setTimeout(r,15000);});
+  const flush=()=>c.runUpload(()=>audit.flush());
+  try{
+    assert.equal((await flush()).written,0);assert.equal(audit.stats().last_error,'app_mint_failed');
+    assert.ok(audit.size()>=1);assert.equal(c.status().state,'ready');assert.deepEqual(s.logs,[]);
+    assert.deepEqual(s.mints,['audit']);assert.deepEqual(s.requests,[]);
+  }finally{clearTimeout(timer);release?.();s.holdMint=null;s.mintFailure=0;}
+  assert.ok((await flush()).written>=1);assert.equal(audit.size(),0);assert.deepEqual(s.mints,['audit','audit']);
+  assert.equal(s.requests.filter(r=>r[0]==='PATCH' && r[2]==='audit').length,1);
+  assert.equal(s.blobs.filter(([sink,b])=>sink==='audit' && b.includes('"tool":"recover-on-next-flush"')).length,1);
 });
 networkCase('public destination receives no write',async({client,s,root})=>{
   s.private=false;const c=client();await assert.rejects(c.gh('POST',root+'/git/blobs',{}),{code:'not_private'});
   assert.deepEqual(s.requests,[['GET',root,'audit',0]]);assert.equal(c.status().state,'paused');
 });
 networkCase('no failure borrows main, pool or reserve',async({f,client,s,root})=>{
-  for(const scenario of ['key','scope','expired','mint401','mint403','mint404','mint503','repo401','repo403','public']){
+  for(const [scenario,code] of Object.entries({key:'app_key',scope:'app_scope',expired:'app_grant',
+    mint401:'http_401',mint403:'http_403',mint404:'app_installation',mint422:'app_scope',
+    mint503:'app_mint_failed',repo401:'http_401',repo403:'http_403',public:'not_private'})){
     s.mintFailure=scenario.startsWith('mint')?Number(scenario.slice(4)):0;
     s.deny=()=>scenario.startsWith('repo')?Number(scenario.slice(4)):0;
     s.edit=d=>scenario==='scope'?{...d,repository_selection:'all'}:scenario==='expired'?{...d,expires_at:null}:d;
     s.private=scenario!=='public';
     const c=client('audit',scenario==='key'?{env:{...f.env,MCP_AUDIT_UPLOAD_PRIVATE_KEY_FILE:path.join(f.dir,'missing')}}:{});
-    await assert.rejects(c.gh('POST',root+'/git/blobs',{}));
+    await assert.rejects(c.gh('POST',root+'/git/blobs',{}),{code},scenario);
+    assert.equal(c.status().state,scenario==='mint503'?'ready':'paused',scenario);
   }
   assert.ok(s.requests.length>0);assert.ok(s.requests.every(r=>r[2]==='audit' && r[3]>=0));
   assert.equal(s.poolCalls,0);assert.equal(s.blobs.length,0);
@@ -186,12 +238,31 @@ function keyCase(name,prepare,{posix=false,expected='app_key'}={}) {
 const k='MCP_AUDIT_UPLOAD_PRIVATE_KEY_FILE';
 keyCase('missing key file pauses',e=>{fs.unlinkSync(e[k]);});
 keyCase('symlink key pauses',(e,dir)=>{const link=path.join(dir,'linked.pem');fs.symlinkSync(e[k],link);e[k]=link;},{posix:true});
+keyCase('symlink in parent directory pauses',(e,dir)=>{
+  const alias=path.join(dir,'alias');fs.symlinkSync(dir,alias,'dir');e[k]=path.join(alias,path.basename(e[k]));
+},{posix:true});
+keyCase('hard-linked key pauses',(e,dir)=>{
+  fs.linkSync(e[k],path.join(dir,'second.pem'));assert.equal(fs.statSync(e[k]).nlink,2);
+},{posix:true});
 keyCase('group-readable key pauses',e=>fs.chmodSync(e[k],0o640),{posix:true});
 keyCase('world-readable key pauses',e=>fs.chmodSync(e[k],0o604),{posix:true});
 keyCase('non-regular key pauses',(e,dir)=>{e[k]=dir;});
-test('App file: only owner modes 0400 and 0600 accepted',{skip:process.platform==='win32'},t=>{
-  const f=fixture(t);for(const [mode,state] of [[0o400,'ready'],[0o600,'ready'],[0o700,'paused']]){
-    fs.chmodSync(f.env[k],mode);assert.equal(f.client().status().state,state);
+test('App file: wrong owner pauses even for an otherwise valid 0600 PEM',{skip:process.platform==='win32'},async t=>{
+  const f=fixture(t),file=f.env[k],owner=fs.statSync(file).uid,other=owner===0?1:0;
+  assert.equal(f.client().status().state,'ready');
+  // Privileged runs can create a genuinely foreign-owned inode. Unprivileged runs
+  // exercise the same comparison with the real fstat and a different process UID.
+  if(process.getuid()===0)fs.chownSync(file,other,fs.statSync(file).gid);
+  else t.mock.method(process,'getuid',()=>other);
+  assert.notEqual(fs.statSync(file).uid,process.getuid());
+  const c=f.client();assert.equal(c.status().code,'app_key');assert.equal(c.status().state,'paused');
+  await assert.rejects(c.gh('GET','/repos/'+repos.audit),{code:'app_key'});assert.equal(f.state.mints.length,0);
+});
+test('App file: only owner modes 0400 and 0600 accepted',{skip:process.platform==='win32'},async t=>{
+  const f=fixture(t);for(const mode of [0o400,0o600,0o640,0o644,0o700,0o660]){
+    fs.chmodSync(f.env[k],mode);const c=f.client(),ok=mode===0o400||mode===0o600;
+    assert.equal(c.status().state,ok?'ready':'paused');assert.equal(c.status().code,ok?undefined:'app_key');
+    if(!ok)await assert.rejects(c.gh('GET','/repos/'+repos.audit),{code:'app_key'});
   }
 });
 test('App config: invalid IDs or missing key setting pause',t=>{

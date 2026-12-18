@@ -32,8 +32,11 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
   const pause = (reason, announce = true) => {
     if (!code) {
       code = reason;
-      const help = reason === 'app_config' ? ` (automatic credential discovery is not yet supported; set ${prefix}APP_ID, ${prefix}INSTALLATION_ID and ${prefix}PRIVATE_KEY_FILE explicitly)` :
-        reason === 'app_key' ? ' (expected a private, regular RSA PEM file, no symlinks)' : '';
+      const help = reason === 'app_config' ? ` (set ${prefix}APP_ID and ${prefix}INSTALLATION_ID to positive numeric IDs and ${prefix}PRIVATE_KEY_FILE to the RSA PEM path)` :
+        reason === 'app_key' ? ' (expected a private, regular RSA PEM file, no symlinks)' :
+        reason === 'app_scope' ? ' (check the installation repository and Contents: write / Metadata: read permissions)' :
+        auth === 'app' && reason === 'http_401' ? ' (check the system clock, App ID and signing key)' :
+        auth === 'app' && reason === 'http_403' ? ' (check the installation access and permissions)' : '';
       if (announce) log(`${sink} upload paused: ${reason}${help}`);
     }
   };
@@ -146,7 +149,7 @@ export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh,
       catch (e) {
         // Tail claim retries need only the conflict class, not the upstream message or branch.
         if (/not the expected|moved while writing/.test(String(e.message))) throw new Error('branch moved while writing');
-        throw failure(code || (e.code === 'sink_requires_rest_blob' ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
+        throw failure(code || (e.code === 'sink_requires_rest_blob' || (app && e.code === 'app_mint_failed') ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
       }
     },
     status,
