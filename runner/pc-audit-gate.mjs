@@ -21,6 +21,30 @@ function setting(value,def) {
 export function requireAuditEngine() {
   if(!journalAvailable().ok)throw Error('MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback');
 }
+export async function startLocalAudit({env,sink,auditClient,secrets,log}) {
+  const {dataDir}=await import('./paths.mjs');
+  const {auditSettings}=await import('./audit.mjs');
+  const dir=env.MCP_JOURNAL_DIR?.trim() || path.join(dataDir(env),'journal');
+  let destination;
+  if(sink.mode==='file') {
+    fs.mkdirSync(sink.dir,{recursive:true,mode:0o700});
+    destination=(await import('./journal-file.mjs')).bindFileRoot(sink.dir);
+  } else if(sink.mode==='repo' && env.MCP_AUDIT_UPLOAD_AUTH?.trim()) {
+    const full_name=env.AUDIT_LOG_REPO.trim(),branch=auditSettings(env).branch;
+    const spool=openJournalBatch({dir,env});
+    let prior;
+    try { prior=spool.streams('audit').find(s=>s.active && s.destination?.full_name===full_name)?.destination; }
+    finally { spool.close(); }
+    // First bind only. Restarts do not require connectivity or follow a reused name.
+    if(prior)destination={...prior,branch:branch||prior.branch};
+    else {
+      const info=await auditClient.runUpload(()=>auditClient.gh('GET',`/repos/${full_name}`));
+      if(info.data?.private!==true)throw Error('private audit destination required');
+      destination={kind:'github',full_name,repo_id:info.data.id,branch:branch||info.data.default_branch};
+    }
+  } else throw Error('missing durable audit destination');
+  return openAuditGate({dir,destination,env,secrets,log});
+}
 export function openAuditGate({dir,destination,env=process.env,secrets=()=>[],log=()=>{},point,autoStart=true}={}) {
   requireAuditEngine();
   const delay=setting(env.MCP_JOURNAL_GROUP_MS,5);
@@ -143,10 +167,10 @@ export function openAuditGate({dir,destination,env=process.env,secrets=()=>[],lo
       await point?.('intent');
     }
     let reply,terminal,failure;
-    try { reply=await execute(e=>{terminal=e;}); } catch(e) { failure=e; }
+    try { reply=await execute(e=>{terminal=e;},initial); } catch(e) { failure=e; }
     await point?.('effect');
     try {
-      const outcome=clean({...event,...terminal,outcome:failure?'error':terminal?.outcome??'error'});
+      const outcome=clean({...initial,...terminal,outcome:failure?'error':terminal?.outcome??'error'});
       await commit('outcome',id,outcome);
     } catch { throw Error(id?'OUTCOME_UNKNOWN':'AUDIT_STORAGE_FULL'); }
     await point?.('outcome');

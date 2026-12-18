@@ -88,7 +88,8 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     let r;
     if (ev && typeof audit.run === 'function') {
       // Both transports await this boundary, including every member of a batch.
-      r = await audit.run(msg, ev, async capture => {
+      r = await audit.run(msg, ev, async (capture, initial) => {
+        x.req.headers['x-audit'] = Buffer.from(JSON.stringify([initial])).toString('base64url');
         await serve(x.req, x.res, capture);
         return x.result();
       });

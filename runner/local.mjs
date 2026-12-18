@@ -84,7 +84,9 @@ const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enab
 const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
 sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
 // Row 10: internal test switch, default off. Without it nothing here runs and journal-drain.mjs is not loaded.
-if (!durable && env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });
+if (!durable) {
+if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });
+}
 const secrets = () => [...pool.secrets(), token, ...sinkSecrets(), ...(httpCfg.enabled ? httpCfg.keys : [])].filter(x => typeof x === "string" && x.length >= 4);
 
 // Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
@@ -150,31 +152,9 @@ if (sink.warning) log(`audit log: ${sink.warning}`);
 const auditGh = auditClient.gh;
 if (durable) {
   try {
-    const { openAuditGate } = await import('./pc-audit-gate.mjs');
-    const { dataDir } = await import('./paths.mjs');
-    const { join } = await import('node:path');
-    const dir = env.MCP_JOURNAL_DIR?.trim() || join(dataDir(env), 'journal');
-    let destination;
-    if (sink.mode === 'file') {
-      (await import('node:fs')).mkdirSync(sink.dir, { recursive: true, mode: 0o700 });
-      destination = (await import('./journal-file.mjs')).bindFileRoot(sink.dir);
-    } else if (sink.mode === 'repo' && env.MCP_AUDIT_UPLOAD_AUTH?.trim()) {
-      const full_name = env.AUDIT_LOG_REPO.trim();
-      const { openJournalBatch } = await import('./journal-batch.mjs');
-      const spool = openJournalBatch({ dir, env });
-      let prior;
-      try { prior = spool.streams('audit').find(s => s.active && s.destination?.full_name === full_name)?.destination; }
-      finally { spool.close(); }
-      // First bind only. Restarts do not require connectivity or follow a reused name.
-      if (prior) destination = { ...prior, branch: auditSettings().branch || prior.branch };
-      else {
-        const info = await auditClient.runUpload(() => auditGh('GET', `/repos/${full_name}`));
-        if (info.data?.private !== true) throw Error('private audit destination required');
-        destination = { kind: 'github', full_name, repo_id: info.data.id, branch: auditSettings().branch || info.data.default_branch };
-      }
-    } else { log('MCP_AUDIT_DURABLE requires AUDIT_SINK=file or repo with MCP_AUDIT_UPLOAD_AUTH'); process.exit(1); }
-    gate = openAuditGate({ dir, destination, env, secrets, log });
-  } catch { log('MCP_AUDIT_DURABLE: cannot open journal or bind audit destination'); process.exit(1); }
+    const { startLocalAudit } = await import('./pc-audit-gate.mjs');
+    gate = await startLocalAudit({ env, sink, auditClient, secrets, log });
+  } catch { log('MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication'); process.exit(1); }
 }
 const auditBuffer = gate ? null : sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
   repoSpec: sink.mode === "repo" ? env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, auditClient.commit),
@@ -287,7 +267,7 @@ if (httpCfg.enabled) {
     const a = srv.address();
     log(`${SERVER_VERSION} ready on http://${httpCfg.host}:${a.port}/mcp (HTTP mode, ${httpCfg.keys.length} key(s)). Token from ${from}; ` +
       `owners: ${env.ALLOWED_OWNERS || "(none)"}; audit: ${audit.enabled ? sink.mode : "off"}. Put HTTPS in front before exposing it.`);
-    diag("ready", { transport: "http", audit: gate || audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
+    diag("ready", { transport: "http", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
   });
   // no new connections; with the tail on, the requests already running may end first (bounded)
   const stop = (signal) => () => { srv.close(); if (liveLog || gate) finishAfterPending(signal); else finish(); };
@@ -328,7 +308,7 @@ if (liveLog || gate) { // tail on: SIGTERM / SIGINT stop reading, let the runnin
   });
 }
 
-diag("ready", { transport: "stdio", audit: gate || audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
+diag("ready", { transport: "stdio", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
 log(`${SERVER_VERSION} ready on stdio. Token from ${from}; owners: ${env.ALLOWED_OWNERS || "(none)"}; official tools: ` +
   `${useGms ? "GMS_URL" : remote ? "GitHub hosted MCP" : "off"}; audit: ${audit.enabled ? sink.mode : "off"}; scratch: ${scratchRoot()}`);
 }
