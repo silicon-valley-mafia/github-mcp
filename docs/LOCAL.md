@@ -101,9 +101,9 @@ about your computer, you or your token. (On GitHub Actions it is the run id with
 
 Off unless you set **both** `LOCAL_LOG_TAIL=on` and `LOG_KEEP_REPO=owner/repo` (a private repository your token can
 write). Then a short diagnostic tail of this server (at most `LIVE_LOG_MAX_KB`, default 256 KB, kept in memory) is
-written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` in that repository's default branch: every
+written to `runner-logs/<yyyy-mm>/live/run-<boot id>.txt` on `LOG_KEEP_BRANCH` (default: the repository's default branch): every
 `LIVE_LOG_EVERY_MIN` minutes (default 30) and when the server stops. One file per start (`run-local-<12 hex>.txt`,
-the `boot` id above), replaced each time. It uses your main token. `server_info` shows `local_log_tail` while it is on.
+the `boot` id above), replaced each time. Its upload identity is configured separately below. `server_info` shows `local_log_tail` while it is on.
 
 **What is in it.** Not the console. Only diagnostic records the server itself makes, one per line:
 `<UTC time> <level> <event> key=value ...`, for example `2026-12-18T08:00:00.000Z info message method=tools/call
@@ -124,8 +124,27 @@ already running end, stops the timed writes, waits for a write that is still run
 all within the shutdown time limit. A server that is killed keeps only what the last timed write saved; on Windows
 a SIGTERM from another program is a kill. This tail lives in memory: it is a preview, not a durable log.
 
-Unset, `off`, `0`, `false` and `no` all mean off and print nothing; `on` without a usable `LOG_KEEP_REPO`, or any
-other value, prints one line saying why the tail is off.
+Unset, `off`, `0`, `false` and `no` all mean off and do not announce the tail. A separately configured but unused
+`LOG_KEEP_TOKEN` gets the startup notice below. `on` without a usable `LOG_KEEP_REPO`, or any other value, prints
+one line saying why the tail is off.
+
+### Upload identities (PC only)
+
+| Upload | Select identity | Dedicated credential | Destination branch |
+|---|---|---|---|
+| Audit repository | `MCP_AUDIT_UPLOAD_AUTH` | `AUDIT_LOG_TOKEN` | `AUDIT_LOG_BRANCH` or repository default |
+| Console tail | `MCP_TAIL_UPLOAD_AUTH` | `LOG_KEEP_TOKEN` | `LOG_KEEP_BRANCH` or repository default |
+
+**Strict mode is opt-in per sink.** Set its selector to `token` to use only that sink's credential, or `main` to pin the primary token (not a reserve or extra token). Selecting `app` is not yet supported. An invalid selector or missing selected token pauses the sink without fallback. Setting an identity does not enable an upload or change file-only audit.
+
+With explicit `token` or `main`, the sink verifies `private: true` once per commit with the selected credential. A 401 allows one re-read and retry; a changed credential must verify privacy again. A second 401 or any 403 pauses that sink. Correct the configuration and restart to resume. Isolated uploads that exceed REST blob limits fail rather than using the tool git pusher.
+
+**No selector means legacy behavior, even when a token is set:**
+
+- **Audit:** `AUDIT_LOG_TOKEN` still selects the original audit client; without it, audit uses the tool client as before. Reads retain `GH_READ_RETRIES` (default 2 retries) on 502, 503 and 504; the client does not retry writes on these responses. `audit_log.last_error` retains GitHub's error text, and a 403 does not pause subsequent flushes. Legacy audit does **not** enforce repository privacy: configure a private `AUDIT_LOG_REPO` for confidential audit data.
+- **Tail:** uploads still use the existing tool client and require a private repository. A nonempty `LOG_KEEP_TOKEN` without a selector is ignored for authentication, with one startup notice to set `MCP_TAIL_UPLOAD_AUTH=token`. `LOG_KEEP_BRANCH` changes only the target branch.
+
+These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the identity (`auth`), state (`off`, `ready` or `paused`), and a reason code when paused; they never report token values. `auth: token` for a selector-less audit describes its existing credential, not strict mode.
 
 ## Running programs: `run_command` (off by default)
 

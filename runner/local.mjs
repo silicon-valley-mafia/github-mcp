@@ -29,10 +29,12 @@ const crypto = await import("node:crypto");
 const readline = await import("node:readline");
 const { tokenFromEnv, makeLineHandler, localOfficial, flushStream } = await import("./local-core.mjs");
 const { buildHandler, runnerKeyMatches, SERVER_VERSION, shutdownMs } = await import("./server.mjs");
-const { makeGh, makeRemote, commitChanges } = await import("./aggregator.mjs");
+const { makeGh, makeRemote } = await import("./aggregator.mjs");
 const { setBigBlobPusher, makeGitBlobPusher } = await import("./big-blobs.mjs");
 const { makeAuditLog, withAudit, makeAuditAppend, auditSettings } = await import("./audit.mjs");
 const { auditSink, makeFileAppend } = await import("./audit-sink.mjs");
+const { makeSinkAuth, guardToolBlobPusher } = await import("./sink-auth.mjs");
+const { makeRedactor, ownSecrets } = await import("./redact.mjs");
 const { makeQueue, withQueue, queueConfig } = await import("./queue.mjs");
 const { makeIdempotencyStore, withIdempotency } = await import("./idempotency.mjs");
 const { sweepUploads } = await import("./upload-store.mjs");
@@ -43,7 +45,14 @@ const { httpConfig, makeHttpFront } = await import("./local-http.mjs");
 const http = await import("node:http");
 
 const env = process.env;
-const log = (m) => console.error(`[custom-github-mcp local] ${m}`);
+let sinkSecrets = () => [env.AUDIT_LOG_TOKEN, env.LOG_KEEP_TOKEN].filter(Boolean);
+const scrubSinkText = (text) => {
+  const values = sinkSecrets();
+  if (!values.length) return text;
+  for (const secret of new Set([...ownSecrets({}, () => values), ...values])) text = text.split(secret).join("[redacted]");
+  return text;
+};
+const log = (m) => console.error(`[custom-github-mcp local] ${scrubSinkText(m)}`);
 // Self-hosted HTTP mode (MCP_HTTP_PORT): checked first, so a bad setup never starts half-open.
 const httpCfg = httpConfig(env);
 if (httpCfg.error) { log(`HTTP mode not started: ${httpCfg.error}`); process.exit(1); }
@@ -63,6 +72,12 @@ await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r
 setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
+const { localTailConfig } = await import("./live-log.mjs");
+const sink = auditSink(), tailCfg = localTailConfig(env);
+const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enabled: sink.mode === "repo", env, legacyGh: gh, log });
+const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
+sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
+const secrets = () => [...pool.secrets(), token, ...sinkSecrets(), ...(httpCfg.enabled ? httpCfg.keys : [])].filter(x => typeof x === "string" && x.length >= 4);
 
 // Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
 // timer, no request. On: this process's DIAGNOSTIC RECORDS (live-log.mjs DIAG_EVENTS: fixed event names, numbers and
@@ -71,8 +86,7 @@ const gh = makeGh(token, (url, init) => pool.fetch(url, init));
 // stops. Only into a PRIVATE repository, only into its own file.
 let liveLog = null, stopTail = null, diag = () => {};
 {
-  const { localTailConfig, makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer, diagLine } = await import("./live-log.mjs");
-  const tailCfg = localTailConfig(env);
+  const { makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer, diagLine } = await import("./live-log.mjs");
   // Unset and the OFF values (off, 0, false, no) print nothing; only a switch-on that cannot work says why.
   if (tailCfg.warn) log(`local log tail: off (${tailCfg.why})`);
   if (tailCfg.enabled) {
@@ -83,7 +97,6 @@ let liveLog = null, stopTail = null, diag = () => {};
     // console lines are free text: they are counted, never kept
     const restoreConsole = captureConsole(console, () => { unrecorded++; });
     // belt and braces: what is written is cleaned once more (secrets, addresses, home folder)
-    const secrets = () => [...pool.secrets(), token, env.AUDIT_LOG_TOKEN, ...(httpCfg.enabled ? httpCfg.keys : [])].filter((x) => typeof x === "string" && x.length >= 4);
     const sanitize = makeTailSanitizer({ env, secrets });
     // Clean stop: no more timed uploads, capture is detached, a running upload is waited for, then whatever is
     // newer than it is uploaded - all inside the shutdown time limit.
@@ -91,11 +104,11 @@ let liveLog = null, stopTail = null, diag = () => {};
     stopTail = (ms = shutdownMs(env)) => { liveLog.stop(); open = false; restoreConsole(); return liveLog.drain("stop", { deadlineMs: ms }); };
     // requirePrivate: nothing is uploaded unless the log repository answers private. claim: the file is this
     // process's own - created, never taken over, never overwritten once someone else changed it.
-    liveLog = makeLiveLog({ gh, config: tailCfg, log, redact: sanitize, requirePrivate: true, claim: true,
+    liveLog = makeLiveLog({ gh: tailClient.gh, runUpload: tailClient.runUpload, config: tailCfg, log, redact: sanitize, requirePrivate: true, claim: true,
       read: () => ring.text() + (unrecorded ? `${ring.seq() ? "\n" : ""}${diagLine("unrecorded", { count: unrecorded })}` : ""),
       version: () => ring.seq() + unrecorded,
       onEvent: (e) => diag("tail_upload", e, "warn"),
-      commit: ({ owner, repo, branch, message, files, expectedHead }) => commitChanges(gh, { owner, repo, branch, message, expectedHead, build: async () => files, skipUnchanged: true }) });
+      commit: ({ owner, repo, branch, message, files, expectedHead }) => tailClient.commit(tailClient.gh, { owner, repo, branch, message, expectedHead, build: async () => files, skipUnchanged: true }) });
     liveLog.start();
     diag("tail_on", { every_min: tailCfg.every_min, max_kb: Math.round(tailCfg.max_bytes / 1024) });
     log(`local log tail: on (${tailCfg.run_id}; every ${tailCfg.every_min || "off"} min and on stop)`);
@@ -120,23 +133,28 @@ if (extras) {
   setInterval(syncOwners, 60000).unref();
 }
 
-setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
+setBigBlobPusher(guardToolBlobPusher(makeGitBlobPusher({ token: tokenNow })));
 const remote = env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
 const useGms = !!String(env.GMS_URL || "").trim();
 
 // Audit: same sinks as the runner; with no Worker in front, this process writes one event per tools/call itself.
-const sink = auditSink();
 if (sink.warning) log(`audit log: ${sink.warning}`);
-const auditGh = env.AUDIT_LOG_TOKEN ? makeGh(env.AUDIT_LOG_TOKEN) : gh;
-const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
-  repoSpec: sink.mode === "repo" ? env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, commitChanges),
+const auditGh = auditClient.gh;
+const auditBuffer = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
+  repoSpec: sink.mode === "repo" ? env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, auditClient.commit),
   getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
 });
+// Audit fields such as tool, path and branch may also contain a literal credential.
+const audit = { ...auditBuffer, flush: () => auditClient.runUpload(() => auditBuffer.flush()),
+  // add() may trigger its own flush when the buffer threshold is reached.
+  add: events => auditClient.runUpload(() => auditBuffer.add(events.map(e => Object.fromEntries(
+    Object.entries(e || {}).map(([k,v]) => [k, typeof v === "string" ? scrubSinkText(v) : v]))))) };
 const queue = makeQueue(queueConfig());
 const idem = makeIdempotencyStore();
 
 // #85 run_command: off unless RUN_COMMAND=on + RUN_COMMAND_ALLOW (runner/run-command.mjs, docs/LOCAL.md).
-const runCmd = makeRunCommand({ env });
+// Never forward the tail credential, even if named in RUN_COMMAND_ENV.
+const runCmd = makeRunCommand({ env: { ...env, RUN_COMMAND_ENV: String(env.RUN_COMMAND_ENV || "").split(/[\s,]+/).filter(k => k.toUpperCase() !== "LOG_KEEP_TOKEN").join(",") } });
 if (String(env.RUN_COMMAND || "").trim()) log(`run_command: ${runCmd.enabled ? `on (allowed: ${[].concat(runCmd.stats().allow).join(", ")}; folder ${runCmd.stats().dir})` : runCmd.stats().reason}`);
 // server_info.http: the HTTP front's settings + counters (an "extra" that adds no tool: enabled stays false).
 let front = null;
@@ -146,7 +164,9 @@ const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_UR
   remote: useGms ? remote : null, gh, audit, queue, idem, pool,
   callOfficial: useGms ? null : localOfficial({ remote, log }),
   // P3: server_info.local_log_tail only when the tail is on (an "extra" that adds no tool, like http)
-  extras: liveLog ? [runCmd, httpInfo, { tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [runCmd, httpInfo] });
+  redactor: makeRedactor({ env, extraSecrets: secrets }),
+  extras: [runCmd, httpInfo, { tool: { name: "sinks" }, enabled: false, stats: () => ({ audit: auditClient.status(), tail: tailClient.status() }) },
+    ...(liveLog ? [{ tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [])] });
 const keyOk = runnerKeyMatches(runnerKey);
 // #152: per-call `token` choice; the call context carries it (and #122 / #131 defaults) to the token pool.
 const { withCallContext } = await import("./call-context.mjs");

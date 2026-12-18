@@ -1,0 +1,140 @@
+// PC upload identities are destinations, never candidates in the tool token pool.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { makeGh, commitChanges } from './aggregator.mjs';
+import { tokenFromEnv } from './local-core.mjs';
+
+// commitChanges normally uses the process-wide tool git pusher for oversized blobs (also
+// after a REST 422). Never let an isolated upload use that pusher, even on parallel calls.
+const uploadScope = new AsyncLocalStorage();
+const failure = (code, status) => Object.assign(new Error(code), { code, status });
+export const guardToolBlobPusher = push => (...args) => {
+  if (uploadScope.getStore()?.commit) throw failure('sink_requires_rest_blob');
+  return push(...args);
+};
+
+export function makeSinkAuth({ sink, repo, enabled, env = process.env, legacyGh, log = () => {}, fetchImpl = fetch }) {
+  const audit = sink === 'audit', prefix = `MCP_${audit ? 'AUDIT' : 'TAIL'}_UPLOAD_`;
+  const tokenKey = audit ? 'AUDIT_LOG_TOKEN' : 'LOG_KEEP_TOKEN';
+  const readToken = () => String(env[tokenKey] || '').trim();
+  const requested = String(env[prefix + 'AUTH'] || '').trim().toLowerCase();
+  const legacy = !requested;
+  const initialToken = env[tokenKey];
+  // auth describes the identity; only a selector opts into the strict upload policy.
+  const mode = requested || (audit && initialToken ? 'token' : 'main');
+  const auth = ['main','token','app'].includes(mode) ? mode : 'invalid';
+  const branch = !audit && String(env.LOG_KEEP_BRANCH || '').trim();
+  const spec = String(repo || '').trim();
+  const root = `/repos/${spec}`;
+  const overrideBranch = r => branch && r?.data ? { ...r, data: { ...r.data, default_branch: branch } } : r;
+  const invalidBranch = branch && (!/^[\w./-]{1,200}$/.test(branch) || branch.includes('..') || branch.split('/').some(s => !s || s.startsWith('.') || s.endsWith('.lock')) || branch.endsWith('.'));
+  let code = null;
+  const pause = (reason, announce = true) => {
+    if (!code) {
+      code = reason;
+      if (announce) log(`${sink} upload paused: ${reason === 'app_not_supported' ? 'app is not yet supported' : reason}`);
+    }
+  };
+  const ready = () => { if (!enabled || code) throw failure(code || 'sink_off'); };
+  const status = () => ({ auth, state: !enabled ? 'off' : code ? 'paused' : 'ready', ...(code ? { code } : {}) });
+  if (legacy) {
+    // Main captured AUDIT_LOG_TOKEN at startup with the ordinary makeGh defaults.
+    // A selector-less audit keeps that client (including its read retries and errors).
+    const client = audit && initialToken ? makeGh(initialToken, fetchImpl) : legacyGh;
+    const capturedSecret = readToken();
+    if (!audit && capturedSecret) log('LOG_KEEP_TOKEN ignored: set MCP_TAIL_UPLOAD_AUTH=token to use it for tail uploads.');
+    // A branch override changes only the answer to the tail's existing metadata lookup.
+    if (enabled && invalidBranch) pause('invalid_branch');
+    return {
+      gh: branch ? async (method, url, ...args) => {
+        ready();
+        const r = await client(method, url, ...args);
+        return method === 'GET' && url === root ? overrideBranch(r) : r;
+      } : client,
+      commit: commitChanges, runUpload: fn => fn(), status, secrets: () => [capturedSecret, readToken()].filter(Boolean),
+    };
+  }
+  const owner = Symbol(sink);
+  const currentScope = () => { const s = uploadScope.getStore(); return s?.owner === owner ? s : null; };
+  const readIdentity = () => auth === 'token' ? readToken() : tokenFromEnv(env).token;
+  const seen = new Set([readToken()].filter(Boolean));
+  let credential = readIdentity();
+  if (credential) seen.add(credential);
+  if (enabled) {
+    if (auth === 'app') pause('app_not_supported');
+    else if (auth === 'invalid') pause('invalid_auth');
+    else if (!/^[\w-]+\/[\w.-]+$/.test(spec) || ['.','..'].includes(spec.split('/')[1])) pause('invalid_destination');
+    else if (invalidBranch) pause('invalid_branch');
+    else if (!credential) pause('missing_token');
+  }
+  // Reuse the audited JSON/raw response handling, but not pool routing, automatic identity
+  // changes or redirects. Never expose a remote error body in local audit status or stderr.
+  const direct = t => makeGh(t, (url, init) => fetchImpl(url, { ...init, redirect: 'error' }), { retries: 0 });
+  function inspect(response, announce = true) {
+    if (response?.data?.private !== true) pause(response?.data?.private === false ? 'not_private' : 'private_unknown', announce);
+    return overrideBranch(response);
+  }
+  async function gh(method, url, body, opts) {
+    ready();
+    const path = new URL(url, 'https://api.github.com').pathname;
+    if (!url.startsWith(root) || (path !== root && !path.startsWith(root + '/'))) throw failure('invalid_destination');
+    const meta = method === 'GET' && url === root;
+    for (let attempt = 0; ; attempt++) {
+      const used = credential, client = direct(used), scope = currentScope();
+      let checking = meta;
+      try {
+        if (method !== 'GET' && method !== 'HEAD') {
+          checking = true;
+          // Parallel blobs share a pending verification, but only inside this commit and for
+          // this identity. A standalone write or a rotated credential must check for itself.
+          let proof = scope?.commit && scope.proof;
+          if (!proof || proof.token !== used) {
+            proof = { token: used, done: client('GET', root).then(r => { inspect(r); ready(); }) };
+            if (scope?.commit) scope.proof = proof;
+          }
+          await proof.done; ready(); checking = false;
+        }
+        const result = await client(method, url, body, opts);
+        // The existing tail privacy check already prints the stop reason for this metadata GET.
+        if (!meta) return result;
+        const info = inspect(result, audit);
+        if (scope && info?.data?.private === true) scope.proof = { token: used, done: Promise.resolve() };
+        return info;
+      } catch (e) {
+        if (!code && e.status === 401 && !attempt) {
+          // A rejected privacy lookup must be retried. A successful proof is still
+          // usable for the same credential; a replacement will never match its token.
+          if (checking && scope?.proof?.token === used) scope.proof = null;
+          const next = readIdentity(); // only this sink's configured source; at most one retry
+          if (next) { seen.add(next); credential = next; continue; }
+        }
+        if (e.status === 401 || e.status === 403) pause(`http_${e.status}`);
+        else if (checking && e.status === 404) pause('private_unknown');
+        throw failure(code || (Number.isInteger(e.status) ? `http_${e.status}` : 'sink_request_failed'), e.status);
+      }
+    }
+  }
+  return {
+    gh,
+    runUpload: fn => uploadScope.run({ owner }, fn),
+    async commit(_gh, options) {
+      ready();
+      if (`${options.owner}/${options.repo}` !== spec) throw failure('invalid_destination');
+      // Consume the enclosing upload's branch/privacy lookup once. Never carry it to the
+      // next commit, including a second UTC day in the same audit flush or a tail retry.
+      const parent = currentScope();
+      const scope = { owner, commit: true, proof: parent && !parent.commit ? parent.proof : null };
+      if (parent && !parent.commit) parent.proof = null;
+      try { return await uploadScope.run(scope, async () => {
+        if (scope.proof?.token !== credential) { await gh('GET', root); ready(); }
+        return commitChanges(gh, options);
+      }); }
+      catch (e) {
+        // Tail claim retries need only the conflict class, not the upstream message or branch.
+        if (/not the expected|moved while writing/.test(String(e.message))) throw new Error('branch moved while writing');
+        throw failure(code || (e.code === 'sink_requires_rest_blob' ? e.code : Number.isInteger(e.status) ? `http_${e.status}` : 'sink_commit_failed'), e.status);
+      }
+    },
+    status,
+    secrets: () => [...seen, readToken()].filter(Boolean),
+  };
+}
