@@ -384,18 +384,27 @@ async function connOf(env, tok) {
   return { gid, conn: await keyId(`oauth:${gid}`) };
 }
 
+import { proofDocument, tracePolicy, stamp, ended } from './policy-proof.mjs';
+import { normalizeProfile as goldenProfile } from '../src/profiles.js';
 test("sign-in indexes its connection; revoke removes the row at once, other rows untouched", async () => {
   const { env, ctx } = setup();
   const other = await keyId(MCP_KEY);
+  const signed = tracePolicy(env, proofDocument());
   const { client, tok } = await signIn(env, ctx);
   const { gid, conn } = await connOf(env, tok);
+  await signed([conn], (d, actual) => {
+    d.connections[conn] = goldenProfile({ label: 'OAuth: Claude' });
+    d.oauth = { [conn]: { g: gid, at: stamp(actual.oauth[conn].at), name: 'Claude', via: 'claude.ai' } };
+  });
   let p = profilesOf(env);
   assert.match(p.connections[conn].label, /^OAuth: Claude/);
   assert.equal(p.oauth[conn].g, gid);
   p.connections[other] = { tier: "full", label: "my key" };
   env.STATE.m.set("profiles", JSON.stringify(p));
+  const revoked = tracePolicy(env, p);
   const rv = await call(env, ctx, "/oauth/revoke", form({ token: tok.refresh_token, client_id: client.client_id }));
   assert.equal(rv.status, 200);
+  await revoked([conn], d => ended(d, conn));
   p = profilesOf(env);
   assert.equal(p.connections[conn], undefined, "row of the revoked sign-in is gone");
   assert.equal(p.oauth[conn], undefined, "index entry is gone");
@@ -413,7 +422,10 @@ test("sweep: expired sign-in removed after 10 min; live and brand-new kept; runs
   assert.deepEqual((await oauthSweep(env, t0 + 2 * MIN)).removed, [], "too new to judge");
   assert.ok(profilesOf(env).connections[a.conn]);
   assert.equal((await oauthSweep(env, t0 + 3 * HOUR)).skipped, "ran recently");
+  const swept = tracePolicy(env, { ...proofDocument(), ...profilesOf(env),
+    connections: { ...proofDocument().connections, ...profilesOf(env).connections } });
   const r = await oauthSweep(env, t0 + 7 * HOUR);
+  await swept([a.conn], d => ended(d, a.conn));
   assert.deepEqual(r.removed, [a.conn]);
   const p = profilesOf(env);
   assert.equal(p.connections[a.conn], undefined);

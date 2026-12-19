@@ -447,3 +447,122 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
   assert.equal(checkCall(normalizeProfile({ tier: "full", enabled: false, expires_at: at }), "get_me", {}, now).code, "connection_disabled");
   assert.equal(connectionOff(null), false);
 });
+
+// 4.0: byte-level extensions to the route contracts above. The three OAuth
+// sign-in / revoke / sweep traces live with the existing oauth.test fixtures.
+import { createHash } from 'node:crypto';
+import { policyDigests } from '../src/policy-digest.js';
+import { proofDocument, tracePolicy, stamp } from './policy-proof.mjs';
+import { seedExistingKeys } from '../src/profiles.js';
+import { presetFields } from '../src/admin-status.js';
+import { restoreState } from '../src/backups.js';
+
+test('pin: digest uses original UTF-8 spans including order, escapes, nested delimiters and number spelling', async () => {
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  const row = String.raw`{ "z":1.0, "a":["雪", "\u0041", {"q":"\"},"}] }`;
+  const text = ` {"history":{"connections":{}}, "connections": { "${T}" : ${row} } }\n`;
+  const proof = await policyDigests(text,[T,ENDED]);
+  assert.deepEqual(proof,{sha256:sha(text), connections:{
+    [T]:{stored:true,sha256:sha(row)}, [ENDED]:{stored:false,sha256:null}
+  }});
+  assert.deepEqual(await policyDigests(text,[ENDED]),proof);
+  for (const other of [JSON.stringify(JSON.parse(row)),row.replace('1.0','1'),row.replace('雪','雲')]) {
+    const changed = await policyDigests(text.replace(row,other));
+    assert.notEqual(changed.connections[T].sha256,proof.connections[T].sha256);
+  }
+  await assert.rejects(policyDigests('{"connections":{"a":{},"a":{}}}'));
+  await assert.rejects(policyDigests('{"connections":[]}'));
+});
+
+test('pin: seed adds only missing keys; repeating it leaves the whole document byte-identical', async () => {
+  const env = { STATE:kv() }, doc = proofDocument();
+  delete doc.seeded;
+  const a = await keyId(KEY), b = await keyId(KEY2);
+  doc.connections[a] = {repos:'o/a,o/b', x:42};
+  const verify = tracePolicy(env,doc);
+  await seedExistingKeys(env,[KEY,KEY2]);
+  await verify([b],(d,v)=>{
+    d.connections[b] = normalizeProfile({tier:'full',label:'existing key (seeded)'});
+    d.seeded = stamp(v.seeded);
+  });
+  const original = env.STATE.m.get('profiles');
+  assert.deepEqual((await ops(env,()=>seedExistingKeys(env,[KEY,KEY2]))).seen,[]);
+  assert.equal(env.STATE.m.get('profiles'),original);
+});
+
+for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
+  test(`pin: ${kind} exact profiles write, one read and unchanged bystander digests`, async () => {
+    const { env,cookie } = await setup({MCP_KEY:KEY});
+    const doc = proofDocument(), id = await keyId(KEY);
+    const profile = {tier:'read-write',repos:['o/new']};
+    doc.connections[id] = normalizeProfile({tier:'read-only',label:'before',enabled:kind!=='resume'});
+    let path = 'connection', body = {id,profile}, targets = [id];
+    let edit;
+    function replace(next,reason,who=id) {
+      return (d,v) => {
+        const previous = d.connections[who];
+        if (next) d.connections[who] = next; else delete d.connections[who];
+        d.history[who] = [{at:stamp(v.history[who][0].at),reason,stored:true,profile:previous}];
+      };
+    }
+    switch (kind) {
+      case 'import': case 'backup': {
+        doc.paused = {at:'2026-01-02T00:00:00.000Z',ids:[]};
+        const change = replace(normalizeProfile({...profile,enabled:false}),kind==='import'?'before PROFILES_CONFIG import':'before restore (latest)');
+        const field = kind==='import'?'imported_at':'restored_at';
+        edit = (d,v) => { d.paused.ids.push(id); change(d,v); d[field]=stamp(v[field]); };
+        break;
+      }
+      case 'restore': case 'dismiss': {
+        const source = oauthData();
+        Object.assign(doc.connections,source.connections); doc.oauth = source.oauth;
+        body = kind==='restore'?{id:T,restore:true}:{id:T,dismiss_restore:true};
+        targets = kind==='restore'?[T]:[];
+        edit = kind==='restore'?replace({...source.connections[LIVE_NEW],label:source.connections[T].label},'before restore',T)
+          :(d,v)=>{d.oauth_nores={[T]:stamp(v.oauth_nores[T])};};
+        break;
+      }
+      case 'save': edit=replace(normalizeProfile(profile),'before save'); break;
+      case 'reset': body={id,reset:true}; edit=replace(null,'before reset'); break;
+      case 'history': body.from_history='2026-01-01'; edit=replace(normalizeProfile(profile),'before loading the version of 2026-01-01'); break;
+      case 'app':
+        path='fullapp'; body={action:'policy',id,full_app:'off'};
+        doc.connections[id]=normalizeProfile({tier:'full',full_app:'3'});
+        assert.notEqual(doc.connections[id].full_app,'off');
+        edit=replace(normalizeProfile({tier:'full'}),'before App commands change'); break;
+      case 'preset-save': case 'preset-delete':
+        targets=[]; path='presets'; body={action:kind.slice(7),name:'pin',fields:profile};
+        doc.presets={pin:{fields:{tier:'full'}}};
+        edit=(d,v)=>{ if (body.action==='delete') delete d.presets.pin;
+          else d.presets.pin={fields:presetFields(normalizeProfile(profile)),saved_at:stamp(v.presets.pin.saved_at)}; };
+        break;
+      case 'lock': case 'unlock': case 'set':
+        targets=[]; path='codeguard'; body={action:kind,spec:'off',confirm:'off'};
+        if (kind==='unlock') doc.code_guard={lock:true,since:'2026-01-01'};
+        edit=(d,v)=>{ if (kind==='unlock') delete d.code_guard;
+          else d.code_guard=kind==='lock'?{lock:true,since:stamp(v.code_guard.since)}:{spec:'off'}; };
+        break;
+      case 'stop': case 'resume':
+        path='stop'; body={action:kind,confirm:'stop'};
+        if (kind==='resume') doc.paused={at:'2026-01-01T00:00:00.000Z',ids:[id]};
+        edit=(d,v)=>{ d.connections[id].enabled=kind==='resume';
+          if (kind==='resume') delete d.paused; else d.paused={at:stamp(v.paused.at),ids:[id]}; };
+        break;
+    }
+    const verify = tracePolicy(env,doc);
+    const config = {connections:{[id]:profile}};
+    if (kind==='backup') {
+      const restored = await restoreState(env,{from:'latest',parts:'profiles',profiles:config},{});
+      assert.equal(restored.done.profiles.connections,1);
+    } else if (kind==='import') {
+      const r = await worker.fetch(new Request('https://x.workers.dev/admin/control',{
+        method:'POST',headers:{'content-type':'application/json','x-runner-key':RUNNER_KEY},
+        body:JSON.stringify({action:'import_profiles',config})}),env,ctx);
+      assert.equal(r.status,200);
+    } else {
+      const r = await raw(env,'/admin/api/'+path,{body,cookie});
+      assert.equal(r.s,200,JSON.stringify(r.d));
+    }
+    await verify(targets,edit);
+  });
+}
