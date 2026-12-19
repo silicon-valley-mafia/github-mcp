@@ -99,6 +99,18 @@ export class PolicyPublisher {
       outstanding_markers:this.#markers(state),marker_generation:state.markerGeneration||0};
   }
   mode() { return this.#run(()=>this.#state().mode); }
+  #oldestAge(state) {
+    if (!this.#markers(state)) return null;
+    const tokens=[...(state.active || [])];
+    // Use the primary key, not a scan of all outstanding writes.
+    if (state.overflow) tokens.push(this.#sql.exec('SELECT MIN(token) AS oldest FROM classic_overflow').toArray()[0].oldest);
+    let first=Infinity;
+    for (const token of tokens) {
+      if (!/^t[0-9]{16}:/.test(token)) return null; // No timestamp before 4.5c.
+      first=Math.min(first,Number(token.slice(1,17)));
+    }
+    return Math.max(0,Date.now()-first);
+  }
   async #inspect(ids,detail) {
     const state=this.#state();
     const info=detail ? await this.#core.digests(ids) : this.#core.status();
@@ -108,7 +120,7 @@ export class PolicyPublisher {
       state.behind=different && state.pending===null && state.published.includes(digest);
       if (different && !state.published.includes(digest)) state.fenced=true;
     }
-    return {...info,...this.#info(state)};
+    return {...info,...this.#info(state),oldest_marker_age_ms:this.#oldestAge(state)};
   }
   status() { return this.#run(()=>this.#inspect([],false)); }
   digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
@@ -222,7 +234,8 @@ export class PolicyPublisher {
     return this.#run(()=>{
       const state=this.#state();
       if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
-      const token=crypto.randomUUID();
+      // Opaque marker: fixed width for SQLite ordering. Legacy UUIDs sort before t.
+      const token='t'+String(Date.now()).padStart(16,'0')+':'+crypto.randomUUID();
       state.active ??= [];
       if (state.active.length>=32) {
         this.#sql.exec('INSERT INTO classic_overflow VALUES (?)',token);

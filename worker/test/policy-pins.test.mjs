@@ -529,6 +529,7 @@ test('F2 marker limit permits saves, stale comparison cannot clear, confirmed cl
   const clear=d=>({confirm:'clear',from:'kv',digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
   for(let i=0;i<32;i++) assert.ok(await book.beginClassic(0));
   const old=await status();assert.equal(old.outstanding_markers,32);
+  assert.ok(Number.isSafeInteger(old.oldest_marker_age_ms) && old.oldest_marker_age_ms>=0);
   assert.equal((await book.setMode('book',seeded.digest)).code,'writer_busy');
   const extra=await book.beginClassic(0);assert.ok(extra);assert.equal((await status()).outstanding_markers,33);
   assert.ok(await book.endClassic(extra));assert.equal((await post('clear',clear(old))).s,409);
@@ -537,6 +538,7 @@ test('F2 marker limit permits saves, stale comparison cannot clear, confirmed cl
   await book.seed(current);const proof=await status();assert.equal(proof.outstanding_markers,32);
   assert.equal((await post('clear',{...clear(proof),confirm:''})).s,409);
   const r=await post('clear',clear(proof));assert.equal(r.s,200);assert.equal(r.d.cleared,32);
+  assert.equal((await status()).oldest_marker_age_ms,null);
   assert.equal((await status()).outstanding_markers,0);assert.equal(env.STATE.m.get('profiles'),current);
   assert.ok((await book.setMode('book',proof.digest)).ok);
 });
