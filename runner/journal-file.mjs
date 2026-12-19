@@ -274,10 +274,12 @@ async function apply(ctx,{base,p,data,complete}) {
   const h=await fs.open(p,'r+');
   try {
     if (!complete) {
+      await ctx.assertHeld();
       await h.truncate(base.size);
       let n=0;
       while (n<data.length) {
         const len=n?data.length-n:Math.ceil(data.length/2);
+        await ctx.assertHeld();
         const {bytesWritten}=await h.write(data,n,len,base.size+n);
         match(bytesWritten);
         n+=bytesWritten;
@@ -405,10 +407,10 @@ export async function migrateFileRoot(dir,batches,{env=process.env,point=()=>{},
   if (env.MCP_JOURNAL_DRAIN_TEST!=='1') return halt('migration_disabled');
   try {
     const root=bindFileRoot(dir).realPath;
-    return await locked(root,point,async()=>{
+    return await locked(root,point,async(assertHeld)=>{
       if (await owned(root)) return {state:'already_migrated',code:'already_migrated'};
       requireEvidence(Array.isArray(batches) && batches.length>0);
-      const ctx={root,point}, sizes=new Map(), expected=new Set(), parts=[Buffer.alloc(8)];
+      const ctx={root,point,assertHeld}, sizes=new Map(), expected=new Set(), parts=[Buffer.alloc(8)];
       let through=0, sha, stream;
       for (const batch of batches) {
         let projection;
@@ -484,7 +486,7 @@ export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=
     return await locked(root,point,async(assertHeld)=>{
       await point('locked',root);
       await assertHeld();
-      if (env.MCP_JOURNAL_DRAIN_TEST==='1' || env.MCP_AUDIT_DURABLE==='1') await enroll({root,point});
+      if (env.MCP_JOURNAL_DRAIN_TEST==='1' || env.MCP_AUDIT_DURABLE==='1') await enroll({root,point,assertHeld});
       return project({root,point,assertHeld,tail:projection.sink==='tail'},projection,batch.state);
     },env,log);
   } catch (e) { return classify(e); }

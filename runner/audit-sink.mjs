@@ -74,6 +74,7 @@ export function makeFileAppend(rootDir, fsp = fs.promises) {
       await checkOwner();
       if ((await fsp.readdir(rootDir)).some(n=>n.startsWith('.mcp-lock-')))
         throw Object.assign(Error('audit file: root enrollment in progress'),{code:'ROOT_BUSY'});
+      await checkOwner(); // a drain may have finished between the first check and the listing
       return await append(input);
     } finally { await fsp.unlink(guard); }
   };
