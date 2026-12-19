@@ -67,3 +67,20 @@ for(const http of [false,true]) {
     const reply=JSON.parse(await p.send(msg));assert.ok(reply.result.content);assert.ok(!reply.result.isError,reply.result.content[0]?.text);
   });
 }
+
+test('rules: polling survives a replaced directory; one digest-only reload audit', {timeout:15000},async t=>{
+  const {file}=fixture(t),dir=file+'.d',target=path.join(dir,'rules.json');
+  fs.mkdirSync(dir);fs.writeFileSync(target,config({enabled:false}));
+  const logs=[],events=[],rules=loadLocalRules({MCP_RULES_FILE:target},line=>logs.push(line));
+  try {
+    rules.start({enabled:true,add:rows=>events.push(...rows)});
+    // Replace the watched directory where supported; Windows may lock it.
+    try {fs.renameSync(dir,dir+'.old');fs.mkdirSync(dir);}catch(e){if(process.platform!=='win32')throw e;}
+    fs.writeFileSync(target,config({enabled:true,label:'not-in-the-log'}));
+    for(let i=0;i<60&&!events.length;i++)await wait(100);
+    assert.equal(events.length,1);assert.equal(events[0].code,'widened');
+    assert.match(events[0].msg,/^old=[a-f0-9]{64} new=[a-f0-9]{64}$/);
+    assert.doesNotMatch(JSON.stringify({logs,events}),/not-in-the-log/);
+    assert.ok(rules.decide('local',msg).headers);
+  } finally {rules.close();}
+});
