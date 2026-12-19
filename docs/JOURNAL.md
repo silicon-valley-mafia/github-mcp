@@ -293,19 +293,30 @@ Open points before this can be on by default:
 
 ## Edge inbox (preview, not connected)
 
-A refusal at the edge never reaches the PC journal. The isolated store is for those rule refusals, rate limits and declined confirmations, not for every PC-offline response. **Nothing sends it events yet.** No setting activates it in this release.
+The private store accepts rule denials, rate limits, declined confirmations, bad requests, PC offline, draining, busy and outcome unknown. **Nothing sends it events yet.** Leave `PC_AUDIT_INBOX` unset. Schema 2 upgrades SQLite inside the existing v8 class in one transaction. Waiting bodies, IDs, stream, sequence numbers, release receipt and pending gap survive. Older code cannot read an upgraded store.
 
 Each PC will have its own stream. A successful submit means SQLite committed the event, not that the PC published it. Retry a lost answer with the same 32-hex event ID while the record is waiting: the store returns the original sequence number. Numbers start at 1 and are never reused in the stream. Only the audit summary is accepted, not arguments, headers or request bodies. Keep credentials out of all fields, including file names. Recognizable credential patterns are rejected, but arbitrary text cannot be guaranteed secret-free.
 
 | Store setting (integer) | Default and hard maximum | Minimum |
 | --- | ---: | ---: |
-| `records` | 1,000 waiting records, plus 1 reserved gap slot | 1 |
-| `bytes` | 2,097,152 bytes (2 MiB) of UTF-8 JSON bodies, including gaps | 4,096 |
-| `daily` | 1,000 admissions per UTC day | 1 |
+| `records` | 4,000 waiting records, plus 1 reserved gap slot | 1 |
+| `bytes` | 8,388,608 bytes (8 MiB) of stored UTF-8 summaries including gaps, excluding SQLite metadata and counters | 4,096 |
+| `softRecords` | 750 records | 1 |
+| `softBytes` | 6,291,456 bytes (6 MiB) | 1 |
 
 These are per-store limits, not account-wide quota guarantees. Invalid limits are rejected. A body over 2,048 bytes (2 KiB) returns `too_large`; malformed or unexpected fields return `bad_record`. At 00:00 UTC only the admission count resets. Release does not refund admissions. No age expiry or eviction makes space.
 
-`inbox_full` and `day_limit` start a counted gap. `bad_record` and `too_large` also count, under `unrecordable`: the store records its own time and no rejected content. Do not retry these four refusals; the count measures attempts, not distinct IDs. The next accepted event follows a gap record with the first reason, count and first/last recorded times. The gap uses the reserved slot, not a daily admission. Its first refusal is persisted immediately; additional refusals in that gap are checkpointed at most once per minute. A restart can lose uncheckpointed increments, so read the count as **at least** that many. Storage or metadata failure returns `unavailable`, not a successful admission.
+Either soft threshold sets `archive_due` (each is capped by its hard setting). The archive engine is not connected yet. Full or old records must be archived and verified before deletion. Nothing ages out. There is no daily refusal. These schema 2 limits replace the earlier preview limits in HOSTING.
+
+| New records in the UTC day | Level | Group by | UTC window |
+| --- | ---: | --- | --- |
+| 1–2,000 | 1 | Connection, decision, code, tool, effect, repository, branch and path | 1 minute |
+| 2,001–4,000 | 2 | Connection, decision, code and tool | 10 minutes |
+| 4,001 onward | 3 | Connection, decision and code | 1 hour |
+
+The first ID and trace stay. `n` sums submitted counts, `last_at` keeps the latest time and `at_least` marks a lower bound if any contribution was flagged. Pages include these counters and `level` in the returned body. Fetching closes the returned records. Restart closes all groups without losing committed counts. Only the first ID is durable: a retry of a folded ID after restart or after the 256 most recent folded IDs can count twice.
+
+When a new record cannot fit, `inbox_full` counts the missing events instead of evicting waiting ones. `bad_record` and `too_large` count under `unrecordable` without retaining rejected content. Do not retry counted refusals. Each gap update commits counts and first/last times per reason, including `archive_failed` for the future archive path. The next new event follows one gap marker. A gap counts missing detail; it cannot recover it. Legacy `day_limit` gaps remain readable. Storage failure returns `unavailable`.
 
 The private `PC_INBOX` binding exposes only submit, peek, release and status by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting it. A null page request returns `bad_range`; a null release returns `bad_receipt`.
 
