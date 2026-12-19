@@ -87,6 +87,28 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   // ---- GitHub + runner stubs (only our own server is reached for real) ----
   const realFetch = globalThis.fetch;
   const vars = new Map();
+  const rotations=[];
+  function storageFixture(on) {
+    W._resetMemory();
+    if(!on) {
+      m.delete('runner');delete env.RUNNER_VPC;
+      for(const k of ['LOG_KEEP_REPO','PC_INBOX_REPO','PC_INBOX_REPO_OLD'])vars.delete(k);
+      return;
+    }
+    vars.set('LOG_KEEP_REPO','me/site');
+    vars.set('PC_INBOX_REPO','me/site');
+    vars.set('PC_INBOX_REPO_OLD','me/other');
+    m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
+    env.RUNNER_VPC={async fetch(url,init){
+      const repo=vars.get('PC_INBOX_REPO');
+      if(url.endsWith('/status'))return J(200,{storage:{roles:{pc_inbox:{repo,old:[]}},
+        repos:[{repo,size_mb:801,level:'warn'}],rollover:{lastByRole:{pc_inbox:{at:1700000000000}}}}});
+      if(url.endsWith('/storage/rotate') && init.headers['x-storage-role']==='pc_inbox' && init.headers['x-storage-repo']===repo) {
+        rotations.push(repo);return new Response(null,{status:204});
+      }
+      return new Response(null,{status:404});
+    }};
+  }
   const outbound = []; // every stubbed call the Worker made: "METHOD url -> status"
   const evSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
   const evFiles = new Map([["events/2026/W01.jsonl", Array.from({ length: 120 }, (_, i) => JSON.stringify({ at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), text: "old event " + i, seq: i + 1 })).join("\n") + "\n"]]);
@@ -109,7 +131,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
     }
     const em = u.match(/^https:\/\/api\.github\.com\/repos\/me\/(?:site|other)(?:\/(contents|branches)\/([^?]*))?/);
     if (em) {
-      if (em[1] !== "contents") return J(200, em[1] === "branches" ? { name: "main" } : { full_name: "me/site", default_branch: "main", permissions: { push: true, admin: true } });
+      if (em[1] !== "contents") return J(200, em[1] === "branches" ? { name: "main" } : { full_name: "me/site", private:true, default_branch: "main", permissions: { push: true, admin: true } });
       const path = decodeURIComponent(em[2]);
       if (method === "PUT") { const b = JSON.parse(init.body); evFiles.set(path, Buffer.from(b.content, "base64").toString("utf8")); return J(201, { content: { path } }); }
       if (evFiles.has(path)) return /raw/.test(hdr("accept")) ? new Response(evFiles.get(path), { status: 200 }) : J(200, { type: "file", path, sha: evSha(evFiles.get(path)) });
@@ -165,6 +187,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
 
   return { base, handle, env, m, vars, evFiles, outbound, crashes, ids, planted, passcode: CANARY.passcode, password: CANARY.master_password,
     enableInbox,disableInbox,inboxCalls,
+    storageFixture,rotations,
     abandonMarker:()=>{markers++;generation++;},
     pendingPolicy:()=>{pending=true;},policyMode:()=>mode,
     stored: () => JSON.parse(m.get("profiles") || "{}"),

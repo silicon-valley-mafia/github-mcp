@@ -5,7 +5,7 @@ import {archiveEnabled, InboxArchive, targets} from './pc-inbox-archive.js';
 export function settings(input) {
   if (!input || !Number.isInteger(input.days) || input.days<0 || input.days>3650 ||
       !Array.isArray(input.targets) || input.targets.some(t=>!t ||
-        Object.keys(t).some(k=>!['repo','branch','auth','secret'].includes(k)) ||
+        Object.keys(t).some(k=>!['repo','role','branch','auth','secret'].includes(k)) ||
         (t.auth==='app' && 'secret' in t))) throw Error('invalid_config');
   return {days:input.days,targets:targets({PC_INBOX_ARCHIVE_TARGETS:JSON.stringify(input.targets)})};
 }
@@ -55,7 +55,7 @@ export class InboxControl {
     const raw=this.store.archiveSeal(),seal=raw && JSON.parse(raw);
     const base=defaults(this.env);
     const repos=seal?.repos||archive.targets.map(t=>t.repo);
-    const results=[...new Set([...repos,...(saved||base).targets.map(t=>t.repo)])].map(repo=>({
+    const results=[...new Set([...repos,...(saved||base).targets.map(t=>t.repo).filter(Boolean)])].map(repo=>({
       repo,result:archive.targets.find(t=>t.repo===repo)?.result||'pending'
     }));
     return {ok:true,active:this.active,busy:this.busy,rows:s.rows,bytes:s.bytes,

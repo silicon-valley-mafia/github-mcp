@@ -382,6 +382,10 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup
     if (mode !== "send") {
       const allowed = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean);
       target = { owner: a.owner || allowed[0], repo: a.repo || env.FETCH_URL_REPO || "github-mcp-artifacts-1", branch: a.branch || null, path: a.path ? String(a.path).replace(/^\/+/, "") : null };
+      if(!a.repo && target.repo.includes('/')) {
+        const [owner,repo,...rest]=target.repo.split('/');
+        if(!rest.length){target.owner=a.owner||owner;target.repo=repo;}
+      }
       // "x/y/" = save into that folder under the download's own file name
       if (target.path && target.path.endsWith("/")) { target.folder = target.path; target.path = null; checkWritePath(target.folder + "f"); }
       checkRepo(target.owner, target.repo);

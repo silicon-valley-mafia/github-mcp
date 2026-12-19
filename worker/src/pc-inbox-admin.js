@@ -75,7 +75,7 @@ export const inboxPanel=`<section id="pcInbox" data-v="maintenance">
 <button id="ibAbandon" class="danger" disabled>Abandon sealed batch</button></p>
 <fieldset id="ibSettings"><legend>Archive settings for this inbox</legend>
 <label>Archive after days (0 disables age trigger) <input type="number" id="ibDays" min="0" max="3650" value="7"></label>
-<p>Up to 3 private repositories. Enter a Worker secret name only, never its value. App uses the deployment App credentials.</p>
+<p>Up to 3 private repositories. Use role:pc_inbox to follow the PC inbox repository at the next seal. Enter a Worker secret name only, never its value. App uses the deployment App credentials.</p>
 ${[1,2,3].map(i=>`<fieldset><legend>Target ${i}</legend>
 <label>Repository <input id="ibRepo${i}" placeholder="owner/repo" autocomplete="off"></label>
 <label>Branch <input id="ibBranch${i}" placeholder="main"></label>
@@ -125,7 +125,7 @@ async function ibLoad(message=''){
     $('ibDays').value=d.settings.days;
     for(let i=1;i<=3;i++){
       const row=d.settings.targets[i-1]||{};
-      $('ibRepo'+i).value=row.repo||'';$('ibBranch'+i).value=row.branch||'main';
+      $('ibRepo'+i).value=row.role?'role:'+row.role:row.repo||'';$('ibBranch'+i).value=row.branch||'main';
       $('ibAuth'+i).value=row.auth||'pat';$('ibSecret'+i).value=row.secret||'';
     }
     $('ibMessage').textContent=message;
@@ -143,7 +143,7 @@ async function ibChange(action){
     const targets=[];
     for(let i=1;i<=3;i++){
       const repo=$('ibRepo'+i).value.trim(),branch=$('ibBranch'+i).value.trim()||'main',auth=$('ibAuth'+i).value;
-      if(repo)targets.push({repo,branch,auth,...(auth==='pat'?{secret:$('ibSecret'+i).value.trim()}:{})});
+      if(repo)targets.push({...(repo.startsWith('role:')?{role:repo.slice(5)}:{repo}),branch,auth,...(auth==='pat'?{secret:$('ibSecret'+i).value.trim()}:{})});
     }
     body.settings={days:$('ibDays').valueAsNumber,targets};
   }

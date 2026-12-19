@@ -307,6 +307,8 @@ execution and read-back before broad use. Measure CPU and shared object quotas i
 switch-off, resolve every **BLOCKED** seal. A deployment variable change cannot be prevented by the page: the
 release fence stays in force even if the engine is off. Keep the PC and inbox switches on during recovery.
 
+To follow storage rollover use `PC_INBOX_ARCHIVE_TARGETS=[{"role":"pc_inbox","auth":"app"}]`. Set `PC_INBOX_REPO` to a private owner/repo or leave it empty to follow `LOG_KEEP_REPO`. The Worker needs Variables read access on `GH_REPO` via `MCP_GH_PAT` for discovery, not for archive writes. Grant the archive identity access to successors and retain access to sealed destinations. Use either `role` or `repo` per entry. Fixed targets do not follow switches.
+
 `PC_INBOX_ARCHIVE_DAYS` is an integer from 0 to 3650, default 7; 0 disables the age trigger only. `PC_INBOX_ARCHIVE_TARGETS` is a JSON array of 1–3 distinct private repositories with an existing branch (default `main`). Example:
 
 ```json

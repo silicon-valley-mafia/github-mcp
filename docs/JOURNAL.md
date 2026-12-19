@@ -337,6 +337,8 @@ are copied. The owner RPCs are private, behind the admin session and normal writ
 
 One alarm closes a page and seals a contiguous prefix from one UTC date, including its stream, range, data and manifest hashes and destination configuration fingerprint. It writes `pc-inbox/yyyy/mm/dd/<stream>-<first>-<last>-p01.jsonl` and, if needed, `-p02.jsonl`, each at most 256 KiB. Each UTF-8 line contains stream, seq, id, at and body, followed by LF. The sibling `-manifest.json` lists paths, byte counts, Git blob IDs and SHA-256 digests.
 
+An archive target can name a storage role instead of a fixed repository. At seal time `pc_inbox` resolves to `PC_INBOX_REPO` or the logs repository. The seal pins the resolved names in target order. A retry after restart or rollover still publishes under `pc-inbox/` in those same repositories. Only a new seal follows the switch. Missing or duplicate destinations stop publication without releasing records.
+
 Every configured target must be private. The alarm reads back every part and manifest, checks the Git blob ID and independently hashes the returned bytes. Only then does one SQLite transaction delete that prefix and its counters and clear the seal. A PC release that overlaps a pending seal waits (`PC_BUSY`); a PC may also have published a copy with the same event IDs. Retrying never overwrites a file or changes the sealed range. A failure at any target keeps the batch, even when another target succeeded.
 
 | New records in the UTC day | Level | Group by | UTC window |

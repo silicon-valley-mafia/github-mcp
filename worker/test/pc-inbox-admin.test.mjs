@@ -68,6 +68,10 @@ test('owner page and API: independent controls, save/reset, recent events and re
 
 test('settings enforce age, target count, credential references and branch parser',()=>{
   assert.deepEqual(settings(config),config);
+  const role={role:'pc_inbox',auth:'app',branch:'main'};
+  assert.deepEqual(settings({days:7,targets:[role]}).targets,[role]);
+  for(const item of [{...role,repo:'org/archive'},{...role,role:'other'}])
+    assert.throws(()=>settings({days:7,targets:[item]}));
   assert.deepEqual(settings({days:0,targets:[{repo:'org/archive',auth:'app'}]}).targets[0],{repo:'org/archive',auth:'app',branch:'main'});
   for(const days of [-1,3651,1.1,'7',null])assert.throws(()=>settings({...config,days}));
   for(const targets of [[],[target,target],[{...target,auth:'app'}],[{...target,branch:'../other'}],

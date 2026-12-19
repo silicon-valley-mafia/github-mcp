@@ -56,6 +56,26 @@ async function loggedIn(env) {
 }
 const SEC_ENV = "https://api.github.com/repos/o/github-mcp/environments/custom-github-mcp/secrets/AUDIT_LOG_REPO";
 
+test('Repos: non-audit switches remove the selected repository from history and keep prior targets',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  repos={'o/prior':{private:true,permissions:{push:true}}};
+  for(const name of ['LOG_KEEP_REPO','PC_INBOX_REPO','HOUSEKEEPING_BACKUP_REPO','FETCH_URL_REPO']) {
+    repoVars={[name]:'o/current',[name+'_OLD']:'o/PRIOR,o/earlier'};
+    const r=await call(env,'/admin/api/repos',{cookie,body:{name,value:'o/prior'}});
+    assert.equal(r.r.status,200);assert.equal(repoVars[name+'_OLD'],'o/current,o/earlier');
+  }
+});
+test('Repos: every role, PC fallback, stale and unconfirmed rotation refused',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  repoVars={LOG_KEEP_REPO:'o/logs'};
+  const d=(await call(env,'/admin/api/repos',{method:'GET',cookie})).d;
+  assert.deepEqual(d.storage.map(x=>x.role),['audit','logs','housekeeping','fetch_url','pc_inbox']);
+  assert.equal(d.storage.at(-1).current,'o/logs');
+  const body={action:'rotate',role:'pc_inbox',repo:'o/logs'};
+  assert.equal((await call(env,'/admin/api/repos',{cookie,body})).r.status,400);
+  assert.equal((await call(env,'/admin/api/repos',{cookie,body:{...body,confirm:'rotate',repo:'o/stale'}})).r.status,409);
+});
+
 test("pure: canonical values, lists, off, rollover", () => {
   assert.deepEqual(canonicalRepoSetting("LOG_KEEP_REPO", " o/r "), { value: "o/r" });
   assert.deepEqual(canonicalRepoSetting("LOG_KEEP_REPO", "OFF"), { value: "off" });

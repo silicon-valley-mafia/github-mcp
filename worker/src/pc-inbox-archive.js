@@ -1,5 +1,6 @@
 // Alarm-only publisher. No destination, path or credential comes from a PC.
 import {appJwtWeb,validAppId} from './app-key.js';
+import {roles,registry,validRepo} from './storage-roles.js';
 
 const utf8=new TextEncoder(), day=86400000, max=262144;
 export const archiveEnabled=e=>e.PC_PROVIDER==='on' && e.PC_AUDIT_INBOX==='on' &&
@@ -12,14 +13,50 @@ export function targets(env) {
   try { list=JSON.parse(env.PC_INBOX_ARCHIVE_TARGETS); } catch { requireOk(false); }
   requireOk(Array.isArray(list) && list.length>=1 && list.length<=3);
   const seen=new Set();
-  return list.map(({repo,branch='main',auth,secret})=>{
-    requireOk(typeof repo==='string' && /^[\w-]{1,39}\/[\w.-]{1,100}$/.test(repo) &&
-      !/\/\.{1,2}$/.test(repo) && !seen.has(repo.toLowerCase()));
-    seen.add(repo.toLowerCase());
+  return list.map(({repo,role,branch='main',auth,secret})=>{
+    requireOk(role===undefined ? validRepo(repo) :
+      repo===undefined && typeof role==='string' && Object.hasOwn(roles,role));
+    const key=role ? ':'+role : repo.toLowerCase();
+    requireOk(!seen.has(key));
+    seen.add(key);
     requireOk(typeof branch==='string' && /^[\w-][\w./-]{0,199}$/.test(branch) && !branch.includes('..'));
     requireOk(auth==='app' || (auth==='pat' && typeof secret==='string' && /^PC_INBOX_PAT_[A-Z0-9_]{1,64}$/.test(secret)));
-    return {repo,branch,auth,...(auth==='pat'?{secret}:{})};
+    return {...(role?{role}:{repo}),branch,auth,...(auth==='pat'?{secret}:{})};
   });
+}
+async function resolveTargets(env,store,request) {
+  const configured=targets(env);
+  if(!configured.some(t=>t.role))return configured;
+  const raw=store.archiveSeal(), pinned=raw && JSON.parse(raw).repos;
+  let view;
+  if (!raw) {
+    requireOk(validRepo(env.GH_REPO) && env.MCP_GH_PAT,'credential');
+    const vars={};
+    for(let page=1;page<=3;page++) {
+      const data=await request(env.MCP_GH_PAT,`/repos/${env.GH_REPO}/actions/variables?per_page=100&page=${page}`);
+      requireOk(Array.isArray(data.variables),'role_unavailable');
+      for(const {name,value} of data.variables)
+        if(Object.values(roles).includes(name)||name==='ALLOWED_OWNERS')vars[name]=value;
+      if(data.variables.length<100)break;
+      requireOk(page<3,'role_unavailable');
+    }
+    vars.ALLOWED_OWNERS ||= env.GH_REPO.split('/')[0];
+    view=registry(vars);
+    if(env.WAKE_LOCK) {
+      const lock=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName('storage-rollover'));
+      const r=await lock.fetch('https://lock/storage',{method:'POST',body:'{"op":"read"}'});
+      requireOk(r.ok,'role_unavailable');
+      Object.assign(view,(await r.json()).before);
+    }
+  }
+  const list=configured.map((target,i)=>{
+    if(!target.role)return target;
+    const repo=raw?pinned?.[i]:view[target.role].repo;
+    requireOk(validRepo(repo),'role_unavailable');
+    return {...target,repo};
+  });
+  requireOk(new Set(list.map(t=>t.repo.toLowerCase())).size===list.length);
+  return list;
 }
 async function hash(text,algorithm='SHA-256') {
   const b=await crypto.subtle.digest(algorithm,utf8.encode(text));
@@ -179,9 +216,9 @@ export class InboxArchive {
     await this.storage.setAlarm(this.now()+600000);
     const results=[];
     try {
-      const list=targets(this.env);
-      const {files,batch,seal}=await prepare(this.store,list,this.now());
       const request=client(this.fetchImpl);
+      const list=await resolveTargets(this.env,this.store,request);
+      const {files,batch,seal}=await prepare(this.store,list,this.now());
       results.push(...list.map(t=>({repo:t.repo,result:'pending'})));
       for (const [i,target] of list.entries()) {
         const result=results[i];

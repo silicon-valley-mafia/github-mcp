@@ -77,6 +77,21 @@ test('variable failure restores prior values and signals alert without switching
   assert.equal(await f.live.rotate(source),false);
   assert.deepEqual([...f.vars],before);assert.equal((await f.live.resolve('logs')).repo,source);
   assert.ok(f.live.stats().error);assert.deepEqual(f.events,['failed']);
+  const restarted=f.runner();
+  assert.deepEqual((await restarted.resolve('housekeeping')).old,[next]);
+  assert.deepEqual((await restarted.resolve('logs')).old,[next]);
+  assert.equal((await restarted.resolve('logs')).repo,source);
+});
+test('broadcast rechecks privacy before TTL and Rotate now rejects stale selections',async()=>{
+  const f=fixture(),other=f.runner();
+  await other.resolve('logs');await other.privateRepo(f.admin,source);
+  assert.equal(await f.live.rotateNow('logs','me/stale'),false);
+  assert.equal(await f.live.rotateNow('logs',source),true);
+  f.repos.get(next).private=false;
+  await assert.rejects(other.broadcast(),/private/);
+  assert.equal(other.current().logs.repo,next);
+  await assert.rejects(other.privateRepo(f.admin,next),/private/);
+  assert.equal(other.stats().lastByRole.logs.next,next);
 });
 test('partial write and failed rollback resume the same target after restart',async()=>{
   const f=fixture();f.stop='LOG_KEEP_REPO';
