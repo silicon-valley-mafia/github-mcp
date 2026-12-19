@@ -1,4 +1,5 @@
-// Private, unseeded document store. No access to Worker bindings, KV or alarms.
+import { policyDigests } from './policy-digest.js';
+// Private comparison store. No access to Worker bindings, KV or alarms.
 // Slice UTF-8 bytes, not JS characters. Decode once, after joining the blobs.
 export const PART_BYTES = 256 * 1024;
 async function sha256(bytes) {
@@ -10,6 +11,7 @@ export class PolicyBookCore {
   #storage;
   constructor({ storage }) {
     this.#storage = storage;
+    storage.sql.exec('CREATE TABLE IF NOT EXISTS book_seed (id INTEGER PRIMARY KEY CHECK(id=1), seeded_at TEXT NOT NULL)');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS book_head (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL)');
     storage.sql.exec('CREATE TABLE IF NOT EXISTS book_parts (seq INTEGER PRIMARY KEY, body BLOB NOT NULL)');
   }
@@ -30,7 +32,33 @@ export class PolicyBookCore {
     if (offset !== size || await sha256(bytes) !== digest) throw new Error('Invalid policy snapshot');
     return { version, digest, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
   }
+  status() {
+    const {version:revision,digest} = this.#head();
+    const last_seed_at = this.#storage.sql.exec('SELECT seeded_at FROM book_seed WHERE id=1').toArray()[0]?.seeded_at ?? null;
+    return {mode:'kv',revision,digest,last_seed_at};
+  }
+  async digests(knownIds = []) {
+    // Capture metadata and parts in the same synchronous turn.
+    const status = this.status();
+    const {text} = await this.read();
+    const {connections} = await policyDigests(text ?? '{"connections":{}}',knownIds);
+    if (Object.keys(connections).some(id => !/^[a-f0-9]{16}$/.test(id))) throw new Error('Invalid connection ID');
+    return {...status,connections};
+  }
+  async seed(text) {
+    // Validate without regenerating the document. Never replace a good copy
+    // with an absent or malformed KV response. No row hashing on cron.
+    if (typeof text !== 'string') throw new TypeError('Expected profiles text');
+    let rows;
+    try { rows = JSON.parse(text).connections; } catch { throw new Error('Invalid profiles document'); }
+    if (!rows || typeof rows !== 'object' || Array.isArray(rows) ||
+        Object.keys(rows).some(id => !/^[a-f0-9]{16}$/.test(id))) throw new Error('Invalid profiles document');
+    return this.#write(this.#head().digest, text, true);
+  }
   async commit(baseDigest, text) {
+    return this.#write(baseDigest, text, false);
+  }
+  async #write(baseDigest, text, seed) {
     if (typeof text !== 'string' || /[\uD800-\uDFFF]/u.test(text)) throw new TypeError('Expected well-formed policy text');
     const bytes = new TextEncoder().encode(text);
     const digest = await sha256(bytes);
@@ -38,6 +66,8 @@ export class PolicyBookCore {
     const { sql } = this.#storage;
     return this.#storage.transactionSync(() => {
       const head = this.#head();
+      if (seed && digest === head.digest) return {...this.status(),changed:false};
+      if (seed && baseDigest !== head.digest) throw new Error('Concurrent seed');
       if (baseDigest !== head.digest) return { committed: false, version: head.version, digest: head.digest };
       const version = head.version + 1;
       if (!Number.isSafeInteger(version)) throw new RangeError('Policy version exhausted');
@@ -46,6 +76,10 @@ export class PolicyBookCore {
         sql.exec('INSERT INTO book_parts VALUES (?,?)', i / PART_BYTES, bytes.slice(i, i + PART_BYTES).buffer);
       }
       sql.exec('INSERT OR REPLACE INTO book_head VALUES (1,?,?,?)', version, digest, bytes.length);
+      if (seed) {
+        sql.exec('INSERT OR REPLACE INTO book_seed VALUES (1,?)',new Date().toISOString());
+        return {...this.status(),changed:true};
+      }
       return { committed: true, version, digest };
     });
   }

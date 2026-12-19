@@ -12,6 +12,7 @@
 // register / unregister / wake (never per call).
 
 export const VERSION = "0.42.0";
+import { policyOn, seedPolicy } from './policy-copy.js';
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
@@ -1592,6 +1593,7 @@ export default {
     ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are; their promises are also kept
     ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
+    if (policyOn(env)) ctx0.waitUntil(seedPolicy(env).catch(() => {})); // independent, one KV read and one internal RPC
     if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
     ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
