@@ -2,6 +2,7 @@
 // Unique claims carry a boot/namespace digest or a lease-only tag. An expired
 // heartbeat (>120 s) or confirmed local process death permits takeover.
 // A different or unknown boot never authorizes a local PID check.
+import {renameSync,unlinkSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {hostname} from 'node:os';
@@ -84,10 +85,13 @@ export async function scopedClaimName(prefix,pid,start,unique,env=process.env) {
 export async function reapClaim(file,name,prefix,leaseMs,env,log) {
   if (!await claimStale(file,name,prefix,leaseMs,env)) return false;
   const tomb=path.join(path.dirname(file),`.mcp-${randomUUID()}.tmp`);
-  try { await fs.rename(file,tomb); }
-  catch(e) { if(e.code==='ENOENT') return true; throw e; }
-  try { log('journal claim: stale claim removed'); }
-  finally { await fs.unlink(tomb); }
+  // Keep the rare rename/remove pair in one event-loop turn. Another
+  // process can still win the rename; missing names are not audit events.
+  try {
+    renameSync(file,tomb);
+    unlinkSync(tomb);
+  } catch(e) { if(e.code==='ENOENT') return true; throw e; }
+  log('journal claim: stale claim removed');
   return true;
 }
 export async function claimStale(file,name,prefix,leaseMs=claimLeaseMs,env=process.env) {
