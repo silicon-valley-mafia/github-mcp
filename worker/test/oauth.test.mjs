@@ -390,7 +390,7 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
   const calls=[],jobs=[];let release,start;
   const pending=new Promise(r=>release=r),entered=new Promise(r=>start=r);
   const {env}=setup({POLICY_COPY:'on',POLICY_FOLLOW:'on',POLICY_BOOK:{idFromName:v=>v,
-    get:()=>({observe(base,text,kind){calls.push(kind);start();return pending;}})}});
+    get:()=>({writerRead:async()=>({mode:'kv',epoch:0}),beginClassic:async()=>1,endClassic:async()=>true,observe(base,text,kind){calls.push(kind);start();return pending;}})}});
   const ctx={waitUntil:p=>jobs.push(p)};
   env.STATE.m.set('profiles',JSON.stringify(proofDocument()));
   try {
@@ -406,6 +406,21 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
 import { modes, arrange, bookOptions } from './book-fixture.mjs';
 import { writerScope, pendingPrefix } from '../src/policy-writer.js';
 import { registerDeferred } from '../src/oauth.js';
+test('B4 sign-in commit refusal queues registration without publishing a profile',async()=>{
+  const {env,ctx}=setup();const original=JSON.stringify(proofDocument());env.STATE.m.set('profiles',original);
+  let attempts=0;const scoped=writerScope(env,()=>({writerRead:async()=>({mode:'book',digest:'a'.repeat(64),text:original}),
+    commit:async()=>{attempts++;return {committed:false,code:'fenced'};}}));
+  const {tok,status}=await signIn(scoped,ctx);assert.equal(status,200);assert.equal(attempts,1);
+  assert.ok(env.STATE.m.has(pendingPrefix+(await connOf(env,tok)).conn));assert.equal(env.STATE.m.get('profiles'),original);
+});
+test('B5 deferred sign-in joins Resume once while stopped',bookOptions,async t=>{
+  const {env,ctx}=setup();const doc=proofDocument();doc.paused={at:new Date().toISOString(),ids:[]};
+  const recovered=await arrange(t,'book',env,doc);
+  const down=writerScope(env,()=>{throw Error('offline');});
+  const {tok,status}=await signIn(down,ctx);assert.equal(status,200);
+  const {conn}=await connOf(env,tok);await registerDeferred(recovered);await registerDeferred(recovered);
+  const d=profilesOf(env);assert.equal(d.connections[conn].enabled,false);assert.deepEqual(d.paused.ids,[conn]);
+});
 test('4.5a sign-in during outage queues only registration and recovers against a live grant',bookOptions,async t=>{
   const {env:base,ctx}=setup();
   const doc=proofDocument();const recovered=await arrange(t,'book',base,doc);

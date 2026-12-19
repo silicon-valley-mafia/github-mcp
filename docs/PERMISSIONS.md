@@ -1,7 +1,5 @@
 # GitHub token (`MCP_GH_PAT`) permissions
 
-The staged policy writer needs no new GitHub token permissions. It uses the existing private SQLite Durable Object and KV binding. Deploying the backend does not switch writers or change any connection permissions. Only the owner may later switch after a fresh byte-for-byte comparison; Stop and Resume are tested in isolated fixtures, not against live connections.
-
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 **What this file is for:** which GitHub permissions the server token needs (sections A, B and the recommended set),
@@ -138,3 +136,7 @@ kept; malformed or all-zero values are ignored.
 - **Destructive** also covers `copy_path` with `delete_source` and any tool called with `method` / `action` starting with `delete` or `remove`.
 - **Fail closed on odd values**: a list given as a string is read as a comma list (never silently dropped); `enabled: "false"` / `0` switch a connection off; an unreadable `expires_at` counts as expired. A switched-off or expired connection sees an empty tool list.
 - **Existing keys** are seeded (full access, once) before the admin page or `PROFILES_CONFIG` touches profiles, so what the page shows is what is enforced.
+
+## Policy store permissions
+
+The writer switch uses the existing authenticated admin page, private SQLite Durable Object and KV binding. It needs no new GitHub token permissions. Only the owner should confirm a switch after the copies match. Deployment leaves KV as the default. Calls enforce the published KV text, not an unpublished change.

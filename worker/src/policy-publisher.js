@@ -22,6 +22,28 @@ function stopped(d) {
     Object.values(d.connections).every(row=>row?.enabled === false || row?.enabled === 0 ||
       (typeof row?.enabled === 'string' && row.enabled.toLowerCase() === 'false')); 
 }
+// Apply only the stop, never the older KV permissions. In particular a row
+// disabled in the acknowledged head must not be re-enabled by Resume.
+function overlayStop(text,live,pending) {
+  const d=documentOf(text);
+  if (!d) throw new Error('Invalid policy head');
+  const ids=new Set(d.paused?.ids || []);
+  for (const [id,row] of Object.entries(d.connections)) {
+    if (row.enabled===false || row.enabled===0 || String(row.enabled).toLowerCase()==='false') continue;
+    if (!live.connections[id] || live.paused.ids.includes(id)) ids.add(id);
+    d.connections[id]={...row,enabled:false};
+  }
+  // Keys previously inheriting a default may have been materialized by Stop.
+  for (const [id,row] of Object.entries(live.connections)) if (!Object.hasOwn(d.connections,id)) {
+    d.connections[id]={...row,enabled:false};
+    // Without an unpublished change, Stop materialized this inherited key.
+    // With one, the head may instead have deliberately deleted the row.
+    if (!pending && live.paused.ids.includes(id)) ids.add(id);
+  }
+  d.paused={at:live.paused.at,ids:[...ids].filter(id=>Object.hasOwn(d.connections,id))};
+  d.policy_stop=live.policy_stop;
+  return JSON.stringify(d);
+}
 export class PolicyPublisher {
   #core;
   #sql;
@@ -31,6 +53,9 @@ export class PolicyPublisher {
     this.#core = new PolicyBookCore(ctx);
     this.#kv = kv;
     this.#sql = ctx.storage.sql;
+    // Keep the original 32 inline slots bounded. Overflow markers live in
+    // separate rows so a missing finish never disables ordinary KV saves.
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS classic_overflow (token TEXT PRIMARY KEY)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_writer (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');
   }
   #run(fn) {
@@ -48,28 +73,81 @@ export class PolicyPublisher {
   #record(state,digest) {
     state.published = [digest,...state.published].slice(0,32);
     state.pending = null;
+    state.behind = false;
     this.#save(state);
   }
+  #markers(state) {
+    return (state.active?.length || 0) + (state.overflow || 0);
+  }
+  clearMarkers(expected,generation) {
+    return this.#run(async()=>{
+      const state=this.#state(), cleared=this.#markers(state);
+      if (!cleared || state.mode==='book' || state.pending!==null || state.fenced ||
+          generation!==(state.markerGeneration||0) || !expected ||
+          expected!==(await this.#core.read()).digest ||
+          expected!==await hash(await this.#kv.get('profiles','text'))) return {ok:false};
+      this.#sql.exec('DELETE FROM classic_overflow');
+      state.active=[];state.overflow=0;state.markerGeneration=generation+1;
+      state.epoch=(state.epoch||0)+1;
+      state.lastClassic=expected;
+      this.#save(state);
+      return {ok:true,cleared};
+    });
+  }
   #info(state) {
-    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced};
+    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced,behind:!!state.behind,
+      outstanding_markers:this.#markers(state),marker_generation:state.markerGeneration||0};
   }
   mode() { return this.#run(()=>this.#state().mode); }
-  status() { return this.#run(()=>({...this.#core.status(),...this.#info(this.#state())})); }
-  digests(ids) { return this.#run(async()=>({...await this.#core.digests(ids),...this.#info(this.#state())})); }
+  async #inspect(ids,detail) {
+    const state=this.#state();
+    const info=detail ? await this.#core.digests(ids) : this.#core.status();
+    if (state.mode==='book') {
+      const digest=await hash(await this.#kv.get('profiles','text'));
+      const different=digest!==info.digest;
+      state.behind=different && state.pending===null && state.published.includes(digest);
+      if (different && !state.published.includes(digest)) state.fenced=true;
+    }
+    return {...info,...this.#info(state)};
+  }
+  status() { return this.#run(()=>this.#inspect([],false)); }
+  digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
+  // Explicit recovery only. Refuse a stale comparison or a pending narrowing.
+  reseed(expected,prior) {
+    return this.#run(async()=>{
+      const state=this.#state(), head=await this.#core.read();
+      if (state.pending!==null || head.digest!==prior || (state.mode==='book' && this.#markers(state))) return {ok:false};
+      const text=await this.#kv.get('profiles','text');
+      if (!documentOf(text) || !expected || expected!==await hash(text)) return {ok:false};
+      if (state.mode!=='book') return {ok:true,...await this.#core.seed(text)};
+      if (expected===head.digest && state.fenced) {
+        state.fenced=false;this.#save(state);return {ok:true,changed:false};
+      }
+      if (state.published.includes(expected) || stopped(documentOf(text))) return {ok:false};
+      const r=await this.#core.commit(prior,text,({digest})=>{
+        state.fenced=false;this.#record(state,digest);
+      });
+      return {ok:r.committed,changed:r.committed};
+    });
+  }
   read() { return this.#run(async()=>{
     const state=this.#state();
     return state.mode==='book' && state.pending!==null ? this.#recover(state) : this.#core.read();
   }); }
-  setMode(mode,expected) {
+  setMode(mode,expected,from) {
     return this.#run(async()=>{
       const state = this.#state();
+      if (from!==undefined && from!==state.mode) return {ok:false,code:'mode_changed'};
+      if (this.#markers(state) || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};
       const head = await this.#core.read();
       if (!expected || expected !== head.digest || !documentOf(head.text) ||
           expected !== await hash(await this.#kv.get('profiles','text'))) return {ok:false,code:'digest_mismatch'};
       if (state.mode !== 'book') state.published = [];
+      delete state.lastClassic;
       state.mode = mode;
+      state.epoch=(state.epoch||0)+1;
       state.fenced = false;
       this.#record(state,expected);
       return {ok:true,mode};
@@ -80,7 +158,7 @@ export class PolicyPublisher {
       const state = this.#state();
       if (state.mode !== 'book') return this.#core.seed(text,cron);
       // A late cron or page seed must never demote an authoritative head.
-      if (cron) await this.#recover(state);
+      if (cron) await this.#recover(state,true);
       return {...this.#core.status(),...this.#info(state),changed:false};
     });
   }
@@ -95,7 +173,7 @@ export class PolicyPublisher {
     this.#record(state,head.digest);
     return true;
   }
-  async #recover(state) {
+  async #recover(state,repair=false) {
     const head = await this.#core.read();
     const live = await this.#kv.get('profiles','text');
     const digest = await hash(live);
@@ -108,15 +186,24 @@ export class PolicyPublisher {
       if (stopped(d)) {
         // Stop is the only external writer. Never let a queued publication
         // replace it, even after restart. A later Resume clears the marker.
-        const result = await this.#core.commit(head.digest,live,({digest})=>{
-          state.fenced = false;
-          this.#record(state,digest);
+        const merged=overlayStop(head.text,d,state.pending!==null);
+        const result = await this.#core.commit(head.digest,merged,({version})=>{
+          state.fenced=false;
+          // Remember the observed marked text so lag cannot re-adopt it.
+          state.published=[digest,...state.published].slice(0,32);
+          state.pending=version;this.#save(state);
         });
         if (!result.committed) throw new Error('Stop adoption failed');
-        return this.#core.read();
+        const adopted={version:result.version,digest:result.digest,text:merged};
+        if (result.digest===digest) this.#record(state,digest);
+        else await this.#publish(state,adopted);
+        return adopted;
       }
       if (!state.fenced) { state.fenced=true; this.#save(state); }
       return head;
+    }
+    if (!state.fenced && state.pending===null && repair) {
+      state.pending=head.version;this.#save(state);
     }
     if (!state.fenced && state.pending !== null) await this.#publish(state,head);
     return head;
@@ -124,15 +211,47 @@ export class PolicyPublisher {
   retry() {
     return this.#run(async()=>{
       const state = this.#state();
-      if (state.mode === 'book') await this.#recover(state);
+      if (state.mode === 'book') await this.#recover(state,true);
       return this.#info(state);
+    });
+  }
+  // Serialize the last classic put with setMode without making the Book a KV writer.
+  // An interrupted classic put leaves a fail-closed interlock until a
+  // confirmed release. Never expire a potentially live write by wall clock.
+  beginClassic(epoch) {
+    return this.#run(()=>{
+      const state=this.#state();
+      if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
+      const token=crypto.randomUUID();
+      state.active ??= [];
+      if (state.active.length>=32) {
+        this.#sql.exec('INSERT INTO classic_overflow VALUES (?)',token);
+        state.overflow=(state.overflow||0)+1;
+      } else state.active.push(token);
+      state.markerGeneration=(state.markerGeneration||0)+1;
+      this.#save(state);return token;
+    });
+  }
+  endClassic(token,digest) {
+    return this.#run(()=>{
+      const state=this.#state();
+      if (!token) return false;
+      if (state.active?.includes(token)) state.active=state.active.filter(t=>t!==token);
+      else {
+        if (!state.overflow || !this.#sql.exec('SELECT token FROM classic_overflow WHERE token=?',token).toArray().length) return false;
+        this.#sql.exec('DELETE FROM classic_overflow WHERE token=?',token);
+        state.overflow--;
+      }
+      state.markerGeneration=(state.markerGeneration||0)+1;
+      if (digest) state.lastClassic=digest;
+      this.#save(state);return true;
     });
   }
   // Writer-specific read avoids changing classic read() or the MCP call path.
   writerRead() {
     return this.#run(async()=>{
       const state = this.#state();
-      if (state.mode !== 'book') return this.#info(state);
+      if (state.mode !== 'book') return {...this.#info(state),epoch:state.epoch||0};
       const head = await this.#recover(state);
       return {...head,...this.#info(state)};
     });

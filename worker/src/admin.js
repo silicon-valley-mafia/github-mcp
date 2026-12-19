@@ -6,8 +6,8 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
-import { PolicyError, hasWriter, replayPolicy } from './policy-writer.js';
-import { policyOn, policyPath, policyResponse, policyPanel, policyScript } from './policy-copy.js';
+import { PolicyError, hasWriter, replayPolicy, publishing } from './policy-writer.js';
+import { policyOn, followOn, policyPath, policyResponse, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
@@ -621,7 +621,14 @@ export async function handleAdmin(request, env, path, deps) {
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {
-    return await replayPolicy(env,()=>adminAttempt(request.clone(),env,path,deps));
+    const response=await replayPolicy(env,attempt=>{
+      const scope=attempt===3 ? Object.assign(Object.create(env),{__lastPolicyAttempt:true}) : env;
+      return adminAttempt(request.clone(),scope,path,deps);
+    });
+    if (publishing(env) && response.ok && response.headers.get('content-type')?.includes('application/json')) {
+      return j({...await response.json(),publish_pending:true,warning:'saved, not yet in force (publishing)'});
+    }
+    return response;
   } catch (e) {
     if (e instanceof PolicyError) return j({error:e.message},e.status);
     throw e;
@@ -664,11 +671,11 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
-  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env));
+  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env)); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env)); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -709,6 +716,13 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear'].includes(action)) {
+      try {
+        const result=await policyControl(env,action,await readBody(request),clientKeys);
+        return j(result,result.ok?200:409);
+      } catch { return j({error:'Policy store unavailable. Compare copies again.'},503); }
+    }
+    if (action==='seed' && followOn(env)) return notFound();
     if (!(request.method === 'GET' && ['status','digests'].includes(action)) &&
         !(request.method === 'POST' && action === 'seed')) return notFound();
     try { return j(await policyResponse(env, action, clientKeys)); }
@@ -1333,7 +1347,7 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview", preview = false, copy = false) {
+function page(mode, view = "overview", preview = false, copy = false, switchable = false) {
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const U = V === "usage";
   const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
@@ -1354,7 +1368,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <section data-v="overview"${hid("overview")}>
 <p id="faov" class="muted"></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
-<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>${preview ? rulesPanel : ''}${copy ? policyPanel : ''}
+<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>${preview ? rulesPanel : ''}${copy ? policyPanel : ''}${switchable ? writerControls : ''}
 <details><summary>Code guard (server code treated like workflow files)</summary><p class="muted">One line per repository: owner/repo:folder,folder (top-level folders). Writing there needs workflow permission (admin page \u2192 workflows); <b>Lock code</b> above refuses it for everyone. <span id="cgnote"></span></p><textarea id="cgspec" rows="3" cols="60" spellcheck="false"></textarea><p><button id="cgsave">Save code guard</button> <button id="cgdef">Back to default</button> <span id="cgmsg"></span></p></details>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
@@ -1629,7 +1643,7 @@ if(a==="noexp"){g("expires_at").value="";return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
 let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",profs[id]||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
-const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
+const {s,d}=res;${copy ? `if(s===200&&d.publish_pending){dirty=false;msg('<span class="err">saved, not yet in force (publishing)</span>');return}` : ''}if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};

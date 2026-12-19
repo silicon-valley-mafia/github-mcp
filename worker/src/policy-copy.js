@@ -1,11 +1,22 @@
 // No policy writer here. Only read the literal KV text; never seed client keys.
+// Use the existing document-cache operation without touching AuthGuard's
+// pinned source or writing the live document a second time.
+async function refreshPolicyCache(env,text) {
+  const ns=env.AUTH_GUARD;
+  if (!ns) return true;
+  const r=await ns.get(ns.idFromName('auth')).fetch('https://auth-guard/',{
+    method:'POST',body:JSON.stringify({op:'doc_put',name:'profiles',text})
+  });
+  return r.ok && (await r.json()).ok===true;
+}
+import { routeScope } from './policy-writer.js';
 import { followScope } from './policy-follow.js';
 import { keyId } from './profiles.js';
 import { policyDigests } from './policy-digest.js';
 
 export const policyOn = env => env.POLICY_COPY === 'on' && !!env.POLICY_BOOK && !!env.STATE;
 export const followOn = env => env.POLICY_FOLLOW === 'on' && policyOn(env);
-export const policyScope = env => followScope(env, followOn(env), book);
+export const policyScope = env => followOn(env) ? routeScope(followScope(env,true,book),book) : env;
 export const policyPath = '/admin/api/policy/';
 function book(env) {
   const namespace = env.POLICY_BOOK;
@@ -28,7 +39,12 @@ function metadata(value) {
   if (!Number.isSafeInteger(revision) || revision < 0 ||
       !(revision === 0 ? digest === null : validHash(digest)) ||
       !(last_seed_at === null || new Date(last_seed_at).toISOString() === last_seed_at)) throw new Error();
-  return {mode:'kv',revision,digest,last_seed_at};
+  const mode=value.mode;
+  if (!['kv','follow','book'].includes(mode)) throw new Error();
+  const {outstanding_markers=0,marker_generation=0}=value;
+  if (![outstanding_markers,marker_generation].every(n=>Number.isSafeInteger(n)&&n>=0)) throw new Error();
+  return {mode,revision,digest,last_seed_at,publish_pending:value.publish_pending===true,
+    behind:value.behind===true,fenced:value.fenced===true,outstanding_markers,marker_generation};
 }
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function rows(map,ids) {
@@ -74,6 +90,9 @@ export async function policyResponse(env, action, clientKeys) {
   result.count = ids.length;
   result.follow = followOn(env);
   result.counters = counters(copy.counters);
+  if (result.publish_pending) result.warning='saved, not yet in force (publishing)';
+  else if (result.behind) result.warning='live copy behind the store';
+  else if (result.fenced) result.warning='live copy differs';
   if (detail) {
     result.kv = rows(kv.connections,ids);
     result.book = rows(copy.connections,ids);
@@ -83,8 +102,45 @@ export async function policyResponse(env, action, clientKeys) {
   return result;
 }
 
+// Only admin.js calls this, after a fresh session check and the JSON/CSRF checks.
+export async function policyControl(env,action,body,clientKeys) {
+  const refused={ok:false,error:'Compare copies again before continuing.'};
+  if (!followOn(env) || body?.confirm!==action) return refused;
+  const stub=book(env);
+  if (action==='retry') {
+    const r=await stub.retry();
+    return {ok:true,publish_pending:r.publish_pending===true};
+  }
+  const proof=await policyResponse(env,'digests',clientKeys);
+  if (proof.publish_pending) return {ok:false,error:'saved, not yet in force (publishing)'};
+  if (proof.kv_digest!==body.digest || proof.digest!==body.prior || proof.mode!==body.from) return refused;
+  if (action==='clear') {
+    if (!proof.identical || proof.mode==='book' || proof.behind || proof.fenced || !proof.outstanding_markers ||
+        proof.marker_generation!==body.generation || proof.outstanding_markers!==body.count) return refused;
+    const r=await stub.clearMarkers(proof.digest,proof.marker_generation);
+    return r.ok && r.cleared===proof.outstanding_markers ? {ok:true,cleared:r.cleared} : refused;
+  }
+  if (action==='reseed') {
+    if (proof.behind || (proof.mode==='book' && !proof.fenced)) return refused;
+    const r=await stub.reseed(body.digest,body.prior);
+    return r.ok ? {ok:true,changed:r.changed===true} : refused;
+  }
+  if (action!=='mode' || proof.outstanding_markers || !proof.identical || proof.behind || !validHash(body.digest) ||
+      body.mode!==(proof.mode==='book'?'kv':'book')) return refused;
+  if (body.mode==='kv') {
+    const live=await snapshot(env);
+    if ((await policyDigests(live)).sha256!==body.digest || !await refreshPolicyCache(env,live)) return refused;
+  }
+  const r=await stub.setMode(body.mode,body.digest,proof.mode);
+  return r.ok ? {ok:true,mode:body.mode} : refused;
+}
+
+export const writerControls = `<p><button id="policyFlip" type="button" disabled>Flip to new store</button>
+<button id="policyBack" type="button" disabled>Flip back to KV</button>
+<button id="policyRetry" type="button" disabled>Retry publication</button>
+<button id="policyClear" type="button" disabled>Clear stuck markers</button></p>`;
 export const policyPanel = `<h3>Policy store</h3>
-<p class="muted">KV controls access. Re-seeding only copies the current KV document to the comparison store. It does not change permissions.</p>
+<p class="muted">Calls use the live KV copy. Compare before switching writers or re-seeding. Only the owner should change the writer.</p>
 <p><button type="button" id="policyCheck">Compare copies</button> <button type="button" id="policySeed">Re-seed copy</button></p>
 <p role="status" aria-live="polite" id="policyResult">Choose Compare copies to check the stored rules.</p>`;
 
@@ -93,27 +149,63 @@ export const policyScript = `
 if ($('policyCheck')) {
   const check = $('policyCheck'), seed = $('policySeed'), out = $('policyResult');
   const compare = async reseed => {
-    check.disabled = seed.disabled = true;
-    out.textContent = 'Checking the policy copy…';
+    const flip=$('policyFlip'), back=$('policyBack'), retry=$('policyRetry');
+    const clear=$('policyClear');
+    const controls=[flip,back,retry,clear].filter(Boolean);
+    const last=check.proof;
+    check.proof=null;
+    for (const button of controls) button.disabled=true;
+    check.disabled=seed.disabled=true;
+    const fetchProof=async()=>{
+      const {s,d}=await api('/admin/api/policy/digests');
+      if(s!==200 || typeof d.identical!=='boolean') throw new Error();
+      return d;
+    };
+    const render=(d,prefix='')=>{
+      const c=d.counters;
+      out.textContent=prefix+'All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). Mode: '+d.mode+
+        '. Revision: '+d.revision+'. Last seed: '+(d.last_seed_at||'not seeded')+'.'+
+        (d.different.length?' Different IDs: '+d.different.join(', '):'')+
+        ' Follow: '+(d.follow?'on':'off')+'. followed: '+c.followed+', gap: '+c.gap+', would_conflict: '+c.would_conflict+
+        ', seed_equal: '+(c.seed_equal===null?'not checked':c.seed_equal?'yes':'no')+'.'+(d.warning?' '+d.warning:'');
+      if (d.follow) out.textContent+=' Outstanding write markers: '+d.outstanding_markers+'.';
+    };
     try {
-      let prefix = '';
+      let prefix='';
       if (reseed) {
-        const saved = await api('/admin/api/policy/seed', {});
-        if (saved.s !== 200) throw new Error();
-        prefix = saved.d.changed ? 'Copy refreshed. ' : 'Copy already current. ';
+        const d=reseed===true ? await fetchProof() : last;
+        if (!d) throw new Error();
+        render(d);
+        const action=reseed===true ? (d.follow?'reseed':'seed') : ['retry','clear'].includes(reseed)?reseed:'mode';
+        const question=action==='mode' ? (reseed==='book'?'Flip to new store? Future saves will go through the new store.':'Flip back to KV for future saves?') :
+          action==='clear'?'Clear '+d.outstanding_markers+' stuck write markers? Confirm only after checking no save or sign-in is still running. This removes the protection against switching during a write.':
+          action==='retry'?'Retry publishing the latest saved permissions to KV?':'Re-seed from live KV? This replaces the stored copy. Investigate unexpected differences first.';
+        if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) return;
+        const reply=await api('/admin/api/policy/'+action,{confirm:action,mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
+        if (reply.s!==200) {out.textContent=reply.d.error||'Compare copies again.';return;}
+        if(action==='clear') prefix='Cleared '+reply.d.cleared+' stuck markers. ';
+        if(reseed===true) prefix=reply.d.changed?'Copy refreshed. ':'Copy already current. ';
       }
-      const {s,d} = await api('/admin/api/policy/digests');
-      if (s !== 200 || typeof d.identical !== 'boolean') throw new Error();
-      out.textContent = prefix + 'All connections identical: ' + (d.identical ? 'yes' : 'no') +
-        ' (' + d.count + '). Mode: ' + d.mode + '. Revision: ' + d.revision + '. Last seed: ' +
-        (d.last_seed_at || 'not seeded') + '.' + (d.different.length ? ' Different IDs: ' + d.different.join(', ') : '');
-      const c = d.counters;
-      out.textContent += ' Follow: ' + (d.follow ? 'on' : 'off') + '. followed: ' + c.followed +
-        ', gap: ' + c.gap + ', would_conflict: ' + c.would_conflict + ', seed_equal: ' +
-        (c.seed_equal === null ? 'not checked' : c.seed_equal ? 'yes' : 'no') + '.';
-    } catch { out.textContent = 'Policy comparison unavailable. KV permissions are unchanged.'; }
-    finally { check.disabled = seed.disabled = false; }
+      const d=await fetchProof();render(d,prefix);check.proof=d;
+      if (flip && d.follow) {
+        const ready=d.identical && !d.publish_pending && !d.behind;
+        clear.disabled=!ready || d.mode==='book' || d.fenced || !d.outstanding_markers;
+        flip.disabled=!ready || !!d.outstanding_markers || d.mode==='book';back.disabled=!ready || d.mode!=='book';
+        retry.disabled=d.mode!=='book'||!(d.publish_pending||d.behind);
+      }
+    } catch { out.textContent='Policy comparison unavailable. Compare copies again.'; }
+    finally {
+      check.disabled=false;
+      const d=check.proof;
+      seed.disabled=!!d && (d.publish_pending||d.behind||(d.mode==='book'&&!d.fenced));
+    }
   };
+  if ($('policyFlip')) {
+    $('policyFlip').addEventListener('click',()=>compare('book'));
+    $('policyBack').addEventListener('click',()=>compare('kv'));
+    $('policyRetry').addEventListener('click',()=>compare('retry'));
+    $('policyClear').addEventListener('click',()=>compare('clear'));
+  }
   check.addEventListener('click', () => compare(false));
   seed.addEventListener('click', () => compare(true));
 }

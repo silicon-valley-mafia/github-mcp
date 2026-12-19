@@ -14,7 +14,7 @@ function fixture(flags={}) {
   const db = new Map([['profiles',initial]]), puts=[],observed=[],jobs=[],events=[];
   let gets=0;
   const ctx={waitUntil(job){jobs.push(job);}};
-  const stub={observe(...args){events.push('observe');observed.push(args);}};
+  const stub={writerRead:async()=>({mode:'kv',epoch:0}),beginClassic:async()=>1,endClassic:async()=>true,observe(...args){events.push('observe');observed.push(args);}};
   const env={POLICY_COPY:'on',POLICY_FOLLOW:'on',PROFILE_SNAPSHOTS:'off',AUDIT:'off',
     MCP_KEY:'fixture-key-0000000000',RUNNER_KEY:'runner-fixture-0000000000',GH_REPO:'o/r',MCP_GH_PAT:'fixture',
     STATE:{async get(k,type){if(k==='profiles')events.push('get');return !db.has(k)?null:type==='json'?JSON.parse(db.get(k)):db.get(k);},
@@ -37,7 +37,7 @@ for(const [label,flags] of [['unset',{POLICY_FOLLOW:undefined}],['wrong case',{P
     assert.equal(f.puts.length,1);
     assert.equal(f.events.filter(e=>e==='get').length,2);
     assert.deepEqual(JSON.parse(f.puts[0]).connections.aaaaaaaaaaaaaaaa,JSON.parse(initial).connections.aaaaaaaaaaaaaaaa);
-    const on=label==='enabled';assert.equal(f.gets(),on?1:0);
+    const on=label==='enabled';assert.equal(f.gets(),on?3:0); // two mode lookups plus one post-commit observation
     assert.deepEqual(f.observed,on?[[hash(initial),f.puts[0],'import']]:[]);
     if(on)assert.deepEqual(f.events.slice(0,4),['get','put','reply','observe']);
   });

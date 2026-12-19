@@ -39,8 +39,21 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   // Per-server comparison copy, with real row digests and no live binding.
   const { policyDigests } = await import('../src/policy-digest.js');
   let copy = null, revision = 0, last_seed_at = null;
-  const status = () => ({mode:'kv',revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
-  const book = {status,async seed(text) {
+  let mode='kv', pending=false, markers=0, generation=0;
+  const status = () => ({mode,outstanding_markers:markers,marker_generation:generation,publish_pending:pending,revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
+  const book = {status,writerRead:()=>({...status(),text:copy,epoch:0}),
+    beginClassic:()=>1,endClassic:()=>true,observe:()=>{},
+    setMode(next,digest,from){
+      if(from!==mode||pending||digest!==status().digest||copy!==m.get('profiles'))return {ok:false};
+      mode=next;return {ok:true,mode};
+    },
+    clearMarkers(digest,g){
+      if (mode!=='kv'||g!==generation||!markers||digest!==status().digest||copy!==m.get('profiles'))return {ok:false};
+      const cleared=markers;markers=0;generation++;return {ok:true,cleared};
+    },
+    retry(){pending=false;return status();},
+    async reseed(){return {ok:true,...await this.seed(m.get('profiles'))};},
+    async seed(text) {
     const changed = text !== copy;
     if (changed) {copy=text; revision++; last_seed_at=new Date().toISOString();}
     return {...status(),changed};
@@ -131,6 +144,8 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const ids = await Promise.all(KEYS.map((k) => keyId(k)));
 
   return { base, handle, env, m, vars, evFiles, outbound, crashes, ids, planted, passcode: CANARY.passcode, password: CANARY.master_password,
+    abandonMarker:()=>{markers++;generation++;},
+    pendingPolicy:()=>{pending=true;},policyMode:()=>mode,
     stored: () => JSON.parse(m.get("profiles") || "{}"),
     close: () => { globalThis.fetch = realFetch; if (listen) server.close(); } };
 }
