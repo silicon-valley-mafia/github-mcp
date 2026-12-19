@@ -9,7 +9,7 @@ rolled-back log repository see [journal-recovery.md](journal-recovery.md).
 - **Preview.** Every switch is off by default. With the switches off nothing changes: the audit log works as
   described in [LOCAL.md](LOCAL.md) (events kept in memory and written in the background).
 - **Local mode only** (stdio and self-hosted HTTP). The hosted runner does not use it.
-- **Audit log only.** The console tail is not on the journal yet (see "Console tail" below).
+- **Audit log, console tail or both.** Each has its own switch. See [Console tail](#console-tail-preview) for tail setup.
 - **Needs Node 22.13 or newer** on the 22 line (or 23.4 and newer), for the built-in `node:sqlite`. On an older
   Node, `MCP_AUDIT_DURABLE=1` prints one line
   (`MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`) and the server exits.
@@ -109,7 +109,7 @@ Only the exact value `1` switches the two switches on.
 | `MCP_JOURNAL_CLAIM_MODE` | (process checks) | `lease` | `lease` = never ask the operating system whether the owner of a claim file is alive; rely only on the heartbeat (see "Claims"). |
 | `MCP_AUDIT_UPLOAD_AUTH` | (not set) | `token`, `main`, `app` | Which identity uploads the audit log ([LOCAL.md](LOCAL.md), "Upload identities"). **Required** for `AUDIT_SINK=repo` with the journal. |
 | `AUDIT_SINK`, `AUDIT_LOG_REPO`, `AUDIT_LOG_BRANCH`, `AUDIT_FILE_DIR` | as in [LOCAL.md](LOCAL.md) | | Choose the destination. With the journal, `off` is not accepted. |
-| `MCP_JOURNAL_DRAIN_TEST` | off | `1` | Test switch, not for normal use. Without `MCP_AUDIT_DURABLE=1` it starts a drain for whatever `MCP_JOURNAL_DIR` holds (nothing writes new records into it), and makes the ordinary file audit writer refuse a folder the drain owns. With `MCP_AUDIT_DURABLE=1` no extra drain is started. It also enables the offline migration helper named in [journal-recovery.md](journal-recovery.md). |
+| `MCP_JOURNAL_DRAIN_TEST` | off | `1` | Test switch, not for normal use. With both durable switches off it starts a drain for whatever `MCP_JOURNAL_DIR` holds (nothing writes new records into it), and makes the ordinary file audit writer refuse a folder the drain owns. With either durable switch on, no extra drain is started. It also enables the offline migration helper named in [journal-recovery.md](journal-recovery.md). |
 
 A value outside the allowed range is never replaced by a guess: the journal does not open.
 
@@ -149,7 +149,7 @@ numbers of one batch, for example `1-128`.
 | Path | Content |
 |---|---|
 | `github-mcp-audit/YYYY-MM/YYYY-MM-DD.jsonl` | Audit lines, one JSON object per line, appended. Same line format as the audit log without the journal. The day is the event's own day. |
-| `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` | Reserved for console-tail batches: one file per batch, never changed afterwards. |
+| `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` | One immutable console-tail segment per batch. |
 | `.mcp-receipts/v1/<stream>/<bucket>/<first>-<last>.json` | Receipt of one batch: `{stream, first, last, sha256, paths, schema: 1}`. `<bucket>` is `first` divided by 4096, rounded down, written with 8 digits (`00000000`, `00000001`, ...). |
 | `.mcp-receipts/v1/<stream>/frontier.json` | Checkpoint: `{schema: 1, through, sha256, receipts}` = last record number published, digest of that batch, number of receipts. |
 
@@ -213,11 +213,37 @@ by a claim file with a unique name.
 - When a stale claim is removed, one line is logged: `journal claim: stale claim removed`.
 - `MCP_JOURNAL_CLAIM_MODE=lease` switches the process checks off; only the 120-second rule is used.
 
-## Console tail (row 12, coming)
+## Console tail (preview)
 
-> Placeholder. The console tail (`LOCAL_LOG_TAIL`, [LOCAL.md](LOCAL.md)) is still kept in memory and is **not**
-> written through the journal. The durable tail and its switch (`MCP_TAIL_DURABLE`) are being built; this section
-> will describe them. The path `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` above is reserved for it.
+`MCP_TAIL_DURABLE` is **off by default**. Leave it unset to keep the existing behavior: no tail journal,
+and the optional in-memory tail still works as described in [LOCAL.md](LOCAL.md). The switches are independent:
+use `MCP_AUDIT_DURABLE=1` alone for durable audit, `MCP_TAIL_DURABLE=1` alone for durable tail, or both.
+
+To enable the durable tail, use Node 22.13+ on the 22 line or Node 23.4+ with built-in `node:sqlite`.
+Set `MCP_TAIL_DURABLE=1`, `LOCAL_LOG_TAIL=on` and `LOG_KEEP_REPO=owner/repo` for a **private** repository.
+Set `MCP_TAIL_UPLOAD_AUTH` to `token` (with `LOG_KEEP_TOKEN`), `main` or `app`. The first start needs access
+to the repository to save its ID and branch. Restarts can reuse that binding offline. The tail has its own
+`<MCP_JOURNAL_DIR>/tail/` folder (default `<MCP_DATA_DIR>/journal/tail/`), separate from the audit journal.
+
+**What you can rely on.** Only allowlisted diagnostics, such as a message's method, outcome and duration,
+are captured. Free-form console text and third-party writes to stderr are not captured. The server sanitizes
+the complete line and measures its UTF-8 JSON string, including the quotes and one trailing newline.
+Above **1024 bytes** it rejects the line, increments `oversize` and `rejected`, and prints no copy to stderr.
+For an accepted line, the server assigns a sequence number and commits it locally **before** printing it to
+stderr. It does not wait for GitHub.
+
+If a required diagnostic cannot be stored, the client can get `OUTCOME_UNKNOWN` even for a read or with
+only the durable tail enabled. A write may already have succeeded. **Check the target before retrying.**
+See [Troubleshooting](TROUBLESHOOTING.md#durable-journal-preview).
+
+**Where to read it.** Each batch publishes these files in the **same Git commit**:
+
+- `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` — immutable history in sequence order.
+- `.mcp-receipts/v1/<stream>/<bucket>/<first>-<last>.json` and `.mcp-receipts/v1/<stream>/frontier.json` — the receipt and checkpoint.
+- `runner-logs/YYYY-MM/pc/<stream>/tail.txt` — the newest complete lines in sequence order. `LIVE_LOG_MAX_KB`
+  sets the cap (default **256 KiB**). The server drops whole oldest lines from this view, never from the segments.
+
+There are no separate commits for the view and **no commits while idle**.
 
 ## Error codes
 
@@ -225,7 +251,7 @@ The full table, with what to do for each code, is in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#durable-journal-preview). In short:
 
 - **A call fails with `AUDIT_STORAGE_FULL`:** the record could not be stored. A writing call was not run.
-- **A call fails with `OUTCOME_UNKNOWN`:** a writing call ran, but its result could not be stored. Check the
+- **A call fails with `OUTCOME_UNKNOWN`:** the audit result or a required tail diagnostic could not be stored. Check the
   target before you repeat it.
 - **`journal drain: audit stream <id> halted: <code> (data kept)`** on stderr: publishing of that stream stopped
   until you fix the cause and restart the server. Records keep collecting in the journal until it is full.
@@ -253,5 +279,5 @@ Open points before this can be on by default:
 8. **Windows:** the process check for a claim starts PowerShell, which is slow, and folder syncs are not
    available there.
 9. **Node 20** cannot use the journal at all.
-10. **Console tail** is not durable yet.
+10. **Console tail** captures only the server's allowlisted diagnostic lines, not arbitrary stderr.
 11. **Hosted runner** does not use the journal.
