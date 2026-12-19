@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseRules,exportRules,SCHEMA,SCHEMA2} from '../src/rules-doc.js';
-import {compose,evaluate,visibleTools} from '../src/rules-compose.js';
+import {compose,evaluate,visibleTools,localDecision} from '../src/rules-compose.js';
 import {filterTools,checkCall} from '../src/profiles.js';
 import {rulesPreview} from '../src/rules-preview.js';
 import {sha256hex} from '../src/admin.js';
@@ -11,6 +11,22 @@ const text=(row={},extra={})=>JSON.stringify({schema:SCHEMA2,default_tier:'full'
 const src=(name,row,extra)=>({name,doc:parseRules(text(row,extra))});
 const tools=['server_info','list_files','commit_files','delete_file'].map(name=>({name}));
 const names=v=>visibleTools(v,tools,0).map(t=>t.name);
+
+test('rules: token pins constrain calls regardless of source order',()=>{
+  const user=src('admin',{token_choice:'user'}),reserve=src('repo',{token_choice:'reserve'});
+  const auto=src('file',{token_choice:'auto'}),silent=src('file',{});
+  const decide=(sources,rate=()=>true)=>localDecision(sources,id,{method:'tools/call',params:{name:'server_info'}},{},0,rate);
+  for(const sources of [[user,reserve],[reserve,user]]) {
+    const refusal={code:'token_conflict',source:sources[1].name};
+    assert.deepEqual(evaluate(compose(sources,id),'server_info',{},0),refusal);
+    assert.deepEqual(decide(sources,()=>assert.fail('conflict consumed quota')),refusal);
+  }
+  for(const sources of [[auto,reserve],[reserve,auto],[silent,reserve],[reserve,reserve],
+    [auto,src('repo',{},{all:{token_choice:'reserve'}})]])
+    assert.equal(decide(sources).headers['x-mcp-token-pin'],'reserve');
+  assert.equal(decide([auto,silent]).headers['x-mcp-token-pin'],'auto');
+  assert.equal(decide([auto,user]).headers['x-mcp-token-pin'],'user');
+});
 
 test('rules: v1 wire compatibility, explicit defaults and sparse v2 round trip',()=>{
   const a=parseRules(text({enabled:true},{schema:SCHEMA}));

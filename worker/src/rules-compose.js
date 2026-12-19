@@ -47,11 +47,20 @@ export function compose(sources,id,{stopped=false,grant=null}={}) {
   const fields=Object.keys(normalizeProfile());
   const differences=fields.filter(k=>new Set(ps.map(p=>JSON.stringify(p[k]))).size>1);
   const idle=ps.map(p=>p.oauth_idle_days??30);
+  // Pins are constraints, not preferences. Check explicit rows before sparse
+  // copies so the refusal names the source imposing the conflicting pin.
+  let pin='auto',pinConflict=null;
+  for(const row of [...checks].sort((a,b)=>Number(!!a.inherited)-Number(!!b.inherited))) {
+    const choice=tokenPinHeader(row.profile);
+    if(choice==='auto')continue;
+    if(pin!=='auto' && pin!==choice){pinConflict=row.name;break;}
+    pin=choice;
+  }
   return {rows:checks,differences,enabled:ps.every(p=>p.enabled),tier:lowest(ps.map(p=>p.tier)),expires_at:expiry,
     calls_per_minute:minimum(ps.map(p=>p.calls_per_minute)),oauth_idle_days:minimum(idle)??0,
     deny_paths:[...new Set(ps.flatMap(p=>p.deny_paths))],readOnly:ps.some(p=>readOnlyHeader(p)),
     token_access:intersectNames(ps.map(tokenAccessHeader)),extra_tokens:intersectNames(ps.map(extraTokensHeader)),
-    token_choice:tokenPinHeader(ps[0]),label:ps[0].label,listing:ps[0].listing};
+    token_choice:pinConflict?null:pin,pinConflict,label:ps[0].label,listing:ps[0].listing};
 }
 export function visibleTools(view,tools,now) {
   if(view.blocked)return [];
@@ -59,6 +68,7 @@ export function visibleTools(view,tools,now) {
 }
 export function evaluate(view,name,args,now,opts={}) {
   if(view.blocked)return {code:'rules_unavailable',source:view.source};
+  if(view.pinConflict)return {code:'token_conflict',source:view.pinConflict};
   let workflows=true,copy='';
   // Attribute a refusal to the source imposing it, not to an earlier
   // source that merely inherited the same restriction during sparse fill.

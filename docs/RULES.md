@@ -44,7 +44,7 @@ This file disables one HTTP connection and blocks `run_command` even for the lis
 
 The parser remembers which fields were explicit. A missing field and an explicit empty list are distinct. The first source specifying a field supplies the common value for sparse rows; each source then supplies its own explicit limits. The lowest default tier fills a missing tier. Each `all` cap is an additional check, not a replacement row. The runner also preserves individual source restrictions, including defaults, so adding a source cannot remove an existing refusal. For write access, give the connection a suitable tier in each source. Tool lists contain only tools visible under all checks. Repository, branch, path and API patterns are evaluated separately, not flattened into a new glob.
 
-The earliest expiry and lowest non-null rate apply. Any disabled or read-only restriction wins. Denied paths are combined; only token names allowed by all checks remain. Source order selects the first refusal and preferences such as a label or token pin, not a way around denials. Use the same token pin in each source. Calls admitted before a reload are not cancelled.
+The earliest expiry and lowest non-null rate apply. Any disabled or read-only restriction wins. Denied paths are combined; only token names allowed by all checks remain. Source order selects the first refusal and preferences such as the label. Token pins apply in any order: `auto` is neutral, and a single distinct `user` or `reserve` pin applies even if it appears only in a later source. If both pins are present, the runner refuses the call with `token_conflict` and names the conflicting source. Calls admitted before a reload are not cancelled.
 
 ## Refresh and approve locally
 
