@@ -13,7 +13,7 @@ const tools=['server_info','list_files','commit_files','delete_file'].map(name=>
 const names=v=>visibleTools(v,tools,0).map(t=>t.name);
 
 test('rules: token pins constrain calls regardless of source order',()=>{
-  const user=src('admin',{token_choice:'user'}),reserve=src('repo',{token_choice:'reserve'});
+  const user=src('file',{token_choice:'user'}),reserve=src('repo',{token_choice:'reserve'});
   const auto=src('file',{token_choice:'auto'}),silent=src('file',{});
   const decide=(sources,rate=()=>true)=>localDecision(sources,id,{method:'tools/call',params:{name:'server_info'}},{},0,rate);
   for(const sources of [[user,reserve],[reserve,user]]) {
@@ -26,6 +26,24 @@ test('rules: token pins constrain calls regardless of source order',()=>{
     assert.equal(decide(sources).headers['x-mcp-token-pin'],'reserve');
   assert.equal(decide([auto,silent]).headers['x-mcp-token-pin'],'auto');
   assert.equal(decide([auto,user]).headers['x-mcp-token-pin'],'user');
+});
+
+test('rules: page wins either order; choices affect listings and calls but not independent caps',()=>{
+  const page=src('admin',{tier:'full',token_choice:'user'});
+  const repo=src('repo',{tier:'read-only',token_choice:'reserve'},{all:{deny_tools:['server_info']}});
+  for(const sources of [[page,repo],[repo,page]]) {
+    const v=compose(sources,id),other=compose(sources,id,{follow:'file'});
+    assert.deepEqual(v.conflict.fields,['tier','token_choice']);assert.equal(v.follow,'page');
+    assert.equal(v.token_choice,'user');assert.equal(other.token_choice,'reserve');
+    assert.ok(names(v).includes('commit_files'));assert.ok(!names(other).includes('commit_files'));
+    assert.ok(evaluate(v,'commit_files',{},0).ok);assert.equal(evaluate(other,'commit_files',{},0).code,'tier_too_low');
+    for(const view of [v,other])assert.equal(evaluate(view,'server_info',{},0).code,'tool_denied');
+  }
+  const machine=src('file',{tier:'read-only'});
+  assert.equal(compose([page,machine],id,{grant:{tier:'full'}}).tier,'read-only');
+  assert.equal(compose([machine,repo],id).conflict,null);
+  assert.equal(compose([page,src('repo',{tier:'full',token_choice:'user',label:'different'})],id).conflict,null);
+  assert.equal(compose([page,repo],'unlisted').conflict,null);
 });
 
 test('rules: v1 wire compatibility, explicit defaults and sparse v2 round trip',()=>{
@@ -79,7 +97,9 @@ test('rules: preview is dark by default, session protected and never writes prof
   const before=db.get('profiles'),n=writes;env.RULES_PREVIEW='on';
   assert.ok((await page()).includes('Rule sources (preview)'));assert.equal((await call(route,body)).status,401);
   const r=await call(route,body,{cookie});assert.equal(r.status,200);const data=await r.json();
-  assert.deepEqual(data,rulesPreview(stored,env,body));assert.equal(data.rows[0].tier,'read-only');
+  assert.deepEqual(data,rulesPreview(stored,env,body));assert.equal(data.rows[0].tier,'full');
+  assert.deepEqual(data.rows[0].conflict,{follow:'page',fields:['tier'],page:{tier:'full'},file:{tier:'read-only'}});
+  const html=await page();assert.match(html,/Follow file or follow page/);assert.match(html,/#rulesWarning\{background:#fff3bf/);
   assert.equal((await call(route,{document:'{'},{cookie})).status,400);
   assert.equal(db.get('profiles'),before);assert.equal(writes,n);
 });

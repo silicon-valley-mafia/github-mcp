@@ -1,6 +1,6 @@
 # Combining access rules
 
-In local mode a tool call must pass **every configured source**. A local file cannot unlock a tool the server refused. A server grant does not lift a machine's own file. The hosted admin page can preview an intersection; it does not switch hosted enforcement to these sources.
+Local rules normally intersect. When the page and a file explicitly disagree about the same connection, **the page row stays in force** until you choose otherwise. A local file cannot unlock a tool the server refused. A server grant does not lift a machine's own file. The hosted admin page can preview an intersection; it does not switch hosted enforcement to these sources.
 
 ## Choose sources
 
@@ -13,8 +13,8 @@ Leave `MCP_RULE_SOURCES` unset to keep the existing behavior: no extra rules unl
 | `admin` | Read-only HTTPS rules export for this installation. |
 | `file,repo` | Both machine and repository limits. |
 | `file,admin` | Both machine and admin limits. |
-| `repo,admin` | Both remote policies. |
-| `file,repo,admin` | All three, including any pending restrictions. |
+| `repo,admin` | Page row by default on a conflict; otherwise both policies. |
+| `file,repo,admin` | Resolve conflicting rows as below. Keep machine limits, `all` caps and pending restrictions. |
 
 - **file:** set `MCP_RULES_FILE` to a trusted local path. Directory watching and a 1-second content poll handle editor replacements. The file must be valid at start. Use `enabled:false` rather than deleting a row to block a connection.
 - **repo:** set `MCP_RULES_REPO=owner/repo`, `MCP_RULES_REPO_TOKEN` (a dedicated read-only token) and optionally `MCP_RULES_REPO_PATH` (default `rules/rules.json`). The runner checks privacy and reads by repository ID. Alternatively, set `MCP_RULES_REPO_FILE` to a checked-out copy; this takes precedence and the runner does not update the checkout.
@@ -40,11 +40,28 @@ Both `github-mcp-rules/1` and `github-mcp-rules/2` load. Version 2 adds an optio
 
 This file disables one HTTP connection and blocks `run_command` even for the listed stdio row. Every connection has a ceiling of 20 calls per minute. A second source can lower that limit, not raise it. For the hosted preview remove the `local` row. Local profiles still reject non-default `listing`, `oauth_idle_days` and `full_app`.
 
+## When the page and a file disagree
+
+A conflict requires an explicit row for the same connection ID in `admin` and `repo` or `file`, with different normalized access rights. A different label or reordered list alone does not count. The page row wins regardless of source order, even when the repository row is stricter. **Every `all` cap and the machine’s own local file remain hard limits**, even under a timed grant. Without `admin`, ordinary intersection is unchanged.
+
+At startup and when conflicts change, `rules: CONFLICT` lists the IDs and fields on stderr. With audit enabled, look for `rules_conflict`. Check `server_info.rules.conflicts` or `rules-status.json`. Compare both versions, then run **one** command with the running server's source settings and data directory:
+
+```sh
+node runner/local.mjs --rules-follow local=file
+node runner/local.mjs --rules-follow local=page
+```
+
+Replace `local` with the full 16-hex HTTP connection ID when applicable. **Follow file** selects the file side; if both files list the connection, both must allow the call. **Follow page** selects the admin row. Neither command changes the source documents. The running process checks requests every second and stores choices in `rules-follow.json` under `MCP_DATA_DIR`. A choice survives restart. Only approved rows determine whether a conflict exists. The choice clears when those rows agree or no longer overlap and no source approval is pending. An unapproved edit cannot reset the choice. A later disagreement starts with the page again.
+
+A narrower choice takes effect on processing. If the choice could widen access, both versions apply while you review it. Use `node runner/local.mjs --approve-rules <digest>` with the exact pending digest. A changed proposal invalidates the old digest. Separate source-update holds may still apply. `MCP_RULES_WIDEN=apply` skips the normal approval hold.
+
+With `RULES_PREVIEW=on`, the hosted preview shows a yellow warning with the two versions of each differing field. It **cannot save a choice** or change hosted enforcement.
+
 ### Intersection
 
-The parser remembers which fields were explicit. A missing field and an explicit empty list are distinct. The first source specifying a field supplies the common value for sparse rows; each source then supplies its own explicit limits. The lowest default tier fills a missing tier. Each `all` cap is an additional check, not a replacement row. The runner also preserves individual source restrictions, including defaults, so adding a source cannot remove an existing refusal. For write access, give the connection a suitable tier in each source. Tool lists contain only tools visible under all checks. Repository, branch, path and API patterns are evaluated separately, not flattened into a new glob.
+After resolving conflicting rows, the remaining checks intersect. The parser remembers which fields were explicit. A missing field and an explicit empty list are distinct. The first source specifying a field supplies the common value for sparse rows; each source then supplies its own explicit limits. The lowest default tier fills a missing tier. Each `all` cap is an additional check, not a replacement row. The runner also preserves individual source restrictions, including defaults, except for the competing row excluded by the choice above. For write access, give the connection a suitable tier in each source. Tool lists contain only tools visible under all checks. Repository, branch, path and API patterns are evaluated separately, not flattened into a new glob.
 
-The earliest expiry and lowest non-null rate apply. Any disabled or read-only restriction wins. Denied paths are combined; only token names allowed by all checks remain. Source order selects the first refusal and preferences such as the label. Token pins apply in any order: `auto` is neutral, and a single distinct `user` or `reserve` pin applies even if it appears only in a later source. If both pins are present, the runner refuses the call with `token_conflict` and names the conflicting source. Calls admitted before a reload are not cancelled.
+The earliest expiry and lowest non-null rate apply. Any disabled or read-only restriction wins. Denied paths are combined; only token names allowed by all checks remain. Source order selects the first refusal and preferences such as the label. Among the active rows, token pins apply in any order: `auto` is neutral, and a single distinct `user` or `reserve` pin applies even if it appears only in a later source. If both pins are present, the runner refuses the call with `token_conflict` and names the conflicting source. Calls admitted before a reload are not cancelled.
 
 ## Refresh and approve locally
 
