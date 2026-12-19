@@ -281,3 +281,9 @@ See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
 | Connector `PC_AUTH` (401/403) or `PC_BAD_VERSION` (400) | Check the connection-specific token hash or upgrade to protocol v1. Do not send secrets in URLs or logs. |
 | Connector `PC_STALE` (409) | Stop the old process. A competing boot must wait for release or for the 60-second lease to expire. |
 | Connector 503 `PC_OFFLINE` with `reregister:true` | Register the same boot at the next generation; do not replay the old exchange. Ordinary 503 `PC_UNAVAILABLE` is transient. A discarded reply is acknowledged, not executed again. |
+
+## Policy store comparison
+
+- **All connections identical: no** means the Book is unseeded or the serialized documents differ. A recent save, KV propagation or scheduled copy delay can explain it. Even with no differing IDs, document metadata, history or formatting can differ. This is not proof of an access change. Wait for KV to settle, then use **Re-seed copy** and **Compare copies**. If the mismatch persists, investigate before any later change of writer. Do not edit permissions to force a match.
+- **Policy comparison unavailable. KV permissions are unchanged.** Check the admin login, binding, KV `profiles` document and Book availability. A missing or unreadable source is not an empty policy. Try again after the next 5-minute check. Comparison failures do not block ordinary saves, Stop or sign-in.
+- **Panel absent / 404:** check `POLICY_COPY=on` and `POLICY_BOOK`. The default is off. Retain the v7 binding and export when disabling the copy.

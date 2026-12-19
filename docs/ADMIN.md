@@ -915,3 +915,12 @@ Run it after changing the page script or its HTML. The page's Content-Security-P
 A deploy with `PROFILES_CONFIG` replaces only listed profiles. Like backup restore, it keeps Emergency stop active. A listed connection requested on stays off and joins the Resume list once. Importing the same settings again does not lift the stop. Only use Resume when ready to restore access.
 
 The authenticated import response reports the number listed (`imported`), the number changed (`changed`), IDs held off (`held_off_by_emergency_stop`) and any wider access by ID (`widened`). The admin event log summarizes widenings, such as a higher tier or a removed limit. The deploy log does not print the full profile details. After initial key seeding, identical normalized rows and unchanged Resume membership cause no profile write, history entry, event or snapshot request. Invalid connection IDs, non-object profiles and invalid tiers reject the import before applying any row.
+
+## Policy store
+
+**Overview → Policy store** appears only with `POLICY_COPY=on`, KV and the `POLICY_BOOK` binding. The panel compares a private copy; it cannot edit permissions or switch writers. Unset the switch to hide it, disable its endpoints (404) and stop scheduled copying. This does not erase the copy.
+
+- **Compare copies** checks the full document and each stored connection. It shows whether all connections are identical, the count, differing IDs, mode `kv`, revision and last changed seed time. Before the first seed, the answer is no. Configured keys without a stored row inherit defaults.
+- **Re-seed copy** copies KV to the Book, then compares again. “Copy refreshed” means the document changed; “Copy already current” means no rows were written. The same check runs every 5 minutes, without rewriting KV.
+
+Authenticated `GET /admin/api/policy/status` reports document digests and the current KV connection count including configured keys. `GET /admin/api/policy/digests` compares the union of IDs from both copies and configured keys, returning stored/inherited flags and SHA-256 digests, not rule values. `POST /admin/api/policy/seed` uses only server-side KV, not client-supplied policy text. See [mismatch guidance](TROUBLESHOOTING.md#policy-store-comparison).

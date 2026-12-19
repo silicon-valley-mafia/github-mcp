@@ -38,3 +38,18 @@ assert.equal(b.seed.ok, true); assert.deepEqual(b.seed.counts, { in_sync: 2 }, "
 const c = await run("probe-c");
 assert.equal(c.enable.ok, true);
 console.log("workerd TimedShadow RPC check: OK");
+
+const policy = await (await fetch(base+'/book',{signal:AbortSignal.timeout(20000)})).json();
+assert.equal(policy.seeded.changed,true);
+assert.equal(policy.replay.changed,false);
+assert.equal(policy.status.mode,'kv');
+assert.equal(policy.status.revision,1);
+assert.ok(Date.parse(policy.status.last_seed_at));
+assert.equal(policy.proof.digest,policy.seeded.digest);
+assert.equal(policy.proof.connections.aaaaaaaaaaaaaaaa.stored,true);
+assert.equal(policy.proof.connections.bbbbbbbbbbbbbbbb.stored,false);
+assert.equal(policy.same,true);
+assert.equal(policy.stale.committed,false);
+assert.equal(policy.accepted.version,2);
+assert.doesNotMatch(JSON.stringify(policy),/local-marker/);
+console.log('workerd PolicyBook seed/read/status/digests/commit: OK');

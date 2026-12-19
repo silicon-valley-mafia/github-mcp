@@ -829,6 +829,18 @@ try {
   step("login shows the connections list", rows && n === 3, `${n} rows`);
   if (!rows) throw new Error("login failed - no inventory");
 
+  if (!process.env.CLICK_ALL_NO_CLICK && CLICK_PAGES.includes('/admin')) {
+    const original = admin.m.get('profiles');
+    const result = () => page.locator('#policyResult').innerText();
+    await page.click('#policyCheck');
+    step('Policy store: unseeded comparison',await until(async()=> (await result()).includes('identical: no')));
+    await page.click('#policySeed');
+    step('Policy store: re-seed and verify',await until(async()=> (await result()).includes('Copy refreshed. All connections identical: yes')));
+    await page.click('#policyCheck');
+    step('Policy store: compare after seed',await until(async()=> (await result()).startsWith('All connections identical: yes')));
+    step('Policy store: no KV row changes',typeof original === 'string' && admin.m.get('profiles') === original);
+  }
+
   // ---- every admin page ----
   for (const p of PAGES) {
     where = p;

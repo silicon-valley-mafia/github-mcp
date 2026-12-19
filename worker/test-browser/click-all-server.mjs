@@ -36,6 +36,21 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
     ADMIN_MASTER_PASSWORD: CANARY.master_password, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv };
   const ctx = { waitUntil(p) { Promise.resolve(p).catch(() => {}); } };
 
+  // Per-server comparison copy, with real row digests and no live binding.
+  const { policyDigests } = await import('../src/policy-digest.js');
+  let copy = null, revision = 0, last_seed_at = null;
+  const status = () => ({mode:'kv',revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
+  const book = {status,async seed(text) {
+    const changed = text !== copy;
+    if (changed) {copy=text; revision++; last_seed_at=new Date().toISOString();}
+    return {...status(),changed};
+  },async digests(ids) {
+    const {connections}=await policyDigests(copy ?? '{"connections":{}}',ids);
+    return {...status(),connections};
+  }};
+  env.POLICY_COPY='on';
+  env.POLICY_BOOK={idFromName:name=>name,get:()=>book};
+
   // ---- GitHub + runner stubs (only our own server is reached for real) ----
   const realFetch = globalThis.fetch;
   const vars = new Map();

@@ -138,7 +138,7 @@ public `/health` page does not show that name.
 | `v6` | `PcHub` | `PC_HUB` |
 | `v7` | `PolicyBook` | `POLICY_BOOK` |
 
-These migrations are **forward-only**. After deployment, keep the migration history, class exports and bindings when rolling back application logic. Do not deploy an older build that omits an already deployed class. `v7` registers an unused SQLite class on Workers Free; it does not migrate KV data. The Worker makes no requests to the Book, schedules no Book alarms and writes no Book rows.
+These migrations are **forward-only**. After deployment, keep the migration history, class exports and bindings when rolling back application logic. Do not deploy an older build that omits an already deployed class. `v7` registers a SQLite class on Workers Free; it does not migrate KV data. The comparison copy is off by default. With `POLICY_COPY=on` and the binding present, the existing 5-minute schedule adds at most 288 KV reads and 288 Book requests per day, plus manual checks. No Book alarms are scheduled. See [Policy store](ADMIN.md#policy-store).
 
 ## PC mode (preview, off by default)
 
