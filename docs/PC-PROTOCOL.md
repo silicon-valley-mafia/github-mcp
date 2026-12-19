@@ -8,6 +8,34 @@ Use `POST /pc/connect` at the HTTPS origin `MCP_PC_URL`. Do not follow redirects
 
 Use a dedicated random token per connection (32–512 printable ASCII characters excluding spaces), not a GitHub token. The owner provisions its hash as a Worker secret or KV entry until administrative provisioning is available. The Worker stores only the hash and verifies the token for the specified connection before reading or changing registration state. Tests use fixture tokens. Never put credentials in the URL, JSON or logs. Do not forward client headers to the PC.
 
+## WebSocket transport
+
+`MCP_PC_TRANSPORT=auto` (default) selects WebSocket when `globalThis.WebSocket` is available, otherwise HTTP. `ws` and `http` select explicitly. The HTTP POST, polling, lease and periodic heartbeat rules below describe the HTTP transport. For WebSocket use **one outbound connection** per registration, with the following differences. The same 8 MiB limit, credential policy, identity tuple, generation high-water mark, 30-day retired-boot tombstones, 16 outstanding calls, `PC_CALL_TIMEOUT_S` and caller outcomes apply across transports. The Worker provider remains opt-in (`PC_PROVIDER=on`).
+
+### Upgrade and frames
+
+1. Convert the configured HTTPS origin to `wss:` (loopback HTTP tests use `ws:`). Send `GET /pc/connect` with `Upgrade: websocket`, `Authorization: Bearer <MCP_PC_TOKEN>` and `X-PC-Connection-ID: <connection_id>`. Verify the per-connection token hash **before** accepting the upgrade. The registered connection ID must match the authenticated ID. Never put a token in the URL or subprotocol. Do not follow redirects.
+2. Each message is one UTF-8 JSON text message, not a batch. The first client message **must** be the normal v1 `register` envelope, otherwise close **4400**. Send `registered` with the exact identity before pushing any work. No calls before that acknowledgement. Registration must complete within 10 seconds.
+3. Push `call` envelopes directly; no `poll` or `idle` messages. The connector sends `reply` with the same identity and `call_id`, and either `response` or `code`. A 17th concurrent call gets `PC_BUSY` without execution. Normal `ack` envelopes may echo `call_id`; a compact discarded acknowledgement is also valid for a late reply. Acknowledgements do not authorize execution. Never replay a sent reply or transfer a delivered call after disconnect.
+4. There are no periodic `heartbeat` frames. To drain, send one `heartbeat` with `draining:true`, refuse racing calls with `PC_DRAINING`, finish admitted replies, send `unregister` and close normally (1000). Process messages in order. Only the exact current owner may renew, answer or unregister. Recheck ownership after wake and before delivery; ignore replies and close events from displaced sockets.
+
+### Hibernation and liveness
+
+The per-connection Durable Object uses `this.ctx.acceptWebSocket(ws)`, **not** `ws.accept()`. Save the authenticated identity tuple with `serializeAttachment`; reconstruct ownership, draining state, deadlines and outstanding calls from socket attachments and SQLite after wake. Do not depend on process memory. Configure `setWebSocketAutoResponse` with the exact text pair `{"t":"ping"}` → `{"t":"pong"}`. The connector sends this application ping every **30 seconds** after registration. It is not a WebSocket control frame. The runtime replies without waking the object or writing a lease row.
+
+While a socket or open call exists, run one liveness alarm per **60 seconds**. Use the runtime's last auto-response timestamp (registration time before the first pong). After **90 seconds** without a pong, close the half-open socket and expire its lease at the next check; the connector also checks pong age locally. Socket liveness replaces the HTTP 60-second renewal rule. Enforce call deadlines independently. Do not schedule liveness alarms when no sockets or calls remain. An idle connected hour needs 120 ping/pong pairs, 60 liveness checks and zero application storage writes for keepalive; registration and reconnect are separate.
+
+### Close codes
+
+| Code | Effect |
+|---|---|
+| `4400` | Malformed frame, wrong version or register-first violation. Fatal `PC_PROTOCOL` (`PC_BAD_VERSION` for that explicit reason). |
+| `4409` | Same fencing as HTTP 409: superseded generation, competing live boot or retired boot. A newer registration closes the old socket with this code. Stop with `PC_STALE`. |
+| `4503` | Expired, unreplaced lease or half-open connection. Like HTTP 503 with `reregister:true`, reconnect on the same boot at generation N+1, never replay the old operation. |
+| `1000` | Clean shutdown after unregister. Unexpected connection loss uses reconnect backoff. |
+
+On loss, undelivered calls get `PC_OFFLINE`; delivered calls without a confirmed result get `OUTCOME_UNKNOWN`. No automatic Actions handover.
+
 ## Identity and messages
 
 Every request and normal HTTP 200 response has the following top-level fields. The response echoes the request identity exactly. The only compact success exception is the discarded reply acknowledgement below.
