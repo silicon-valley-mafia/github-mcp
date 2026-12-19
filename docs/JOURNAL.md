@@ -322,7 +322,15 @@ Each PC will have its own stream. A successful submit means SQLite committed the
 
 These are per-store limits, not account-wide quota guarantees. Invalid limits are rejected. A body over 2,048 bytes (2 KiB) returns `too_large`; malformed or unexpected fields return `bad_record`. At 00:00 UTC only the admission count resets. Release does not refund admissions. No age expiry or eviction makes space.
 
-Either soft threshold sets `archive_due` (each is capped by its hard setting). The archive engine is not connected yet. Full or old records must be archived and verified before deletion. Nothing ages out. There is no daily refusal. These schema 2 limits replace the earlier preview limits in HOSTING.
+Either soft threshold sets `archive_due` (each is capped by its hard setting). Full or old records must be archived and verified before deletion. Nothing ages out. There is no daily refusal.
+
+### Verified inbox archive (off by default)
+
+With the archive enabled, a submit schedules an alarm; it never contacts GitHub. At 750 records or 6 MiB the alarm starts draining toward fewer than 500 records. Otherwise the oldest waiting record schedules work at 7 days by default. The private `archiveNow()` RPC schedules the prefix waiting at that moment; it does not upload inside the request. There is no cron. For an existing backlog use Archive now or submit a new event after enabling. Owner controls are still pending.
+
+One alarm closes a page and seals a contiguous prefix from one UTC date, including its stream, range, data and manifest hashes and destination configuration fingerprint. It writes `pc-inbox/yyyy/mm/dd/<stream>-<first>-<last>-p01.jsonl` and, if needed, `-p02.jsonl`, each at most 256 KiB. Each UTF-8 line contains stream, seq, id, at and body, followed by LF. The sibling `-manifest.json` lists paths, byte counts, Git blob IDs and SHA-256 digests.
+
+Every configured target must be private. The alarm reads back every part and manifest, checks the Git blob ID and independently hashes the returned bytes. Only then does one SQLite transaction delete that prefix and its counters and clear the seal. A PC release that overlaps a pending seal waits (`PC_BUSY`); a PC may also have published a copy with the same event IDs. Retrying never overwrites a file or changes the sealed range. A failure at any target keeps the batch, even when another target succeeded.
 
 | New records in the UTC day | Level | Group by | UTC window |
 | --- | ---: | --- | --- |

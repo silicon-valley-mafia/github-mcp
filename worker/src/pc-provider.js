@@ -377,6 +377,7 @@ export class PcHub {
       if(state.released_through+1!==first)return bad();
       const result=await box.release({stream,through:last,receipt:{first,last,sha256}});
       if(!current())return stale();
+      if(result?.code==='archive_pending')return json({code:'PC_BUSY'},503);
       if(result?.code==='unavailable')return json({code:'PC_UNAVAILABLE'},503);
       return result?.ok ? json({...tuple(m),type:'ack',released:result.released,through_seq:last}) : bad();
     } catch {return json({code:'PC_UNAVAILABLE'},503);}

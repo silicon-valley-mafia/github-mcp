@@ -41,3 +41,4 @@ start second
 curl -fsS --max-time 15 --data-binary "@$tmp/stream" "$base/inbox/read" >"$tmp/report"
 grep '^PASS inbox restart' "$tmp/report"
 grep -Fx 'PASS v1.1 inbox fetch -> release -> refetch empty' "$tmp/report"
+grep -Fx 'PASS inbox archive alarm retained sealed records on public target' "$tmp/report"
