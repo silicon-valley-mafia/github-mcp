@@ -1,4 +1,5 @@
 // No policy writer here. Only read the literal KV text; never seed client keys.
+import { refreshPolicyCache } from './auth-guard.js';
 import { routeScope } from './policy-writer.js';
 import { followScope } from './policy-follow.js';
 import { keyId } from './profiles.js';
@@ -109,6 +110,10 @@ export async function policyControl(env,action,body,clientKeys) {
   }
   if (action!=='mode' || !proof.identical || proof.behind || !validHash(body.digest) ||
       body.mode!==(proof.mode==='book'?'kv':'book')) return refused;
+  if (body.mode==='kv') {
+    const live=await snapshot(env);
+    if ((await policyDigests(live)).sha256!==body.digest || !await refreshPolicyCache(env,live)) return refused;
+  }
   const r=await stub.setMode(body.mode,body.digest,proof.mode);
   return r.ok ? {ok:true,mode:body.mode} : refused;
 }

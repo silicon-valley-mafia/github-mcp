@@ -92,10 +92,13 @@ export class PolicyPublisher {
   reseed(expected,prior) {
     return this.#run(async()=>{
       const state=this.#state(), head=await this.#core.read();
-      if (state.pending!==null || head.digest!==prior) return {ok:false};
+      if (state.active?.length || state.pending!==null || head.digest!==prior) return {ok:false};
       const text=await this.#kv.get('profiles','text');
       if (!documentOf(text) || !expected || expected!==await hash(text)) return {ok:false};
       if (state.mode!=='book') return {ok:true,...await this.#core.seed(text)};
+      if (expected===head.digest && state.fenced) {
+        state.fenced=false;this.#save(state);return {ok:true,changed:false};
+      }
       if (state.published.includes(expected) || stopped(documentOf(text))) return {ok:false};
       const r=await this.#core.commit(prior,text,({digest})=>{
         state.fenced=false;this.#record(state,digest);

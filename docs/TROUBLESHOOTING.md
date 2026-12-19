@@ -284,19 +284,18 @@ See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
 
 ## Policy store comparison
 
-Before a future writer change, repair all gaps and require `seed_equal` yes on every check for 72 hours. Historical gaps need not reset to zero.
+Before switching, repair gaps and require `seed_equal` yes on every check for 72 hours. Historical gaps need not reset to zero.
 
-The following messages apply to the staged Book writer, not the current KV writer:
-
-- **changed meanwhile, nothing saved** (409): the initial attempt and 3 retries conflicted. Reload before trying again.
-- **policy storage unavailable, nothing changed** (503): do not try a second writer. Stop has a separate marked KV path; sign-ins can defer registration for the cron job.
-- **live copy differs** (409): KV does not match the current or last 32 published digests. Investigate before re-seeding. A marked emergency Stop takes priority over an outstanding publication.
-- **Publication pending:** the Book accepted a change but KV has not confirmed it. The next writer read or scheduled check retries publication. Do not switch writers until it clears.
+- **saved, not yet in force (publishing)**: the store accepted the change but KV has not confirmed it. The previous permissions may still apply. Use **Retry publication** or wait for the next 5-minute check. Do not flip back or repeat the save.
+- **live copy behind the store**: KV matches an older published version. The next scheduled check republishes the latest stored text. You can also use **Retry publication**. Do not re-seed from the older text.
+- **live copy differs** (409): KV is neither the current version nor one of the last 32 published versions. Normal writes are blocked. Investigate before accepting the live text with **Re-seed copy**. A marked Stop is applied over the stored restrictions instead.
+- **changed meanwhile, nothing saved** (409): reload after the initial attempt and 3 retries conflicted. **Compare copies again before continuing** means the comparison or writer changed, or a classic write has not finished. Wait and compare again.
+- **policy storage unavailable, nothing changed** (503): check the binding and storage. Stop can still use its marked fallback and sign-in can queue registration. **save outcome unknown; compare copies before retrying** means the reply was lost; do not assume the save failed.
 
 - **gap increased:** the observed base differed from the Book. Delivery may have been missed or reordered. The Book reads KV to refresh its private copy, rather than replaying a late payload. If recovery fails, the gap remains visible; compare again after the next 5-minute check. No permission is published back to KV.
 - **would_conflict increased:** two observations used the same recent base and the later one did not match the Book. Review overlapping saves and delivery order; this is diagnostic only, not a rejected save. The comparison retains 32 recent base digests internally.
 - **seed_equal: no** means the last completed follow cron check differed before repair. Manual re-seeding does not erase this result. **not checked** means no result yet. If KV changes during all 3 comparison attempts, the panel reports comparison unavailable rather than claiming equality. Retry when saves settle.
 
-- **All connections identical: no** means the Book is unseeded or the serialized documents differ. A recent save, KV propagation or scheduled copy delay can explain it. Even with no differing IDs, document metadata, history or formatting can differ. This is not proof of an access change. Wait for KV to settle, then use **Re-seed copy** and **Compare copies**. If the mismatch persists, investigate before any later change of writer. Do not edit permissions to force a match.
-- **Policy comparison unavailable. KV permissions are unchanged.** Check the admin login, binding, KV `profiles` document and Book availability. A missing or unreadable source is not an empty policy. Try again after the next 5-minute check. Comparison failures do not block ordinary saves, Stop or sign-in.
-- **Panel absent / 404:** check `POLICY_COPY=on` and `POLICY_BOOK`. The default is off. Retain the v7 binding and export when disabling the copy.
+- **All connections identical: no**: the store is unseeded or the serialized documents differ. Check the differing IDs. Metadata, history or formatting alone can also cause a mismatch. Do not edit permissions just to make the comparison pass.
+- **Policy comparison unavailable** or **Policy store unavailable**: check login, storage and bindings, then compare again. A missing source is not an empty policy.
+- **Panel absent / 404**: check `POLICY_COPY=on` and `POLICY_BOOK`. The owner controls also require `POLICY_FOLLOW=on`. Keep the v7 binding and export.

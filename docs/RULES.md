@@ -91,20 +91,11 @@ PC calls still pass server checks first. PC protocol v1 supplies no client key I
 
 ## How hosted profile changes are saved
 
-The Worker still reads and writes the same `profiles` KV document. One internal function (`policyTxn`) commits changes from initial key seeding, config import, reconnect offers, connection saves/resets/history loads, App commands, presets, code guard, Emergency stop, Resume, backup restore, OAuth sign-in, and OAuth cleanup (revoke or sweep). The save path adds no lock or retry. No setup or change to existing connections is required.
+`policyTxn` handles initial key seeding, imports, reconnects, connection saves, resets, history, App commands, presets, code guard, Stop, Resume, backup restore, sign-ins, revocation and cleanup. KV is the default writer. Calls continue to read KV. Deploying a new build never switches writers.
 
-`PolicyBook` is an optional **comparison copy**, never the writer. With `POLICY_COPY=on` and the `POLICY_BOOK` binding, the Worker copies the exact KV text every 5 minutes and on request. Only changed copies advance the seed revision and timestamp. Identical seeds write no rows. The internal CAS commit counter, unlike seed, advances on every accepted commit. KV remains authoritative for every read and save, including Emergency stop. No rule migration or switch of writer takes place.
+With `POLICY_COPY=on`, `POLICY_FOLLOW=on` and the binding present, the Worker checks the stored mode before policy writes. Until the owner flips, the classic writer updates KV and sends a background observation. A write in progress blocks a flip, and a request prepared before a flip must read again. Without both switches, the new writer controls are unavailable. Keep both switches on while using the Book.
 
-### Optional follow-along (off by default)
+Before switching, repair any gaps and require `seed_equal` yes on every check for 72 hours. A nonzero historical gap count alone is not a blocker. Only the owner should confirm the flip after “All connections identical: yes”. A normal uncontended Book write uses 2 Book requests, 2 KV reads and 1 KV write. The stored document and pending publication record are committed together. An earlier publication can never be retried in place of a newer head.
 
-With both `POLICY_COPY=on` and `POLICY_FOLLOW=on` and a Book binding, each successful classic KV write queues its original document digest, exact new text and writer kind for background observation. Hashing and delivery start after the response is prepared and locks are released. Missed observations can be repaired from KV. Follow never publishes to KV, grants permissions or delays a save waiting for a Book reply. The mode remains `kv`. The comparison brackets the Book request with two KV reads and retries up to 3 attempts if the text changes; this is a snapshot, not permission to flip.
-
-### Decisions for a later change of writer
-
-Before changing writers, repair any gaps and require `seed_equal` to be yes on every check for 72 hours. A nonzero historical gap count alone is not a blocker. The writer is not switched by deployment. The staged backend stores the mode with the Book, compares the owner-supplied digest against both copies, and commits the exact serialized text and a pending publication pointer together. A normal uncontended write uses two Book requests and one KV write. Calls continue to read KV.
-
-- S4-1: Verify Stop and Resume with automated fixtures only, never a live trial.
-- S4-2: Once the Book is authoritative, an unreachable Book must refuse ordinary Save with “policy storage unavailable, nothing changed”. Stop and sign-ins must still work. Today a comparison outage does not block a KV save.
-- S4-3: Only the owner may switch writers from the admin page after “All connections identical: yes”. No such switch exists in this release. For any future live probe, identify the sign-in by the exact name `e2e-oauth probe`, not a previous connection ID. Each sign-in creates a new ID.
-
+If the store is unavailable, an ordinary Save is refused. Stop can still write a marked disabled document. Recovery applies that Stop to the latest stored restrictions so Resume does not undo a saved narrowing. In Book mode, a deferred sign-in registered during Stop starts disabled and joins the Resume list once. Classic sign-in behavior is unchanged: a new sign-in normally starts enabled. Verify Stop and Resume only with automated fixtures. Identify any future live test sign-in by the exact name `e2e-oauth probe`, not a previous ID.
 The Worker tests compare the serialized write and SHA-256 digests of untouched rows, including older formats and unknown fields. A connection inheriting defaults has no stored row. These checks use fixtures, not live permissions. As before, saving a connection replaces that row; Stop targets enabled connections and Resume targets those recorded by Stop. The checks do not run on MCP calls.
