@@ -143,16 +143,20 @@ check('crash after ingest, refetch after restart, publish once and recover lost 
 
 check('second row capacity failure rolls back records, mapping and watermark; replay mismatch is refused',async t=>{
   const f=fixture(t),g=f.gate=f.start(),db=openJournalConnection({dir:f.dir});
-  t.after(()=>db.close());
-  db.stmt("UPDATE writer_capacity SET max_records=1 WHERE sink='audit'").run();
-  assert.throws(()=>g.ingestInbox(decode([record(1),record(2)])));
-  assert.equal(g.stats().backlog,0);
-  assert.equal(db.stmt("SELECT last_seq FROM streams WHERE sink='audit'").get().last_seq,0);
-  const p=g.ingestInbox(decode());assert.equal(p.added,1);
-  assert.equal(db.stmt('SELECT taken FROM pc_inbox_sources').get().taken,1);
-  assert.equal(db.stmt('SELECT local_seq FROM pc_inbox_map').get().local_seq,1);
-  assert.throws(()=>g.ingestInbox(decode([{...record(1),id:record(2).id}])));
-  assert.equal(g.inboxPublished(p),false);
+  try {
+    db.stmt("UPDATE writer_capacity SET max_records=1 WHERE sink='audit'").run();
+    assert.throws(()=>g.ingestInbox(decode([record(1),record(2)])));
+    assert.equal(g.stats().backlog,0);
+    assert.equal(db.stmt("SELECT last_seq FROM streams WHERE sink='audit'").get().last_seq,0);
+    const p=g.ingestInbox(decode());assert.equal(p.added,1);
+    assert.equal(db.stmt('SELECT taken FROM pc_inbox_sources').get().taken,1);
+    assert.equal(db.stmt('SELECT local_seq FROM pc_inbox_map').get().local_seq,1);
+    assert.throws(()=>g.ingestInbox(decode([{...record(1),id:record(2).id}])));
+    assert.equal(g.inboxPublished(p),false);
+  } finally {
+    // Windows cannot unlink the spool while this separate connection is open.
+    db.close();
+  }
 });
 
 check('repository projection scrubs secrets and retains gap reason counts across pages',async t=>{
@@ -271,4 +275,65 @@ for(const mode of ['enabled','legacy','mismatched ack','unsupported'])test('inbo
   assert.equal(calls,['enabled','mismatched ack'].includes(mode)?1:0);
   if(mode==='legacy')assert.deepEqual(frames.map(f=>f.capabilities),[['v1.1'],undefined]);
   if(mode==='unsupported')assert.equal(frames.length,2);
+});
+
+check('connector logs a fixed validation reason and does not release an invalid record',async t=>{
+  const f=fixture(t),gate=f.gate=f.start(),logs=[],frames=[];
+  const transport=pcTransport(env,async(_,{body,signal})=>{
+    const {type,v,connection_id,boot_id,generation}=JSON.parse(body);
+    frames.push(type);
+    const reply=msg=>Response.json({v,connection_id,boot_id,generation,...msg});
+    if(type==='poll')return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+    if(type==='register')return reply({type:'registered',capabilities:['v1.1']});
+    if(type==='inbox_fetch') {
+      const r=record(1);r.body.n='not-a-count-sensitive-value';
+      return reply(page([r]));
+    }
+    return reply({type:'ack'});
+  });
+  const c=connectPC({transport,inbox:gate,execute:()=>assert.fail(),log:x=>logs.push(x)});
+  t.after(()=>c.stop());
+  try {
+    await until(()=>logs.length);
+    assert.equal(logs[0],'PC_INBOX_PENDING PC_INBOX_INVALID:record_counter');
+    assert.equal(frames.includes('inbox_release'),false);
+    assert.equal(gate.stats().backlog,0);
+  } finally {await c.stop();}
+});
+
+test('refused release keeps mapping and refetches on the next pass in the same registration',async t=>{
+  const frames=[],logs=[],timers=[];
+  const realTimeout=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===15*60*1000) {
+      timers.push(fn);
+      // No real handle: manually executing the saved callback models timer expiry.
+      return undefined;
+    }
+    return realTimeout(fn,ms,...args);
+  });
+  let attempts=0,retired=0;
+  const transport=pcTransport(env,async(_,{body,signal})=>{
+    const msg=JSON.parse(body),{type,v,connection_id,boot_id,generation}=msg;
+    frames.push(msg);
+    const reply=data=>Response.json({v,connection_id,boot_id,generation,...data});
+    if(type==='poll')return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+    if(type==='register')return reply({type:'registered',capabilities:['v1.1']});
+    if(type==='inbox_fetch')return reply(page());
+    if(type==='inbox_release' && ++attempts===1)return Response.json({code:'PC_BAD_REQUEST'},{status:400});
+    return reply(type==='inbox_release'?ack(1):{type:'ack'});
+  });
+  const c=connectPC({transport,execute:()=>assert.fail(),log:x=>logs.push(x),
+    inbox:{...mockGate,inboxReleased(){retired++;}}});
+  t.after(()=>c.stop());
+  try {
+    await until(()=>timers.length===1);
+    assert.deepEqual(logs,['PC_INBOX_PENDING PC_INBOX_REFETCH']);
+    assert.equal(retired,0);
+    timers.shift()();
+    await until(()=>retired===1);
+    assert.equal(frames.filter(f=>f.type==='register').length,1);
+    assert.deepEqual(frames.filter(f=>f.type==='inbox_fetch').map(f=>[f.generation,f.after]),[[1,0],[1,0]]);
+    assert.equal(attempts,2);
+  } finally {await c.stop();}
 });

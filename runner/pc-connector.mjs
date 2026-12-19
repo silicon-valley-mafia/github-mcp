@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
 import {PC,refusal,validRequest} from './pc-transport.mjs';
 import {makeLineHandler} from './local-core.mjs';
-import {collectInbox} from './pc-inbox.mjs';
+import {collectInbox,inboxPendingReason} from './pc-inbox.mjs';
 
 // One local exchange per call; never forward transport headers to the runner.
 export function localCalls({serve,runnerKey,audit,connection_id,diag,tailLine}) {
@@ -48,7 +48,7 @@ export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.hea
         try { await collectInbox(exchange,inbox,canCollect,waitForPublication); }
         catch(e) {
           if(e?.code==='PC_BAD_REQUEST')disabled=true;
-          if(canCollect())log('PC_INBOX_PENDING');
+          if(canCollect())log(`PC_INBOX_PENDING ${inboxPendingReason(e)}`);
         }
         if(canCollect())collectionTimer=setTimeout(()=>{collecting=tick();},15*60*1000);
       }

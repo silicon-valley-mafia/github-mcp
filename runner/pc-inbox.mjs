@@ -1,7 +1,14 @@
 import {createHash} from 'node:crypto';
 
 const hash = text => createHash('sha256').update(text,'utf8').digest('hex');
-const valid = ok => { if (!ok) throw Error('PC_INBOX_INVALID'); };
+const invalid = reason => Object.assign(Error('PC_INBOX_INVALID'),{code:'PC_INBOX_INVALID',reason});
+const valid = (ok,reason='page_shape') => { if (!ok) throw invalid(reason); };
+const reasons = new Set(['page_shape','record_identity','record_summary','record_field',
+  'redacted_summary','record_counter','record_timestamp','gap_summary','gap_reason','gap_count','release_ack']);
+export const inboxPendingReason = e => e?.code==='PC_INBOX_INVALID' && reasons.has(e.reason)
+  ? `${e.code}:${e.reason}` : ['PC_INBOX_REFETCH','PC_PROTOCOL','PC_UNAVAILABLE','PC_OFFLINE',
+    'JOURNAL_ARGUMENT','JOURNAL_STATE','JOURNAL_LOCKED','JOURNAL_IO','journal_full'].includes(e?.code)
+    ? e.code : 'unavailable';
 const natural = n => Number.isSafeInteger(n) && n>=0;
 const hex = s => typeof s==='string' && /^[a-f0-9]{32}$/.test(s);
 const iso = s => typeof s==='string' && s.length===24 && Number.isFinite(Date.parse(s)) && new Date(s).toISOString()===s;
@@ -57,35 +64,35 @@ export function preparePage(page,clean) {
   valid(page?.[wire] && page.records.length);
   const rows=page.records.map(({seq,id,at,body},i)=>{
     valid(natural(seq) && seq===page.released_through+i+1 && hex(id) && iso(at) &&
-      body && typeof body==='object' && !Array.isArray(body));
+      body && typeof body==='object' && !Array.isArray(body),'record_identity');
     const gap=body.decision==='gap';
     valid((gap || (['deny','rate','refuse','offline','unknown'].includes(body.decision) && body.at===at)) &&
-      typeof body.code==='string' && body.code.length);
+      typeof body.code==='string' && body.code.length,'record_summary');
     const summary={at,tool:'pc_inbox'};
     for(const k of ['conn','tool','effect','decision','code','repo','branch','path','trace']) {
-      if(body[k]!==undefined) { valid(typeof body[k]==='string');summary[k]=body[k]; }
+      if(body[k]!==undefined) { valid(typeof body[k]==='string','record_field');summary[k]=body[k]; }
     }
     const event=clean(summary);
-    valid(event && event.at===at);
+    valid(event && event.at===at,'redacted_summary');
     Object.assign(event,{id,inbox_stream:page.stream,inbox_seq:seq});
     for(const k of ['level','n','count'])if(body[k]!==undefined) {
-      valid(natural(body[k]) && body[k]>0);event[k]=body[k];
+      valid(natural(body[k]) && body[k]>0,'record_counter');event[k]=body[k];
     }
     for(const k of ['first_at','last_at'])if(body[k]!==undefined) {
-      valid(iso(body[k]));event[k]=body[k];
+      valid(iso(body[k]),'record_timestamp');event[k]=body[k];
     }
-    if(body.at_least!==undefined) { valid(typeof body.at_least==='boolean');event.at_least=body.at_least; }
+    if(body.at_least!==undefined) { valid(typeof body.at_least==='boolean','record_counter');event.at_least=body.at_least; }
     if(gap) {
-      valid(event.count && body.reasons && typeof body.reasons==='object');
+      valid(event.count && body.reasons && typeof body.reasons==='object','gap_summary');
       event.reasons={};
       let total=0;
       for(const [reason,r] of Object.entries(body.reasons)) {
         valid(['inbox_full','unrecordable','archive_failed','day_limit'].includes(reason) &&
-          natural(r?.count) && iso(r.first_at) && iso(r.last_at));
+          natural(r?.count) && iso(r.first_at) && iso(r.last_at),'gap_reason');
         event.reasons[reason]={count:r.count,first_at:r.first_at,last_at:r.last_at};
         total+=r.count;
       }
-      valid(total===event.count);
+      valid(total===event.count,'gap_count');
     }
     return {seq,id,digest:page[wire].digests[i],body:JSON.stringify(event)};
   });
@@ -115,8 +122,15 @@ export async function collectInbox(exchange,gate,live,waitForPublication) {
       await waitForPublication(proof);
       if(!live() || !gate.inboxPublished(proof))return;
     }
-    const ack=await exchange('inbox_release',{through_seq:proof.last,receipt_hash:proof.hash});
-    valid(releaseAck(ack,proof.last) && (ack.released===0 || ack.released===page.records.length));
+    let ack;
+    try { ack=await exchange('inbox_release',{through_seq:proof.last,receipt_hash:proof.hash}); }
+    catch(e) {
+      // A proof may have expired or been evicted. Keep the mapping and obtain
+      // a fresh page on the next pass; only a fetch refusal disables collection.
+      if(e?.code==='PC_BAD_REQUEST')throw Object.assign(Error('PC_INBOX_REFETCH'),{code:'PC_INBOX_REFETCH'});
+      throw e;
+    }
+    valid(releaseAck(ack,proof.last) && (ack.released===0 || ack.released===page.records.length),'release_ack');
     if(!live())return;
     gate.inboxReleased(proof.source,proof.last);
     if(!page.more)return;

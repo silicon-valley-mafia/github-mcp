@@ -24,7 +24,10 @@ async function readJson(response,page=false) {
     const text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));
     return page?decodePage(text):JSON.parse(text);
   }
-  catch {throw refusal('PC_PROTOCOL');}
+  catch(e) {
+    if(page && e?.code==='PC_INBOX_INVALID')throw e;
+    throw refusal('PC_PROTOCOL');
+  }
 }
 
 export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
@@ -171,7 +174,8 @@ function socketSession(socket,identity,{onCall,onPong,onInboxReady,now=Date.now,
     }
     if(m.type==='inbox') {
       if(pending?.type!=='inbox_fetch')return end(4400);
-      try {finishInbox(null,decodePage(data));} catch {end(4400);}
+      try {finishInbox(null,decodePage(data));}
+      catch(e) { if(e?.code==='PC_INBOX_INVALID')finishInbox(e);else end(4400); }
       return;
     }
     if(m.type==='ack' && ('through_seq' in m || 'released' in m)) {
