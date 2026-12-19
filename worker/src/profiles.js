@@ -921,7 +921,7 @@ export async function loadProfilesForCall(env) {
 // Do not reload, retry, normalize or await before the original put.
 // Writer kind is for inventory only, never persisted.
 export async function policyTxn(env, kind, data) {
-  if (kind === 'resume' && bookBase(data)) delete data.policy_stop;
+  if (kind === 'resume') delete data.policy_stop;
   data.updated_at = new Date().toISOString();
   const text = JSON.stringify(data);
   const put = value => env.STATE.put("profiles", value);
@@ -954,6 +954,9 @@ async function seedKeys(env,keys,stop) {
     if (!data.connections[id]) data.connections[id] = normalizeProfile({ tier: "full", label: "existing key (seeded)" });
   }
   data.seeded = new Date().toISOString();
+  // A confirmed Stop must not depend on a separate successful seed commit.
+  // Include cold-store seeding in the same disabled document instead.
+  if (stop && hasWriter(env)) return {seeded:true,data};
   await policyTxn(env, "seed", data);
   return { seeded: true, data };
 }

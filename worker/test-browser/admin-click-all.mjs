@@ -849,6 +849,13 @@ try {
     await page.click('#policyCheck');
     await page.waitForSelector('#policyFlip:enabled');
     cur={events:[],http:[],dialogs:[]};dialogMode='accept';
+    await page.click('#policySeed');
+    step('Policy store: guarded re-seed',await until(async()=> (await result()).includes('Copy already current.')));
+    admin.abandonMarker();await page.click('#policyCheck');
+    await page.waitForSelector('#policyClear:enabled');
+    step('Policy store: one outstanding marker blocks flip',await page.isDisabled('#policyFlip') && (await result()).includes('Outstanding write markers: 1.'));
+    await page.click('#policyClear');
+    step('Policy store: clear confirmed marker',await until(async()=> (await result()).includes('Cleared 1 stuck markers.') && await page.isEnabled('#policyFlip')));
     await page.click('#policyFlip');
     step('Policy store: owner flips after comparison',await until(async()=>admin.policyMode()==='book' && (await result()).includes('Mode: book')));
     admin.pendingPolicy();await page.click('#policyCheck');
@@ -857,7 +864,7 @@ try {
     await page.click('#policyRetry');await page.waitForSelector('#policyBack:enabled');
     await page.click('#policyBack');
     step('Policy store: retry and flip back',await until(async()=>admin.policyMode()==='kv' && (await result()).includes('Mode: kv')));
-    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===3 && !cur.http.length && admin.m.get('profiles')===original);
+    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===5 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);
     cur=null;delete admin.env.POLICY_FOLLOW;
   }
 

@@ -41,8 +41,10 @@ function metadata(value) {
       !(last_seed_at === null || new Date(last_seed_at).toISOString() === last_seed_at)) throw new Error();
   const mode=value.mode;
   if (!['kv','follow','book'].includes(mode)) throw new Error();
+  const {outstanding_markers=0,marker_generation=0}=value;
+  if (![outstanding_markers,marker_generation].every(n=>Number.isSafeInteger(n)&&n>=0)) throw new Error();
   return {mode,revision,digest,last_seed_at,publish_pending:value.publish_pending===true,
-    behind:value.behind===true,fenced:value.fenced===true};
+    behind:value.behind===true,fenced:value.fenced===true,outstanding_markers,marker_generation};
 }
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function rows(map,ids) {
@@ -112,12 +114,18 @@ export async function policyControl(env,action,body,clientKeys) {
   const proof=await policyResponse(env,'digests',clientKeys);
   if (proof.publish_pending) return {ok:false,error:'saved, not yet in force (publishing)'};
   if (proof.kv_digest!==body.digest || proof.digest!==body.prior || proof.mode!==body.from) return refused;
+  if (action==='clear') {
+    if (!proof.identical || proof.mode==='book' || proof.behind || proof.fenced || !proof.outstanding_markers ||
+        proof.marker_generation!==body.generation || proof.outstanding_markers!==body.count) return refused;
+    const r=await stub.clearMarkers(proof.digest,proof.marker_generation);
+    return r.ok && r.cleared===proof.outstanding_markers ? {ok:true,cleared:r.cleared} : refused;
+  }
   if (action==='reseed') {
     if (proof.behind || (proof.mode==='book' && !proof.fenced)) return refused;
     const r=await stub.reseed(body.digest,body.prior);
     return r.ok ? {ok:true,changed:r.changed===true} : refused;
   }
-  if (action!=='mode' || !proof.identical || proof.behind || !validHash(body.digest) ||
+  if (action!=='mode' || proof.outstanding_markers || !proof.identical || proof.behind || !validHash(body.digest) ||
       body.mode!==(proof.mode==='book'?'kv':'book')) return refused;
   if (body.mode==='kv') {
     const live=await snapshot(env);
@@ -129,7 +137,8 @@ export async function policyControl(env,action,body,clientKeys) {
 
 export const writerControls = `<p><button id="policyFlip" type="button" disabled>Flip to new store</button>
 <button id="policyBack" type="button" disabled>Flip back to KV</button>
-<button id="policyRetry" type="button" disabled>Retry publication</button></p>`;
+<button id="policyRetry" type="button" disabled>Retry publication</button>
+<button id="policyClear" type="button" disabled>Clear stuck markers</button></p>`;
 export const policyPanel = `<h3>Policy store</h3>
 <p class="muted">Calls use the live KV copy. Compare before switching writers or re-seeding. Only the owner should change the writer.</p>
 <p><button type="button" id="policyCheck">Compare copies</button> <button type="button" id="policySeed">Re-seed copy</button></p>
@@ -141,7 +150,8 @@ if ($('policyCheck')) {
   const check = $('policyCheck'), seed = $('policySeed'), out = $('policyResult');
   const compare = async reseed => {
     const flip=$('policyFlip'), back=$('policyBack'), retry=$('policyRetry');
-    const controls=[flip,back,retry].filter(Boolean);
+    const clear=$('policyClear');
+    const controls=[flip,back,retry,clear].filter(Boolean);
     const last=check.proof;
     check.proof=null;
     for (const button of controls) button.disabled=true;
@@ -158,6 +168,7 @@ if ($('policyCheck')) {
         (d.different.length?' Different IDs: '+d.different.join(', '):'')+
         ' Follow: '+(d.follow?'on':'off')+'. followed: '+c.followed+', gap: '+c.gap+', would_conflict: '+c.would_conflict+
         ', seed_equal: '+(c.seed_equal===null?'not checked':c.seed_equal?'yes':'no')+'.'+(d.warning?' '+d.warning:'');
+      if (d.follow) out.textContent+=' Outstanding write markers: '+d.outstanding_markers+'.';
     };
     try {
       let prefix='';
@@ -165,18 +176,21 @@ if ($('policyCheck')) {
         const d=reseed===true ? await fetchProof() : last;
         if (!d) throw new Error();
         render(d);
-        const action=reseed===true ? (d.follow?'reseed':'seed') : reseed==='retry'?'retry':'mode';
+        const action=reseed===true ? (d.follow?'reseed':'seed') : ['retry','clear'].includes(reseed)?reseed:'mode';
         const question=action==='mode' ? (reseed==='book'?'Flip to new store? Future saves will go through the new store.':'Flip back to KV for future saves?') :
+          action==='clear'?'Clear '+d.outstanding_markers+' stuck write markers? Confirm only after checking no save or sign-in is still running. This removes the protection against switching during a write.':
           action==='retry'?'Retry publishing the latest saved permissions to KV?':'Re-seed from live KV? This replaces the stored copy. Investigate unexpected differences first.';
         if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) return;
-        const reply=await api('/admin/api/policy/'+action,{confirm:action,mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest});
+        const reply=await api('/admin/api/policy/'+action,{confirm:action,mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
         if (reply.s!==200) {out.textContent=reply.d.error||'Compare copies again.';return;}
+        if(action==='clear') prefix='Cleared '+reply.d.cleared+' stuck markers. ';
         if(reseed===true) prefix=reply.d.changed?'Copy refreshed. ':'Copy already current. ';
       }
       const d=await fetchProof();render(d,prefix);check.proof=d;
       if (flip && d.follow) {
         const ready=d.identical && !d.publish_pending && !d.behind;
-        flip.disabled=!ready || d.mode==='book';back.disabled=!ready || d.mode!=='book';
+        clear.disabled=!ready || d.mode==='book' || d.fenced || !d.outstanding_markers;
+        flip.disabled=!ready || !!d.outstanding_markers || d.mode==='book';back.disabled=!ready || d.mode!=='book';
         retry.disabled=d.mode!=='book'||!(d.publish_pending||d.behind);
       }
     } catch { out.textContent='Policy comparison unavailable. Compare copies again.'; }
@@ -190,6 +204,7 @@ if ($('policyCheck')) {
     $('policyFlip').addEventListener('click',()=>compare('book'));
     $('policyBack').addEventListener('click',()=>compare('kv'));
     $('policyRetry').addEventListener('click',()=>compare('retry'));
+    $('policyClear').addEventListener('click',()=>compare('clear'));
   }
   check.addEventListener('click', () => compare(false));
   seed.addEventListener('click', () => compare(true));

@@ -621,7 +621,10 @@ export async function handleAdmin(request, env, path, deps) {
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {
-    const response=await replayPolicy(env,()=>adminAttempt(request.clone(),env,path,deps));
+    const response=await replayPolicy(env,attempt=>{
+      const scope=attempt===3 ? Object.assign(Object.create(env),{__lastPolicyAttempt:true}) : env;
+      return adminAttempt(request.clone(),scope,path,deps);
+    });
     if (publishing(env) && response.ok && response.headers.get('content-type')?.includes('application/json')) {
       return j({...await response.json(),publish_pending:true,warning:'saved, not yet in force (publishing)'});
     }
@@ -713,7 +716,7 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
-    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed'].includes(action)) {
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear'].includes(action)) {
       try {
         const result=await policyControl(env,action,await readBody(request),clientKeys);
         return j(result,result.ok?200:409);

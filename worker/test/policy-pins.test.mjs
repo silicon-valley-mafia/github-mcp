@@ -499,6 +499,47 @@ for(const kind of ['seed','revoke','sweep'])test(`B4 refused ${kind}: no partial
   const run=kind==='seed'?()=>seedExistingKeys(env,[KEY]):kind==='revoke'?()=>forgetSignIn(env,T):()=>sweepRefused(env);
   await assert.rejects(run,/live copy differs/);assert.equal(tries,1);assert.deepEqual([...state.m],before);
 });
+test('F1 missing classic token still stops; F3 configured inherited key returns on Resume',requiresSql,async t=>{
+  const {env,cookie}=await setup({MCP_KEY:KEY});
+  const id=await keyId(KEY),doc=proofDocument();assert.equal(doc.connections[id],undefined);
+  const original=JSON.stringify(doc);env.STATE.m.set('profiles',original);
+  const {book}=createPublisher(t,env.STATE);const seed=await book.seed(original);
+  const classic=writerScope(env,()=>({writerRead:async()=>({mode:'kv',epoch:0}),beginClassic:async()=>null}));
+  const stop=await raw(classic,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}});
+  assert.equal(stop.s,200);const marked=stored(env);
+  assert.ok(marked.policy_stop);assert.equal(marked.policy_stop,marked.paused.at);
+  assert.ok(marked.paused.ids.includes(id));assert.equal(marked.connections[id].enabled,false);
+  const resume=await raw(env,'/admin/api/stop',{cookie,body:{action:'resume'}});
+  assert.equal(resume.s,200);assert.ok(!stored(env).policy_stop);
+  env.STATE.m.set('profiles',original);assert.ok((await book.setMode('book',seed.digest)).ok);
+  const offline=writerScope(env,()=>{throw Error('offline');});
+  assert.equal((await raw(offline,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}})).s,200);
+  const live=writerScope(env,()=>book);
+  const back=await raw(live,'/admin/api/stop',{cookie,body:{action:'resume'}});
+  assert.equal(back.s,200);assert.ok(back.d.resumed.includes(id));
+  assert.equal(stored(env).connections[id].enabled,true);assert.ok(!stored(env).policy_stop);
+});
+test('F2 marker limit permits saves, stale comparison cannot clear, confirmed clear permits flip',requiresSql,async t=>{
+  const {env,cookie}=await setup({MCP_KEY:KEY});const doc=proofDocument();
+  const text=JSON.stringify(doc);env.STATE.m.set('profiles',text);
+  const {book}=createPublisher(t,env.STATE);const seeded=await book.seed(text);
+  env.POLICY_BOOK={idFromName:v=>v,get:()=>book};env.POLICY_COPY=env.POLICY_FOLLOW='on';
+  const post=(path,body)=>raw(env,'/admin/api/policy/'+path,{body,cookie});
+  const status=async()=> (await raw(env,'/admin/api/policy/status',{method:'GET',cookie})).d;
+  const clear=d=>({confirm:'clear',from:'kv',digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
+  for(let i=0;i<32;i++) assert.ok(await book.beginClassic(0));
+  const old=await status();assert.equal(old.outstanding_markers,32);
+  assert.equal((await book.setMode('book',seeded.digest)).code,'writer_busy');
+  const extra=await book.beginClassic(0);assert.ok(extra);assert.equal((await status()).outstanding_markers,33);
+  assert.ok(await book.endClassic(extra));assert.equal((await post('clear',clear(old))).s,409);
+  const save=await raw(env,'/admin/api/connection',{cookie,body:{id:await keyId(KEY),profile:{tier:'read-only'}}});
+  assert.equal(save.s,200);const current=env.STATE.m.get('profiles');assert.notEqual(current,text);
+  await book.seed(current);const proof=await status();assert.equal(proof.outstanding_markers,32);
+  assert.equal((await post('clear',{...clear(proof),confirm:''})).s,409);
+  const r=await post('clear',clear(proof));assert.equal(r.s,200);assert.equal(r.d.cleared,32);
+  assert.equal((await status()).outstanding_markers,0);assert.equal(env.STATE.m.get('profiles'),current);
+  assert.ok((await book.setMode('book',proof.digest)).ok);
+});
 test('B2 authenticated flip, pending Save response and panel, retry and guarded rollback',requiresSql,async t=>{
   const {env,cookie}=await setup({MCP_KEY:KEY});const id=await keyId(KEY);
   const original=JSON.stringify(proofDocument());env.STATE.m.set('profiles',original);
@@ -568,7 +609,7 @@ for (const mode of modes) test(`pin [${mode}]: seed adds only missing keys; repe
 });
 
 for (const mode of [...modes,'refused']) for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
-  test(mode==='refused'?`B4 refused ${kind}: no partial effects`:`pin [${mode}]: ${kind} exact profiles write and unchanged bystander digests`, async t => {
+  test(mode==='refused'?(kind==='stop'?'F1 Stop survives four CAS refusals':`B4 refused ${kind}: no partial effects`):`pin [${mode}]: ${kind} exact profiles write and unchanged bystander digests`, async t => {
     const { env:original,cookie } = await setup({MCP_KEY:KEY});
     const doc = proofDocument(), id = await keyId(KEY);
     const profile = {tier:'read-write',repos:['o/new']};
@@ -645,6 +686,13 @@ for (const mode of [...modes,'refused']) for (const kind of ['import','backup','
         assert.equal(r.status,409,await r.text());
       } else {
         const r=await raw(env,'/admin/api/'+path,{body,cookie});
+        if (kind==='stop') {
+          assert.equal(attempts,4);assert.equal(r.s,200,JSON.stringify(r.d));
+          const saved=stored(env);assert.ok(saved.policy_stop);
+          assert.equal(saved.policy_stop,saved.paused.at);
+          assert.ok(Object.values(saved.connections).every(row=>row.enabled===false));
+          return;
+        }
         assert.equal(r.s,409,JSON.stringify(r.d));assert.equal(r.d.error,'changed meanwhile, nothing saved');
       }
       assert.equal(attempts,4);assert.deepEqual([...original.STATE.m],before);return;

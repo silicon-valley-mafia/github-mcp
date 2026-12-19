@@ -18,8 +18,12 @@ export async function guardedPut(data,text,put,kind) {
   if (!old) return put(text);
   let token;
   try { token=await old.book.beginClassic(old.epoch); }
-  catch { if (kind==='stop') return put(JSON.stringify({...data,policy_stop:data.paused.at})); throw new PolicyError(); }
-  if (!token) throw new Retry();
+  catch { if (kind!=='stop') throw new PolicyError(); }
+  if (!token) {
+    if (kind!=='stop') throw new Retry();
+    data.policy_stop=data.paused.at;
+    return put(JSON.stringify(data));
+  }
   let digest;
   try {
     const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
@@ -46,7 +50,7 @@ export function replayPolicy(env,fn) {
   if (!hasWriter(env)) return fn();
   return (async()=>{
     for (let attempt=0;;attempt++) {
-      try { return await fn(); }
+      try { return await fn(attempt); }
       catch (err) { if (!(err instanceof Retry) || attempt===3) throw err; }
     }
   })();
@@ -88,7 +92,7 @@ export async function bookPut(env,kind,data,text,base,put) {
         if (env[notice]) env[notice].pending=!!result.publish_pending;
         return result;
       }
-    } else if (result?.code==='base_changed') throw new Retry();
+    } else if (result?.code==='base_changed' && !(kind==='stop' && env.__lastPolicyAttempt)) throw new Retry();
     else if (result?.code==='fenced' && kind!=='stop') throw new PolicyError('live copy differs',409);
   }
   if (kind!=='stop'||!data.paused?.at) throw new PolicyError();

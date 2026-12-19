@@ -24,7 +24,7 @@ function stopped(d) {
 }
 // Apply only the stop, never the older KV permissions. In particular a row
 // disabled in the acknowledged head must not be re-enabled by Resume.
-function overlayStop(text,live) {
+function overlayStop(text,live,pending) {
   const d=documentOf(text);
   if (!d) throw new Error('Invalid policy head');
   const ids=new Set(d.paused?.ids || []);
@@ -36,7 +36,9 @@ function overlayStop(text,live) {
   // Keys previously inheriting a default may have been materialized by Stop.
   for (const [id,row] of Object.entries(live.connections)) if (!Object.hasOwn(d.connections,id)) {
     d.connections[id]={...row,enabled:false};
-    // Never resurrect permissions for a deleted connection on Resume.
+    // Without an unpublished change, Stop materialized this inherited key.
+    // With one, the head may instead have deliberately deleted the row.
+    if (!pending && live.paused.ids.includes(id)) ids.add(id);
   }
   d.paused={at:live.paused.at,ids:[...ids].filter(id=>Object.hasOwn(d.connections,id))};
   d.policy_stop=live.policy_stop;
@@ -51,6 +53,9 @@ export class PolicyPublisher {
     this.#core = new PolicyBookCore(ctx);
     this.#kv = kv;
     this.#sql = ctx.storage.sql;
+    // Keep the original 32 inline slots bounded. Overflow markers live in
+    // separate rows so a missing finish never disables ordinary KV saves.
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS classic_overflow (token TEXT PRIMARY KEY)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_writer (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');
   }
   #run(fn) {
@@ -71,8 +76,27 @@ export class PolicyPublisher {
     state.behind = false;
     this.#save(state);
   }
+  #markers(state) {
+    return (state.active?.length || 0) + (state.overflow || 0);
+  }
+  clearMarkers(expected,generation) {
+    return this.#run(async()=>{
+      const state=this.#state(), cleared=this.#markers(state);
+      if (!cleared || state.mode==='book' || state.pending!==null || state.fenced ||
+          generation!==(state.markerGeneration||0) || !expected ||
+          expected!==(await this.#core.read()).digest ||
+          expected!==await hash(await this.#kv.get('profiles','text'))) return {ok:false};
+      this.#sql.exec('DELETE FROM classic_overflow');
+      state.active=[];state.overflow=0;state.markerGeneration=generation+1;
+      state.epoch=(state.epoch||0)+1;
+      state.lastClassic=expected;
+      this.#save(state);
+      return {ok:true,cleared};
+    });
+  }
   #info(state) {
-    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced,behind:!!state.behind};
+    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced,behind:!!state.behind,
+      outstanding_markers:this.#markers(state),marker_generation:state.markerGeneration||0};
   }
   mode() { return this.#run(()=>this.#state().mode); }
   async #inspect(ids,detail) {
@@ -92,7 +116,7 @@ export class PolicyPublisher {
   reseed(expected,prior) {
     return this.#run(async()=>{
       const state=this.#state(), head=await this.#core.read();
-      if (state.active?.length || state.pending!==null || head.digest!==prior) return {ok:false};
+      if (state.pending!==null || head.digest!==prior || (state.mode==='book' && this.#markers(state))) return {ok:false};
       const text=await this.#kv.get('profiles','text');
       if (!documentOf(text) || !expected || expected!==await hash(text)) return {ok:false};
       if (state.mode!=='book') return {ok:true,...await this.#core.seed(text)};
@@ -114,7 +138,7 @@ export class PolicyPublisher {
     return this.#run(async()=>{
       const state = this.#state();
       if (from!==undefined && from!==state.mode) return {ok:false,code:'mode_changed'};
-      if (state.active?.length || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
+      if (this.#markers(state) || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};
       const head = await this.#core.read();
@@ -162,7 +186,7 @@ export class PolicyPublisher {
       if (stopped(d)) {
         // Stop is the only external writer. Never let a queued publication
         // replace it, even after restart. A later Resume clears the marker.
-        const merged=overlayStop(head.text,d);
+        const merged=overlayStop(head.text,d,state.pending!==null);
         const result = await this.#core.commit(head.digest,merged,({version})=>{
           state.fenced=false;
           // Remember the observed marked text so lag cannot re-adopt it.
@@ -200,15 +224,25 @@ export class PolicyPublisher {
       if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
       const token=crypto.randomUUID();
       state.active ??= [];
-      if (state.active.length>=32) return null;
-      state.active.push(token);this.#save(state);return token;
+      if (state.active.length>=32) {
+        this.#sql.exec('INSERT INTO classic_overflow VALUES (?)',token);
+        state.overflow=(state.overflow||0)+1;
+      } else state.active.push(token);
+      state.markerGeneration=(state.markerGeneration||0)+1;
+      this.#save(state);return token;
     });
   }
   endClassic(token,digest) {
     return this.#run(()=>{
       const state=this.#state();
-      if (!token || !state.active?.includes(token)) return false;
-      state.active=state.active.filter(t=>t!==token);
+      if (!token) return false;
+      if (state.active?.includes(token)) state.active=state.active.filter(t=>t!==token);
+      else {
+        if (!state.overflow || !this.#sql.exec('SELECT token FROM classic_overflow WHERE token=?',token).toArray().length) return false;
+        this.#sql.exec('DELETE FROM classic_overflow WHERE token=?',token);
+        state.overflow--;
+      }
+      state.markerGeneration=(state.markerGeneration||0)+1;
       if (digest) state.lastClassic=digest;
       this.#save(state);return true;
     });
