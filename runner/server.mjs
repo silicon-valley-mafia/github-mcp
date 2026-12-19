@@ -13,6 +13,7 @@ import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
+import { makeRollover, workerControl } from './storage-rollover.mjs';
 import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
@@ -39,7 +40,7 @@ import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
 
 // #160 part 3: where the day rollups are read from - the same place the audit log writes them (repo or file sink).
 // null when the audit log or USAGE_ROLLUP is off (the page then says so).
-export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
+export function makeServerUsageReader(audit, sink, auditGh, env = process.env, live) {
   const usage = usageSettings(env);
   if (!audit || !audit.enabled || !usage.on) return null;
   const rel = (day) => `${usage.dir}/${day.slice(0, 7)}/${day}.json`;
@@ -69,7 +70,16 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
   // #162 step 2: after a log repo rollover, the days written before it live in the old repo(s). AUDIT_LOG_REPOS_OLD
   // (up to 5, newest first) is only READ, and only for a day the current repo does not have. An old repo that can't
   // be read (no access, deleted) counts as "no data" for that day; it never breaks the page.
-  const old = oldLogRepos(env, `${m[1]}/${m[2]}`);
+  let old = oldLogRepos(env, `${m[1]}/${m[2]}`);
+  const sync=async()=>{
+    if (!live) return;
+    const role=await live.resolve('audit');
+    if (role.repo && role.repo!==`${m[1]}/${m[2]}`) {
+      [m[1],m[2]]=role.repo.split('/');
+      branch=auditSettings(env).branch||null;
+    }
+    old=role.old;
+  };
   const oldBranch = new Map();
   // Owner request 2026-12-09 ("all" = everything recorded): which days have a rollup file - one git tree read per
   // repo (current + old ones), cached 10 min by the reader. An unreadable repo adds nothing.
@@ -80,6 +90,7 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
     } catch (e) { if (e.status === 404) return []; throw e; }
   };
   const listDays = async () => {
+    await sync();
     if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
     const out = await daysIn(`${m[1]}/${m[2]}`, branch);
     for (const repo of old) {
@@ -91,6 +102,7 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env) {
     return out;
   };
   return makeUsageReader({ listDays, readDay: async (day) => {
+    await sync();
     if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
     const cur = await readFrom(`${m[1]}/${m[2]}`, branch, day);
     if (cur !== null) return cur;
@@ -358,7 +370,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
 // #152: calls that asked for an identity (server_info.tokens.choice).
 export const tokenChoiceStats = { user: 0, reserve: 0, refused: 0 };
 
-export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), audit = null, queue = null, idem = null, shaper = makeShaper(),
+export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), liveStorage, audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
   verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null, appTokens = null }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
@@ -371,13 +383,13 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Writes through aggregator / extra tools keep an existing executable bit (filemode.mjs); copy_path in
   // file-tools sets modes itself, so it gets the plain client.
   const ghKeepMode = withModePreserve(gh);
-  const tools = withFields({ ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode }), ...makeFileTools({ gh }), list_files: makeListFiles({ gh }) });
+  const tools = withFields({ ...makeTools({ gh: ghKeepMode, fetchImpl: makeSafeFetch() }), ...makeExtraTools({ gh: ghKeepMode, archiveOptions:{live:liveStorage} }), ...makeFileTools({ gh }), list_files: makeListFiles({ gh }) });
   if (tools.append_text) tools.append_text = withBlobSha(gh, tools.append_text);
   // download_folder (TODO-6 #101): a whole folder in one call (zip slices / file pages / save_to).
   const folderT = makeFolderTools({ gh });
   Object.assign(tools, folderT.tools);
   // fetch_url (owner 2026-12-12): download an https link -> save to a repo (split into < 100 MB parts) / send back / both.
-  const urlT = makeUrlTools({ gh });
+  const urlT = makeUrlTools({ gh, liveStorage });
   Object.assign(tools, urlT.tools);
   // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
   const faT = makeFullAppTool({ appTokens });
@@ -536,12 +548,31 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).
   const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : internalGh("audit", gh, { inherit: false });
+  const logsGh = internalGh("logs", gh, { inherit: false });
+  const adminGh=makeGh(token);
+  const liveStorage=process.env.GITHUB_ACTIONS==='true' && process.env.WORKER_URL &&
+    !storageConfig().off && String(process.env.STORAGE_ROLLOVER||'auto').toLowerCase()==='auto'
+    ? makeRollover({env:process.env,control:workerControl(process.env),admin:adminGh,
+      credential:role=>role==='audit'?auditGh:role==='logs'?logsGh:adminGh,
+      notify:result=>{
+        console.log('storage rollover: '+result);
+        if(result==='rotated') fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600});
+      }}) : undefined;
+  const follow=(role,client,write)=>async args=>{
+    if(!liveStorage)return write(args);
+    const {repo:spec}=await liveStorage.resolve(role);
+    if(!spec)throw Error('Storage role unavailable');
+    const [owner,repo]=spec.split('/');
+    const info=await liveStorage.privateRepo(client,spec);
+    try {return await write({...args,owner,repo,branch:(role==='audit' && auditSettings().branch)||info.default_branch});}
+    catch(e){await liveStorage.failed(spec,e);throw e;}
+  };
   // #82 step 1: AUDIT_SINK = repo (AUDIT_LOG_REPO) | file (AUDIT_FILE_DIR, default <MCP_DATA_DIR>/audit) | off;
   // unset = repo when AUDIT_LOG_REPO is set, else off (existing deployments unchanged).
   const sink = auditSink();
   if (sink.warning) console.log(`audit log: ${sink.warning}`);
   const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
-    repoSpec: sink.mode === "repo" ? process.env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, commitChanges),
+    repoSpec: sink.mode === "repo" ? process.env.AUDIT_LOG_REPO : "", appendText: follow('audit',auditGh,makeAuditAppend(auditGh, commitChanges)),
     getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
     // #160 part 2b: last known calls left per token source, from GitHub's own reply headers
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
@@ -565,12 +596,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const tally = makeCallTally(); // #172 (a): per-tool counts, in /status and in run.sh's stop summary
   // #172 (b): copy finished runner job logs to LOG_KEEP_REPO (internal area "logs", default the reserve App).
-  const logsGh = internalGh("logs", gh, { inherit: false });
-  const logKeeper = makeLogKeeper({ gh: logsGh, config: logKeepConfig(), log: (m) => console.log(m),
+  const logKeeper = makeLogKeeper({ gh: logsGh, live:liveStorage, config: logKeepConfig(), log: (m) => console.log(m),
     commit: ({ owner, repo, branch, message, files, build }) => commitChanges(logsGh, { owner, repo, branch, message, build: build || (async () => files), skipUnchanged: true }) });
   logKeeper.start();
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
-  const storageWatch = makeStorageWatch({ gh: logsGh, config: storageConfig(), log: (m) => console.log(m) });
+  const storageWatch = makeStorageWatch({ gh: logsGh, rollover:liveStorage, config: storageConfig(), log: (m) => console.log(m) });
   storageWatch.start();
   // #194 (c)+(d): heartbeat note in the audit every HEARTBEAT_MIN min; live log tail to LOG_KEEP_REPO every
   // LIVE_LOG_EVERY_MIN min and on stop (a runner whose VM dies leaves an EMPTY GitHub log).
@@ -578,9 +608,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (heartbeat.start()) heartbeat.beat();
   const liveRedactor = makeRedactor({ extraSecrets: () => [...pool.secrets(), ...(typeof token === "string" ? [token] : [])] });
   const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),
-    commit: ({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true }) });
+    commit: follow('logs',logsGh,({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true })) });
   liveLog.start();
-  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0 });
+  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, liveStorage, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0 });
   auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
@@ -604,7 +634,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const unwrapped = withUnwrap(guarded);
   const gated = (req, res) => (keyOk(req) ? unwrapped(req, res) : h.http(req, res));
   // #160 part 3: GET /usage serves the daily rollups to the admin page (the Worker does not know the log repo).
-  const usageReader = makeServerUsageReader(audit, sink, auditGh);
+  const usageReader = makeServerUsageReader(audit, sink, auditGh,process.env,liveStorage);
   const serve = withUsage(withAudit(gated, audit, keyOk, tally), usageReader, keyOk);
   const port = Number(process.env.PORT || 8090);
   // F1 MCP Tasks (tasks.mjs): an x-mcp-task call is answered 202 and re-sent to this server itself (full pipeline);

@@ -5,10 +5,10 @@ import { storageConfig, storageLevel, makeStorageWatch } from "../storage-watch.
 
 test("storageConfig: audit + log-keeper repos, same repo listed once with both roles, bounds, off", () => {
   const c = storageConfig({ AUDIT_LOG_REPO: "me/logs", LOG_KEEP_REPO: "me/arts" });
-  assert.deepEqual(c.repos.map((r) => [r.owner + "/" + r.repo, r.roles]), [["me/logs", ["audit log"]], ["me/arts", ["runner logs"]]]);
+  assert.deepEqual(c.repos.map((r) => [r.owner + "/" + r.repo, r.roles]), [["me/logs", ["audit log"]], ["me/arts", ["runner logs","housekeeping","pc_inbox"]]]);
   assert.equal(c.warn_mb, 800); assert.equal(c.full_mb, 1000);
   const same = storageConfig({ AUDIT_LOG_REPO: "me/logs", LOG_KEEP_REPO: "ME/Logs" });
-  assert.deepEqual(same.repos.map((r) => r.roles), [["audit log", "runner logs"]]);
+  assert.deepEqual(same.repos.map((r) => r.roles), [["audit log", "runner logs","housekeeping","pc_inbox"]]);
   assert.equal(storageConfig({}).repos.length, 0);
   assert.equal(storageConfig({ AUDIT_LOG_REPO: "not a repo" }).repos.length, 0);
   const b = storageConfig({ STORAGE_WARN_MB: "2000", STORAGE_FULL_MB: "1500" });

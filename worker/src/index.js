@@ -15,6 +15,8 @@ export const VERSION = "0.42.0";
 import { policyOn, policyScope, seedPolicy } from './policy-copy.js';
 import { flushPolicy, tracking } from './policy-follow.js';
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
+import { coordinate } from './storage-roles.js';
+import { logLocked as storageEvent } from './admin.js';
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
@@ -304,6 +306,7 @@ export class WakeLock {
   constructor(state) { this.state = state; }
   async fetch(request) {
     const u = new URL(request.url);
+    if (u.pathname==='/storage') return json(await coordinate(this.state.storage,await request.json()));
     const now = Date.now();
     const last = Number((await this.state.storage.get("at")) || 0);
     if (u.pathname === "/claim") {
@@ -1554,6 +1557,19 @@ export default {
         return pcError(null);
       }
       if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
+      if (path==='/runner/storage' && request.method==='POST') {
+        if (!(await runnerKeyOk(request,env))) return json({error:'unauthorized'},401);
+        if (!env.WAKE_LOCK) return json({error:'storage lock unavailable'},503);
+        const body=await request.text();
+        if(body.length>64000)return json({error:'too large'},413);
+        const {op}=JSON.parse(body);
+        const stub=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName('storage-rollover'));
+        const result=await (await stub.fetch('https://lock/storage',{method:'POST',body})).json();
+        if (!result.stale && (op==='commit'||op==='fail')) {
+          ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; runner handover requested':'Storage rollover failed; check storage status').catch(()=>{}));
+        }
+        return json(result);
+      }
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
       if (path === "/runner/task" && request.method === "POST") { // F1: a runner reports a finished task

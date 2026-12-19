@@ -612,7 +612,7 @@ async function eventsFlushRequest(request, path) {
   if (cl !== null && !(Number(cl) > 0 && Number(cl) <= 2000)) return false; // a flush request is a few bytes
   try { const t = await request.clone().text(); if (t.length > 2000) return false; const b = JSON.parse(t); return !!b && b.action === "flush"; } catch { return false; }
 }
-async function logLocked(env, text) {
+export async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");
     if (s2 && s2.enabled) { logEvent(s2, text); await saveState(e, s2); }

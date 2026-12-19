@@ -181,6 +181,14 @@ jobs:
           FETCH_URL_REPO: ${{ vars.FETCH_URL_REPO }}
           # #162 step 2: after a log repo rollover, the old audit repo(s), read-only, for the admin Usage page.
           AUDIT_LOG_REPOS_OLD: ${{ vars.AUDIT_LOG_REPOS_OLD }}
+          STORAGE_ROLLOVER: ${{ vars.STORAGE_ROLLOVER }}
+          STORAGE_VIEW_MIN: ${{ vars.STORAGE_VIEW_MIN }}
+          STORAGE_AUDIT_SECRET: ${{ secrets.AUDIT_LOG_REPO != '' && 'yes' || 'no' }}
+          LOG_KEEP_REPO_OLD: ${{ vars.LOG_KEEP_REPO_OLD }}
+          HOUSEKEEPING_BACKUP_REPO_OLD: ${{ vars.HOUSEKEEPING_BACKUP_REPO_OLD }}
+          FETCH_URL_REPO_OLD: ${{ vars.FETCH_URL_REPO_OLD }}
+          PC_INBOX_REPO: ${{ vars.PC_INBOX_REPO }}
+          PC_INBOX_REPO_OLD: ${{ vars.PC_INBOX_REPO_OLD }}
           LOG_KEEP_EVERY_MIN: ${{ vars.LOG_KEEP_EVERY_MIN }}
           LOG_KEEP_RECENT: ${{ vars.LOG_KEEP_RECENT }}
           LOG_KEEP_MAX_PER_SWEEP: ${{ vars.LOG_KEEP_MAX_PER_SWEEP }}

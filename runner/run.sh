@@ -408,6 +408,10 @@ while true; do
   if [ "$SC" = 2 ]; then log "ERROR: runner server not answering ($MISSED status checks in a row)"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; fi
   if [ "$SC" = 1 ]; then log "runner server missed a status check ($MISSED of $STATUS_MISSES; a planned restart takes a few seconds); checking again in 20 s"; continue; fi
   idle=$IDLE
+  # Reuse the normal other-slot dispatch and in-flight drain after rollover.
+  if [ "$HANDED" = 0 ] && [ -f "${RUNNER_TEMP:-/tmp}/.storage-handover-$RUN_ID" ]; then
+    HANDOVER_AT=1
+  fi
   if [ "$idle" -ge $(( IDLE_MINUTES * 60 )) ]; then log "idle ${idle}s, stopping"; break; fi
   if [ "$HANDOVER_AT" -gt 0 ] && [ "$HANDED" = 0 ] && [ $(( $(date +%s) - T0 )) -ge "$HANDOVER_AT" ]; then
     if handover_dispatch; then HANDED=1; else HANDED=2; fi

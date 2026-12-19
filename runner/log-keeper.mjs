@@ -9,6 +9,7 @@
 // size, the stop summary's call/error counts). The row is built from the branch head of each commit attempt, so two
 // runners copying at once (hand-over overlap) never drop each other's rows. Logs already in the folder without a row
 // (copied before the index existed) get a short row at the next copy.
+import { registry } from '../worker/src/storage-roles.js';
 const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
 
 export function logKeepConfig(env = process.env) {
@@ -19,6 +20,7 @@ export function logKeepConfig(env = process.env) {
   const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && v !== "" && v !== undefined ? Math.min(hi, Math.max(lo, Math.floor(n))) : d; };
   const cfg = {
     enabled: false,
+    old:registry(env).logs.old,
     dest: m ? { owner: m[1], repo: m[2] } : null,
     source: src ? { owner: src[1], repo: src[2] } : null,
     workflow: wf || null,
@@ -86,26 +88,26 @@ export function updateIndex(old, month, name, row, others = []) {
 }
 
 // gh(method, path, body, opts) - opts.raw returns the bytes. commit({ owner, repo, branch, message, files:[{path, bytes}] }).
-export function makeLogKeeper({ gh, commit, config, log = () => {} }) {
+export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
   const stats = { enabled: !!config.enabled, why: config.why || null, sweeps: 0, copied: 0, errors: 0, last_sweep: null, last_error: null, last_copied: null };
   let running = null;
-  let branch = null;
+  const branches = new Map();
 
   async function listing(dest, dir, cache) {
-    if (cache.has(dir)) return cache.get(dir);
+    const key=`${dest.owner}/${dest.repo}/${dir}`;
+    if (cache.has(key)) return cache.get(key);
     let names = new Set();
     try {
       const r = await gh("GET", `/repos/${dest.owner}/${dest.repo}/contents/${dir}`);
       if (Array.isArray(r.data)) names = new Set(r.data.map((e) => e.name));
     } catch (e) { if (!/404|Not Found/i.test(String(e && e.message))) throw e; }
-    cache.set(dir, names);
+    cache.set(key, names);
     return names;
   }
 
   async function sweepOnce() {
-    const { source: s, dest: d, workflow, recent, max_per_sweep, folder } = config;
+    const { source: s, workflow, recent, max_per_sweep, folder } = config;
     const out = { checked_runs: 0, copied: [], present: 0, skipped_running: 0, errors: [] };
-    if (!branch) branch = (await gh("GET", `/repos/${d.owner}/${d.repo}`)).data.default_branch || "main";
     const runs = (await gh("GET", `/repos/${s.owner}/${s.repo}/actions/workflows/${encodeURIComponent(workflow)}/runs?status=completed&per_page=${recent}`)).data.workflow_runs || [];
     const cache = new Map();
     for (const run of runs) {
@@ -121,7 +123,24 @@ export function makeLogKeeper({ gh, commit, config, log = () => {} }) {
         const p = logPath(folder, run, job);
         const dir = p.slice(0, p.lastIndexOf("/"));
         const name = p.slice(p.lastIndexOf("/") + 1);
-        if ((await listing(d, dir, cache)).has(name)) { out.present++; continue; }
+        const role=live ? await live.resolve('logs') : {repo:`${config.dest.owner}/${config.dest.repo}`,old:config.old||[]};
+        const [owner,repo]=role.repo.split('/'),d={owner,repo};
+        if (live || !branches.has(role.repo)) {
+          const info=live ? await live.privateRepo(gh,role.repo) : (await gh('GET',`/repos/${role.repo}`)).data;
+          branches.set(role.repo,info.default_branch||'main');
+        }
+        const branch=branches.get(role.repo);
+        let copied=false;
+        for (const spec of [role.repo,...role.old]) {
+          const [o,r]=spec.split('/');
+          const names=await listing({owner:o,repo:r},dir,cache);
+          if(names.has(name)) { copied=true;break; }
+          if(names.size>=1000) {
+            const file=await gh('GET',`/repos/${spec}/contents/${p}`,undefined,{allow:[404]});
+            if(file.status!==404) { copied=true;break; }
+          }
+        }
+        if(copied) {out.present++;continue;}
         try {
           const bytes = await gh("GET", `/repos/${s.owner}/${s.repo}/actions/jobs/${job.id}/logs`, undefined, { raw: true });
           const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || "");
@@ -141,9 +160,9 @@ export function makeLogKeeper({ gh, commit, config, log = () => {} }) {
             return next === old ? files : [...files, { path: `${dir}/${INDEX_NAME}`, bytes: Buffer.from(next, "utf8") }];
           };
           await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files, build });
-          cache.get(dir).add(name);
+          cache.get(`${role.repo}/${dir}`).add(name);
           out.copied.push({ path: p, bytes: buf.length });
-        } catch (e) { out.errors.push(`job ${job.id}: ${String(e && e.message).slice(0, 160)}`); }
+        } catch (e) { await live?.failed(role.repo,e); out.errors.push(`job ${job.id}: ${String(e && e.message).slice(0, 160)}`); }
       }
     }
     return out;
