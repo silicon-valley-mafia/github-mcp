@@ -613,7 +613,9 @@ for(const layout of ['sharded','legacy flat'])scenario(`R1 10,000 prior receipts
   assert.equal((await f.publish(b)).state,'published');
   assert.deepEqual(listed(f),dayDirs);
   assert.equal(f.seen.filter(([,p])=>p.includes('/git/trees/')).length,3);        // root, sink folder, month: nothing else
-  assert.equal(f.seen.filter(([m,p])=>m==='GET'&&p.includes('/contents/.mcp-receipts/')).length,1);   // frontier.json only
+  // frontier.json, and the one exact receipt path that must not exist yet (W1)
+  assert.deepEqual(f.seen.filter(([m,p])=>m==='GET'&&p.includes('/contents/.mcp-receipts/')).map(([,p])=>p.slice(p.indexOf('/contents/')+10)),
+    [checkpoint,`${folder}00000002/10001-10002.json`]);
   assert.deepEqual(saved(f),{schema:1,through:prior+2,sha256:b.sha256,receipts:prior+1});
   assert.deepEqual(JSON.parse(f.get(`${folder}00000002/10001-10002.json`)),{...expected(b),first:10001,last:10002});
   assert.equal(f.paths().length,prior+3);
@@ -629,4 +631,32 @@ scenario('R1 a lost PATCH is reconciled through the checkpoint at the new head',
   assert.equal(r.state,'published');assert.equal(f.patches.length,2);assert.equal(r.commit_sha,f.patches[1].sha);
   assert.deepEqual(saved(f),{schema:1,through:4,sha256:b.sha256,receipts:2});
   assert.ok(f.seen.some(([,p,q])=>p.endsWith(shardOf(3,4))&&q==='?ref='+r.commit_sha));
+});
+
+// W1: frontier.json set back (bad restore, manual edit) must not append rows a second time.
+scenario('W1 a frontier rolled back by one batch: the batch is answered already_published from its receipt, nothing is appended',async f=>{
+  const one=batch(),two=later(3),three=later(5);
+  assert.equal((await f.publish(one)).state,'published');const early=f.get(checkpoint).toString();
+  assert.equal((await f.publish(two)).state,'published');
+  const body=f.get(day).toString(),n=f.writes.length;
+  const head=f.advance({[checkpoint]:early});                                      // through: 2 again
+  f.seen.length=0;f.walk.length=0;
+  assert.deepEqual(await f.publish(two),{state:'already_published',code:'already_published',commit_sha:head});
+  assert.equal(f.writes.length,n);assert.equal(f.get(day).toString(),body);assert.equal(f.refs.get(f.active),head);
+  assert.equal(f.seen.filter(([,p])=>p.endsWith(shardOf(3,4))).length,1);          // one GET for the exact receipt
+  assert.deepEqual(listed(f),dayDirs);
+  const forged=later(3);forged.bytes=Buffer.from(forged.bytes.toString().replace('n3','x3'));digest(forged);
+  assert.deepEqual(await f.publish(forged),halted);                                // same range, other rows
+  assert.deepEqual(await f.publish(three),halted);                                 // 5 does not follow "through 2": not guessed
+  assert.equal(f.writes.length,n);assert.equal(f.get(day).toString(),body);
+  f.advance({[checkpoint]:JSON.stringify({schema:1,through:4,sha256:two.sha256,receipts:2})+'\n'});   // repaired
+  assert.equal((await f.publish(three)).state,'published');
+  assert.equal(f.get(day).toString().split('\n').length,7);
+});
+scenario('W1 a new range costs exactly one extra read: the receipt path that must be absent',async f=>{
+  assert.equal((await f.publish(batch())).state,'published');
+  f.seen.length=0;
+  assert.equal((await f.publish(later(3))).state,'published');
+  assert.deepEqual(f.seen.filter(([m,p])=>m==='GET'&&p.includes('/contents/.mcp-receipts/')).map(([,p])=>p.slice(p.indexOf('/contents/')+10)),
+    [checkpoint,shardOf(3,4)]);
 });

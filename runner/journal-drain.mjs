@@ -10,8 +10,9 @@
 // (destination changed) keeps draining there until empty; it is never re-routed.
 // The drain never evicts: prune removes acknowledged batches only, after the journal
 // stored the frontier in the acknowledging transaction.
-// One drainer per journal: an exclusive claim file next to the journal. A second
-// drainer reports drain_locked and does nothing until the first is gone.
+// One drainer per journal: an exclusive claim file next to the journal (same stale rules as
+// the file root claim). A second drainer reports drain_locked and does nothing until the
+// first is gone.
 // Sealing policy: a batch is cut when it is full (row 7 limits), when its oldest
 // record has waited MCP_UPLOAD_BATCH_MIN_AGE_S, or on a clean stop.
 import fs from 'node:fs';
@@ -19,13 +20,13 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {publishBatch as publishGithub} from './journal-github.mjs';
 import {publishBatch as publishFile, bindFileRoot} from './journal-file.mjs';
+import {identity, claimStale, claimLeaseMs} from './journal-claim.mjs';
 import {makeSinkAuth} from './sink-auth.mjs';
 import {openJournalBatch} from './journal-batch.mjs';
 
 const realSleep = ms => new Promise(done => { setTimeout(done, ms); });
 const selector = (sink, env) => String(env[`MCP_${sink === 'audit' ? 'AUDIT' : 'TAIL'}_UPLOAD_AUTH`] || '').trim();
 const iso = ms => new Date(ms).toISOString();
-const born = Math.floor(performance.timeOrigin);
 function minAgeMs(env) {
   const raw = env.MCP_UPLOAD_BATCH_MIN_AGE_S;
   if (raw === undefined) return 30000;
@@ -35,29 +36,51 @@ function minAgeMs(env) {
   return n * 1000;
 }
 
-// Publish a uniquely named claim BEFORE looking for others (the rule of journal-file's root
-// lock): of simultaneous claimants at most one sees no other live claim. A claim is stale when
-// its process is gone, or it is this PID from an earlier process start. An unknown live PID
-// (also a reused one) blocks. Returns the release function, or null when another drainer lives.
-const claims = new Set();
+// One drainer per journal, with the claim rules of journal-file's root lock (journal-claim.mjs):
+// pid + OS start identity, a heartbeat every 30 s, and a 120 s lease when the identity cannot
+// be told (unknown, malformed name). Existing claims are examined first, so a locked-out
+// drainer creates nothing; then the own claim is published BEFORE looking again, so of
+// simultaneous claimants at most one sees no other live claim. A claim whose removal failed
+// is reused. Returns the release function, or null while another drainer lives.
+const prefix = '.drain-claim-', nonce = randomUUID();
+const claims = new Set(), retained = new Map();
+let ownIdentity;
 process.once('exit', () => { for (const release of claims) release(); });
-function claimDrain(dir) {
-  const name = `.drain-claim-${process.pid}-${born}-${randomUUID()}`, file = path.join(dir, name);
+async function claimDrain(dir) {
   const drop = p => { try { fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
-  fs.closeSync(fs.openSync(file, 'wx', 0o600));
-  try {
+  const free = async own => {
     for (const other of fs.readdirSync(dir)) {
-      if (other === name || !other.startsWith('.drain-claim-')) continue;
-      const m = /^\.drain-claim-(\d+)-(\d+)-[a-f0-9-]+$/.exec(other);
-      let live = true;
-      if (m && Number(m[1]) === process.pid) live = Number(m[2]) >= born;
-      else if (m) { try { process.kill(Number(m[1]), 0); } catch (e) { live = e.code !== 'ESRCH'; } }
-      if (live) { drop(file); return null; }
-      drop(path.join(dir, other));
+      if (other === own || !other.startsWith(prefix)) continue;
+      const file = path.join(dir, other);
+      if (!await claimStale(file, other, prefix)) return false;
+      drop(file);
     }
-  } catch (e) { drop(file); throw e; }
-  const release = () => { claims.delete(release); try { fs.unlinkSync(file); } catch { /* already gone */ } };
+    return true;
+  };
+  const key = process.platform === 'win32' ? dir.toLowerCase() : dir, old = retained.get(key);
+  let file, fd;
+  if (old && fs.existsSync(old)) { file = old; fd = fs.openSync(file, 'r+'); } else {
+    if (!await free(null)) return null;
+    const start = await (ownIdentity ??= identity(process.pid));
+    file = path.join(dir, `${prefix}${process.pid}-${start ?? 'unknown'}-${nonce}-${randomUUID()}`);
+    fd = fs.openSync(file, 'wx+', 0o600);
+  }
+  const pulse = () => { const t = new Date(); fs.futimesSync(fd, t, t); };
+  let beat = null;
+  const release = () => {
+    if (!claims.delete(release)) return;
+    clearInterval(beat);
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+    retained.set(key, file);
+    try { drop(file); retained.delete(key); } catch { /* kept for reuse */ }
+  };
   claims.add(release);
+  try {
+    pulse();
+    if (!await free(path.basename(file)) || !fs.existsSync(file)) { release(); return null; }
+  } catch (e) { release(); throw e; }
+  beat = setInterval(() => { try { pulse(); } catch { /* the lease decides */ } }, claimLeaseMs / 4);
+  beat.unref?.();
   return release;
 }
 
@@ -162,15 +185,20 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
     return true;
   }
 
-  function claimed() {
+  async function claimed() {
     if (release || !journal.dir) return true;
-    release = claimDrain(journal.dir);
+    let got = null;
+    try { got = await claimDrain(journal.dir); } catch { /* cannot claim: treated as locked out */ }
+    if (stopped) { got?.(); return false; }
+    release = got;
+    // Said once per episode; status().code carries it for as long as it lasts.
+    if (!release && !lockedOut) log('journal drain: drain_locked (another drainer holds this journal; waiting, data kept)');
     lockedOut = !release;
     return !lockedOut;
   }
   function unclaim() { if (release) { release(); release = null; } }
   async function pass(flush = false) {
-    if (!claimed()) return false;
+    if (!await claimed()) return false;
     let progress = false;
     for (const s of await locked(() => journal.bound())) {
       if (flush ? stopped : stopping) break;

@@ -477,22 +477,72 @@ check('D4 a second drainer on the same journal reports drain_locked, does nothin
   assert.equal(b.status().code,null);assert.deepEqual(r.bodies,[1,2]);assert.equal(claimFiles(f.dir).length,1);
   await b.stop();assert.deepEqual(claimFiles(f.dir),[]);
 });
-check('D4 a claim of a dead process, or of this PID from an earlier start, is stale; an unreadable claim blocks',async t=>{
-  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github);
-  const born=Math.floor(performance.timeOrigin),id='11111111-2222-3333-4444-555555555555';
+// Same stale rules as the file root claim (journal-claim.mjs): pid + OS start identity, else the heartbeat lease.
+const wrongIdentity=process.platform==='win32'?'win1':process.platform==='linux'?'linux0':'ps'+'0'.repeat(64);
+const age=(file,ms)=>{const then=new Date(Date.now()-ms);fs.utimesSync(file,then,then);};
+check('D4 a claim of a dead process, or of a live pid with another OS start identity, is stale and removed',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),id='11111111-2222-3333-4444-555555555555';
   let dead=4194000;for(;;dead--){try{process.kill(dead,0);}catch(e){if(e.code==='ESRCH')break;}}
-  const stale=[`.drain-claim-${dead}-${born}-${id}`,`.drain-claim-${process.pid}-${born-5000}-${id}`];
+  // (this very process under another start identity = a reused pid)
+  const stale=[`.drain-claim-${dead}-unknown-${id}`,`.drain-claim-${dead}-${wrongIdentity}-${id}`,`.drain-claim-${process.pid}-${wrongIdentity}-${id}`];
   for(const n of stale)fs.writeFileSync(path.join(f.dir,n),'');
   j.append(s,'event',1);
   const d=f.drain(j,r);await settle(d);
   assert.deepEqual(r.bodies,[1]);assert.equal(d.status().code,null);
   for(const n of stale)assert.equal(fs.existsSync(path.join(f.dir,n)),false);
-  await d.stop();
-  const odd=path.join(f.dir,'.drain-claim-not-a-claim');fs.writeFileSync(odd,'');
-  const e=f.drain(j,r);j.append(s,'event',2);
-  assert.equal(await e.tick(),false);assert.equal(e.status().code,'drain_locked');assert.equal(fs.existsSync(odd),true);
-  assert.deepEqual(claimFiles(f.dir),['.drain-claim-not-a-claim']);
-  fs.unlinkSync(odd);await settle(e);assert.deepEqual(r.bodies,[1,2]);await e.stop();
+  const [own]=claimFiles(f.dir);assert.equal(claimFiles(f.dir).length,1);
+  assert.match(own,new RegExp(`^\\.drain-claim-${process.pid}-(linux\\d+|win\\d+|ps[a-f0-9]{64}|unknown)-[a-f0-9-]+$`));
+  await d.stop();assert.deepEqual(claimFiles(f.dir),[]);
+});
+for(const label of ['unknown identity','malformed name'])check(`D4 a claim with ${label} blocks while its heartbeat is fresh, then expires`,async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),logs=[];
+  const name=label==='malformed name'?'.drain-claim-not-a-claim':`.drain-claim-${process.pid}-unknown-abc`,odd=path.join(f.dir,name);
+  fs.writeFileSync(odd,'');
+  const d=f.drain(j,r,{log:m=>logs.push(m)});j.append(s,'event',1);
+  assert.equal(await d.tick(),false);assert.equal(d.status().code,'drain_locked');
+  age(odd,100000);                                             // inside the 120 s lease: still blocks
+  assert.equal(await d.tick(),false);assert.equal(d.status().code,'drain_locked');
+  assert.deepEqual(claimFiles(f.dir),[name]);assert.deepEqual(r.calls,[]);
+  assert.deepEqual([one(d).halted,one(d).last_error],[false,null]);
+  age(odd,125000);                                             // no heartbeat for longer than the lease
+  await settle(d);
+  assert.deepEqual(r.bodies,[1]);assert.equal(d.status().code,null);assert.equal(fs.existsSync(odd),false);
+  assert.equal(logs.filter(m=>m.includes('drain_locked')).length,1);
+  await d.stop();assert.deepEqual(claimFiles(f.dir),[]);
+});
+check('D4 the holder refreshes its claim (heartbeat), so a long-running drainer is not taken for dead',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),d=f.drain(j,r);
+  t.mock.timers.enable({apis:['setInterval']});
+  j.append(s,'event',1);await settle(d);
+  const [name]=claimFiles(f.dir),file=path.join(f.dir,name);
+  age(file,500000);const old=fs.statSync(file).mtimeMs;
+  t.mock.timers.tick(29999);assert.equal(fs.statSync(file).mtimeMs,old);
+  t.mock.timers.tick(1);                                       // 30 s: a quarter of the lease
+  assert.ok(Date.now()-fs.statSync(file).mtimeMs<60000);
+  await d.stop();assert.deepEqual(claimFiles(f.dir),[]);
+  t.mock.timers.tick(60000);assert.deepEqual(claimFiles(f.dir),[]);   // no beat after release
+});
+check('W3 a locked-out drainer creates no claim file on any poll and logs drain_locked once per episode',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),logs=[];
+  const a=f.drain(j,r),b=f.drain(j,r,{log:m=>logs.push(m)});
+  j.append(s,'event',1);r.mode=offline;await a.tick();r.mode=null;
+  const held=claimFiles(f.dir);assert.equal(held.length,1);
+  const opened=[],open=fs.openSync;
+  fs.openSync=(file,...rest)=>{if(String(file).includes('.drain-claim-'))opened.push(path.basename(String(file)));return open(file,...rest);};
+  t.after(()=>{fs.openSync=open;});
+  for(let i=0;i<6;i++){assert.equal(await b.tick(),false);assert.deepEqual(claimFiles(f.dir),held);f.clock+=600000;}
+  assert.deepEqual(opened,[]);                                 // nothing created, nothing deleted
+  assert.equal(b.status().code,'drain_locked');
+  assert.deepEqual(logs,['journal drain: drain_locked (another drainer holds this journal; waiting, data kept)']);
+  await a.stop();await settle(b);                              // episode over: b claims (one file) and works
+  assert.equal(opened.length,1);assert.equal(b.status().code,null);assert.deepEqual(r.bodies,[1]);
+  assert.equal(logs.length,1);
+  // b loses its claim to nobody; a new drainer c is locked out and says so once, on its own log
+  const more=[],c=f.drain(j,r,{log:m=>more.push(m)});
+  for(let i=0;i<3;i++)assert.equal(await c.tick(),false);
+  assert.equal(more.filter(m=>m.includes('drain_locked')).length,1);assert.equal(opened.length,1);
+  await b.stop();await c.tick();assert.equal(c.status().code,null);await c.stop();
+  assert.deepEqual(claimFiles(f.dir),[]);
 });
 
 const aged=(extra={})=>{const env={...pinned,...extra};if(!('MCP_UPLOAD_BATCH_MIN_AGE_S' in extra))delete env.MCP_UPLOAD_BATCH_MIN_AGE_S;return env;};

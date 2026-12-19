@@ -107,7 +107,12 @@ export async function publishBatch(gh,batch){
           raw=await fetchFile(marker)??await fetchFile(flat);
           if(!raw || (receipt.last===at.through && at.sha256!==receipt.sha256))return divergent();
           status='present';
-        }else if(receipt.first===at.through+1)status='new';
+        }else if(receipt.first===at.through+1){
+          // A checkpoint that was set back (bad restore, edit) must not append the rows again:
+          // the receipt itself is asked for, by its exact path.
+          raw=await fetchFile(marker);
+          status=raw?'present':'new';
+        }
         else return divergent();
       }else{
         const receipts=await directory(folder);
