@@ -52,7 +52,8 @@ for(const http of [false,true]) {
   });
   test(`rules: ${mode} start, narrow, invalid edit, deletion, widen and next call`,{timeout:50000},async t=>{
     const {file,launch}=fixture(t);fs.writeFileSync(file,config({}));const p=launch(http);
-    await p.until(/rules file: loaded/);assert.ok(JSON.parse(await p.send(msg)).result.content);
+    await p.until(/rules file: loaded/);
+    const first=JSON.parse(await p.send(msg));assert.ok(first.result.content);assert.ok(!first.result.isError,first.result.content[0]?.text);
     const tmp=file+'.tmp';fs.writeFileSync(tmp,config({deny_tools:['server_info']}));fs.renameSync(tmp,file);
     await p.until(/NARROWED=.*deny_tools/);assert.match(await p.send(msg),/PERMISSION_DENIED.*tool_denied/);
     const listed=JSON.parse(await p.send({jsonrpc:'2.0',id:2,method:'tools/list'}));
@@ -62,7 +63,7 @@ for(const http of [false,true]) {
     fs.writeFileSync(file,'{');await p.until(/invalid JSON; keeping last good/);assert.match(await p.send(msg),/tool_denied/);
     fs.unlinkSync(file);await p.until(/file missing; keeping last good/);assert.match(await p.send(msg),/tool_denied/);
     await wait(1100);assert.equal(p.log().match(/keeping last good/g).length,2);
-    fs.writeFileSync(file,config({}));await p.until(/WIDENED=[^\n]*:deny_tools/);
-    const reply=JSON.parse(await p.send(msg));assert.ok(reply.result.content);assert.ok(!reply.result.isError);
+    fs.writeFileSync(file,config({}));await p.until(/WIDENED=[^\s]*:deny_tools NARROWED=none/);
+    const reply=JSON.parse(await p.send(msg));assert.ok(reply.result.content);assert.ok(!reply.result.isError,reply.result.content[0]?.text);
   });
 }
