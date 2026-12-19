@@ -310,8 +310,8 @@ export const EXTRA_TOOLS = [
       "Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or " +
       "only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are " +
       "never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works " +
-      "in batches of max_deletes; when done is false call again with the same arguments (logs_artifacts: also pass " +
-      "below_run_id from the answer). confirm must be exactly \"owner/repo\". The token needs Actions write.",
+      "in batches of max_deletes; when done is false call again with the same arguments and pass " +
+      "below_run_id if returned. confirm must be exactly \"owner/repo\". The token needs Actions write.",
     inputSchema: S({
       owner: OWNER, repo: REPO, confirm: str("Type owner/repo again to confirm"),
       mode: { type: "string", enum: ["runs", "logs_artifacts"], description: "runs (default): delete whole runs; logs_artifacts: keep the run records" },
@@ -321,7 +321,7 @@ export const EXTRA_TOOLS = [
       archive_logs: bool("Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy"),
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
-      below_run_id: num("logs_artifacts: continue with runs whose id is below this (from the previous answer)"),
+      below_run_id: num("Continue below this run ID when returned in logs_artifacts or in runs mode with archiving"),
       time_budget_ms: num("Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false"),
     }, ["owner", "repo", "confirm"]),
   },
@@ -604,17 +604,24 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
       const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
       const sink = await archiveTarget(gh, a);
+      // Allow verified runs to drain, but reserve at least 10s of the Worker window for the reply.
+      const bounded = sink && mode === 'logs_artifacts';
+      const drainUntil = !sink ? deadline : bounded ? Math.min(deadline + 10000, started + 100000) : Infinity;
+      const timeUp = () => Date.now() >= drainUntil;
+      const drainOpts = () => bounded ? { signal: AbortSignal.timeout(Math.max(1, drainUntil - Date.now())) } : {};
       if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0, logs_missing: [] });
       let exhausted = false;
       const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
       const del = async (url) => {
-        if (used > 0) await sleep(GAP_MS);
-        if ((!sink && Date.now() >= deadline) || used >= budget) { exhausted = true; return false; }
+        if (used > 0 && !timeUp()) await sleep(GAP_MS);
+        if (timeUp() || used >= budget) { exhausted = true; return false; }
         used++;
         try {
-          const r = await gh("DELETE", url, undefined, { allow: [404, 410] });
+          const r = await gh("DELETE", url, undefined, { allow: [404, 410], ...drainOpts() });
           return r.status < 400;
         } catch (e) {
+          if (e.status === 404) return false; // already gone; advance without counting a new deletion
+          if (bounded && timeUp() && !e.status) { exhausted = true; return false; }
           if (e.status === 403 && !/rate limit|secondary/i.test(e.message)) throw new Error(`${e.message} (the token needs Actions: write on ${full}); stopped`);
           if (e.status === 403 || e.status === 429) { stopped = `GitHub rate limit: ${e.message}`; return false; }
           out.errors.push(`${url.split("/actions/")[1]}: ${e.message}`.slice(0, 200));
@@ -622,16 +629,18 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
         }
       };
       // The archive generator controls admission by time. Drain an already verified group even after deadline.
-      while (!stopped && !exhausted && used < budget && (sink || Date.now() < deadline)) {
+      while (!stopped && !exhausted && used < budget && !timeUp()) {
         const item = await queue.next();
-        if (item.done || (!sink && Date.now() >= deadline)) break;
+        if (item.done || timeUp()) break;
         const { run, skip } = item.value;
         if (skip) { last = run.id; continue; }
         if (sink) {
           try {
-            const current = (await gh('GET', `${base}/runs/${run.id}`)).data;
+            const current = (await gh('GET', `${base}/runs/${run.id}`, undefined, drainOpts())).data;
             if (current.status !== 'completed' || current.run_attempt !== run.run_attempt) throw new Error('Run changed');
           } catch (e) {
+            if (e.status === 404) { last = run.id; continue; }
+            if (bounded && timeUp() && !e.status) break;
             if (rateLimited(e)) { stopped = 'Run rate limit'; break; }
             out.errors.push(`Run ${run.id}: cannot confirm unchanged attempt`);
             last = run.id; continue;
@@ -641,14 +650,23 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
           if (used >= budget) break;
           if (await del(`${base}/runs/${run.id}`)) out.deleted_runs++;
         } else {
-          const arts = (await gh("GET", `${base}/runs/${run.id}/artifacts?per_page=100`)).data;
+          if (timeUp()) break;
+          let arts;
+          try {
+            arts = (await gh('GET', `${base}/runs/${run.id}/artifacts?per_page=100`, undefined, drainOpts())).data;
+          } catch (e) {
+            if (e.status === 404) { last = run.id; continue; }
+            if (bounded && timeUp() && !e.status) break;
+            if (rateLimited(e)) { stopped = 'Artifact rate limit'; break; }
+            throw e;
+          }
           const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
           if (used + ids.length + 1 > budget && used > 0) break;
           for (const id of ids) {
-            if (stopped || exhausted || used >= budget || (!sink && Date.now() >= deadline)) break;
+            if (stopped || exhausted || used >= budget || timeUp()) break;
             if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
           }
-          if (exhausted || used >= budget || (!sink && Date.now() >= deadline)) break;
+          if (exhausted || used >= budget || timeUp()) break;
           if (stopped) break;
           if (await del(`${base}/runs/${run.id}/logs`)) out.deleted_logs++;
         }
