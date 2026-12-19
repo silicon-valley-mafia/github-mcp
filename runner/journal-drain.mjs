@@ -121,7 +121,7 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
   async function publish(s, batch) {
     const kind = batch.destination?.kind;
     if (!['audit', 'tail'].includes(s.sink)) return {state: 'halted', code: 'unsupported_sink'};
-    if (kind === 'file') return (publishers.file ?? publishFile)(batch,{env,log});
+    if (kind === 'file') return publishers.file ? publishers.file(batch) : publishFile(batch,{env,log});
     if (kind !== 'github') return {state: 'halted', code: 'dest_mismatch'};
     // Without a selector makeSinkAuth hands back the ordinary tool-pool client (row 8 R3).
     if (!selector(s.sink, env)) return {state: 'halted', code: 'unpinned_client'};
