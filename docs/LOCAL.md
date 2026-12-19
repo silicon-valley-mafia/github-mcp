@@ -175,13 +175,22 @@ or hand work to GitHub Actions. With `MCP_PC_CONNECT` unset or `0`, ordinary std
 3. Supply `MCP_PC_TOKEN` through your secret manager. Use a dedicated random bearer secret shared with the
    Worker (32–512 printable ASCII characters without spaces), **not** a GitHub token. Do not put it in a URL.
 4. Set `MCP_PC_CONNECT=1` and run `node runner/local.mjs` in the foreground from the repository root.
-   This replaces stdio with outbound HTTPS POSTs to `/pc/connect`. Plain HTTP is only accepted on the literal
-   loopback addresses `127.0.0.1` and `[::1]` for local tests. Redirects are not followed.
+   This replaces stdio with outbound connections to `/pc/connect`. Keep `MCP_PC_URL` as an HTTPS origin even
+   for WebSocket. Redirects are not followed. Plain HTTP is only for loopback tests on `127.0.0.1` or `[::1]`.
 
-The connector registers a new boot ID, sends heartbeats every 15 seconds and holds one poll for up to 20 seconds.
-Each JSON message is limited to 8 MiB. The Worker must expire a registration after 60 seconds without renewal.
-After a network failure the connector waits 1, 2, 4, 8, 16 then 30 seconds (capped) and increments its generation.
-A successful heartbeat resets the delay. Calls stay with their original registration; the connector never replays them.
+On WebSocket, a wrong token, connection ID or a Worker without the opt-in shows as repeated `PC_OFFLINE` (the refusal happens before the upgrade and is invisible to the client). Run once with `MCP_PC_TRANSPORT=http` to see `PC_AUTH` / `PC_PROTOCOL`.
+
+| `MCP_PC_TRANSPORT` | Behavior |
+|---|---|
+| `auto` (default) | Use the built-in WebSocket client for HTTPS when available, otherwise HTTP long polling (including standard Node 20). Plain HTTP loopback fixtures use HTTP by default. |
+| `ws` | Require a built-in WebSocket client with upgrade header support. Use one socket for pushed calls. This also selects WebSocket for loopback tests. |
+| `http` | Force HTTP long polling, for example when a proxy blocks upgrades. |
+
+WebSocket sends an application ping every 30 seconds. After 90 seconds without a pong the connector
+re-registers. A newer owner fences out the old socket. HTTP uses 15-second heartbeats and a poll of up to
+20 seconds. Both transports limit JSON messages to 8 MiB. A network failure starts reconnect delays of
+1, 2, 4, 8, 16 and then 30 seconds (capped). A pong or successful HTTP heartbeat resets the delay.
+Calls stay with their original registration; the connector never replays them. See [PC v1](PC-PROTOCOL.md#websocket-transport).
 
 Use Ctrl+C or SIGTERM to stop accepting work, finish admitted calls and unregister. A stuck call can delay exit.
 After a hard stop, wait for the lease to expire. Optional `MCP_AUDIT_DURABLE=1` and `MCP_TAIL_DURABLE=1` use
