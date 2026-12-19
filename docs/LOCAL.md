@@ -84,8 +84,10 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `UPLOAD_DIR` | `<scratch>/custom-mcp-uploads` | Where `upload_chunk` pieces wait. |
 | `MCP_DATA_DIR` | `%LOCALAPPDATA%\github-mcp` (Windows), `~/Library/Application Support/github-mcp` (macOS), `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` (Linux) | Files that should survive a restart (the file audit log). |
 | `LOCAL_LOG_TAIL` | off | `on` (with `LOG_KEEP_REPO`) = keep a short diagnostic tail of this server (fixed records, no console text) in your private log repository; see "Console tail" below. |
+| `MCP_TAIL_DURABLE` | off | `1` = [durable console tail (preview)](JOURNAL.md#console-tail-preview). Requires Node 22.13+ on the 22 line or 23.4+, `LOCAL_LOG_TAIL=on`, private `LOG_KEEP_REPO` and `MCP_TAIL_UPLOAD_AUTH` (`token`, `main` or `app`). Independent of durable audit. |
+| `LIVE_LOG_MAX_KB` | 256 | Size limit in KiB for the durable `tail.txt` view. The oldest complete lines leave the view first; the history stays intact. |
 | `MCP_AUDIT_DURABLE` | off | `1` = durable audit journal (preview, Node 22.13+): see "Durable journal" below and [JOURNAL.md](JOURNAL.md). Needs `AUDIT_SINK=file`, or `AUDIT_SINK=repo` with `MCP_AUDIT_UPLOAD_AUTH`. |
-| `MCP_JOURNAL_DIR` | `<MCP_DATA_DIR>/journal` | Folder of the journal files (only used with `MCP_AUDIT_DURABLE=1`). |
+| `MCP_JOURNAL_DIR` | `<MCP_DATA_DIR>/journal` | Durable audit uses this folder. Durable console tail uses its own `tail/` subfolder. |
 | `MCP_JOURNAL_GROUP_MS`, `MCP_JOURNAL_MAX_MIB`, `MCP_JOURNAL_RESERVE_MIB`, `MCP_JOURNAL_MIN_FREE_MIB`, `MCP_JOURNAL_CLAIM_MODE`, `MCP_UPLOAD_BATCH_MIN_AGE_S`, `MCP_UPLOAD_BATCH_EVENTS`, `MCP_UPLOAD_BATCH_KIB` | see [JOURNAL.md](JOURNAL.md) | Tuning of the durable journal; no effect while it is off. |
 | `QUEUE`, `BRANCH_LOCK`, `OUTPUT_MAX_CHARS`, ... | as on the runner | The runner's other settings work the same ([OWNER-SETUP.md](OWNER-SETUP.md)). |
 
