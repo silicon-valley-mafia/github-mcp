@@ -54,6 +54,11 @@ test('4.4 held Book cannot block a save or retain the state lock',{timeout:5000}
   f.stub.observe=()=>{f.events.push('rpc');started();return barrier;};
   f.env.AUTH_GUARD={idFromName:x=>x,get:()=>({fetch:async(url,init)=>{
     const req=new Request(url,init);const b=await req.json();
+    // The widening import also queues an admin event. Acknowledge it so
+    // settling waitUntil measures the Book barrier, not outbox retries.
+    if (b.op==='ev' && b.args.op==='add') {
+      return Response.json({ok:true,known:b.args.events.map(e=>e.id),added:b.args.events.length});
+    }
     if(b.op==='lock'||b.op==='unlock')f.events.push(b.op);
     return Response.json({token:'fixture',has:false,ok:true});
   }})};
