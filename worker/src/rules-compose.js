@@ -43,7 +43,7 @@ export function compose(sources,id,{stopped=false,grant=null,follow=DEFAULT_FOLL
   if(stopped||!sources.length||sources.some(s=>!s.doc))return {blocked:true,rows:[],source:sources.find(s=>!s.doc)?.name??'controls'};
   const conflict=conflictFor(sources,id);
   // 'both' is the temporary hold while a wider choice awaits approval.
-  const include=s=>!conflict || follow==='both' || s.held || s.machine || !s.doc.connections[id] ||
+  const include=s=>!conflict || follow==='both' || s.held || (s.machine??(s.name==='file')) || !s.doc.connections[id] ||
     (follow==='file'?s.name!=='admin':s.name==='admin');
   const active=sources.filter(include);
   const tier=lowest(active.map(s=>s.doc.default_tier));
