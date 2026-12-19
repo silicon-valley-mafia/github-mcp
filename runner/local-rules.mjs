@@ -6,6 +6,8 @@ import {checkCall,filterTools,rateOk,normalizeProfile,codeGuardOf,parseCodeGuard
   tokenAccessHeader,extraTokensHeader,tokenPinHeader,denyPathsHeader,copyGuardHeader} from '../worker/src/profiles.js';
 
 const digest=b=>createHash('sha256').update(b).digest('hex');
+export {read as readRulesBytes};
+import {localDecision} from '../worker/src/rules-compose.js';
 function read(file) {
   const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);
   try {
@@ -36,6 +38,7 @@ function initial(file,seed) {
 // permission headers out of the client's params or HTTP headers.
 export function decide(doc,conn,msg,env={},now=Date.now()) {
   const id=conn.startsWith('http:')?conn.slice(5):conn;
+  if(doc.all)return localDecision([{name:'file',doc}],id,msg,env,now,rateOk);
   const p=doc.connections[id]??normalizeProfile({},doc.default_tier);
   if(msg.method==='tools/list')return {filter:tools=>filterTools(p,tools,now).filter(t=>t.name!=='full_app')};
   if(msg.method!=='tools/call')return {};
@@ -103,6 +106,6 @@ export function loadLocalRules(env,log=console.error) {
     poll=setInterval(reload,1000);poll.unref();
     reload();
   }
-  return {start,decide:(conn,msg)=>decide(doc,conn,msg,env),record,
+  return {start,snapshot:()=>doc,digest:()=>hash,decide:(conn,msg)=>decide(doc,conn,msg,env),record,
     close(){closed=true;clearTimeout(debounce);clearInterval(poll);watcher?.close();}};
 }
