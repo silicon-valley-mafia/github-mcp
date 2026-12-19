@@ -101,6 +101,70 @@ function realStorage() {
     _raw: () => new Map([...TABLES, "releases"].flatMap((t) => db.prepare(`SELECT * FROM ${t}`).all().map((r) => [t + "/" + r.id, JSON.stringify({ ...r })]))),
   };
 }
+
+// PolicyBook uses the same real SQLite transaction harness, with the DO
+// ArrayBuffer binding converted to node:sqlite's binary parameter type.
+import { PolicyBookCore, PART_BYTES } from '../src/policy-book.js';
+import { createHash as bookHash } from 'node:crypto';
+function bookTest(name, run) {
+  test('4.2 SQLite: ' + name, {skip: !DatabaseSync && 'requires node:sqlite'}, async t => {
+    const storage = realStorage();
+    t.after(() => storage.db.close());
+    const exec = storage.sql.exec;
+    storage.sql.exec = (q,...args) => exec(q,...args.map(x => x instanceof ArrayBuffer ? new Uint8Array(x) : x));
+    const reopen = () => new PolicyBookCore({storage});
+    await run(reopen(), reopen, storage.db);
+  });
+}
+bookTest('unseeded version 0, verbatim document, stale refusal and monotone version', async (book,reopen) => {
+  assert.deepEqual(await book.read(), {text:null,digest:null,version:0});
+  const text = '\ufeff { "connections": { "abcdef0123456789": {"z":1.0, "old":"\\u0041"} } }\r\n';
+  const digest = bookHash('sha256').update(text).digest('hex');
+  assert.deepEqual(await book.commit(null,text), {committed:true,digest,version:1});
+  assert.deepEqual(await reopen().read(), {text,digest,version:1});
+  assert.deepEqual(await book.commit(null,'{}'), {committed:false,digest,version:1});
+  assert.deepEqual(await book.read(), {text,digest,version:1});
+  const next = await book.commit(digest,'{}');
+  assert.equal(next.version,2); assert.equal(next.committed,true);
+  assert.equal((await reopen().commit(next.digest,'{}')).version,3);
+  assert.equal((await book.read()).version,3);
+});
+bookTest('two competing commits on one base have exactly one winner', async (book,reopen) => {
+  const base = await book.commit(null,'{}');
+  const texts = ['{"a":1}','{"a":2}'];
+  const results = await Promise.all(texts.map(s => book.commit(base.digest,s)));
+  assert.equal(results.filter(r => r.committed).length,1);
+  const winner = results.findIndex(r => r.committed);
+  assert.deepEqual(results[1-winner], {...results[winner], committed:false});
+  assert.deepEqual(await reopen().read(), {text:texts[winner],version:2,digest:results[winner].digest});
+});
+bookTest('2 MiB split UTF-8 scalar, restart, smaller replacement removes trailing chunks', async (book,reopen,db) => {
+  const text = '"' + 'x'.repeat(PART_BYTES-2) + '🌍' + 'y'.repeat(2*1024*1024-PART_BYTES-4) + '"';
+  assert.equal(Buffer.byteLength(text),2097152);
+  const {digest} = await book.commit(null,text);
+  assert.equal(db.prepare('SELECT count(*) n FROM book_parts').get().n,8);
+  assert.equal((await reopen().read()).text,text);
+  await book.commit(digest,'{}');
+  assert.equal(db.prepare('SELECT count(*) n FROM book_parts').get().n,1);
+  assert.equal((await reopen().read()).text,'{}');
+});
+bookTest('failed chunk insert rolls back bytes and version; retry succeeds', async (book,reopen,db) => {
+  const base = await book.commit(null,'{}');
+  db.exec("CREATE TRIGGER fail_part BEFORE INSERT ON book_parts WHEN NEW.seq=1 BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
+  const text = 'x'.repeat(PART_BYTES+1);
+  await assert.rejects(book.commit(base.digest,text), /fixture failure/);
+  assert.deepEqual(await reopen().read(), {text:'{}',version:1,digest:base.digest});
+  db.exec('DROP TRIGGER fail_part');
+  assert.equal((await book.commit(base.digest,text)).version,2);
+  assert.equal((await reopen().read()).text,text);
+});
+bookTest('invalid scalar rejected before write and corrupt stored bytes never returned', async (book,reopen,db) => {
+  await assert.rejects(book.commit(null,'\ud800'),TypeError);
+  assert.equal((await book.read()).version,0);
+  await book.commit(null,'{}');
+  db.exec("UPDATE book_parts SET body=x'5b5d'");
+  await assert.rejects(reopen().read(), /Invalid policy snapshot/);
+});
 const BACKENDS = [["shim", shimStorage], ...(DatabaseSync ? [["node:sqlite", realStorage]] : [])];
 // 3e-3 guard: in CI the node:sqlite backend MUST run (every "[node:sqlite]" test of this file); a run without it fails
 // 3e-5: where node:sqlite is expected. Node 20 has no node:sqlite (its CI rows run the shim tests only), so the guard
@@ -777,8 +841,10 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
     ["v1", 'new_sqlite_classes = ["WakeLock"]'], ["v2", 'new_sqlite_classes = ["BranchLock"]'], ["v3", 'new_sqlite_classes = ["TaskStore"]'],
     ["v4", 'new_sqlite_classes = ["AuthGuard"]'], ["v5", 'new_sqlite_classes = ["TimedShadow"]'],
     ["v6", 'new_sqlite_classes = ["PcHub"]'],
+    ["v7", 'new_sqlite_classes = ["PolicyBook"]'],
   ]);
-  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 6);
+  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 7);
+  assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "POLICY_BOOK"\nclass_name = "PolicyBook"\n/);
   assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "TIMED_SHADOW"\nclass_name = "TimedShadow"\n/);
   assert.equal((code(toml.replace(/^#.*$/gm, "")).join("\n").match(/TimedShadow/g) || []).length, 2, "binding + migration only");
   assert.match(toml, /^main = "src\/worker-entry\.js"$/m);
@@ -786,10 +852,13 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
   // the wrangler entry: exactly index.js (all of it, default included) + the bound class
   assert.deepEqual(code(srcOf("worker-entry.js")), [
     'export * from "./index.js";', 'export { default } from "./index.js";', 'export { TimedShadow } from "./timed-shadow-entry.js";',
+    'export { PolicyBook } from "./policy-book-entry.js";',
   ]);
-  // every bound class is exported by the entry: TimedShadow by worker-entry.js, the others by index.js
+  // every bound class is exported by the entry: TimedShadow and PolicyBook by worker-entry.js, the others by index.js
   const index = await import("../src/index.js");
-  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) if (cls !== "TimedShadow") assert.equal(typeof index[cls], "function", cls);
+  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) if (!['TimedShadow','PolicyBook'].includes(cls)) assert.equal(typeof index[cls], "function", cls);
+  assert.equal(index.PolicyBook, undefined);
+  assert.match(srcOf('policy-book-entry.js'), /export class PolicyBook extends DurableObject/);
   assert.equal(index.TimedShadow, undefined, "index.js (Node-importable) does not carry the cloudflare:* class");
   // index.js names no timed module at all; only worker-entry / timed-shadow-entry / timed-shadow-do do
   for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) {

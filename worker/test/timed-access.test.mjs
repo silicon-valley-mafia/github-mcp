@@ -2124,6 +2124,10 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   assert.deepEqual(wiringProblems(inputs), []);
   // the Worker module itself (what the Node tests and admin-browser bundle) contains no timed module at all
   const idxNames = Object.keys(await bundleInputs("src/index.js")).map(base);
+  for (const file of ['policy-book-entry.js', 'policy-book.js']) {
+    assert.ok(names.includes(file), `missing deployment module: ${file}`);
+    assert.ok(!idxNames.includes(file), `unexpected classic dependency: ${file}`);
+  }
   // (3d: except timed-mirror.js, the sanctioned post-commit mirror that imports nothing)
   // (3e: and timed-admin.js, the shadow-only admin diagnostics: it imports no model / translation / object module -
   //  asserted on its source below - and reaches the object only through timed-mirror.js)
@@ -2138,6 +2142,7 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   const codeOnly = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).join("\n");
   for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
     const t = codeOnly(fs.readFileSync(nodePath.join(srcDir, f), "utf8"));
+    assert.doesNotMatch(t, /\bPOLICY_BOOK\b/, f + ': no Book binding lookup in this slice');
     // 3d: the binding is named only by timed-mirror.js (the one call site); settings TIMED_SHADOW_* are not the binding
     if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);

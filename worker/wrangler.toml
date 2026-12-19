@@ -4,7 +4,7 @@
 # MCP_GH_PAT) are uploaded by the same job, never committed. GH_REPO (owner/repo) is passed at deploy time from the
 # repository the workflow runs in, so a copy of this repo works unchanged.
 name = "github-mcp"
-# Entry = index.js (the Worker) + the TimedShadow Durable Object class (needs cloudflare:workers; see worker-entry.js).
+# Entry = index.js (the Worker) + the TimedShadow and PolicyBook classes (need cloudflare:workers; see worker-entry.js).
 main = "src/worker-entry.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
@@ -75,6 +75,15 @@ class_name = "PcHub"
 [[migrations]]
 tag = "v6"
 new_sqlite_classes = ["PcHub"]
+
+# Bound but unused. Once deployed, retain the v7 migration, export and binding.
+[[durable_objects.bindings]]
+name = "POLICY_BOOK"
+class_name = "PolicyBook"
+
+[[migrations]]
+tag = "v7"
+new_sqlite_classes = ["PolicyBook"]
 
 # Every 5 minutes: if the admin page's auto-off timer ran out, turn the page off and start "admin page - DISABLE"
 # (deletes the passcode file). Does nothing (no GitHub call) otherwise. Cron triggers are on the Workers free plan.

@@ -91,6 +91,8 @@ PC calls still pass server checks first. PC protocol v1 supplies no client key I
 
 ## How hosted profile changes are saved
 
-The Worker still reads and writes the same `profiles` KV document. One internal function (`policyTxn`) commits changes from initial key seeding, config import, reconnect offers, connection saves/resets/history loads, App commands, presets, code guard, Emergency stop, Resume, backup restore, OAuth sign-in, and OAuth cleanup (revoke or sweep). This does not add a lock, retry, storage service or migration. No setup or change to existing connections is required.
+The Worker still reads and writes the same `profiles` KV document. One internal function (`policyTxn`) commits changes from initial key seeding, config import, reconnect offers, connection saves/resets/history loads, App commands, presets, code guard, Emergency stop, Resume, backup restore, OAuth sign-in, and OAuth cleanup (revoke or sweep). The save path adds no lock or retry. No setup or change to existing connections is required.
+
+`PolicyBook` exists as a private SQLite Durable Object but is **unused**. Its binding does not copy, read or publish permissions. KV remains authoritative for all reads and saves, including Emergency stop. There is no switch to turn on or profile migration to run.
 
 The Worker tests compare the serialized write and SHA-256 digests of untouched rows, including older formats and unknown fields. A connection inheriting defaults has no stored row. These checks use fixtures, not live permissions. As before, saving a connection replaces that row; Stop targets enabled connections and Resume targets those recorded by Stop. The checks do not run on MCP calls.
