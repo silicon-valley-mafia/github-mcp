@@ -22,7 +22,7 @@ async function readJson(response) {
   catch {throw refusal('PC_PROTOCOL');}
 }
 
-export function pcTransport(env,fetchImpl=globalThis.fetch) {
+export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
   const connection_id=env.MCP_PC_CONNECTION_ID,token=env.MCP_PC_TOKEN;
   let origin;
   try {origin=new URL(env.MCP_PC_URL);} catch {throw refusal('PC_CONFIG');}
@@ -30,6 +30,18 @@ export function pcTransport(env,fetchImpl=globalThis.fetch) {
   if((origin.protocol!=='https:' && !(loopback && origin.protocol==='http:')) || origin.username || origin.password ||
     origin.href!==origin.origin+'/' || !connection_id || !PC.connection.test(connection_id) ||
     !/^[\x21-\x7e]{32,512}$/.test(token??'') || env.MCP_HTTP_PORT?.trim())throw refusal('PC_CONFIG');
+  const mode=env.MCP_PC_TRANSPORT?.trim()||'auto';
+  if(!['auto','http','ws'].includes(mode))throw refusal('PC_CONFIG');
+  // An explicitly injected HTTP adapter and plain HTTP test origins keep
+  // the existing fixture transport. Explicit ws also supports loopback.
+  const useSocket=mode==='ws'||(mode==='auto' && !fetchImpl && origin.protocol==='https:' && typeof Socket==='function');
+  if(useSocket) {
+    if(typeof Socket!=='function')throw refusal('PC_CONFIG');
+    const url=origin.origin.replace(/^http/,'ws')+PC.path;
+    return {connection_id,mode:'ws',open:(identity,callbacks)=>socketSession(
+      new Socket(url,{headers:{Authorization:`Bearer ${token}`,'X-PC-Connection-ID':connection_id}}),identity,callbacks)};
+  }
+  fetchImpl??=globalThis.fetch;
   async function send(identity,type,data={},signal) {
     const body=JSON.stringify({...data,...identity,type});
     if(Buffer.byteLength(body)>PC.maxBytes) {
@@ -66,5 +78,5 @@ export function pcTransport(env,fetchImpl=globalThis.fetch) {
       (typeof msg.call_id!=='string'||!PC.call.test(msg.call_id))))throw refusal('PC_PROTOCOL');
     return msg;
   }
-  return {connection_id,send};
+  return {connection_id,mode:'http',send};
 }
