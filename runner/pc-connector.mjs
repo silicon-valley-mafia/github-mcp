@@ -1,0 +1,106 @@
+import {randomUUID} from 'node:crypto';
+import {setTimeout as wait} from 'node:timers/promises';
+import {PC,refusal,validRequest} from './pc-transport.mjs';
+import {makeLineHandler} from './local-core.mjs';
+
+// One local exchange per call; never forward transport headers to the runner.
+export function localCalls({serve,runnerKey,audit,connection_id,diag,tailLine}) {
+  const handle=write=>makeLineHandler({serve,runnerKey,audit,conn:'pc:'+connection_id,write});
+  return async request=>{
+    const t0=Date.now(),line=JSON.stringify(request),method=request.method;
+    let out;
+    const write=value=>{out=value;};
+    if(tailLine)await tailLine({handle,line,write,diag,method,t0});
+    else {
+      await handle(write)(line);
+      diag('message',{method,outcome:out?.error?'error':'ok',ms:Date.now()-t0});
+    }
+    return out;
+  };
+}
+
+export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeatMs,baseMs=1000,now=()=>performance.now()}) {
+  const {connection_id,send}=transport,boot_id=randomUUID();
+  const shutdown=new AbortController(),active=new Set(),recent=new Set();
+  let generation=0,failures=0,current;
+  const stopping=()=>shutdown.signal.aborted;
+  const settle=async()=>{while(active.size)await Promise.allSettled([...active]);};
+  async function session() {
+    const identity=Object.freeze({v:PC.version,connection_id,boot_id,generation:++generation});
+    const controller=new AbortController(),{signal}=controller;
+    const post=(type,data)=>send(identity,type,data,signal);
+    let live=false,timer,reason,beating=false,deadline=now()+PC.leaseMs;
+    function drop(error) {
+      if(signal.aborted)return;
+      reason=error;controller.abort();clearInterval(timer);
+    }
+    async function beat() {
+      if(beating||signal.aborted)return;
+      beating=true;
+      try {
+        const start=now();
+        if(start>=deadline)throw refusal('PC_OFFLINE');
+        await post('heartbeat',{draining:stopping()});
+        deadline=start+PC.leaseMs;failures=0;
+      } catch(e) {drop(e);} finally {beating=false;}
+    }
+    async function answer({call_id,request}) {
+      let code,response;
+      if(stopping())code='PC_DRAINING';
+      else if(!validRequest(request))code='PC_BAD_REQUEST';
+      else if(active.size>=16)code='PC_BUSY';
+      else {
+        try {response=await execute(request);} catch { /* never expose the local exception */ }
+        if(!response || response.id!==request.id)code='OUTCOME_UNKNOWN';
+      }
+      if(signal.aborted || now()>=deadline) {log('OUTCOME_UNKNOWN');drop(refusal('PC_OFFLINE'));return;}
+      try {await post('reply',code?{call_id,code}:{call_id,response});}
+      catch(e) {log('OUTCOME_UNKNOWN');drop(e);}
+    }
+    async function drain() {
+      if(!live)return;
+      await beat();
+      await settle();
+      if(!signal.aborted)controller.abort(); // release any held poll
+    }
+    current=drain;
+    try {
+      await post('register');live=true;
+      timer=setInterval(beat,heartbeatMs);
+      if(stopping())await drain();
+      while(!signal.aborted && !stopping()) {
+        const msg=await post('poll');
+        if(signal.aborted)break;
+        if(now()>=deadline)throw refusal('PC_OFFLINE');
+        if(msg.type==='idle')continue;
+        if(recent.has(msg.call_id))throw refusal('PC_PROTOCOL');
+        recent.add(msg.call_id);
+        if(recent.size>4096)recent.delete(recent.values().next().value);
+        const task=answer(msg).catch(drop);
+        active.add(task);task.then(()=>active.delete(task));
+      }
+    } catch(e) {if(!signal.aborted)drop(e);}
+    finally {
+      current=null;
+      if(!stopping())controller.abort();
+      await settle();clearInterval(timer);controller.abort();
+      if(stopping() && live && !reason) {
+        try {await send(identity,'unregister');} catch {log('PC_OFFLINE');}
+      }
+    }
+    if(reason)throw reason;
+  }
+  const done=(async()=>{
+    while(!stopping()) {
+      try {await session();}
+      catch(e) {
+        if(stopping())return;
+        if(['PC_AUTH','PC_STALE','PC_PROTOCOL'].includes(e?.code))throw refusal(e.code);
+        log('PC_OFFLINE');
+        const ms=Math.min(30000,baseMs*2**Math.min(failures++,10));
+        await wait(ms,undefined,{signal:shutdown.signal}).catch(()=>{});
+      }
+    }
+  })();
+  return {done,stop(){if(!stopping()){shutdown.abort();void current?.();}return done;}};
+}
