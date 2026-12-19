@@ -58,6 +58,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
 }
 
 export function loadLocalRules(env,log=console.error) {
+  if(!env.MCP_RULES_FILE?.trim())throw new RulesError('rules file: expected a path; refusing to start');
   const file=path.resolve(env.MCP_RULES_FILE);
   let doc,hash,last,watcher,poll,debounce,audit,closed=false;
   try {
@@ -65,7 +66,7 @@ export function loadLocalRules(env,log=console.error) {
   } catch(e) {throw new RulesError('rules file: '+explain(e)+'; refusing to start');}
   async function record(event) {
     if(!audit?.enabled)return;
-    if(audit.run)await audit.run({params:{name:'server_info',arguments:{}}},event,add=>add({outcome:event.outcome}));
+    if(audit.run)await audit.run({params:{name:event.tool,arguments:{}}},event,add=>add({outcome:event.outcome}));
     else await audit.add([event]);
   }
   function reload() {
