@@ -1,8 +1,11 @@
 // No policy writer here. Only read the literal KV text; never seed client keys.
+import { followScope } from './policy-follow.js';
 import { keyId } from './profiles.js';
 import { policyDigests } from './policy-digest.js';
 
 export const policyOn = env => env.POLICY_COPY === 'on' && !!env.POLICY_BOOK && !!env.STATE;
+export const followOn = env => env.POLICY_FOLLOW === 'on' && policyOn(env);
+export const policyScope = env => followScope(env, followOn(env), book);
 export const policyPath = '/admin/api/policy/';
 function book(env) {
   const namespace = env.POLICY_BOOK;
@@ -13,10 +16,10 @@ async function snapshot(env) {
   if (typeof text !== 'string') throw new Error('No profiles snapshot');
   return text;
 }
-export async function seedPolicy(env) {
+export async function seedPolicy(env, cron = false) {
   if (!policyOn(env)) return;
   const text = await snapshot(env);
-  return book(env).seed(text);
+  return cron && followOn(env) ? book(env).seed(text, true) : book(env).seed(text);
 }
 
 // Neither an exception nor a raw RPC result is an admin response.
@@ -37,6 +40,26 @@ function rows(map,ids) {
     return [id,{stored:true,sha256:row.sha256}];
   }));
 }
+// Repeat-until-stable rather than holding the state lease over an RPC.
+// This is a point-in-time comparison, not a future flip authorization.
+export async function compareUnderLock(env, known, detail = true) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await snapshot(env);
+    const copy = detail ? await book(env).digests(known) : await book(env).status();
+    if (before === await snapshot(env)) return {kv:await policyDigests(before,known),copy};
+  }
+  throw new Error('Unstable profiles snapshot');
+}
+function counters(value) {
+  const out = {};
+  for (const k of ['followed','gap','would_conflict']) {
+    const n = value?.[k] ?? 0;
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error();
+    out[k] = n;
+  }
+  out.seed_equal = typeof value?.seed_equal === 'boolean' ? value.seed_equal : null;
+  return out;
+}
 export async function policyResponse(env, action, clientKeys) {
   if (!policyOn(env)) throw new Error();
   if (action === 'seed') {
@@ -44,12 +67,13 @@ export async function policyResponse(env, action, clientKeys) {
     return {...metadata(result),changed:result.changed === true};
   }
   const known = await Promise.all(clientKeys(env).map(key => keyId(key)));
-  const kv = await policyDigests(await snapshot(env),known);
   const detail = action === 'digests';
-  const copy = detail ? await book(env).digests(known) : await book(env).status();
+  const {kv,copy} = await compareUnderLock(env,known,detail);
   const result = {...metadata(copy), kv_digest:kv.sha256, identical:kv.sha256 === copy.digest};
   const ids = [...new Set([...Object.keys(kv.connections),...(detail ? Object.keys(copy.connections) : [])])].sort();
   result.count = ids.length;
+  result.follow = followOn(env);
+  result.counters = counters(copy.counters);
   if (detail) {
     result.kv = rows(kv.connections,ids);
     result.book = rows(copy.connections,ids);
@@ -83,6 +107,10 @@ if ($('policyCheck')) {
       out.textContent = prefix + 'All connections identical: ' + (d.identical ? 'yes' : 'no') +
         ' (' + d.count + '). Mode: ' + d.mode + '. Revision: ' + d.revision + '. Last seed: ' +
         (d.last_seed_at || 'not seeded') + '.' + (d.different.length ? ' Different IDs: ' + d.different.join(', ') : '');
+      const c = d.counters;
+      out.textContent += ' Follow: ' + (d.follow ? 'on' : 'off') + '. followed: ' + c.followed +
+        ', gap: ' + c.gap + ', would_conflict: ' + c.would_conflict + ', seed_equal: ' +
+        (c.seed_equal === null ? 'not checked' : c.seed_equal ? 'yes' : 'no') + '.';
     } catch { out.textContent = 'Policy comparison unavailable. KV permissions are unchanged.'; }
     finally { check.disabled = seed.disabled = false; }
   };

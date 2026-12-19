@@ -12,7 +12,8 @@
 // register / unregister / wake (never per call).
 
 export const VERSION = "0.42.0";
-import { policyOn, seedPolicy } from './policy-copy.js';
+import { policyOn, policyScope, seedPolicy } from './policy-copy.js';
+import { flushPolicy, tracking } from './policy-follow.js';
 import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
@@ -1502,6 +1503,7 @@ export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CR
 export default {
   async fetch(request, rawEnv, ctx) {
     if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') return pcConnect(request, rawEnv);
+    rawEnv = policyScope(rawEnv);
     const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
@@ -1578,11 +1580,14 @@ export default {
       try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
       if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);
       return json({ error: "internal error" }, 500);
+    } finally {
+      flushPolicy(env, ctx);
     }
   },
   // Cron trigger (wrangler.toml [triggers]): turns the admin page off when its auto-off timer ran out even if nobody
   // opens it, and starts "admin page - DISABLE" so the passcode file is deleted (retried until GitHub accepts it).
   async scheduled(event, rawEnv, ctx) {
+    rawEnv = policyScope(rawEnv);
     const env = wrapState(await withSettings(rawEnv)); // low list: cron jobs see the runtime settings like fetch does
     // S8: ONE counter of calls to other servers for this run. Its fetch is handed to the jobs as a parameter -
     // nothing global is changed, and requests served at the same time are not counted. The event files run last
@@ -1593,9 +1598,10 @@ export default {
     ctx = { waitUntil: (p) => { jobs.push(p); ctx0.waitUntil(p); } }; // the job lines below stay as they are; their promises are also kept
     ctx.waitUntil(adminCleanupTick(env, net.fetch).catch(() => {}));
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
-    if (policyOn(env)) ctx0.waitUntil(seedPolicy(env).catch(() => {})); // independent, one KV read and one internal RPC
+    if (policyOn(env)) ctx0.waitUntil(seedPolicy(env, true).catch(() => {})); // independent, one KV read and one internal RPC
     if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
-    ctx.waitUntil(withStateLock(env, (e) => oauthSweep(e)).catch(() => {})); // rows of ended OAuth sign-ins (at most every 6 h)
+    const sweep = withStateLock(env, (e) => oauthSweep(e)).catch(() => {});
+    ctx.waitUntil(tracking(env) ? sweep.finally(() => flushPolicy(env, ctx0)) : sweep); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
