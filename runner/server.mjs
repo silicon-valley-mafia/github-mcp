@@ -563,8 +563,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const {repo:spec}=await liveStorage.resolve(role);
     if(!spec)throw Error('Storage role unavailable');
     const [owner,repo]=spec.split('/');
-    const info=(await client('GET','/repos/'+spec)).data;
-    if(info.private!==true || info.visibility!=='private')throw Error('Storage requires a private repository');
+    const info=await liveStorage.privateRepo(client,spec);
     try {return await write({...args,owner,repo,branch:(role==='audit' && auditSettings().branch)||info.default_branch});}
     catch(e){await liveStorage.failed(spec,e);throw e;}
   };

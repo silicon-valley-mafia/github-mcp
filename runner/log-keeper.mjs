@@ -125,9 +125,8 @@ export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
         const name = p.slice(p.lastIndexOf("/") + 1);
         const role=live ? await live.resolve('logs') : {repo:`${config.dest.owner}/${config.dest.repo}`,old:config.old||[]};
         const [owner,repo]=role.repo.split('/'),d={owner,repo};
-        if (!branches.has(role.repo)) {
-          const info=(await gh('GET',`/repos/${role.repo}`)).data;
-          if(live && (!info.private || info.visibility!=='private'))throw Error('Storage requires a private repository');
+        if (live || !branches.has(role.repo)) {
+          const info=live ? await live.privateRepo(gh,role.repo) : (await gh('GET',`/repos/${role.repo}`)).data;
           branches.set(role.repo,info.default_branch||'main');
         }
         const branch=branches.get(role.repo);

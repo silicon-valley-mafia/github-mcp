@@ -5,10 +5,13 @@ const keys=Object.keys(roles);
 export const sizeFailure=e=>[403,413,422,507].includes(e?.status) &&
   !/rate limit|file size|single file/i.test(e.message) &&
   /repository (?:is )?too large|repository size|exceed(?:ed|s)?.{0,30}(?:storage quota|repository limit)|storage quota exceeded/i.test(e.message);
-export function resolveRoles(base,state) {
+export function resolveRoles(base,state,history={}) {
   const view={...base};
   for(const {source,after} of state.moves||[]) {
-    for(const [role,dest] of Object.entries(after)) if(eq(view[role].repo,source)) view[role]=dest;
+    for(const [role,dest] of Object.entries(after)) {
+      const old=history[role] ?? base[role].old;
+      if(eq(view[role].repo,source) && old.some(r=>eq(r,source))) view[role]=dest;
+    }
   }
   for(const [role,dest] of Object.entries(state.before||{})) {
     if(eq(view[role].repo,state.after[role].repo) || eq(view[role].repo,dest.repo)) view[role]=dest;
@@ -25,17 +28,74 @@ export function workerControl(env,fetchImpl=fetch) {
     return r.json();
   };
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
+// Installation tokens can omit permissions. A loose empty blob proves Contents
+// write without creating a commit, changing a ref, or uploading any user data.
+async function writableRepo(client,full,d) {
+  if(!eq(d?.full_name,full)||d.private!==true||d.visibility!=='private'||d.archived||d.disabled)return false;
+  if(d.permissions?.push!==undefined)return d.permissions.push===true;
+  const probe=await client('POST',`/repos/${full}/git/blobs`,{content:'',encoding:'utf-8'});
+  return probe.status===201 && probe.data?.sha==='e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+}
+export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now}) {
   const base=registry(env), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
   const mode=String(env.STORAGE_ROLLOVER||'auto').toLowerCase();
   let state={moves:[]}, alert=null, handover=false;
-  const current=()=>resolveRoles(base,state);
-  const refresh=async()=>{
+  const minutes=Number(env.STORAGE_VIEW_MIN);
+  const ttl=(Number.isInteger(minutes)&&minutes>=1&&minutes<=360?minutes:10)*60000;
+  let view=base,expires=0,flight,epoch=0;
+  const privacy=new Map();
+  const current=()=>view;
+  function invalidate() {
+    epoch++;expires=0;flight=null;privacy.clear();
+  }
+  async function privateRepo(client,spec) {
+    let cache=privacy.get(client);
+    if(!cache)privacy.set(client,cache=new Map());
+    const key=spec.toLowerCase(),entry=cache.get(key);
+    if(entry && entry.until>now())return entry.promise;
+    const promise=Promise.resolve().then(async()=>{
+      const {data}=await client('GET','/repos/'+spec);
+      check(data?.private===true && data.visibility==='private' && eq(data.full_name,spec),'Storage requires a private repository');
+      return data;
+    });
+    cache.set(key,{promise,until:now()+ttl});
+    try {return await promise;}
+    catch(e){if(cache.get(key)?.promise===promise)cache.delete(key);throw e;}
+  }
+  const load=async version=>{
     const next=await control({op:'read'});
     check(Array.isArray(next.moves) && Number.isSafeInteger(next.revision),'storage coordinator unavailable');
-    if(next.revision>= (state.revision||0)) state=next;
+    const history={};
+    for(const role of keys) {
+      if(!next.moves.some(m=>m.after[role] && eq(base[role].repo,m.source)))continue;
+      const raw=await read(historyKey(role));
+      history[role]=unique(String(raw||'').split(/[\s,]+/));
+    }
+    if(version===epoch && next.revision>=(state.revision||0)) {
+      const resolved=resolveRoles(base,next,history);
+      for(const [role,old] of Object.entries(history)) {
+        if(!next.before?.[role]) resolved[role]={...resolved[role],old:old.filter(r=>!eq(r,resolved[role].repo))};
+      }
+      if(next.revision!==state.revision)privacy.clear();
+      state=next;view=resolved;expires=now()+ttl;
+    }
     return current();
   };
+  const refresh=()=>{
+    if(!flight) {
+      const version=epoch;
+      flight=load(version).finally(()=>{if(version===epoch)flight=null;});
+    }
+    return flight;
+  };
+  async function resolve(role) {
+    if(now()>=expires) {
+      const version=epoch;
+      try {await refresh();}
+      catch {if(version===epoch)expires=now()+Math.min(ttl,60000);}
+    }
+    return current()[role];
+  }
   const read=async name=>{
     const r=await admin('GET',root+'/'+name,undefined,{allow:[404]});
     return r.status===404 ? null : r.data.value;
@@ -56,8 +116,9 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
       check(await read(name)===value,'variable read-back failed');
     };
     try {
-      const view=await refresh();
-      const group=keys.filter(k=>eq(view[k].repo,source));
+      invalidate();
+      const snapshot=await refresh();
+      const group=keys.filter(k=>eq(snapshot[k].repo,source));
       if(!group.length && !state.pending) return false;
       const claim=await step('claim',{revision:state.revision});
       if(claim.busy)return false;
@@ -72,13 +133,13 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
         for(const role of group) {
           const key=roles[role],old=historyKey(role);
           vars[key]=await read(key); vars[old]=await read(old);
-          before[role]=view[role];
+          before[role]=snapshot[role];
           check(!vars[key] || eq(vars[key],source) || (role==='fetch_url' && eq(vars[key],name)),'manual switch detected');
           check(role!=='audit' || (vars[key] && env.STORAGE_AUDIT_SECRET!=='yes'),'audit secret overrides variable');
           if(!vars[key])check(role==='fetch_url' ? name==='github-mcp-artifacts-1' :
             ['housekeeping','pc_inbox'].includes(role) && group.includes('logs'),'missing role variable');
         }
-        const used=Object.values(view).flatMap(r=>[r.repo,...r.old]);
+        const used=Object.values(snapshot).flatMap(r=>[r.repo,...r.old]);
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
         let next;
@@ -96,13 +157,14 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
           }
           const d=(await admin('GET','/repos/'+full)).data;
           if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
-            !Number.isFinite(d.size)||d.size>64||d.permissions?.push!==true)continue;
+            !Number.isFinite(d.size)||d.size>64||!await writableRepo(admin,full,d))continue;
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
           let writable=true;
           for(const role of group) {
-            const test=await credential(role)('GET','/repos/'+full,undefined,{allow:[404]});
-            if(test.status===404 || test.data?.permissions?.push!==true) {writable=false;break;}
+            const client=credential(role);
+            const test=await client('GET','/repos/'+full,undefined,{allow:[404]});
+            if(test.status===404 || !await writableRepo(client,full,test.data)) {writable=false;break;}
           }
           if(!writable) {
             check(r.status!==201,'grant writer access to created repository');
@@ -114,7 +176,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
         const changes={};
         for(const role of group) {
           const old=historyKey(role);
-          const history=unique([source,...String(vars[old]||'').split(/[\s,]+/),...view[role].old]).filter(r=>!eq(r,next));
+          const history=unique([source,...String(vars[old]||'').split(/[\s,]+/),...snapshot[role].old]).filter(r=>!eq(r,next));
           check(role!=='audit'||history.length<=5,'audit history full');
           after[role]={repo:next,old:history};
           changes[old]=history.join(',');
@@ -129,8 +191,9 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
       check(validRepo(plan.next) && plan.next.split('/')[0]===plan.source.split('/')[0] &&
         Object.keys(plan.changes).every(k=>keys.some(r=>k===roles[r]||k===historyKey(r))),'invalid plan');
       for(const role of Object.keys(plan.after)) {
-        const d=(await credential(role)('GET','/repos/'+plan.next)).data;
-        check(eq(d.full_name,plan.next)&&d.private===true&&d.visibility==='private'&&d.permissions?.push===true&&!d.archived&&!d.disabled,'role cannot write successor');
+        const client=credential(role);
+        const d=(await client('GET','/repos/'+plan.next)).data;
+        check(await writableRepo(client,plan.next,d),'role cannot write successor');
         if(role==='audit' && env.AUDIT_LOG_BRANCH && env.AUDIT_LOG_BRANCH!==d.default_branch)
           await credential(role)('GET',`/repos/${plan.next}/branches/${encodeURIComponent(env.AUDIT_LOG_BRANCH)}`);
       }
@@ -149,6 +212,9 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
         await refresh();
         check(!state.pending && state.last?.ok && eq(state.last.next,plan.next),'unconfirmed switch');
       }
+      invalidate();
+      view={...snapshot,...plan.after};
+      expires=now()+ttl;
       handover=true;alert=null;
       notify('rotated');return true;
     } catch {
@@ -164,10 +230,11 @@ export function makeRollover({env,control,admin,credential,notify=()=>{}}) {
         }
         await step('fail',{source,rolledBack}).catch(()=>{});
       }
+      invalidate();
       notify('failed');return false;
     }
   }
-  return {current,refresh,rotate,async resolve(role){return (await refresh())[role];},
-    async failed(repo,e){if(sizeFailure(e))return rotate(repo);await refresh().catch(()=>{});return false;},
+  return {current,refresh,rotate,resolve,privateRepo,
+    async failed(repo,e){invalidate();if(sizeFailure(e))return rotate(repo);await refresh().catch(()=>{});return false;},
     stats:()=>({last:state.last,pending:state.pending,error:alert,handover})};
 }

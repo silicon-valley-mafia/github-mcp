@@ -110,6 +110,7 @@ async function persist(gh, sink, dir, entries, rows, commit) {
 // download past deadline, but yield the entire verified group even when read-back ran long.
 export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live } = {}) {
   let entries = [], rows = [], pending = [], dir, known, size = 22;
+  const months = new Map(), branches = new Map();
   const flush = async function* () {
     if (rows.length) {
       try { await persist(gh, sink, dir, entries, rows, commit); }
@@ -128,20 +129,32 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         yield* flush(); out.errors.push(`Run ${run.id}: invalid metadata`); yield { run, skip: true }; continue;
       }
       const next = `actions-logs/${full}/${month}`;
-      if (dir !== next || (live && !pending.length && !rows.length)) {
+      // Reuse the call's pinned target unless the local coordinator published
+      // a move between groups. Skips must not cause another remote lookup.
+      const moved=live?.current && !pending.length && !rows.length &&
+        live.current().housekeeping.repo!==`${sink.owner}/${sink.repo}`;
+      if (dir !== next || moved) {
         yield* flush();
         if (Date.now() >= deadline) return;
         dir = next;
         if (live && known) sink=await archiveTarget(gh,{archive_logs:true},live);
-        known = await archived(gh, sink, dir, deadline);
-        for (const prior of sink.old || []) {
-          if (Date.now()>=deadline) return;
-          const [owner,repo]=prior.split('/');
-          checkRepo(owner,repo);
-          const {data}=await gh('GET',`/repos/${prior}`);
-          if (!data?.private || (data.visibility && data.visibility!=='private')) throw Error('Previous archive not private');
-          const previous=await archived(gh,{owner,repo,branch:data.default_branch||'main'},dir,deadline);
-          for (const id of previous) known.add(id);
+        const key=JSON.stringify([sink.owner,sink.repo,sink.branch,sink.old,dir]);
+        known=months.get(key);
+        if (!known) {
+          known = await archived(gh, sink, dir, deadline);
+          for (const prior of sink.old || []) {
+            if (Date.now()>=deadline) return;
+            const [owner,repo]=prior.split('/');
+            checkRepo(owner,repo);
+            if (!branches.has(prior)) {
+              const {data}=await gh('GET',`/repos/${prior}`);
+              if (!data?.private || (data.visibility && data.visibility!=='private')) throw Error('Previous archive not private');
+              branches.set(prior,data.default_branch||'main');
+            }
+            const previous=await archived(gh,{owner,repo,branch:branches.get(prior)},dir,deadline);
+            for (const id of previous) known.add(id);
+          }
+          months.set(key,known);
         }
       }
       let skip = false, vanished = false;

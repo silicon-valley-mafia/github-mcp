@@ -102,6 +102,29 @@ test('rollover uses verified previous manifest and matching ZIP, not the manifes
     else process.env.HOUSEKEEPING_BACKUP_REPO_OLD=history;
   }
 });
+test('known archive runs across five groups use one resolution and one listing per repository per month',async()=>{
+  const calls={resolve:0,current:0,old:0,lists:0,downloads:0};
+  const runs=Array.from({length:60},(_,i)=>({id:i+1,status:'completed',created_at:'2026-12-01',run_attempt:1}));
+  const part='e'.repeat(40);
+  const bytes=Buffer.from(runs.map(r=>JSON.stringify({run_id:r.id,run_attempt:1,part_blob_sha:part,logs:'expired'})).join('\n'));
+  const live={resolve:async()=>{calls.resolve++;return {repo:'me/new',old:['me/old']};}};
+  const gh=async(method,url)=>{
+    if(url.includes('/runs?'))return {data:{workflow_runs:runs,total_count:runs.length}};
+    if(url.endsWith('/logs'))calls.downloads++;
+    if(url.includes('/actions/runs/'))return {status:200,data:{status:'completed',run_attempt:1}};
+    if(url.includes('/git/blobs/'))return bytes;
+    if(url.includes('/contents/')) {
+      calls.lists++;
+      return {data:url.includes('/new/')?[]:[{type:'file',name:'part-0001.zip',sha:part},
+        {type:'file',name:'part-0001.jsonl',sha:gitBlobSha(bytes)}]};
+    }
+    calls[url.endsWith('/new')?'current':'old']++;
+    return {data:{private:true}};
+  };
+  const result=await makeExtraTools({gh,sleep:async()=>{},archiveOptions:{live}}).actions_cleanup({...args,max_deletes:60});
+  assert.equal(result.deleted_runs,60);
+  assert.deepEqual(calls,{resolve:1,current:1,old:1,lists:2,downloads:0});
+});
 test('a rollover between commit and verification only affects the next group',async()=>{
   const {archiveGroups}=await import('../housekeeping-archive.mjs');
   let current='old';

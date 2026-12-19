@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {coordinate,registry} from '../../worker/src/storage-roles.js';
-import {makeRollover} from '../storage-rollover.mjs';
+import {makeRollover,workerControl} from '../storage-rollover.mjs';
 import {storageConfig,makeStorageWatch} from '../storage-watch.mjs';
 import {makeLogKeeper,logKeepConfig} from '../log-keeper.mjs';
 
@@ -42,7 +42,7 @@ function fixture(extra={}) {
     if(url.endsWith('/contents'))return {data:[{type:'file',name:'README.md'}]};
     const d=repos.get(url.slice(7));return d?{data:d}:{status:404};
   };
-  const runner=()=>makeRollover({env,admin,control,credential:r=>{f.roles.push(r);return admin;},notify:s=>f.events.push(s)});
+  const runner=()=>makeRollover({env,admin,control,now:()=>f.now,credential:r=>{f.roles.push(r);return admin;},notify:s=>f.events.push(s)});
   return Object.assign(f,{runner,admin,control,live:runner()});
 }
 test('registry groups five roles, deduplicates history, watches each distinct repository once',async()=>{
@@ -140,4 +140,66 @@ test('Worker route rejects missing runner key and uses a separate durable object
   assert.equal((await call('')).status,401);assert.equal(lookups,0);
   assert.deepEqual(await (await call(env.RUNNER_KEY)).json(),{moves:[],revision:0});
   assert.equal(lookups,1);
+});
+test('runner newer than Worker: 404, missing binding and outage retain the configured destination',async()=>{
+  for(const status of [404,503,0]) {
+    const f=fixture({WORKER_URL:'https://fixture.invalid'});
+    let calls=0;
+    const control=workerControl(f.env,async()=>{
+      calls++;
+      if(!status)throw Error('offline');
+      return new Response(null,{status});
+    });
+    const live=makeRollover({env:f.env,admin:f.admin,control});
+    for(const role of ['logs','fetch_url','housekeeping','pc_inbox']) assert.equal((await live.resolve(role)).repo,source);
+    assert.equal(calls,1);
+    assert.equal(await live.rotate(source),false);assert.equal(f.creates.length,0);
+  }
+});
+test('shared 10 minute view and credential-specific private checks refresh on error and expiry',async()=>{
+  const f=fixture();let reads=0,checks=0,down=false;
+  const control=async b=>{reads++;if(down)throw Error();return f.control(b);};
+  const client=async(...args)=>{checks++;return f.admin(...args);};
+  const live=makeRollover({env:f.env,control,admin:f.admin,now:()=>f.now});
+  const write=async()=>live.privateRepo(client,(await live.resolve('logs')).repo);
+  await Promise.all(Array.from({length:50},write));
+  f.now+=599999;await write();assert.deepEqual([reads,checks],[1,1]);
+  await live.privateRepo((...args)=>client(...args),source);assert.equal(checks,2);
+  f.now++;await write();assert.deepEqual([reads,checks],[2,3]);
+  await f.live.rotate(source);
+  await live.failed(source,Error('write error'));
+  assert.equal((await write()).full_name,next);assert.deepEqual([reads,checks],[3,4]);
+  down=true;f.now+=600000;
+  assert.equal((await write()).full_name,next);assert.deepEqual([reads,checks],[4,5]);
+});
+test('manual switch back to a past source repo is honoured',async()=>{
+  const f=fixture({STORAGE_VIEW_MIN:'2'});
+  assert.ok(await f.live.rotate(source));
+  f.vars.set('LOG_KEEP_REPO',source);
+  f.vars.set('LOG_KEEP_REPO_OLD',next);
+  f.now+=120000;
+  assert.equal((await f.live.resolve('logs')).repo,source);
+  assert.deepEqual((await f.live.resolve('logs')).old,[next]);
+  assert.equal((await f.runner().resolve('logs')).repo,source);
+  assert.equal((await f.live.resolve('housekeeping')).repo,next);
+});
+test('installation metadata without push needs successful empty-blob proof; explicit denial never probes',async()=>{
+  for(const access of ['write','read','denied']) {
+    const f=fixture();let probes=0;
+    const app=async(method,url,body)=>{
+      if(method==='POST') {
+        probes++;assert.equal(url,'/repos/me/art-3/git/blobs');
+        assert.deepEqual(body,{content:'',encoding:'utf-8'});
+        if(access!=='write')throw Object.assign(Error('Resource not accessible by integration'),{status:403});
+        return {status:201,data:{sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'}};
+      }
+      const {permissions,...data}=f.repos.get(next);
+      if(access==='denied')data.permissions={push:false,pull:true};
+      return {status:200,data};
+    };
+    const live=makeRollover({env:f.env,control:f.control,admin:f.admin,credential:role=>role==='logs'?app:f.admin});
+    assert.equal(await live.rotate(source),access==='write');
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),access==='write'?next:source);
+    assert.equal(probes,access==='denied'?0:access==='write'?2:1);
+  }
 });
