@@ -156,11 +156,13 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
   const request=()=>sync().catch(()=>log('rules: sync failed; check cache permissions'));
   function start(sink) {
     audit=sink;file?.start(sink);
+    let lastFile=file?.digest();
     timer=setInterval(request,1800000);timer.unref();
     process.on('SIGHUP',request);
     watch=setInterval(()=>{
       try {
         approve();const id=load(path.join(folder,'sync.json'))?.id;
+        if(file&&lastFile!==file.digest()){save(statusFile,stats());lastFile=file.digest();}
         if(id&&id!==lastSync){lastSync=id;request();}
       } catch {log('rules: cannot read local approval or sync request');}
     },1000);watch.unref();

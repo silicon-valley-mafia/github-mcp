@@ -593,7 +593,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const guarded = withMemoryGuard(deduped, memory);
   // #79 part 4: the Worker forwards github / github_call calls unchanged (x-mcp-unwrap) to save its CPU; unwrap FIRST so
   // the memory guard, idempotency keys and queue locks all see the inner tool and its arguments.
-  const unwrapped = withUnwrap(guarded);
+  let machine = guarded;
+  if (process.env.MCP_RULE_SOURCES !== undefined) {
+    try {
+      const { sourceNames } = await import('./rule-sources.mjs');
+      if (sourceNames(process.env).includes('file')) {
+        const { machineRules } = await import('./machine-rules.mjs');
+        machine = machineRules(guarded, process.env);
+      }
+    } catch { console.error('rules: invalid machine source or file; refusing to start'); process.exit(1); }
+  }
+  const unwrapped = withUnwrap(machine);
   const gated = (req, res) => (keyOk(req) ? unwrapped(req, res) : h.http(req, res));
   // #160 part 3: GET /usage serves the daily rollups to the admin page (the Worker does not know the log repo).
   const usageReader = makeServerUsageReader(audit, sink, auditGh);

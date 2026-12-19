@@ -31,6 +31,16 @@ export function compose(sources,id,{stopped=false,grant=null}={}) {
     if(Object.hasOwn(values,'extra_tokens')&&!Object.hasOwn(values,'token_access'))profile.token_access='default';
     return {name,cap:!!cap,profile};
   });
+  // Preserve the standalone decision of each explicit source. In particular,
+  // a pending wider tier cannot fill a formerly silent, read-only row, and
+  // another source cannot authorize workflow writes disabled by default.
+  for(const {name,doc} of sources) {
+    const base=doc.connections[id]??normalizeProfile({},doc.default_tier);
+    const overlay=grant&&(name!=='file'||GRANT_CAN_LIFT_MACHINE_FILE)?grant:{};
+    if(sources.length>1)rows.push({name,cap:false,profile:normalizeProfile({...base,...overlay})});
+  }
+  const order=sources.map(s=>s.name);
+  rows.sort((a,b)=>order.indexOf(a.name)-order.indexOf(b.name));
   const selected=TIGHTEST_WINS?rows:rows.filter(r=>r.name==='admin'||r.name==='file');
   const checks=selected.length?selected:rows,ps=checks.map(r=>r.profile);
   const expiry=ps.map(p=>p.expires_at).filter(Boolean).sort((a,b)=>Date.parse(a)-Date.parse(b))[0]??null;
