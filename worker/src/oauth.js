@@ -17,7 +17,7 @@
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
 import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
-import { keyId, loadProfiles, saveProfiles, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
+import { keyId, loadProfiles, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
 const ACCESS_TTL_S = 3600;
@@ -442,7 +442,7 @@ async function token(request, env) {
         // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
         data.oauth = data.oauth && typeof data.oauth === "object" ? data.oauth : {};
         data.oauth[conn] = { g: k.g, at: new Date().toISOString(), name: String(k.n || "").slice(0, 120), via: hostOf(k.ru) };
-        await saveProfiles(env, data);
+        await policyTxn(env, "sign-in", data);
       }
       return data;
     });
@@ -602,7 +602,7 @@ export async function forgetSignIn(env, conn) {
   return withStateLock(env, async (env) => { // G9-G12 step 2
     const data = await loadProfiles(env);
     const d = dropRow(data, conn, env);
-    if (d.changed) await saveProfiles(env, data);
+    if (d.changed) await policyTxn(env, "revoke", data);
     return d.removed;
   });
 }
@@ -653,7 +653,7 @@ export async function oauthSweep(env, now = Date.now()) {
       }
     }
   }
-  if (changed) await saveProfiles(env, data);
+  if (changed) await policyTxn(env, "sweep", data);
   return { removed };
 }
 

@@ -8,7 +8,7 @@
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
-import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
+import { TIERS, normalizeProfile, keyId, loadProfiles, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { FULL_PERMISSIONS } from "./app-manifest.js";
 import { rerunConfig, RERUN_KEY } from "./rerun-dropped.js";
@@ -545,7 +545,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     const wider = Object.entries(widened);
     if (wider.length) result.widened = widened;
     data.imported_at = new Date().toISOString();
-    await saveProfiles(env, data);
+    await policyTxn(env, "import", data);
     const s = await env.STATE.get("admin", "json") || (wider.length ? { enabled: false, sessions: [], log: [] } : null);
     if (s) {
       // Do not copy user-supplied rule values into the event archive.
@@ -857,7 +857,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (r.error) return j({ error: r.error }, 409);
       if (b.restore) pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before restore", stored: wasStored });
       logEvent(s, b.restore ? `connection ${b.id} restored from ${r.restored.from}: tier=${data.connections[b.id].tier}` : `connection ${b.id}: restore offer dismissed`);
-      await saveProfiles(env, data);
+      await policyTxn(env, "reconnect", data);
       await saveState(env, s);
       const snapshot = b.restore ? await requestSnapshot(env, "admin page: permissions restored") : "unchanged";
       return j({ ok: true, profile: data.connections[b.id], snapshot });
@@ -895,7 +895,7 @@ async function handleAdminLocked(request, env, path, deps) {
       logEvent(s, `connection ${b.id} set: tier=${data.connections[b.id].tier}${data.connections[b.id].enabled ? "" : " (disabled)"}${idl === null ? "" : idl === 0 ? ", sign-in idle limit off" : `, sign-in idle limit ${idl} d`}${wfw === "off" ? "" : `, workflow writes ${Array.isArray(wfw) ? wfw.join(" ") : wfw}`}${data.connections[b.id].token_choice === "auto" ? "" : `, GitHub identity pinned to ${data.connections[b.id].token_choice}`}${Array.isArray(data.connections[b.id].token_access) ? `, GitHub tokens ${data.connections[b.id].token_access.join(" ")}` : ""}`);
     }
     pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
-    await saveProfiles(env, data);
+    await policyTxn(env, "connection", data);
     if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id], at: data.updated_at }); // 3d: committed reset, at the document's own version
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
@@ -959,7 +959,7 @@ async function handleAdminLocked(request, env, path, deps) {
       const wasStored = !!data.connections[b.id];
       data.connections[b.id] = normalizeProfile({ ...before, full_app: pol }, before.tier);
       pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before App commands change", stored: wasStored });
-      await saveProfiles(env, data);
+      await policyTxn(env, "app", data);
       logEvent(s, `connection ${b.id}: App commands ${policyText(pol)}`);
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: App commands policy");
@@ -1155,7 +1155,7 @@ async function handleAdminLocked(request, env, path, deps) {
       logEvent(s, `preset "${name}" deleted`);
     } else return j({ error: "action must be save or delete" }, 400);
     data.presets = all;
-    await saveProfiles(env, data);
+    await policyTxn(env, "presets", data);
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, `admin page: preset ${b.action}`);
     return j({ ok: true, presets: all, snapshot });
@@ -1260,7 +1260,7 @@ async function handleAdminLocked(request, env, path, deps) {
     } else return j({ error: "action must be lock, unlock or set" }, 400);
     if (Object.keys(cur).length) data.code_guard = cur; else delete data.code_guard;
     logEvent(s, what);
-    await saveProfiles(env, data);
+    await policyTxn(env, "guard", data);
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, "admin page: " + what);
     return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies to the next call of each connection (within about 60 s everywhere)" });
@@ -1282,7 +1282,7 @@ async function handleAdminLocked(request, env, path, deps) {
       for (const id of ids) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: false }, profileFor(data, id, env).tier);
       data.paused = { at: new Date().toISOString(), ids };
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
-      await saveProfiles(env, data);
+      await policyTxn(env, "stop", data);
       noteLifecycle(env, { kind: "stop", stop_at: data.paused.at, at: data.updated_at }); // 3d: committed Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
@@ -1295,7 +1295,7 @@ async function handleAdminLocked(request, env, path, deps) {
       logEvent(s, `emergency stop lifted: ${back.length} connection(s) switched back on`);
       const stopAt = data.paused.at;
       delete data.paused;
-      await saveProfiles(env, data);
+      await policyTxn(env, "resume", data);
       noteLifecycle(env, { kind: "resume", stop_at: stopAt, at: data.updated_at }); // 3d: committed Resume of THAT Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop lifted");

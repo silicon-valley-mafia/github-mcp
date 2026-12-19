@@ -209,7 +209,7 @@ test("wiring: every profile/admin save path takes the lock", () => {
     ['path === "/admin/api/repos" && request.method === "POST"', 'path === "/admin/api/connection" && request.method === "POST"']]) {
     const body = adm.slice(adm.indexOf(from), adm.indexOf(to));
     assert.ok(body.length > 100, from);
-    assert.ok(!/saveState\(env, s2?\)|saveProfiles\(/.test(body), from + ": no unlocked save of admin / profiles");
+    assert.ok(!/saveState\(env, s2?\)|(?:saveProfiles|policyTxn)\(/.test(body), from + ": no unlocked save of admin / profiles");
   }
   const forget = oa.slice(oa.indexOf("export async function forgetSignIn"), oa.indexOf("async function liveConns"));
   assert.match(forget, /withStateLock\(env,/);

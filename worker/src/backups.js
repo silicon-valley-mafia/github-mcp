@@ -10,7 +10,7 @@
 // The public dispatch carries only op / name or commit / parts: never profile data.
 // KV "profiles_backups": { saves: [{ name, at, connections }], versions: [{ sha, at, message }], catalog_at,
 //   pending: { op, arg, at }, last: { op, arg, ok, at, detail } }.
-import { loadProfiles, saveProfiles, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
+import { loadProfiles, policyTxn, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
 import { pushHistory, PRESETS_MAX, wideningChanges } from "./admin-status.js";
 import { TIERS } from "./profiles.js";
 import { loadExtra, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
@@ -244,7 +244,7 @@ export async function restoreState(env, b, deps) {
         presets = e.length;
       }
       data.restored_at = at;
-      await saveProfiles(env, data);
+      await policyTxn(env, "backup", data);
       const kept = Object.keys(data.connections).filter((id) => !ids.includes(id)).length;
       done.profiles = { connections: ids.length, presets, kept_not_in_backup: kept,
         ...(Object.keys(widened).length ? { widened } : {}),

@@ -448,6 +448,20 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
   assert.equal(connectionOff(null), false);
 });
 
+import { readdirSync, readFileSync } from 'node:fs';
+test('pin: one profiles put, 12 writer groups including separate revoke and sweep sites', () => {
+  const root = new URL('../src/', import.meta.url);
+  const puts = [], writers = [];
+  for (const file of readdirSync(root).filter(name => name.endsWith('.js'))) {
+    const source = readFileSync(new URL(file,root),'utf8');
+    for (const _ of source.matchAll(/\.put\(\s*['"]profiles['"]/g)) puts.push(file);
+    for (const m of source.matchAll(/await policyTxn\(env, "([a-z-]+)", data\)/g)) writers.push(m[1]);
+    assert.doesNotMatch(source,/await saveProfiles\(/);
+  }
+  assert.deepEqual(puts,['profiles.js']);
+  assert.deepEqual(writers.sort(),['seed','import','reconnect','connection','app','presets','guard','stop','resume','backup','sign-in','revoke','sweep'].sort());
+});
+
 // 4.0: byte-level extensions to the route contracts above. The three OAuth
 // sign-in / revoke / sweep traces live with the existing oauth.test fixtures.
 import { createHash } from 'node:crypto';
