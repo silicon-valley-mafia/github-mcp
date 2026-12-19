@@ -7,6 +7,7 @@ import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
 import { leadingFlags } from "./regex-flags.mjs";
 import zlib from "node:zlib";
+import { archiveTarget, archiveGroups } from './housekeeping-archive.mjs';
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind, regexBudget } from "./text-edits.mjs";
@@ -317,6 +318,8 @@ export const EXTRA_TOOLS = [
       keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
       workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
       dry_run: bool("Only report (default true); pass false to delete"),
+      archive_logs: bool("Verify log ZIPs before deleting (default on with a configured private backup)"),
+      backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("logs_artifacts: continue with runs whose id is below this (from the previous answer)"),
       time_budget_ms: num("Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false"),
@@ -393,7 +396,7 @@ const restNote = (what) => `GitHub's GraphQL ref write failed with a server erro
 
 // ---------- implementations ----------
 const GAP_MS = 600; // between delete calls (GitHub asks for spacing between writes)
-export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   return {
     async read_blob(a) {
       checkRepo(a.owner, a.repo);
@@ -530,6 +533,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       const keep = a.keep_latest === undefined ? 5 : Number(a.keep_latest);
       if (!Number.isInteger(keep) || keep < 0) throw new Error("keep_latest must be a whole number >= 0");
       const dry = a.dry_run !== false;
+      const started = Date.now();
       const budget = Math.min(150, Math.max(1, Number(a.max_deletes) || 40));
       const below = a.below_run_id ? Number(a.below_run_id) : Infinity;
       const base = `/repos/${a.owner}/${a.repo}/actions`;
@@ -586,6 +590,7 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
         deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [],
       };
       if (dry) {
+        if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a));
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
         out.done = !unseen;
         if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }
@@ -595,9 +600,13 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       let last = null;
       let stopped = null;
       // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
-      const deadline = Date.now() + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
+      const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
+      const sink = await archiveTarget(gh, a);
+      if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0 });
+      const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
       const del = async (url) => {
         if (used > 0) await sleep(GAP_MS);
+        if (Date.now() >= deadline || used >= budget) { stopped = 'Batch budget reached'; return false; }
         used++;
         try {
           const r = await gh("DELETE", url, undefined, { allow: [404, 410] });
@@ -609,9 +618,21 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           return false;
         }
       };
-      for (const run of cand) {
-        if (stopped) break;
-        if (used > 0 && Date.now() > deadline) break;
+      while (!stopped && used < budget && Date.now() < deadline) {
+        const item = await queue.next();
+        if (item.done || Date.now() >= deadline) break;
+        const { run, skip } = item.value;
+        if (skip) { last = run.id; continue; }
+        if (sink) {
+          try {
+            const current = (await gh('GET', `${base}/runs/${run.id}`)).data;
+            if (current.status !== 'completed' || current.run_attempt !== run.run_attempt) throw new Error('Run changed');
+          } catch (e) {
+            if ([403, 429].includes(e.status)) { stopped = 'Run access or rate limit'; break; }
+            out.errors.push(`Run ${run.id}: cannot confirm unchanged attempt`);
+            last = run.id; continue;
+          }
+        }
         if (mode === "runs") {
           if (used >= budget) break;
           if (await del(`${base}/runs/${run.id}`)) out.deleted_runs++;
@@ -619,7 +640,11 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
           const arts = (await gh("GET", `${base}/runs/${run.id}/artifacts?per_page=100`)).data;
           const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
           if (used + ids.length + 1 > budget && used > 0) break;
-          for (const id of ids) if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
+          for (const id of ids) {
+            if (stopped || used >= budget || Date.now() >= deadline) break;
+            if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
+          }
+          if (used >= budget || Date.now() >= deadline) break;
           if (stopped) break;
           if (await del(`${base}/runs/${run.id}/logs`)) out.deleted_logs++;
         }
@@ -630,8 +655,8 @@ export function makeExtraTools({ gh, sleep = (ms) => new Promise((r) => setTimeo
       out.done = out.remaining === 0 && !unseen;
       if (unseen) out.not_listed = unseen;
       if (stopped) out.stopped = stopped;
-      if (mode === "logs_artifacts" && !out.done && last !== null) out.below_run_id = last;
-      if (!out.done) out.next = mode === "runs" ? "call again with the same arguments" : `call again with below_run_id ${out.below_run_id ?? a.below_run_id}`;
+      if ((sink || mode === "logs_artifacts") && out.remaining && last !== null) out.below_run_id = last;
+      if (!out.done) out.next = out.below_run_id ? `call again with below_run_id ${out.below_run_id}` : 'repeat from the top without below_run_id';
       return out;
     },
 

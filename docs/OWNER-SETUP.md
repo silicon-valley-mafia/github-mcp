@@ -109,7 +109,7 @@ so the Worker picks it up.
 | `HEARTBEAT_MIN` | `1`..`60` (5), or `0` / `off` | Every this many minutes one "(internal)" heartbeat note in the audit log (uptime, memory, calls in flight, free disk), so the last heartbeat shows when a runner was last alive (work item #194, runner recovery). |
 | `LIVE_LOG_EVERY_MIN` / `LIVE_LOG_MAX_KB` | `5`..`720` (30), or `off` / `16`..`2048` (256) | Live log (work item #194): every this many minutes and when the server stops, the tail of the runner's own log (secrets scrubbed) is written to `LOG_KEEP_REPO` at `runner-logs/<yyyy-mm>/live/run-<run_id>.txt`, so a runner whose VM dies still leaves a log. Off unless `LOG_KEEP_REPO` is set. |
 | `HOUSEKEEPING_SCHEDULE` | lines `owner/repo [runs\|logs_artifacts] [keep_latest] [dry]` / unset | Targets of the weekly **"ops: Actions housekeeping"** run (Sunday 02:30 UTC; `housekeeping.yml`). Unset = the weekly run does nothing. See "Actions housekeeping" in USAGE.md. |
-| `HOUSEKEEPING_BACKUP_REPO` | `owner/repo` / unset | Where housekeeping commits the records of the runs it deletes. Unset = `LOG_KEEP_REPO`; both unset = no backup. |
+| `HOUSEKEEPING_BACKUP_REPO` | private `owner/repo` / unset | Run records and verified log archives. Falls back to `LOG_KEEP_REPO`; both unset = no backup. Use an allowed owner, initialized `main` branch and Contents read/write. Restart the runner after changes. Manual `archive_logs` defaults on with a destination. |
 
 **Worker-only switches.** No workflow passes these; they are on unless set to `off` in `worker/wrangler.toml` under
 `[vars]` (a value typed in the Cloudflare dashboard is removed by the next deploy). `CONFIRM_DESTRUCTIVE` (ask a
@@ -242,7 +242,7 @@ the runner - nothing is moved, the old repo stays readable):
 | `AUDIT_LOG_REPO` (secret) | audit log + daily usage summaries | none = no audit log |
 | `AUDIT_LOG_REPOS_OLD` (variable) | earlier audit repos, read-only, so the Usage page still shows their days | none |
 | `LOG_KEEP_REPO` (variable) | copies of the runner's job logs + live log tails | off |
-| `HOUSEKEEPING_BACKUP_REPO` (variable) | records of deleted workflow runs | = `LOG_KEEP_REPO` |
+| `HOUSEKEEPING_BACKUP_REPO` (variable) | private run records and full log ZIPs (not artifacts) | = `LOG_KEEP_REPO` |
 | `FETCH_URL_REPO` (variable, repo name only) | `fetch_url` downloads when the call names no repo | `github-mcp-artifacts-1` |
 | `CONFIG_REPO` (secret) | admin settings copies | none |
 

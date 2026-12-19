@@ -368,6 +368,8 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | keep_latest | newest runs never touched (default 5; counted over all runs, or over `workflow` when given) |
 | workflow | optional workflow file name or id, e.g. `ci.yml` |
 | dry_run | **default true**: only reports what would go. Pass `false` to delete |
+| archive_logs | Default on if a backup is configured. Explicit false disables log protection. True requires a private sink. |
+| backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | `logs_artifacts` only: continue below this run id (returned by the previous batch) |
 | time_budget_ms | stop a batch after this long (default 70000, 5000–90000; runner 0.8.7, see below); the reply then says `done: false` |
@@ -386,9 +388,17 @@ Leave `repo` empty to run the weekly schedule below right now.
 **Backup before deleting:** when the repository variable `HOUSEKEEPING_BACKUP_REPO` (else `LOG_KEEP_REPO`) names a
 repository, every real (non-dry) clean-up first commits the records of the runs it may delete there, as JSON lines in
 `actions-runs/<owner>/<repo>/<yyyy-mm-dd>T<hhmm>Z-pN.jsonl` (id, workflow name and file, run number / attempt, event,
-status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted. Logs and
-artifacts are not copied (the runner's own job logs are kept separately by the log keeper, `LOG_KEEP_REPO`). Use a
-**private** repository: run titles and branch names of private repositories end up there.
+status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted.
+The destination must be **private**. Both cleanup modes also archive full logs by default (manual `archive_logs`
+checkbox; scheduled cleanup uses the default). Artifacts are not copied. With neither variable set there is no backup.
+
+Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, strictly under 95,000,000 bytes)
+contains `<run_id>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
+and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
+as `logs: expired`; other download failures, oversized logs and failed verification leave the run untouched.
+In either mode pass back `below_run_id` when returned; if unfinished without a cursor, retry from the top after
+any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top. An interrupted
+batch can leave duplicate verified copies. Dry runs never write archives or delete anything.
 
 **Weekly (optional):** the same workflow also runs every Sunday at 02:30 UTC. It cleans the repositories listed
 in the repository variable `HOUSEKEEPING_SCHEDULE` (Settings → Secrets and variables → Actions → Variables),

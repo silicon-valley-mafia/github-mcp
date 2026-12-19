@@ -58,6 +58,22 @@ const hide = (s) => String(s).replace(new RegExp(esc(target), "gi"), "<repo>").r
 if (!args.dry_run) {
   if (backupRepo) {
     console.log(`::add-mask::${backupRepo}`);
+    if (!/^[\w-]+\/[\w.-]+$/.test(backupRepo) || /\/\.{1,2}$/.test(backupRepo)) throw new Error('Invalid backup repository');
+    args.backup_repo = backupRepo;
+    args.archive_logs = process.env.ARCHIVE_LOGS !== 'false';
+    // Check before writing even the metadata, and require an archive-aware runner before deleting.
+    let info;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      info = await callTool('github_api', { method: 'GET', path: `/repos/${backupRepo}`, fields: ['private', 'visibility'] });
+      if (!info.error || !/RUNNER_STARTING|retryable/i.test(info.error)) break;
+      await sleep(Number(process.env.RETRY_MS) || 20000);
+    }
+    const meta = info.data?.data ?? info.data;
+    if (meta?.private !== true || meta.visibility && meta.visibility !== 'private') throw new Error('An accessible private backup repository is required');
+    if (args.archive_logs) {
+      const probe = await callTool('actions_cleanup', { ...args, dry_run: true });
+      if (probe.data?.archive_ready !== true) throw new Error('Archive preflight failed; check runner version, configuration and permissions');
+    }
     const b = await backupRuns({ callTool, owner: args.owner, repo: args.repo, keep: args.keep_latest, workflow: args.workflow || "",
       backupRepo, waitMs: Number(process.env.RETRY_MS) || 20000 });
     if (b.error) { say(`**FAIL** (backup; nothing was deleted): ${hide(b.error)}`); process.exit(1); }
@@ -67,6 +83,7 @@ if (!args.dry_run) {
   }
 }
 const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
+let failures = 0;
 let last = null;
 for (let i = 0; i < 60; i++) {
   const r = await callTool("actions_cleanup", args);
@@ -77,15 +94,18 @@ for (let i = 0; i < 60; i++) {
     process.exit(1);
   }
   last = r.data;
+  failures += last.errors?.length || 0;
   tot.batches++;
   tot.runs += last.deleted_runs || 0; tot.logs += last.deleted_logs || 0; tot.artifacts += last.deleted_artifacts || 0;
   if (last.dry_run || last.done) break;
   if (last.stopped) { await sleep(60000); }
   if (last.below_run_id) args.below_run_id = last.below_run_id;
+  else if (!last.stopped && !last.remaining) delete args.below_run_id;
 }
 if (!last) { say("**FAIL**: the runner never answered"); process.exit(1); }
 say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`);
 say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
 if (args.dry_run) say(`- would process: ${last.candidates} runs`);
 else say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches; done: ${last.done}; errors in last batch: ${last.errors.length}`);
-if (!args.dry_run && !last.done) process.exit(1);
+if (failures) say(`- errors across batches: ${failures}; retry from the top`);
+if (!args.dry_run && (!last.done || failures)) process.exit(1);

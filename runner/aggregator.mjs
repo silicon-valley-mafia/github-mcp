@@ -178,9 +178,11 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       let why = null;
       try {
         res = await fetchImpl(target, {
+          ...(opts.signal ? { signal: opts.signal } : {}),
           method, headers, body: rawBody ? opts.rawBody : body === undefined ? undefined : JSON.stringify(body),
         });
       } catch (e) {
+        if (opts.signal?.aborted) throw e;
         if (i + 1 >= tries) { if (i) ghRetryStats.gave_up++; throw e; }
         why = `network: ${String((e && e.message) || e).slice(0, 80)}`;
         res = undefined;
@@ -207,6 +209,16 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
     };
     if (opts.raw) {
       if (!res.ok) throw fiveXX(ghError(res.status, await res.text().catch(() => ""), res.headers));
+      if (opts.maxRawBytes && res.body) {
+        const parts = [];
+        let length = 0;
+        for await (const part of res.body) {
+          length += part.length;
+          if (length > opts.maxRawBytes) throw new Error('Raw response exceeds size limit');
+          parts.push(part);
+        }
+        return Buffer.concat(parts, length);
+      }
       return Buffer.from(await res.arrayBuffer());
     }
     const text = await res.text();
