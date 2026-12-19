@@ -1,3 +1,4 @@
+import {followState} from './rules-follow.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -92,7 +93,16 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
   // Dedicated pull credentials must not be inherited by tools or subprocesses.
   delete env.MCP_RULES_ADMIN_TOKEN;delete env.MCP_RULES_REPO_TOKEN;
   fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  let started=false;
+  async function record(e){
+    if(!audit?.enabled)return;
+    if(audit.run)await audit.run({params:{name:e.tool,arguments:{}}},e,add=>add({outcome:e.outcome}));
+    else await audit.add([e]);
+  }
+  const binding=hash(JSON.stringify([names,remote.map(s=>s.binding),file?path.resolve(env.MCP_RULES_FILE):null]));
+  const follow=followState({dir,load,save,log,env,binding,record});
   const command=argv[0];
+  if(command==='--rules-follow'){follow.request(argv[1],load(statusFile));return null;}
   if(command==='--sync'){save(path.join(folder,'sync.json'),{id:randomUUID()});return null;}
   if(command==='--approve-rules') {
     const digest=argv[1];
@@ -101,6 +111,9 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
       const state=load(s.cache);
       if(state?.binding===s.binding&&state.waiting===digest){save(approval,{binding:s.binding,digest});return null;}
     }
+    const state=load(statusFile);
+    const item=state?.conflicts?.find(c=>c.waiting===digest);
+    if(item&&state.binding===binding){save(approval,{binding,digest,id:item.id});return null;}
     fail('no matching pending digest');
   }
   const previous=load(statusFile);
@@ -115,12 +128,14 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
   }
   remote.forEach(restore);
   let busy,closed=false,timer,watch,audit,lastSync=load(path.join(folder,'sync.json'))?.id;
-  const layers=()=>names.flatMap(name=>name==='file'?[{name,doc:file.snapshot()}]:remote.find(r=>r.name===name).docs.map(doc=>({name,doc})));
+  const layers=()=>names.flatMap(name=>name==='file'?[{name,doc:file.snapshot(),machine:true}]:
+    remote.find(r=>r.name===name).docs.map((doc,i,docs)=>({name,doc,held:i<docs.length-1})));
+  function reconcile(){follow.update(layers(),started);save(statusFile,stats());}
   function stats() {
     const sources=layers(),ids=new Set(['local',...sources.flatMap(s=>Object.keys(s.doc.connections))]);
     return {sources:names,digests:Object.fromEntries(names.map(n=>[n,n==='file'?file.digest():hash(remote.find(s=>s.name===n).texts.at(-1))])),
-      differences:[...ids].filter(id=>compose(sources,id).differences.length).length,
-      waiting:remote.filter(s=>s.waiting).map(s=>({source:s.name,digest:s.waiting}))};
+      differences:[...ids].filter(id=>{const v=compose(sources,id,follow.options(id));return v.conflict||v.differences.length;}).length,
+      ...follow.status(),waiting:[...follow.status().waiting,...remote.filter(s=>s.waiting).map(s=>({source:s.name,digest:s.waiting}))]};
   }
   function publish(s,texts,waiting,at) {
     const docs=texts.map(parse);
@@ -129,9 +144,16 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
     else log(`rules ${s.name}: applied ${hash(texts.at(-1))}`);
   }
   function approve() {
+    if(load(path.join(dir,'rules-follow-request.json')))reconcile();
     const a=load(approval);if(!a)return;
+    if(a.id){
+      reconcile();
+      if(follow.approve(a)){fs.unlinkSync(approval);reconcile();}
+      else {fs.unlinkSync(approval);log('rules: stale follow approval ignored');}
+      return;
+    }
     for(const s of remote)if(s.waiting&&s.waiting===a.digest&&s.binding===a.binding) {
-      fs.unlinkSync(approval);publish(s,[s.texts.at(-1)],null,s.at);save(statusFile,stats());break;
+      fs.unlinkSync(approval);publish(s,[s.texts.at(-1)],null,s.at);reconcile();break;
     }
   }
   async function refresh(s) {
@@ -150,24 +172,26 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
     }
   }
   function sync() {
-    return busy??=Promise.all(remote.map(refresh)).then(()=>{if(!closed)save(statusFile,stats());}).finally(()=>{busy=null;});
+    return busy??=Promise.all(remote.map(refresh)).then(()=>{if(!closed)reconcile();}).finally(()=>{busy=null;});
   }
   await sync();approve();
   const request=()=>sync().catch(()=>log('rules: sync failed; check cache permissions'));
   function start(sink) {
-    audit=sink;file?.start(sink);
+    audit=sink;started=true;file?.start(sink);reconcile();
     let lastFile=file?.digest();
     timer=setInterval(request,1800000);timer.unref();
     process.on('SIGHUP',request);
     watch=setInterval(()=>{
       try {
         approve();const id=load(path.join(folder,'sync.json'))?.id;
-        if(file&&lastFile!==file.digest()){save(statusFile,stats());lastFile=file.digest();}
+        if(file&&lastFile!==file.digest()){reconcile();lastFile=file.digest();}
         if(id&&id!==lastSync){lastSync=id;request();}
       } catch {log('rules: cannot read local approval or sync request');}
     },1000);watch.unref();
   }
-  return {start,stats,sync,approve,decide:(conn,msg)=>localDecision(layers(),conn.replace(/^http:/,''),msg,env,Date.now(),rateOk),
-    async record(e){if(!audit?.enabled)return;if(audit.run)await audit.run({params:{name:e.tool,arguments:{}}},e,add=>add({outcome:e.outcome}));else await audit.add([e]);},
+  return {start,stats,sync,approve,record,decide(conn,msg){
+    const id=conn.replace(/^http:/,'');
+    return localDecision(layers(),id,msg,env,Date.now(),rateOk,follow.options(id));
+  },
     close(){closed=true;clearInterval(timer);clearInterval(watch);process.off('SIGHUP',request);file?.close();}};
 }
