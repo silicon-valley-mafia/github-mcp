@@ -28,6 +28,7 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
   async function session() {
     const identity=Object.freeze({v:PC.version,connection_id,boot_id,generation:++generation});
     const controller=new AbortController(),{signal}=controller;
+    let channel;
     const post=(type,data)=>send(identity,type,data,signal);
     let live=false,timer,reason,beating=false,deadline=now()+PC.leaseMs;
     function drop(error) {
@@ -53,9 +54,31 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
         try {response=await execute(request);} catch { /* never expose the local exception */ }
         if(!response || response.id!==request.id)code='OUTCOME_UNKNOWN';
       }
+      const payload=code?{call_id,code}:{call_id,response};
+      if(channel) {
+        // Never answer through a replacement session, even after a long call.
+        if(!channel.reply(payload))log('OUTCOME_UNKNOWN');
+        return;
+      }
       if(signal.aborted || now()>=deadline) {log('OUTCOME_UNKNOWN');drop(refusal('PC_OFFLINE'));return;}
-      try {await post('reply',code?{call_id,code}:{call_id,response});}
+      try {await post('reply',payload);}
       catch(e) {log('OUTCOME_UNKNOWN');drop(e);}
+    }
+    function admit(msg) {
+      if(recent.has(msg.call_id))throw refusal('PC_PROTOCOL');
+      recent.add(msg.call_id);
+      if(recent.size>4096)recent.delete(recent.values().next().value);
+      const task=answer(msg).catch(e=>channel?channel.fail():drop(e));
+      active.add(task);task.then(()=>active.delete(task));
+    }
+    if(transport.mode==='ws') {
+      channel=transport.open(identity,{onCall:admit,onPong:()=>{failures=0;}});
+      current=async()=>{channel.drain();await settle();channel.finish();};
+      const error=await channel.done;
+      current=null;
+      await settle();
+      if(!stopping())throw error;
+      return;
     }
     async function drain() {
       if(!live)return;
@@ -73,11 +96,7 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
         if(signal.aborted)break;
         if(now()>=deadline)throw refusal('PC_OFFLINE');
         if(msg.type==='idle')continue;
-        if(recent.has(msg.call_id))throw refusal('PC_PROTOCOL');
-        recent.add(msg.call_id);
-        if(recent.size>4096)recent.delete(recent.values().next().value);
-        const task=answer(msg).catch(drop);
-        active.add(task);task.then(()=>active.delete(task));
+        admit(msg);
       }
     } catch(e) {if(!signal.aborted)drop(e);}
     finally {
