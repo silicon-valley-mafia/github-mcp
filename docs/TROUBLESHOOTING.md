@@ -130,6 +130,72 @@ Writes to one branch run one at a time, in two layers:
 | Tests fail: "stale pages" / "no docs/commands/notes/<name>.md" | the per-command reference is generated, and every tool of this server needs a hand-written note | write `docs/commands/notes/<name>.md` (sections When to use, Example call, Example reply, Limits and refusals, Related), run `node scripts/gen-commands-doc.mjs`, commit `docs/commands/`. |
 | A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
+## Durable journal (preview)
+
+Only with `MCP_AUDIT_DURABLE=1` in local mode ([JOURNAL.md](JOURNAL.md)). "Halted" means: publishing of that
+stream stopped, the data stays in the journal, and stderr has
+`journal drain: audit stream <id> halted: <code> (data kept)`. Fix the cause, then restart the server. "Retried"
+means the drain tries again by itself with a growing wait; act only if it does not go away.
+
+**At start**
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`, server exits | this Node has no `node:sqlite` (Node 20, or 22 before 22.13) | Use Node 22.13 or newer, or unset `MCP_AUDIT_DURABLE`. |
+| `MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`, server exits | no usable destination (`AUDIT_SINK=off`; `repo` without `MCP_AUDIT_UPLOAD_AUTH`; repository not private or not reachable on the first start), a journal setting outside its range, or the journal folder cannot be opened (not private, damaged, another audit writer already runs on it) | Check the settings table in [JOURNAL.md](JOURNAL.md). Make sure only one server uses this `MCP_JOURNAL_DIR`. On Linux / macOS the folder and its files must belong to you with no access for others. |
+
+**A call fails**
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `AUDIT_STORAGE_FULL` | the audit record could not be stored: journal at its size limit, 8,192 records waiting, disk below the free-space floor, or the journal file is busy or failing. A writing call was **not** run; a read-only call ran but its reply is withheld | Look at `server_info` -> `audit_durable.backlog` and at stderr for a halted or retrying drain. Free disk space or fix the destination; the backlog drains by itself and calls work again. Raise `MCP_JOURNAL_MAX_MIB` only if the disk has room. |
+| `OUTCOME_UNKNOWN` | a writing call ran, but its outcome record could not be stored | Do not repeat blindly: check the target (branch, file, issue) first. The next start writes an `outcome_unknown` line for it. |
+| An audit line with `"code": "outcome_unknown"` | the server stopped between a writing call and its outcome record | Check what that call did; the log cannot know. |
+| `AUDIT_INVALID` | the call could not be turned into an audit event | Report it with the tool name; the call was not run. |
+
+**Journal file.** A code that halts shows on stderr in lower case (`halted: journal_corrupt`). `journal_locked` and `journal_io` are retried without a log line. A call itself only ever fails with the codes above.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `JOURNAL_LOCKED` / `journal_locked` | the SQLite file was busy longer than the short wait | Retried. If it stays: another program holds the file (a second server, a backup or sync tool). Stop it. |
+| `JOURNAL_IO` / `journal_io` | a read or write of the journal failed (disk full, I/O error) | Retried. Free space, check the disk. |
+| `journal_full` | internal reason behind `AUDIT_STORAGE_FULL`: no room for a new record; nothing was evicted | Same as `AUDIT_STORAGE_FULL`. |
+| `JOURNAL_CORRUPT` | the file is not a valid journal, or a sealed batch no longer matches its checksum | Halted. Stop the server, **keep** the whole journal folder (copy it), then restore it from a backup or start with a new empty `MCP_JOURNAL_DIR`. |
+| `JOURNAL_UNSAFE` | the journal folder or a file is not private, not yours, or not a plain file | Fix owner and permissions (folder `0700`, files `0600`), remove links. |
+| `JOURNAL_SCHEMA` | the file is not a journal, or was made by a newer version | Use the matching version, or another folder. |
+| `JOURNAL_CONFIG` | SQLite could not switch on WAL with full sync on this file system | Put `MCP_JOURNAL_DIR` on a local disk. |
+| `JOURNAL_ARGUMENT` | a setting is outside its range (`MCP_UPLOAD_BATCH_*`) or an internal call was wrong | Correct the setting. |
+| `JOURNAL_STATE` | a batch was asked to do a step out of order | Halted. Keep the journal folder and report it. |
+| `drain_locked` | another drain holds this journal | Nothing: it waits and takes over when the other is gone (at the latest 120 s after its last heartbeat). If no other server should be running, find and stop it. |
+
+**GitHub destination**
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `rate_limited` | GitHub's primary or secondary rate limit | Retried after the wait GitHub asked for (at most one hour). |
+| `github_request_failed`, `incomplete_tree`, `retry_exhausted` | network or server error; a folder listing came back incomplete; five attempts lost against other pushes | Retried. If `retry_exhausted` repeats, something else pushes to that branch all the time. |
+| `dest_mismatch` | the repository is not private any more, is gone, or its ID is not the one the stream was bound to; or the branch name is not valid | Halted. Make the repository private again or restore access. Records of this stream never go anywhere else; to log to another repository change `AUDIT_LOG_REPO` (new records start a new stream). |
+| `receipt_divergent` | receipts, checkpoint and data in the repository do not fit the batch: a rollback, a manual edit, a file where a folder should be, or another digest for the same range | Halted. Do not delete receipts. Follow [journal-recovery.md](journal-recovery.md). |
+| `legacy_inventory_limit` | an old flat receipt folder has more than 8,192 entries and no checkpoint | Halted. See [journal-recovery.md](journal-recovery.md). |
+| `http_401`, `http_403`, `http_404` | the upload identity was refused, or the branch does not exist | Halted. Renew the token or permissions (Contents: write), create the branch, restart. |
+| `missing_token`, `invalid_auth`, `unpinned_client` | `MCP_AUDIT_UPLOAD_AUTH` is missing or wrong, or its credential is not set | Halted. Set it to `token`, `main` or `app` with the matching credential ([LOCAL.md](LOCAL.md), "Upload identities"). |
+| `app_config`, `app_key`, `app_installation`, `app_scope`, `app_grant` | GitHub App settings, key file, installation or granted permissions are wrong | Halted. See [LOCAL.md](LOCAL.md), "Upload identities". |
+| `invalid_batch` | a sealed batch failed its own check before sending | Halted. Keep the journal folder and report it. |
+
+**File destination** (`AUDIT_SINK=file`)
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `LEGACY_ROOT_UNMIGRATED` | the folder has files but no `.mcp-drain-owner` marker (for example day files of the ordinary file log), or the marker is wrong | Halted. Point `AUDIT_FILE_DIR` at a new, empty folder, or follow [journal-recovery.md](journal-recovery.md). Never create the marker by hand. |
+| `root_locked` | another process is writing this folder, or an ordinary file-log writer is active in it | Retried. A claim left by a dead process expires after 120 s. |
+| `disk_full` | no space or quota | Retried. Free space. |
+| `file_io` | a file error. Passing ones (busy, interrupted, missing entry, I/O error) are retried; any other one halts | If stderr shows `halted: file_io`: check the disk and the folder, then restart. |
+| `dest_mismatch` | the folder is gone, or its path now leads to another place than when the stream was bound | Halted. Restore the folder or mount; or choose a new folder (new stream). |
+| `receipt_divergent` | receipts, checkpoint, index or day files do not fit the batch | Halted. Restore the folder from one consistent backup; see [journal-recovery.md](journal-recovery.md). |
+| `unsafe_path` | a link or a non-folder inside the destination path | Halted. Remove the link. |
+| `read_only`, `access_denied`, `fs_unsupported` | read-only file system; no permission; the file system lacks hard links or similar | Halted. Use a writable local disk. |
+| `DRAIN_ROOT_OWNED` (ordinary file log, only with the test switch `MCP_JOURNAL_DRAIN_TEST=1`) | the ordinary writer was pointed at a folder the journal owns | Use another `AUDIT_FILE_DIR` for the ordinary log. |
+
 ## Still stuck
 
 Run the live checks in the Actions tab; each acts as a real client against your deployment and the run summary names

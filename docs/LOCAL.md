@@ -84,6 +84,9 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `UPLOAD_DIR` | `<scratch>/custom-mcp-uploads` | Where `upload_chunk` pieces wait. |
 | `MCP_DATA_DIR` | `%LOCALAPPDATA%\github-mcp` (Windows), `~/Library/Application Support/github-mcp` (macOS), `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` (Linux) | Files that should survive a restart (the file audit log). |
 | `LOCAL_LOG_TAIL` | off | `on` (with `LOG_KEEP_REPO`) = keep a short diagnostic tail of this server (fixed records, no console text) in your private log repository; see "Console tail" below. |
+| `MCP_AUDIT_DURABLE` | off | `1` = durable audit journal (preview, Node 22.13+): see "Durable journal" below and [JOURNAL.md](JOURNAL.md). Needs `AUDIT_SINK=file`, or `AUDIT_SINK=repo` with `MCP_AUDIT_UPLOAD_AUTH`. |
+| `MCP_JOURNAL_DIR` | `<MCP_DATA_DIR>/journal` | Folder of the journal files (only used with `MCP_AUDIT_DURABLE=1`). |
+| `MCP_JOURNAL_GROUP_MS`, `MCP_JOURNAL_MAX_MIB`, `MCP_JOURNAL_RESERVE_MIB`, `MCP_JOURNAL_MIN_FREE_MIB`, `MCP_JOURNAL_CLAIM_MODE`, `MCP_UPLOAD_BATCH_MIN_AGE_S`, `MCP_UPLOAD_BATCH_EVENTS`, `MCP_UPLOAD_BATCH_KIB` | see [JOURNAL.md](JOURNAL.md) | Tuning of the durable journal; no effect while it is off. |
 | `QUEUE`, `BRANCH_LOCK`, `OUTPUT_MAX_CHARS`, ... | as on the runner | The runner's other settings work the same ([OWNER-SETUP.md](OWNER-SETUP.md)). |
 
 The audit log records who / what / where (tool, repository, branch, path, result, duration), never file contents; an error no known kind fits also keeps a short cleaned message (see PERMISSIONS.md, "Audit log").
@@ -188,11 +191,15 @@ Rules the server enforces whatever the AI asks:
 Example (Claude Desktop `env`): `"RUN_COMMAND": "on", "RUN_COMMAND_ALLOW": "npm,node", "RUN_COMMAND_DIR": "/home/me/code"`.
 Check with `server_info`: the `run_command` section shows whether it is on, why not, and what is allowed.
 
-### Journal staging (not wired into local mode)
+### Durable journal (preview)
 
-The standalone batch API defaults to 128 events and 256 KiB. `MCP_UPLOAD_BATCH_EVENTS` and `MCP_UPLOAD_BATCH_KIB` each accept decimal integers from `1` to `4096`; invalid values fail opening the batch API with `JOURNAL_ARGUMENT`.
+Off by default. With `MCP_AUDIT_DURABLE=1` every audit event is written to a local SQLite journal before the
+reply goes back, and a background drain copies it to the audit destination (`AUDIT_SINK=file`, or `AUDIT_SINK=repo`
+with `MCP_AUDIT_UPLOAD_AUTH` set), each batch exactly once. It needs Node 22.13 or newer; on an older Node the
+server prints one line and exits. With the switch off nothing here changes.
 
-TODO (row 10, before wiring): acknowledge and prune destination-bound streams only after receipt verification. Persist the sealed sequence frontier before deleting batches so restart cannot lose it. Until then, sealed bound records remain on disk and charged to the sink.
+How it works, every setting, the file layout, error codes and known limits: [JOURNAL.md](JOURNAL.md).
+Recovery steps: [journal-recovery.md](journal-recovery.md).
 
 ## How it differs from the hosted server
 
