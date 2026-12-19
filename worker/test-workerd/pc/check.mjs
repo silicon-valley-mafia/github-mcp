@@ -24,6 +24,14 @@ if (process.send) {
   const transport = pcTransport({ MCP_PC_URL: origin, MCP_PC_CONNECTION_ID: 'home',
     MCP_PC_TOKEN: process.env.MCP_PC_TOKEN, MCP_PC_TRANSPORT: mode }, undefined, ObservedSocket);
   assert.equal(transport.mode,mode);
+  // connectPC generates a new boot per process. Model a reconnect with the
+  // prior socket still open by supplying its next identity at the open seam.
+  // The actual transport still constructs, validates and sends every frame.
+  if (mode === 'ws' && process.argv[3]) {
+    const open = transport.open;
+    transport.open = (identity,callbacks) => open({...identity,
+      boot_id:process.argv[3], generation:Number(process.argv[4])},callbacks);
+  }
   if (mode === 'http') {
     const send = transport.send;
     transport.send = async (...args) => {
@@ -42,16 +50,22 @@ if (process.send) {
   try { await main(); } finally { for (const child of children) child.kill('SIGKILL'); }
 }
 
-async function start(mode) {
-  const p = fork(new URL(import.meta.url),[mode]);
+async function start(mode, prior, refused=false) {
+  const args = prior ? [mode,prior[1],String(prior[2]+1)] : [mode];
+  const p = fork(new URL(import.meta.url),args);
   children.add(p);
   p.messages = [];
   p.on('message', m => p.messages.push(m));
   p.on('exit', () => children.delete(p));
   await until(() => p.messages.length || !children.has(p));
+  if (refused) {
+    await until(()=>p.messages.some(([type])=>type==='end'));
+    assert.deepEqual(p.messages,[['close',4409],['end','PC_STALE']]);
+    return;
+  }
   assert.equal(p.messages[0]?.[0],'registered',JSON.stringify(p.messages));
   p.identity = p.messages[0].slice(1);
-  assert.equal(p.identity[0],'home'); assert.equal(p.identity[2],1);
+  assert.equal(p.identity[0],'home'); assert.equal(p.identity[2],prior ? prior[2]+1 : 1);
   return p;
 }
 async function until(ok) {
@@ -106,11 +120,17 @@ async function main() {
         assert.deepEqual(after.attachment,p.identity);
         assert.equal(p.messages.length,1,'unexpected reconnect');
       });
+      await check('ws competing boot refused 4409',async()=>{
+        await start(mode,null,true);
+        assert.deepEqual((await observe()).attachment,p.identity);
+        await call(mode,p);
+      });
       const replacement = await check('ws replacement 4409',async()=>{
-        const next = await start(mode);
+        const next = await start(mode,p.identity);
         await until(()=>p.messages.some(([type])=>type==='end'));
         assert.deepEqual(p.messages.slice(1),[['close',4409],['end','PC_STALE']]);
-        assert.notEqual(next.identity[1],p.identity[1]);
+        assert.equal(next.identity[1],p.identity[1]);
+        assert.deepEqual((await observe()).attachment,next.identity);
         await call(mode,next); return next;
       });
       await check('ws kill -> PC_OFFLINE',async()=>{
