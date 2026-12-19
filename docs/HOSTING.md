@@ -129,3 +129,13 @@ public `/health` page does not show that name.
 3. Give `MCP_GH_PAT` only the repositories and permissions the clients need; set `ALLOWED_OWNERS`.
 4. Leave `RUN_COMMAND_HTTP` off unless every key holder may run programs on that machine.
 5. Watch `server_info` -> `http`: counts of refused keys / origins / oversize calls since start.
+
+## PC mode (preview, off by default)
+
+Use a separate test Worker. Only the exact Worker setting `PC_PROVIDER=on` selects PC-only routing for the deployment. Leave it unset for normal Actions hosting. There is no automatic cloud fallback. In PC mode the Worker authenticates the MCP client, answers `initialize` locally and sends permitted `tools/list` and `tools/call` requests only to the assigned PC. The preview does not support Actions wake, administrative wake or handover, out-of-band files, tasks, hosted tool discovery wrappers or `full_app`. Do not reuse local session handles across providers. Keep permission profiles enabled and use a dedicated client connection for each PC.
+
+Provision `PC_CONNECTIONS` as a Worker secret containing a JSON object keyed by the connector's `MCP_PC_CONNECTION_ID`. Each value contains `principal` (the existing 16-character lowercase hexadecimal Worker connection ID) and `sha256` (64 lowercase hexadecimal characters, the SHA-256 of the dedicated connector token, UTF-8 without a newline). IDs and token hashes must be unique. Never store the raw token in the Worker. Use a random 32–512 printable ASCII character token without spaces, not a GitHub credential. Use HTTPS `POST /pc/connect`. An invalid mapping cannot select Actions. See [PC protocol v1](PC-PROTOCOL.md).
+
+Heartbeats every 15 seconds maintain a 60-second lease. One poll waits up to 20 seconds. Up to 16 calls can be outstanding, with 8 MiB per envelope and 16 MiB total waiting payload. `PC_CALL_TIMEOUT_S` defaults to 60 seconds (5–300). No offline queue or automatic replay. Retired boots are fenced for 30 days. [Troubleshooting](TROUBLESHOOTING.md#pc-provider-preview) explains caller errors.
+
+The `PC_HUB` binding uses a new SQLite Durable Object class (`PcHub`, migration `v6`). No provider requests or heartbeat writes occur by default. Budget shared Free capacity before enabling: one continuously polling PC can consume 11,059.2 of 13,000 GB-s/day and makes about 10,080 idle exchanges/day. Do not assume capacity for a second continuously active PC. To roll back, stop the connector and remove the opt-in; preserve the binding, class export and migration history. Removing the opt-in restores Actions routing for new requests.
