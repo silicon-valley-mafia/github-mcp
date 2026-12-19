@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import {realpathSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {identity,claimStale} from './journal-claim.mjs';
+import {identity,reapClaim,scopedClaimName} from './journal-claim.mjs';
 import {projectBytes,receiptPath,parseReceipt,verifyReceipt,daySeparator,frontier} from './journal-receipt.mjs';
 
 const chunk = 65536;
@@ -59,24 +59,23 @@ async function syncDir(dir) {
 
 // OS start identity and the stale rule live in journal-claim.mjs (shared with the drain).
 let ownIdentity;
-const stale=(file,name)=>claimStale(file,name,'.mcp-lock-',leaseMs);
 
 // Create before listing, never steal a shared pathname. A failed unlink
 // retains this exact claim for reuse; a new acquisition gets a fresh name.
 // The in-memory guard covers reentry; worker isolates have different nonces.
-async function locked(root,point,work) {
+async function locked(root,point,work,env,log) {
   const key=rootKey(root);
   if (active.has(key)) fail('root_locked');
   active.add(key);
   let claim,beat,handle;
   try {
-    const start=await (ownIdentity??=identity(process.pid));
+    const start=env.MCP_JOURNAL_CLAIM_MODE==='lease'?null:await (ownIdentity??=identity(process.pid));
     const old=retained.get(key);
     if (old && await regular(old)) {
       claim=old;
       handle=await fs.open(claim,'r+');
     } else {
-      const file=path.join(root,`.mcp-lock-${process.pid}-${start??'unknown'}-${nonce}-${randomUUID()}`);
+      const file=path.join(root,await scopedClaimName('.mcp-lock-',process.pid,start,`${nonce}-${randomUUID()}`,env));
       handle=await fs.open(file,'wx+',0o600);
       claim=file;
     }
@@ -87,11 +86,10 @@ async function locked(root,point,work) {
     for (const other of await fs.readdir(root)) {
       if (other===path.basename(claim) || !other.startsWith('.mcp-lock-')) continue;
       const file=path.join(root,other);
-      if (!await stale(file,other)) fail('root_locked');
-      await fs.unlink(file).catch(ignoreGone);
+      if (!await reapClaim(file,other,'.mcp-lock-',leaseMs,env,log)) fail('root_locked');
     }
     if (!await stat(claim)) fail('root_locked');
-    return await work();
+    return await work(async()=>{ if (!await stat(claim)) fail('root_locked'); });
   } finally {
     clearInterval(beat);
     try {
@@ -138,6 +136,7 @@ async function atomic(ctx,p,data,kind,replace=false) {
   try {
     try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
     point(`${kind}-temp`,p);
+    await ctx.assertHeld?.();
     if (replace) await fs.rename(tmp,p);
     else await fs.link(tmp,p);
     point(`${kind}-${replace?'rename':'link'}`,p);
@@ -275,10 +274,12 @@ async function apply(ctx,{base,p,data,complete}) {
   const h=await fs.open(p,'r+');
   try {
     if (!complete) {
+      await ctx.assertHeld();
       await h.truncate(base.size);
       let n=0;
       while (n<data.length) {
         const len=n?data.length-n:Math.ceil(data.length/2);
+        await ctx.assertHeld();
         const {bytesWritten}=await h.write(data,n,len,base.size+n);
         match(bytesWritten);
         n+=bytesWritten;
@@ -355,10 +356,12 @@ async function project(ctx,{files,receipt},state) {
       await atomic(ctx,intent,json({receipt,bases:targets.map(t=>t.base)}),'intent',!!pending);
     else await syncDir(root);
     for (const t of targets) {
+      await ctx.assertHeld();
       await apply(ctx,t);
       point('after-target',t.p);
     }
     await parents(root,marker,true);
+    await ctx.assertHeld();
     await writeAt(index,pos,offsets);
     point('before-receipt',marker);
     await atomic(ctx,marker,json(receipt),'receipt');
@@ -376,7 +379,90 @@ async function project(ctx,{files,receipt},state) {
   return {state:result,code:result};
 }
 
-export async function publishBatch(batch,{point=()=>{}}={}) {
+// Only the drain enrolls roots. The marker is the last durable step, never
+// a substitute for proving the contents of an existing legacy directory.
+const ownerName='.mcp-drain-owner', ownerBytes='github-mcp-file-v1\n';
+const legacy='LEGACY_ROOT_UNMIGRATED';
+const requireEvidence=ok=>{ if (!ok) fail(legacy); };
+async function owned(root) {
+  const file=path.join(root,ownerName);
+  if (!await regular(file)) return false;
+  requireEvidence((await fs.readFile(file,'utf8'))===ownerBytes);
+  return true;
+}
+const scratch=n=>/^\.mcp-(?:lock-.+|[a-f0-9-]{36}\.tmp)$/.test(n);
+async function enroll(ctx) {
+  if (await owned(ctx.root)) return;
+  const names=await fs.readdir(ctx.root);
+  if (names.some(n=>n.startsWith('.mcp-legacy-'))) fail('root_locked');
+  requireEvidence(names.every(scratch));
+  await atomic(ctx,path.join(ctx.root,ownerName),ownerBytes,'owner');
+}
+
+// Explicit offline migration, one stream only. Exact sequence order plus full
+// file coverage is required. Never search a day for a matching repeated line.
+// A crash can leave only an exact prefix of the derived metadata; rerunning
+// revalidates the evidence and never replaces an existing divergent file.
+export async function migrateFileRoot(dir,batches,{env=process.env,point=()=>{},log=()=>{}}={}) {
+  if (env.MCP_JOURNAL_DRAIN_TEST!=='1') return halt('migration_disabled');
+  try {
+    const root=bindFileRoot(dir).realPath;
+    return await locked(root,point,async(assertHeld)=>{
+      if (await owned(root)) return {state:'already_migrated',code:'already_migrated'};
+      requireEvidence(Array.isArray(batches) && batches.length>0);
+      const ctx={root,point,assertHeld}, sizes=new Map(), expected=new Set(), parts=[Buffer.alloc(8)];
+      let through=0, sha, stream;
+      for (const batch of batches) {
+        let projection;
+        try { projection=projectBytes(batch); } catch { fail(legacy); }
+        const {receipt:r,files}=projection;
+        stream??=r.stream;
+        const d=batch.destination;
+        requireEvidence(d?.kind==='file' && typeof d.path==='string' && path.isAbsolute(d.path) &&
+          rootKey(bindFileRoot(d.path).realPath)===rootKey(root) &&
+          (d.realPath===undefined || rootKey(d.realPath)===rootKey(root)) &&
+          r.stream===stream && r.first===through+1 && batch.id===`${stream}/${r.first}-${r.last}`);
+        const marker=receiptPath(r), file=path.join(root,marker);
+        requireEvidence(await parents(root,file) && await regular(file) && verifyReceipt(parseReceipt(await fs.readFile(file)),r));
+        expected.add(marker);
+        const offsets=Buffer.alloc(slot*(r.last-r.first+1));
+        for (const [i,rel] of r.paths.entries()) {
+          const p=path.join(root,rel), start=sizes.get(rel)??0, data=files.get(rel);
+          requireEvidence(await parents(root,p) && await regular(p));
+          requireEvidence((await slice(p,start,data.length,point)).equals(data));
+          offsets.writeDoubleLE(start,i*slot);
+          checksum(r,rel,start).copy(offsets,i*slot+8);
+          sizes.set(rel,start+data.length); expected.add(rel);
+        }
+        through=r.last; sha=r.sha256; parts.push(offsets);
+      }
+      for (const [rel,size] of sizes) requireEvidence((await regular(path.join(root,rel)))?.size===size);
+      const folder=`.mcp-receipts/v1/${stream}/`;
+      const metadata=new Map([[folder+'offsets.bin',Buffer.concat(parts)],
+        [folder+'frontier.json',Buffer.from(json({through,sha,count:batches.length}))]]);
+      const missing=new Map(metadata);
+      async function walk(prefix='') {
+        for (const entry of await fs.readdir(path.join(root,prefix),{withFileTypes:true})) {
+          const rel=prefix+entry.name;
+          if (!prefix && scratch(rel) && entry.isFile()) continue;
+          if (entry.isDirectory()) { await walk(rel+'/'); continue; }
+          requireEvidence(entry.isFile());
+          if (metadata.has(rel)) {
+            requireEvidence((await fs.readFile(path.join(root,rel))).equals(metadata.get(rel)));
+            missing.delete(rel);
+          } else requireEvidence(expected.delete(rel));
+        }
+      }
+      await walk(); requireEvidence(expected.size===0);
+      for (const [rel,bytes] of missing) await atomic(ctx,path.join(root,rel),bytes,'migration');
+      await syncDir(path.join(root,folder));
+      await atomic(ctx,path.join(root,ownerName),ownerBytes,'owner');
+      return {state:'migrated',code:'migrated'};
+    },env,log);
+  } catch (e) { return e.reason==='receipt_divergent'?halt(legacy):classify(e); }
+}
+
+export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=>process.stderr.write(line+'\n')}={}) {
   const {kind,path:dir,realPath}=batch?.destination??{};
   if (kind!=='file' || typeof dir!=='string' || !path.isAbsolute(dir) || dir.includes('\0'))
     return halt('dest_mismatch');
@@ -397,10 +483,12 @@ export async function publishBatch(batch,{point=()=>{}}={}) {
     const pinned=realPath===undefined ? bindFileRoot(p).realPath : realPath;
     const root=bindFileRoot(p).realPath;
     if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
-    return await locked(root,point,async()=>{
+    return await locked(root,point,async(assertHeld)=>{
       await point('locked',root);
-      return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
-    });
+      await assertHeld();
+      if (env.MCP_JOURNAL_DRAIN_TEST==='1' || env.MCP_AUDIT_DURABLE==='1') await enroll({root,point,assertHeld});
+      return project({root,point,assertHeld,tail:projection.sink==='tail'},projection,batch.state);
+    },env,log);
   } catch (e) { return classify(e); }
 }
 
