@@ -6,6 +6,7 @@ import os from 'node:os';
 import {createHash} from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
+import {claimScope,scopedClaimName} from '../journal-claim.mjs';
 import {publishBatch,readDay,bindFileRoot} from '../journal-file.mjs';
 import {makeFileAppend} from '../audit-sink.mjs';
 import {cleanEvent} from '../audit.mjs';
@@ -438,7 +439,8 @@ test('D1 live unrelated pid with different OS start identity is stale',async t=>
   try {
     await once(proc,'spawn');
     const wrong=win?'win1':process.platform==='linux'?'linux0':'ps'+'0'.repeat(64);
-    put(dir,`.mcp-lock-${proc.pid}-${wrong}-abc`,'');
+    if (!await claimScope()) return t.skip('OS boot scope unavailable');
+    put(dir,await scopedClaimName('.mcp-lock-',proc.pid,wrong,'abc',{}),'');
     await check(b);
     assert.equal(proc.exitCode,null);
     assert.deepEqual(claims(dir),[]);

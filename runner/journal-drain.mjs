@@ -228,6 +228,9 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
   return {
     tick,
     start() { if (!started && !stopping) { started = true; schedule(0); } },
+    // The claim fences publication, not admission. Separate SQLite handles
+    // serialize bind/append transactionally: bind pins the destination and
+    // append checks the active stream inside the sequence-allocation transaction.
     // Producer path with the same bounded lock retry. A refusal (journal_full, still locked
     // after the retries) rejects; an accepted record is never dropped afterwards.
     append: (stream, kind, value) => locked(() => journal.append(stream, kind, value)),
