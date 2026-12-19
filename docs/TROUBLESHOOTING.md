@@ -139,6 +139,7 @@ See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Act
 | `PC_CONFIG` | Check the Worker origin, connection ID and dedicated secret. Unset `MCP_HTTP_PORT`. |
 | `PC_AUTH` | The Worker refused authentication or authorization (401 or 403). Check the shared secret and connection grant before restarting. |
 | `PC_STALE` | A registration, call or response belongs to a different or expired generation. Stop duplicate connectors, wait for the old 60-second lease to expire, then restart. |
+| `PC_BAD_VERSION` | The connector and Worker disagree on the protocol version. Use matching [PC v1](PC-PROTOCOL.md) versions and restart. The connector exits without retrying. |
 | `PC_PROTOCOL` | Check the `/pc/connect` endpoint and PC v1 compatibility. Check for malformed or duplicate calls and the 8 MiB message limit. |
 | `PC_OFFLINE` | Check connectivity and Worker availability. The foreground connector retries transient failures with backoff; start it manually if it is not running. |
 | `PC_DRAINING` | Shutdown has begun. This new call was refused; wait for a fresh registration. |

@@ -95,8 +95,11 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
       try {await session();}
       catch(e) {
         if(stopping())return;
-        if(['PC_AUTH','PC_STALE','PC_PROTOCOL'].includes(e?.code))throw refusal(e.code);
+        if(['PC_AUTH','PC_STALE','PC_PROTOCOL','PC_BAD_VERSION'].includes(e?.code))throw refusal(e.code);
         log('PC_OFFLINE');
+        // An expired, unreplaced lease is not a retired boot. Start a fresh
+        // session at N+1, never replay the operation that received the 503.
+        if(e?.reregister && failures===0) { failures++;continue; }
         const ms=Math.min(30000,baseMs*2**Math.min(failures++,10));
         await wait(ms,undefined,{signal:shutdown.signal}).catch(()=>{});
       }

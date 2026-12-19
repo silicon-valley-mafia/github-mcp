@@ -164,7 +164,7 @@ These logs remain RAM previews, not durable queues. `server_info.sinks.audit` an
 
 ## PC connector (preview)
 
-Use this only with a **trusted Worker** that implements PC v1, authenticates clients and checks their tool permissions.
+Use this only with a **trusted Worker** that implements [PC v1](PC-PROTOCOL.md), authenticates clients and checks their tool permissions.
 The Worker can submit calls to this runner with its local permissions. Do not point it at an untrusted origin.
 The connector does not install a service, listen on a port, wake a sleeping PC or automatically start, cancel
 or hand work to GitHub Actions. With `MCP_PC_CONNECT` unset or `0`, ordinary stdio and HTTP are unchanged.
