@@ -110,12 +110,14 @@ export class PolicyPublisher {
   setMode(mode,expected) {
     return this.#run(async()=>{
       const state = this.#state();
+      if (state.active || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};
       const head = await this.#core.read();
       if (!expected || expected !== head.digest || !documentOf(head.text) ||
           expected !== await hash(await this.#kv.get('profiles','text'))) return {ok:false,code:'digest_mismatch'};
       if (state.mode !== 'book') state.published = [];
+      delete state.lastClassic;
       state.mode = mode;
       state.epoch=(state.epoch||0)+1;
       state.fenced = false;
@@ -185,14 +187,23 @@ export class PolicyPublisher {
       return this.#info(state);
     });
   }
-  // Serialize the last classic put with setMode. Never publish a request
-  // prepared against the previous writer after a successful flip.
-  classicPut(text,epoch) {
-    return this.#run(async()=>{
+  // Serialize the last classic put with setMode without making the Book a KV writer.
+  // An interrupted classic put leaves a fail-closed interlock until a
+  // confirmed release. Never expire a potentially live write by wall clock.
+  beginClassic(epoch) {
+    return this.#run(()=>{
       const state=this.#state();
-      if (state.mode==='book' || (state.epoch||0)!==epoch) return false;
-      await this.#kv.put('profiles',text);
-      return true;
+      if (state.mode==='book' || (state.epoch||0)!==epoch || state.active) return null;
+      state.active=crypto.randomUUID();this.#save(state);return state.active;
+    });
+  }
+  endClassic(token,digest) {
+    return this.#run(()=>{
+      const state=this.#state();
+      if (!token || state.active!==token) return false;
+      delete state.active;
+      if (digest) state.lastClassic=digest;
+      this.#save(state);return true;
     });
   }
   // Writer-specific read avoids changing classic read() or the MCP call path.

@@ -6,7 +6,7 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
-import { PolicyError, hasWriter, replayPolicy } from './policy-writer.js';
+import { PolicyError, hasWriter, replayPolicy, publishing } from './policy-writer.js';
 import { policyOn, policyPath, policyResponse, policyPanel, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
@@ -621,7 +621,11 @@ export async function handleAdmin(request, env, path, deps) {
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {
-    return await replayPolicy(env,()=>adminAttempt(request.clone(),env,path,deps));
+    const response=await replayPolicy(env,()=>adminAttempt(request.clone(),env,path,deps));
+    if (publishing(env) && response.ok && response.headers.get('content-type')?.includes('application/json')) {
+      return j({...await response.json(),publish_pending:true,warning:'saved, not yet in force (publishing)'});
+    }
+    return response;
   } catch (e) {
     if (e instanceof PolicyError) return j({error:e.message},e.status);
     throw e;
@@ -1629,7 +1633,7 @@ if(a==="noexp"){g("expires_at").value="";return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
 let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",profs[id]||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
 msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
-const {s,d}=res;if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
+const {s,d}=res;${copy ? `if(s===200&&d.publish_pending){dirty=false;msg('<span class="err">saved, not yet in force (publishing)</span>');return}` : ''}if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
 msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};

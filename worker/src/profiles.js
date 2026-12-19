@@ -880,7 +880,7 @@ export async function keyId(key) {
 }
 
 // ---------- store (KV key "profiles": { version, seeded, connections: { [id]: profile } }) ----------
-import { hasWriter, readForWrite, replayPolicy, bookBase, bookPut } from './policy-writer.js';
+import { hasWriter, readForWrite, replayPolicy, bookBase, bookPut, guardedPut } from './policy-writer.js';
 export function loadForWrite(env, stop=false) {
   return hasWriter(env) ? readForWrite(env,loadProfiles,stop) : loadProfiles(env);
 }
@@ -927,7 +927,8 @@ export async function policyTxn(env, kind, data) {
   const put = value => env.STATE.put("profiles", value);
   const base = bookBase(data);
   if (base) return bookPut(env,kind,data,text,base,put);
-  await put(text);
+  if (hasWriter(env)) await guardedPut(data,text,put,kind);
+  else await put(text);
   notePolicyPut(env, data, text, kind);
 }
 

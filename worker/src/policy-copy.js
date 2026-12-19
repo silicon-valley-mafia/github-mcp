@@ -1,11 +1,12 @@
 // No policy writer here. Only read the literal KV text; never seed client keys.
+import { routeScope } from './policy-writer.js';
 import { followScope } from './policy-follow.js';
 import { keyId } from './profiles.js';
 import { policyDigests } from './policy-digest.js';
 
 export const policyOn = env => env.POLICY_COPY === 'on' && !!env.POLICY_BOOK && !!env.STATE;
 export const followOn = env => env.POLICY_FOLLOW === 'on' && policyOn(env);
-export const policyScope = env => followScope(env, followOn(env), book);
+export const policyScope = env => followOn(env) ? routeScope(followScope(env,true,book),book) : env;
 export const policyPath = '/admin/api/policy/';
 function book(env) {
   const namespace = env.POLICY_BOOK;
@@ -28,7 +29,10 @@ function metadata(value) {
   if (!Number.isSafeInteger(revision) || revision < 0 ||
       !(revision === 0 ? digest === null : validHash(digest)) ||
       !(last_seed_at === null || new Date(last_seed_at).toISOString() === last_seed_at)) throw new Error();
-  return {mode:'kv',revision,digest,last_seed_at};
+  const mode=value.mode;
+  if (!['kv','follow','book'].includes(mode)) throw new Error();
+  return {mode,revision,digest,last_seed_at,publish_pending:value.publish_pending===true,
+    behind:value.behind===true,fenced:value.fenced===true};
 }
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function rows(map,ids) {

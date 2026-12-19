@@ -390,7 +390,7 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
   const calls=[],jobs=[];let release,start;
   const pending=new Promise(r=>release=r),entered=new Promise(r=>start=r);
   const {env}=setup({POLICY_COPY:'on',POLICY_FOLLOW:'on',POLICY_BOOK:{idFromName:v=>v,
-    get:()=>({observe(base,text,kind){calls.push(kind);start();return pending;}})}});
+    get:()=>({writerRead:async()=>({mode:'kv',epoch:0}),beginClassic:async()=>1,endClassic:async()=>true,observe(base,text,kind){calls.push(kind);start();return pending;}})}});
   const ctx={waitUntil:p=>jobs.push(p)};
   env.STATE.m.set('profiles',JSON.stringify(proofDocument()));
   try {
