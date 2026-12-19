@@ -65,10 +65,12 @@ export class PcAuditInboxStore {
         const tables = this.#sql("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meta','records')");
         if (tables.length) {
           if (tables.length !== 2) throw Error();
+          // Occupancy is committed with each change. Only seek the two
+          // integer-key endpoints on wake; never read the waiting bodies.
           const m = this.#meta();
-          const [a] = this.#sql('SELECT COUNT(*) AS n, MIN(seq) AS lo, MAX(seq) AS hi, COALESCE(SUM(length(CAST(body AS BLOB))),0) AS bytes FROM records');
-          if (a.n !== m.rows || a.bytes !== m.bytes ||
-              (a.n && (a.lo !== m.released_through+1 || a.hi !== m.next_seq-1))) throw Error();
+          const [first] = this.#sql('SELECT seq FROM records ORDER BY seq LIMIT 1');
+          const [last] = this.#sql('SELECT seq FROM records ORDER BY seq DESC LIMIT 1');
+          if (m.rows ? first?.seq !== m.released_through+1 || last?.seq !== m.next_seq-1 : first) throw Error();
           return;
         }
         this.#sql(`CREATE TABLE meta(k INTEGER PRIMARY KEY CHECK(k=1), schema INTEGER NOT NULL,
@@ -92,7 +94,7 @@ export class PcAuditInboxStore {
         m.bytes > INBOX_DEFAULTS.bytes || !!m.rows !== !!m.bytes || m.day_admitted > INBOX_DEFAULTS.daily ||
         !iso(m.day+'T00:00:00.000Z') ||
         (m.gap_count ? (!iso(m.gap_first_at) || !iso(m.gap_last_at) || !nat(m.checkpoint) ||
-          !['inbox_full','day_limit'].includes(m.gap_code)) :
+          !['inbox_full','day_limit','unrecordable'].includes(m.gap_code)) :
           [m.gap_first_at,m.gap_last_at,m.gap_code,m.checkpoint].some(x => x !== null)) ||
         (m.released_through ? (!m.last_receipt || !proof(JSON.parse(m.last_receipt)) ||
           JSON.parse(m.last_receipt).last !== m.released_through) : m.last_receipt !== null)) throw Error();
@@ -105,27 +107,28 @@ export class PcAuditInboxStore {
   submit(event) {
     return this.#run(() => {
       const e = project(event);
-      if (e.code) return e;
       let extra = this.#extra, last = this.#last;
       const result = this.#storage.transactionSync(() => {
         const m = this.#meta(), stream = m.stream;
-        const [existing] = this.#sql('SELECT seq FROM records WHERE id=?',e.id);
+        const [existing] = e.code ? [] : this.#sql('SELECT seq FROM records WHERE id=?',e.id);
         if (existing) return {ok:true,stream,seq:existing.seq,duplicate:true};
         const day = this.#day(), daily = day === m.day ? m.day_admitted : 0;
         const gap = m.gap_count ? JSON.stringify({decision:'gap',code:m.gap_code,
           count:m.gap_count+extra,first_at:m.gap_first_at,last_at:last ?? m.gap_last_at,at_least:true}) : '';
-        const bytes = m.bytes + size(gap) + size(e.text);
-        const code = daily >= this.#limits.daily ? 'day_limit' :
+        const bytes = m.bytes + size(gap) + (e.code ? 0 : size(e.text));
+        const code = e.code ? 'unrecordable' : daily >= this.#limits.daily ? 'day_limit' :
           m.rows >= this.#limits.records || bytes > this.#limits.bytes ? 'inbox_full' : null;
         if (code) {
           const now = this.#now();
+          // Never retain any part of a rejected projection, even its timestamp.
+          const when = e.code ? new Date(now).toISOString() : e.at;
           if (!gap || now-m.checkpoint >= 60000) {
             this.#sql(`UPDATE meta SET gap_count=?,gap_first_at=COALESCE(gap_first_at,?),
               gap_last_at=?,gap_code=COALESCE(gap_code,?),checkpoint=?,day=?,day_admitted=? WHERE k=1`,
-              m.gap_count+extra+1,e.at,e.at,code,now,day,daily);
+              m.gap_count+extra+1,when,when,code,now,day,daily);
             extra = 0; last = undefined;
-          } else { extra++; last = e.at; }
-          return fail(code);
+          } else { extra++; last = when; }
+          return fail(e.code || code);
         }
         let seq = m.next_seq;
         if (gap) this.#sql('INSERT INTO records VALUES (?,?,?,?)',seq++,uuid(),last ?? m.gap_last_at,gap);
@@ -142,7 +145,9 @@ export class PcAuditInboxStore {
       return result;
     });
   }
-  peek({after=0,limit=128} = {}) {
+  peek(options = {}) {
+    if (!plain(options)) return fail('bad_range');
+    const {after=0,limit=128} = options;
     return this.#run(() => {
       const m = this.#meta();
       if (!nat(after) || !nat(limit) || !limit) return fail('bad_range');
@@ -158,7 +163,9 @@ export class PcAuditInboxStore {
         more:(records.at(-1)?.seq ?? Math.max(after,m.released_through)) < m.next_seq-1};
     });
   }
-  release({stream,through,receipt} = {}) {
+  release(options = {}) {
+    if (!plain(options)) return fail('bad_receipt');
+    const {stream,through,receipt} = options;
     return this.#run(() => this.#storage.transactionSync(() => {
       const m = this.#meta();
       if (stream !== m.stream) return fail('wrong_stream');

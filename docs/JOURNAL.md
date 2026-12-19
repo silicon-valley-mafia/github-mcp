@@ -291,7 +291,7 @@ Open points before this can be on by default:
 10. **Console tail** captures only the server's allowlisted diagnostic lines, not arbitrary stderr.
 11. **Hosted runner** does not use the journal.
 
-## Edge inbox (planned)
+## Edge inbox (preview, not connected)
 
 A refusal at the edge never reaches the PC journal. The isolated store is for those rule refusals, rate limits and declined confirmations, not for every PC-offline response. **Nothing sends it events yet.** No setting activates it in this release.
 
@@ -305,6 +305,8 @@ Each PC will have its own stream. A successful submit means SQLite committed the
 
 These are per-store limits, not account-wide quota guarantees. Invalid limits are rejected. A body over 2,048 bytes (2 KiB) returns `too_large`; malformed or unexpected fields return `bad_record`. At 00:00 UTC only the admission count resets. Release does not refund admissions. No age expiry or eviction makes space.
 
-`inbox_full` and `day_limit` start a counted gap. The next accepted event follows a gap record with the first reason, count and first/last recorded decision times. The gap uses the reserved slot, not a daily admission. Its first refusal is persisted immediately; additional refusals in that gap are checkpointed at most once per minute. A restart can lose uncheckpointed increments, so read the count as **at least** that many. Storage or metadata failure returns `unavailable`, not a successful admission.
+`inbox_full` and `day_limit` start a counted gap. `bad_record` and `too_large` also count, under `unrecordable`: the store records its own time and no rejected content. Do not retry these four refusals; the count measures attempts, not distinct IDs. The next accepted event follows a gap record with the first reason, count and first/last recorded times. The gap uses the reserved slot, not a daily admission. Its first refusal is persisted immediately; additional refusals in that gap are checkpointed at most once per minute. A restart can lose uncheckpointed increments, so read the count as **at least** that many. Storage or metadata failure returns `unavailable`, not a successful admission.
+
+The private `PC_INBOX` binding exposes only submit, peek, release and status by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting it. A null page request returns `bad_range`; a null release returns `bad_receipt`.
 
 Read in sequence order, up to 128 records and 256 KiB of encoded record array per page. Release only after the PC verifies publication. The store checks the stream and contiguous receipt range (`first`, `last`, `sha256`), not the remote destination. Repeating the last release is harmless; a wrong stream, range or receipt deletes nothing. Release removes the events and their IDs, retaining the last receipt and counters. Status shows occupancy, sequence progress, oldest time, UTC admissions and gap count, not event IDs or bodies.

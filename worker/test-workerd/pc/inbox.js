@@ -1,0 +1,58 @@
+// Local-only. Measure the actual SQL cursor after draining it, not just output rows.
+import { DurableObject } from 'cloudflare:workers';
+import { PcAuditInboxStore } from '../../src/pc-audit-inbox.js';
+
+const at = '2026-12-19T00:00:00.000Z';
+const event = {id:'e'.repeat(32),at,body:{at,conn:'a'.repeat(16),tool:'fixture',decision:'deny',code:'denied'}};
+function check(ok) { if (!ok) throw Error('inbox probe failed'); }
+export class Meter extends DurableObject {
+  #box;
+  #wakeReads;
+  constructor(ctx, env) {
+    super(ctx,env);
+    const storage=ctx.storage;
+    let reads=0;
+    this.#box=new PcAuditInboxStore({transactionSync:fn=>storage.transactionSync(fn),sql:{
+      exec(...args) {
+        const cursor=storage.sql.exec(...args);
+        const rows=cursor.toArray();
+        reads+=cursor.rowsRead;
+        return {toArray:()=>rows};
+      }
+    }});
+    this.#wakeReads=reads;
+  }
+  fill() {
+    // One RPC and one transaction, on a separate local object only.
+    const {sql}=this.ctx.storage, body=JSON.stringify(event.body);
+    this.ctx.storage.transactionSync(()=>{
+      for(let i=1;i<=1000;i++) sql.exec('INSERT INTO records VALUES (?,?,?,?)',i,i.toString(16).padStart(32,'0'),at,body);
+      sql.exec('UPDATE meta SET rows=1000,next_seq=1001,bytes=?,day_admitted=1000 WHERE k=1',1000*body.length);
+    });
+    return this.#box.status().rows;
+  }
+  measure() { return {reads:this.#wakeReads,rows:this.#box.status().rows}; }
+}
+export async function probeInbox(request,env,path) {
+  const box=env.PC_INBOX.get(env.PC_INBOX.idFromName('fixture'));
+  const meter=env.METER.get(env.METER.idFromName('full'));
+  if (path==='/inbox/write') {
+    check((await box.fetch('https://local.invalid/')).status===404);
+    const r=await box.submit(event);
+    check(r.ok && !r.duplicate && r.seq===1);
+    check(await meter.fill()===1000);
+    return new Response(r.stream);
+  }
+  const stream=await request.text();
+  const s=await box.status(), p=await box.peek({after:0});
+  check(s.stream===stream && s.rows===1 && s.next_seq===2 && s.released_through===0 && s.bytes===JSON.stringify(event.body).length);
+  check(p.records.length===1 && p.records[0].seq===1 && p.records[0].id===event.id && p.records[0].body.code==='denied');
+  const retry=await box.submit(event);
+  check(retry.duplicate && retry.seq===1 && retry.stream===stream);
+  const ack={stream,through:1,receipt:{first:1,last:1,sha256:'f'.repeat(64)}};
+  check((await box.release(ack)).released===1 && (await box.release(ack)).released===0);
+  check((await box.status()).rows===0);
+  const {reads,rows}=await meter.measure();
+  check(rows===1000 && Number.isSafeInteger(reads) && reads>0 && reads<=16);
+  return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'\n');
+}

@@ -16,11 +16,18 @@ const ack = (stream,first,last) => ({stream,through:last,receipt:{first,last,sha
 function fixture(t, limits) {
   const db = new DatabaseSync(':memory:');
   t.after(()=>db.close());
-  const state = {now:Date.parse(at),writes:0};
+  const state = {now:Date.parse(at),writes:0,reads:0};
   const storage = {
     sql:{exec(q,...args) {
       const stmt = db.prepare(q);
-      if (q.startsWith('SELECT')) return {toArray:()=>stmt.all(...args)};
+      if (q.startsWith('SELECT')) {
+        const rows = stmt.all(...args);
+        // Node lacks workerd's rowsRead. Charge scans by input, not output.
+        const scan = /FROM records/i.test(q) && !/WHERE |ORDER BY seq (DESC )?LIMIT 1$/i.test(q);
+        const rowsRead = scan ? db.prepare('SELECT COUNT(*) n FROM records').get().n : rows.length;
+        state.reads += rowsRead;
+        return {rowsRead,toArray:()=>rows};
+      }
       const {changes} = stmt.run(...args);
       // Include a conservative extra index write per inserted/deleted record.
       state.writes += changes * (/INTO records|DELETE FROM records/.test(q) ? 2 : 1);
@@ -150,10 +157,47 @@ check('UTF-8 body boundary, strict projection, token-like values never reach SQL
     assert.equal(box.submit(e).code,'bad_record');
   }
   assert.equal(box.submit(event(1,2049)).code,'too_large');
-  assert.equal(box.submit(event(1,2048)).seq,1);
-  assert.equal(box.status().bytes,2048);
+  assert.equal(box.submit(event(1,2048)).seq,2);
+  assert.equal(Buffer.byteLength(JSON.stringify(box.peek().records[1].body)),2048);
   assert.ok(!JSON.stringify(db.prepare('SELECT * FROM records').all()).includes(secret));
   assert.doesNotMatch(JSON.stringify(box.status()),/get_commit|"id"|"body"/);
+});
+check('wake reads at most five rows with 1,000 waiting and does not write',t=>{
+  const {box,open,state}=fixture(t);
+  for(let i=1;i<=1000;i++) assert.equal(box.submit(event(i)).seq,i);
+  const before=state.writes;
+  state.reads=0;
+  const next=open();
+  assert.ok(state.reads>0 && state.reads<=5);
+  assert.equal(next.status().rows,1000);
+  assert.equal(state.writes,before);
+});
+check('unrecordable gap survives restart, counts oversized input and stores no rejected values',t=>{
+  const {box,open,state,db}=fixture(t);
+  assert.equal(box.submit({...event(1),args:'private-fixture'}).code,'bad_record');
+  assert.equal(state.writes,1);
+  const next=open();
+  assert.equal(next.submit(event(2,2049)).code,'too_large');
+  assert.equal(state.writes,1);
+  assert.equal(next.submit(event(3)).seq,2);
+  assert.deepEqual(next.peek().records[0].body,{decision:'gap',code:'unrecordable',
+    count:2,first_at:at,last_at:at,at_least:true});
+  assert.equal(next.status().day_admitted,1);
+  for (const table of ['meta','records'])
+    assert.ok(!JSON.stringify(db.prepare('SELECT * FROM '+table).all()).includes('private-fixture'));
+});
+check('null arguments and changed replay proof refuse; released IDs are not retained',t=>{
+  const {box,state}=fixture(t);
+  const {stream}=box.submit(event(1));
+  assert.equal(box.peek(null).code,'bad_range');
+  assert.equal(box.release(null).code,'bad_receipt');
+  assert.equal(state.writes,3);
+  const a=ack(stream,1,1);
+  assert.equal(box.release(a).released,1);
+  a.receipt.sha256='c'.repeat(64);
+  assert.equal(box.release(a).code,'bad_receipt');
+  assert.equal(state.writes,6);
+  assert.deepEqual(box.submit(event(1)),{ok:true,stream,seq:2,duplicate:false});
 });
 check('failed commit rolls back both gap and record, and failed release deletes nothing',t=>{
   const {box,state}=fixture(t,{daily:1});

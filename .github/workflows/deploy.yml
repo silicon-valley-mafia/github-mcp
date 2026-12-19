@@ -161,6 +161,7 @@ jobs:
           TIMED_SHADOW_COHORT: ${{ vars.TIMED_SHADOW_COHORT }}
           POLICY_COPY: ${{ vars.POLICY_COPY }}
           POLICY_FOLLOW: ${{ vars.POLICY_FOLLOW }}
+          PC_AUDIT_INBOX: ${{ vars.PC_AUDIT_INBOX }}
         run: |
           # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
           # with every *.workers.dev address replaced.
@@ -168,6 +169,7 @@ jobs:
           [ -z "$pre" ] || { echo "::add-mask::$pre"; echo "::add-mask::${pre#https://}"; }
           rc=0
           extra=()
+          if [ -n "$PC_AUDIT_INBOX" ]; then extra+=(--var "PC_AUDIT_INBOX:$PC_AUDIT_INBOX"); fi
           for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT POLICY_COPY POLICY_FOLLOW; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log

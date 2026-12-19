@@ -842,8 +842,10 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
     ["v4", 'new_sqlite_classes = ["AuthGuard"]'], ["v5", 'new_sqlite_classes = ["TimedShadow"]'],
     ["v6", 'new_sqlite_classes = ["PcHub"]'],
     ["v7", 'new_sqlite_classes = ["PolicyBook"]'],
+    ["v8", 'new_sqlite_classes = ["PcAuditInbox"]'],
   ]);
-  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 7);
+  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 8);
+  assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "PC_INBOX"\nclass_name = "PcAuditInbox"\n/);
   assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "POLICY_BOOK"\nclass_name = "PolicyBook"\n/);
   assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "TIMED_SHADOW"\nclass_name = "TimedShadow"\n/);
   assert.equal((code(toml.replace(/^#.*$/gm, "")).join("\n").match(/TimedShadow/g) || []).length, 2, "binding + migration only");
@@ -853,16 +855,21 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
   assert.deepEqual(code(srcOf("worker-entry.js")), [
     'export * from "./index.js";', 'export { default } from "./index.js";', 'export { TimedShadow } from "./timed-shadow-entry.js";',
     'export { PolicyBook } from "./policy-book-entry.js";',
+    'export { PcAuditInbox } from "./pc-audit-inbox-entry.js";',
   ]);
-  // every bound class is exported by the entry: TimedShadow and PolicyBook by worker-entry.js, the others by index.js
+  // Deployment-only DurableObject subclasses stay out of the Node entry.
   const index = await import("../src/index.js");
-  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) if (!['TimedShadow','PolicyBook'].includes(cls)) assert.equal(typeof index[cls], "function", cls);
+  for (const [, cls] of toml.matchAll(/class_name = "([^"]+)"/g)) if (!['TimedShadow','PolicyBook','PcAuditInbox'].includes(cls)) assert.equal(typeof index[cls], "function", cls);
+  assert.equal(index.PcAuditInbox, undefined);
+  assert.match(srcOf('pc-audit-inbox-entry.js'), /export class PcAuditInbox extends DurableObject/);
+  assert.doesNotMatch(toml, /^\s*PC_AUDIT_INBOX\s*=/m);
   assert.equal(index.PolicyBook, undefined);
   assert.match(srcOf('policy-book-entry.js'), /export class PolicyBook extends DurableObject/);
   assert.equal(index.TimedShadow, undefined, "index.js (Node-importable) does not carry the cloudflare:* class");
   // index.js names no timed module at all; only worker-entry / timed-shadow-entry / timed-shadow-do do
   for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) {
     const t = code(srcOf(f)).join("\n");
+    assert.doesNotMatch(t, /\bPC_INBOX\b/, 'no production inbox caller: '+f);
     // 3d: the ONE sanctioned call site is timed-mirror.js (post-commit lifecycle mirror, off by default, never awaited);
     // it imports nothing, so it cannot reach the model or the object's code
     if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
