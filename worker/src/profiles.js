@@ -905,10 +905,16 @@ export async function loadProfilesForCall(env) {
   profilesMemo = { kv: env.STATE, text, data };
   return data;
 }
-export async function saveProfiles(env, data) {
+// KV-only commit boundary. Caller owns the read, validation and lock.
+// Do not reload, retry, normalize or await before the original put.
+// Writer kind is for inventory only, never persisted.
+export async function policyTxn(env, kind, data) {
   data.updated_at = new Date().toISOString();
   await env.STATE.put("profiles", JSON.stringify(data));
 }
+
+// Compatibility for callers of the original two-argument helper.
+export function saveProfiles(env, data) { return policyTxn(env, "legacy", data); }
 
 // Profile for a connection id: stored profile, else the default tier (env DEFAULT_TIER, else read-only).
 export function profileFor(data, id, env = {}) {
@@ -925,7 +931,7 @@ export async function seedExistingKeys(env, keys) {
     if (!data.connections[id]) data.connections[id] = normalizeProfile({ tier: "full", label: "existing key (seeded)" });
   }
   data.seeded = new Date().toISOString();
-  await saveProfiles(env, data);
+  await policyTxn(env, "seed", data);
   return { seeded: true, data };
 }
 
