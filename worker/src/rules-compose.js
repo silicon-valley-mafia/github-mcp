@@ -2,7 +2,7 @@ import {TIERS,normalizeProfile,checkCall,filterTools,readOnlyHeader,denyPathsHea
   tokenAccessHeader,extraTokensHeader,tokenPinHeader,codeGuardOf,parseCodeGuard} from './profiles.js';
 
 // Owner policy switches. No live grant is sourced from a rules document.
-export const TIGHTEST_WINS=true;
+export const DEFAULT_FOLLOW='page';
 export const GRANT_CAN_LIFT_MACHINE_FILE=false;
 const rank=t=>TIERS.indexOf(t);
 const lowest=tiers=>TIERS[Math.min(...tiers.map(rank))];
@@ -14,13 +14,42 @@ export function intersectNames(values) {
   return lists[0].filter(x=>lists.every(l=>l.includes(x))).join(',')||'-';
 }
 
+// Compare normalized rights, not presentation fields or list ordering. Only
+// explicit connection rows compete; an all cap never enters this election.
+function canonical(value) {
+  if(Array.isArray(value))return [...new Set(value)].sort();
+  if(value && typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,canonical(v)]));
+  return value;
+}
+export function conflictFor(sources,id) {
+  const latest=new Map(sources.filter(s=>!s.held).map(s=>[s.name,s.doc]));
+  const page=latest.get('admin')?.connections[id];
+  if(!page)return null;
+  const files=[],fields=new Set();
+  for(const name of ['repo','file']) {
+    const row=latest.get(name)?.connections[id];
+    if(!row)continue;
+    const different=Object.keys(page).filter(k=>!['label','listing','note'].includes(k) &&
+      (k==='expires_at'?Date.parse(page[k])!==Date.parse(row[k]) && page[k]!==row[k]:
+        JSON.stringify(canonical(page[k]))!==JSON.stringify(canonical(row[k]))));
+    if(different.length){files.push({name,row,fields:different});for(const k of different)fields.add(k);}
+  }
+  return files.length?{id,page,files,fields:[...fields]}:null;
+}
+
 // Keep patterns separate: intersecting two glob arrays by string equality
 // would turn disjoint allow lists into an unrestricted empty list.
-export function compose(sources,id,{stopped=false,grant=null}={}) {
+export function compose(sources,id,{stopped=false,grant=null,follow=DEFAULT_FOLLOW}={}) {
   if(stopped||!sources.length||sources.some(s=>!s.doc))return {blocked:true,rows:[],source:sources.find(s=>!s.doc)?.name??'controls'};
-  const tier=lowest(sources.map(s=>s.doc.default_tier));
-  const parts=sources.flatMap(({name,doc})=>[
-    {name,values:sparse(doc,id)},...(doc.all?[{name,values:doc.all,cap:true}]:[])]);
+  const conflict=conflictFor(sources,id);
+  // 'both' is the temporary hold while a wider choice awaits approval.
+  const include=s=>!conflict || follow==='both' || s.held || s.machine || !s.doc.connections[id] ||
+    (follow==='file'?s.name!=='admin':s.name==='admin');
+  const active=sources.filter(include);
+  const tier=lowest(active.map(s=>s.doc.default_tier));
+  const parts=sources.flatMap(s=>[
+    ...(include(s)?[{name:s.name,values:sparse(s.doc,id)}]:[]),
+    ...(s.doc.all?[{name:s.name,values:s.doc.all,cap:true}]:[])]);
   const fill=Object.assign({},...parts.filter(p=>!p.cap).reverse().map(p=>p.values));
   // Caps never supply a more permissive default for an unlisted connection.
   const rows=parts.map(({name,values,cap})=>{
@@ -34,15 +63,14 @@ export function compose(sources,id,{stopped=false,grant=null}={}) {
   // Preserve the standalone decision of each explicit source. In particular,
   // a pending wider tier cannot fill a formerly silent, read-only row, and
   // another source cannot authorize workflow writes disabled by default.
-  for(const {name,doc} of sources) {
+  for(const {name,doc} of active) {
     const base=doc.connections[id]??normalizeProfile({},doc.default_tier);
     const overlay=grant&&(name!=='file'||GRANT_CAN_LIFT_MACHINE_FILE)?grant:{};
     if(sources.length>1)rows.push({name,cap:false,profile:normalizeProfile({...base,...overlay})});
   }
   const order=sources.map(s=>s.name);
   rows.sort((a,b)=>order.indexOf(a.name)-order.indexOf(b.name));
-  const selected=TIGHTEST_WINS?rows:rows.filter(r=>r.name==='admin'||r.name==='file');
-  const checks=selected.length?selected:rows,ps=checks.map(r=>r.profile);
+  const checks=rows,ps=checks.map(r=>r.profile);
   const expiry=ps.map(p=>p.expires_at).filter(Boolean).sort((a,b)=>Date.parse(a)-Date.parse(b))[0]??null;
   const fields=Object.keys(normalizeProfile());
   const differences=fields.filter(k=>new Set(ps.map(p=>JSON.stringify(p[k]))).size>1);
@@ -56,7 +84,7 @@ export function compose(sources,id,{stopped=false,grant=null}={}) {
     if(pin!=='auto' && pin!==choice){pinConflict=row.name;break;}
     pin=choice;
   }
-  return {rows:checks,differences,enabled:ps.every(p=>p.enabled),tier:lowest(ps.map(p=>p.tier)),expires_at:expiry,
+  return {rows:checks,conflict,follow:conflict?follow:null,differences,enabled:ps.every(p=>p.enabled),tier:lowest(ps.map(p=>p.tier)),expires_at:expiry,
     calls_per_minute:minimum(ps.map(p=>p.calls_per_minute)),oauth_idle_days:minimum(idle)??0,
     deny_paths:[...new Set(ps.flatMap(p=>p.deny_paths))],readOnly:ps.some(p=>readOnlyHeader(p)),
     token_access:intersectNames(ps.map(tokenAccessHeader)),extra_tokens:intersectNames(ps.map(extraTokensHeader)),
@@ -81,8 +109,8 @@ export function evaluate(view,name,args,now,opts={}) {
   }
   return {ok:true,workflows,copy};
 }
-export function localDecision(sources,id,msg,env,now,rate) {
-  const view=compose(sources,id);
+export function localDecision(sources,id,msg,env,now,rate,options) {
+  const view=compose(sources,id,options);
   if(msg.method==='tools/list')return {filter:tools=>visibleTools(view,tools,now).filter(t=>t.name!=='full_app')};
   if(msg.method!=='tools/call')return {};
   const name=msg.params?.name,args=msg.params?.arguments??{};
