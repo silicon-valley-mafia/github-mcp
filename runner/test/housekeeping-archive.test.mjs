@@ -19,6 +19,7 @@ function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit
     if (url.includes('/runs?')) return { data: { workflow_runs: runs, total_count: 3 } };
     if (url === '/repos/me/store') return { data: { private: !publicRepo } };
     const id = Number(url.match(/runs\/(\d+)/)?.[1]);
+    if (gone === 'artifacts' && id === 3 && url.includes('/artifacts?')) throw Object.assign(new Error('gone'), { status: 404 });
     if (gone === method && id === 3 && !url.includes('/attempts/')) {
       if (method === 'DELETE') return { status: 404 };
       throw Object.assign(new Error('gone'), { status: 404 });
@@ -218,10 +219,54 @@ test('already deleted at recheck or DELETE is complete, not a missing download o
       const result = await fake({ gone }).clean({ mode });
       assert.deepEqual(result.errors, []);
       assert.deepEqual(result.logs_missing, []);
+      assert.deepEqual(result.already_gone, gone === 'GET' ? { count: 1, ids: [3] } : { count: 0, ids: [] });
       assert.equal(result.done, true);
       assert.equal(mode === 'runs' ? result.deleted_runs : result.deleted_logs, 2);
     }
   }
+});
+
+test('artifact-list 404 counts the run once without deleting its logs or artifacts', async () => {
+  const f = fake({ gone: 'artifacts' });
+  const result = await f.clean({ mode: 'logs_artifacts' });
+  assert.deepEqual(result.already_gone, { count: 1, ids: [3] });
+  assert.deepEqual(result.logs_missing, []);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.deleted_logs, 2);
+  assert.equal(result.deleted_artifacts, 2);
+  assert.equal(result.done, true);
+});
+
+test('log 404 distinguishes vanished run from existing run with missing logs', async () => {
+  for (const mode of ['runs', 'logs_artifacts']) {
+    const f = fake({ gone: 'GET', failures: { 3: 404, 2: 404 } });
+    const result = await f.clean({ mode });
+    assert.deepEqual(result.already_gone, { count: 1, ids: [3] });
+    assert.deepEqual(result.logs_missing, [2]);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.done, true);
+    assert.equal(mode === 'runs' ? result.deleted_runs : result.deleted_logs, 1);
+    assert.ok(!f.events.includes('delete 3') && !f.events.includes('delete 2'));
+  }
+});
+
+test('already_gone counts beyond 50 but bounds the ID sample', async () => {
+  const runs = Array.from({ length: 51 }, (_, i) => ({
+    id: i + 1, status: 'completed', run_attempt: 1, created_at: '2026-12-01T00:00:00Z',
+  }));
+  const calls = [];
+  const gh = async (method, url) => {
+    calls.push(method);
+    if (url.includes('/runs?')) return { data: { workflow_runs: runs, total_count: 51 } };
+    if (url === '/repos/me/store') return { data: { private: true } };
+    if (url.includes('/contents/')) return { status: 404 };
+    throw Object.assign(new Error('gone'), { status: 404 });
+  };
+  const result = await makeExtraTools({ gh }).actions_cleanup({ ...args, max_deletes: 51 });
+  assert.deepEqual(result.already_gone, { count: 51, ids: runs.map(r => r.id).reverse().slice(0, 50) });
+  assert.deepEqual(result.logs_missing, []);
+  assert.equal(result.done, true);
+  assert.ok(calls.every(method => method === 'GET'));
 });
 
 // Run the actual workflow client, replacing fetch before import. No real network or credentials.
@@ -238,6 +283,7 @@ for (const failures of [2, 3]) {
             console.log('CALL:' + JSON.stringify(args));
             const cold = ++calls <= ${failures};
             data = { kept: [], skipped_not_completed: [], total_runs: 1, done: !cold,
+              already_gone: { count: 1, ids: [987654321] },
               errors: cold ? ['Archive lookup, commit or verification failed; remaining runs retained'] : [] };
           }
         }
@@ -253,5 +299,9 @@ for (const failures of [2, 3]) {
     assert.equal(calls.length, 3, child.stderr);
     assert.equal(new Set(calls).size, 1);
     assert.equal(child.status, failures === 2 ? 0 : 1, child.stdout + child.stderr);
+    if (failures === 2) {
+      assert.equal(child.stdout.match(/already gone .*: 3/g)?.length, 1);
+      assert.doesNotMatch(child.stdout, /987654321/);
+    }
   });
 }

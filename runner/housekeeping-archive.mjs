@@ -129,7 +129,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         dir = next;
         known = await archived(gh, sink, dir, deadline);
       }
-      let skip = false;
+      let skip = false, vanished = false;
       for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
         if (Date.now() >= deadline) { yield* flush(); return; }
         const key = `${run.id}-${attempt}`;
@@ -143,8 +143,18 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         } catch (e) {
           if (rateLimited(e)) { out.stopped = 'Log rate limit'; return; }
           if (e.status !== 410) {
-            if (e.status === 404) out.logs_missing.push(run.id);
-            else out.errors.push(`Run ${run.id} attempt ${attempt}: log download failed or invalid`);
+            if (e.status === 404) {
+              // A missing attempt is not evidence that the whole run disappeared.
+              try {
+                await gh('GET', `/repos/${full}/actions/runs/${run.id}`, undefined,
+                  { signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
+                out.logs_missing.push(run.id);
+              } catch (check) {
+                if (check.status === 404) vanished = true;
+                else if (rateLimited(check)) { out.stopped = 'Run rate limit'; return; }
+                else out.errors.push(`Run ${run.id}: cannot confirm run after log download 404`);
+              }
+            } else out.errors.push(`Run ${run.id} attempt ${attempt}: log download failed or invalid`);
             skip = true; break;
           }
         }
@@ -155,7 +165,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         rows.push({ run_id: run.id, run_attempt: attempt, ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
         size += cost;
       }
-      pending.push({ run, skip });
+      pending.push({ run, skip, vanished });
       if (pending.length >= 12 || deadline - Date.now() < 15000) yield* flush();
     }
     yield* flush();

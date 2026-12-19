@@ -12,7 +12,7 @@
 
 ## What it does
 
-Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments and pass below_run_id if returned. confirm must be exactly "owner/repo". The token needs Actions write.
+Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments and pass below_run_id if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. confirm must be exactly "owner/repo". The token needs Actions write.
 
 ## Arguments
 
@@ -67,6 +67,8 @@ Dry run:
 ```
 
 Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` when returned in `logs_artifacts` or in `runs` mode with archiving.
+
+With archiving, `already_gone` reports `count` and up to 50 run `ids` when the run or its artifact list returns 404. A log-download 404 triggers a run check: only runs that still exist go in `logs_missing`. Neither case counts as a deletion.
 
 ## Limits and refusals
 

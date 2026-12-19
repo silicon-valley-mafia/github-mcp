@@ -311,7 +311,8 @@ export const EXTRA_TOOLS = [
       "only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are " +
       "never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works " +
       "in batches of max_deletes; when done is false call again with the same arguments and pass " +
-      "below_run_id if returned. confirm must be exactly \"owner/repo\". The token needs Actions write.",
+      "below_run_id if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. " +
+      "confirm must be exactly \"owner/repo\". The token needs Actions write.",
     inputSchema: S({
       owner: OWNER, repo: REPO, confirm: str("Type owner/repo again to confirm"),
       mode: { type: "string", enum: ["runs", "logs_artifacts"], description: "runs (default): delete whole runs; logs_artifacts: keep the run records" },
@@ -609,7 +610,11 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       const drainUntil = !sink ? deadline : bounded ? Math.min(deadline + 10000, started + 100000) : Infinity;
       const timeUp = () => Date.now() >= drainUntil;
       const drainOpts = () => bounded ? { signal: AbortSignal.timeout(Math.max(1, drainUntil - Date.now())) } : {};
-      if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0, logs_missing: [] });
+      if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0, logs_missing: [], already_gone: { count: 0, ids: [] } });
+      const gone = id => {
+        out.already_gone.count++;
+        if (out.already_gone.ids.length < 50) out.already_gone.ids.push(id);
+      };
       let exhausted = false;
       const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
       const del = async (url) => {
@@ -632,14 +637,15 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       while (!stopped && !exhausted && used < budget && !timeUp()) {
         const item = await queue.next();
         if (item.done || timeUp()) break;
-        const { run, skip } = item.value;
+        const { run, skip, vanished } = item.value;
+        if (vanished) gone(run.id);
         if (skip) { last = run.id; continue; }
         if (sink) {
           try {
             const current = (await gh('GET', `${base}/runs/${run.id}`, undefined, drainOpts())).data;
             if (current.status !== 'completed' || current.run_attempt !== run.run_attempt) throw new Error('Run changed');
           } catch (e) {
-            if (e.status === 404) { last = run.id; continue; }
+            if (e.status === 404) { gone(run.id); last = run.id; continue; }
             if (bounded && timeUp() && !e.status) break;
             if (rateLimited(e)) { stopped = 'Run rate limit'; break; }
             out.errors.push(`Run ${run.id}: cannot confirm unchanged attempt`);
@@ -655,7 +661,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
           try {
             arts = (await gh('GET', `${base}/runs/${run.id}/artifacts?per_page=100`, undefined, drainOpts())).data;
           } catch (e) {
-            if (e.status === 404) { last = run.id; continue; }
+            if (e.status === 404) { if (sink) gone(run.id); last = run.id; continue; }
             if (bounded && timeUp() && !e.status) break;
             if (rateLimited(e)) { stopped = 'Artifact rate limit'; break; }
             throw e;

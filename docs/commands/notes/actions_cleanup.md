@@ -23,6 +23,8 @@ Dry run:
 
 Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` when returned in `logs_artifacts` or in `runs` mode with archiving.
 
+With archiving, `already_gone` reports `count` and up to 50 run `ids` when the run or its artifact list returns 404. A log-download 404 triggers a run check: only runs that still exist go in `logs_missing`. Neither case counts as a deletion.
+
 ## Limits and refusals
 
 - `dry_run` defaults to true; `confirm` must be `owner/repo` (upper/lower case is ignored), otherwise nothing is deleted.
