@@ -83,6 +83,7 @@ Check it works: ask the client to call **`server_info`**. You should see `"mode"
 | `MCP_SCRATCH_DIR` | `/tmp` (Linux, macOS), `%TEMP%` (Windows) | Git sessions and other scratch files. |
 | `UPLOAD_DIR` | `<scratch>/custom-mcp-uploads` | Where `upload_chunk` pieces wait. |
 | `MCP_DATA_DIR` | `%LOCALAPPDATA%\github-mcp` (Windows), `~/Library/Application Support/github-mcp` (macOS), `$XDG_STATE_HOME/github-mcp` or `~/.local/state/github-mcp` (Linux) | Files that should survive a restart (the file audit log). |
+| `MCP_RULES_FILE` | unset | Path to [local JSON rules](#rules-from-a-local-file). Optional `MCP_RULES_SEED` supplies the initial file only. |
 | `LOCAL_LOG_TAIL` | off | `on` (with `LOG_KEEP_REPO`) = keep a short diagnostic tail of this server (fixed records, no console text) in your private log repository; see "Console tail" below. |
 | `MCP_TAIL_DURABLE` | off | `1` = [durable console tail (preview)](JOURNAL.md#console-tail-preview). Requires Node 22.13+ on the 22 line or 23.4+, `LOCAL_LOG_TAIL=on`, private `LOG_KEEP_REPO` and `MCP_TAIL_UPLOAD_AUTH` (`token`, `main` or `app`). Independent of durable audit. |
 | `LIVE_LOG_MAX_KB` | 256 | Size limit in KiB for the durable `tail.txt` view. The oldest complete lines leave the view first; the history stays intact. |
@@ -162,6 +163,55 @@ Installation tokens are kept only in memory. They normally last one hour; concur
 
 These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the identity (`auth`), state (`off`, `ready` or `paused`), and a reason code when paused; they never report token values. `auth: token` for a selector-less audit describes its existing credential, not strict mode.
 
+## Rules from a local file
+
+Leave `MCP_RULES_FILE` **unset** for the usual behavior. There is no automatic file discovery. To enable rules,
+save the following as `rules.json` in a directory only trusted administrators can edit. Set `MCP_RULES_FILE`
+to its absolute path in the server's environment and start `node runner/local.mjs` as usual. Anyone who can
+replace the file can grant access. Keep it outside writable workspaces and never include credentials or personal data.
+
+```json
+{
+  "schema": "github-mcp-rules/1",
+  "default_tier": "read-only",
+  "connections": {
+    "local": {
+      "tier": "read-write",
+      "repos": ["example/project"],
+      "write_branches": ["review-*"],
+      "deny_tools": ["run_command"],
+      "calls_per_minute": 30
+    },
+    "0123456789abcdef": { "enabled": false }
+  }
+}
+```
+
+This limits stdio (`local`) to 30 tool calls per minute and restricts repository and branch access.
+Replace the sample HTTP ID with the first 16 hexadecimal digits of SHA-256 of the authenticated key, **not**
+the key itself or the shortened audit label. That key is disabled in this example. Unlisted connections get
+`default_tier`, which is required: `read-only`, `read-write` or `full`. PC connector requests use the default,
+not the stdio row. Rules limit access; they do not supply GitHub credentials or override repository permissions.
+
+Try adding `server_info` to `deny_tools`, save and wait for `rules file: applied` on stderr. The next call is
+refused and the tool disappears on the next `tools/list`. Remove it and save again: the change applies immediately
+on reload, marked `WIDENED`. There is no approval prompt. Deleting a row restores the default and may widen access.
+Use `enabled: false` to disable a connection instead. Calls already admitted are not cancelled.
+
+- UTF-8 JSON only, at most 256 KiB and 1024 connections. See the [editor schema](rules.schema.json).
+  The server also rejects unknown fields, duplicate keys, invalid profiles and credential-like strings.
+  A top-level or row `note` is optional and has no effect. Use an explicit time zone for `expires_at`.
+- Use arrays of strings for `allow_tools`, `deny_tools`, `repos`, `write_branches`, `deny_paths` and `api_rules`.
+  Empty allow lists impose no additional limit. `workflow_writes` defaults to `off`. Token settings refer to
+  names only. `full_app`, `listing` and `oauth_idle_days` must retain their defaults (`"off"`, `""`, `null`).
+  Local rules do not import hosted settings, timed grants, OAuth state or the admin stop switch.
+- The server watches the parent directory, debounces events for 100 ms and polls content every second.
+  Allow about 2 seconds after saving. Prefer atomic replacement. An invalid or missing file prevents startup;
+  after startup, a bad edit or deletion keeps the last good rules. Restart with `MCP_RULES_FILE` unset to disable.
+  With audit enabled, a reload records the old and new digests and whether permissions widened, not rule text.
+- Optional `MCP_RULES_SEED` points to a local copy to validate and copy only if the configured file is missing
+  at startup. It never overwrites a file or fetches one over the network. The parent directory must exist.
+
 ## PC connector (preview)
 
 Use this only with a **trusted Worker** that implements [PC v1](PC-PROTOCOL.md), authenticates clients and checks their tool permissions.
@@ -239,9 +289,9 @@ Recovery steps: [journal-recovery.md](journal-recovery.md).
 
 ## How it differs from the hosted server
 
-- **No Worker in front.** The Worker's per-connection profiles, read-only connections and its yes / no question
-  before destructive calls (asked only of clients that support MCP forms; [PROTOCOL.md](PROTOCOL.md)) do not exist
-  locally. The custom tools still check `ALLOWED_OWNERS`; the official tools can do whatever the token allows.
+- **No Worker in front.** Hosted profiles and confirmation forms are not loaded locally. To restrict local access,
+  use [Rules from a local file](#rules-from-a-local-file). Custom tools still check `ALLOWED_OWNERS` and GitHub
+  still checks the token's permissions.
 - **Every tool is listed by its own name.** The Worker's short default listing and its `github` / `github_call` entry
   tools are not used in local mode (the runner code that unwraps them only acts on calls the Worker forwards), so call
   tools directly. Narrow a long list with `REMOTE_TOOLSETS`.

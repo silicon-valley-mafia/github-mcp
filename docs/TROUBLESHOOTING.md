@@ -130,6 +130,16 @@ Writes to one branch run one at a time, in two layers:
 | Tests fail: "stale pages" / "no docs/commands/notes/<name>.md" | the per-command reference is generated, and every tool of this server needs a hand-written note | write `docs/commands/notes/<name>.md` (sections When to use, Example call, Example reply, Limits and refusals, Related), run `node scripts/gen-commands-doc.mjs`, commit `docs/commands/`. |
 | A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
+## Rules from a local file
+
+| Symptom | Cause and action |
+|---|---|
+| `rules file: ...; refusing to start` | Check `MCP_RULES_FILE`, permissions and the [required JSON fields](LOCAL.md#rules-from-a-local-file). Remove credential-like values. Do not paste the file into a ticket. |
+| `rules file: ...; keeping last good rules` | An edit was invalid or the file disappeared. Restore a complete valid file at the same path. Wait for `rules file: applied` before relying on the change. |
+| `WIDENED` on an applied change | Review the listed connection IDs and fields. Access increases take effect without confirmation. `WIDENED=none` means no widening was detected. |
+| `PERMISSION_DENIED` or `RATE_LIMITED` from local rules | Check the `local` row or the full 16-hex HTTP key ID, then the default tier, expiry and tool restrictions. For a rate limit, wait for the 60-second window to clear. |
+| `rules file: audit write failed` | The rules changed but the audit event could not be stored. Check the audit sink and disk space; do not assume the edit was rolled back. |
+
 ## PC connector (preview)
 
 See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Actions handover.
