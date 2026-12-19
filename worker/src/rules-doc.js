@@ -1,10 +1,11 @@
 // No filesystem, network or process state. Validate BEFORE using the tolerant store normalizer.
-import {TIERS,normalizeProfile,parseWorkflowWrites,parseExtraTokens,parseTokenAccess,tokenAccessProblem} from '../worker/src/profiles.js';
-import {parseFullAppPolicy} from '../worker/src/full-app.js';
-import {wideningChanges} from '../worker/src/admin-status.js';
-import {assessChange} from '../worker/src/assess-change.js';
-import {PATTERNS} from './redact.mjs';
+import {TIERS,normalizeProfile,parseWorkflowWrites,parseExtraTokens,parseTokenAccess,tokenAccessProblem} from './profiles.js';
+import {parseFullAppPolicy} from './full-app.js';
+import {wideningChanges} from './admin-status.js';
+import {assessChange} from './assess-change.js';
+import {PATTERNS} from './secret-patterns.js';
 
+export const SCHEMA2='github-mcp-rules/2';
 export const SCHEMA='github-mcp-rules/1',MAX_BYTES=256*1024,MAX_CONNECTIONS=1024;
 const defaults=normalizeProfile(),fields=Object.keys(defaults);
 const object=x=>x!==null && typeof x==='object' && !Array.isArray(x);
@@ -61,15 +62,17 @@ export function parseRules(text,{local=false}={}) {
   let doc;
   try {doc=JSON.parse(text);} catch(e) {reject(Number(e.message.match(/line (\d+)/)?.[1])||1,'JSON','invalid JSON');}
   const lines=locations(text);
-  if(!object(doc)||doc.schema!==SCHEMA)reject(lines.get('schema')||1,'schema',`expected ${SCHEMA}`);
-  for(const k of Object.keys(doc))if(!['schema','default_tier','connections','note'].includes(k))reject(lines.get(k),'document','unknown field');
+  if(!object(doc)||![SCHEMA,SCHEMA2].includes(doc.schema))reject(lines.get('schema')||1,'schema',`expected ${SCHEMA} or ${SCHEMA2}`);
+  for(const k of Object.keys(doc))if(!['schema','default_tier','connections','note',...(doc.schema===SCHEMA2?['all']:[])].includes(k))reject(lines.get(k),'document','unknown field');
   if(!TIERS.includes(doc.default_tier))reject(lines.get('default_tier')||1,'default_tier',tierText);
   if('note' in doc && typeof doc.note!=='string')reject(lines.get('note'),'note','expected text');
   if(!object(doc.connections)||Object.keys(doc.connections).length>MAX_CONNECTIONS)reject(lines.get('connections')||1,'connections','expected object with at most 1024 rows');
-  const rows=[];
-  for(const [key,row] of Object.entries(doc.connections)) {
-    const path='connections/'+key,at=lines.get(path),id=key.toLowerCase();
-    if(!/^[a-f0-9]{16}$/.test(id)&&!(local&&key==='local'))reject(at,'connections','expected a 16-hex key ID'+(local?' or local':''));
+  const rows=[],set={};let all;
+  const entries=Object.entries(doc.connections);
+  if('all' in doc)entries.push([null,doc.all]);
+  for(const [key,row] of entries) {
+    const path=key===null?'all':'connections/'+key,at=lines.get(path),id=key?.toLowerCase();
+    if(key!==null&&!/^[a-f0-9]{16}$/.test(id)&&!(local&&key==='local'))reject(at,'connections','expected a 16-hex key ID'+(local?' or local':''));
     if(!object(row))reject(at,'connection','expected a profile object');
     for(const [k,v] of Object.entries(row)) {
       const line=lines.get(path+'/'+k)||at;
@@ -80,18 +83,27 @@ export function parseRules(text,{local=false}={}) {
     if(tokenAccessProblem(p))reject(at,'token_access','incompatible with token_choice');
     if(local)for(const k of ['listing','oauth_idle_days','full_app'])if(p[k]!==defaults[k])
       reject(lines.get(path+'/'+k)||at,k,'non-default value not supported locally');
-    rows.push([id,p]);
+    const keys=fields.filter(k=>Object.hasOwn(row,k));
+    if(key===null)all=Object.fromEntries(keys.map(k=>[k,p[k]]));
+    else {set[id]=keys;rows.push([id,p]);}
   }
-  return {schema:SCHEMA,default_tier:doc.default_tier,connections:Object.fromEntries(rows.sort(([a],[b])=>a<b?-1:a>b?1:0))};
+  const result={schema:doc.schema,default_tier:doc.default_tier,connections:Object.fromEntries(rows.sort(([a],[b])=>a<b?-1:a>b?1:0)),...(all?{all}:{})};
+  // Metadata is not a wire field. Preserve /1 JSON bytes and equality.
+  return Object.defineProperty(result,'set',{value:set});
 }
-export function exportRules(stored,default_tier=stored?.default_tier) {
+export function exportRules(stored,default_tier=stored?.default_tier,{sparse=false,local=false}={}) {
   if(!object(stored?.connections)||!TIERS.includes(default_tier))reject(1,'profiles','expected connections and an explicit default tier');
   const connections=Object.fromEntries(Object.entries(stored.connections).map(([id,row])=>{
     if(!object(row))reject(1,'connection','expected a stored profile');
-    return [id,normalizeProfile(row,default_tier)];
+    const p=normalizeProfile(row,default_tier),base=normalizeProfile({},default_tier);
+    const keys=stored.set?.[id]??fields.filter(k=>Object.hasOwn(row,k)&&JSON.stringify(p[k])!==JSON.stringify(base[k]));
+    return [id,sparse?Object.fromEntries(keys.map(k=>[k,p[k]])):p];
   }));
-  const text=JSON.stringify({schema:SCHEMA,default_tier,connections},null,2)+'\n';
-  return JSON.stringify(parseRules(text),null,2)+'\n';
+  const schema=stored.schema===SCHEMA2||stored.all?SCHEMA2:SCHEMA;
+  const text=JSON.stringify({schema,default_tier,connections,...(stored.all?{all:stored.all}:{})},null,2)+'\n';
+  const doc=parseRules(text,{local});
+  if(sparse)for(const [id,p] of Object.entries(doc.connections))doc.connections[id]=Object.fromEntries(doc.set[id].map(k=>[k,p[k]]));
+  return JSON.stringify(doc,null,2)+'\n';
 }
 
 // Compare each effective profile in both directions. A replacement can both
