@@ -83,6 +83,12 @@ export async function pcConnect(request,env) {
     clearTimeout(timer);
     if(message instanceof Response)return message;
     if(message.type!=='poll' && Date.now()>=deadline)return transient();
+    if(message.type==='upgrade') {
+      // The public bearer never crosses the object boundary.
+      return await within(stub(env,message.connection_id).fetch('https://pc.internal/socket',{
+        method:'GET',headers:{Upgrade:'websocket','X-PC-Connection-ID':message.connection_id}
+      }),Math.max(1,deadline-Date.now()));
+    }
     const sent=stub(env,message.connection_id).fetch('https://pc.internal/connect',{method:'POST',body:JSON.stringify(message)});
     // The object's own 20 s poll timer returns idle, not a competing 503.
     return message.type==='poll' ? await sent : await within(sent,Math.max(1,deadline-Date.now()));
@@ -90,16 +96,22 @@ export async function pcConnect(request,env) {
 }
 async function parseExchange(request,env) {
   const url=new URL(request.url);
-  if(request.method!=='POST'||url.search||url.pathname!=='/pc/connect'||
+  const ws=request.method==='GET' && request.headers.get('upgrade')?.toLowerCase()==='websocket';
+  if((!ws && request.method!=='POST')||url.search||url.pathname!=='/pc/connect'||
     !(url.protocol==='https:' || (url.protocol==='http:' && ['127.0.0.1','[::1]'].includes(url.hostname)))||
-    !/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type')||''))return bad();
+    (ws ? request.headers.has('sec-websocket-protocol') :
+      !/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type')||'')))return bad();
   const token=/^Bearer ([!-~]{32,512})$/i.exec(request.headers.get('authorization')||'')?.[1];
   if(!token)return json({code:'PC_AUTH'},401);
   let m;
-  try {m=await capped(request);} catch {return bad();}
+  if(ws) {
+    const connection_id=request.headers.get('x-pc-connection-id');
+    if(!connection(connection_id))return bad();
+    m={type:'upgrade',connection_id,v:1};
+  } else try {m=await capped(request);} catch {return bad();}
   if(!object(m))return bad();
   if(m.v!==1)return json({code:'PC_BAD_VERSION',message:'Expected PC protocol v1.'},400);
-  if(!validMessage(m))return bad();
+  if(!ws && !validMessage(m))return bad();
   const entry=bindings(env).find(([id])=>id===m.connection_id);
   const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(token)));
   let diff=0;
@@ -132,15 +144,19 @@ export async function pcForward(env,principal,m,filter) {
 }
 
 // All state transitions after body parsing are synchronous. SQLite writes
-// use the DO output gate. Each held fetch owns a single in-memory promise;
-// loss of the object loses the exchange, never replays it on a later poll.
+// use the DO output gate. In-flight HTTP responses keep their event active.
+// Persist WS assignments (never tool arguments) before send. A fresh object
+// can fence, count and retire orphaned assignments, never replay them.
+const ping='{"t":"ping"}', pong='{"t":"pong"}';
 export class PcHub {
   constructor(ctx,env) {
+    this.ctx=ctx;
     this.storage=ctx.storage;
     this.sql=ctx.storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS pc_owner (k INTEGER PRIMARY KEY, body TEXT NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS retired (boot TEXT PRIMARY KEY, until_ms INTEGER NOT NULL)');
     this.sql.exec('CREATE INDEX IF NOT EXISTS retirement ON retired(until_ms)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS pc_sent (key TEXT PRIMARY KEY, socket TEXT, rpc TEXT, deadline INTEGER)');
     const row=this.sql.exec('SELECT body FROM pc_owner WHERE k=1').toArray()[0];
     this.owner=row?JSON.parse(row.body):null;
     this.calls=new Map();
@@ -149,6 +165,18 @@ export class PcHub {
     const seconds=Number(env.PC_CALL_TIMEOUT_S);
     this.timeout=1000*(Number.isInteger(seconds)&&seconds>=5&&seconds<=300?seconds:60);
     this.now=()=>Date.now();
+    this.handshakes=new Map();
+    if(ctx.getWebSockets) {
+      this.autoResponse();
+      if(this.owner?.socket) {
+        for(const row of this.sql.exec('SELECT * FROM pc_sent WHERE socket=?',this.owner.socket).toArray()) {
+          const c={...tuple(this.owner),key:row.key,id:JSON.parse(row.rpc),
+            until:row.deadline,sent:true,socket:row.socket,bytes:0};
+          this.calls.set(row.key,c);
+          this.arm(c);
+        }
+      }
+    }
   }
   save(owner,retire) {
     this.storage.transactionSync(()=>{
@@ -157,7 +185,134 @@ export class PcHub {
     });
     this.owner=owner;
   }
-  live(now) {return this.owner && this.owner.until>now;}
+  sockets() {return this.ctx.getWebSockets?.().filter(ws=>ws.readyState===1 && !ws.deserializeAttachment()?.closed)??[];}
+  current(ws) {
+    const a=ws?.deserializeAttachment();
+    return !!(a?.boot_id && same(this.owner,a) && this.owner.socket===a.socket);
+  }
+  socket() {return this.owner?.socket && this.sockets().find(ws=>this.current(ws));}
+  live(now) {
+    if(!this.owner?.socket)return this.owner && this.owner.until>now;
+    const ws=this.socket();
+    if(!ws)return false;
+    const last=this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime()??0;
+    return now-Math.max(last,ws.deserializeAttachment().last)<90000;
+  }
+  // Auto-response is object-wide. During a registration window inspect the
+  // first frame ourselves, even if it is the literal ping. Restore the pair
+  // immediately when there are no unaffiliated sockets.
+  autoResponse() {
+    if(this.sockets().some(ws=>!ws.deserializeAttachment()?.boot_id))
+      this.ctx.setWebSocketAutoResponse();
+    else this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(ping,pong));
+  }
+  accept(ws,connection_id) {
+    const first=!this.sockets().length;
+    this.ctx.acceptWebSocket(ws);
+    const a={connection_id,socket:crypto.randomUUID(),since:this.now()};
+    ws.serializeAttachment(a);
+    this.autoResponse();
+    if(first)this.storage.setAlarm(this.now()+60000);
+    // Keep only the pre-registration event alive, never an idle connection.
+    const registration=new Promise(resolve=>{
+      const timer=setTimeout(()=>{
+        if(ws.readyState===1 && !ws.deserializeAttachment()?.boot_id)this.drop(ws,4400);
+        resolve();
+      },10000);
+      this.handshakes.set(a.socket,()=>{clearTimeout(timer);resolve();});
+    });
+    this.ctx.waitUntil(registration);
+  }
+  clearHandshake(a) {
+    this.handshakes.get(a.socket)?.();
+    this.handshakes.delete(a.socket);
+  }
+  drop(ws,code,reason='') {
+    const a=ws.deserializeAttachment();
+    if(!a || a.closed)return;
+    this.clearHandshake(a);
+    if(this.current(ws))this.release();
+    if(ws.readyState===1) {
+      ws.serializeAttachment({...a,closed:true});
+      ws.close(code,reason);
+    }
+    this.autoResponse();
+    if(!this.sockets().length)this.storage.deleteAlarm();
+  }
+  release() {
+    this.save({...tuple(this.owner),until:0,draining:false});
+    this.reset(expired());
+  }
+  webSocketClose(ws) {this.drop(ws,1000);}
+  webSocketError(ws) {this.drop(ws,4503);}
+  async alarm() {
+    this.sweep();
+    for(const ws of this.sockets()) {
+      const a=ws.deserializeAttachment();
+      if(!a.boot_id) {
+        if(this.now()-a.since>=10000)this.drop(ws,4400);
+      } else if(!this.current(ws))this.drop(ws,4409);
+    }
+    if(this.sockets().length || this.calls.size)await this.storage.setAlarm(this.now()+60000);
+  }
+  webSocketMessage(ws,text) {
+    const a=ws.deserializeAttachment();
+    if(!a || a.closed || ws.readyState!==1)return;
+    if(a.boot_id && !this.current(ws))return this.drop(ws,4409);
+    this.sweep();
+    if(ws.readyState!==1)return;
+    const now=this.now();
+    if(!a.boot_id && now-a.since>=10000)return this.drop(ws,4400);
+    if(a.boot_id && text===ping) {
+      ws.serializeAttachment({...a,last:now});ws.send(pong);return;
+    }
+    if(typeof text!=='string'||size(text)>limit)return this.drop(ws,4400);
+    let m;
+    try {m=JSON.parse(text);} catch {return this.drop(ws,4400);}
+    if(!object(m)||m.v!==1)return this.drop(ws,4400,object(m)&&'v' in m?'PC_BAD_VERSION':'PC_PROTOCOL');
+    if(!validMessage(m)||m.connection_id!==a.connection_id)return this.drop(ws,4400);
+    const ack=type=>ws.send(JSON.stringify({...tuple(m),type}));
+    if(!a.boot_id) {
+      if(m.type!=='register')return this.drop(ws,4400);
+      if(!this.register(m,a.socket))return this.drop(ws,4409);
+      this.clearHandshake(a);
+      ws.serializeAttachment({...a,...tuple(m),last:now});
+      this.autoResponse();
+      try {ack('registered');} catch {this.drop(ws,4503);}
+      return;
+    }
+    if(!same(a,m))return this.drop(ws,4409);
+    if(m.type==='heartbeat' && m.draining) {
+      if(!this.owner.draining)this.save({...this.owner,draining:true});
+      ack('ack');return;
+    }
+    if(m.type==='unregister') {
+      this.release();ack('ack');this.drop(ws,1000);return;
+    }
+    if(m.type!=='reply')return this.drop(ws,4400);
+    const c=this.calls.get(m.call_id);
+    if(!c?.sent || c.socket!==a.socket || !same(c,m)) {
+      ws.send('{"ack":true,"discarded":true}');return;
+    }
+    if(m.response && m.response.id!==c.id)return this.drop(ws,4400);
+    this.finish(c,m.response?json(m.response):pcError(c.id,m.code));
+    ack('ack');
+  }
+  register(m,socket) {
+    const now=this.now(),old=this.owner;
+    if(old && old.connection_id!==m.connection_id)return false;
+    this.sql.exec('DELETE FROM retired WHERE until_ms<=?',now);
+    if(this.sql.exec('SELECT 1 FROM retired WHERE boot=?',m.boot_id).toArray().length)return false;
+    const changed=old && old.boot_id!==m.boot_id;
+    if(changed && this.live(now))return false;
+    if(old && !changed && m.generation<=old.generation)
+      return same(old,m) && this.live(now) && old.socket===socket;
+    const prior=this.socket();
+    this.save({...tuple(m),socket,until:socket?0:now+60000,draining:false},changed?old.boot_id:null);
+    this.reset(stale());
+    if(prior)this.drop(prior,4409);
+    return true;
+  }
   endPoll(response) {
     const p=this.poll;
     if(!p)return;
@@ -169,7 +324,8 @@ export class PcHub {
     if(!this.calls.delete(c.key))return;
     clearTimeout(c.timer);
     this.queuedBytes-=c.bytes;
-    c.resolve(response??pcError(c.id,c.sent?'OUTCOME_UNKNOWN':'PC_OFFLINE'));
+    if(c.socket)this.sql.exec('DELETE FROM pc_sent WHERE key=?',c.key);
+    c.resolve?.(response??pcError(c.id,c.sent?'OUTCOME_UNKNOWN':'PC_OFFLINE'));
   }
   reset(response) {
     this.endPoll(response);
@@ -177,7 +333,13 @@ export class PcHub {
   }
   sweep() {
     const now=this.now();
-    if(!this.live(now)){this.reset(expired());return;}
+    if(!this.live(now)){
+      const ws=this.socket();
+      if(ws)this.drop(ws,4503);
+      else if(this.owner?.socket)this.release();
+      else this.reset(expired());
+      return;
+    }
     if(this.poll && this.poll.until<=now)this.endPoll(json({...tuple(this.owner),type:'idle'}));
     for(const c of this.calls.values())if(c.until<=now)this.finish(c);
   }
@@ -187,7 +349,7 @@ export class PcHub {
       if(poll?this.poll!==item:this.calls.get(item.key)!==item)return;
       this.sweep();
       if(poll?this.poll===item:this.calls.get(item.key)===item)this.arm(item,poll);
-    },Math.max(1,Math.min(item.until,this.owner.until)-this.now()));
+    },Math.max(1,(item.socket?item.until:Math.min(item.until,this.owner.until))-this.now()));
   }
   deliver() {
     this.sweep();
@@ -211,6 +373,18 @@ export class PcHub {
     const body=JSON.stringify({...identity,type:'call',call_id:key,request});
     const bytes=size(body);
     if(bytes>limit)return pcError(id,'PC_BAD_REQUEST');
+    if(this.owner.socket) {
+      const ws=this.socket();
+      if(!ws || !this.live(this.now()))return pcError(id);
+      const until=this.now()+this.timeout,socket=this.owner.socket;
+      this.sql.exec('INSERT INTO pc_sent VALUES (?,?,?,?)',key,socket,JSON.stringify(id),until);
+      return new Promise(resolve=>{
+        const c={...identity,id,key,socket,until,resolve,sent:true,bytes:0};
+        this.calls.set(key,c);
+        this.arm(c);
+        try {ws.send(body);} catch {this.drop(ws,4503);}
+      });
+    }
     if(this.queuedBytes+bytes>2*limit)return pcError(id,'PC_BUSY');
     return new Promise(resolve=>{
       const c={...identity,id,key,body,bytes,resolve,sent:false,until:this.now()+this.timeout};
@@ -219,6 +393,13 @@ export class PcHub {
     });
   }
   async fetch(request) {
+    if(new URL(request.url).pathname==='/socket') {
+      const id=request.headers.get('x-pc-connection-id');
+      if(request.method!=='GET'||request.headers.get('upgrade')!=='websocket'||!connection(id))return bad();
+      const [client,server]=Object.values(new WebSocketPair());
+      this.accept(server,id);
+      return new Response(null,{status:101,webSocket:client});
+    }
     const m=await request.json();
     this.sweep();
     if(new URL(request.url).pathname==='/call')return this.admit(m);
@@ -226,19 +407,9 @@ export class PcHub {
     const now=this.now(),old=this.owner,who=tuple(m);
     const answer=type=>json({...who,type});
     if(old && old.connection_id!==m.connection_id)return stale();
-    if(m.type==='register') {
-      this.sql.exec('DELETE FROM retired WHERE until_ms<=?',now);
-      if(this.sql.exec('SELECT 1 FROM retired WHERE boot=?',m.boot_id).toArray().length)return stale();
-      const changed=old && old.boot_id!==m.boot_id;
-      if(changed && this.live(now))return stale();
-      if(old && !changed && m.generation<=old.generation)
-        return same(old,m)&&this.live(now)?answer('registered'):stale();
-      this.save({...who,until:now+60000,draining:false},changed?old.boot_id:null);
-      this.reset(stale());
-      return answer('registered');
-    }
+    if(m.type==='register')return this.register(m)?answer('registered'):stale();
     if(!old)return expired();
-    if(!same(old,m))return stale();
+    if(!same(old,m)||old.socket)return stale();
     if(!this.live(now))return expired();
     if(m.type==='unregister') {
       this.save({...old,until:0});
