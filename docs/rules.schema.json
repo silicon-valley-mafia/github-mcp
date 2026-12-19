@@ -1,11 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "GitHub MCP access rules v1",
+  "title": "GitHub MCP access rules v1 and v2",
   "description": "Structural checks. The runner also checks byte length, duplicate keys, credential patterns, profile semantics and local capabilities.",
   "type": "object", "additionalProperties": false,
   "required": ["schema", "default_tier", "connections"],
   "properties": {
-    "schema": {"const": "github-mcp-rules/1"},
+    "schema": {"enum": ["github-mcp-rules/1", "github-mcp-rules/2"]},
+    "all": {"$ref": "#/$defs/profile"},
     "default_tier": {"$ref": "#/$defs/tier"},
     "note": {"type": "string"},
     "connections": {
@@ -14,6 +15,8 @@
       "additionalProperties": {"$ref": "#/$defs/profile"}
     }
   },
+  "if": {"required": ["all"]},
+  "then": {"properties": {"schema": {"const": "github-mcp-rules/2"}}},
   "$defs": {
     "tier": {"enum": ["read-only", "read-write", "full"]},
     "list": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},

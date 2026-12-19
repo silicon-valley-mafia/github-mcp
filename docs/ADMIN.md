@@ -47,6 +47,10 @@ Each ON run makes a new passcode and ends every open admin session.
 - The page has two tabs: **Settings** (`/admin`) and **Usage statistics** (`/admin/usage`). One login covers both.
 - The page never shows a client key, a token, the runner address or a secret.
 
+## Rule sources (preview)
+
+Set `RULES_PREVIEW=on` to compare a pasted repository document with current admin profiles. This is a read-only simulation, not an import or a policy switch. See [Combining access rules](RULES.md#hosted-preview-and-machine-limits).
+
 ## Status
 
 This is the first section. It only reads: it writes nothing to storage and never starts a runner.

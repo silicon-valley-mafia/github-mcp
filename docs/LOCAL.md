@@ -165,6 +165,8 @@ These logs remain RAM previews, not durable queues. `server_info.sinks.audit` an
 
 ## Rules from a local file
 
+For `MCP_RULE_SOURCES`, repository and admin pulls, the `/2` `all` cap and approval commands, see [Combining access rules](RULES.md). An empty `MCP_RULES_FILE` is an error; unset it instead.
+
 Leave `MCP_RULES_FILE` **unset** for the usual behavior. There is no automatic file discovery. To enable rules,
 save the following as `rules.json` in a directory only trusted administrators can edit. Set `MCP_RULES_FILE`
 to its absolute path in the server's environment and start `node runner/local.mjs` as usual. Anyone who can

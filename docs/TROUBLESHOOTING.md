@@ -130,6 +130,16 @@ Writes to one branch run one at a time, in two layers:
 | Tests fail: "stale pages" / "no docs/commands/notes/<name>.md" | the per-command reference is generated, and every tool of this server needs a hand-written note | write `docs/commands/notes/<name>.md` (sections When to use, Example call, Example reply, Limits and refusals, Related), run `node scripts/gen-commands-doc.mjs`, commit `docs/commands/`. |
 | A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
+## Combining rule sources
+
+| Symptom | Action |
+|---|---|
+| `no good cache; refusing to start` | Check the private repository, read-only credentials or HTTPS export, and the [schema](RULES.md#file-format). Do not remove a required source to get past startup. |
+| `keeping last good` | The current restrictions remain active. Restore access, then request `node runner/local.mjs --sync`. |
+| `WIDENING waiting` | Review the pending documents, then [approve the exact digest](RULES.md#refresh-and-approve-locally). A changed proposal needs a new digest. |
+| `no matching pending digest` | Check `rules-status.json`, source settings and `MCP_DATA_DIR` on the running machine. |
+| `refused by rules source` | Check every configured source and its `all` cap. A wider setting elsewhere does not override a refusal. |
+
 ## Rules from a local file
 
 | Symptom | Cause and action |

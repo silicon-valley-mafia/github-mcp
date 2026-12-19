@@ -46,7 +46,16 @@ const http = await import("node:http");
 
 const env = process.env;
 let rules;
-if (env.MCP_RULES_FILE !== undefined) {
+if (env.MCP_RULE_SOURCES === undefined && ['--sync','--approve-rules'].includes(process.argv[2])) {
+  console.error('rules: set MCP_RULE_SOURCES to use rules commands'); process.exit(1);
+}
+if (env.MCP_RULE_SOURCES !== undefined) {
+  const { openRuleSources } = await import('./rule-sources.mjs');
+  try {
+    rules = await openRuleSources(env, { argv: process.argv.slice(2) });
+    if (!rules) process.exit(0);
+  } catch (e) { console.error(e.name === 'Error' && e.message.startsWith('rules') ? e.message : 'rules: invalid configuration or cache; refusing to start'); process.exit(1); }
+} else if (env.MCP_RULES_FILE !== undefined) {
   const { loadLocalRules } = await import('./local-rules.mjs');
   try { rules = loadLocalRules(env); }
   catch (e) { console.error(e.message); process.exit(1); }
@@ -211,7 +220,7 @@ const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_UR
   callOfficial: useGms ? null : localOfficial({ remote, log }),
   // P3: server_info.local_log_tail only when the tail is on (an "extra" that adds no tool, like http)
   redactor: makeRedactor({ env, extraSecrets: secrets }),
-  extras: [runCmd, httpInfo, { tool: { name: "sinks" }, enabled: false, stats: () => ({ audit: auditClient.status(), tail: tailClient.status() }) },
+  extras: [runCmd, httpInfo, ...(rules?.stats ? [{ tool: { name: 'rules' }, enabled: false, stats: rules.stats }] : []), { tool: { name: "sinks" }, enabled: false, stats: () => ({ audit: auditClient.status(), tail: tailClient.status() }) },
     ...(gate ? [{ tool: { name: 'audit_durable' }, enabled: false, stats: gate.stats }] : []),
     ...(liveLog ? [{ tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [])] });
 const keyOk = runnerKeyMatches(runnerKey);

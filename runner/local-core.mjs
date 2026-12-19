@@ -90,7 +90,7 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
       const rate = policy.code === 'rate_limited';
       if (ev) await serve.localRules.record({ ...ev, decision: rate ? 'rate' : 'deny', code: policy.code, outcome: 'error' });
       if (msg.id == null) return null;
-      const text = `${rate ? 'RATE_LIMITED' : 'PERMISSION_DENIED'} (${policy.code}): local rules file. Nothing was read or changed.`;
+      const text = `${rate ? 'RATE_LIMITED' : 'PERMISSION_DENIED'} (${policy.code}): ${policy.source ? 'refused by rules source: ' + policy.source : 'local rules file'}. Nothing was read or changed.`;
       return { jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text }] } };
     }
     if (policy?.headers) Object.assign(headers, policy.headers);
