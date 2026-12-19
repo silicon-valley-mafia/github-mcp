@@ -26,7 +26,7 @@ export function rulesPreview(stored,env,body,now=Date.now()) {
 }
 
 export const panel='<section><h3>Rule sources (preview)</h3><p>Paste a repository rules document to compare it with current profiles. No changes are saved. This checks profile rules only, not live quotas or timed grants.</p><textarea id="rulesDoc" rows="6" aria-label="Repository rules JSON"></textarea> <input id="rulesTool" placeholder="Optional tool name" aria-label="Tool name"> <button type="button" id="rulesPreview">Preview intersection</button><pre id="rulesResult"></pre></section>';
-export const script=`$('rulesPreview').onclick=async()=>{
+export const script=`if($('rulesPreview'))$('rulesPreview').onclick=async()=>{
   const result=$('rulesResult');result.textContent='Checking…';
   try {const {s,d}=await api('/admin/api/rules_preview',{document:$('rulesDoc').value,tool:$('rulesTool').value.trim()});
     result.textContent=s===200?JSON.stringify(d.rows,null,2):'Check the rules document and admin session.';

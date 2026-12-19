@@ -29,7 +29,7 @@ export function compose(sources,id,{stopped=false,grant=null}={}) {
     // token_access takes precedence over extra_tokens in the shared helpers.
     // Do not let another source's inherited token list hide a local restriction.
     if(Object.hasOwn(values,'extra_tokens')&&!Object.hasOwn(values,'token_access'))profile.token_access='default';
-    return {name,cap:!!cap,profile};
+    return {name,cap:!!cap,profile,inherited:!cap&&sources.length>1};
   });
   // Preserve the standalone decision of each explicit source. In particular,
   // a pending wider tier cannot fill a formerly silent, read-only row, and
@@ -60,7 +60,9 @@ export function visibleTools(view,tools,now) {
 export function evaluate(view,name,args,now,opts={}) {
   if(view.blocked)return {code:'rules_unavailable',source:view.source};
   let workflows=true,copy='';
-  for(const row of view.rows) {
+  // Attribute a refusal to the source imposing it, not to an earlier
+  // source that merely inherited the same restriction during sparse fill.
+  for(const row of [...view.rows].sort((a,b)=>Number(!!a.inherited)-Number(!!b.inherited))) {
     let verdict;
     try {verdict=checkCall(row.profile,name,args,now,opts);} catch {return {code:'bad_arguments',source:row.name};}
     if(!verdict.ok)return {code:verdict.code,source:row.name};

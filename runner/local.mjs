@@ -46,6 +46,9 @@ const http = await import("node:http");
 
 const env = process.env;
 let rules;
+if (env.MCP_RULE_SOURCES === undefined && ['--sync','--approve-rules'].includes(process.argv[2])) {
+  console.error('rules: set MCP_RULE_SOURCES to use rules commands'); process.exit(1);
+}
 if (env.MCP_RULE_SOURCES !== undefined) {
   const { openRuleSources } = await import('./rule-sources.mjs');
   try {

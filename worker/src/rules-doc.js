@@ -110,6 +110,11 @@ export function exportRules(stored,default_tier=stored?.default_tier,{sparse=fal
 // widen and narrow. Never log the assessment's free-form strings.
 export function diffRules(before,after,now=0) {
   const result={widenings:[],narrowings:[]};
+  if(before.all||after.all) {
+    const cap=d=>({default_tier:'full',connections:{all:normalizeProfile(d.all??{},'full')}});
+    const delta=diffRules(cap(before),cap(after),now);
+    for(const k of Object.keys(result))result[k].push(...delta[k]);
+  }
   const ids=new Set(['default_tier',...Object.keys(before.connections),...Object.keys(after.connections)]);
   for(const id of ids) {
     const get=d=>d.connections[id]??normalizeProfile({},d.default_tier);
