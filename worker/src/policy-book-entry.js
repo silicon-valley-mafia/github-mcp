@@ -1,20 +1,24 @@
-// Deployment-only RPC adapter. No public routes or KV publisher.
+// Deployment-only RPC adapter. No public routes; publication requires stored book mode.
 import { DurableObject } from 'cloudflare:workers';
-import { PolicyBookCore } from './policy-book.js';
+import { PolicyPublisher } from './policy-publisher.js';
 
 export class PolicyBook extends DurableObject {
   #book;
   constructor(ctx, env) {
     super(ctx, env);
-    this.#book = new PolicyBookCore(ctx);
+    this.#book = new PolicyPublisher(ctx, env.STATE);
   }
   read() { return this.#book.read(); }
   seed(text, cron = false) { return this.#book.seed(text, cron); }
   observe(baseDigest, text, kind) {
-    return this.#book.observe(baseDigest, text, kind, () => this.env.STATE.get('profiles','text'));
+    return this.#book.observe(baseDigest, text, kind);
   }
   status() { return this.#book.status(); }
   digests(ids) { return this.#book.digests(ids); }
-  commit(baseDigest, text) { return this.#book.commit(baseDigest, text); }
+  mode() { return this.#book.mode(); }
+  setMode(mode, expected) { return this.#book.setMode(mode, expected); }
+  writerRead() { return this.#book.writerRead(); }
+  retry() { return this.#book.retry(); }
+  commit(baseDigest, text, kind) { return this.#book.commit(baseDigest, text, kind); }
   async fetch() { return new Response('not found', { status: 404 }); }
 }

@@ -449,7 +449,7 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
 });
 
 import { readdirSync, readFileSync } from 'node:fs';
-test('pin: one profiles put, 12 writer groups including separate revoke and sweep sites', () => {
+test('pin: classic put and private Book publisher only, 12 writer groups including revoke and sweep', () => {
   const root = new URL('../src/', import.meta.url);
   const puts = [], writers = [];
   for (const file of readdirSync(root).filter(name => name.endsWith('.js'))) {
@@ -458,7 +458,7 @@ test('pin: one profiles put, 12 writer groups including separate revoke and swee
     for (const m of source.matchAll(/await policyTxn\(env, "([a-z-]+)", data\)/g)) writers.push(m[1]);
     assert.doesNotMatch(source,/await saveProfiles\(/);
   }
-  assert.deepEqual(puts,['profiles.js']);
+  assert.deepEqual(puts.sort(),['policy-publisher.js','profiles.js']);
   assert.deepEqual(writers.sort(),['seed','import','reconnect','connection','app','presets','guard','stop','resume','backup','sign-in','revoke','sweep'].sort());
 });
 
@@ -488,11 +488,37 @@ test('pin: digest uses original UTF-8 spans including order, escapes, nested del
   await assert.rejects(policyDigests('{"connections":[]}'));
 });
 
-test('pin: seed adds only missing keys; repeating it leaves the whole document byte-identical', async () => {
-  const env = { STATE:kv() }, doc = proofDocument();
+test('4.5a unavailable writer refuses Save, permits marked Stop and refuses Resume',async()=>{
+  const {env:rawEnv,cookie}=await setup({MCP_KEY:KEY});
+  const env=writerScope(rawEnv,()=>{throw Error('offline');});
+  const id=await keyId(KEY), before=JSON.stringify(proofDocument());
+  env.STATE.m.set('profiles',before);
+  const refused=await raw(env,'/admin/api/connection',{cookie,body:{id,profile:{tier:'full'}}});
+  assert.equal(refused.s,503);assert.equal(refused.d.error,'policy storage unavailable, nothing changed');
+  assert.equal(env.STATE.m.get('profiles'),before);
+  const stop=await raw(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}});
+  assert.equal(stop.s,200);const d=stored(env);assert.equal(d.policy_stop,d.paused.at);
+  assert.ok(Object.values(d.connections).every(x=>x.enabled===false));
+  assert.equal((await raw(env,'/admin/api/stop',{cookie,body:{action:'resume'}})).s,503);
+  assert.deepEqual(stored(env),d);
+});
+test('4.5a three retries exhausted: 409, no history, admin log or snapshot persisted',async()=>{
+  const {env:rawEnv,cookie}=await setup({MCP_KEY:KEY});let attempts=0;
+  const env=writerScope(rawEnv,()=>({writerRead:async()=>({mode:'book',digest:'a'.repeat(64),text:JSON.stringify(proofDocument())}),
+    commit:async()=>{attempts++;return {committed:false,code:'base_changed'};}}));
+  const before=[...env.STATE.m];
+  const r=await raw(env,'/admin/api/connection',{cookie,body:{id:await keyId(KEY),profile:{tier:'full'}}});
+  assert.equal(r.s,409);assert.equal(r.d.error,'changed meanwhile, nothing saved');
+  assert.equal(attempts,4);assert.deepEqual([...env.STATE.m],before);
+});
+import { modes, arrange } from './book-fixture.mjs';
+import { writerScope } from '../src/policy-writer.js';
+for (const mode of modes) test(`pin [${mode}]: seed adds only missing keys; repeat leaves whole document byte-identical`, async t => {
+  const doc = proofDocument();
   delete doc.seeded;
   const a = await keyId(KEY), b = await keyId(KEY2);
   doc.connections[a] = {repos:'o/a,o/b', x:42};
+  const env = await arrange(t,mode,{STATE:kv()},doc);
   const verify = tracePolicy(env,doc);
   await seedExistingKeys(env,[KEY,KEY2]);
   await verify([b],(d,v)=>{
@@ -504,9 +530,9 @@ test('pin: seed adds only missing keys; repeating it leaves the whole document b
   assert.equal(env.STATE.m.get('profiles'),original);
 });
 
-for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
-  test(`pin: ${kind} exact profiles write, one read and unchanged bystander digests`, async () => {
-    const { env,cookie } = await setup({MCP_KEY:KEY});
+for (const mode of modes) for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
+  test(`pin [${mode}]: ${kind} exact profiles write and unchanged bystander digests`, async t => {
+    const { env:original,cookie } = await setup({MCP_KEY:KEY});
     const doc = proofDocument(), id = await keyId(KEY);
     const profile = {tier:'read-write',repos:['o/new']};
     doc.connections[id] = normalizeProfile({tier:'read-only',label:'before',enabled:kind!=='resume'});
@@ -569,6 +595,7 @@ for (const kind of ['import','backup','restore','dismiss','save','reset','histor
         };
         break;
     }
+    const env = await arrange(t,mode,original,doc);
     const verify = tracePolicy(env,doc);
     const config = {connections:{[id]:profile}};
     if (kind==='backup') {

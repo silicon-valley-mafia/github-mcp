@@ -880,6 +880,10 @@ export async function keyId(key) {
 }
 
 // ---------- store (KV key "profiles": { version, seeded, connections: { [id]: profile } }) ----------
+import { hasWriter, readForWrite, replayPolicy, bookBase, bookPut } from './policy-writer.js';
+export function loadForWrite(env, stop=false) {
+  return hasWriter(env) ? readForWrite(env,loadProfiles,stop) : loadProfiles(env);
+}
 import { tracking, rememberBase, notePolicyPut } from './policy-follow.js';
 export async function loadProfiles(env) {
   if (tracking(env)) {
@@ -913,13 +917,17 @@ export async function loadProfilesForCall(env) {
   profilesMemo = { kv: env.STATE, text, data };
   return data;
 }
-// KV-only commit boundary. Caller owns the read, validation and lock.
+// Caller owns validation and lock. Only writer reads have a Book base.
 // Do not reload, retry, normalize or await before the original put.
 // Writer kind is for inventory only, never persisted.
 export async function policyTxn(env, kind, data) {
+  if (kind === 'resume' && bookBase(data)) delete data.policy_stop;
   data.updated_at = new Date().toISOString();
   const text = JSON.stringify(data);
-  await env.STATE.put("profiles", text);
+  const put = value => env.STATE.put("profiles", value);
+  const base = bookBase(data);
+  if (base) return bookPut(env,kind,data,text,base,put);
+  await put(text);
   notePolicyPut(env, data, text, kind);
 }
 
@@ -933,8 +941,12 @@ export function profileFor(data, id, env = {}) {
 }
 
 // One-time seed so keys that existed before profiles shipped keep full access (owner ruling 2026-12-01).
-export async function seedExistingKeys(env, keys) {
-  const data = await loadProfiles(env);
+export function seedExistingKeys(env, keys, stop=false) {
+  return replayPolicy(env,()=>seedKeys(env,keys,stop));
+}
+async function seedKeys(env,keys,stop) {
+  const data = await loadForWrite(env,stop);
+  if (bookBase(data)?.emergency) return {seeded:false,data};
   if (data.seeded) return { seeded: false, data };
   for (const k of keys) {
     const id = await keyId(k);

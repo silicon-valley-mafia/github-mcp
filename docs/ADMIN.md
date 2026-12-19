@@ -918,7 +918,9 @@ The authenticated import response reports the number listed (`imported`), the nu
 
 ## Policy store
 
-The deploy workflow passes through two optional repository variables. Both default to unset. `POLICY_COPY=on` enables comparison and scheduled copying. `POLICY_FOLLOW=on` additionally requires `POLICY_COPY=on` and the `POLICY_BOOK` binding. Leave follow unset until the shadow canary passes gate G-A (not before 2026-12-22). Unset follow and redeploy to stop observations without disabling comparisons. Neither variable changes the writer.
+The deploy workflow passes through two optional repository variables. Both default to unset. `POLICY_COPY=on` enables comparison and scheduled copying. `POLICY_FOLLOW=on` additionally requires `POLICY_COPY=on` and the `POLICY_BOOK` binding. Turn on follow only after the shadow canary is clean. Unset follow and redeploy to stop observations without disabling comparisons. Neither variable changes the writer.
+
+The private writer backend is staged, not active. There is no writer switch on this page yet. KV remains the writer. A later owner-only change will require a fresh matching comparison, and switching back will be blocked while publication is pending. Do not remove the binding to roll back.
 
 **Compare copies** shows Follow on/off and read-only diagnostics. `followed` counts observations applied to a matching base. `gap` counts base mismatches. `would_conflict` counts gaps reusing a base from the previous 32 observations; it is an indicator, not proof of overlapping writers. `seed_equal` shows whether the latest completed follow cron comparison matched **before** repair (not checked until the first such comparison). Counters persist across restarts and are not cleared by manual re-seeding. Follow adds one background Book request per successful policy write, plus one KV read on a gap. No extra policy writes to KV.
 
