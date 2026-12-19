@@ -170,7 +170,8 @@ export async function pcForward(env,principal,m,filter,observe) {
   }
 }
 
-// All state transitions after body parsing are synchronous. SQLite writes
+// Ordinary call transitions after parsing are synchronous. Inbox RPC and hashing
+// await external work; inbox() rechecks current ownership after awaits. SQLite writes
 // use the DO output gate. In-flight HTTP responses keep their event active.
 // Persist WS assignments (never tool arguments) before send. A fresh object
 // can fence, count and retire orphaned assignments, never replay them.

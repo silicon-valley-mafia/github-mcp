@@ -99,6 +99,11 @@ export function projectBytes(batch) {
       // fallback during replay; fill missing event time from the frozen envelope.
       const legacy=row.body?.tool && row.body?.decision
         ? cleanEvent({...row.body,at:Number.isFinite(parsed)&&when.length<=40?when:row.at}) : row.body;
+      // The gate already scrubbed and validated inbox metadata. Preserve it in
+      // both file and repository projections without widening ordinary audit events.
+      if(legacy && /^[a-f0-9]{32}$/.test(row.body?.inbox_stream) && Number.isSafeInteger(row.body.inbox_seq))
+        for(const k of ['id','inbox_stream','inbox_seq','level','n','count','first_at','last_at','at_least','reasons'])
+          if(Object.hasOwn(row.body,k))legacy[k]=row.body[k];
       groups.get(path).push(JSON.stringify(legacy)+'\n');
     }
   }

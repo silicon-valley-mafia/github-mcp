@@ -41,6 +41,25 @@ const check=(label,fn)=>test('pc-v1 '+label,{timeout:15000,skip:!sqlite&&'requir
   await fn(f);
 });
 const cap={capabilities:['v1.1']};
+for(const scenario of ['noncontiguous','evicted'])test('inbox HTTP: refuses '+scenario+' proof',{skip:!sqlite},async t=>{
+  let releases=0,checks=0;
+  const stream='a'.repeat(32);
+  const box={
+    peek:({after})=>({stream,records:[{seq:after+1,id:(after+1).toString(16).padStart(32,'0'),
+      at:'2026-12-19T00:00:00.000Z',body:{code:'PC_BUSY'}}],released_through:0,more:true}),
+    status(){checks++;return {stream,released_through:0};},
+    release(){releases++;return {ok:true,released:1};}
+  };
+  const f=setup(t,{PC_AUDIT_INBOX:'on',PC_INBOX:{idFromName:s=>s,get:()=>box}});
+  await f.post('register',cap);
+  const after=scenario==='evicted'?0:1;
+  const page=await (await f.post('inbox_fetch',{after,limit:1})).json();
+  const receipt_hash=createHash('sha256').update(JSON.stringify(page.records[0])+'\n').digest('hex');
+  if(!after)for(let i=1;i<=16;i++)assert.equal((await f.post('inbox_fetch',{after:i,limit:1})).status,200);
+  const denied=await f.post('inbox_release',{through_seq:after+1,receipt_hash});
+  assert.equal((await denied.json()).code,'PC_BAD_REQUEST');
+  assert.equal(checks,after?1:0);assert.equal(releases,0);
+});
 test('inbox HTTP: generation replacement during status prevents release',{skip:!sqlite},async t=>{
   const record={seq:1,id:'1'.repeat(32),at:'2026-12-19T00:00:00.000Z',body:{code:'PC_BUSY'}};
   let resume,releases=0;
