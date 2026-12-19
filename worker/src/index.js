@@ -694,11 +694,11 @@ async function handleMcp(request, env, ctx) {
     if (method === "server/discover") {
       if (!pc) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
       const ext = {};
-      if (tasksOn(env)) ext[TASKS_EXT] = {};
-      if (filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
-      if (skillsOn(env)) ext[SKILLS_EXT] = {}; // F4 (src/skills.js), no directoryRead
+      if (!pc && tasksOn(env)) ext[TASKS_EXT] = {};
+      if (!pc && filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
+      if (!pc && skillsOn(env)) ext[SKILLS_EXT] = {}; // F4 (src/skills.js), no directoryRead
       const askedV = params && params._meta && params._meta[META_VERSION];
-      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), instructionsFor(env), Object.keys(ext).length ? { extensions: ext } : null, askedV));
+      return rpcResult(id, discoverResult(serverInfoWithIcons(SERVER_INFO, origin, env), pc ? 'PC provider preview; no Actions fallback.' : instructionsFor(env), Object.keys(ext).length ? { extensions: ext } : null, askedV));
     }
     // F1 Tasks extension (src/tasks.js): answered from the task's Durable Object, no runner.
     if (method === "tasks/get" || method === "tasks/update" || method === "tasks/cancel") {
@@ -775,8 +775,11 @@ async function handleMcp(request, env, ctx) {
 
   if (method === "initialize") {
     const asked = params && params.protocolVersion;
+    if (pc) return rpcResult(id, { protocolVersion: answerVersion(asked, PROTOCOLS),
+      capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO,
+      instructions: 'PC provider preview. PC offline means no execution. Verify the target before retrying an uncertain write.' });
     // Warm the runner in the background so the first real tool call is fast.
-    if (!pc)     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
+    ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: answerVersion(asked, PROTOCOLS), // owner rule 2026-12-14: echo any version, older or newer
       capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {},
@@ -796,7 +799,7 @@ async function handleMcp(request, env, ctx) {
   }
   if (pc && conn && connectionOff(conn.profile)) return pcError(id, 'PC_BAD_REQUEST');
   if (pc && method === 'tools/list') {
-    return pcForward(env, await keyId(clientKey), msg, tools => {
+    return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params }, tools => {
       const visible = conn ? filterTools(conn.profile, tools) : tools;
       return visible.filter(t => !['full_app','github','github_call','github_tools','wake_runner'].includes(t.name));
     });

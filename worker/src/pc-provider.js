@@ -74,6 +74,21 @@ async function capped(request) {
   } finally {reader.releaseLock();}
 }
 export async function pcConnect(request,env) {
+  const deadline=Date.now()+10000;
+  const transient=()=>json({code:'PC_UNAVAILABLE'},503);
+  let timer;
+  const within=(p,ms)=>Promise.race([p,new Promise(resolve=>{timer=setTimeout(()=>resolve(transient()),ms);})]);
+  try {
+    const message=await within(parseExchange(request,env),10000);
+    clearTimeout(timer);
+    if(message instanceof Response)return message;
+    if(message.type!=='poll' && Date.now()>=deadline)return transient();
+    const sent=stub(env,message.connection_id).fetch('https://pc.internal/connect',{method:'POST',body:JSON.stringify(message)});
+    // The object's own 20 s poll timer returns idle, not a competing 503.
+    return message.type==='poll' ? await sent : await within(sent,Math.max(1,deadline-Date.now()));
+  } catch {return transient();} finally {clearTimeout(timer);}
+}
+async function parseExchange(request,env) {
   const url=new URL(request.url);
   if(request.method!=='POST'||url.search||url.pathname!=='/pc/connect'||
     !(url.protocol==='https:' || (url.protocol==='http:' && ['127.0.0.1','[::1]'].includes(url.hostname)))||
@@ -91,9 +106,7 @@ export async function pcConnect(request,env) {
   const expected=entry?.[1].sha256??'0'.repeat(64);
   for(let i=0;i<32;i++)diff|=digest[i]^parseInt(expected.slice(i*2,i*2+2),16);
   if(!entry||diff)return json({code:'PC_AUTH'},403);
-  try {
-    return await stub(env,m.connection_id).fetch('https://pc.internal/connect',{method:'POST',body:JSON.stringify(m)});
-  } catch {return json({code:'PC_UNAVAILABLE'},503);}
+  return m;
 }
 
 export async function pcForward(env,principal,m,filter) {
