@@ -290,3 +290,21 @@ Open points before this can be on by default:
 9. **Node 20** cannot use the journal at all.
 10. **Console tail** captures only the server's allowlisted diagnostic lines, not arbitrary stderr.
 11. **Hosted runner** does not use the journal.
+
+## Edge inbox (planned)
+
+A refusal at the edge never reaches the PC journal. The isolated store is for those rule refusals, rate limits and declined confirmations, not for every PC-offline response. **Nothing sends it events yet.** No setting activates it in this release.
+
+Each PC will have its own stream. A successful submit means SQLite committed the event, not that the PC published it. Retry a lost answer with the same 32-hex event ID while the record is waiting: the store returns the original sequence number. Numbers start at 1 and are never reused in the stream. Only the audit summary is accepted, not arguments, headers or request bodies. Keep credentials out of all fields, including file names. Recognizable credential patterns are rejected, but arbitrary text cannot be guaranteed secret-free.
+
+| Store setting (integer) | Default and hard maximum | Minimum |
+| --- | ---: | ---: |
+| `records` | 1,000 waiting records, plus 1 reserved gap slot | 1 |
+| `bytes` | 2,097,152 bytes (2 MiB) of UTF-8 JSON bodies, including gaps | 4,096 |
+| `daily` | 1,000 admissions per UTC day | 1 |
+
+These are per-store limits, not account-wide quota guarantees. Invalid limits are rejected. A body over 2,048 bytes (2 KiB) returns `too_large`; malformed or unexpected fields return `bad_record`. At 00:00 UTC only the admission count resets. Release does not refund admissions. No age expiry or eviction makes space.
+
+`inbox_full` and `day_limit` start a counted gap. The next accepted event follows a gap record with the first reason, count and first/last recorded decision times. The gap uses the reserved slot, not a daily admission. Its first refusal is persisted immediately; additional refusals in that gap are checkpointed at most once per minute. A restart can lose uncheckpointed increments, so read the count as **at least** that many. Storage or metadata failure returns `unavailable`, not a successful admission.
+
+Read in sequence order, up to 128 records and 256 KiB of encoded record array per page. Release only after the PC verifies publication. The store checks the stream and contiguous receipt range (`first`, `last`, `sha256`), not the remote destination. Repeating the last release is harmless; a wrong stream, range or receipt deletes nothing. Release removes the events and their IDs, retaining the last receipt and counters. Status shows occupancy, sequence progress, oldest time, UTC admissions and gap count, not event IDs or bodies.
