@@ -466,7 +466,7 @@ test('pin: one profiles put, 12 writer groups including separate revoke and swee
 // sign-in / revoke / sweep traces live with the existing oauth.test fixtures.
 import { createHash } from 'node:crypto';
 import { policyDigests } from '../src/policy-digest.js';
-import { proofDocument, tracePolicy, stamp } from './policy-proof.mjs';
+import { enabledLegacy, proofDocument, tracePolicy, stamp } from './policy-proof.mjs';
 import { seedExistingKeys } from '../src/profiles.js';
 import { presetFields } from '../src/admin-status.js';
 import { restoreState } from '../src/backups.js';
@@ -558,9 +558,15 @@ for (const kind of ['import','backup','restore','dismiss','save','reset','histor
         break;
       case 'stop': case 'resume':
         path='stop'; body={action:kind,confirm:'stop'};
+        if (kind==='stop') targets = [enabledLegacy,id];
         if (kind==='resume') doc.paused={at:'2026-01-01T00:00:00.000Z',ids:[id]};
         edit=(d,v)=>{ d.connections[id].enabled=kind==='resume';
-          if (kind==='resume') delete d.paused; else d.paused={at:stamp(v.paused.at),ids:[id]}; };
+          if (kind==='resume') delete d.paused;
+          else {
+            d.connections[enabledLegacy] = normalizeProfile({tier:'read-write',enabled:false,repos:['a/b','c/d']});
+            d.paused={at:stamp(v.paused.at),ids:[enabledLegacy,id]};
+          }
+        };
         break;
     }
     const verify = tracePolicy(env,doc);

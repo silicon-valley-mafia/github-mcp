@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { policyDigests } from '../src/policy-digest.js';
 
 const legacy = '1111111111111111', odd = '2222222222222222', inherited = '3333333333333333';
+export const enabledLegacy = '4444444444444444';
 export function proofDocument() {
   return { version: 1, seeded: 'fixture', connections: {
+    [enabledLegacy]: { repos: ' a/b , c/d ', enabled: true, extra: { old: 1 }, tier: 'read-write' },
     [legacy]: { enabled: false, repos: ' a/b , c/d ', tier: 'read-only' },
     [odd]: { future: { z: ['雪', '},"'], a: 2 }, label: 'old', enabled: false }
   }, history: { [legacy]: [{ at: '2026-01-01T00:00:00.000Z', reason: 'fixture', stored: true, profile: { tier: 'full' } }] } };
@@ -37,6 +39,8 @@ export function tracePolicy(env, initial) {
     expected.updated_at = stamp(actual.updated_at);
     assert.equal(after, JSON.stringify(expected));
     const a = await policyDigests(before,[inherited]), b = await policyDigests(after,[inherited]);
+    assert.equal(initial.connections[enabledLegacy].enabled, true);
+    if (!targets.includes(enabledLegacy)) assert.deepEqual(b.connections[enabledLegacy], a.connections[enabledLegacy]);
     for (const id of new Set([...Object.keys(a.connections), ...Object.keys(b.connections)])) {
       if (!targets.includes(id)) assert.deepEqual(b.connections[id], a.connections[id], id);
     }
