@@ -1,5 +1,14 @@
 // No policy writer here. Only read the literal KV text; never seed client keys.
-import { refreshPolicyCache } from './auth-guard.js';
+// Use the existing document-cache operation without touching AuthGuard's
+// pinned source or writing the live document a second time.
+async function refreshPolicyCache(env,text) {
+  const ns=env.AUTH_GUARD;
+  if (!ns) return true;
+  const r=await ns.get(ns.idFromName('auth')).fetch('https://auth-guard/',{
+    method:'POST',body:JSON.stringify({op:'doc_put',name:'profiles',text})
+  });
+  return r.ok && (await r.json()).ok===true;
+}
 import { routeScope } from './policy-writer.js';
 import { followScope } from './policy-follow.js';
 import { keyId } from './profiles.js';

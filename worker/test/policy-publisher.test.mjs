@@ -97,7 +97,10 @@ test('B3 Stop overlays unpublished narrowing; Resume cannot restore broader KV p
   assert.deepEqual(d.paused.ids,[id]);assert.equal(d.connections[id].enabled,false);
   for(const key of d.paused.ids)d.connections[key].enabled=true;
   delete d.paused;await policyTxn(env,'resume',d);
-  assert.deepEqual(JSON.parse(kv.value),narrow);
+  const resumed=JSON.parse(kv.value);
+  assert.equal(new Date(resumed.updated_at).toISOString(),resumed.updated_at);
+  assert.deepEqual(resumed,{...narrow,updated_at:resumed.updated_at});
+  assert.equal((await book.read()).text,kv.value);
 });
 test('4.5b classic write in flight prevents flip; stale epoch cannot start another write',bookOptions,async t=>{
   const {book,seed,activate}=await fixture(t);const {epoch}=await book.writerRead();

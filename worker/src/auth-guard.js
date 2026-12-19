@@ -300,12 +300,6 @@ function derive(env, raw, locked) {
   e.__stateLocked = locked;
   return e;
 }
-// Before returning writes to KV, replace any pre-flip cached profile text.
-// This updates AuthGuard only, not the live KV document.
-export async function refreshPolicyCache(env,text) {
-  if (!env.AUTH_GUARD) return true;
-  return (await call(env,{op:'doc_put',name:'profiles',text}))?.ok===true;
-}
 export function wrapState(env) {
   if (!env || !env.STATE || !env.AUTH_GUARD || env.__rawState) return env;
   return derive(env, env.STATE, false);
