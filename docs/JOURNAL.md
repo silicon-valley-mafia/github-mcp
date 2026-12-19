@@ -97,6 +97,7 @@ Only the exact value `1` switches the two switches on.
 
 | Variable | Default | Allowed | Effect |
 |---|---|---|---|
+| `MCP_TAIL_DURABLE` | off | `1` | Journal allowlisted diagnostics in the `tail/` subfolder. See [Console tail](#console-tail-preview) for requirements and upload settings. |
 | `MCP_AUDIT_DURABLE` | off | `1` | The audit log goes through the journal as described above. Needs a destination (table above) and a Node with `node:sqlite`. |
 | `MCP_JOURNAL_DIR` | `<MCP_DATA_DIR>/journal` | a folder | Where the journal files live. The folder must belong to you and be private (see "Local files"). |
 | `MCP_JOURNAL_GROUP_MS` | `5` | `0` to `60000` | How long a record may wait for others before the shared disk sync, in milliseconds. `0` = sync each record at once. A group is also written when it reaches 64 records or 256 KiB. |
@@ -108,7 +109,7 @@ Only the exact value `1` switches the two switches on.
 | `MCP_UPLOAD_BATCH_KIB` | `256` | `1` to `4096` | Most kibibytes in one batch. |
 | `MCP_JOURNAL_CLAIM_MODE` | (process checks) | `lease` | `lease` = never ask the operating system whether the owner of a claim file is alive; rely only on the heartbeat (see "Claims"). |
 | `MCP_AUDIT_UPLOAD_AUTH` | (not set) | `token`, `main`, `app` | Which identity uploads the audit log ([LOCAL.md](LOCAL.md), "Upload identities"). **Required** for `AUDIT_SINK=repo` with the journal. |
-| `AUDIT_SINK`, `AUDIT_LOG_REPO`, `AUDIT_LOG_BRANCH`, `AUDIT_FILE_DIR` | as in [LOCAL.md](LOCAL.md) | | Choose the destination. With the journal, `off` is not accepted. |
+| `AUDIT_SINK`, `AUDIT_LOG_REPO`, `AUDIT_LOG_BRANCH`, `AUDIT_FILE_DIR` | as in [LOCAL.md](LOCAL.md) | | Choose the audit destination. `AUDIT_SINK=off` is allowed for tail-only use, but not with `MCP_AUDIT_DURABLE=1`. |
 | `MCP_JOURNAL_DRAIN_TEST` | off | `1` | Test switch, not for normal use. With both durable switches off it starts a drain for whatever `MCP_JOURNAL_DIR` holds (nothing writes new records into it), and makes the ordinary file audit writer refuse a folder the drain owns. With either durable switch on, no extra drain is started. It also enables the offline migration helper named in [journal-recovery.md](journal-recovery.md). |
 
 A value outside the allowed range is never replaced by a guess: the journal does not open.
