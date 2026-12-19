@@ -30,10 +30,11 @@ async function fixture(t,enabled=true) {
     assert.equal(s,'home');
     return {async fetch(url,init){
       objects.push({url,init});
-      if(!sqlite)return Response.json({jsonrpc:'2.0',id:7,error:{code:-32000,message:'PC offline',data:{code:'PC_OFFLINE'}}});
-      if(!db) {
-        db=new sqlite.DatabaseSync(':memory:');
+      if(!hub) {
+        if(sqlite)db=new sqlite.DatabaseSync(':memory:');
         hub=new PcHub({storage:{transactionSync:fn=>fn(),sql:{exec(q,...args){
+          // Node 20 only needs the empty-owner path. Refuse any SQL mutation.
+          if(!db){assert.match(q,/^(CREATE |SELECT body FROM pc_owner)/);return {toArray:()=>[]};}
           const rows=db.prepare(q).all(...args);return {toArray:()=>rows};
         }}}},env);
         hub.now=()=>now;
