@@ -136,6 +136,7 @@ Writes to one branch run one at a time, in two layers:
 |---|---|
 | `no good cache; refusing to start` | Check the private repository, read-only credentials or HTTPS export, and the [schema](RULES.md#file-format). Do not remove a required source to get past startup. |
 | `keeping last good` | The current restrictions remain active. Restore access, then request `node runner/local.mjs --sync`. |
+| `rules: CONFLICT` | The page row remains selected by default. Compare the named fields and [choose a version](RULES.md#when-the-page-and-a-file-disagree) with `node runner/local.mjs --rules-follow local=page` or `local=file` (substitute the connection ID). Approve any pending widening separately. Machine and `all` caps still apply. |
 | `WIDENING waiting` | Review the pending documents, then [approve the exact digest](RULES.md#refresh-and-approve-locally). A changed proposal needs a new digest. |
 | `no matching pending digest` | Check `rules-status.json`, source settings and `MCP_DATA_DIR` on the running machine. |
 | `refused by rules source` | Check every configured source and its `all` cap. A wider setting elsewhere does not override a refusal. |
