@@ -1,3 +1,5 @@
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,7 +19,7 @@ async function fixture(t,page,row,source='repo') {
   const open=argv=>openRuleSources({...env},{argv,log:m=>logs.push(m),fetchImpl:async()=>new Response(doc(page))});
   async function restart(){r?.close();r=await open([]);r.start({enabled:true,add:items=>audit.push(...items)});}
   await restart();
-  return {logs,audit,dir,restart,save,stats:()=>r.stats(),decision:()=>r.decide('local',msg),sync:()=>r.sync(),
+  return {logs,audit,dir,env,restart,save,stats:()=>r.stats(),decision:()=>r.decide('local',msg),sync:()=>r.sync(),
     async command(...args){await open(args);r.approve();}};
 }
 test('rules follow: page stays active; warning once, narrowing immediate, persists and clears on agreement',async t=>{
@@ -29,12 +31,36 @@ test('rules follow: page stays active; warning once, narrowing immediate, persis
   assert.doesNotMatch(JSON.stringify([f.logs,f.audit,f.stats()]),/private fixture label/);
   await f.command('--rules-follow','local=file');assert.equal(f.decision().code,'connection_disabled');
   assert.equal(f.stats().waiting.length,0);await f.restart();assert.equal(f.decision().code,'connection_disabled');
-  f.save({enabled:true});await f.sync();assert.deepEqual(f.stats().conflicts,[]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.dir,'rules-follow.json'),'utf8')).choices,{});
-  // Agreement clears the choice, not the underlying source's approval hold.
+  f.save({enabled:true});await f.sync();
+  const choices=()=>JSON.parse(fs.readFileSync(path.join(f.dir,'rules-follow.json'),'utf8')).choices;
+  assert.equal(choices().local.follow,'file');assert.equal(f.stats().conflicts[0].follow,'file');
+  assert.equal(f.decision().code,'connection_disabled');
   const pending=f.stats().waiting[0];assert.equal(pending.source,'repo');await f.command('--approve-rules',pending.digest);
+  assert.deepEqual(f.stats().conflicts,[]);assert.deepEqual(choices(),{});assert.ok(f.decision().headers);
   f.save({enabled:false});await f.sync();assert.ok(f.decision().headers);assert.equal(f.stats().conflicts[0].follow,'page');
   await f.command('--rules-follow','local=page');assert.ok(f.decision().headers);
+});
+test('rules follow: unapproved agreement then edit back cannot undo a narrow file choice',async t=>{
+  const f=await fixture(t,{enabled:true},{enabled:false});
+  await f.command('--rules-follow','local=file');
+  const original=f.stats().conflicts[0].version;
+  const narrow=()=>{
+    assert.equal(f.decision().code,'connection_disabled');
+    assert.equal(f.stats().conflicts[0].follow,'file');
+    assert.equal(f.stats().conflicts[0].version,original);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir,'rules-follow.json'),'utf8')).choices.local.follow,'file');
+  };
+  narrow();f.save({enabled:true});await f.sync();assert.equal(f.stats().waiting[0].source,'repo');narrow();
+  await f.restart();narrow();f.save({enabled:false});await f.sync();narrow();await f.restart();narrow();
+});
+test('rules follow: real local.mjs --rules-follow changes the running owner decision',{timeout:30000},async t=>{
+  const f=await fixture(t,{enabled:true},{enabled:false});assert.ok(f.decision().headers);
+  const env={...process.env,...f.env};delete env.MCP_RULES_FILE;delete env.MCP_RULES_WIDEN;
+  const child=spawnSync(process.execPath,[fileURLToPath(new URL('../local.mjs',import.meta.url)),'--rules-follow','local=file'],
+    {env,encoding:'utf8',timeout:15000});
+  assert.equal(child.status,0,child.stderr);assert.equal(child.stdout,'');
+  for(let i=0;i<100&&!f.decision().code;i++)await new Promise(r=>setTimeout(r,50));
+  assert.equal(f.decision().code,'connection_disabled');assert.equal(f.stats().conflicts[0].follow,'file');
 });
 test('rules follow: wider file requires exact approval, stale digest cannot approve changed rights',async t=>{
   const f=await fixture(t,{enabled:false},{enabled:true});
