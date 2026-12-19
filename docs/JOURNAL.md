@@ -291,9 +291,15 @@ Open points before this can be on by default:
 10. **Console tail** captures only the server's allowlisted diagnostic lines, not arbitrary stderr.
 11. **Hosted runner** does not use the journal.
 
-## Edge inbox (preview, not connected)
+## Edge inbox (preview, off by default)
 
-The private store accepts rule denials, rate limits, declined confirmations, bad requests, PC offline, draining, busy and outcome unknown. **Nothing sends it events yet.** Leave `PC_AUDIT_INBOX` unset. Schema 2 upgrades SQLite inside the existing v8 class in one transaction. Waiting bodies, IDs, stream, sequence numbers, release receipt and pending gap survive. Older code cannot read an upgraded store.
+The Worker sends rule denials, rate limits, declined confirmations, bad requests, PC offline, draining, busy and outcome unknown only with `PC_PROVIDER=on`, `PC_AUDIT_INBOX=on` and `AUDIT` not off. **Leave `PC_AUDIT_INBOX` unset** until verified archive and collection are available. Schema 2 upgrades SQLite inside the existing v8 class in one transaction. Waiting bodies, IDs, stream, sequence numbers, release receipt and pending gap survive. Older code cannot read an upgraded store.
+
+The Worker awaits submission before replying. The 1,500 ms total budget includes the first attempt (through 600 ms), one retry with the same ID (through 1,200 ms) and a counted `archiveGap(n)` fallback for missing events. A counted refusal is final. No `waitUntil` or background flush is needed. If even the gap RPC fails, the isolate carries a count to the next submission for that inbox (up to 256 inboxes). Recycling or eviction can lose this uncommitted count; late acknowledgements can double-count. A timeout does not cancel the original RPC. The original client response is unchanged.
+
+`PC_CONNECTIONS` maps the authenticated principal to `pc:<connection_id>`. Missing or incorrect keys use the separate `unattributed` object: hourly summaries by reason and coarse source (`mcp` or `pc_connect`), with a zero placeholder principal. Unmapped callers also use fixed summaries. No supplied key, address, tool arguments, trace or request text enters these summaries.
+
+The Worker tracks up to 256 summary keys per isolate. After 20 identical events per UTC minute, for 60 seconds after a counted refusal, or immediately for anonymous traffic, overlapping requests share a submit of up to 10 events for at most 25 ms. `n` and `at_least` are envelope fields, not part of the submitted body. Even a partial batch flushes before the reply; sequential requests still require a submit. Suspicious path and branch fields are removed locally before submission. Open records can still fold while a gap is pending.
 
 Each PC will have its own stream. A successful submit means SQLite committed the event, not that the PC published it. Retry a lost answer with the same 32-hex event ID while the record is waiting: the store returns the original sequence number. Numbers start at 1 and are never reused in the stream. Only the audit summary is accepted, not arguments, headers or request bodies. Keep credentials out of all fields, including file names. Recognizable credential patterns are rejected, but arbitrary text cannot be guaranteed secret-free.
 
@@ -318,6 +324,6 @@ The first ID and trace stay. `n` sums submitted counts, `last_at` keeps the late
 
 When a new record cannot fit, `inbox_full` counts the missing events instead of evicting waiting ones. `bad_record` and `too_large` count under `unrecordable` without retaining rejected content. Do not retry counted refusals. Each gap update commits counts and first/last times per reason, including `archive_failed` for the future archive path. The next new event follows one gap marker. A gap counts missing detail; it cannot recover it. Legacy `day_limit` gaps remain readable. Storage failure returns `unavailable`.
 
-The private `PC_INBOX` binding exposes only submit, peek, release and status by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting it. A null page request returns `bad_range`; a null release returns `bad_receipt`.
+The private `PC_INBOX` binding exposes submit, archiveGap, peek, release and status by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting its folds and records in one transaction. A null page request returns `bad_range`; a null release returns `bad_receipt`.
 
 Read in sequence order, up to 128 records and 256 KiB of encoded record array per page. Release only after the PC verifies publication. The store checks the stream and contiguous receipt range (`first`, `last`, `sha256`), not the remote destination. Repeating the last release is harmless; a wrong stream, range or receipt deletes nothing. Release removes the events and their IDs, retaining the last receipt and counters. Status shows occupancy, sequence progress, oldest time, UTC admissions and gap count, not event IDs or bodies.

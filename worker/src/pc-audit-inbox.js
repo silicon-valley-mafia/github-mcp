@@ -29,7 +29,7 @@ export function inboxLimits(options = {}) {
 // never serialize an input object, nested arguments or a custom toJSON.
 const fields = ['at','conn','tool','effect','decision','code','repo','branch','path','trace'];
 const sensitive = /gh[pousr]_|github_pat_|bearer\s|basic\s|authorization:|(?:token|secret|password|api[_-]?key)\s*[:=]|-----BEGIN |eyJ[\w-]+\.[\w-]+\./i;
-function project(event) {
+export function projectInboxEvent(event) {
   if (!keys(event,['id','at','body','n','at_least']) || !hex(event.id) || !iso(event.at) ||
       (event.n !== undefined && (!nat(event.n) || !event.n)) ||
       (event.at_least !== undefined && typeof event.at_least !== 'boolean') ||
@@ -53,12 +53,13 @@ function project(event) {
 const levelOf = daily => daily < 2000 ? 1 : daily < 4000 ? 2 : 3;
 function group(e,level) {
   const body = {...e.body};
+  const anonymous = body.conn === '0000000000000000' && ['bad_key','missing_key','unmapped'].includes(body.code);
   if (level > 1) {
     delete body.repo; delete body.branch; delete body.path; delete body.effect;
   }
-  if (level === 3) delete body.tool;
+  if (level === 3 && !anonymous) delete body.tool;
   const {at,trace,...key} = body;
-  const window = Math.floor(Date.parse(at) / [0,60000,600000,3600000][level]);
+  const window = Math.floor(Date.parse(at) / (anonymous ? 3600000 : [0,60000,600000,3600000][level]));
   return {key:JSON.stringify([level,window,key]),text:JSON.stringify(body)};
 }
 function checkGaps(m) {
@@ -154,21 +155,22 @@ export class PcAuditInboxStore {
       gap_last_at=?,gap_code=COALESCE(gap_code,?),checkpoint=?,reasons=? WHERE k=1`,
       m.gap_count+n,at,at,code,this.#now(),JSON.stringify(m.byReason));
   }
-  // Store-only hook for an unrecorded event; not a retry counter or RPC.
-  archiveGap() {
+  // Count missing events, not transport attempts. Never accepts arbitrary detail.
+  archiveGap(n=1) {
+    if (!nat(n) || !n) return fail('bad_record');
     return this.#run(()=>this.#storage.transactionSync(()=>{
-      this.#gap(this.#meta(),'archive_failed',new Date(this.#now()).toISOString(),1);
+      this.#gap(this.#meta(),'archive_failed',new Date(this.#now()).toISOString(),n);
       return {ok:true};
     }));
   }
   submit(event) {
     return this.#run(() => {
-      const e = project(event);
+      const e = projectInboxEvent(event);
       let opened, folded;
       const result = this.#storage.transactionSync(() => {
         const m = this.#meta(), stream = m.stream;
         if (e.code) {
-          this.#gap(m,'unrecordable',new Date(this.#now()).toISOString(),1);
+          this.#gap(m,'unrecordable',new Date(this.#now()).toISOString(),nat(event?.n) && event.n || 1);
           return e;
         }
         const recent = this.#recent.get(e.id);
@@ -178,7 +180,7 @@ export class PcAuditInboxStore {
         const day = this.#day(), daily = day === m.day ? m.day_admitted : 0;
         const level = levelOf(daily), {key,text} = group(e,level);
         const prior = this.#open.get(key);
-        const merge = prior && prior.seq > m.released_through && !m.gap_count && nat(prior.n+e.n);
+        const merge = prior && prior.seq > m.released_through && nat(prior.n+e.n);
         const gap = m.gap_count ? JSON.stringify({decision:'gap',code:m.gap_code,count:m.gap_count,
           first_at:m.gap_first_at,last_at:m.gap_last_at,at_least:true,reasons:m.byReason}) : '';
         const bytes = m.bytes + size(gap) + size(text);
@@ -253,6 +255,7 @@ export class PcAuditInboxStore {
       const released = through-m.released_through;
       const [a] = this.#sql('SELECT COUNT(*) AS n,SUM(length(CAST(body AS BLOB))) AS bytes FROM records WHERE seq<=?',through);
       if (a.n !== released || a.bytes > m.bytes || (released === m.rows && a.bytes !== m.bytes)) throw Error();
+      this.#sql('DELETE FROM folds WHERE seq<=?',through);
       this.#sql('DELETE FROM records WHERE seq<=?',through);
       this.#sql('UPDATE meta SET rows=rows-?,bytes=bytes-?,released_through=?,last_receipt=? WHERE k=1',
         released,a.bytes,through,text);

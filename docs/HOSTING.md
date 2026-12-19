@@ -139,7 +139,7 @@ public `/health` page does not show that name.
 | `v7` | `PolicyBook` | `POLICY_BOOK` |
 | `v8` | `PcAuditInbox` | `PC_INBOX` |
 
-**Forward only:** after deploying `v8`, retain the SQLite migration, binding and class export on rollback. Leave the optional `PC_AUDIT_INBOX` repository variable unset. Deployment passes it only when nonempty. There is no caller yet, even if set: no inbox requests, alarms, KV writes or public route. Future delivery requires `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Registration alone does not enable delivery.
+**Forward only:** after deploying `v8`, retain the SQLite migration, binding and class export on rollback. Leave `PC_AUDIT_INBOX` unset until collection and verified archive are available. Deployment passes it only when nonempty. Delivery requires `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Otherwise there is no inbox lookup or request. No new public route, KV write or alarm is required.
 
 These migrations are **forward-only**. After deployment, keep the migration history, class exports and bindings when rolling back application logic. Do not deploy an older build that omits an already deployed class. `v7` registers a SQLite class on Workers Free; it does not migrate KV data. The comparison copy is off by default. With `POLICY_COPY=on` and the binding present, the existing 5-minute schedule adds at most 288 KV reads and 288 Book requests per day, plus manual checks. With both switches on, a classic write uses a mode read, start and finish checks around the KV write, and a background observation. A gap adds one KV read. A normal Book write uses 2 Book requests, 2 KV reads and 1 KV write. No Book alarms are scheduled. See [Policy store](ADMIN.md#policy-store).
 
@@ -171,8 +171,11 @@ These integer settings belong to each SQLite store, not to the account or the de
 
 | Setting | Minimum | Default and maximum |
 | --- | ---: | ---: |
-| `records` | 1 | 1,000 waiting records plus 1 reserved gap slot |
-| `bytes` | 4,096 | 2,097,152 (2 MiB of UTF-8 bodies including gaps) |
-| `daily` | 1 | 1,000 admissions per UTC day |
+| `records` | 1 | 4,000 waiting records plus 1 reserved gap slot |
+| `bytes` | 4,096 | 8,388,608 (8 MiB of UTF-8 bodies including gaps) |
+| `softRecords` | 1 | 750 records |
+| `softBytes` | 1 | 6,291,456 (6 MiB) |
+
+Soft thresholds only report `archive_due` and are capped at the hard settings. There is no daily admission limit. Each RPC counts against shared quotas, including retries. See JOURNAL.md for batching and failure handling.
 
 Bodies are limited to 2,048 bytes. Pages hold at most 128 records and 256 KiB. Waking reads metadata and the two sequence endpoints, not all queued bodies. Workers Free quotas are shared across objects. The local PC probe restarts workerd on the same state directory and checks persistence, retry, release and SQL cursor reads with 1,000 waiting records.

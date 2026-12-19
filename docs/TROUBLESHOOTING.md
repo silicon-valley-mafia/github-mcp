@@ -162,6 +162,8 @@ Writes to one branch run one at a time, in two layers:
 
 ## PC connector (preview)
 
+**No refusal records:** the inbox is intentionally dormant. Leave `PC_AUDIT_INBOX` unset until collection and verified archiving are available. In a test deployment check `PC_PROVIDER=on`, `PC_AUDIT_INBOX=on`, audit not off, the private `PC_INBOX` binding and `PC_CONNECTIONS`. Unmapped callers and authentication failures go to `unattributed`. An `archive_failed` gap can mean both submit attempts failed; check object availability and quotas. Do not retry counted `inbox_full`, `bad_record` or `too_large` replies or discard waiting records.
+
 See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Actions handover.
 
 | Code | What to do |

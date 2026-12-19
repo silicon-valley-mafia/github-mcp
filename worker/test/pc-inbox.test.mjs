@@ -285,6 +285,35 @@ check('detail levels change at 2001 and 4001; ten-minute and hour windows',t=>{
     assert.equal('path' in body,level===1);assert.equal('tool' in body,level!==3);
   }
 });
+check('pending gap does not prevent folding; release explicitly removes folds',t=>{
+  const {box,db}=fixture(t,{records:1});
+  db.exec('PRAGMA foreign_keys=OFF');
+  const {stream}=box.submit(repeat(1));
+  assert.equal(box.submit(event(2)).code,'inbox_full');
+  assert.equal(box.submit({...repeat(3),n:8}).seq,1);
+  assert.equal(box.peek().records[0].body.n,9);
+  assert.equal(box.status().gap_count,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM folds').get().n,1);
+  assert.equal(box.release(ack(stream,1,1)).released,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM folds').get().n,0);
+});
+check('fallback and rejected groups count events, not calls',t=>{
+  const {box,open}=fixture(t);
+  assert.equal(box.archiveGap(0).ok,false);
+  assert.ok(box.archiveGap(7).ok);
+  assert.equal(box.submit({...event(1),n:4,body:{}}).code,'bad_record');
+  assert.equal(open().status().gap_count,11);
+});
+check('anonymous summaries fold by UTC hour, reason and source',t=>{
+  const {box}=fixture(t);
+  const submit=(i,at,tool='mcp',code='bad_key')=>box.submit({id:event(i).id,at,
+    body:{conn:'0000000000000000',decision:'refuse',code,tool,at}}).seq;
+  assert.equal(submit(1,'2026-12-19T23:00:00.000Z'),1);
+  assert.equal(submit(2,at),1);
+  assert.equal(submit(3,at,'pc_connect'),2);
+  assert.equal(submit(4,at,'mcp','missing_key'),3);
+  assert.equal(submit(5,'2026-12-20T00:00:00.000Z'),4);
+});
 check('mixed gaps persist independently, then clear atomically',t=>{
   const {box,open}=fixture(t,{records:1});
   const {stream}=box.submit(event(1));

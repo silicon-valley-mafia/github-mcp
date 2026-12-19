@@ -57,6 +57,7 @@ import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMP
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
 import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 import { pcConnect, pcForward, pcError } from './pc-provider.js';
+import { inboxOn, sendRefusal, unauthenticated } from './pc-inbox-client.js';
 export { PcHub } from './pc-provider.js';
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
@@ -655,6 +656,7 @@ async function handleMcp(request, env, ctx) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
   let clientKey = await clientKeyMatch(request, env);
   if (clientKey === null) clientKey = await oauthBearer(request, env); // OAuth sign-in (#76 A1): "oauth:<grant id>"
+  if (clientKey === null && inboxOn(env)) await unauthenticated(env,request);
   if (clientKey === null && oauthOn(env)) {
     // The challenge names the resource metadata: that is how Claude / ChatGPT / Gemini / Grok start signing in.
     const hadToken = /^Bearer\s+\S/i.test((request.headers.get("authorization") || "").trim());
@@ -664,12 +666,32 @@ async function handleMcp(request, env, ctx) {
   if (clientKey === null) {
     return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
   }
+  const capture = inboxOn(env);
+  // Build only the normal scalar audit projection. No client headers, request bodies or PC results.
+  const record = capture ? async (code,decision,params,principal) => {
+    try {
+      const who = principal || await keyId(clientKey);
+      const tool = typeof params?.name === 'string' ? params.name : undefined;
+      let event;
+      try { event = auditEvent(who,tool,params?.arguments,decision,code); }
+      catch { event = auditEvent(who,undefined,{},decision,code); }
+      const trace = traceIdOf(metaTrace(params),request.headers.get('traceparent'));
+      if (trace) event.trace = trace;
+      await sendRefusal(env,event);
+    } catch { /* never change a refusal because its audit projection failed */ }
+  } : null;
+  const invalid = async (response,params) => {
+    if (record) await record('PC_BAD_REQUEST','refuse',params);
+    return response;
+  };
+  const observe = params => record ? code => record(code,
+    code === 'OUTCOME_UNKNOWN' ? 'unknown' : code === 'PC_BAD_REQUEST' ? 'refuse' : 'offline',params) : undefined;
   const got = await readBodyCapped(request, maxBodyBytes(env));
-  if (got.tooLarge !== undefined) return tooLargeReply(env, got);
+  if (got.tooLarge !== undefined) return invalid(tooLargeReply(env, got));
   const bodyText = got.text;
   let msg;
-  try { msg = JSON.parse(bodyText); } catch { return rpcError(null, -32700, "Parse error", 400); }
-  if (Array.isArray(msg)) return rpcError(null, -32600, "Batch requests are not supported", 400);
+  try { msg = JSON.parse(bodyText); } catch { return invalid(rpcError(null, -32700, "Parse error", 400)); }
+  if (Array.isArray(msg)) return invalid(rpcError(null, -32600, "Batch requests are not supported", 400));
   const { id } = msg || {};
   let method = (msg || {}).method; // resources/read becomes a tools/call below
   let params = (msg || {}).params;
@@ -683,18 +705,18 @@ async function handleMcp(request, env, ctx) {
   // (e2e-tools 48121446061 failed "guard: workflow path NOT refused" after the bridge connection's workflows went on).
   const isTest = request.headers.get("x-mcp-test") === "1";
 
-  if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
-  if (id === null) return rpcError(null, -32600, "Invalid Request: id must not be null", 400);
+  if (typeof method !== "string") return invalid(rpcError(id, -32600, "Invalid Request", 400));
+  if (id === null) return invalid(rpcError(null, -32600, "Invalid Request: id must not be null", 400));
   if (id === undefined) return new Response(null, { status: 202 }); // notification
   const pc = env.PC_PROVIDER === 'on';
   if (pc && (msg.jsonrpc !== '2.0' || 'result' in msg || 'error' in msg ||
       !(typeof id === 'string' || Number.isSafeInteger(id)) ||
-      !['initialize','ping','server/discover','tools/list','tools/call'].includes(method))) return pcError(id, 'PC_BAD_REQUEST');
+      !['initialize','ping','server/discover','tools/list','tools/call'].includes(method))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   const modern = eraOf(msg, protocol, PROTOCOLS) === "modern";
   if (modern) {
     const bad = checkModern(msg, request.headers, PROTOCOLS);
-    if (bad) return json({ jsonrpc: "2.0", id, error: { code: bad.code, message: bad.message, ...(bad.data ? { data: bad.data } : {}) } }, bad.status);
-    if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
+    if (bad) return invalid(json({ jsonrpc: "2.0", id, error: { code: bad.code, message: bad.message, ...(bad.data ? { data: bad.data } : {}) } }, bad.status),params);
+    if (!MODERN_METHODS.has(method)) return invalid(json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404),params);
     if (method === "server/discover") {
       if (!pc) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
       const ext = {};
@@ -738,7 +760,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call" && params && (params.name === GITHUB_CALL_TOOL.name || params.name === GITHUB_TOOL.name)) {
     const which = params.name;
     const u = which === GITHUB_TOOL.name ? unwrapPrefix(params) : unwrapCall(params);
-    if (u.error) return tt(`${which}: ${u.error}. Nothing was read or changed.`, true);
+    if (u.error) return invalid(tt(`${which}: ${u.error}. Nothing was read or changed.`, true),params);
     params = u.params;
     unwrapped = true;
   }
@@ -801,15 +823,15 @@ async function handleMcp(request, env, ctx) {
     const g = getPrompt(params || {});
     return g.error ? json({ jsonrpc: "2.0", id, error: g.error }) : reply(g.result);
   }
-  if (pc && conn && connectionOff(conn.profile)) return pcError(id, 'PC_BAD_REQUEST');
+  if (pc && conn && connectionOff(conn.profile)) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (pc && method === 'tools/list') {
     return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params }, tools => {
       const visible = conn ? filterTools(conn.profile, tools) : tools;
       return visible.filter(t => !['full_app','github','github_call','github_tools','wake_runner'].includes(t.name));
-    });
+    },observe(params));
   }
   if (pc && method === 'tools/call' && (!params || typeof params.name !== 'string' ||
-      ['github','github_call','github_tools','full_app'].includes(params.name))) return pcError(id, 'PC_BAD_REQUEST');
+      ['github','github_call','github_tools','full_app'].includes(params.name))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await env.STATE.get("tools", "json");
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
@@ -855,20 +877,21 @@ async function handleMcp(request, env, ctx) {
       fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
-      if (pc || !auditOn(env)) return;
+      if (pc) return record?.(code,code === 'rate_limited' ? 'rate' : 'deny',params,conn.id);
+      if (!auditOn(env)) return;
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
       if (isTest) rev.test = "1";
       if (trace) rev.trace = trace;
       queueAudit(rev);
       ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
     };
-    if (!verdict.ok) refuse(verdict.code);
+    if (!verdict.ok) { const sent = refuse(verdict.code); if (sent) await sent; }
     if (!verdict.ok) tapDecision(ctx, env, conn, "call", String(name || ""), false, verdict.code, callAt); // 3f-2: a refusal is observed too
     // github_api / gh_run argument refusals already end with the sentence (profiles.js); live 2026-12-09 it was doubled.
     if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason}${/Nothing was read or changed\.\s*$/.test(String(verdict.reason)) ? "" : " Nothing was read or changed."}`, true);
     const rateAt = Date.now(); // 3f-3: the limiter's own clock (a settings read may lie between checkCall and here)
     if (!rateOk(conn.id, conn.profile.calls_per_minute, rateAt)) {
-      refuse("rate_limited");
+      const sent = refuse("rate_limited"); if (sent) await sent;
       tapDecision(ctx, env, conn, "call", String(name || ""), false, "rate_limited", rateAt); // 3f-2 / 3f-3: stamped at the limiter
       return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
     }
@@ -889,10 +912,13 @@ async function handleMcp(request, env, ctx) {
     const principal = conn ? conn.id : await keyId(clientKey);
     const g = await confirmGate({ env, name: String(params.name || ""), args: params.arguments || {}, outer,
       caps: outer._meta && outer._meta[META_CAPS], principal });
-    if (g.error) return json({ jsonrpc: "2.0", id, error: g.error }, 400);
+    if (g.error) return invalid(json({ jsonrpc: "2.0", id, error: g.error }, 400),params);
     if (g.ask) return reply(g.ask);
     if (g.cancel) {
-      if (pc) return tt(g.cancel, true);
+      if (pc) {
+        if (record) await record('user_declined','deny',params,principal);
+        return tt(g.cancel, true);
+      }
       if (auditOn(env)) {
         const ev = auditEvent(principal, String(params.name || ""), params.arguments || {}, "deny", "user_declined");
         if (trace) ev.trace = trace;
@@ -912,9 +938,12 @@ async function handleMcp(request, env, ctx) {
   // Use only the normalized, authorized inner call. Never forward the
   // original wrapper, headers, an Actions runner session or a wake command.
   if (pc) {
-    if (method !== 'tools/call') return pcError(id, 'PC_BAD_REQUEST');
-    if (params.name === WAKE_TOOL.name) return pcError(id);
-    return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params });
+    if (method !== 'tools/call') return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
+    if (params.name === WAKE_TOOL.name) {
+      if (record) await record('PC_OFFLINE','refuse',params);
+      return pcError(id);
+    }
+    return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,observe(params));
   }
   const confirmedNow = userConfirmed && !fileConfirmed; // this request carried the person's yes (F2 form)
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
@@ -1504,7 +1533,11 @@ let cronUncounted = CRON_UNCOUNTED;
 export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CRON_UNCOUNTED; } // tests only
 export default {
   async fetch(request, rawEnv, ctx) {
-    if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') return pcConnect(request, rawEnv);
+    if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') {
+      const response = await pcConnect(request,rawEnv);
+      if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,'pc_connect');
+      return response;
+    }
     rawEnv = policyScope(rawEnv);
     const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
@@ -1512,7 +1545,14 @@ export default {
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
-      if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') || path === '/admin/api/wake' || path === '/admin/api/handover')) return pcError(null);
+      if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') || path === '/admin/api/wake' || path === '/admin/api/handover')) {
+        if (inboxOn(env)) {
+          const key = await clientKeyMatch(request,env);
+          if (key) await sendRefusal(env,auditEvent(await keyId(key),'pc_route',{},'refuse','PC_OFFLINE'));
+          else await sendRefusal(env,{at:new Date().toISOString(),code:'unmapped'});
+        }
+        return pcError(null);
+      }
       if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
@@ -1552,16 +1592,25 @@ export default {
       }
       if (path === "/wake" && request.method === "POST") {
         const wk = await clientKeyMatch(request, env);
-        if (wk === null) return json({ error: "unauthorized" }, 401);
+        if (wk === null) {
+          if (inboxOn(env)) await unauthenticated(env,request);
+          return json({ error: "unauthorized" }, 401);
+        }
         // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
         const wc = await connectionProfile(env, wk);
         const wAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
         let wOff = true;
         try {
-          if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
+          if (wc && connectionOff(wc.profile, wAt)) {
+            if (inboxOn(env)) await sendRefusal(env,auditEvent(wc.id,'wake_runner',{},'deny','connection_off'));
+            return json({ error: "this connection is switched off or expired" }, 403);
+          }
           wOff = false;
         } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
-        if (env.PC_PROVIDER === 'on') return pcError(null);
+        if (env.PC_PROVIDER === 'on') {
+          if (inboxOn(env)) await sendRefusal(env,auditEvent(await keyId(wk),'wake_runner',{},'refuse','PC_OFFLINE'));
+          return pcError(null);
+        }
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {

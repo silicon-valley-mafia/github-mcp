@@ -116,4 +116,6 @@ Forward a valid JSON-RPC response unchanged. For provider failures use JSON-RPC 
 
 ## Planned v1.1: refusal inbox
 
+The optional Worker sender records policy denials, rate limits, declined confirmations, invalid requests, offline, busy, draining and unknown outcomes. Authentication failures are summarized separately. Internal hub refusal metadata is never a connector message or client header. No successful PC result is inspected for refusal codes. Delivery adds at most a 1,500 ms wait for the inbox; leave `PC_AUDIT_INBOX` unset. See JOURNAL.md.
+
 Fetching waiting edge records and releasing them after verified publication are planned additive v1.1 operations. Neither message is sent today. Keep accepting v1 peers without these operations. The private SQLite binding is not a PC endpoint; registering it does not change v1 transport or require a connector upgrade.

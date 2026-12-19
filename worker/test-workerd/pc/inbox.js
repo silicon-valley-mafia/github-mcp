@@ -22,6 +22,14 @@ export class Meter extends DurableObject {
     }});
     this.#wakeReads=reads;
   }
+  checkFolds() {
+    const r=this.#box.submit(event);
+    check(r.ok && this.#box.submit({...event,id:'d'.repeat(32)}).seq===r.seq);
+    const count=()=>this.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM folds').one().n;
+    check(count()===1);
+    check(this.#box.release({stream:r.stream,through:r.seq,receipt:{first:1,last:r.seq,sha256:'f'.repeat(64)}}).released===1);
+    return count()===0;
+  }
   fill() {
     // One RPC and one transaction, on a separate local object only.
     const {sql}=this.ctx.storage, body=JSON.stringify(event.body);
@@ -37,6 +45,7 @@ export async function probeInbox(request,env,path) {
   const box=env.PC_INBOX.get(env.PC_INBOX.idFromName('fixture'));
   const meter=env.METER.get(env.METER.idFromName('full'));
   if (path==='/inbox/write') {
+    check(await env.METER.get(env.METER.idFromName('fold-release')).checkFolds());
     check((await box.fetch('https://local.invalid/')).status===404);
     const r=await box.submit(event);
     check(r.ok && !r.duplicate && r.seq===1);

@@ -12,8 +12,14 @@ const stale=()=>json({code:'PC_STALE'},409);
 const expired=()=>json({code:'PC_OFFLINE',reregister:true},503);
 const messages={PC_OFFLINE:'PC offline',PC_DRAINING:'PC draining',PC_BUSY:'PC busy',
   PC_BAD_REQUEST:'Invalid PC request',OUTCOME_UNKNOWN:'Outcome unknown; verify before retrying'};
-export const pcError=(id,code='PC_OFFLINE')=>json({jsonrpc:'2.0',id:validId(id)?id:null,
-  error:{code:-32000,message:messages[code],data:{code}}});
+// Only hub-generated errors, never a tool result that happens to contain a similar code.
+const refusalCodes = new WeakMap();
+export function pcError(id,code='PC_OFFLINE') {
+  const response=json({jsonrpc:'2.0',id:validId(id)?id:null,
+    error:{code:-32000,message:messages[code],data:{code}}});
+  refusalCodes.set(response,code);
+  return response;
+}
 const tuple=({connection_id,boot_id,generation})=>({v:1,connection_id,boot_id,generation});
 const same=(a,b)=>a && a.connection_id===b.connection_id && a.boot_id===b.boot_id && a.generation===b.generation;
 const validRequest=m=>object(m) && m.jsonrpc==='2.0' && validId(m.id) &&
@@ -58,6 +64,7 @@ function bindings(env) {
     return rows;
   } catch {return [];}
 }
+export const pcConnectionId = (env,principal) => bindings(env).find(([,b])=>b.principal===principal)?.[0];
 const stub=(env,id)=>env.PC_HUB.get(env.PC_HUB.idFromName(id));
 async function capped(request) {
   if(!request.body || Number(request.headers.get('content-length'))>limit)throw Error();
@@ -121,25 +128,33 @@ async function parseExchange(request,env) {
   return m;
 }
 
-export async function pcForward(env,principal,m,filter) {
-  if(!validRequest(m))return pcError(m?.id,'PC_BAD_REQUEST');
-  const entry=bindings(env).find(([,b])=>b.principal===principal);
-  if(!entry||!env.PC_HUB)return pcError(m.id);
-  const [connection_id]=entry;
+export async function pcForward(env,principal,m,filter,observe) {
+  const fail=async code=>{
+    if(observe) await observe(code);
+    return pcError(m?.id,code);
+  };
+  if(!validRequest(m))return fail('PC_BAD_REQUEST');
+  const connection_id=pcConnectionId(env,principal);
+  if(!connection_id||!env.PC_HUB)return fail('PC_OFFLINE');
   try {
     const response=await stub(env,connection_id).fetch('https://pc.internal/call',{
-      method:'POST',body:JSON.stringify({connection_id,request:m})});
+      method:'POST',body:JSON.stringify({connection_id,request:m}),
+      ...(observe ? {headers:{'x-pc-observe':'1'}} : {})});
     if(!response.ok)throw Error();
+    if(observe) {
+      const code=response.headers.get('x-pc-refusal');
+      if(Object.hasOwn(messages,code))return fail(code);
+    }
     if(m.method!=='tools/list' || !filter)return response;
     const reply=await response.json();
     if(reply.result) {
-      if(!Array.isArray(reply.result.tools))return pcError(m.id,'PC_BAD_REQUEST');
+      if(!Array.isArray(reply.result.tools))return fail('PC_BAD_REQUEST');
       reply.result.tools=filter(reply.result.tools);
     }
     return json(reply);
   } catch {
     // A lost object response is never proof a call was not delivered.
-    return pcError(m.id,'OUTCOME_UNKNOWN');
+    return fail('OUTCOME_UNKNOWN');
   }
 }
 
@@ -402,7 +417,13 @@ export class PcHub {
     }
     const m=await request.json();
     this.sweep();
-    if(new URL(request.url).pathname==='/call')return this.admit(m);
+    if(new URL(request.url).pathname==='/call') {
+      if(request.headers.get('x-pc-observe')!=='1')return this.admit(m);
+      const response=await this.admit(m);
+      const code=refusalCodes.get(response);
+      if(code)response.headers.set('x-pc-refusal',code);
+      return response;
+    }
     if(!object(m)||m.v!==1||!validMessage(m))return bad();
     const now=this.now(),old=this.owner,who=tuple(m);
     const answer=type=>json({...who,type});

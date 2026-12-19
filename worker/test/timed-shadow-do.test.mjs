@@ -869,7 +869,8 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
   // index.js names no timed module at all; only worker-entry / timed-shadow-entry / timed-shadow-do do
   for (const f of fs.readdirSync(new URL("../src/", import.meta.url)).filter((x) => /\.m?js$/.test(x))) {
     const t = code(srcOf(f)).join("\n");
-    assert.doesNotMatch(t, /\bPC_INBOX\b/, 'no production inbox caller: '+f);
+    if (f === 'pc-inbox-client.js') assert.match(t, /\benv\.PC_INBOX\b/);
+    else assert.doesNotMatch(t, /\bPC_INBOX\b/, 'only the gated inbox client may access the binding: '+f);
     // 3d: the ONE sanctioned call site is timed-mirror.js (post-commit lifecycle mirror, off by default, never awaited);
     // it imports nothing, so it cannot reach the model or the object's code
     if (f === "timed-mirror.js") assert.doesNotMatch(t, /^\s*import\b|\bimport\(/m, "timed-mirror.js imports nothing");
