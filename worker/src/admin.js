@@ -6,6 +6,7 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
+import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, saveProfiles, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
@@ -634,11 +635,11 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
-  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env));
+  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on');
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1]); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on'); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -675,6 +676,11 @@ async function handleAdminLocked(request, env, path, deps) {
     s.sessions = (s.sessions || []).filter((x) => x.h !== h);
     await saveState(env, s);
     return j({ ok: true }, 200, { "set-cookie": "gm_admin=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+  }
+
+  if (env.RULES_PREVIEW === 'on' && path === '/admin/api/rules_preview' && request.method === 'POST') {
+    try { return j(rulesPreview(await loadProfiles(env), env, await readBody(request))); }
+    catch { return j({ error: 'Invalid rules document or unavailable profiles' }, 400); }
   }
 
   // 3e: shadow-only diagnostics, after the same login checks as every admin API. Mirror off: not matched, so the
@@ -1290,7 +1296,7 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview") {
+function page(mode, view = "overview", preview = false) {
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const U = V === "usage";
   const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
@@ -1311,7 +1317,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <section data-v="overview"${hid("overview")}>
 <p id="faov" class="muted"></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
-<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>
+<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>${preview ? rulesPanel : ''}
 <details><summary>Code guard (server code treated like workflow files)</summary><p class="muted">One line per repository: owner/repo:folder,folder (top-level folders). Writing there needs workflow permission (admin page \u2192 workflows); <b>Lock code</b> above refuses it for everyone. <span id="cgnote"></span></p><textarea id="cgspec" rows="3" cols="60" spellcheck="false"></textarea><p><button id="cgsave">Save code guard</button> <button id="cgdef">Back to default</button> <span id="cgmsg"></span></p></details>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
@@ -1414,7 +1420,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 const VIEW=${JSON.stringify(view)};
 const onPage=(...v)=>VIEW==="all"||v.indexOf(VIEW)>=0;
 function fapT(v){return !v||v==="off"?"off":typeof v==="string"?v:[String(v.max_risk)].concat((v.allow||[]).map((x)=>"+"+x),(v.deny||[]).map((x)=>"-"+x),v.tokens?["tokens"]:[]).join(" ")}var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
-const $=(i)=>document.getElementById(i);
+const $=(i)=>document.getElementById(i);${preview ? rulesScript : ''}
 const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
