@@ -1,10 +1,14 @@
 import { checkRepo, commitChanges, gitBlobSha, sha256 } from './aggregator.mjs';
 import { buildZip } from './folder-tools.mjs';
+import { registry } from '../worker/src/storage-roles.js';
 
 // Only the deployment chooses the sink. Clients may assert a destination but cannot redirect logs.
-export async function archiveTarget(gh, args) {
-  const target = String(process.env.HOUSEKEEPING_BACKUP_REPO || process.env.LOG_KEEP_REPO || '').trim();
+export async function archiveTarget(gh, args, live) {
+  const role = live ? await live.resolve('housekeeping') : registry(process.env).housekeeping;
+  const target = role.repo;
   if (args.backup_repo && args.backup_repo !== target) throw new Error('Backup configuration mismatch; restart the runner');
+  if (!target && (process.env.HOUSEKEEPING_BACKUP_REPO || process.env.LOG_KEEP_REPO) && args.archive_logs!==false)
+    throw new Error('Expected backup owner/repo');
   if (!target || args.archive_logs === false) {
     if (args.archive_logs !== true && process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on') return null;
     throw new Error('Deletion refused: both cleanup modes require a private backup repository and archive_logs enabled. Only the owner can enable HOUSEKEEPING_ALLOW_UNARCHIVED=on (deletes logs without a copy).');
@@ -14,7 +18,7 @@ export async function archiveTarget(gh, args) {
   if (target !== `${owner}/${repo}`) throw new Error('Expected backup owner/repo');
   const { data } = await gh('GET', `/repos/${target}`);
   if (data?.private !== true || data.visibility && data.visibility !== 'private') throw new Error('Housekeeping requires a private backup repository');
-  return { owner, repo, branch: data.default_branch || 'main' };
+  return { owner, repo, branch: data.default_branch || 'main', old:role.old };
 }
 
 export function rateLimited(e) {
@@ -104,11 +108,12 @@ async function persist(gh, sink, dir, entries, rows, commit) {
 // Pending contains only complete runs. An attempt can force a part boundary mid-run; that run is
 // queued only after all earlier parts verified and the final attempt was staged. Never start a new
 // download past deadline, but yield the entire verified group even when read-back ran long.
-export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges } = {}) {
+export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live } = {}) {
   let entries = [], rows = [], pending = [], dir, known, size = 22;
   const flush = async function* () {
     if (rows.length) {
-      await persist(gh, sink, dir, entries, rows, commit);
+      try { await persist(gh, sink, dir, entries, rows, commit); }
+      catch (e) { await live?.failed(`${sink.owner}/${sink.repo}`,e); throw e; }
       out.archived_logs += entries.length;
       out.expired_logs += rows.length - entries.length;
     }
@@ -123,11 +128,21 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         yield* flush(); out.errors.push(`Run ${run.id}: invalid metadata`); yield { run, skip: true }; continue;
       }
       const next = `actions-logs/${full}/${month}`;
-      if (dir !== next) {
+      if (dir !== next || (live && !pending.length && !rows.length)) {
         yield* flush();
         if (Date.now() >= deadline) return;
         dir = next;
+        if (live && known) sink=await archiveTarget(gh,{archive_logs:true},live);
         known = await archived(gh, sink, dir, deadline);
+        for (const prior of sink.old || []) {
+          if (Date.now()>=deadline) return;
+          const [owner,repo]=prior.split('/');
+          checkRepo(owner,repo);
+          const {data}=await gh('GET',`/repos/${prior}`);
+          if (!data?.private || (data.visibility && data.visibility!=='private')) throw Error('Previous archive not private');
+          const previous=await archived(gh,{owner,repo,branch:data.default_branch||'main'},dir,deadline);
+          for (const id of previous) known.add(id);
+        }
       }
       let skip = false, vanished = false;
       for (let attempt = 1; attempt <= run.run_attempt; attempt++) {

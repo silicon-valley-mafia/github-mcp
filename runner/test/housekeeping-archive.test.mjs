@@ -73,6 +73,58 @@ test('size includes ZIP headers and strict boundary; no overwrite', async () => 
   assert.equal((await f.clean()).deleted_runs, 3);
   assert.equal(f.files.size, 6);
 });
+test('rollover uses verified previous manifest and matching ZIP, not the manifest alone',async()=>{
+  const first=fake();
+  await first.clean();
+  const target=process.env.HOUSEKEEPING_BACKUP_REPO;
+  const history=process.env.HOUSEKEEPING_BACKUP_REPO_OLD;
+  try {
+    process.env.HOUSEKEEPING_BACKUP_REPO='me/next';
+    process.env.HOUSEKEEPING_BACKUP_REPO_OLD=target;
+    const calls=[];
+    const gh=async(method,url)=>{
+      if(url.includes('/runs?'))return {data:{total_count:1,workflow_runs:[{id:3,status:'completed',run_attempt:1,created_at:'2026-12-01'}]}};
+      if(url.endsWith('/runs/3')) {calls.push(method);return {status:200,data:{status:'completed',run_attempt:1}};}
+      if(url.endsWith('/logs')) {calls.push('download');throw Object.assign(Error(),{status:404});}
+      if(url.includes('/git/blobs/'))return [...first.files.values()].find(b=>url.endsWith(gitBlobSha(b)));
+      if(url.includes('/contents/'))return {data:url.includes('/next/')?[]:[...first.files].map(([p,b])=>({type:'file',name:p.split('/').pop(),sha:gitBlobSha(b)}))};
+      return {data:{private:true}};
+    };
+    const tools=makeExtraTools({gh});
+    assert.equal((await tools.actions_cleanup(args)).deleted_runs,1);
+    assert.deepEqual(calls,['GET','DELETE']);
+    first.files.delete([...first.files.keys()].find(p=>p.endsWith('.zip')));
+    assert.equal((await tools.actions_cleanup(args)).deleted_runs,0);
+    assert.deepEqual(calls.slice(2),['download','GET']);
+  } finally {
+    process.env.HOUSEKEEPING_BACKUP_REPO=target;
+    if(history===undefined)delete process.env.HOUSEKEEPING_BACKUP_REPO_OLD;
+    else process.env.HOUSEKEEPING_BACKUP_REPO_OLD=history;
+  }
+});
+test('a rollover between commit and verification only affects the next group',async()=>{
+  const {archiveGroups}=await import('../housekeeping-archive.mjs');
+  let current='old';
+  const files=new Map(),writes=[],reads=[];
+  const live={resolve:async()=>({repo:'me/'+current,old:[]})};
+  const gh=async(_,url)=>{
+    if(url.endsWith('/logs'))return zip;
+    if(!url.includes('/contents/'))return {data:{private:true}};
+    if(!url.endsWith('?ref=saved'))return {data:[]};
+    reads.push(url.split('/')[3]);return files.get(url.split('/contents/')[1].split('?')[0]);
+  };
+  const commit=async(_,opts)=>{
+    writes.push(opts.repo);
+    for(const f of await opts.build('head'))files.set(f.path,f.bytes);
+    current='new';return {commit:'saved'};
+  };
+  const runs=[12,11].map(id=>({id,run_attempt:1,created_at:`2026-${id}-01`}));
+  const out={errors:[],archived_logs:0,expired_logs:0};
+  const queue=archiveGroups(gh,{owner:'me',repo:'old',branch:'main'},'me/src',runs,Date.now()+60000,out,{live,commit});
+  for await(const item of queue)assert.equal(item.skip,false);
+  assert.deepEqual(out.errors,[]);assert.deepEqual(writes,['old','new']);
+  assert.deepEqual(reads,['old','old','new','new']);
+});
 test('commit, read-back, oversize or changed attempt failures prevent deletion', async () => {
   for (const options of [{ rejectCommit: true }, { corrupt: true }, { limit: 50 }, { changed: true }]) {
     const f = fake(options);

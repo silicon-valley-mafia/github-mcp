@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {coordinate,registry} from '../../worker/src/storage-roles.js';
+import {makeRollover} from '../storage-rollover.mjs';
+import {storageConfig,makeStorageWatch} from '../storage-watch.mjs';
+import {makeLogKeeper,logKeepConfig} from '../log-keeper.mjs';
+
+const source='me/art-1',next='me/art-3';
+function fixture(extra={}) {
+  const env={GITHUB_REPOSITORY:'me/code',LOG_KEEP_REPO:source,ALLOWED_OWNERS:'me',
+    LOG_KEEP_WORKFLOW:'runner.yml',FETCH_URL_REPO:'art-1',...extra};
+  const vars=new Map([['LOG_KEEP_REPO',source],['FETCH_URL_REPO','art-1']]);
+  const repo=(full_name,size=0)=>({full_name,size,private:true,visibility:'private',
+    permissions:{push:true},owner:{type:'Organization'},default_branch:'main'});
+  const repos=new Map([[source,repo(source,1024000)],['me/art-2',{...repo('me/art-2'),private:false,visibility:'public'}]]);
+  const f={env,vars,repos,now:1,creates:[],events:[],roles:[]};
+  let state,tail=Promise.resolve();
+  const storage={transaction(fn){
+    const p=tail.then(()=>fn({get:()=>structuredClone(state),put:(_,s)=>{state=structuredClone(s);}}));
+    tail=p.catch(()=>{});return p;
+  }};
+  const control=async b=>{
+    const r=await coordinate(storage,b,f.now);
+    if(f.lose && b.op==='commit')throw Error('lost acknowledgement');
+    return r;
+  };
+  const admin=async(method,url,body)=>{
+    if(url.includes('/actions/variables')) {
+      if(url.includes('?'))return {data:{total_count:vars.size}};
+      const key=body?.name||url.split('/').at(-1);
+      if(method==='GET')return vars.has(key)?{data:{value:vars.get(key)}}:{status:404};
+      if(f.crash)throw Error('offline');
+      if(f.fail===key){f.fail=null;throw Error('write refused');}
+      if(method==='DELETE')vars.delete(key);else vars.set(key,body.value);
+      if(key===f.stop)f.crash=true;
+      return {status:204};
+    }
+    if(url==='/orgs/me/repos'){
+      assert.equal(body.private,true);assert.equal(body.auto_init,true);
+      f.creates.push(body.name);repos.set('me/'+body.name,repo('me/'+body.name));return {status:201};
+    }
+    if(url.endsWith('/contents'))return {data:[{type:'file',name:'README.md'}]};
+    const d=repos.get(url.slice(7));return d?{data:d}:{status:404};
+  };
+  const runner=()=>makeRollover({env,admin,control,credential:r=>{f.roles.push(r);return admin;},notify:s=>f.events.push(s)});
+  return Object.assign(f,{runner,admin,control,live:runner()});
+}
+test('registry groups five roles, deduplicates history, watches each distinct repository once',async()=>{
+  const f=fixture({AUDIT_LOG_REPO:'me/a',HOUSEKEEPING_BACKUP_REPO:'me/back',PC_INBOX_REPO:'me/edge',
+    LOG_KEEP_REPO_OLD:'me/last,ME/LAST',HOUSEKEEPING_BACKUP_REPO_OLD:'me/last'});
+  assert.deepEqual(registry(f.env).logs.old,['me/last']);
+  const calls=[];
+  await makeStorageWatch({config:storageConfig(f.env),gh:async(_,url)=>{calls.push(url);return {data:{size:0}};}}).check();
+  assert.equal(new Set(calls).size,5);assert.equal(calls.length,5);
+});
+test('full watch skips public collision, creates private successor once and switches every shared role',async()=>{
+  const f=fixture();
+  const w=makeStorageWatch({config:storageConfig(f.env),gh:f.admin,rollover:f.live});
+  await w.check();
+  assert.deepEqual(f.creates,['art-3']);
+  assert.deepEqual([...new Set(f.roles)],['logs','housekeeping','fetch_url','pc_inbox']);
+  assert.equal(f.vars.get('FETCH_URL_REPO'),'art-3');
+  for(const key of ['LOG_KEEP_REPO','HOUSEKEEPING_BACKUP_REPO','PC_INBOX_REPO']) {
+    assert.equal(f.vars.get(key),next);assert.equal(f.vars.get(key+'_OLD'),source);
+  }
+  assert.deepEqual((await f.runner().resolve('logs')),{repo:next,old:[source]});
+  assert.ok(w.stats().rollover.handover);
+});
+test('two leaders racing a quota failure get one create and one commit',async()=>{
+  const f=fixture();
+  await Promise.all([f.live,f.runner()].map(r=>r.failed(source,Object.assign(Error('repository size limit exceeded'),{status:422}))));
+  assert.deepEqual(f.creates,['art-3']);assert.deepEqual(f.events,['rotated']);
+  assert.equal((await f.control({op:'read'})).revision,1);
+});
+test('variable failure restores prior values and signals alert without switching',async()=>{
+  const f=fixture(),before=[...f.vars];f.fail='HOUSEKEEPING_BACKUP_REPO';
+  assert.equal(await f.live.rotate(source),false);
+  assert.deepEqual([...f.vars],before);assert.equal((await f.live.resolve('logs')).repo,source);
+  assert.ok(f.live.stats().error);assert.deepEqual(f.events,['failed']);
+});
+test('partial write and failed rollback resume the same target after restart',async()=>{
+  const f=fixture();f.stop='LOG_KEEP_REPO';
+  assert.equal(await f.live.rotate(source),false);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),next);
+  const other=f.runner();assert.equal((await other.resolve('logs')).repo,source);
+  f.stop=null;f.crash=false;
+  assert.ok(await other.rotate(source));assert.deepEqual(f.creates,['art-3']);
+  assert.equal((await f.live.resolve('housekeeping')).repo,next);
+});
+test('expired lease cannot publish after another leader claims',async()=>{
+  const f=fixture(),a=await f.control({op:'claim',revision:0});
+  f.now+=120001;
+  const b=await f.control({op:'claim',revision:0});
+  assert.notEqual(a.lease,b.lease);
+  assert.ok((await f.control({op:'renew',lease:a.lease})).stale);
+});
+test('lost commit response reconciles published state and requests handover once',async()=>{
+  const f=fixture();f.lose=true;
+  assert.ok(await f.live.rotate(source));
+  assert.equal((await f.runner().resolve('logs')).repo,next);
+  assert.equal(await f.live.rotate(source),false);
+  assert.deepEqual(f.events,['rotated']);
+});
+test('warn and off never mutate; unrelated errors do not rotate',async()=>{
+  for(const mode of ['warn','off','auto']){
+    const f=fixture({STORAGE_ROLLOVER:mode});
+    if(mode!=='auto')assert.equal(await f.live.rotate(source),false);
+    await f.live.failed(source,Error('secondary rate limit'));
+    await f.live.failed(source,Error('repository size.txt already exists'));
+    assert.deepEqual(f.creates,[]);
+  }
+});
+test('keeper pins the current job, follows on the next job, skips previous copies',async()=>{
+  const f=fixture(),writes=[];
+  const gh=async(m,url)=>{
+    if(url.includes('/actions/workflows/'))return {data:{workflow_runs:[{id:7,created_at:'2026-12-01'}]}};
+    if(url.includes('/jobs?'))return {data:{jobs:[1,2,3].map(id=>({id,status:'completed'}))}};
+    if(url.endsWith('/logs'))return Buffer.from('ok');
+    if(url.includes('/contents/'))return {data:url.includes('/art-1/')?[{name:'run-7-job-3.txt'}]:[]};
+    return f.admin(m,url);
+  };
+  const k=makeLogKeeper({config:logKeepConfig(f.env),gh,live:f.live,commit:async c=>{
+    if(!writes.length)assert.ok(await f.live.rotate(source));
+    writes.push(c.repo);
+  }});
+  const result=await k.sweep();
+  assert.deepEqual(writes,['art-1','art-3']);assert.equal(result.present,1);
+});
+test('Worker route rejects missing runner key and uses a separate durable object',async()=>{
+  const {default:worker,WakeLock}=await import('../../worker/src/index.js');
+  let state,lookups=0;
+  const lock=new WakeLock({storage:{transaction:fn=>fn({get:()=>state,put:(_,s)=>{state=s;}})}});
+  const env={RUNNER_KEY:'fixture-runner-00000000',WAKE_LOCK:{
+    idFromName:name=>{lookups++;assert.equal(name,'storage-rollover');return name;},
+    get:()=>({fetch:(url,opts)=>lock.fetch(new Request(url,opts))})
+  }};
+  const call=key=>worker.fetch(new Request('https://worker.test/runner/storage',{
+    method:'POST',headers:{'x-runner-key':key},body:JSON.stringify({op:'read'})
+  }),env,{waitUntil(){}});
+  assert.equal((await call('')).status,401);assert.equal(lookups,0);
+  assert.deepEqual(await (await call(env.RUNNER_KEY)).json(),{moves:[],revision:0});
+  assert.equal(lookups,1);
+});

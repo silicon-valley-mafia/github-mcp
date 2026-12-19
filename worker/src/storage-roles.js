@@ -1,0 +1,60 @@
+// Shared by the Worker coordinator and the hosted runner. Never store credentials.
+export const roles = {
+  audit:'AUDIT_LOG_REPO', logs:'LOG_KEEP_REPO', housekeeping:'HOUSEKEEPING_BACKUP_REPO',
+  fetch_url:'FETCH_URL_REPO', pc_inbox:'PC_INBOX_REPO'
+};
+export const historyKey = role => role==='audit' ? 'AUDIT_LOG_REPOS_OLD' : roles[role]+'_OLD';
+export const validRepo = s => typeof s==='string' && /^[\w-]{1,39}\/[\w.-]{1,100}$/.test(s) && !/\/\.{1,2}$/.test(s);
+export const eq = (a,b) => !!a && !!b && a.toLowerCase()===b.toLowerCase();
+export function unique(names) {
+  const seen=new Set();
+  return names.filter(n=>validRepo(n) && !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase()));
+}
+export function registry(env) {
+  const owner=String(env.ALLOWED_OWNERS||'').split(/[\s,]+/)[0];
+  const result={};
+  for (const [role,key] of Object.entries(roles)) {
+    let repo=String(env[key]||'').trim();
+    const inherits=!repo && ['housekeeping','pc_inbox'].includes(role);
+    if (inherits) repo=result.logs.repo;
+    if (role==='fetch_url' && owner && !repo.includes('/')) repo=owner+'/'+(repo||'github-mcp-artifacts-1');
+    const old=String(env[historyKey(role)]||'').split(/[\s,]+/);
+    if (inherits) old.push(...result.logs.old);
+    result[role]={repo:validRepo(repo)?repo:null,old:unique(old).filter(x=>!eq(x,repo))};
+  }
+  return result;
+}
+
+// Separate WakeLock object name. A single transaction fences expired leaders;
+// reads see the previous registry, never a partially applied variables plan.
+export async function coordinate(storage,b,now=Date.now()) {
+  return storage.transaction(async tx=>{
+    const s=await tx.get('rollover') || {moves:[],revision:0};
+    const view=()=>({moves:s.moves,revision:s.revision,pending:s.plan?.source,last:s.last,
+      before:s.plan?.before,after:s.plan?.after});
+    if (b.op==='read') return view();
+    if (b.op==='claim') {
+      if (s.until>now || b.revision!==s.revision) return {busy:true};
+      s.lease=crypto.randomUUID();
+    } else if (!b.lease || b.lease!==s.lease || s.until<=now) return {stale:true};
+    else if (b.op==='plan') {
+      if (s.plan || !validRepo(b.plan?.source) || !validRepo(b.plan?.next)) return {stale:true};
+      s.plan=b.plan;
+    } else if (b.op==='commit' && s.plan) {
+      const {source,next,after}=s.plan;
+      s.moves.push({source,next,after});
+      s.moves=s.moves.slice(-32);
+      s.last={source,next,at:now,ok:true};
+      s.revision++;
+      delete s.plan;
+      delete s.lease;
+    } else if (b.op==='fail') {
+      s.last={source:s.plan?.source||b.source,at:now,ok:false};
+      if (b.rolledBack) delete s.plan;
+      delete s.lease;
+    } else if (b.op!=='renew') return {stale:true};
+    s.until=s.lease ? now+120000 : 0;
+    await tx.put('rollover',s);
+    return {...view(),lease:s.lease,plan:s.plan};
+  });
+}

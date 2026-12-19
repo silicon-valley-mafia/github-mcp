@@ -163,7 +163,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = guardedFetch, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, liveStorage, fetchImpl = guardedFetch, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 
@@ -236,6 +236,11 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, lookup = (h) => dns
 
   async function save(job) {
     const t = job.target;
+    if (job.followStorage) {
+      const {repo}=await liveStorage.resolve('fetch_url');
+      [t.owner,t.repo]=repo.split('/');
+      checkRepo(t.owner,t.repo);
+    }
     if (!t.branch) t.branch = (await gh("GET", `/repos/${t.owner}/${t.repo}`)).data.default_branch;
     if (!t.path) t.path = (t.folder || `downloads/${new Date(now()).toISOString().slice(0, 10)}/`) + job.name;
     checkWritePath(t.path);
@@ -292,7 +297,13 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, lookup = (h) => dns
       job.step = "downloading";
       await download(job);
       if (job.expectedSha && job.expectedSha !== job.sha256) throw new Error(`download SHA-256 is ${job.sha256}, not the expected ${job.expectedSha}; nothing saved`);
-      if (job.mode !== "send") await save(job);
+      if (job.mode !== "send") {
+        try { await save(job); }
+        catch(e) {
+          if(job.followStorage) await liveStorage.failed(`${job.target.owner}/${job.target.repo}`,e);
+          throw e;
+        }
+      }
       job.state = "done"; job.step = "done";
     } catch (e) {
       job.state = "failed"; job.error = String((e && e.message) || e).slice(0, 500); stats.failed++;
@@ -390,6 +401,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, lookup = (h) => dns
     fs.mkdirSync(jdir, { recursive: true });
     const job = { id, url: a.url, mode, target, message: a.message, overwrite: a.overwrite === true, splitOver, partBytes, maxBytes, expectedSha,
       name: a.path && !String(a.path).endsWith("/") ? String(a.path).split("/").pop() : null, dir: jdir, file: path.join(jdir, "data"), got: 0, state: "running", step: "starting", touched: now() };
+    job.followStorage=!!liveStorage && !a.owner && !a.repo;
     jobs.set(id, job);
     stats.jobs++;
     job.promise = runJob(job);

@@ -591,7 +591,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
         deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [],
       };
       if (dry) {
-        if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a));
+        if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a, archiveOptions?.live));
         if (out.archive_ready) out.archive_version = 2;
         if (a.archive_logs === false) out.allow_unarchived = process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on';
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
@@ -604,7 +604,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       let stopped = null;
       // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
       const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
-      const sink = await archiveTarget(gh, a);
+      const sink = await archiveTarget(gh, a, archiveOptions?.live);
       // Allow verified runs to drain, but reserve at least 10s of the Worker window for the reply.
       const bounded = sink && mode === 'logs_artifacts';
       const drainUntil = !sink ? deadline : bounded ? Math.min(deadline + 10000, started + 100000) : Infinity;
