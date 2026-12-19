@@ -60,6 +60,22 @@ test('4.5a unknown KV fences; a verified Stop supersedes pending publication',bo
   const stopped=await book.writerRead();assert.equal(stopped.text,kv.value);
   assert.equal(stopped.publish_pending,false);await book.retry();assert.deepEqual(writes,[]);
 });
+test('4.5a 32 most recent publications tolerate KV lag; the 33rd triggers the fence',bookOptions,async t=>{
+  const {book,kv,activate,seed}=await fixture(t);await activate();
+  let base=seed.digest;
+  for(let n=1;n<=33;n++) {
+    const r=await book.commit(base,doc(n),'guard');assert.ok(r.published);base=r.digest;
+  }
+  kv.value=doc(2);assert.equal((await book.writerRead()).fenced,false);
+  kv.value=doc(1);assert.equal((await book.writerRead()).fenced,true);
+});
+test('4.5a a superseded pending version is never delivered after its successor',bookOptions,async t=>{
+  const {book,reopen,kv,seed,activate,writes}=await fixture(t);await activate();
+  const put=kv.put;kv.put=async()=>{throw Error('offline');};
+  const a=await book.commit(seed.digest,doc(1),'connection');
+  const b=await book.commit(a.digest,doc(2),'connection');assert.ok(b.publish_pending);
+  kv.put=put;await reopen().retry();await reopen().retry();assert.deepEqual(writes,[doc(2)]);
+});
 test('4.5a overlap replays the loser from a fresh document, one effect per winner',bookOptions,async t=>{
   const {book,kv,activate,writes}=await fixture(t);await activate();
   const env=writerScope({STATE:kv},()=>book);let reads=0, effects=0,release;

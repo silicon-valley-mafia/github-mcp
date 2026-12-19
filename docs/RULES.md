@@ -101,6 +101,8 @@ With both `POLICY_COPY=on` and `POLICY_FOLLOW=on` and a Book binding, each succe
 
 ### Decisions for a later change of writer
 
+Before changing writers, repair any gaps and require `seed_equal` to be yes on every check for 72 hours. A nonzero historical gap count alone is not a blocker. The writer is not switched by deployment. The staged backend stores the mode with the Book, compares the owner-supplied digest against both copies, and commits the exact serialized text and a pending publication pointer together. A normal uncontended write uses two Book requests and one KV write. Calls continue to read KV.
+
 - S4-1: Verify Stop and Resume with automated fixtures only, never a live trial.
 - S4-2: Once the Book is authoritative, an unreachable Book must refuse ordinary Save with “policy storage unavailable, nothing changed”. Stop and sign-ins must still work. Today a comparison outage does not block a KV save.
 - S4-3: Only the owner may switch writers from the admin page after “All connections identical: yes”. No such switch exists in this release. For any future live probe, identify the sign-in by the exact name `e2e-oauth probe`, not a previous connection ID. Each sign-in creates a new ID.

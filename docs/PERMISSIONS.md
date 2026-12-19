@@ -1,5 +1,7 @@
 # GitHub token (`MCP_GH_PAT`) permissions
 
+The staged policy writer needs no new GitHub token permissions. It uses the existing private SQLite Durable Object and KV binding. Deploying the backend does not switch writers or change any connection permissions. Only the owner may later switch after a fresh byte-for-byte comparison; Stop and Resume are tested in isolated fixtures, not against live connections.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 **What this file is for:** which GitHub permissions the server token needs (sections A, B and the recommended set),

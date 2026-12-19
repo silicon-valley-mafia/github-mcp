@@ -631,7 +631,9 @@ export async function liveConns(env) { // also read by the timed-access shadow r
 // Bounded cron recovery. Never recreate a revoked grant or replace an edited row.
 export async function registerDeferred(env) {
   if (!hasWriter(env)) return;
-  const page = await env.STATE.list({prefix:pendingPrefix,limit:4});
+  const cursorKey='policy_registration_cursor';
+  const cursor=await env.STATE.get(cursorKey);
+  const page = await env.STATE.list({prefix:pendingPrefix,limit:4,...(cursor?{cursor}:{})});
   for (const {name} of page.keys) {
     const conn = name.slice(pendingPrefix.length);
     const item = await env.STATE.get(name,'json');
@@ -650,6 +652,8 @@ export async function registerDeferred(env) {
     }));
     if (done) await env.STATE.delete(name);
   }
+  if (!page.list_complete && page.cursor) await env.STATE.put(cursorKey,page.cursor);
+  else if (cursor) await env.STATE.delete(cursorKey);
 }
 
 export async function oauthSweep(env, now = Date.now()) {

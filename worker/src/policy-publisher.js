@@ -16,8 +16,11 @@ function documentOf(text) {
   return d;
 }
 function stopped(d) {
-  return d?.policy_stop && d.policy_stop === d.paused?.at && Array.isArray(d.paused.ids) &&
-    Object.values(d.connections).every(row=>row?.enabled === false);
+  return typeof d?.policy_stop === 'string' && Number.isFinite(Date.parse(d.policy_stop)) &&
+    d.policy_stop === d.paused?.at && Array.isArray(d.paused.ids) &&
+    d.paused.ids.every(id=>Object.hasOwn(d.connections,id)) &&
+    Object.values(d.connections).every(row=>row?.enabled === false || row?.enabled === 0 ||
+      (typeof row?.enabled === 'string' && row.enabled.toLowerCase() === 'false')); 
 }
 export class PolicyPublisher {
   #core;
@@ -43,7 +46,7 @@ export class PolicyPublisher {
     this.#sql.exec('INSERT OR REPLACE INTO policy_writer VALUES (1,?)',JSON.stringify(state));
   }
   #record(state,digest) {
-    state.published = [digest,...state.published.filter(d=>d!==digest)].slice(0,32);
+    state.published = [digest,...state.published].slice(0,32);
     state.pending = null;
     this.#save(state);
   }
@@ -53,7 +56,10 @@ export class PolicyPublisher {
   mode() { return this.#run(()=>this.#state().mode); }
   status() { return this.#run(()=>({...this.#core.status(),...this.#info(this.#state())})); }
   digests(ids) { return this.#run(async()=>({...await this.#core.digests(ids),...this.#info(this.#state())})); }
-  read() { return this.#run(()=>this.#core.read()); }
+  read() { return this.#run(async()=>{
+    const state=this.#state();
+    return state.mode==='book' && state.pending!==null ? this.#recover(state) : this.#core.read();
+  }); }
   setMode(mode,expected) {
     return this.#run(async()=>{
       const state = this.#state();
@@ -62,6 +68,7 @@ export class PolicyPublisher {
       const head = await this.#core.read();
       if (!expected || expected !== head.digest || !documentOf(head.text) ||
           expected !== await hash(await this.#kv.get('profiles','text'))) return {ok:false,code:'digest_mismatch'};
+      if (state.mode !== 'book') state.published = [];
       state.mode = mode;
       state.fenced = false;
       this.#record(state,expected);
@@ -135,7 +142,7 @@ export class PolicyPublisher {
       const state = this.#state();
       // Preserve the comparison-only RPC used by the original workerd probe.
       if (state.mode !== 'book') return kind === undefined ? this.#core.commit(base,text) : {committed:false,code:'mode_changed'};
-      if (!kind || !documentOf(text)) return {committed:false,code:'invalid_policy'};
+      if (typeof kind !== 'string' || !kind || !documentOf(text)) return {committed:false,code:'invalid_policy'};
       const head = await this.#recover(state);
       if (state.fenced) return {committed:false,code:'fenced'};
       if (base !== head.digest) return {committed:false,code:'base_changed'};

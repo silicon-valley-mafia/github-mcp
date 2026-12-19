@@ -284,6 +284,15 @@ See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
 
 ## Policy store comparison
 
+Before a future writer change, repair all gaps and require `seed_equal` yes on every check for 72 hours. Historical gaps need not reset to zero.
+
+The following messages apply to the staged Book writer, not the current KV writer:
+
+- **changed meanwhile, nothing saved** (409): the initial attempt and 3 retries conflicted. Reload before trying again.
+- **policy storage unavailable, nothing changed** (503): do not try a second writer. Stop has a separate marked KV path; sign-ins can defer registration for the cron job.
+- **live copy differs** (409): KV does not match the current or last 32 published digests. Investigate before re-seeding. A marked emergency Stop takes priority over an outstanding publication.
+- **Publication pending:** the Book accepted a change but KV has not confirmed it. The next writer read or scheduled check retries publication. Do not switch writers until it clears.
+
 - **gap increased:** the observed base differed from the Book. Delivery may have been missed or reordered. The Book reads KV to refresh its private copy, rather than replaying a late payload. If recovery fails, the gap remains visible; compare again after the next 5-minute check. No permission is published back to KV.
 - **would_conflict increased:** two observations used the same recent base and the later one did not match the Book. Review overlapping saves and delivery order; this is diagnostic only, not a rejected save. The comparison retains 32 recent base digests internally.
 - **seed_equal: no** means the last completed follow cron check differed before repair. Manual re-seeding does not erase this result. **not checked** means no result yet. If KV changes during all 3 comparison attempts, the panel reports comparison unavailable rather than claiming equality. Retry when saves settle.

@@ -30,13 +30,14 @@ export async function readForWrite(env,classic,stop=false) {
     book=env[source](env);
     snapshot=await book.writerRead();
     if (snapshot.mode==='kv'||snapshot.mode==='follow') return classic(env);
+    if (snapshot.fenced && !stop) throw new PolicyError('live copy differs',409);
     if (snapshot.mode!=='book'||snapshot.fenced||!snapshot.digest) throw new PolicyError();
     const data=JSON.parse(snapshot.text);
     if (!data?.connections) throw new PolicyError();
     bases.set(data,{book,digest:snapshot.digest});
     return data;
-  } catch {
-    if (!stop) throw new PolicyError();
+  } catch (error) {
+    if (!stop) throw error instanceof PolicyError ? error : new PolicyError();
     const data=await classic(env);
     bases.set(data,{emergency:true});
     return data;
@@ -52,6 +53,7 @@ export async function bookPut(env,kind,data,text,base,put) {
       base.digest=result.digest;
       if (kind!=='stop'||!result.publish_pending) return result;
     } else if (result?.code==='base_changed') throw new Retry();
+    else if (result?.code==='fenced' && kind!=='stop') throw new PolicyError('live copy differs',409);
   }
   if (kind!=='stop'||!data.paused?.at) throw new PolicyError();
   data.policy_stop=data.paused.at;
