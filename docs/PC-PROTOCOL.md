@@ -113,3 +113,7 @@ Forward a valid JSON-RPC response unchanged. For provider failures use JSON-RPC 
 | `PC_BAD_REQUEST` | Not executed. Correct the request before retrying. |
 | `PC_OFFLINE` | Not executed. Retry once the PC is available. |
 | `OUTCOME_UNKNOWN` | May have executed. **Do not automatically retry writes.** Check the target first. |
+
+## Planned v1.1: refusal inbox
+
+Fetching waiting edge records and releasing them after verified publication are planned additive v1.1 operations. Neither message is sent today. Keep accepting v1 peers without these operations. The private SQLite binding is not a PC endpoint; registering it does not change v1 transport or require a connector upgrade.

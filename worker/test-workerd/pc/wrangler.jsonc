@@ -2,6 +2,10 @@
   "name": "pc-local-probe",
   "main": "probe.js",
   "compatibility_date": "2026-11-01",
-  "durable_objects": {"bindings": [{"name":"PC_HUB", "class_name":"ObservedHub"}]},
-  "migrations": [{"tag":"local", "new_sqlite_classes":["ObservedHub"]}]
+  "durable_objects": {"bindings": [
+    {"name":"PC_HUB", "class_name":"ObservedHub"},
+    {"name":"PC_INBOX", "class_name":"PcAuditInbox"},
+    {"name":"METER", "class_name":"Meter"}
+  ]},
+  "migrations": [{"tag":"local", "new_sqlite_classes":["ObservedHub","PcAuditInbox","Meter"]}]
 }

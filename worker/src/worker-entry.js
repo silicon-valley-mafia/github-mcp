@@ -5,3 +5,4 @@ export * from "./index.js";
 export { default } from "./index.js";
 export { TimedShadow } from "./timed-shadow-entry.js";
 export { PolicyBook } from "./policy-book-entry.js";
+export { PcAuditInbox } from "./pc-audit-inbox-entry.js";

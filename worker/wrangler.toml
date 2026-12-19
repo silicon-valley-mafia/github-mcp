@@ -96,3 +96,12 @@ RUNNER_REF = "main"
 WAKE_WAIT_MS = "40000"
 WAKE_POLL_MS = "3000"
 FORWARD_TIMEOUT_MS = "110000"
+
+# Forward only. Keep the migration, binding and export even while unused.
+[[durable_objects.bindings]]
+name = "PC_INBOX"
+class_name = "PcAuditInbox"
+
+[[migrations]]
+tag = "v8"
+new_sqlite_classes = ["PcAuditInbox"]

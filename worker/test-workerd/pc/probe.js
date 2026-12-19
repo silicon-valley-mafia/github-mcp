@@ -1,5 +1,8 @@
 // Local-only entry. No probe endpoints or instrumentation in the deployed bundle.
 import worker, { PcHub } from '../../src/index.js';
+export { PcAuditInbox } from '../../src/pc-audit-inbox-entry.js';
+export { Meter } from './inbox.js';
+import { probeInbox } from './inbox.js';
 
 export class ObservedHub extends PcHub {
   constructor(ctx, env) {
@@ -26,6 +29,8 @@ export class ObservedHub extends PcHub {
 export default {
   fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
+    if (path === '/inbox/write' || path === '/inbox/read') return probeInbox(request,env,path);
+    if (path === '/boot') return new Response(env.PROBE_BOOT);
     if (path === '/ready') return new Response('local-pc-w1');
     if (path === '/observe') return env.PC_HUB.get(env.PC_HUB.idFromName('home')).fetch('https://pc.internal/observe');
     if (!['/mcp','/pc/connect'].includes(path) || env.PC_PROVIDER !== 'on') return new Response(null,{status:404});
