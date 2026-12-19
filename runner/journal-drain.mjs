@@ -20,7 +20,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {publishBatch as publishGithub} from './journal-github.mjs';
 import {publishBatch as publishFile, bindFileRoot} from './journal-file.mjs';
-import {identity, claimStale, claimLeaseMs} from './journal-claim.mjs';
+import {identity, reapClaim, scopedClaimName, claimLeaseMs} from './journal-claim.mjs';
 import {makeSinkAuth} from './sink-auth.mjs';
 import {openJournalBatch} from './journal-batch.mjs';
 
@@ -46,14 +46,13 @@ const prefix = '.drain-claim-', nonce = randomUUID();
 const claims = new Set(), retained = new Map();
 let ownIdentity;
 process.once('exit', () => { for (const release of claims) release(); });
-async function claimDrain(dir) {
+async function claimDrain(dir, env, log) {
   const drop = p => { try { fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
   const free = async own => {
     for (const other of fs.readdirSync(dir)) {
       if (other === own || !other.startsWith(prefix)) continue;
       const file = path.join(dir, other);
-      if (!await claimStale(file, other, prefix)) return false;
-      drop(file);
+      if (!await reapClaim(file, other, prefix, claimLeaseMs, env, log)) return false;
     }
     return true;
   };
@@ -61,8 +60,8 @@ async function claimDrain(dir) {
   let file, fd;
   if (old && fs.existsSync(old)) { file = old; fd = fs.openSync(file, 'r+'); } else {
     if (!await free(null)) return null;
-    const start = await (ownIdentity ??= identity(process.pid));
-    file = path.join(dir, `${prefix}${process.pid}-${start ?? 'unknown'}-${nonce}-${randomUUID()}`);
+    const start = env.MCP_JOURNAL_CLAIM_MODE==='lease' ? null : await (ownIdentity ??= identity(process.pid));
+    file = path.join(dir, await scopedClaimName(prefix,process.pid,start,`${nonce}-${randomUUID()}`,env));
     fd = fs.openSync(file, 'wx+', 0o600);
   }
   const pulse = () => { const t = new Date(); fs.futimesSync(fd, t, t); };
@@ -122,7 +121,7 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
   async function publish(s, batch) {
     const kind = batch.destination?.kind;
     if (!['audit', 'tail'].includes(s.sink)) return {state: 'halted', code: 'unsupported_sink'};
-    if (kind === 'file') return (publishers.file ?? publishFile)(batch);
+    if (kind === 'file') return (publishers.file ?? publishFile)(batch,{env,log});
     if (kind !== 'github') return {state: 'halted', code: 'dest_mismatch'};
     // Without a selector makeSinkAuth hands back the ordinary tool-pool client (row 8 R3).
     if (!selector(s.sink, env)) return {state: 'halted', code: 'unpinned_client'};
@@ -188,7 +187,7 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
   async function claimed() {
     if (release || !journal.dir) return true;
     let got = null;
-    try { got = await claimDrain(journal.dir); } catch { /* cannot claim: treated as locked out */ }
+    try { got = await claimDrain(journal.dir,env,log); } catch { /* cannot claim: treated as locked out */ }
     if (stopped) { got?.(); return false; }
     release = got;
     // Said once per episode; status().code carries it for as long as it lasts.

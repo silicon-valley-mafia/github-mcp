@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import {realpathSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {identity,claimStale} from './journal-claim.mjs';
+import {identity,reapClaim,scopedClaimName} from './journal-claim.mjs';
 import {projectBytes,receiptPath,parseReceipt,verifyReceipt,daySeparator,frontier} from './journal-receipt.mjs';
 
 const chunk = 65536;
@@ -59,24 +59,23 @@ async function syncDir(dir) {
 
 // OS start identity and the stale rule live in journal-claim.mjs (shared with the drain).
 let ownIdentity;
-const stale=(file,name)=>claimStale(file,name,'.mcp-lock-',leaseMs);
 
 // Create before listing, never steal a shared pathname. A failed unlink
 // retains this exact claim for reuse; a new acquisition gets a fresh name.
 // The in-memory guard covers reentry; worker isolates have different nonces.
-async function locked(root,point,work) {
+async function locked(root,point,work,env,log) {
   const key=rootKey(root);
   if (active.has(key)) fail('root_locked');
   active.add(key);
   let claim,beat,handle;
   try {
-    const start=await (ownIdentity??=identity(process.pid));
+    const start=env.MCP_JOURNAL_CLAIM_MODE==='lease'?null:await (ownIdentity??=identity(process.pid));
     const old=retained.get(key);
     if (old && await regular(old)) {
       claim=old;
       handle=await fs.open(claim,'r+');
     } else {
-      const file=path.join(root,`.mcp-lock-${process.pid}-${start??'unknown'}-${nonce}-${randomUUID()}`);
+      const file=path.join(root,await scopedClaimName('.mcp-lock-',process.pid,start,`${nonce}-${randomUUID()}`,env));
       handle=await fs.open(file,'wx+',0o600);
       claim=file;
     }
@@ -87,8 +86,7 @@ async function locked(root,point,work) {
     for (const other of await fs.readdir(root)) {
       if (other===path.basename(claim) || !other.startsWith('.mcp-lock-')) continue;
       const file=path.join(root,other);
-      if (!await stale(file,other)) fail('root_locked');
-      await fs.unlink(file).catch(ignoreGone);
+      if (!await reapClaim(file,other,'.mcp-lock-',leaseMs,env,log)) fail('root_locked');
     }
     if (!await stat(claim)) fail('root_locked');
     return await work();
@@ -376,7 +374,7 @@ async function project(ctx,{files,receipt},state) {
   return {state:result,code:result};
 }
 
-export async function publishBatch(batch,{point=()=>{}}={}) {
+export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=>process.stderr.write(line+'\n')}={}) {
   const {kind,path:dir,realPath}=batch?.destination??{};
   if (kind!=='file' || typeof dir!=='string' || !path.isAbsolute(dir) || dir.includes('\0'))
     return halt('dest_mismatch');
@@ -400,7 +398,7 @@ export async function publishBatch(batch,{point=()=>{}}={}) {
     return await locked(root,point,async()=>{
       await point('locked',root);
       return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
-    });
+    },env,log);
   } catch (e) { return classify(e); }
 }
 
