@@ -374,6 +374,89 @@ async function project(ctx,{files,receipt},state) {
   return {state:result,code:result};
 }
 
+// Only the drain enrolls roots. The marker is the last durable step, never
+// a substitute for proving the contents of an existing legacy directory.
+const ownerName='.mcp-drain-owner', ownerBytes='github-mcp-file-v1\n';
+const legacy='LEGACY_ROOT_UNMIGRATED';
+const requireEvidence=ok=>{ if (!ok) fail(legacy); };
+async function owned(root) {
+  const file=path.join(root,ownerName);
+  if (!await regular(file)) return false;
+  requireEvidence((await fs.readFile(file,'utf8'))===ownerBytes);
+  return true;
+}
+const scratch=n=>/^\.mcp-(?:lock-.+|[a-f0-9-]{36}\.tmp)$/.test(n);
+async function enroll(ctx) {
+  if (await owned(ctx.root)) return;
+  const names=await fs.readdir(ctx.root);
+  if (names.some(n=>n.startsWith('.mcp-legacy-'))) fail('root_locked');
+  requireEvidence(names.every(scratch));
+  await atomic(ctx,path.join(ctx.root,ownerName),ownerBytes,'owner');
+}
+
+// Explicit offline migration, one stream only. Exact sequence order plus full
+// file coverage is required. Never search a day for a matching repeated line.
+// A crash can leave only an exact prefix of the derived metadata; rerunning
+// revalidates the evidence and never replaces an existing divergent file.
+export async function migrateFileRoot(dir,batches,{env=process.env,point=()=>{},log=()=>{}}={}) {
+  if (env.MCP_JOURNAL_DRAIN_TEST!=='1') return halt('migration_disabled');
+  try {
+    const root=bindFileRoot(dir).realPath;
+    return await locked(root,point,async()=>{
+      if (await owned(root)) return {state:'already_migrated',code:'already_migrated'};
+      requireEvidence(Array.isArray(batches) && batches.length>0);
+      const ctx={root,point}, sizes=new Map(), expected=new Set(), parts=[Buffer.alloc(8)];
+      let through=0, sha, stream;
+      for (const batch of batches) {
+        let projection;
+        try { projection=projectBytes(batch); } catch { fail(legacy); }
+        const {receipt:r,files}=projection;
+        stream??=r.stream;
+        const d=batch.destination;
+        requireEvidence(d?.kind==='file' && typeof d.path==='string' && path.isAbsolute(d.path) &&
+          rootKey(bindFileRoot(d.path).realPath)===rootKey(root) &&
+          (d.realPath===undefined || rootKey(d.realPath)===rootKey(root)) &&
+          r.stream===stream && r.first===through+1 && batch.id===`${stream}/${r.first}-${r.last}`);
+        const marker=receiptPath(r), file=path.join(root,marker);
+        requireEvidence(await parents(root,file) && await regular(file) && verifyReceipt(parseReceipt(await fs.readFile(file)),r));
+        expected.add(marker);
+        const offsets=Buffer.alloc(slot*(r.last-r.first+1));
+        for (const [i,rel] of r.paths.entries()) {
+          const p=path.join(root,rel), start=sizes.get(rel)??0, data=files.get(rel);
+          requireEvidence(await parents(root,p) && await regular(p));
+          requireEvidence((await slice(p,start,data.length,point)).equals(data));
+          offsets.writeDoubleLE(start,i*slot);
+          checksum(r,rel,start).copy(offsets,i*slot+8);
+          sizes.set(rel,start+data.length); expected.add(rel);
+        }
+        through=r.last; sha=r.sha256; parts.push(offsets);
+      }
+      for (const [rel,size] of sizes) requireEvidence((await regular(path.join(root,rel)))?.size===size);
+      const folder=`.mcp-receipts/v1/${stream}/`;
+      const metadata=new Map([[folder+'offsets.bin',Buffer.concat(parts)],
+        [folder+'frontier.json',Buffer.from(json({through,sha,count:batches.length}))]]);
+      const missing=new Map(metadata);
+      async function walk(prefix='') {
+        for (const entry of await fs.readdir(path.join(root,prefix),{withFileTypes:true})) {
+          const rel=prefix+entry.name;
+          if (!prefix && scratch(rel) && entry.isFile()) continue;
+          if (entry.isDirectory()) { await walk(rel+'/'); continue; }
+          requireEvidence(entry.isFile());
+          if (metadata.has(rel)) {
+            requireEvidence((await fs.readFile(path.join(root,rel))).equals(metadata.get(rel)));
+            missing.delete(rel);
+          } else requireEvidence(expected.delete(rel));
+        }
+      }
+      await walk(); requireEvidence(expected.size===0);
+      for (const [rel,bytes] of missing) await atomic(ctx,path.join(root,rel),bytes,'migration');
+      await syncDir(path.join(root,folder));
+      await atomic(ctx,path.join(root,ownerName),ownerBytes,'owner');
+      return {state:'migrated',code:'migrated'};
+    },env,log);
+  } catch (e) { return e.reason==='receipt_divergent'?halt(legacy):classify(e); }
+}
+
 export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=>process.stderr.write(line+'\n')}={}) {
   const {kind,path:dir,realPath}=batch?.destination??{};
   if (kind!=='file' || typeof dir!=='string' || !path.isAbsolute(dir) || dir.includes('\0'))
@@ -397,6 +480,7 @@ export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=
     if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
     return await locked(root,point,async()=>{
       await point('locked',root);
+      if (env.MCP_JOURNAL_DRAIN_TEST==='1' || env.MCP_AUDIT_DURABLE==='1') await enroll({root,point});
       return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
     },env,log);
   } catch (e) { return classify(e); }

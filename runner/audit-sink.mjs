@@ -5,6 +5,7 @@
 //              = off   no audit log at all
 //              unset   repo when AUDIT_LOG_REPO is set, else off (so existing deployments keep working unchanged)
 // Files are <dir>/<AUDIT_LOG_DIR>/<yyyy-mm>/<yyyy-mm-dd>.jsonl, the same layout as in the log repo.
+import { randomUUID } from 'node:crypto';
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir } from "./paths.mjs";
@@ -32,12 +33,20 @@ export function auditSink(env = process.env, opts = {}) {
 // appendText for the file sink: same call shape as the repo append ({ path, text, ... }); owner / repo / branch are
 // ignored. The relative path may never leave the folder.
 export function makeFileAppend(rootDir, fsp = fs.promises) {
+  let warned = false;
+  async function checkOwner() {
+    try { await fsp.lstat(path.join(rootDir, '.mcp-drain-owner')); }
+    catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    const message = 'audit file: drain owns this root; legacy append refused';
+    if (!warned) { warned = true; process.stderr.write(message + '\n'); }
+    throw Object.assign(Error(message), {code:'DRAIN_ROOT_OWNED'});
+  }
   const fileOf = (rel) => {
     const parts = String(rel ?? "").split(/[\\/]+/).filter(Boolean);
     if (!parts.length || parts.some((p) => p === "." || p === ".." || p.includes(":"))) throw new Error("audit file path refused");
     return path.join(rootDir, ...parts);
   };
-  return async ({ path: rel, text, also = [] }) => {
+  const append = async ({ path: rel, text, also = [] }) => {
     const file = fileOf(rel);
     await fsp.mkdir(path.dirname(file), { recursive: true });
     await fsp.appendFile(file, String(text), "utf8");
@@ -53,5 +62,19 @@ export function makeFileAppend(rootDir, fsp = fs.promises) {
       } catch {}
     }
     return { file };
+  };
+  return async input => {
+    fileOf(input.path);
+    await checkOwner();
+    await fsp.mkdir(rootDir,{recursive:true});
+    // Publish a unique presence guard before rechecking the competing claim.
+    const guard = path.join(rootDir,'.mcp-legacy-'+randomUUID());
+    await fsp.writeFile(guard,'',{flag:'wx',mode:0o600});
+    try {
+      await checkOwner();
+      if ((await fsp.readdir(rootDir)).some(n=>n.startsWith('.mcp-lock-')))
+        throw Object.assign(Error('audit file: root enrollment in progress'),{code:'ROOT_BUSY'});
+      return await append(input);
+    } finally { await fsp.unlink(guard); }
   };
 }
