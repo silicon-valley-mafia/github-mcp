@@ -267,3 +267,12 @@ export function openAuditRows({dir,now=Date.now}) {
     pending:()=>stmt('SELECT * FROM pc_audit_intents ORDER BY rowid LIMIT 64').all(),
     intent:id=>stmt('SELECT * FROM pc_audit_intents WHERE id=?').get(id)};
 }
+
+// Never hold a spool transaction while a tool runs. Only this separate
+// connection owns the process-lifetime write lock; the OS releases it on exit.
+export function claimAuditWriter(dir) {
+  const owner=openJournalConnection({dir,name:'audit-owner.sqlite3'});
+  try { owner.run(()=>owner.stmt('BEGIN IMMEDIATE').run()); }
+  catch(e) { owner.close(); throw e; }
+  return owner.close;
+}
