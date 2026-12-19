@@ -53,3 +53,30 @@ test('pc console: real local stdio unset vs 0; no journal; unsupported engine fa
   if(!journalAvailable().ok){const r=run({MCP_TAIL_DURABLE:'1'});assert.equal(r.status,1);
     assert.match(r.stderr.trim(),/^MCP_TAIL_DURABLE=1 requires built-in node:sqlite .*$/);assert.equal(r.stdout,'');}
 });
+
+test('pc console: real local HTTP unset vs 0, byte-identical body and no journal',{timeout:60000},async t=>{
+  const {spawn}=await import('node:child_process');
+  const {once}=await import('node:events');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pc-http-off-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:5}));
+  const env={...process.env,MCP_HTTP_PORT:'0',MCP_HTTP_HOST:'127.0.0.1',MCP_KEY:'local-http-fixture-only',
+    MCP_GH_PAT:'fixture-only',ALLOWED_OWNERS:'probe',REMOTE_MCP_URL:'off',LOCAL_LOG_TAIL:'off',
+    AUDIT_SINK:'off',MCP_AUDIT_DURABLE:'0',MCP_JOURNAL_DIR:path.join(dir,'journal')};
+  delete env.MCP_TAIL_DURABLE;
+  async function run(extra) {
+    const child=spawn(process.execPath,[fileURLToPath(new URL('../local.mjs',import.meta.url))],
+      {env:{...env,...extra},stdio:['ignore','ignore','pipe'],timeout:25000});
+    const exit=once(child,'exit');let log='';
+    try {
+      for await(const chunk of child.stderr) {
+        log+=chunk;const url=log.match(/http:\/\/127\.0\.0\.1:\d+\/mcp/);
+        if(!url)continue;
+        const r=await fetch(url[0],{method:'POST',headers:{authorization:'Bearer '+env.MCP_KEY},body:'{',signal:AbortSignal.timeout(8000)});
+        assert.equal(r.status,200);return await r.text();
+      }
+      assert.fail('runner did not listen');
+    } finally {if(child.exitCode===null&&!child.signalCode)child.kill('SIGKILL');await exit;}
+  }
+  const a=await run({});assert.equal(JSON.parse(a).error.code,-32700);
+  assert.equal(await run({MCP_TAIL_DURABLE:'0'}),a);assert.equal(fs.existsSync(env.MCP_JOURNAL_DIR),false);
+});
