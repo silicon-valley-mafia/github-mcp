@@ -58,7 +58,7 @@ export function followState({dir,load,save,log,env,binding,record}) {
       const cleared=last!==undefined&&!conflicts.length;
       last=key;
       if(!conflicts.length&&!cleared)return;
-      const lines=conflicts.map(c=>`${c.id} [${c.fields.join(',')}] follow=${c.follow}; node runner/local.mjs --rules-follow ${c.id}=page|file`+
+      const lines=conflicts.map(c=>`${c.id} [${c.fields.join(',')}] follow=${c.follow}; node runner/local.mjs --rules-follow ${c.id}=page or node runner/local.mjs --rules-follow ${c.id}=file`+
         (c.waiting?`; WIDENING waiting: node runner/local.mjs --approve-rules ${c.waiting}`:''));
       log('rules: '+(cleared?'conflicts cleared':'CONFLICT '+lines.join('; ')));
       // Audit's conn field fits exactly one ID. Keep individual entries short,

@@ -60,7 +60,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
   return {headers};
 }
 
-export function loadLocalRules(env,log=console.error) {
+export function loadLocalRules(env,log=console.error,onChange=()=>{}) {
   if(!env.MCP_RULES_FILE?.trim())throw new RulesError('rules file: expected a path; refusing to start');
   const file=path.resolve(env.MCP_RULES_FILE);
   let doc,hash,last,watcher,poll,debounce,audit,closed=false;
@@ -86,6 +86,7 @@ export function loadLocalRules(env,log=console.error) {
     }
     const {widenings,narrowings}=diffRules(doc,next,Date.now()),old=hash;
     doc=next;last=hash=key;
+    onChange();
     const summary=rows=>rows.map(r=>r.id+':'+r.fields.join(',')).join(';')||'none';
     log(`rules file: applied ${hash.slice(0,12)} WIDENED=${summary(widenings)} NARROWED=${summary(narrowings)}`);
     record({at:new Date().toISOString(),conn:'local',tool:'rules_reload',decision:'allow',outcome:'ok',

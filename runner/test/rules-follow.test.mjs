@@ -24,7 +24,7 @@ test('rules follow: page stays active; warning once, narrowing immediate, persis
   const f=await fixture(t,{enabled:true},{enabled:false,label:'private fixture label'});
   assert.ok(f.decision().headers);assert.equal(f.stats().conflicts[0].follow,'page');
   await f.sync();assert.equal(f.logs.filter(s=>s.includes('CONFLICT')).length,1);
-  assert.match(f.logs.join('\n'),/local \[enabled\].*--rules-follow local=page\|file/);
+  assert.match(f.logs.join('\n'),/local \[enabled\].*--rules-follow local=page .*--rules-follow local=file/);
   assert.equal(f.audit.length,1);assert.equal(f.audit[0].tool,'rules_conflict');assert.match(f.audit[0].msg,/enabled/);
   assert.doesNotMatch(JSON.stringify([f.logs,f.audit,f.stats()]),/private fixture label/);
   await f.command('--rules-follow','local=file');assert.equal(f.decision().code,'connection_disabled');

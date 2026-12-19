@@ -84,7 +84,9 @@ export function mayWiden(a,b) {
 export async function openRuleSources(env,{log=console.error,fetchImpl=globalThis.fetch,argv=[]}={}) {
   const names=sourceNames(env),dir=dataDir(env),folder=path.join(dir,'rules-cache');
   const approval=path.join(dir,'rules-approved.json'),statusFile=path.join(dir,'rules-status.json');
-  const file=names.includes('file')?loadLocalRules(env,log):null;
+  const file=names.includes('file')?loadLocalRules(env,log,()=>{
+    try {reconcile();} catch {log('rules: cannot save conflict status');}
+  }):null;
   const remote=names.filter(n=>n!=='file').map(name=>{
     const source=reader(name,env,fetchImpl),binding=hash(name+'\n'+source.origin);
     const cache=path.join(folder,name+'.json');
@@ -156,9 +158,10 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
       fs.unlinkSync(approval);publish(s,[s.texts.at(-1)],null,s.at);reconcile();break;
     }
   }
-  async function refresh(s) {
+  function refresh(s,result) {
     try {
-      const text=await s.pull();if(closed)return;
+      if(result.status!=='fulfilled')throw Error('offline');
+      const text=result.value;
       const doc=parse(text);
       if(s.texts?.at(-1)===text)return;
       // Preserve every already-effective tightening during repeated mixed edits.
@@ -172,19 +175,23 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
     }
   }
   function sync() {
-    return busy??=Promise.all(remote.map(refresh)).then(()=>{if(!closed)reconcile();}).finally(()=>{busy=null;});
+    // Do not expose a half-updated source set between two network responses.
+    return busy??=Promise.allSettled(remote.map(async s=>s.pull())).then(results=>{
+      if(closed)return;
+      remote.forEach((s,i)=>refresh(s,results[i]));reconcile();
+    }).finally(()=>{busy=null;});
   }
   await sync();approve();
   const request=()=>sync().catch(()=>log('rules: sync failed; check cache permissions'));
   function start(sink) {
     audit=sink;started=true;file?.start(sink);reconcile();
-    let lastFile=file?.digest();
+
     timer=setInterval(request,1800000);timer.unref();
     process.on('SIGHUP',request);
     watch=setInterval(()=>{
       try {
         approve();const id=load(path.join(folder,'sync.json'))?.id;
-        if(file&&lastFile!==file.digest()){reconcile();lastFile=file.digest();}
+
         if(id&&id!==lastSync){lastSync=id;request();}
       } catch {log('rules: cannot read local approval or sync request');}
     },1000);watch.unref();
