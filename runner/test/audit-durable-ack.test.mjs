@@ -16,7 +16,9 @@ import {journalAvailable,openJournalConnection} from '../journal-store.mjs';
 const supported=journalAvailable().ok;
 const check=(name,fn)=>test('audit durable ack: '+name,{skip:!supported&&'requires unflagged node:sqlite',timeout:60000},fn);
 const write={jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'commit_files',arguments:{}}};
-const opts=root=>({dir:path.join(root,'db'),destination:bindFileRoot(root),autoStart:false,env:{}});
+const opts=(root,env={})=>({dir:path.join(root,'db'),destination:bindFileRoot(root),autoStart:false,env});
+// The forked crash fixture and both recovery opens use the same sealing policy.
+const crashOpts=root=>opts(root,{MCP_UPLOAD_BATCH_MIN_AGE_S:'0'});
 function temp(t) {
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ack-')));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:5}));return root;
@@ -34,7 +36,7 @@ const fixtures=[['initialize',{},'{"protocolVersion":"2025-06-18"}'],['tools/lis
   ['tools/call',{name:'server_info'},'{"content":[]}'],['tools/call',write.params,'{"isError":true,"content":[]}']];
 if(process.argv[2]==='cut') {
   const [, , ,root,cut]=process.argv;
-  const gate=openAuditGate({...opts(root),point:k=>{
+  const gate=openAuditGate({...crashOpts(root),point:k=>{
     if(k===cut)return new Promise(()=>{setInterval(()=>{},1000);process.send(k);});
   }});
   await gate.run(write,auditEventFor(write,new Date('2026-12-18T12:00:00Z')),add=>{
@@ -83,7 +85,7 @@ if(process.argv[2]==='cut') {
       assert.ok(child.kill('SIGKILL'));await exit;
     } finally {if(child.exitCode===null && !child.signalCode)child.kill('SIGKILL');}
     for(let i=0;i<2;i++) {
-      const gate=openAuditGate(opts(root));
+      const gate=openAuditGate(crashOpts(root));
       try {await gate.flush();assert.equal(gate.stats().backlog,0);} finally {await gate.stop();}
     }
     const lines=fs.readFileSync(path.join(root,'github-mcp-audit/2026-12/2026-12-18.jsonl'),'utf8').trim().split('\n');

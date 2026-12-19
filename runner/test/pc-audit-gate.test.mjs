@@ -44,7 +44,8 @@ check('quota refusal before effect and failure after effect',async t=>{
   assert.equal(db.stmt('SELECT count(*) n FROM pc_audit_intents').get().n,1);
 });
 check('legacy JSONL bytes and no request, reply or secret in DB/WAL',async t=>{
-  const {gate,dir,root}=fixture(t,{}, {secrets:()=>['secret-canary']}),m=msg();
+  // Exercise publication on flush without waiting for the production sealing age.
+  const {gate,dir,root}=fixture(t,{MCP_UPLOAD_BATCH_MIN_AGE_S:'0'}, {secrets:()=>['secret-canary']}),m=msg();
   m.params.arguments.path='secret-canary';await gate.run(m,event(m),effect);
   for(const suffix of ['', '-wal']) {
     const b=fs.readFileSync(path.join(dir,'spool.sqlite3'+suffix));
