@@ -4,13 +4,13 @@ This is the contract between a foreground PC connector and a trusted Worker. The
 
 ## Transport and credentials
 
-Use `POST /pc/connect` at the HTTPS origin `MCP_PC_URL`. Do not follow redirects. Plain HTTP is for tests on `127.0.0.1` or `[::1]` only. Send `Content-Type: application/json` and `Authorization: Bearer <MCP_PC_TOKEN>`. Each UTF-8 JSON body, including its envelope, is limited to 8 MiB in either direction. A reply too large to send becomes `OUTCOME_UNKNOWN`.
+For HTTP long polling use `POST /pc/connect` at the HTTPS origin `MCP_PC_URL`. Do not follow redirects. Plain HTTP is for tests on `127.0.0.1` or `[::1]` only. Send `Content-Type: application/json` and `Authorization: Bearer <MCP_PC_TOKEN>`. Each UTF-8 JSON body, including its envelope, is limited to 8 MiB in either direction. A reply too large to send becomes `OUTCOME_UNKNOWN`.
 
 Use a dedicated random token per connection (32–512 printable ASCII characters excluding spaces), not a GitHub token. The owner provisions its hash as a Worker secret or KV entry until administrative provisioning is available. The Worker stores only the hash and verifies the token for the specified connection before reading or changing registration state. Tests use fixture tokens. Never put credentials in the URL, JSON or logs. Do not forward client headers to the PC.
 
 ## WebSocket transport
 
-`MCP_PC_TRANSPORT=auto` (default) selects WebSocket when `globalThis.WebSocket` is available, otherwise HTTP. `ws` and `http` select explicitly. The HTTP POST, polling, lease and periodic heartbeat rules below describe the HTTP transport. For WebSocket use **one outbound connection** per registration, with the following differences. The same 8 MiB limit, credential policy, identity tuple, generation high-water mark, 30-day retired-boot tombstones, 16 outstanding calls, `PC_CALL_TIMEOUT_S` and caller outcomes apply across transports. The Worker provider remains opt-in (`PC_PROVIDER=on`).
+`MCP_PC_TRANSPORT=auto` (default) selects WebSocket when `globalThis.WebSocket` is available, otherwise HTTP. `ws` and `http` select explicitly. For plain HTTP loopback test origins, use `ws` explicitly to override the HTTP fixture default. The HTTP POST, polling, lease and periodic heartbeat rules below describe the HTTP transport. For WebSocket use **one outbound connection** per registration, with the following differences. The same 8 MiB limit, credential policy, identity tuple, generation high-water mark, 30-day retired-boot tombstones, 16 outstanding calls, `PC_CALL_TIMEOUT_S` and caller outcomes apply across transports. The Worker provider remains opt-in (`PC_PROVIDER=on`).
 
 ### Upgrade and frames
 
