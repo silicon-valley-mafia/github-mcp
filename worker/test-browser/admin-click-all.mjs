@@ -829,6 +829,37 @@ try {
   step("login shows the connections list", rows && n === 3, `${n} rows`);
   if (!rows) throw new Error("login failed - no inventory");
 
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/server') || CLICK_PAGES.includes('/admin/all'))) {
+    const viewport=page.viewportSize();
+    const rotate='[data-rotate="pc_inbox"]';
+    for(const width of [390,768,1400])for(const colorScheme of ['light','dark']) {
+      admin.storageFixture(true);
+      await page.setViewportSize({width,height:900});await page.emulateMedia({colorScheme});
+      await openLogged('/admin/server');await page.waitForSelector(rotate+':enabled');
+      const panel=page.locator('#rpstorage');
+      const label='Repos '+width+' '+colorScheme;
+      step(label+' five roles, size, history and rollover',await panel.locator('button').count()===5 &&
+        (await panel.innerText()).includes('801 MB · warn · Previous: me/other · Last rollover: 2023') &&
+        await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      const before=admin.rotations.length;
+      cur={events:[],http:[],dialogs:[]};dialogMode='dismiss';await page.click(rotate);
+      step(label+' cancel',admin.rotations.length===before);
+      dialogMode='accept';await page.click(rotate);
+      step(label+' confirmed rotation',await until(async()=>admin.rotations.length===before+1 &&
+        (await page.innerText('#rpmsg')).includes('Rotation completed')));
+      await page.waitForSelector(rotate+':enabled');
+      await page.fill('[data-rp="PC_INBOX_REPO"]','me/other');
+      await page.click('[data-rpsave="PC_INBOX_REPO"]');
+      step(label+' switch back',await until(async()=>admin.vars.get('PC_INBOX_REPO')==='me/other' &&
+        admin.vars.get('PC_INBOX_REPO_OLD')==='me/site'));
+      await page.waitForSelector('#rphand');
+      cur=null;
+    }
+    admin.storageFixture(false);
+    if(viewport)await page.setViewportSize(viewport);
+    await page.emulateMedia({colorScheme:null});await openLogged('/admin/all');
+  }
+
   if (!process.env.CLICK_ALL_NO_CLICK && CLICK_PAGES.includes('/admin/maintenance')) {
     admin.enableInbox();
     await openLogged('/admin/maintenance');

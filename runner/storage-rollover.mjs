@@ -76,6 +76,19 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       for(const [role,old] of Object.entries(history)) {
         if(!next.before?.[role]) resolved[role]={...resolved[role],old:old.filter(r=>!eq(r,resolved[role].repo))};
       }
+      for(const [role,names] of Object.entries(next.orphans||{})) {
+        if(!resolved[role])continue;
+        const d={...resolved[role]};
+        const rolledBack=names.some(n=>eq(n,d.repo));
+        if(rolledBack) {
+          const value=await read(roles[role]);
+          const actual=registry({...env,[roles[role]]:value||'',LOG_KEEP_REPO:await read('LOG_KEEP_REPO'),
+            [historyKey(role)]:await read(historyKey(role))})[role];
+          if(actual.repo)Object.assign(d,actual);
+        }
+        resolved[role]={...d,old:unique([...d.old,...names]).filter(n=>!eq(n,d.repo))};
+      }
+      if(version!==epoch)return current();
       if(next.revision!==state.revision)privacy.clear();
       state=next;view=resolved;expires=now()+ttl;
     }
@@ -234,7 +247,21 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       notify('failed');return false;
     }
   }
-  return {current,refresh,rotate,resolve,privateRepo,
+  async function broadcast() {
+    invalidate();
+    const updated=await refresh();
+    await Promise.all(['logs','audit'].map(async role=>{
+      if(updated[role].repo)await privateRepo(credential(role),updated[role].repo);
+    }));
+  }
+  async function rotateNow(role,expected) {
+    if(!keys.includes(role)||!validRepo(expected))return false;
+    invalidate();
+    const updated=await refresh();
+    if(state.pending || !eq(updated[role].repo,expected))return false;
+    return rotate(expected);
+  }
+  return {current,refresh,rotate,resolve,privateRepo,broadcast,rotateNow,
     async failed(repo,e){invalidate();if(sizeFailure(e))return rotate(repo);await refresh().catch(()=>{});return false;},
-    stats:()=>({last:state.last,pending:state.pending,error:alert,handover})};
+    stats:()=>({last:state.last,lastByRole:state.lastByRole,pending:state.pending,error:alert,handover})};
 }

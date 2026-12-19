@@ -31,9 +31,13 @@ export async function coordinate(storage,b,now=Date.now()) {
   return storage.transaction(async tx=>{
     const s=await tx.get('rollover') || {moves:[],revision:0};
     const view=()=>({moves:s.moves,revision:s.revision,pending:s.plan?.source,last:s.last,
+      ...(s.orphans?{orphans:s.orphans}:{}),...(s.lastByRole?{lastByRole:s.lastByRole}:{}),
       before:s.plan?.before,after:s.plan?.after});
     if (b.op==='read') return view();
-    if (b.op==='claim') {
+    if (b.op==='manual') {
+      if(s.plan || s.until>now)return {busy:true};
+      s.lease=crypto.randomUUID();
+    } else if (b.op==='claim') {
       if (s.until>now || b.revision!==s.revision) return {busy:true};
       s.lease=crypto.randomUUID();
     } else if (!b.lease || b.lease!==s.lease || s.until<=now) return {stale:true};
@@ -45,12 +49,24 @@ export async function coordinate(storage,b,now=Date.now()) {
       s.moves.push({source,next,after});
       s.moves=s.moves.slice(-32);
       s.last={source,next,at:now,ok:true};
+      s.lastByRole??={};
+      for(const role of Object.keys(after))s.lastByRole[role]=s.last;
       s.revision++;
       delete s.plan;
       delete s.lease;
+    } else if (b.op==='unlock' && !s.plan) {
+      delete s.lease;
     } else if (b.op==='fail') {
       s.last={source:s.plan?.source||b.source,at:now,ok:false};
-      if (b.rolledBack) delete s.plan;
+      if (b.rolledBack && s.plan) {
+        // A runner starting during compensation may have used the successor.
+        // Keep it for reads only, never as evidence authorizing a redirect.
+        s.orphans??={};
+        for(const role of Object.keys(s.plan.after))
+          s.orphans[role]=unique([s.plan.next,...(s.orphans[role]||[])]);
+        s.revision++;
+        delete s.plan;
+      }
       delete s.lease;
     } else if (b.op!=='renew') return {stale:true};
     s.until=s.lease ? now+120000 : 0;

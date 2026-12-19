@@ -1359,6 +1359,15 @@ async function handleHealth(request, env) {
 // The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
 export const healthDetail = (env) => healthBody(env, true);
 // Live /status of the registered runner A (version, calls served, idle time); null when none is registered. Never wakes.
+async function storageCall(env,action,role,repo,layer='a') {
+  const runner=await getRunner(env,true,layer);
+  if(!runner || env.PC_PROVIDER==='on')return false;
+  const r=await runnerFetch(env,runner,'/storage/'+action,{method:'POST',redirect:'error',
+    headers:{'x-runner-key':env.RUNNER_KEY,...(role?{'x-storage-role':role,'x-storage-repo':repo}:{})},
+    signal:AbortSignal.timeout(action==='rotate'?90000:10000)});
+  await r.body?.cancel();
+  return r.status===204;
+}
 export async function runnerLive(env) {
   const runner = await getRunner(env);
   if (!runner) return null;
@@ -1566,6 +1575,7 @@ export default {
         const stub=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName('storage-rollover'));
         const result=await (await stub.fetch('https://lock/storage',{method:'POST',body})).json();
         if (!result.stale && (op==='commit'||op==='fail')) {
+          ctx.waitUntil(Promise.allSettled(['a','b'].map(layer=>storageCall(env,'refresh',null,null,layer))));
           ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; runner handover requested':'Storage rollover failed; check storage status').catch(()=>{}));
         }
         return json(result);
@@ -1629,7 +1639,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;

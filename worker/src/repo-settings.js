@@ -11,6 +11,7 @@ export const REPO_SETTINGS = {
     help: "Private repository for the audit log and the daily usage rollups. Switching keeps the old one readable for the Usage page (it is added to AUDIT_LOG_REPOS_OLD). Without CONFIG_REPO the admin passcode file lives here too.",
   },
   LOG_KEEP_REPO: { label: "Runner job logs", off: true, private: true, help: "Copies of finished runner job logs and the live log tail (runner-logs/<yyyy-mm>/). off = no copies." },
+  PC_INBOX_REPO: { label: "PC inbox", private: true, help: "Private archive for role:pc_inbox. Empty follows runner logs. Sealed batches stay pinned." },
   FETCH_URL_REPO: { label: "fetch_url default", help: "Where fetch_url saves a download when the call names no repository (downloads/<date>/)." },
   HOUSEKEEPING_BACKUP_REPO: { label: "Housekeeping backups", private: true, help: "Records of workflow runs before housekeeping deletes them (empty = LOG_KEEP_REPO)." },
   SCHEDULE_WATCH_REPOS: { label: "Schedule watch", list: true, help: "Repositories whose scheduled workflows the Worker starts itself when GitHub misses a slot (max 5). Only workflows that declare a workflow_dispatch input as_schedule are started (with as_schedule=true), 30 min after a missed slot, as the main token's account. Empty = off. The Worker reads it within ~10 min (no runner restart)." },

@@ -648,7 +648,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const filed = withFiles(tasked, { root: UPLOADS_ROOT, keyOk, hooks: { enter: () => memory.enter(), leave: () => memory.leave() },
     ownerAllowed: (o) => String(process.env.ALLOWED_OWNERS || "").toLowerCase().split(",").filter(Boolean).includes(String(o).toLowerCase()),
     fetchBlob: (o, r, sha) => pool.fetch(`https://api.github.com/repos/${o}/${r}/git/blobs/${sha}`, { headers: { accept: "application/vnd.github.raw", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" } }) });
-  http.createServer((req, res) => { filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }); })
+  http.createServer((req, res) => {
+    if(req.method==='POST' && ['/storage/rotate','/storage/refresh'].includes(req.url)) {
+      if(!keyOk(req)){res.writeHead(401);res.end();return;}
+      if(!liveStorage){res.writeHead(409);res.end();return;}
+      const task=req.url==='/storage/refresh' ? liveStorage.broadcast().then(()=>true) :
+        liveStorage.rotateNow(req.headers['x-storage-role'],req.headers['x-storage-repo']);
+      task.then(ok=>{res.writeHead(ok?204:409);res.end();},()=>{res.writeHead(503);res.end();});
+      return;
+    }
+    filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
+  })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
   if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
   if (audit.enabled || liveLog.stats().enabled) {

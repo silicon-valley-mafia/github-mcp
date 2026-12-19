@@ -27,6 +27,10 @@ async function fixture(t,targets=[pat]) {
     const path=req.url.split('?')[0],auth=req.headers.authorization;
     f.calls.push([req.method,path]);
     const reply=(status,data={})=>{res.writeHead(status);res.end(JSON.stringify(data));};
+    if(path==='/repos/fixture/deploy/actions/variables') {
+      if(auth!=='Bearer fixture-settings')return reply(403);
+      return reply(200,{variables:Object.entries(f.vars).map(([name,value])=>({name,value}))});
+    }
     if(path.endsWith('/installation')) {
       if(auth.split('.').length!==3)return reply(401);
       return reply(200,{id:5});
@@ -84,6 +88,22 @@ async function fixture(t,targets=[pat]) {
   f.fire=async()=>{f.now=f.alarm;f.alarm=null;await f.engine.alarm();};
   return f;
 }
+check('role uses logs fallback, pins failed seal across restart and follows next rotation',async t=>{
+  const f=await fixture(t,[{role:'pc_inbox',auth:'app'}]);
+  Object.assign(f.env,{GH_REPO:'fixture/deploy',MCP_GH_PAT:'fixture-settings'});
+  f.vars={LOG_KEEP_REPO:'fixture/two'};
+  f.add();f.drop=true;
+  await f.engine.schedule(true);await f.fire();
+  assert.deepEqual(JSON.parse(f.store.archiveSeal()).repos,['fixture/two']);
+  f.vars.PC_INBOX_REPO='fixture/three';
+  f.open();await f.fire();
+  assert.equal(f.store.status().rows,0);
+  assert.equal(f.calls.filter(([,p])=>p.endsWith('/variables')).length,1);
+  assert.ok([...f.files.keys()].every(p=>p.startsWith('/repos/fixture/two/contents/pc-inbox/')));
+  f.add(2);await f.engine.schedule(true);await f.fire();
+  assert.equal(f.state.results[0].repo,'fixture/three');
+  assert.equal(f.calls.filter(([,p])=>p.endsWith('/variables')).length,2);
+});
 check('off and idle cost nothing; age defaults to seven days, zero disables age',async t=>{
   const f=await fixture(t);
   await f.engine.schedule();assert.equal(f.alarm,null);

@@ -878,7 +878,9 @@ Other routes: `GET /admin` and `GET /admin/usage` (the two pages), `POST /admin/
 
 ## Repos
 
-Hosted runners automatically rotate full storage repositories unless `STORAGE_ROLLOVER` is `warn` or `off`. The existing manual switch remains available. Do not edit pointers during a pending rotation. Under Status check the storage warning and the latest rollover event before handing over manually. The runner reports `storage.roles` and `storage.rollover` (last result, pending source, error and handover request). The PC inbox role selector and **Rotate now** control are not included yet.
+On Server → Repos, check audit, logs, housekeeping, fetch_url and pc_inbox. Each shows the current repository, size and level if checked, previous repositories and last recorded rollover. **Rotate now** asks for confirmation and uses the same private successor checks, shared move and runner handover as automatic rotation. It needs a connected hosted runner in auto mode. If the result is uncertain, refresh and check Status before retrying.
+
+To pick an existing repository, save its name instead. The previous destination goes into the role's `_OLD` history and the selected repository comes out, even when switching back. Hand over to load the new settings. An empty PC inbox setting follows runner logs. In the inbox archive panel enter `role:pc_inbox` to follow that setting for new batches, or `owner/repo` to keep a fixed target.
 
 The **🗂️ Repos** section lists the repositories the server writes on its own, all repo variables:
 `AUDIT_LOG_REPO` (audit log + usage rollups), `LOG_KEEP_REPO` (runner job logs, `off` = none), `FETCH_URL_REPO`

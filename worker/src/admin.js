@@ -22,6 +22,22 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
+import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
+const storageNames=[...REPO_SETTING_NAMES,'ALLOWED_OWNERS',...Object.keys(roles).map(historyKey)];
+function storageRows(env,vars,live,audit) {
+  const view=registry({ALLOWED_OWNERS:env.GH_REPO?.split('/')[0],...vars});
+  const storage=live?.storage;
+  return Object.entries(roles).map(([role,name])=>{
+    const active=storage?.roles?.[role];
+    const current=(role==='audit' && audit) || view[role].repo || null;
+    const measured=storage?.repos?.find(r=>eq(r.repo,current));
+    const last=storage?.rollover?.lastByRole?.[role];
+    return {role,name,current,old:unique([...view[role].old,...(active?.old||[])]).filter(x=>!eq(x,current)),
+      size:Number.isFinite(measured?.size_mb)?measured.size_mb:null,level:measured?.level||'unchecked',
+      last:last && Number.isSafeInteger(last.at)?new Date(last.at).toISOString():null,
+      ready:!!(current && eq(active?.repo,current) && !storage?.rollover?.pending && !storage?.off)};
+  });
+}
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
 import { assessChange } from "./assess-change.js"; // admin Phase 2 (gaAA01 spec 2026-12-16): one shared change assessment
@@ -832,15 +848,16 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/repos" && request.method === "GET") {
     // 2026-12-13 (owner: "changing of repos 1-3 clicks away"): the repositories the server writes on its own.
     const [vars, rc, sec, live] = await Promise.all([
-      getRepoVariables(env, REPO_SETTING_NAMES), listRepos(env), secretPlaces(env, "AUDIT_LOG_REPO"),
+      getRepoVariables(env, storageNames), listRepos(env), secretPlaces(env, "AUDIT_LOG_REPO"),
       deps.runnerLive ? deps.runnerLive(env).catch(() => null) : null,
     ]);
-    const auditNow = (((live && live.storage && live.storage.repos) || []).find((r) => (r.roles || []).includes("audit")) || {}).repo || "";
+    const auditNow = live?.storage?.roles?.audit?.repo || live?.storage?.repos?.find(r=>r.roles?.some(x=>x==='audit'||x==='audit log'))?.repo || '';
     const used = REPO_SETTING_NAMES.map((n) => vars.values[n]).filter(Boolean);
     return j({
       settings: REPO_SETTING_NAMES.map((name) => ({ name, value: vars.values[name] ?? "", label: REPO_SETTINGS[name].label, help: REPO_SETTINGS[name].help,
         list: !!REPO_SETTINGS[name].list, off: !!REPO_SETTINGS[name].off })),
       audit_in_use: auditNow, audit_secret: sec.at.map((x) => x.where),
+      storage:storageRows(env,vars.values,live,sec.at.length?auditNow:''),
       choices: repoOptions(rc.repos.filter((r) => !r.endsWith("/*")), used), choices_error: rc.error || null,
       ...(vars.error ? { error: `could not read the repo variables: ${vars.error}` } : {}),
     });
@@ -850,6 +867,16 @@ async function handleAdminLocked(request, env, path, deps) {
     // main token. AUDIT_LOG_REPO: the one used until now moves to AUDIT_LOG_REPOS_OLD (still read by the Usage page).
     const b = await readBody(request);
     const name = String((b && b.name) || "");
+    if(b?.action==='rotate') {
+      if(b.confirm!=='rotate' || !Object.hasOwn(roles,b.role) || !validRepo(b.repo))
+        return j({error:'Confirm the selected storage role and repository.'},400);
+      const current=await getRepoVariables(env,storageNames);
+      const row=storageRows(env,current.values,null,'').find(x=>x.role===b.role);
+      if(current.error || !eq(row.current,b.repo))return j({error:'Repository changed. Refresh first.'},409);
+      const ok=await deps.storageCall?.(env,'rotate',row.role,row.current).catch(()=>false);
+      if(!ok)return j({error:'Rotation not confirmed. Refresh and check runner status and permissions.'},409);
+      return j({ok:true});
+    }
     // Phase 0b (gaOA01 R8): no "value" key = a mistake, not "back to default" (that deleted the repo variable)
     if (!Object.prototype.hasOwnProperty.call(b || {}, "value")) return j({ error: 'value is required ("" = default)' }, 400);
     const c = canonicalRepoSetting(name, b && b.value);
@@ -858,20 +885,42 @@ async function handleAdminLocked(request, env, path, deps) {
       const why = await repoWritable(env, c.value, !!REPO_SETTINGS[name].private);
       if (why) return j({ error: why }, 400);
     }
-    const vars = await getRepoVariables(env, [name, "AUDIT_LOG_REPOS_OLD"]);
+    const lock=env.WAKE_LOCK?.get(env.WAKE_LOCK.idFromName('storage-rollover'));
+    const command=async body=>(await lock.fetch('https://lock/storage',{method:'POST',body:JSON.stringify(body)})).json();
+    const lease=lock && (await command({op:'manual'})).lease;
+    if(lock && !lease)return j({error:'A storage change is pending. Refresh first.'},409);
+    try {
+    const vars = await getRepoVariables(env, storageNames);
     if (vars.error) return j({ error: `could not read the repo variables: ${vars.error}` }, 502);
     const results = {};
+    const role=Object.keys(roles).find(k=>roles[k]===name);
+    if(role && role!=='audit') {
+      const values={...vars.values};
+      if(values.FETCH_URL_REPO && !values.FETCH_URL_REPO.includes('/'))
+        values.ALLOWED_OWNERS ||= env.GH_REPO.split('/')[0];
+      const before=registry(values)[role],after=registry({...values,[name]:c.value})[role];
+      const key=historyKey(role);
+      const previous=vars.values[key]||'';
+      const old=unique([before.repo,...before.old]).filter(r=>!eq(r,after.repo)).join(',');
+      if(old!==previous) {
+        results[key]=await setRepoVariable(env,key,old);
+        if(results[key].startsWith('error'))return j({error:'History was not saved; repository unchanged.'},502);
+      }
+    }
     if (name === "AUDIT_LOG_REPO" && c.value) {
       const live = deps.runnerLive ? await deps.runnerLive(env).catch(() => null) : null;
-      const inUse = (((live && live.storage && live.storage.repos) || []).find((r) => (r.roles || []).includes("audit")) || {}).repo || "";
+      const inUse = live?.storage?.roles?.audit?.repo || live?.storage?.repos?.find(r=>r.roles?.some(x=>x==='audit'||x==='audit log'))?.repo || '';
       const prev = vars.values.AUDIT_LOG_REPO || inUse;
       if (prev && prev !== c.value) {
         const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value);
         if (o.error) return j({ error: o.error }, 400);
         results.AUDIT_LOG_REPOS_OLD = await setRepoVariable(env, "AUDIT_LOG_REPOS_OLD", o.value);
+        if(results.AUDIT_LOG_REPOS_OLD.startsWith('error'))return j({error:'History was not saved; repository unchanged.'},502);
       }
     }
     results[name] = await setRepoVariable(env, name, c.value);
+    if(role && results[name].startsWith('error') && results[historyKey(role)])
+      results[historyKey(role)]=await setRepoVariable(env,historyKey(role),vars.values[historyKey(role)]||'');
     let dropped = [];
     if (name === "AUDIT_LOG_REPO" && b && b.drop_secret === true && !results[name].startsWith("error")) {
       const sec = await secretPlaces(env, "AUDIT_LOG_REPO");
@@ -888,6 +937,7 @@ async function handleAdminLocked(request, env, path, deps) {
     return j({ ok: failed.length === 0, value: c.value, variables: results, ...(dropped.length ? { secret: dropped } : {}),
       note: "the runner reads these when it starts: press Hand over now (Status) to use the new repository at once",
       ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
+    } finally { if(lease)await command({op:'unlock',lease}); }
   }
 
   if (path === "/admin/api/connection" && request.method === "POST") {
@@ -1437,6 +1487,7 @@ ${showInbox?inboxPanel:''}
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
 <p id="lchecks"></p><p>Other tools: <input id="lextra" class="s28" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
 <h2>&#x1F5C2;&#xFE0F; Repos</h2><p class="muted">The repositories the server writes on its own (repo variables). Pick one in the box (your repositories are listed) and press <b>Save</b>; it must exist and be writable with the main token. A runner reads these when it starts: after a save press <b>Hand over now</b> (Status) to use it at once. Switching the audit log keeps the old one readable for the Usage page.</p>
+<div id="rpstorage"></div>
 <table><thead><tr><th>what</th><th>variable</th><th>now</th><th>new value</th><th></th></tr></thead><tbody id="rprows"></tbody></table><datalist id="rpchoices"></datalist><p id="rpmsg"></p>
 <h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
 <table><thead><tr><th>variable</th><th>value</th><th>default</th><th>allowed</th><th>meaning</th></tr></thead><tbody id="rsrows"></tbody></table>
@@ -1610,6 +1661,19 @@ lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><in
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad();evLoad()}}
 let rsLoaded=false;
 async function rpLoad(keep){const {s,d}=await api("/admin/api/repos");if(s!==200)return;
+$("rpstorage").replaceChildren(...(d.storage||[]).map(x=>{
+const p=document.createElement("p"),b=document.createElement("button");
+p.textContent=x.role+": "+(x.current||"not set")+" · "+(x.size===null?"size unavailable":x.size+" MB")+" · "+x.level+" · Previous: "+(x.old.join(", ")||"none")+" · Last rollover: "+(x.last||"none")+" ";
+b.type="button";b.dataset.rotate=x.role;b.textContent="Rotate now";b.disabled=!x.ready;
+b.addEventListener("click",async()=>{
+if(!confirm("Rotate "+x.current+" now? All roles sharing it will move to a private successor and the runner will hand over."))return;
+b.disabled=true;
+const r=await api("/admin/api/repos",{action:"rotate",role:x.role,repo:x.current,confirm:"rotate"});
+$("rpmsg").textContent=r.s===200?"Rotation completed. Runner handover requested.":r.d.error||"Rotation not confirmed. Refresh first.";
+await rpLoad(true);
+});
+p.append(b);return p;
+}));
 $("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
 $("rprows").innerHTML=d.settings.map((x)=>{const now=x.value||(x.name==="AUDIT_LOG_REPO"&&d.audit_in_use?d.audit_in_use+" (from the secret)":"");
 const sec=x.name==="AUDIT_LOG_REPO"&&d.audit_secret.length?'<br><label class="muted"><input type="checkbox" data-rpsec> also delete the AUDIT_LOG_REPO secret ('+esc(d.audit_secret.join(", "))+') - it wins over the variable</label>':"";
