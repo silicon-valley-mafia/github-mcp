@@ -129,3 +129,23 @@ public `/health` page does not show that name.
 3. Give `MCP_GH_PAT` only the repositories and permissions the clients need; set `ALLOWED_OWNERS`.
 4. Leave `RUN_COMMAND_HTTP` off unless every key holder may run programs on that machine.
 5. Watch `server_info` -> `http`: counts of refused keys / origins / oversize calls since start.
+
+## PC mode (preview, off by default)
+
+Use a separate test Worker. Only the exact Worker setting `PC_PROVIDER=on` selects PC-only routing for the deployment. Leave it unset for normal Actions hosting. There is no automatic cloud fallback. In PC mode the Worker authenticates the MCP client, answers `initialize` locally and sends permitted `tools/list` and `tools/call` requests only to the assigned PC. The preview does not support Actions wake, administrative wake or handover, out-of-band files, tasks, hosted tool discovery wrappers or `full_app`. Do not reuse local session handles across providers. Keep permission profiles enabled and use a dedicated client connection for each PC.
+
+Provision `PC_CONNECTIONS` as a Worker secret containing a JSON object keyed by the connector's `MCP_PC_CONNECTION_ID`. Each value contains `principal` (the existing 16-character lowercase hexadecimal Worker connection ID) and `sha256` (64 lowercase hexadecimal characters, the SHA-256 of the dedicated connector token, UTF-8 without a newline). IDs and token hashes must be unique. Never store the raw token in the Worker. Use a random 32–512 printable ASCII character token without spaces, not a GitHub credential. Use `MCP_PC_TRANSPORT=auto` (default), `ws` or `http`. Auto selects WebSocket when the connector runtime provides it, otherwise HTTPS polling. WebSocket uses one outbound `wss:` connection: `GET /pc/connect` with `Upgrade: websocket`, `Authorization: Bearer <token>` and `X-PC-Connection-ID` matching the registered connection. Never send a token in the URL or subprotocol. An invalid mapping cannot select Actions. See [PC protocol v1](PC-PROTOCOL.md).
+
+On WebSocket, register within 10 seconds before any other frame. Calls are pushed, not polled. The connector sends `{"t":"ping"}` every 30 seconds; the runtime answers `{"t":"pong"}` without waking the object. A liveness alarm checks every 60 seconds while connected. After 90 seconds without a pong the next check expires the socket (4503); reconnect at the next generation. A superseded owner closes with 4409, malformed frames with 4400 and clean unregister with 1000. Send `draining:true` before unregistering. HTTP `POST /pc/connect` remains supported: heartbeats every 15 seconds maintain a 60-second lease and each poll waits up to 20 seconds. Up to 16 calls can be outstanding, with 8 MiB per envelope and 16 MiB total waiting payload. `PC_CALL_TIMEOUT_S` defaults to 60 seconds (5–300). No offline queue or automatic replay. Retired boots are fenced for 30 days. [Troubleshooting](TROUBLESHOOTING.md#pc-provider-preview) explains caller errors.
+
+The `PC_HUB` binding uses a new SQLite Durable Object class (`PcHub`, migration `v6`). No provider requests or heartbeat writes occur by default. Budget shared Free capacity before enabling:
+
+| One continuously connected PC | HTTP long polling | Hibernatable WebSocket |
+|---|---|---|
+| Idle traffic per day | 4,320 polls + 5,760 heartbeats | 2,880 auto-pongs + 1,440 liveness checks |
+| Keepalive application writes per day | 5,760 heartbeat renewals | 0; separately, 1,440 alarm reschedules count as row writes |
+| Duration against 13,000 GB-s/day | 86,400 s × 0.128 GB = 11,059.2 GB-s | 0 GB-s while hibernating. At an illustrative 100 ms of active time per alarm: 1,440 × 0.1 s × 0.128 GB = 18.432 GB-s/day. |
+
+The WebSocket example is not a measured bill. Add registration, reconnects, active calls, deadlines and any other non-hibernating time. No periodic alarm runs without a socket or outstanding work. See [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+
+ To roll back, stop the connector and remove the opt-in; preserve the binding, class export and migration history. Removing the opt-in restores Actions routing for new requests.
