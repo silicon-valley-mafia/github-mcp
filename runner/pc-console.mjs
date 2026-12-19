@@ -16,6 +16,9 @@ export function requireTailEngine() {
 // This synchronous boundary also works for signal, ready and EOF handlers.
 export function consoleWriter({append,env={},secrets,now=Date.now,emit=s=>process.stderr.write(s),limit=1024}) {
   const sanitize=makeTailSanitizer({env,secrets});
+  // ownSecrets intentionally skips short values. Include the runner's explicit
+  // short literals too, even after rotation (e.g. a numeric diagnostic value).
+  const short=new Set();
   let accepted=0,rejected=0,oversize=0,stderr_errors=0;
   function diag(event,fields,level) {
     let line,seq;
@@ -23,6 +26,8 @@ export function consoleWriter({append,env={},secrets,now=Date.now,emit=s=>proces
       const raw=diagLine(event,fields,level,new Date(now()));
       if(!raw) { rejected++; return false; }
       line=sanitize(raw);
+      for(const v of secrets?.()??[])if(typeof v==='string' && v.length>=4 && v.length<12)short.add(v);
+      for(const v of [...short].sort((a,b)=>b.length-a.length))line=line.split(v).join('[redacted]');
       if(Buffer.byteLength(JSON.stringify(line))+1>limit) { oversize++; rejected++; return false; }
       seq=append(line);
       if(!Number.isSafeInteger(seq)||seq<1)throw Error('no commit');
@@ -128,7 +133,7 @@ export async function tailHttp({front,req,res,diag,t0}) {
   catch { headers=[500]; body=undefined; }
   const ok=diag('http_request',{status:headers?.[0]??499,ms:Date.now()-t0});
   if(!headers)return; // disconnected while sending the request
-  if(!ok && headers[0]===200) {
+  if(!ok && headers[0]>=200 && headers[0]<300) {
     res.writeHead(500,{'cache-control':'no-store','content-type':'application/json'});
     res.end(JSON.stringify({jsonrpc:'2.0',id:null,error:{code:-32603,message:'OUTCOME_UNKNOWN'}}));
   } else { res.writeHead(...headers); res.end(body); }

@@ -15,7 +15,7 @@ import {openFakeGithub,toFake} from './fake-github.mjs';
 const stamp=Date.parse('2026-12-18T12:00:00Z'),token='fixture-only-token-7731',secret='9876543210';
 const env=root=>({MCP_JOURNAL_DIR:path.join(root,'db'),MCP_UPLOAD_BATCH_MIN_AGE_S:'0',MCP_UPLOAD_BATCH_EVENTS:'2',
   MCP_JOURNAL_GROUP_MS:'0',MCP_TAIL_UPLOAD_AUTH:'token',LOG_KEEP_TOKEN:token});
-const tailCfg={enabled:true,max_bytes:120,dest:{owner:'owner',repo:'private'}};
+const tailCfg={enabled:true,max_bytes:205,dest:{owner:'owner',repo:'private'}};
 const tailClient={runUpload:f=>f(),gh:async()=>({data:{id:42,private:true,default_branch:'ops/logs'}})};
 const audit=root=>startLocalAudit({env:env(root),sink:{mode:'file',dir:path.join(root,'logs')}});
 const msg={method:'tools/call',params:{name:'commit_files',arguments:{}}};
@@ -67,7 +67,7 @@ if(process.argv[2]==='cut') {
             if(!restart){
               assert.equal(fake.commits(),n,JSON.stringify(tail.stats()));
               assert.equal(fake.read(folder+'tail.txt'),emitted.slice(0,n*2).reduce((a,s)=>{
-                a.push(s);while(Buffer.byteLength(a.join(''))>120)a.shift();return a;
+                a.push(s);while(Buffer.byteLength(a.join(''))>tailCfg.max_bytes)a.shift();return a;
               },[]).join(''));
               if(n===1)first=fake.read(folder+'1-2.jsonl');
             }
