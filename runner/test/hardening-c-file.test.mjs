@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
+import {makeAuditLog} from '../audit.mjs';
 import {makeFileAppend} from '../audit-sink.mjs';
 import {migrateFileRoot,publishBatch,bindFileRoot} from '../journal-file.mjs';
 import {projectBytes,receiptPath} from '../journal-receipt.mjs';
@@ -40,12 +41,62 @@ function flat(dir){
 }
 const snapshot=dir=>fs.readdirSync(dir,{recursive:true}).sort().map(p=>[p,fs.statSync(path.join(dir,p)).isFile()?fs.readFileSync(path.join(dir,p)):null]);
 
+for (const [caller,flag] of [['local',undefined],['server','0']]) {
+  test(`M1 ${caller} switch off: exact legacy filesystem calls and bytes, no guard`,async t=>{
+    const dir=temp(t), file=path.join(dir,day);
+    // Pin each entry point to the factory signature exercised below, without
+    // starting the hosted server or connecting to a live runner.
+    const source=fs.readFileSync(new URL(`../${caller}.mjs`,import.meta.url),'utf8');
+    assert.ok(source.includes('makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) })'));
+    const old=process.env.MCP_JOURNAL_DRAIN_TEST;
+    if(flag===undefined) delete process.env.MCP_JOURNAL_DRAIN_TEST;
+    else process.env.MCP_JOURNAL_DRAIN_TEST=flag;
+    const calls=[];
+    try {
+      for(const op of ['mkdir','appendFile','writeFile','lstat','readdir','unlink','open','rename']) {
+        const original=fs.promises[op];
+        t.mock.method(fs.promises,op,(...args)=>{calls.push([op,...args]);return original(...args);});
+      }
+      const sink={dir};
+      const audit=makeAuditLog({local:true,appendText:makeFileAppend(sink.dir),usage:null,dir:'github-mcp-audit',flushAt:0});
+      const event={at:'2026-12-19T00:00:00.000Z',tool:'list',decision:'allow'};
+      const text=JSON.stringify(event)+'\n';
+      audit.add([event]);
+      assert.equal((await audit.flush()).written,1);
+      assert.deepEqual(calls,[['mkdir',path.dirname(file),{recursive:true}],['appendFile',file,text,'utf8']]);
+      assert.equal(fs.readFileSync(file,'utf8'),text);
+    } finally {
+      t.mock.restoreAll();
+      if(old===undefined) delete process.env.MCP_JOURNAL_DRAIN_TEST;
+      else process.env.MCP_JOURNAL_DRAIN_TEST=old;
+    }
+  });
+}
+for(const fails of [false,true]) test(`M1 guard unlink throws: preserve ${fails?'original append error':'successful result and exactly one line'}`,async t=>{
+  const dir=temp(t), file=path.join(dir,day), fsp=Object.create(fs.promises);
+  const original=Object.assign(Error('append failed'),{code:'ENOSPC'});
+  const guards=[];
+  fsp.unlink=p=>{guards.push(p);throw Object.assign(Error('busy'),{code:'EBUSY'});};
+  if(fails) fsp.appendFile=async()=>{throw original;};
+  const write=makeFileAppend(dir,fsp,env);
+  const result=write({path:day,text:'{}\n'});
+  if(fails) {
+    await assert.rejects(result,e=>e===original);
+    assert.equal(fs.existsSync(file),false);
+  } else {
+    assert.deepEqual(await result,{file});
+    assert.equal(fs.readFileSync(file,'utf8'),'{}\n');
+  }
+  assert.equal(guards.length,1);
+  assert.match(path.basename(guards[0]),/^\.mcp-legacy-/);
+});
+
 test('A-W1 unmarked legacy output stays byte identical; marked root refuses twice with one diagnostic',async t=>{
   const plain=temp(t),dir=temp(t),data={path:day,text:'{}\n'};
   await makeFileAppend(plain)(data);
   assert.equal(fs.readFileSync(path.join(plain,day),'utf8'),data.text);
   assert.deepEqual(fs.readdirSync(plain),['github-mcp-audit']);
-  const legacy=makeFileAppend(dir);
+  const legacy=makeFileAppend(dir,fs.promises,env);
   assert.equal((await publishBatch(batch(dir,1),{env})).state,'published');
   const before=snapshot(dir), messages=[];
   const write=process.stderr.write;
@@ -61,7 +112,7 @@ test('A-W1 active legacy append prevents drain enrollment',async t=>{
   let result;
   const fsp=Object.create(fs.promises);
   fsp.appendFile=async (...args)=>{result=await publishBatch(b,{env});return fs.promises.appendFile(...args);};
-  await makeFileAppend(dir,fsp)({path:day,text:'{}\n'});
+  await makeFileAppend(dir,fsp,env)({path:day,text:'{}\n'});
   assert.deepEqual(result,{state:'retry',code:'root_locked'});
   assert.deepEqual(await publishBatch(b,{env}),refused);
   assert.equal(fs.existsSync(path.join(dir,owner)),false);

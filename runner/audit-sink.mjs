@@ -32,7 +32,7 @@ export function auditSink(env = process.env, opts = {}) {
 
 // appendText for the file sink: same call shape as the repo append ({ path, text, ... }); owner / repo / branch are
 // ignored. The relative path may never leave the folder.
-export function makeFileAppend(rootDir, fsp = fs.promises) {
+export function makeFileAppend(rootDir, fsp = fs.promises, env = process.env) {
   let warned = false;
   async function checkOwner() {
     try { await fsp.lstat(path.join(rootDir, '.mcp-drain-owner')); }
@@ -63,6 +63,8 @@ export function makeFileAppend(rootDir, fsp = fs.promises) {
     }
     return { file };
   };
+  // Both production callers get the original writer, without even a marker probe.
+  if (env.MCP_JOURNAL_DRAIN_TEST !== '1') return append;
   return async input => {
     fileOf(input.path);
     await checkOwner();
@@ -76,6 +78,9 @@ export function makeFileAppend(rootDir, fsp = fs.promises) {
         throw Object.assign(Error('audit file: root enrollment in progress'),{code:'ROOT_BUSY'});
       await checkOwner(); // a drain may have finished between the first check and the listing
       return await append(input);
-    } finally { await fsp.unlink(guard); }
+    } finally {
+      // A reported failure requeues the batch. Cleanup must not change its outcome.
+      try { await fsp.unlink(guard); } catch { /* best effort */ }
+    }
   };
 }
