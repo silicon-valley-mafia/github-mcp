@@ -89,7 +89,7 @@ function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=global
   function end(code,reason,remote=false) {
     if(phase==='closed')return;
     phase='closed';timers.clearTimeout(timeout);timers.clearInterval(pulse);
-    if(!remote)try {socket.close(code);} catch { /* already disconnected */ }
+    if(!remote)try {socket.close(code===1011?undefined:code);} catch { /* already disconnected */ }
     if(code===4400)resolve(refusal(reason==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL'));
     else if(code===4409)resolve(refusal('PC_STALE'));
     else resolve(Object.assign(refusal('PC_OFFLINE'),{reregister:code===4503}));
@@ -117,7 +117,7 @@ function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=global
     phase='registering';send('register');
   };
   socket.onclose=e=>end(e.code,e.reason,true);
-  socket.onerror=()=>end(4503);
+  socket.onerror=()=>end(1011);
   socket.onmessage=({data})=>{
     if(phase==='closed')return;
     if(typeof data!=='string'||Buffer.byteLength(data)>PC.maxBytes)return end(4400);
