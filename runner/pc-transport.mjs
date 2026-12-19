@@ -80,3 +80,69 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
   }
   return {connection_id,mode:'http',send};
 }
+
+export const WS=Object.freeze({ping:'{"t":"ping"}',pong:'{"t":"pong"}',pingMs:30000,expiryMs:90000});
+function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=globalThis}) {
+  let phase='opening',lastPong,pulse,resolve;
+  const done=new Promise(r=>resolve=r);
+  const timeout=timers.setTimeout(()=>end(4503),10000);
+  function end(code,reason,remote=false) {
+    if(phase==='closed')return;
+    phase='closed';timers.clearTimeout(timeout);timers.clearInterval(pulse);
+    if(!remote)try {socket.close(code);} catch { /* already disconnected */ }
+    if(code===4400)resolve(refusal(reason==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL'));
+    else if(code===4409)resolve(refusal('PC_STALE'));
+    else resolve(Object.assign(refusal('PC_OFFLINE'),{reregister:code===4503}));
+  }
+  function write(text) {
+    if(phase==='closed'||socket.readyState!==1||socket.bufferedAmount+Buffer.byteLength(text)>2*PC.maxBytes) {
+      end(1011);return false;
+    }
+    try {socket.send(text);return true;} catch {end(4503);return false;}
+  }
+  function send(type,data={}) {
+    let text=JSON.stringify({...data,...identity,type});
+    if(Buffer.byteLength(text)>PC.maxBytes) {
+      if(type!=='reply')return false;
+      text=JSON.stringify({...identity,type,call_id:data.call_id,code:'OUTCOME_UNKNOWN'});
+    }
+    return write(text);
+  }
+  function expired() {
+    if(now()-lastPong<WS.expiryMs)return false;
+    end(4503);return true;
+  }
+  socket.onopen=()=>{
+    if(phase!=='opening')return;
+    phase='registering';send('register');
+  };
+  socket.onclose=e=>end(e.code,e.reason,true);
+  socket.onerror=()=>end(4503);
+  socket.onmessage=({data})=>{
+    if(phase==='closed')return;
+    if(typeof data!=='string'||Buffer.byteLength(data)>PC.maxBytes)return end(4400);
+    if(phase==='live') {
+      if(expired())return;
+      if(data===WS.pong){lastPong=now();onPong();return;}
+    }
+    let m;
+    try {m=JSON.parse(data);} catch {return end(4400);}
+    if(phase==='live' && m?.ack===true && m.discarded===true && Object.keys(m).length===2)return;
+    if(!m || typeof m!=='object' || !Object.hasOwn(m,'v'))return end(4400);
+    if(m.v!==PC.version)return end(4400,'PC_BAD_VERSION');
+    if(!sameOwner(identity,m))return end(4409);
+    if(phase==='registering' && m.type==='registered') {
+      phase='live';timers.clearTimeout(timeout);lastPong=now();
+      pulse=timers.setInterval(()=>{if(!expired())write(WS.ping);},WS.pingMs);
+      return;
+    }
+    if(phase!=='live')return end(4400);
+    if(m.type==='ack')return;
+    if(m.type!=='call'||typeof m.call_id!=='string'||!PC.call.test(m.call_id))return end(4400);
+    try {onCall(m);} catch {end(4400);}
+  };
+  return {done,reply:data=>phase==='live' && !expired() && send('reply',data),
+    drain(){if(phase==='live')send('heartbeat',{draining:true});else end(1000);},
+    finish(){if(phase==='live')send('unregister');end(1000);},
+    fail(){end(4400);}};
+}
