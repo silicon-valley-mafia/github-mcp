@@ -70,7 +70,8 @@ export async function readForWrite(env,classic,stop=false) {
     return data;
   } catch (error) {
     if (!stop) throw error instanceof PolicyError ? error : new PolicyError();
-    const data=await classic(env);
+    // A cached pre-flip AuthGuard row can be older than a Book publication.
+    const data=await classic(env.__rawState ? Object.assign(Object.create(env),{STATE:env.__rawState}) : env);
     bases.set(data,{emergency:true});
     return data;
   }

@@ -111,7 +111,7 @@ export class PolicyPublisher {
     return this.#run(async()=>{
       const state = this.#state();
       if (from!==undefined && from!==state.mode) return {ok:false,code:'mode_changed'};
-      if (state.active || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
+      if (state.active?.length || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};
       const head = await this.#core.read();
@@ -194,15 +194,18 @@ export class PolicyPublisher {
   beginClassic(epoch) {
     return this.#run(()=>{
       const state=this.#state();
-      if (state.mode==='book' || (state.epoch||0)!==epoch || state.active) return null;
-      state.active=crypto.randomUUID();this.#save(state);return state.active;
+      if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
+      const token=crypto.randomUUID();
+      state.active ??= [];
+      if (state.active.length>=32) return null;
+      state.active.push(token);this.#save(state);return token;
     });
   }
   endClassic(token,digest) {
     return this.#run(()=>{
       const state=this.#state();
-      if (!token || state.active!==token) return false;
-      delete state.active;
+      if (!token || !state.active?.includes(token)) return false;
+      state.active=state.active.filter(t=>t!==token);
       if (digest) state.lastClassic=digest;
       this.#save(state);return true;
     });

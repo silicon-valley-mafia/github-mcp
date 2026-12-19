@@ -406,6 +406,13 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
 import { modes, arrange, bookOptions } from './book-fixture.mjs';
 import { writerScope, pendingPrefix } from '../src/policy-writer.js';
 import { registerDeferred } from '../src/oauth.js';
+test('B4 sign-in commit refusal queues registration without publishing a profile',async()=>{
+  const {env,ctx}=setup();const original=JSON.stringify(proofDocument());env.STATE.m.set('profiles',original);
+  let attempts=0;const scoped=writerScope(env,()=>({writerRead:async()=>({mode:'book',digest:'a'.repeat(64),text:original}),
+    commit:async()=>{attempts++;return {committed:false,code:'fenced'};}}));
+  const {tok,status}=await signIn(scoped,ctx);assert.equal(status,200);assert.equal(attempts,1);
+  assert.ok(env.STATE.m.has(pendingPrefix+(await connOf(env,tok)).conn));assert.equal(env.STATE.m.get('profiles'),original);
+});
 test('B5 deferred sign-in joins Resume once while stopped',bookOptions,async t=>{
   const {env,ctx}=setup();const doc=proofDocument();doc.paused={at:new Date().toISOString(),ids:[]};
   const recovered=await arrange(t,'book',env,doc);

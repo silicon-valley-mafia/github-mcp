@@ -488,6 +488,43 @@ test('pin: digest uses original UTF-8 spans including order, escapes, nested del
   await assert.rejects(policyDigests('{"connections":[]}'));
 });
 
+import { publisher as createPublisher, bookOptions as requiresSql } from './book-fixture.mjs';
+import { forgetSignIn, oauthSweep as sweepRefused } from '../src/oauth.js';
+for(const kind of ['seed','revoke','sweep'])test(`B4 refused ${kind}: no partial policy or sweep stamp`,async()=>{
+  const doc=proofDocument();delete doc.seeded;
+  doc.connections[T]={label:'OAuth: fixture'};doc.oauth={[T]:{at:'2020-01-01T00:00:00Z',g:'expired'}};
+  const state=kv();state.m.set('profiles',JSON.stringify(doc));const before=[...state.m];let tries=0;
+  const env=writerScope({STATE:state,OAUTH:'on'},()=>({writerRead:async()=>({mode:'book',text:JSON.stringify(doc),digest:'a'.repeat(64)}),
+    commit:async()=>{tries++;return {committed:false,code:'fenced'};}}));
+  const run=kind==='seed'?()=>seedExistingKeys(env,[KEY]):kind==='revoke'?()=>forgetSignIn(env,T):()=>sweepRefused(env);
+  await assert.rejects(run,/live copy differs/);assert.equal(tries,1);assert.deepEqual([...state.m],before);
+});
+test('B2 authenticated flip, pending Save response and panel, retry and guarded rollback',requiresSql,async t=>{
+  const {env,cookie}=await setup({MCP_KEY:KEY});const id=await keyId(KEY);
+  const original=JSON.stringify(proofDocument());env.STATE.m.set('profiles',original);
+  const {book}=createPublisher(t,env.STATE);await book.seed(original);
+  env.POLICY_BOOK={idFromName:v=>v,get:()=>book};env.POLICY_COPY='on';
+  const post=(path,body)=>raw(env,'/admin/api/policy/'+path,{body,cookie});
+  const read=async(path='digests')=>(await raw(env,'/admin/api/policy/'+path,{method:'GET',cookie})).d;
+  assert.equal((await post('mode',{})).s,404);env.POLICY_FOLLOW='on';
+  const command=(d,mode)=>({confirm:'mode',mode,from:d.mode,prior:d.digest,digest:d.kv_digest});
+  const first=await read();assert.equal(first.mode,'kv');assert.ok(first.identical);
+  assert.equal((await post('mode',{...command(first,'book'),digest:'0'.repeat(64)})).s,409);
+  assert.equal((await post('mode',command(first,'book'))).s,200);
+  const put=env.STATE.put;
+  env.STATE.put=async(k,v)=>{if(k==='profiles')throw Error('offline');return put(k,v);};
+  const save=await raw(env,'/admin/api/connection',{cookie,body:{id,profile:{tier:'read-only',enabled:false}}});
+  assert.equal(save.s,200);assert.equal(save.d.publish_pending,true);assert.equal(save.d.warning,'saved, not yet in force (publishing)');
+  assert.equal(env.STATE.m.get('profiles'),original);
+  const pending=await read('status');assert.equal(pending.warning,save.d.warning);
+  assert.equal((await post('mode',command(pending,'kv'))).s,409);
+  env.STATE.put=put;assert.equal((await post('retry',{confirm:'retry'})).s,200);
+  const current=await read();assert.equal(current.identical,true);assert.equal(current.mode,'book');
+  assert.equal(stored(env).connections[id].enabled,false);
+  env.STATE.m.set('profiles',original);assert.equal((await read('status')).warning,'live copy behind the store');
+  await book.seed(original,true);assert.equal((await post('mode',command(current,'kv'))).s,200);
+  assert.equal(await book.mode(),'kv');
+});
 test('4.5a unavailable writer refuses Save, permits marked Stop and refuses Resume',async()=>{
   const {env:rawEnv,cookie}=await setup({MCP_KEY:KEY});
   const env=writerScope(rawEnv,()=>{throw Error('offline');});
@@ -530,8 +567,8 @@ for (const mode of modes) test(`pin [${mode}]: seed adds only missing keys; repe
   assert.equal(env.STATE.m.get('profiles'),original);
 });
 
-for (const mode of modes) for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
-  test(`pin [${mode}]: ${kind} exact profiles write and unchanged bystander digests`, async t => {
+for (const mode of [...modes,'refused']) for (const kind of ['import','backup','restore','dismiss','save','reset','history','app','preset-save','preset-delete','lock','unlock','set','stop','resume']) {
+  test(mode==='refused'?`B4 refused ${kind}: no partial effects`:`pin [${mode}]: ${kind} exact profiles write and unchanged bystander digests`, async t => {
     const { env:original,cookie } = await setup({MCP_KEY:KEY});
     const doc = proofDocument(), id = await keyId(KEY);
     const profile = {tier:'read-write',repos:['o/new']};
@@ -594,6 +631,23 @@ for (const mode of modes) for (const kind of ['import','backup','restore','dismi
           }
         };
         break;
+    }
+    if (mode==='refused') {
+      let attempts=0;
+      original.STATE.m.set('profiles',JSON.stringify(doc));
+      const before=[...original.STATE.m];
+      const env=writerScope(original,()=>({writerRead:async()=>({mode:'book',digest:'a'.repeat(64),text:JSON.stringify(doc)}),
+        commit:async()=>{attempts++;return {committed:false,code:'base_changed'};}}));
+      if (kind==='backup' || kind==='import') {
+        const config={connections:{[id]:profile}};
+        const payload=kind==='import'?{action:'import_profiles',config}:{action:'restore_state',from:'latest',parts:'profiles',profiles:config};
+        const r=await worker.fetch(new Request('https://x.workers.dev/admin/control',{method:'POST',headers:{'content-type':'application/json','x-runner-key':RUNNER_KEY},body:JSON.stringify(payload)}),env,ctx);
+        assert.equal(r.status,409,await r.text());
+      } else {
+        const r=await raw(env,'/admin/api/'+path,{body,cookie});
+        assert.equal(r.s,409,JSON.stringify(r.d));assert.equal(r.d.error,'changed meanwhile, nothing saved');
+      }
+      assert.equal(attempts,4);assert.deepEqual([...original.STATE.m],before);return;
     }
     const env = await arrange(t,mode,original,doc);
     const verify = tracePolicy(env,doc);
