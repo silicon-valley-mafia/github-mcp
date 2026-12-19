@@ -72,6 +72,21 @@ test('pc-offline absent opt-in: initialize still dispatches exactly one Actions 
   assert.equal(f.calls.filter(([u])=>u.endsWith('/runner.yml/dispatches')).length,1);
   assert.equal(f.objects.length,0);
   assert.equal((await f.connect('register')).status,404);
+  const upgrade=new Request('https://worker.test/pc/connect',{headers:{Upgrade:'websocket',
+    Authorization:'Bearer '+token,'X-PC-Connection-ID':who.connection_id}});
+  assert.equal((await worker.fetch(upgrade,f.env,{waitUntil(){}})).status,404);
+  assert.equal(f.objects.length,0);
+});
+test('pc-ws opted-in GET routes through the Worker without forwarding the bearer',async t=>{
+  const f=await fixture(t);
+  let received;
+  f.env.PC_HUB.get=id=>({fetch(url,init){received={id,url,init};return new Response('upgrade fixture');}});
+  const req=new Request('https://worker.test/pc/connect',{headers:{Upgrade:'websocket',
+    Authorization:'Bearer '+token,'X-PC-Connection-ID':who.connection_id}});
+  const response=await worker.fetch(req,f.env,{waitUntil(){}});
+  assert.equal(await response.text(),'upgrade fixture');
+  assert.deepEqual(received,{id:'home',url:'https://pc.internal/socket',init:{method:'GET',headers:{Upgrade:'websocket','X-PC-Connection-ID':'home'}}});
+  await f.isolated();
 });
 test('pc-offline absent vs off: same route bytes, status and Actions calls; no PC traffic',async t=>{
   const f=await fixture(t,false);
