@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {journalAvailable} from '../journal-store.mjs';
 import {openJournalWriter} from '../journal-writer.mjs';
 import {openJournalBatch} from '../journal-batch.mjs';
+import {claimScope,scopedClaimName} from '../journal-claim.mjs';
 import {openJournalDrain} from '../journal-drain.mjs';
 
 const supported=journalAvailable().ok;
@@ -478,20 +479,42 @@ check('D4 a second drainer on the same journal reports drain_locked, does nothin
   await b.stop();assert.deepEqual(claimFiles(f.dir),[]);
 });
 // Same stale rules as the file root claim (journal-claim.mjs): pid + OS start identity, else the heartbeat lease.
+check('B-W4 two drain handles serialize bind and append in SQLite while only one publishes',async t=>{
+  const f=fixture(t),r=remote(),j=f.open(),k=f.open();
+  const a=f.drain(j,r),b=f.drain(k,r);
+  try {
+    const [s,same]=await Promise.all([a.bind('audit',github),b.bind('audit',github)]);
+    assert.equal(s,same);
+    await a.tick();
+    assert.equal(await b.tick(),false);
+    assert.equal(b.status().code,'drain_locked');
+    assert.deepEqual((await Promise.all([a.append(s,'event','one'),b.append(s,'event','two')])).sort(),[1,2]);
+    const other=await b.bind('audit',{...github,branch:'ops/new'});
+    assert.notEqual(other,s);
+    await assert.rejects(a.append(s,'event','stale'),{code:'JOURNAL_STATE'});
+    assert.equal(await a.append(other,'event','three'),1);
+    await settle(a);
+    assert.deepEqual(r.bodies.sort(),['one','three','two']);
+    assert.equal(await b.tick(),false);
+    assert.equal(r.calls.length,2);
+  } finally { await a.stop(); await b.stop(); }
+});
 const wrongIdentity=process.platform==='win32'?'win1':process.platform==='linux'?'linux0':'ps'+'0'.repeat(64);
 const age=(file,ms)=>{const then=new Date(Date.now()-ms);fs.utimesSync(file,then,then);};
 check('D4 a claim of a dead process, or of a live pid with another OS start identity, is stale and removed',async t=>{
+  if (!await claimScope()) return t.skip('OS boot scope unavailable');
   const f=fixture(t),r=remote(),j=f.open(),s=j.bind('audit',github),id='11111111-2222-3333-4444-555555555555';
   let dead=4194000;for(;;dead--){try{process.kill(dead,0);}catch(e){if(e.code==='ESRCH')break;}}
   // (this very process under another start identity = a reused pid)
-  const stale=[`.drain-claim-${dead}-unknown-${id}`,`.drain-claim-${dead}-${wrongIdentity}-${id}`,`.drain-claim-${process.pid}-${wrongIdentity}-${id}`];
+  const stale=await Promise.all([[dead,null],[dead,wrongIdentity],[process.pid,wrongIdentity]]
+    .map(([pid,start])=>scopedClaimName('.drain-claim-',pid,start,id,{})));
   for(const n of stale)fs.writeFileSync(path.join(f.dir,n),'');
   j.append(s,'event',1);
   const d=f.drain(j,r);await settle(d);
   assert.deepEqual(r.bodies,[1]);assert.equal(d.status().code,null);
   for(const n of stale)assert.equal(fs.existsSync(path.join(f.dir,n)),false);
   const [own]=claimFiles(f.dir);assert.equal(claimFiles(f.dir).length,1);
-  assert.match(own,new RegExp(`^\\.drain-claim-${process.pid}-(linux\\d+|win\\d+|ps[a-f0-9]{64}|unknown)-[a-f0-9-]+$`));
+  assert.match(own,new RegExp(`^\\.drain-claim-${process.pid}-(linux\\d+|win\\d+|ps[a-f0-9]{64}|unknown)-[a-f0-9-]+\\.b[a-f0-9]{64}$`));
   await d.stop();assert.deepEqual(claimFiles(f.dir),[]);
 });
 for(const label of ['unknown identity','malformed name'])check(`D4 a claim with ${label} blocks while its heartbeat is fresh, then expires`,async t=>{

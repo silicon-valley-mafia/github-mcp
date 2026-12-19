@@ -605,6 +605,22 @@ scenario('R1 migration: flat (legacy) receipts are listed only while frontier.js
   const other=batch();other.bytes=Buffer.from(other.bytes.toString().replace('same','else'));digest(other);
   assert.deepEqual(await f.publish(other),halted);                                 // legacy range with another digest
 });
+for(const n of [5000,8192,8193])scenario(`B-W2 first publish with ${n} flat receipts and no frontier`,async f=>{
+  const files={[day]:line.repeat(n)};
+  for(let i=1;i<=n;i++)files[`${folder}${i}-${i}.json`]=JSON.stringify({...expected(batch()),first:i,last:i});
+  f.advance(files);
+  const b=later(n+1), result=await f.publish(b);
+  assert.equal(f.walk.filter(p=>p===folder).length,1);
+  if(n>8192){
+    assert.deepEqual(result,{state:'halted',code:'legacy_inventory_limit'});
+    assert.equal(f.writes.length,0);return;
+  }
+  assert.equal(result.state,'published');
+  assert.deepEqual(saved(f),{schema:1,through:n+2,receipts:n+1,sha256:b.sha256});
+  const before=f.writes.length;f.walk.length=0;
+  assert.equal((await f.publish(b)).state,'already_published');
+  assert.equal(f.writes.length,before);assert.ok(!listed(f).includes(folder));
+});
 for(const layout of ['sharded','legacy flat'])scenario(`R1 10,000 prior receipts (${layout}): publish and replay list O(1) directories, never the receipts`,async f=>{
   const prior=10000,files={[day]:line,[checkpoint]:JSON.stringify({schema:1,through:prior,sha256:'e'.repeat(64),receipts:prior})};
   for(let i=1;i<=prior;i++)files[layout==='sharded'?shardOf(i,i):`${folder}${i}-${i}.json`]='{}';
