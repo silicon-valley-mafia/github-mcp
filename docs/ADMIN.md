@@ -812,7 +812,7 @@ cookie. Every POST also needs the header `x-admin: 1` and `content-type: applica
 An agent normally does **not** use these endpoints, because it has no session. Agents change the same things through
 GitHub instead:
 - repo variables plus the workflow "ops: apply Worker settings";
-- the secret `PROFILES_CONFIG` plus a deploy;
+- the secret `PROFILES_CONFIG` plus a deploy (see the import note below);
 - for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`. The live slot is in
   `server_info` → `lifecycle.slot` (`default` or `h`); use the other one (`h`, or `""` for default). A runner the
   Worker wakes after a sleep always starts on the default slot, so do not assume the slot of the last hand-over.
