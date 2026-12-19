@@ -386,6 +386,23 @@ async function connOf(env, tok) {
 
 import { proofDocument, tracePolicy, stamp, ended } from './policy-proof.mjs';
 import { normalizeProfile as goldenProfile } from '../src/profiles.js';
+test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:10000},async()=>{
+  const calls=[],jobs=[];let release,start;
+  const pending=new Promise(r=>release=r),entered=new Promise(r=>start=r);
+  const {env}=setup({POLICY_COPY:'on',POLICY_FOLLOW:'on',POLICY_BOOK:{idFromName:v=>v,
+    get:()=>({observe(base,text,kind){calls.push(kind);start();return pending;}})}});
+  const ctx={waitUntil:p=>jobs.push(p)};
+  env.STATE.m.set('profiles',JSON.stringify(proofDocument()));
+  try {
+    const {client,tok,status}=await signIn(env,ctx);assert.equal(status,200);
+    await entered;assert.deepEqual(calls,['sign-in']);
+    assert.equal((await mcp(env,ctx,tok.access_token,'ping')).status,200);
+    const revoke=await call(env,ctx,'/oauth/revoke',form({token:tok.refresh_token,client_id:client.client_id}));
+    assert.equal(revoke.status,200);
+  } finally {release();await Promise.allSettled(jobs);}
+  assert.deepEqual(calls,['sign-in','revoke']);
+});
+
 test("sign-in indexes its connection; revoke removes the row at once, other rows untouched", async () => {
   const { env, ctx } = setup();
   const other = await keyId(MCP_KEY);

@@ -115,3 +115,42 @@ test('4.3 RPC failure never echoes error text or alters permissions',async t=>{
   for(const action of ['seed','status','digests'])await f.api(action,503);
   assert.equal(f.db.get('profiles'),text);
 });
+
+sqlTest('4.4 followed and gap repair persist; repeated base reports conflict without publishing',async t=>{
+  const {book,reopen}=sqliteBook(t), f=await fixture(t,book);
+  f.env.POLICY_FOLLOW='on';
+  await f.api('seed');
+  const next=text+' ', truth=text+'  ';
+  let repairs=0;
+  const readKV=async()=>{repairs++;return f.db.get('profiles');};
+  await book.observe(hash(text),next,'connection',readKV);
+  assert.equal((await reopen().read()).text,next);assert.equal(repairs,0);
+  f.db.set('profiles',truth);
+  await book.observe(hash(text),text,'app',readKV);
+  assert.equal(repairs,1);assert.equal((await reopen().read()).text,truth);
+  assert.deepEqual(reopen().status().counters,{followed:1,gap:1,would_conflict:1,seed_equal:null});
+  await book.observe(hash('unseen'),next,'guard',readKV);
+  const result=await f.api('digests');assert.equal(result.follow,true);assert.equal(result.identical,true);
+  assert.deepEqual(result.counters,{followed:1,gap:2,would_conflict:1,seed_equal:null});
+  assert.deepEqual((await f.api('status')).counters,result.counters);
+  assert.equal(f.db.get('profiles'),truth);
+});
+sqlTest('4.4 seed_equal is the pre-repair cron result; manual seed cannot clear a failed check',async t=>{
+  const {book,changes}=sqliteBook(t), f=await fixture(t,book);
+  f.env.POLICY_FOLLOW='on'; await f.cron();
+  assert.equal(book.status().counters.seed_equal,false);
+  await f.api('seed');assert.equal(book.status().counters.seed_equal,false);
+  await f.cron();assert.equal(book.status().counters.seed_equal,true);
+  const n=changes();await f.cron();assert.equal(changes(),n);
+  f.db.set('profiles',text+' ');await f.cron();
+  assert.equal(book.status().counters.seed_equal,false);assert.equal((await book.read()).text,text+' ');
+});
+sqlTest('4.4 delayed gap recovery cannot replace a newer observation',async t=>{
+  const {book}=sqliteBook(t);await book.seed(text);
+  const result=await book.observe(hash('missing'),text,'stop',async()=>{
+    await book.observe(hash(text),text+' ','resume',()=>assert.fail());return text;
+  });
+  assert.equal(result.reseeded,false);assert.equal((await book.read()).text,text+' ');
+  await assert.rejects(book.observe(hash('unknown'),text,'guard',async()=>null));
+  assert.equal(book.status().counters.gap,2);assert.equal((await book.read()).text,text+' ');
+});

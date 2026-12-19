@@ -284,6 +284,10 @@ See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
 
 ## Policy store comparison
 
+- **gap increased:** the observed base differed from the Book. Delivery may have been missed or reordered. The Book reads KV to refresh its private copy, rather than replaying a late payload. If recovery fails, the gap remains visible; compare again after the next 5-minute check. No permission is published back to KV.
+- **would_conflict increased:** two observations used the same recent base and the later one did not match the Book. Review overlapping saves and delivery order; this is diagnostic only, not a rejected save. The comparison retains 32 recent base digests internally.
+- **seed_equal: no** means the last completed follow cron check differed before repair. Manual re-seeding does not erase this result. **not checked** means no result yet. If KV changes during all 3 comparison attempts, the panel reports comparison unavailable rather than claiming equality. Retry when saves settle.
+
 - **All connections identical: no** means the Book is unseeded or the serialized documents differ. A recent save, KV propagation or scheduled copy delay can explain it. Even with no differing IDs, document metadata, history or formatting can differ. This is not proof of an access change. Wait for KV to settle, then use **Re-seed copy** and **Compare copies**. If the mismatch persists, investigate before any later change of writer. Do not edit permissions to force a match.
 - **Policy comparison unavailable. KV permissions are unchanged.** Check the admin login, binding, KV `profiles` document and Book availability. A missing or unreadable source is not an empty policy. Try again after the next 5-minute check. Comparison failures do not block ordinary saves, Stop or sign-in.
 - **Panel absent / 404:** check `POLICY_COPY=on` and `POLICY_BOOK`. The default is off. Retain the v7 binding and export when disabling the copy.

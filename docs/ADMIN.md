@@ -918,6 +918,10 @@ The authenticated import response reports the number listed (`imported`), the nu
 
 ## Policy store
 
+The deploy workflow passes through two optional repository variables. Both default to unset. `POLICY_COPY=on` enables comparison and scheduled copying. `POLICY_FOLLOW=on` additionally requires `POLICY_COPY=on` and the `POLICY_BOOK` binding. Leave follow unset until the shadow canary passes gate G-A (not before 2026-12-22). Unset follow and redeploy to stop observations without disabling comparisons. Neither variable changes the writer.
+
+**Compare copies** shows Follow on/off and read-only diagnostics. `followed` counts observations applied to a matching base. `gap` counts base mismatches. `would_conflict` counts gaps reusing a base from the previous 32 observations; it is an indicator, not proof of overlapping writers. `seed_equal` shows whether the latest completed follow cron comparison matched **before** repair (not checked until the first such comparison). Counters persist across restarts and are not cleared by manual re-seeding. Follow adds one background Book request per successful policy write, plus one KV read on a gap. No extra policy writes to KV.
+
 **Overview → Policy store** appears only with `POLICY_COPY=on`, KV and the `POLICY_BOOK` binding. The panel compares a private copy; it cannot edit permissions or switch writers. Unset the switch to hide it, disable its endpoints (404) and stop scheduled copying. This does not erase the copy.
 
 - **Compare copies** checks the full document and each stored connection. It shows whether all connections are identical, the count, differing IDs, mode `kv`, revision and last changed seed time. Before the first seed, the answer is no. Configured keys without a stored row inherit defaults.

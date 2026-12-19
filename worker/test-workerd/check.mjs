@@ -51,5 +51,8 @@ assert.equal(policy.proof.connections.bbbbbbbbbbbbbbbb.stored,false);
 assert.equal(policy.same,true);
 assert.equal(policy.stale.committed,false);
 assert.equal(policy.accepted.version,2);
+assert.equal(policy.observation.followed,true);
+assert.equal(policy.checked.changed,false);
+assert.deepEqual(policy.checked.counters,{followed:1,gap:0,would_conflict:0,seed_equal:true});
 assert.doesNotMatch(JSON.stringify(policy),/local-marker/);
 console.log('workerd PolicyBook seed/read/status/digests/commit: OK');

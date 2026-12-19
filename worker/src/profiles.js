@@ -880,7 +880,15 @@ export async function keyId(key) {
 }
 
 // ---------- store (KV key "profiles": { version, seeded, connections: { [id]: profile } }) ----------
+import { tracking, rememberBase, notePolicyPut } from './policy-follow.js';
 export async function loadProfiles(env) {
+  if (tracking(env)) {
+    const text = await env.STATE.get('profiles', 'text');
+    const parsed = text == null ? null : JSON.parse(text);
+    const data = parsed && parsed.connections ? parsed : { version: 1, connections: {} };
+    rememberBase(env, data, text);
+    return data;
+  }
   const raw = env.STATE ? await env.STATE.get("profiles", "json") : null;
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
@@ -910,7 +918,9 @@ export async function loadProfilesForCall(env) {
 // Writer kind is for inventory only, never persisted.
 export async function policyTxn(env, kind, data) {
   data.updated_at = new Date().toISOString();
-  await env.STATE.put("profiles", JSON.stringify(data));
+  const text = JSON.stringify(data);
+  await env.STATE.put("profiles", text);
+  notePolicyPut(env, data, text, kind);
 }
 
 // Compatibility for callers of the original two-argument helper.

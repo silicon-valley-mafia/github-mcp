@@ -839,6 +839,7 @@ try {
     await page.click('#policyCheck');
     step('Policy store: compare after seed',await until(async()=> (await result()).startsWith('All connections identical: yes')));
     step('Policy store: no KV row changes',typeof original === 'string' && admin.m.get('profiles') === original);
+    step('Policy store: read-only follow diagnostics', (await result()).includes('Follow: off. followed: 0, gap: 0, would_conflict: 0, seed_equal: not checked.'));
   }
 
   // ---- every admin page ----

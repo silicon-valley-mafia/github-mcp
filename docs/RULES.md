@@ -95,6 +95,10 @@ The Worker still reads and writes the same `profiles` KV document. One internal 
 
 `PolicyBook` is an optional **comparison copy**, never the writer. With `POLICY_COPY=on` and the `POLICY_BOOK` binding, the Worker copies the exact KV text every 5 minutes and on request. Only changed copies advance the seed revision and timestamp. Identical seeds write no rows. The internal CAS commit counter, unlike seed, advances on every accepted commit. KV remains authoritative for every read and save, including Emergency stop. No rule migration or switch of writer takes place.
 
+### Optional follow-along (off by default)
+
+With both `POLICY_COPY=on` and `POLICY_FOLLOW=on` and a Book binding, each successful classic KV write queues its original document digest, exact new text and writer kind for background observation. Hashing and delivery start after the response is prepared and locks are released. Missed observations can be repaired from KV. Follow never publishes to KV, grants permissions or delays a save waiting for a Book reply. The mode remains `kv`. The comparison brackets the Book request with two KV reads and retries up to 3 attempts if the text changes; this is a snapshot, not permission to flip.
+
 ### Decisions for a later change of writer
 
 - S4-1: Verify Stop and Resume with automated fixtures only, never a live trial.

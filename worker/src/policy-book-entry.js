@@ -9,7 +9,10 @@ export class PolicyBook extends DurableObject {
     this.#book = new PolicyBookCore(ctx);
   }
   read() { return this.#book.read(); }
-  seed(text) { return this.#book.seed(text); }
+  seed(text, cron = false) { return this.#book.seed(text, cron); }
+  observe(baseDigest, text, kind) {
+    return this.#book.observe(baseDigest, text, kind, () => this.env.STATE.get('profiles','text'));
+  }
   status() { return this.#book.status(); }
   digests(ids) { return this.#book.digests(ids); }
   commit(baseDigest, text) { return this.#book.commit(baseDigest, text); }
