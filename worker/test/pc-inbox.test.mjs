@@ -8,7 +8,7 @@ const { DatabaseSync } = await import('node:sqlite').catch(err => {
 const check = (name, fn) => test('pc-inbox: '+name,{skip:DatabaseSync ? false : 'requires node:sqlite'},fn);
 const at = '2026-12-19T23:59:00.000Z';
 function event(i, bytes) {
-  const body = {at,conn:'a'.repeat(16),tool:'get_commit',decision:'deny',code:'denied',path:'é'};
+  const body = {at,conn:'a'.repeat(16),tool:'get_commit'+i,decision:'deny',code:'denied',path:'é'};
   if (bytes) body.path += 'x'.repeat(bytes-Buffer.byteLength(JSON.stringify(body)));
   return {id:i.toString(16).padStart(32,'0'),at,body};
 }
@@ -57,7 +57,7 @@ check('commit precedes answer; restart retry and reads cost zero writes', t=>{
   assert.equal(state.writes,3);
   const next = open();
   assert.deepEqual(next.submit(event(1)),{...r,duplicate:true});
-  assert.deepEqual(next.peek().records,[{seq:1,...event(1)}]);
+  assert.deepEqual(next.peek().records,[{seq:1,...event(1),body:{...event(1).body,n:1,last_at:at,level:1,at_least:false}}]);
   assert.equal(next.status().day_admitted,1);
   assert.equal(state.writes,3);
 });
@@ -94,18 +94,21 @@ check('peek limits count and encoded array bytes with continuous paging', t=>{
     assert.equal(state.writes,450);
   }
 });
-check('settings reject invalid bounds; 1000 records survive day rollover and overflow', t=>{
+check('settings reject invalid bounds; 4000 records survive day rollover and overflow', t=>{
   const defaults = inboxLimits();
-  assert.deepEqual(defaults,{records:1000,bytes:2097152,daily:1000});
+  assert.deepEqual(defaults,{records:4000,bytes:8388608,softRecords:750,softBytes:6291456});
   for (const [k,v] of Object.entries(defaults))
     for (const bad of [0,1.5,'1',v+1]) assert.throws(()=>inboxLimits({[k]:bad}));
   assert.throws(()=>inboxLimits({bytes:4095}));
   const {box,state} = fixture(t);
-  for(let i=1;i<=1000;i++) assert.equal(box.submit(event(i)).seq,i);
-  assert.equal(box.submit(event(1001)).code,'day_limit');
+  for(let i=1;i<=4000;i++) {
+    assert.equal(box.submit(event(i)).seq,i);
+    if (i===749 || i===750) assert.equal(box.status().archive_due,i===750);
+  }
+  assert.equal(box.submit(event(4001)).code,'inbox_full');
   state.now+=60000;
-  assert.equal(box.submit(event(1001)).code,'inbox_full');
-  assert.equal(box.status().rows,1000);
+  assert.equal(box.submit(event(4002)).code,'inbox_full');
+  assert.equal(box.status().rows,4000);
   assert.equal(box.peek().records[0].seq,1);
 });
 check('byte ceiling includes gap and never evicts', t=>{
@@ -119,46 +122,46 @@ check('byte ceiling includes gap and never evicts', t=>{
   assert.equal(box.peek().records[0].seq,2);
   assert.ok(box.status().bytes<=4096);
 });
-check('gap checkpoint per minute, lower bound on restart, reserved slot', t=>{
+check('durable gap count across restart and reserved slot', t=>{
   const {box,state,open} = fixture(t,{records:1});
   const {stream} = box.submit(event(1));
   for(let i=2;i<=10;i++) assert.equal(box.submit(event(i)).code,'inbox_full');
-  assert.equal(state.writes,4);
+  assert.equal(state.writes,12);
   assert.equal(box.status().gap_count,9);
   assert.ok(box.submit(event(1)).duplicate);
   state.now+=60000;
   box.submit(event(11));box.submit(event(12));
-  assert.equal(state.writes,5);
+  assert.equal(state.writes,14);
   const next=open();
-  assert.equal(next.status().gap_count,10);
+  assert.equal(next.status().gap_count,11);
   next.release(ack(stream,1,1));
   assert.equal(next.submit(event(13)).seq,3);
   const [gap,real]=next.peek().records;
-  assert.deepEqual(gap.body,{decision:'gap',code:'inbox_full',count:10,first_at:at,last_at:at,at_least:true});
+  assert.deepEqual(gap.body.reasons.inbox_full,{count:11,first_at:at,last_at:at});
   assert.equal(real.id,event(13).id);
   assert.equal(next.status().gap_count,0);
   assert.equal(next.status().day_admitted,1);
 });
-check('UTC admissions use store clock, not event time; release does not reset quota',t=>{
-  const {box,state}=fixture(t,{daily:1});
+check('UTC admissions use store clock without daily refusal',t=>{
+  const {box,state}=fixture(t);
   const {stream}=box.submit(event(1));box.release(ack(stream,1,1));
-  assert.equal(box.submit(event(2)).code,'day_limit');
-  state.now+=59999;assert.equal(box.status().day_admitted,1);
+  assert.equal(box.submit(event(2)).seq,2);
+  state.now+=59999;assert.equal(box.status().day_admitted,2);
   state.now++;assert.equal(box.status().day_admitted,0);
-  assert.equal(box.submit(event(2)).seq,3);
-  assert.equal(box.peek().records[0].body.code,'day_limit');
+  assert.equal(box.submit(event(3)).seq,3);
+  assert.equal(box.status().day_admitted,1);
 });
 check('UTF-8 body boundary, strict projection, token-like values never reach SQL or status',t=>{
   const {box,db}=fixture(t);
   const secret='ghp_'+'fixture'.repeat(6);
   for(const field of [{args:{token:secret}},{headers:{}},{token:secret},{repo:{value:secret}},
-    {path:'dir/'+secret},{branch:'Bearer fake'},{code:'PC_OFFLINE'},{decision:'gap'}]) {
+    {path:'dir/'+secret},{branch:'Bearer fake'},{n:1},{decision:'gap'}]) {
     const e=event(1); Object.assign(e.body,field);
     assert.equal(box.submit(e).code,'bad_record');
   }
   assert.equal(box.submit(event(1,2049)).code,'too_large');
   assert.equal(box.submit(event(1,2048)).seq,2);
-  assert.equal(Buffer.byteLength(JSON.stringify(box.peek().records[1].body)),2048);
+  assert.equal(Buffer.byteLength(db.prepare('SELECT body FROM records WHERE seq=2').get().body),2048);
   assert.ok(!JSON.stringify(db.prepare('SELECT * FROM records').all()).includes(secret));
   assert.doesNotMatch(JSON.stringify(box.status()),/get_commit|"id"|"body"/);
 });
@@ -178,10 +181,9 @@ check('unrecordable gap survives restart, counts oversized input and stores no r
   assert.equal(state.writes,1);
   const next=open();
   assert.equal(next.submit(event(2,2049)).code,'too_large');
-  assert.equal(state.writes,1);
+  assert.equal(state.writes,2);
   assert.equal(next.submit(event(3)).seq,2);
-  assert.deepEqual(next.peek().records[0].body,{decision:'gap',code:'unrecordable',
-    count:2,first_at:at,last_at:at,at_least:true});
+  assert.deepEqual(next.peek().records[0].body.reasons.unrecordable,{count:2,first_at:at,last_at:at});
   assert.equal(next.status().day_admitted,1);
   for (const table of ['meta','records'])
     assert.ok(!JSON.stringify(db.prepare('SELECT * FROM '+table).all()).includes('private-fixture'));
@@ -200,8 +202,8 @@ check('null arguments and changed replay proof refuse; released IDs are not reta
   assert.deepEqual(box.submit(event(1)),{ok:true,stream,seq:2,duplicate:false});
 });
 check('failed commit rolls back both gap and record, and failed release deletes nothing',t=>{
-  const {box,state}=fixture(t,{daily:1});
-  const {stream}=box.submit(event(1));box.submit(event(2));box.submit(event(3));
+  const {box,state}=fixture(t);
+  const {stream}=box.submit(event(1));box.submit(null);box.submit(null);
   state.now+=60000;
   const before=box.status();
   state.beforeCommit=()=>{throw Error('offline');};
@@ -214,7 +216,7 @@ check('failed commit rolls back both gap and record, and failed release deletes 
   assert.equal(box.peek().records[1].body.count,2);
 });
 check('missing or unknown metadata fails closed without deleting records',t=>{
-  for(const sql of ['DELETE FROM meta','UPDATE meta SET schema=2','UPDATE meta SET rows=0']) {
+  for(const sql of ['DELETE FROM meta','UPDATE meta SET schema=3','UPDATE meta SET rows=0']) {
     const {box,db,open}=fixture(t);
     const {stream}=box.submit(event(1));db.exec(sql);
     const b=open();
@@ -222,4 +224,98 @@ check('missing or unknown metadata fails closed without deleting records',t=>{
       assert.equal(result.code,'unavailable');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM records').get().n,1);
   }
+});
+
+check('real Worker audit projections: every refusal, both principal paths and all effects',async t=>{
+  const {auditEvent}=await import('../src/index.js');
+  const {keyId}=await import('../src/profiles.js');
+  const {box}=fixture(t);
+  const conn={id:await keyId('fixture-connection')};
+  const kinds=[['deny','not_allowed'],['rate','rate_limited'],['deny','user_declined'],
+    ['refuse','PC_BAD_REQUEST'],['refuse','PC_OFFLINE'],['offline','PC_OFFLINE'],
+    ['offline','PC_DRAINING'],['offline','PC_BUSY'],['unknown','OUTCOME_UNKNOWN']];
+  let i=0;
+  for (const [decision,code] of kinds) for (const [tool,effect] of
+    [['get_commit','read'],['commit_files','write'],['delete_branch','destructive']]) {
+    const principal=code==='user_declined' ? await keyId('fixture-key') : conn.id;
+    const body=auditEvent(principal,tool,{owner:'fixture',repo:'demo',branch:'b',path:'a'},decision,code);
+    assert.equal(body.effect,effect);
+    assert.equal(box.submit({id:event(++i).id,at:body.at,body}).seq,i,code);
+  }
+  assert.equal(box.status().rows,27);
+});
+function repeat(i,seconds=0) {
+  const e=event(1);
+  e.id=event(i).id;
+  e.body.trace=e.id;
+  e.at=e.body.at=new Date(Date.parse(at)+seconds*1000).toISOString();
+  return e;
+}
+check('minute count, one write per repeat, first trace, retry, lower bound and closed pages',t=>{
+  const {box,state,open}=fixture(t);
+  box.submit(repeat(1));
+  assert.equal(box.submit(repeat(2,59)).seq,1);
+  assert.equal(state.writes,4);
+  assert.ok(box.submit(repeat(2,59)).duplicate);
+  assert.equal(state.writes,4);
+  box.submit({...repeat(3,3),n:10,at_least:true});
+  assert.equal(box.submit(repeat(4,60)).seq,2);
+  const first=box.peek({limit:1}).records[0];
+  assert.deepEqual(first.body,{...repeat(1).body,n:12,level:1,last_at:repeat(2,59).at,at_least:true});
+  assert.equal(box.submit(repeat(5,5)).seq,3);
+  assert.equal(box.submit(repeat(6,61)).seq,2);
+  const next=open();
+  assert.equal(next.submit(repeat(7,62)).seq,4);
+  assert.deepEqual(next.peek().records.map(r=>r.body.n),[12,2,1,1]);
+  assert.ok(next.submit(repeat(1)).duplicate);
+});
+check('detail levels change at 2001 and 4001; ten-minute and hour windows',t=>{
+  const {box,db}=fixture(t);
+  for(const [daily,level,window] of [[1999,1,60],[2000,2,600],[4000,3,3600]]) {
+    db.exec('UPDATE meta SET day_admitted='+daily);
+    const a=repeat(daily,60), b=repeat(daily+5,60+window-1);
+    if(level>1) b.body.path='other';
+    if(level===3) b.body.tool='other';
+    const seq=box.submit(a).seq;
+    db.exec('UPDATE meta SET day_admitted='+daily);
+    assert.equal(box.submit(b).seq,seq);
+    assert.equal(box.submit(repeat(daily+10,60+window)).seq,seq+1);
+    const {body}=box.peek({after:seq-1}).records[0];
+    assert.equal(body.level,level);assert.equal(body.n,2);
+    assert.equal('path' in body,level===1);assert.equal('tool' in body,level!==3);
+  }
+});
+check('mixed gaps persist independently, then clear atomically',t=>{
+  const {box,open}=fixture(t,{records:1});
+  const {stream}=box.submit(event(1));
+  box.submit({...event(2),n:10});box.submit(null);box.archiveGap();
+  const next=open();
+  assert.equal(next.status().gap_count,12);
+  next.release(ack(stream,1,1));next.submit(event(3));
+  const gap=next.peek().records[0].body;
+  assert.equal(gap.reasons.archive_failed.count,1);
+  assert.equal(gap.reasons.inbox_full.count,10);
+  assert.equal(gap.reasons.unrecordable.count,1);
+  assert.deepEqual(next.status().gaps,{});
+});
+check('schema 1 migration rolls back on failure and preserves bytes, receipt, gap and stream',t=>{
+  const {box,db,state,open}=fixture(t);
+  const {stream}=box.submit(event(1));box.submit(event(2));
+  const receipt=ack(stream,1,1);box.release(receipt);
+  db.exec(`DROP TABLE folds; ALTER TABLE meta DROP COLUMN sealed_batch;
+    ALTER TABLE meta DROP COLUMN reasons; UPDATE meta SET schema=1,gap_count=2,
+    gap_first_at='${at}',gap_last_at='${at}',gap_code='day_limit',checkpoint=1`);
+  const before=db.prepare('SELECT * FROM records').all();
+  state.beforeCommit=()=>{throw Error('interrupted');};
+  assert.equal(open().status().code,'unavailable');
+  assert.equal(db.prepare('SELECT schema FROM meta').get().schema,1);
+  state.beforeCommit=null;
+  const next=open();
+  assert.equal(db.prepare('SELECT schema FROM meta').get().schema,2);
+  assert.deepEqual(db.prepare('SELECT * FROM records').all(),before);
+  assert.equal(next.release(receipt).released,0);
+  assert.equal(next.submit(event(2)).duplicate,true);
+  assert.equal(next.submit(event(3)).seq,4);
+  assert.equal(next.peek().records[1].body.reasons.day_limit.count,2);
+  assert.equal(next.status().stream,stream);
 });
