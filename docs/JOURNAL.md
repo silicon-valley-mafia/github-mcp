@@ -200,6 +200,7 @@ Inside `MCP_JOURNAL_DIR`:
 |---|---|
 | `spool.sqlite3` (+ `-wal`, `-shm`) | The journal: records, sealed batches, streams and how far each is acknowledged. |
 | `audit-owner.sqlite3` (+ `-wal`, `-shm`) | Lock that allows one audit writer per journal. |
+| `audit-owner.json` | Diagnostic only: the audit writer’s PID and startup UUID. The SQLite lock, not this file, determines ownership. |
 | `.drain-claim-...` | Drain claim: the one drain of this journal. |
 
 The folder is created with owner-only access. On Linux and macOS the journal refuses to open (`JOURNAL_UNSAFE`)
