@@ -19,7 +19,9 @@ export default {
       const same = (await book.read()).text === text;
       const stale = await book.commit(null,'{}');
       const accepted = await book.commit(status.digest,'{}');
-      return Response.json({seeded,replay,status,proof,same,stale,accepted});
+      const observation = await book.observe(accepted.digest,text,'connection');
+      const checked = await book.seed(text,true);
+      return Response.json({seeded,replay,status,proof,same,stale,accepted,observation,checked});
     }
     if (url.pathname !== "/run") return new Response("not found", { status: 404 });
     const stub = env.TIMED_SHADOW.get(env.TIMED_SHADOW.idFromName(url.searchParams.get("name") || "probe"));
