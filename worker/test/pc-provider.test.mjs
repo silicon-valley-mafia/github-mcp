@@ -116,12 +116,65 @@ test('awaits acknowledgement, retries once with same ID and counts a double fail
 test('held RPCs including gap cannot hold reply; next success carries count',async t=>{
   const f=await fixture(t),held=()=>new Promise(()=>{});
   const s=spy(f,held,held);
-  await Promise.race([sendRefusal(f.env,sample(f,'timeout'),100),
+  await Promise.race([sendRefusal(f.env,sample(f,'timeout'),undefined,100),
     new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error('unbounded')),1000);timer.unref();})]);
   assert.equal(s.events.length,2);assert.deepEqual(s.gaps,[1]);
   const recovered=spy(f);
   await sendRefusal(f.env,sample(f,'recovered'));
   assert.deepEqual(recovered.gaps,[1]);
+});
+test('one late gap after the reply, one diagnostic, no replay after success',async t=>{
+  const f=await fixture(t),logs=[];
+  t.mock.method(console,'error',line=>logs.push(line));
+  const s=spy(f,()=>({ok:false,code:'unavailable'}),()=>({ok:s.gaps.length===2}));
+  await offline(f.mcp(rpc()));
+  assert.deepEqual(s.gaps,[1]);
+  assert.equal(logs.length,1);
+  assert.match(logs[0],/inbox=pc:home count=1$/);
+  await Promise.all(f.waits);
+  assert.deepEqual(s.gaps,[1,1]);
+  const recovered=spy(f);
+  await offline(f.mcp(rpc()));
+  assert.deepEqual(recovered.gaps,[]);
+});
+test('failed late gap carries the exact batch count once to the next success',async t=>{
+  const f=await fixture(t),logs=[];
+  t.mock.method(console,'error',line=>logs.push(line));
+  const e=sample(f,'late-batch');
+  spy(f);
+  await Promise.all(Array.from({length:20},()=>sendRefusal(f.env,e)));
+  const failed=spy(f,()=>Promise.reject(Error()),()=>({ok:false}));
+  const ctx={waitUntil:p=>f.waits.push(p)};
+  await Promise.all(Array.from({length:10},()=>sendRefusal(f.env,e,ctx)));
+  await Promise.all(f.waits);
+  assert.deepEqual(failed.gaps,[10,10]);
+  assert.equal(logs.length,1);
+  const recovered=spy(f);
+  await offline(f.mcp(rpc()));await offline(f.mcp(rpc()));
+  assert.deepEqual(recovered.gaps,[10]);
+});
+test('100 sequential missing keys share at most six submits including minute-end flush',async t=>{
+  const f=await fixture(t),s=spy(f);
+  let now=Date.UTC(2031,0,1,1,0,10);
+  t.mock.method(Date,'now',()=>now);
+  const timers=[],real=setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...rest)=>{
+    if(ms===50000) { timers.push(fn); return; }
+    return real(fn,ms,...rest);
+  });
+  for(let i=0;i<100;i++) {
+    const req=post('/mcp',rpc());req.headers.delete('authorization');
+    const response=await worker.fetch(req,f.env,{waitUntil:p=>f.waits.push(p)});
+    assert.equal(response.status,401);
+  }
+  assert.equal(timers.length,1);
+  now+=50000;
+  timers[0]();
+  await Promise.all(f.waits);
+  assert.ok(s.events.length<=6);
+  assert.equal(s.events.reduce((sum,e)=>sum+(e.n??1),0),100);
+  assert.equal(s.events.at(-1).at_least,true);
+  assert.ok(s.names.every(name=>name==='unattributed'));
 });
 test('counter refusal is final; concurrent repeats and flood tails preserve n',async t=>{
   const f=await fixture(t);

@@ -63,5 +63,5 @@ export async function probeInbox(request,env,path) {
   check((await box.status()).rows===0);
   const {reads,rows}=await meter.measure();
   check(rows===1000 && Number.isSafeInteger(reads) && reads>0 && reads<=16);
-  return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'\n');
+  return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'; checkFolds passed\n');
 }

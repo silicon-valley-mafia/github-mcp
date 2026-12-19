@@ -656,7 +656,7 @@ async function handleMcp(request, env, ctx) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
   let clientKey = await clientKeyMatch(request, env);
   if (clientKey === null) clientKey = await oauthBearer(request, env); // OAuth sign-in (#76 A1): "oauth:<grant id>"
-  if (clientKey === null && inboxOn(env)) await unauthenticated(env,request);
+  if (clientKey === null && inboxOn(env)) await unauthenticated(env,request,ctx);
   if (clientKey === null && oauthOn(env)) {
     // The challenge names the resource metadata: that is how Claude / ChatGPT / Gemini / Grok start signing in.
     const hadToken = /^Bearer\s+\S/i.test((request.headers.get("authorization") || "").trim());
@@ -677,7 +677,7 @@ async function handleMcp(request, env, ctx) {
       catch { event = auditEvent(who,undefined,{},decision,code); }
       const trace = traceIdOf(metaTrace(params),request.headers.get('traceparent'));
       if (trace) event.trace = trace;
-      await sendRefusal(env,event);
+      await sendRefusal(env,event,ctx);
     } catch { /* never change a refusal because its audit projection failed */ }
   } : null;
   const invalid = async (response,params) => {
@@ -1535,7 +1535,7 @@ export default {
   async fetch(request, rawEnv, ctx) {
     if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') {
       const response = await pcConnect(request,rawEnv);
-      if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,'pc_connect');
+      if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,ctx,'pc_connect');
       return response;
     }
     rawEnv = policyScope(rawEnv);
@@ -1548,8 +1548,8 @@ export default {
       if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') || path === '/admin/api/wake' || path === '/admin/api/handover')) {
         if (inboxOn(env)) {
           const key = await clientKeyMatch(request,env);
-          if (key) await sendRefusal(env,auditEvent(await keyId(key),'pc_route',{},'refuse','PC_OFFLINE'));
-          else await sendRefusal(env,{at:new Date().toISOString(),code:'unmapped'});
+          if (key) await sendRefusal(env,auditEvent(await keyId(key),'pc_route',{},'refuse','PC_OFFLINE'),ctx);
+          else await sendRefusal(env,{at:new Date().toISOString(),code:'unmapped'},ctx);
         }
         return pcError(null);
       }
@@ -1593,22 +1593,19 @@ export default {
       if (path === "/wake" && request.method === "POST") {
         const wk = await clientKeyMatch(request, env);
         if (wk === null) {
-          if (inboxOn(env)) await unauthenticated(env,request);
+          if (inboxOn(env)) await unauthenticated(env,request,ctx);
           return json({ error: "unauthorized" }, 401);
         }
-        // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
         const wc = await connectionProfile(env, wk);
-        const wAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
+        const wAt = Date.now(); // one clock for check and tap
         let wOff = true;
         try {
-          if (wc && connectionOff(wc.profile, wAt)) {
-            if (inboxOn(env)) await sendRefusal(env,auditEvent(wc.id,'wake_runner',{},'deny','connection_off'));
-            return json({ error: "this connection is switched off or expired" }, 403);
-          }
+          if (inboxOn(env) && wc && connectionOff(wc.profile, wAt)) await sendRefusal(env,auditEvent(wc.id,'wake_runner',{},'deny','connection_off'),ctx);
+          if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
           wOff = false;
         } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
         if (env.PC_PROVIDER === 'on') {
-          if (inboxOn(env)) await sendRefusal(env,auditEvent(await keyId(wk),'wake_runner',{},'refuse','PC_OFFLINE'));
+          if (inboxOn(env)) await sendRefusal(env,auditEvent(await keyId(wk),'wake_runner',{},'refuse','PC_OFFLINE'),ctx);
           return pcError(null);
         }
         return json({ result: await wake(env) });
