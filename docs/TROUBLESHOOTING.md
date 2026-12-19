@@ -164,6 +164,8 @@ Writes to one branch run one at a time, in two layers:
 
 **No refusal records:** the inbox is intentionally dormant. Leave `PC_AUDIT_INBOX` unset until collection and verified archiving are available. In a test deployment check `PC_PROVIDER=on`, `PC_AUDIT_INBOX=on`, audit not off, the private `PC_INBOX` binding and `PC_CONNECTIONS`. Unmapped callers and authentication failures go to `unattributed`. An `archive_failed` gap can mean both submit attempts failed; check object availability and quotas. Do not retry counted `inbox_full`, `bad_record` or `too_large` replies or discard waiting records.
 
+**Inbox fetch or release refused:** keep wire version 1. Without a `v1.1` capability echo, use normal calls only. On `PC_BAD_REQUEST`, stop probing this registration. Check the live owner, contiguous page order and lowercase SHA-256 over the exact returned record lines including final LF. Refetch after re-registration; do not delete or replay tools. A matching release replay reports zero. Serialize requests on `PC_BUSY`; retry `PC_UNAVAILABLE` later. Anonymous summaries are not part of a PC page.
+
 See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Actions handover.
 
 | Code | What to do |

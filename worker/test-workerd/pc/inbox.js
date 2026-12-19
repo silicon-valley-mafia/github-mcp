@@ -63,5 +63,26 @@ export async function probeInbox(request,env,path) {
   check((await box.status()).rows===0);
   const {reads,rows}=await meter.measure();
   check(rows===1000 && Number.isSafeInteger(reads) && reads>0 && reads<=16);
-  return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'; checkFolds passed\n');
+  // Isolated fixture name; no traffic on the connector probe's home registration.
+  const peer=env.PC_HUB.get(env.PC_HUB.idFromName('roundtrip'));
+  const target=env.PC_INBOX.get(env.PC_INBOX.idFromName('pc:roundtrip'));
+  const who={v:1,connection_id:'roundtrip',boot_id:crypto.randomUUID(),generation:1};
+  const send=async(type,extra={})=>{
+    const r=await peer.fetch('https://pc.internal/connect',{method:'POST',body:JSON.stringify({...who,type,...extra})});
+    check(r.ok);return r.json();
+  };
+  check((await target.submit(event)).ok);
+  check((await send('register',{capabilities:['v1.1']})).capabilities[0]==='v1.1');
+  const page=await send('inbox_fetch');
+  check(page.type==='inbox' && page.records.length===1 && page.records[0].id===event.id);
+  const bytes=new TextEncoder().encode(JSON.stringify(page.records[0])+'\n');
+  const hash=await crypto.subtle.digest('SHA-256',bytes);
+  const receipt_hash=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+  const receipt={through_seq:page.records[0].seq,receipt_hash};
+  check((await send('inbox_release',receipt)).released===1);
+  check((await send('inbox_release',receipt)).released===0);
+  check((await send('inbox_fetch')).records.length===0);
+  await send('unregister');
+  return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'; checkFolds passed\n'+
+    'PASS v1.1 inbox fetch -> release -> refetch empty\n');
 }

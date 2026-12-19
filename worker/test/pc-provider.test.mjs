@@ -153,13 +153,13 @@ test('failed late gap carries the exact batch count once to the next success',as
   await offline(f.mcp(rpc()));await offline(f.mcp(rpc()));
   assert.deepEqual(recovered.gaps,[10]);
 });
-test('100 sequential missing keys share at most six submits including minute-end flush',async t=>{
+test('100 missing keys use the sixth slot within 25 seconds, before minute end',async t=>{
   const f=await fixture(t),s=spy(f);
   let now=Date.UTC(2031,0,1,1,0,10);
   t.mock.method(Date,'now',()=>now);
   const timers=[],real=setTimeout;
   t.mock.method(globalThis,'setTimeout',(fn,ms,...rest)=>{
-    if(ms===50000) { timers.push(fn); return; }
+    if(ms===25000) { timers.push(fn); return; }
     return real(fn,ms,...rest);
   });
   for(let i=0;i<100;i++) {
@@ -168,13 +168,32 @@ test('100 sequential missing keys share at most six submits including minute-end
     assert.equal(response.status,401);
   }
   assert.equal(timers.length,1);
-  now+=50000;
+  assert.equal(s.events.length,5);
+  now+=25000;
   timers[0]();
   await Promise.all(f.waits);
   assert.ok(s.events.length<=6);
   assert.equal(s.events.reduce((sum,e)=>sum+(e.n??1),0),100);
   assert.equal(s.events.at(-1).at_least,true);
   assert.ok(s.names.every(name=>name==='unattributed'));
+});
+test('anonymous retry without a slot writes a gap for the entire buffered count',async t=>{
+  const f=await fixture(t);
+  let calls=0;
+  const s=spy(f,()=>++calls===6?{ok:false}:{ok:true});
+  t.mock.method(Date,'now',()=>Date.UTC(2032,0,1,1,0,10));
+  const timers=[],real=setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...rest)=>{
+    if(ms===25000){timers.push(fn);return;}
+    return real(fn,ms,...rest);
+  });
+  const ctx={waitUntil:p=>f.waits.push(p)};
+  for(let i=0;i<12;i++)await sendRefusal(f.env,{at:new Date().toISOString(),code:'missing_key'},ctx);
+  assert.equal(timers.length,1);
+  timers[0]();
+  await Promise.all(f.waits);
+  assert.equal(calls,6);
+  assert.deepEqual(s.gaps,[7]);
 });
 test('counter refusal is final; concurrent repeats and flood tails preserve n',async t=>{
   const f=await fixture(t);

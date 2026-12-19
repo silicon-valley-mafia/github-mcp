@@ -4,6 +4,11 @@ import { projectInboxEvent } from './pc-audit-inbox.js';
 
 export const inboxOn = env => env.PC_PROVIDER === 'on' && env.PC_AUDIT_INBOX === 'on' &&
   String(env.AUDIT || 'on').toLowerCase() !== 'off';
+export function peerInbox(env,id) {
+  if (!inboxOn(env)) return null;
+  const ns=env.PC_INBOX;
+  return ns.get(ns.idFromName('pc:'+id));
+}
 const counted = new Set(['inbox_full','bad_record','too_large']);
 const windows = new Map();
 const debt = new Map();
@@ -86,8 +91,8 @@ function flushAnonymous(ns,ctx,closing=false) {
     const slot = Math.floor(Date.now()/20000);
     if (scheduled !== slot) {
       scheduled = slot;
-      ctx.waitUntil(pause(Math.max(1,boundary-Date.now())).then(() => {
-        if (scheduled === slot && anonymous.size) return flushAnonymous(ns,ctx,true);
+      ctx.waitUntil(pause(Math.min(25000,Math.max(1,boundary-Date.now()))).then(() => {
+        if (anonymous.size) return flushAnonymous(ns,null,true);
       }));
     }
   }

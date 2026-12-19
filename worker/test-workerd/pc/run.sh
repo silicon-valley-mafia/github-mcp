@@ -24,7 +24,7 @@ trap cleanup EXIT
 start() {
   local boot=$1
   setsid npx --yes wrangler@4.169.1 dev --local --ip 127.0.0.1 --port 8798 --persist-to "$tmp/state" \
-    --var "PROBE_BOOT:$boot" --var PC_PROVIDER:on --var "MCP_KEY:$MCP_KEY" --var "PC_CONNECTIONS:$connections" >>"$tmp/dev.log" 2>&1 &
+    --var "PROBE_BOOT:$boot" --var PC_PROVIDER:on --var PC_AUDIT_INBOX:on --var "MCP_KEY:$MCP_KEY" --var "PC_CONNECTIONS:$connections" >>"$tmp/dev.log" 2>&1 &
   pid=$!
   for i in $(seq 1 90); do
     kill -0 "$pid" 2>/dev/null || break
@@ -40,3 +40,4 @@ stop
 start second
 curl -fsS --max-time 15 --data-binary "@$tmp/stream" "$base/inbox/read" >"$tmp/report"
 grep '^PASS inbox restart' "$tmp/report"
+grep -Fx 'PASS v1.1 inbox fetch -> release -> refetch empty' "$tmp/report"

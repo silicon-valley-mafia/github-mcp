@@ -40,6 +40,71 @@ const check=(label,fn)=>test('pc-v1 '+label,{timeout:15000,skip:!sqlite&&'requir
   assert.deepEqual(await (await f.post('register')).json(),{...who,type:'registered'});
   await fn(f);
 });
+const cap={capabilities:['v1.1']};
+test('inbox HTTP: generation replacement during status prevents release',{skip:!sqlite},async t=>{
+  const record={seq:1,id:'1'.repeat(32),at:'2026-12-19T00:00:00.000Z',body:{code:'PC_BUSY'}};
+  let resume,releases=0;
+  const box={peek:()=>({stream:'a'.repeat(32),records:[record],released_through:0,more:false}),
+    status:()=>new Promise(resolve=>{resume=resolve;}),release(){releases++;}};
+  const f=setup(t,{PC_AUDIT_INBOX:'on',PC_INBOX:{idFromName:s=>s,get:()=>box}});
+  await f.post('register',cap);
+  assert.equal((await f.post('inbox_fetch')).status,200);
+  const receipt_hash=createHash('sha256').update(JSON.stringify(record)+'\n').digest('hex');
+  const held=f.post('inbox_release',{through_seq:1,receipt_hash});
+  await until(()=>resume);
+  assert.equal((await (await f.post('inbox_fetch')).json()).code,'PC_BUSY');
+  assert.equal((await f.post('register',{...cap,generation:2})).status,200);
+  resume({stream:'a'.repeat(32),released_through:0});
+  assert.equal((await held).status,409);
+  assert.equal(releases,0);
+});
+test('inbox HTTP: disabled and legacy registrations never look up inbox',{skip:!sqlite},async t=>{
+  for(const flags of [{},{PC_AUDIT_INBOX:'on',AUDIT:'off'},{PC_AUDIT_INBOX:'on'}]) {
+    const f=setup(t,flags);
+    let touches=0;
+    Object.defineProperty(f.env,'PC_INBOX',{get(){touches++;throw Error();}});
+    const legacy=flags.PC_AUDIT_INBOX && !flags.AUDIT;
+    assert.deepEqual(await (await f.post('register',legacy?{}:cap)).json(),{...who,type:'registered'});
+    assert.equal((await (await f.post('inbox_fetch')).json()).code,'PC_BAD_REQUEST');
+    assert.equal(touches,0);
+  }
+});
+test('inbox HTTP: real SQLite, bounded pages, exact receipt after wake and generation fencing',{skip:!sqlite},async t=>{
+  const {PcAuditInboxStore}=await import('../src/pc-audit-inbox.js');
+  const db=new sqlite.DatabaseSync(':memory:');t.after(()=>db.close());
+  const store=new PcAuditInboxStore({sql:{exec(q,...args){const rows=db.prepare(q).all(...args);return {toArray:()=>rows};}},
+    transactionSync(fn){db.exec('BEGIN');try{const r=fn();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}}});
+  const at='2026-12-19T00:00:00.000Z';
+  for(let i=1;i<=130;i++) assert.equal(store.submit({at,id:i.toString(16).padStart(32,'0'),
+    body:{at,conn:principal,decision:'deny',code:'denied',tool:'é'+i,path:'p'.repeat(1900)}}).seq,i);
+  const names=[];
+  const f=setup(t,{PC_AUDIT_INBOX:'on',PC_INBOX:{idFromName:s=>s,get:s=>{names.push(s);return store;}}});
+  const rpc=async(type,data)=> (await f.post(type,data)).json();
+  assert.deepEqual(await rpc('register',cap),{...who,...cap,type:'registered'});
+  for(const opts of [{limit:0},{limit:129},{limit:1.2},{after:-1},{stream:'other'}])
+    assert.equal((await rpc('inbox_fetch',opts)).code,'PC_BAD_REQUEST');
+  assert.equal((await rpc('inbox_fetch',{generation:2})).code,'PC_STALE');
+  assert.equal(names.length,0);
+  const page=await rpc('inbox_fetch',{limit:128});
+  assert.equal(page.type,'inbox');assert.ok(page.more && page.records.length<128);
+  assert.ok(Buffer.byteLength(JSON.stringify(page.records))<=262144);
+  const through_seq=page.records.at(-1).seq;
+  const receipt_hash=createHash('sha256').update(page.records.map(r=>JSON.stringify(r)+'\n').join('')).digest('hex');
+  const ack={through_seq,receipt_hash};
+  f.reopen();
+  for(const bad of [{...ack,through_seq:through_seq+1},{...ack,receipt_hash:'0'.repeat(64)}])
+    assert.equal((await rpc('inbox_release',bad)).code,'PC_BAD_REQUEST');
+  assert.equal(store.status().rows,130);
+  for(const n of [through_seq,0])assert.equal((await rpc('inbox_release',ack)).released,n);
+  const last=await rpc('inbox_fetch',{after:through_seq});
+  assert.equal(last.records[0].seq,through_seq+1);assert.equal(last.more,false);
+  assert.ok(names.every(s=>s==='pc:pc_A'));
+  await rpc('register',{...cap,generation:2});
+  assert.equal((await rpc('inbox_release',ack)).code,'PC_STALE');
+  assert.equal((await rpc('inbox_release',{...ack,generation:2})).code,'PC_BAD_REQUEST');
+  f.advance(60001);
+  assert.equal((await rpc('inbox_fetch',{generation:2})).code,'PC_OFFLINE');
+});
 test('pc-v1 auth, version and malformed messages fail before object access',async()=>{
   let touches=0;
   const env={...cfg,get PC_HUB(){touches++;throw Error();}};

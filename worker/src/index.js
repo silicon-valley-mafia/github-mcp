@@ -1596,8 +1596,9 @@ export default {
           if (inboxOn(env)) await unauthenticated(env,request,ctx);
           return json({ error: "unauthorized" }, 401);
         }
+        // G7 (agent review 2026-12-13): a switched-off or expired connection may not start (or replace) runners.
         const wc = await connectionProfile(env, wk);
-        const wAt = Date.now(); // one clock for check and tap
+        const wAt = Date.now(); // 3f-3: ONE clock for the check and the tap (the check reads no other clock)
         let wOff = true;
         try {
           if (inboxOn(env) && wc && connectionOff(wc.profile, wAt)) await sendRefusal(env,auditEvent(wc.id,'wake_runner',{},'deny','connection_off'),ctx);

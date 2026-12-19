@@ -62,7 +62,7 @@ test("G7 / G31: connectionOff = switched off or expired", () => {
 });
 
 test("G7 / G31: /wake, file links and tools/list are wired to the checks", () => {
-  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 1000); // 3f-2: the tap lines made the block longer
+  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 1600);
   assert.match(w, /connectionProfile\(env, wk\)/);
   assert.match(w, /connectionOff\(wc\.profile, wAt\)\) return json\(\{ error: "this connection is switched off or expired" \}, 403\)/);
   const f = SRC.slice(SRC.indexOf("async function handleFilesRoute"), SRC.indexOf("async function handleRegister"));
@@ -76,7 +76,7 @@ test("G7 / G31: /wake, file links and tools/list are wired to the checks", () =>
 // and give that same value to connectionOff and to the tap, so the check equals main's single read even at the expiry
 // instant (main: connectionOff read Date.now() itself, once). No other clock read lies between the capture and the check.
 test("3f-3: /wake and file links decide with ONE clock read, shared by connectionOff and the tap", () => {
-  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 1000);
+  const w = SRC.slice(SRC.indexOf('if (path === "/wake"'), SRC.indexOf('if (path === "/wake"') + 1600);
   const wc = w.slice(w.indexOf("const wAt = Date.now();"), w.indexOf("connectionOff(wc.profile, wAt)"));
   assert.ok(wc.length > 0, "/wake: wAt is read before the check");
   assert.equal((wc.match(/Date\.now\(\)/g) || []).length, 1, "/wake: no second clock read before the check");
