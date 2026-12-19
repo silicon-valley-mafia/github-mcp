@@ -108,3 +108,28 @@ export async function startLocalTail({env,tailCfg,tailClient,secrets,log,now=Dat
       async stop(){try {await drain.stop();} finally {journal.close();}}};
   } catch(e) { journal.close(); throw e; }
 }
+
+// The inner handler already awaits gate.run for each audited batch member.
+// Keep the outer barrier request-local: no shared reply slot across parallel calls.
+export async function tailLine({handle,line,write,diag,method,t0}) {
+  let out;
+  try { await handle(value=>{out=value;})(line); }
+  catch { diag('message',{method,outcome:'error',ms:Date.now()-t0},'error'); return; }
+  const ok=diag('message',{method,outcome:'ok',ms:Date.now()-t0});
+  if(out===undefined)return;
+  const unknown=o=>({jsonrpc:'2.0',id:o?.id??null,error:{code:-32603,message:'OUTCOME_UNKNOWN'}});
+  write(ok?out:Array.isArray(out)?out.map(unknown):unknown(out));
+}
+
+// local-http's send() uses only writeHead/end. Stage both, not just the body.
+export async function tailHttp({front,req,res,diag,t0}) {
+  let headers,body;
+  try { await front(req,{writeHead:(...args)=>{headers=args;},end:value=>{body=value;}}); }
+  catch { headers=[500]; body=undefined; }
+  const ok=diag('http_request',{status:headers?.[0]??499,ms:Date.now()-t0});
+  if(!headers)return; // disconnected while sending the request
+  if(!ok && headers[0]===200) {
+    res.writeHead(500,{'cache-control':'no-store','content-type':'application/json'});
+    res.end(JSON.stringify({jsonrpc:'2.0',id:null,error:{code:-32603,message:'OUTCOME_UNKNOWN'}}));
+  } else { res.writeHead(...headers); res.end(body); }
+}
