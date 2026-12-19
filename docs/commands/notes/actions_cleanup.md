@@ -21,7 +21,7 @@ Dry run:
   "would_delete": [ { "id": 8000, "workflow": "CI", "created_at": "...", "conclusion": "success" } ], "done": true }
 ```
 
-Real batch: counts filled, `remaining`, `done`; when `done` is false, `next` says how to continue (`logs_artifacts` mode: with `below_run_id`).
+Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` when returned in `logs_artifacts` or in `runs` mode with archiving.
 
 ## Limits and refusals
 

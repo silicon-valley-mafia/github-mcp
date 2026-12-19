@@ -12,7 +12,7 @@
 
 ## What it does
 
-Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments (logs_artifacts: also pass below_run_id from the answer). confirm must be exactly "owner/repo". The token needs Actions write.
+Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments and pass below_run_id if returned. confirm must be exactly "owner/repo". The token needs Actions write.
 
 ## Arguments
 
@@ -28,7 +28,7 @@ Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run wi
 | `archive_logs` | boolean |  | Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy |
 | `backup_repo` | string |  | Require this exact deployment backup owner/repo |
 | `max_deletes` | integer |  | Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms) |
-| `below_run_id` | integer |  | logs_artifacts: continue with runs whose id is below this (from the previous answer) |
+| `below_run_id` | integer |  | Continue below this run ID when returned in logs_artifacts or in runs mode with archiving |
 | `time_budget_ms` | integer |  | Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false |
 
 ## Sub-actions (`mode`)
@@ -66,7 +66,7 @@ Dry run:
   "would_delete": [ { "id": 8000, "workflow": "CI", "created_at": "...", "conclusion": "success" } ], "done": true }
 ```
 
-Real batch: counts filled, `remaining`, `done`; when `done` is false, `next` says how to continue (`logs_artifacts` mode: with `below_run_id`).
+Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` when returned in `logs_artifacts` or in `runs` mode with archiving.
 
 ## Limits and refusals
 

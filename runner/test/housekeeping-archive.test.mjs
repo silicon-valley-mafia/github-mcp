@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { makeExtraTools } from '../extra-tools.mjs';
 import { buildZip } from '../folder-tools.mjs';
@@ -10,7 +11,7 @@ process.env.ALLOWED_OWNERS = 'me';
 process.env.HOUSEKEEPING_BACKUP_REPO = 'me/store';
 const zip = buildZip([{ name: 'job.txt', data: Buffer.from('ok'), unixMode: 0o100644 }]);
 const args = { owner: 'me', repo: 'src', confirm: 'me/src', keep_latest: 0, dry_run: false };
-function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {} } = {}) {
+function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {}, gone } = {}) {
   const downloads = [];
   const events = [], files = new Map(), rows = [];
   const runs = [3, 2, 1].map(id => ({ id, run_attempt: attempts, status: 'completed', created_at: '2026-12-01T00:00:00Z' }));
@@ -18,6 +19,10 @@ function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit
     if (url.includes('/runs?')) return { data: { workflow_runs: runs, total_count: 3 } };
     if (url === '/repos/me/store') return { data: { private: !publicRepo } };
     const id = Number(url.match(/runs\/(\d+)/)?.[1]);
+    if (gone === method && id === 3 && !url.includes('/attempts/')) {
+      if (method === 'DELETE') return { status: 404 };
+      throw Object.assign(new Error('gone'), { status: 404 });
+    }
     if (method === 'DELETE') { events.push(`delete ${id}`); return { status: 204 }; }
     if (url.includes('/git/blobs/')) return [...files.values()].find(b => url.endsWith(gitBlobSha(b)));
     if (url.includes('/artifacts?')) return { data: { artifacts: [{ id: 21 }] } };
@@ -159,3 +164,94 @@ test('raw streaming cap rejects oversized downloads', async () => {
   await assert.rejects(gh('GET', '/fake', undefined, { raw: true, maxRawBytes: zip.length - 1 }), /size limit/);
   assert.deepEqual(await gh('GET', '/fake', undefined, { raw: true, maxRawBytes: zip.length }), zip);
 });
+
+for (const state of ['missing', 'changed']) {
+  test(`manifest cannot authorize deletion with a ${state} ZIP part`, async () => {
+    const f = fake();
+    await f.clean({ max_deletes: 1 });
+    const part = [...f.files.keys()].find(path => path.endsWith('.zip'));
+    if (state === 'missing') f.files.delete(part);
+    else f.files.set(part, Buffer.from('different blob'));
+    f.events.length = 0;
+    await f.clean({ max_deletes: 1 });
+    assert.equal(f.downloads.length, 2);
+    assert.equal(f.downloads[1], f.downloads[0]);
+    assert.deepEqual(f.events, ['commit', 'verify', 'verify', 'delete 3']);
+  });
+}
+
+test('artifact drain stops in the gap at the grace limit; resume needs no new ZIPs', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const f = fake({ onCommit: () => { now = 99000; }, sleep: async ms => { now += ms; } });
+  const options = { mode: 'logs_artifacts', time_budget_ms: 90000 };
+  const first = await f.clean(options);
+  assert.equal(first.deleted_artifacts, 1);
+  assert.equal(first.deleted_logs, 1);
+  assert.equal(first.below_run_id, 3);
+  assert.equal(first.remaining, 2);
+  assert.equal(first.stopped, undefined);
+  const next = await f.clean({ ...options, below_run_id: first.below_run_id });
+  assert.equal(next.done, true);
+  assert.equal(next.deleted_logs, 2);
+  assert.equal(f.downloads.length, 3);
+});
+
+test('a partially drained run stays eligible for the next call', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const f = fake({ onCommit: () => { now = 14900; }, sleep: async ms => { now += ms; } });
+  const options = { mode: 'logs_artifacts', time_budget_ms: 5000 };
+  const first = await f.clean(options);
+  assert.equal(first.deleted_artifacts, 1);
+  assert.equal(first.deleted_logs, 0);
+  assert.equal(first.remaining, 3);
+  assert.equal(first.below_run_id, undefined);
+  assert.equal(first.stopped, undefined);
+  assert.equal((await f.clean(options)).done, true);
+  assert.equal(f.downloads.length, 3);
+});
+
+test('already deleted at recheck or DELETE is complete, not a missing download or error', async () => {
+  for (const gone of ['GET', 'DELETE']) {
+    for (const mode of ['runs', 'logs_artifacts']) {
+      const result = await fake({ gone }).clean({ mode });
+      assert.deepEqual(result.errors, []);
+      assert.deepEqual(result.logs_missing, []);
+      assert.equal(result.done, true);
+      assert.equal(mode === 'runs' ? result.deleted_runs : result.deleted_logs, 2);
+    }
+  }
+});
+
+// Run the actual workflow client, replacing fetch before import. No real network or credentials.
+for (const failures of [2, 3]) {
+  test(`cold archive lookup: ${failures} failures, at most two retries with unchanged arguments`, () => {
+    const script = `
+      let calls = 0;
+      globalThis.fetch = async (_, init) => {
+        const { name, arguments: args } = JSON.parse(init.body).params;
+        let data = {};
+        if (name === 'actions_cleanup') {
+          if (args.dry_run) data = { allow_unarchived: true };
+          else {
+            console.log('CALL:' + JSON.stringify(args));
+            const cold = ++calls <= ${failures};
+            data = { kept: [], skipped_not_completed: [], total_runs: 1, done: !cold,
+              errors: cold ? ['Archive lookup, commit or verification failed; remaining runs retained'] : [] };
+          }
+        }
+        return Response.json({ result: { content: [{ text: JSON.stringify(data) }] } });
+      };
+      await import(${JSON.stringify(new URL('../housekeeping.mjs', import.meta.url).href)});
+    `;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8', timeout: 10000,
+      env: { WORKER_URL: 'https://example.invalid', TARGET: 'me/src', MCP_KEY: 'test-only-placeholder', DRY_RUN: 'false', RETRY_MS: '1' },
+    });
+    const calls = child.stdout.split('\n').filter(line => line.startsWith('CALL:'));
+    assert.equal(calls.length, 3, child.stderr);
+    assert.equal(new Set(calls).size, 1);
+    assert.equal(child.status, failures === 2 ? 0 : 1, child.stdout + child.stderr);
+  });
+}

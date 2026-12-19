@@ -92,7 +92,28 @@ let failures = 0;
 let missing = 0;
 let last = null;
 for (let i = 0; i < 60; i++) {
-  const r = await callTool("actions_cleanup", args);
+  // A cold runner may need multiple calls to populate its immutable manifest cache. Keep the
+  // cursor fixed and count completed work, but do not carry a recovered lookup error forward.
+  const archiveFailure = 'Archive lookup, commit or verification failed';
+  let r;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    r = await callTool('actions_cleanup', args);
+    const errors = r.data?.errors || [];
+    const cold = r.error?.includes(archiveFailure) ||
+      (errors.length && errors.every(message => message.startsWith(archiveFailure)));
+    if (!cold || args.dry_run) break;
+    if (attempt === 2) {
+      say(`**FAIL**: ${archiveFailure} after 3 attempts`);
+      process.exit(1);
+    }
+    if (r.data) {
+      tot.runs += r.data.deleted_runs || 0;
+      tot.logs += r.data.deleted_logs || 0;
+      tot.artifacts += r.data.deleted_artifacts || 0;
+      tot.batches++;
+    }
+    await sleep(Number(process.env.RETRY_MS) || 2000);
+  }
   if (r.error) {
     // Starting / busy / a batch that ran too long: repeating is safe (the tool re-lists what is left).
     if (/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable/i.test(r.error)) { await sleep(Number(process.env.RETRY_MS) || 20000); continue; }

@@ -371,12 +371,12 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | archive_logs | Default on. Both modes refuse real deletion without a private backup and active archiving. Only owner-set `HOUSEKEEPING_ALLOW_UNARCHIVED=on` (default off) permits bypass: **deletes logs without a copy**. |
 | backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
-| below_run_id | `logs_artifacts` only: continue below this run id (returned by the previous batch) |
+| below_run_id | Continue below this run ID when returned in `logs_artifacts` or in `runs` mode with archiving. |
 | time_budget_ms | stop a batch after this long (default 70000, 5000–90000; runner 0.8.7, see below); the reply then says `done: false` |
 
 - Runs that are not completed (queued, in progress) are never touched.
 - Delete calls are spaced 0.6 s apart; on a GitHub rate limit the batch stops cleanly (`stopped`) and can be repeated later.
-- Works in batches: repeat while `done` is `false` (same arguments; for `logs_artifacts` add `below_run_id`).
+- Works in batches: repeat while `done` is `false` with the same arguments, passing `below_run_id` when returned.
 - Permission profiles: a dry run counts as a **read**; `dry_run: false` is **destructive** (full tier only).
 - The token needs **Actions: Read and write** on the target repository.
 
@@ -400,8 +400,11 @@ In either mode pass back `below_run_id` when returned; if unfinished without a c
 any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top.
 Each attempt must be verified or recorded expired. Monthly manifest entries with matching part blob IDs are reused
 without downloading logs again. A 404 without a matching entry retains the run in `logs_missing` and is not a job
-failure. Verified groups (up to 12 runs) finish after the deadline, subject to the delete cap. Permission errors
-fail immediately. Dry runs never write archives or delete anything.
+failure. Verified groups (up to 12 runs) may finish after the deadline, subject to the delete cap. In `logs_artifacts`
+the drain stops 10 seconds after the deadline or 100 seconds from call start, whichever comes first. The next batch
+resumes unfinished runs from their manifests. The workflow retries an archive lookup, commit or verification failure
+twice (2 seconds between attempts by default). Permission errors fail immediately. Dry runs never write archives
+or delete anything.
 
 **Weekly (optional):** the same workflow also runs every Sunday at 02:30 UTC. It cleans the repositories listed
 in the repository variable `HOUSEKEEPING_SCHEDULE` (Settings → Secrets and variables → Actions → Variables),
