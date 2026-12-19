@@ -190,8 +190,17 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
       const s=lookup(id);
       const c=stmt(`SELECT count(*) FILTER(WHERE state='sealed') AS sealed,count(*) FILTER(WHERE state='uploaded') AS uploaded,
         count(*) FILTER(WHERE state='acked') AS acked FROM batches WHERE stream_id=?`).get(id);
-      return {...streamInfo(s),unsealed:s.last_seq-sealedThrough(s),...c,frontier:{seq:s.frontier_seq,sha256:s.frontier_sha}};
+      // What the next seal would take: `full` estimates the wire size (body + envelope) against the
+      // row 7 limits; seal() itself still cuts exactly. oldest_ms is the first waiting record's time.
+      const through=sealedThrough(s);
+      const w=stmt(`SELECT count(*) AS n,min(created_ms) AS oldest,
+        coalesce(sum(length(CAST(body AS BLOB))+length(CAST(kind AS BLOB))),0) AS bytes
+        FROM records WHERE stream_id=? AND stream_seq>?`).get(id,through);
+      return {...streamInfo(s),unsealed:s.last_seq-through,...c,frontier:{seq:s.frontier_seq,sha256:s.frontier_sha},
+        oldest_ms:w.oldest,full:w.n>=events || w.bytes+w.n*(112+s.sink.length)>=bytesLimit};
     }),
+    // The drain keeps its single-drainer claim next to the journal file.
+    dir:path.resolve(dir),
     close,
   };
 }
