@@ -789,6 +789,25 @@ The card **Keep the events for good** sits under the event list on the Overview 
   `worker-settings workflow`, `layout test`, `layout test restore`, `workflow`, `restore …`); any other `source`
   sent to `/admin/control` is recorded as `workflow (other)`.
 
+## PC inbox (preview)
+
+Open **Maintenance → PC inbox** or **All** with the owner login. The section requires PC mode, inbox recording
+and audit enabled. It never turns those deployment switches on. Select **Unattributed** or a PC (numbered in
+sorted connection-name order). **Refresh inbox** reads just the selected object. Records, principals, file paths
+and credentials are not displayed. Review waiting records and bytes, open groups, gaps by reason, failure count,
+last archive time, next due time and each target's result. `pending` means no verified result on this attempt.
+
+**Save inbox settings** overrides the deployment for this inbox only. Choose 0–3650 days (default 7; 0 disables
+only the age trigger) and 1–3 distinct private repositories, with branch and PAT secret name or App authentication.
+Never enter a credential value. A conflict warning indicates that the override differs from deployment settings.
+**Use deployment settings** removes the override after confirmation. Neither action edits repository variables.
+
+**Archive now** schedules work; it does not certify publication. A **BLOCKED** warning means a sealed prefix
+prevents PC release and configuration changes. Check its age, destinations and results. Do not disable archiving.
+Repair access first. As a last resort, confirm **Abandon sealed batch**. This cancels retries and removes only
+the current seal, leaving records, counters and the release frontier intact. Recent admin events records the
+action. Check for duplicate copies if one target already verified. See [recovery](TROUBLESHOOTING.md#pc-inbox-archive-preview).
+
 ## Common tasks
 
 | Task | Steps |

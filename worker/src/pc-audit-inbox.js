@@ -242,6 +242,14 @@ export class PcAuditInboxStore {
   }
   // Only the alarm engine can supply the exact seal to the release transaction.
   archiveSeal() { return this.#meta().sealed_batch; }
+  openGroups() { return this.#open.size; }
+  abandonSeal(expected) {
+    return this.#run(()=>this.#storage.transactionSync(()=>{
+      if (!expected || this.archiveSeal()!==expected) return fail('stale_seal');
+      this.#sql('UPDATE meta SET sealed_batch=NULL WHERE k=1');
+      return {ok:true};
+    }));
+  }
   seal(batch) {
     const m=this.#meta();
     if (m.sealed_batch || batch.stream!==m.stream || batch.first!==m.released_through+1 ||

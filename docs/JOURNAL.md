@@ -326,7 +326,14 @@ Either soft threshold sets `archive_due` (each is capped by its hard setting). F
 
 ### Verified inbox archive (off by default)
 
-With the archive enabled, a submit schedules an alarm; it never contacts GitHub. At 750 records or 6 MiB the alarm starts draining toward fewer than 500 records. Otherwise the oldest waiting record schedules work at 7 days by default. The private `archiveNow()` RPC schedules the prefix waiting at that moment; it does not upload inside the request. There is no cron. For an existing backlog use Archive now or submit a new event after enabling. Owner controls are still pending.
+With the archive enabled, a submit schedules an alarm; it never contacts GitHub. A scheduling failure after commit does not turn a stored event into a failed submit or a false gap. Check `schedule_failed` and use **Archive now**. At 750 records or 6 MiB the alarm starts draining toward fewer than 500 records. Otherwise the oldest waiting record schedules work at 7 days by default. The private `archiveNow()` RPC schedules the prefix waiting at that moment; it does not upload inside the request. There is no cron. For an existing backlog use Archive now or submit a new event after enabling.
+
+New seals retain their creation time, target repository names and an opaque generation for owner confirmation.
+Older seals remain verifiable without rewriting them; their age may be unknown. **Maintenance → PC inbox**
+warns against switching off with a seal. Disabling the archive never bypasses the PC release fence. Confirmed
+abandonment clears the seal without deleting waiting records or advancing the frontier. A subsequent PC release
+still requires verified publication. Per-inbox owner settings are stored with the object; no credential values
+are copied. The owner RPCs are private, behind the admin session and normal write protections.
 
 One alarm closes a page and seals a contiguous prefix from one UTC date, including its stream, range, data and manifest hashes and destination configuration fingerprint. It writes `pc-inbox/yyyy/mm/dd/<stream>-<first>-<last>-p01.jsonl` and, if needed, `-p02.jsonl`, each at most 256 KiB. Each UTF-8 line contains stream, seq, id, at and body, followed by LF. The sibling `-manifest.json` lists paths, byte counts, Git blob IDs and SHA-256 digests.
 
@@ -342,6 +349,6 @@ The first ID and trace stay. `n` sums submitted counts, `last_at` keeps the late
 
 When a new record cannot fit, `inbox_full` counts the missing events instead of evicting waiting ones. `bad_record` and `too_large` count under `unrecordable` without retaining rejected content. Do not retry counted refusals. Each gap update commits counts and first/last times per reason, including `archive_failed` for the future archive path. The next new event follows one gap marker. A gap counts missing detail; it cannot recover it. Legacy `day_limit` gaps remain readable. Storage failure returns `unavailable`.
 
-The private `PC_INBOX` binding exposes submit, archiveGap, peek, release and status by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting its folds and records in one transaction. A null page request returns `bad_range`; a null release returns `bad_receipt`.
+The private `PC_INBOX` binding exposes submit, archiveGap, peek, release, status, archiveNow, ownerStatus and ownerChange by RPC. HTTP returns 404. On wake the store checks its metadata and sequence endpoints; release checks the number and bytes of the requested prefix before deleting its folds and records in one transaction. A null page request returns `bad_range`; a null release returns `bad_receipt`.
 
 Read in sequence order, up to 128 records and 256 KiB of encoded record array per page. Release only after the PC verifies publication. The store checks the stream and contiguous receipt range (`first`, `last`, `sha256`), not the remote destination. Repeating the last release is harmless; a wrong stream, range or receipt deletes nothing. Release removes the events and their IDs, retaining the last receipt and counters. Status shows occupancy, sequence progress, oldest time, UTC admissions and gap count, not event IDs or bodies.

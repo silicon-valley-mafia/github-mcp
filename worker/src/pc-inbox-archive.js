@@ -7,7 +7,7 @@ export const archiveEnabled=e=>e.PC_PROVIDER==='on' && e.PC_AUDIT_INBOX==='on' &
 function requireOk(ok,code='invalid_config') {
   if (!ok) throw Object.assign(Error(code),{archiveCode:code});
 }
-function targets(env) {
+export function targets(env) {
   let list;
   try { list=JSON.parse(env.PC_INBOX_ARCHIVE_TARGETS); } catch { requireOk(false); }
   requireOk(Array.isArray(list) && list.length>=1 && list.length<=3);
@@ -39,7 +39,7 @@ async function file(path,text) {
 }
 
 // A peek closes folds. Reconstruct only this prefix on retry, even after new arrivals.
-async function prepare(store,list) {
+async function prepare(store,list,now) {
   const seal=store.archiveSeal(), old=seal && JSON.parse(seal);
   const page=store.peek({limit:old ? old.last-old.first+1 : 128});
   requireOk(page.records?.length,'empty_page');
@@ -67,6 +67,13 @@ async function prepare(store,list) {
   files.push(await file(prefix+'-manifest.json',JSON.stringify(manifest)+'\n'));
   const batch={stream,first,last,sha256:await hash(lines.join('')),manifest:files.at(-1).sha256,
     targets:await hash(JSON.stringify(list))};
+  // Preserve the exact bytes of pre-panel seals. New seals have an opaque
+  // generation so a delayed owner confirmation cannot clear a re-sealed page.
+  if (!old || old.generation) Object.assign(batch,{
+    generation:old?.generation ?? crypto.randomUUID(),
+    created:old?.created ?? now,
+    repos:list.map(t=>t.repo)
+  });
   if (old) requireOk(JSON.stringify(batch)===seal,'seal_changed');
   else store.seal(batch);
   return {files,batch,seal:JSON.stringify(batch)};
@@ -173,7 +180,7 @@ export class InboxArchive {
     const results=[];
     try {
       const list=targets(this.env);
-      const {files,batch,seal}=await prepare(this.store,list);
+      const {files,batch,seal}=await prepare(this.store,list,this.now());
       const request=client(this.fetchImpl);
       results.push(...list.map(t=>({repo:t.repo,result:'pending'})));
       for (const [i,target] of list.entries()) {

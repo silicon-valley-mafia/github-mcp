@@ -24,13 +24,23 @@ export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.hea
   const {connection_id,send}=transport,boot_id=randomUUID();
   const shutdown=new AbortController(),active=new Set(),recent=new Set();
   let generation=0,failures=0,current;
-  let plainNext=false;
+  const legacyVersions=new Set();
+  let plainNext=false,legacy=false;
+  async function version() {
+    try {return await transport.workerVersion?.()||null;} catch {return null;}
+  }
+  async function rememberLegacy() {
+    legacy=true;
+    legacyVersions.add(await version());
+    if(legacyVersions.size>32)legacyVersions.delete(legacyVersions.values().next().value);
+  }
   const stopping=()=>shutdown.signal.aborted;
   const settle=async()=>{while(active.size)await Promise.allSettled([...active]);};
   async function session() {
     const identity=Object.freeze({v:PC.version,connection_id,boot_id,generation:++generation});
     const controller=new AbortController(),{signal}=controller;
-    const offer=!!inbox && !plainNext;
+    const offer=!!inbox && !plainNext && (!legacy || !legacyVersions.has(await version()));
+    if(stopping())return;
     plainNext=false;
     let collectionTimer,collecting,disabled=false;
     const canCollect=()=>!disabled && !stopping() && !signal.aborted;
@@ -47,7 +57,7 @@ export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.hea
         if(!canCollect())return;
         try { await collectInbox(exchange,inbox,canCollect,waitForPublication); }
         catch(e) {
-          if(e?.code==='PC_BAD_REQUEST')disabled=true;
+          if(e?.code==='PC_BAD_REQUEST') { disabled=true;await rememberLegacy(); }
           if(canCollect())log(`PC_INBOX_PENDING ${inboxPendingReason(e)}`);
         }
         if(canCollect())collectionTimer=setTimeout(()=>{collecting=tick();},15*60*1000);
@@ -108,7 +118,7 @@ export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.hea
       controller.abort();await stopCollection();
       current=null;
       await settle();
-      if(offer && error?.code==='PC_BAD_REQUEST') { plainNext=true;return; }
+      if(offer && error?.code==='PC_BAD_REQUEST') { await rememberLegacy();plainNext=true;return; }
       if(!stopping())throw error;
       return;
     }
@@ -123,7 +133,7 @@ export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.hea
       let registration;
       try { registration=await post('register',offer?{capabilities:['v1.1']}:undefined); }
       catch(e) {
-        if(offer && e?.code==='PC_BAD_REQUEST') { plainNext=true;return; }
+        if(offer && e?.code==='PC_BAD_REQUEST') { await rememberLegacy();plainNext=true;return; }
         throw e;
       }
       live=true;

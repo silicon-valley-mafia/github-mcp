@@ -9,6 +9,11 @@ export function peerInbox(env,id) {
   const ns=env.PC_INBOX;
   return ns.get(ns.idFromName('pc:'+id));
 }
+// Owner routes may still need to recover a seal with the archive switch off.
+export function ownerInbox(env,name) {
+  if (!inboxOn(env)) return null;
+  return env.PC_INBOX.get(env.PC_INBOX.idFromName(name));
+}
 const counted = new Set(['inbox_full','bad_record','too_large']);
 const windows = new Map();
 const debt = new Map();

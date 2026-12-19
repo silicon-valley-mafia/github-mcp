@@ -43,10 +43,19 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
   // An explicitly injected HTTP adapter and plain HTTP test origins keep
   // the existing fixture transport. Explicit ws also supports loopback.
   const useSocket=mode==='ws'||(mode==='auto' && !fetchImpl && origin.protocol==='https:' && typeof Socket==='function');
+  // Only queried after an explicit capability refusal. Never send the connector
+  // bearer to the public health endpoint, or follow a redirect.
+  const workerVersion=async()=>{
+    const response=await (fetchImpl||globalThis.fetch)(origin.origin+'/health',{
+      redirect:'error',cache:'no-store',signal:AbortSignal.timeout(3000)});
+    if(!response.ok)return null;
+    const {version}=await readJson(response);
+    return typeof version==='string' && /^[\w.+-]{1,80}$/.test(version)?version:null;
+  };
   if(useSocket) {
     if(typeof Socket!=='function')throw refusal('PC_CONFIG');
     const url=origin.origin.replace(/^http/,'ws')+PC.path;
-    return {connection_id,mode:'ws',open:(identity,callbacks)=>socketSession(
+    return {connection_id,mode:'ws',...(Socket===globalThis.WebSocket||fetchImpl?{workerVersion}:{}),open:(identity,callbacks)=>socketSession(
       new Socket(url,{headers:{Authorization:`Bearer ${token}`,'X-PC-Connection-ID':connection_id}}),identity,callbacks)};
   }
   fetchImpl??=globalThis.fetch;
@@ -90,7 +99,7 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
       (typeof msg.call_id!=='string'||!PC.call.test(msg.call_id))))throw refusal('PC_PROTOCOL');
     return msg;
   }
-  return {connection_id,mode:'http',send};
+  return {connection_id,mode:'http',send,workerVersion};
 }
 
 export const WS=Object.freeze({ping:'{"t":"ping"}',pong:'{"t":"pong"}',pingMs:30000,expiryMs:90000});

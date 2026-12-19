@@ -63,6 +63,26 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   }};
   env.POLICY_COPY='on';
   env.POLICY_BOOK={idFromName:name=>name,get:()=>book};
+  // Isolated owner UI fixture. No archive alarm or GitHub request.
+  const inboxDefaults={days:7,targets:[{repo:'fixture/private',branch:'main',auth:'pat',secret:'PC_INBOX_PAT_TEST'}]};
+  let inboxSettings=null,sealed=true;
+  const inboxCalls=[];
+  const inbox={
+    ownerStatus:()=>({ok:true,active:true,rows:42,bytes:5000,groups:3,gap_count:1,gaps:{inbox_full:{count:1}},
+      settings:inboxSettings||inboxDefaults,override:!!inboxSettings,conflict:!!inboxSettings,
+      sealed:sealed?{generation:'a'.repeat(36),created:Date.now()-60000,count:12,repos:['fixture/private']}:null,
+      last:null,next:null,failures:1,error:sealed?'divergent':null,results:[{repo:'fixture/private',result:'divergent'}]}),
+    ownerChange(action,body){
+      inboxCalls.push(action);
+      if(action==='abandon')sealed=false;
+      if(action==='save')inboxSettings=body;
+      if(action==='reset')inboxSettings=null;
+      return {ok:true};
+    }
+  };
+  const enableInbox=()=>Object.assign(env,{PC_PROVIDER:'on',PC_AUDIT_INBOX:'on',PC_INBOX_ARCHIVE:'on',AUDIT:'on',
+    PC_INBOX:{idFromName:s=>s,get:()=>inbox}});
+  const disableInbox=()=>{delete env.PC_PROVIDER;delete env.PC_AUDIT_INBOX;delete env.PC_INBOX_ARCHIVE;delete env.PC_INBOX;env.AUDIT='off';};
 
   // ---- GitHub + runner stubs (only our own server is reached for real) ----
   const realFetch = globalThis.fetch;
@@ -144,6 +164,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const ids = await Promise.all(KEYS.map((k) => keyId(k)));
 
   return { base, handle, env, m, vars, evFiles, outbound, crashes, ids, planted, passcode: CANARY.passcode, password: CANARY.master_password,
+    enableInbox,disableInbox,inboxCalls,
     abandonMarker:()=>{markers++;generation++;},
     pendingPolicy:()=>{pending=true;},policyMode:()=>mode,
     stored: () => JSON.parse(m.get("profiles") || "{}"),

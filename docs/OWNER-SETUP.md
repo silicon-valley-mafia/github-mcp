@@ -297,7 +297,13 @@ Hand-over works in both directions on the named tunnel (slot default to h: runs 
 
 ## PC inbox archive (preview)
 
-Leave `PC_INBOX_ARCHIVE` unset until owner controls are ready. The additional switch requires `PC_INBOX_ARCHIVE=on`, `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Configure the following on the **Worker**, not in a PC request. Worker secrets can carry the settings across deploys. Runner-only or Actions secrets are not automatically available to the Worker.
+Leave `PC_INBOX_ARCHIVE` unset until the owner has verified test deployment behavior. The additional switch requires `PC_INBOX_ARCHIVE=on`, `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Configure the following on the **Worker**, not in a PC request. Worker secrets can carry the settings across deploys. Runner-only or Actions secrets are not automatically available to the Worker.
+
+In **Maintenance → PC inbox**, check every inbox including Unattributed. Per-inbox page settings win over deployment
+defaults; resolve warnings with **Use deployment settings** if appropriate. Verify private target access, alarm
+execution and read-back before broad use. Measure CPU and shared object quotas in a test deployment. Before
+switch-off, resolve every **BLOCKED** seal. A deployment variable change cannot be prevented by the page: the
+release fence stays in force even if the engine is off. Keep the PC and inbox switches on during recovery.
 
 `PC_INBOX_ARCHIVE_DAYS` is an integer from 0 to 3650, default 7; 0 disables the age trigger only. `PC_INBOX_ARCHIVE_TARGETS` is a JSON array of 1–3 distinct private repositories with an existing branch (default `main`). Example:
 
