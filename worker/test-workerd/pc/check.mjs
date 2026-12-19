@@ -56,7 +56,7 @@ async function start(mode) {
 }
 async function until(ok) {
   const end = Date.now()+15000;
-  while (!ok()) { assert.ok(Date.now()<end,'event timed out'); await wait(50); }
+  while (!(await ok())) { assert.ok(Date.now()<end,'event timed out'); await wait(50); }
 }
 async function kill(p) {
   const exited = once(p,'exit');
@@ -115,7 +115,7 @@ async function main() {
       });
       await check('ws kill -> PC_OFFLINE',async()=>{
         await kill(replacement);
-        await until(asyncNever); // placeholder
+        await until(async () => (await observe()).attachment === null);
         assert.equal((await rpc()).error?.data?.code,'PC_OFFLINE');
       });
     } else {

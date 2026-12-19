@@ -57,6 +57,9 @@ jobs:
           done
           [ -n "$up" ] || { echo "wrangler dev did not start"; cat "$log"; exit 1; }
           timeout 150 node check.mjs http://127.0.0.1:8799 || { cat "$log"; exit 1; }
+      - name: "workerd: PC hub and real connector (local WS and HTTP)"
+        timeout-minutes: 6
+        run: bash worker/test-workerd/pc/run.sh
 
   deploy:
     needs: test
