@@ -89,7 +89,7 @@ async function locked(root,point,work,env,log) {
       if (!await reapClaim(file,other,'.mcp-lock-',leaseMs,env,log)) fail('root_locked');
     }
     if (!await stat(claim)) fail('root_locked');
-    return await work();
+    return await work(async()=>{ if (!await stat(claim)) fail('root_locked'); });
   } finally {
     clearInterval(beat);
     try {
@@ -136,6 +136,7 @@ async function atomic(ctx,p,data,kind,replace=false) {
   try {
     try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
     point(`${kind}-temp`,p);
+    await ctx.assertHeld?.();
     if (replace) await fs.rename(tmp,p);
     else await fs.link(tmp,p);
     point(`${kind}-${replace?'rename':'link'}`,p);
@@ -353,10 +354,12 @@ async function project(ctx,{files,receipt},state) {
       await atomic(ctx,intent,json({receipt,bases:targets.map(t=>t.base)}),'intent',!!pending);
     else await syncDir(root);
     for (const t of targets) {
+      await ctx.assertHeld();
       await apply(ctx,t);
       point('after-target',t.p);
     }
     await parents(root,marker,true);
+    await ctx.assertHeld();
     await writeAt(index,pos,offsets);
     point('before-receipt',marker);
     await atomic(ctx,marker,json(receipt),'receipt');
@@ -478,10 +481,11 @@ export async function publishBatch(batch,{point=()=>{},env=process.env,log=line=
     const pinned=realPath===undefined ? bindFileRoot(p).realPath : realPath;
     const root=bindFileRoot(p).realPath;
     if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
-    return await locked(root,point,async()=>{
+    return await locked(root,point,async(assertHeld)=>{
       await point('locked',root);
+      await assertHeld();
       if (env.MCP_JOURNAL_DRAIN_TEST==='1' || env.MCP_AUDIT_DURABLE==='1') await enroll({root,point});
-      return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
+      return project({root,point,assertHeld,tail:projection.sink==='tail'},projection,batch.state);
     },env,log);
   } catch (e) { return classify(e); }
 }

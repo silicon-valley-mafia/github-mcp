@@ -1,14 +1,11 @@
 // Process claims shared by the file root (journal-file.mjs) and the drain (journal-drain.mjs).
-// A claim is a file named <prefix><pid>-<OS start identity | unknown>-<unique>. The owner keeps
-// its modification time fresh (heartbeat, every claimLeaseMs/4). A claim is stale when
-//   - it is gone, or its pid does not exist, or
-//   - the pid exists but the OS reports another start identity for it (pid reuse), or
-//   - nothing can be said (identity unknown or not readable, malformed name) and the
-//     heartbeat is older than the lease.
-// A live claim is never stolen; callers create their own claim before they list the others.
+// Unique claims carry a boot/namespace digest or a lease-only tag. An expired
+// heartbeat (>120 s) or confirmed local process death permits takeover.
+// A different or unknown boot never authorizes a local PID check.
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import {hostname} from 'node:os';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 
@@ -82,13 +79,15 @@ export async function scopedClaimName(prefix,pid,start,unique,env=process.env) {
   const tag=env.MCP_JOURNAL_CLAIM_MODE==='lease' ? null : await claimScope();
   return `${prefix}${pid}-${start??'unknown'}-${unique}.b${tag??'lease'}`;
 }
-// A claim name is never recycled by another owner. Unlink is atomic; only
+// A claim name is never recycled by another owner. Rename elects a winner; only
 // the process that actually removes it emits the sanitized takeover line.
 export async function reapClaim(file,name,prefix,leaseMs,env,log) {
   if (!await claimStale(file,name,prefix,leaseMs,env)) return false;
-  try { await fs.unlink(file); }
+  const tomb=path.join(path.dirname(file),`.mcp-${randomUUID()}.tmp`);
+  try { await fs.rename(file,tomb); }
   catch(e) { if(e.code==='ENOENT') return true; throw e; }
-  log('journal claim: stale claim removed');
+  try { log('journal claim: stale claim removed'); }
+  finally { await fs.unlink(tomb); }
   return true;
 }
 export async function claimStale(file,name,prefix,leaseMs=claimLeaseMs,env=process.env) {

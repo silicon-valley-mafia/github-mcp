@@ -73,6 +73,7 @@ async function claimDrain(dir, env, log) {
     retained.set(key, file);
     try { drop(file); retained.delete(key); } catch { /* kept for reuse */ }
   };
+  release.held = () => fs.existsSync(file);
   claims.add(release);
   try {
     pulse();
@@ -185,7 +186,8 @@ export function openJournalDrain({journal, env = process.env, now = Date.now, sl
   }
 
   async function claimed() {
-    if (release || !journal.dir) return true;
+    if (!journal.dir || release?.held()) return true;
+    if (release) unclaim();
     let got = null;
     try { got = await claimDrain(journal.dir,env,log); } catch { /* cannot claim: treated as locked out */ }
     if (stopped) { got?.(); return false; }
