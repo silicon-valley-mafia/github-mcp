@@ -45,6 +45,12 @@ const { httpConfig, makeHttpFront } = await import("./local-http.mjs");
 const http = await import("node:http");
 
 const env = process.env;
+const durable = env.MCP_AUDIT_DURABLE === '1';
+let gate = null;
+if (durable) {
+  try { (await import('./pc-audit-gate.mjs')).requireAuditEngine(); }
+  catch (e) { console.error(e.message); process.exit(1); }
+}
 let sinkSecrets = () => [env.AUDIT_LOG_TOKEN, env.LOG_KEEP_TOKEN].filter(Boolean);
 const scrubSinkText = (text) => {
   const values = sinkSecrets();
@@ -78,7 +84,9 @@ const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enab
 const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
 sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
 // Row 10: internal test switch, default off. Without it nothing here runs and journal-drain.mjs is not loaded.
+if (!durable) {
 if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });
+}
 const secrets = () => [...pool.secrets(), token, ...sinkSecrets(), ...(httpCfg.enabled ? httpCfg.keys : [])].filter(x => typeof x === "string" && x.length >= 4);
 
 // Platform P3: opt-in tail (LOCAL_LOG_TAIL=on + LOG_KEEP_REPO). Off = nothing below is created: no console hook, no
@@ -142,12 +150,18 @@ const useGms = !!String(env.GMS_URL || "").trim();
 // Audit: same sinks as the runner; with no Worker in front, this process writes one event per tools/call itself.
 if (sink.warning) log(`audit log: ${sink.warning}`);
 const auditGh = auditClient.gh;
-const auditBuffer = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
+if (durable) {
+  try {
+    const { startLocalAudit } = await import('./pc-audit-gate.mjs');
+    gate = await startLocalAudit({ env, sink, auditClient, secrets, log });
+  } catch { log('MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication'); process.exit(1); }
+}
+const auditBuffer = gate ? null : sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
   repoSpec: sink.mode === "repo" ? env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, auditClient.commit),
   getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
 });
 // Audit fields such as tool, path and branch may also contain a literal credential.
-const audit = { ...auditBuffer, flush: () => auditClient.runUpload(() => auditBuffer.flush()),
+const audit = gate || { ...auditBuffer, flush: () => auditClient.runUpload(() => auditBuffer.flush()),
   // add() may trigger its own flush when the buffer threshold is reached.
   add: events => auditClient.runUpload(() => auditBuffer.add(events.map(e => Object.fromEntries(
     Object.entries(e || {}).map(([k,v]) => [k, typeof v === "string" ? scrubSinkText(v) : v]))))) };
@@ -168,6 +182,7 @@ const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: useGms ? env.GMS_UR
   // P3: server_info.local_log_tail only when the tail is on (an "extra" that adds no tool, like http)
   redactor: makeRedactor({ env, extraSecrets: secrets }),
   extras: [runCmd, httpInfo, { tool: { name: "sinks" }, enabled: false, stats: () => ({ audit: auditClient.status(), tail: tailClient.status() }) },
+    ...(gate ? [{ tool: { name: 'audit_durable' }, enabled: false, stats: gate.stats }] : []),
     ...(liveLog ? [{ tool: { name: "local_log_tail" }, enabled: false, stats: () => liveLog.stats() }] : [])] });
 const keyOk = runnerKeyMatches(runnerKey);
 // #152: per-call `token` choice; the call context carries it (and #122 / #131 defaults) to the token pool.
@@ -175,16 +190,18 @@ const { withCallContext } = await import("./call-context.mjs");
 const { withTokenChoice } = await import("./token-choice.mjs");
 const { tokenChoiceStats } = await import("./server.mjs");
 const chain = withIdempotency(withTokenChoice(withQueue(withCallContext((req, res) => h.http(req, res)), queue), pool, tokenChoiceStats), idem);
-const serve = withAudit(chain, audit, keyOk);
+const serve = gate ? (req, res, capture) => capture
+  ? withAudit(chain, { enabled: true, add: events => capture(events[0]) }, keyOk)(req, res)
+  : chain(req, res) : withAudit(chain, audit, keyOk);
 
 let closed = false;
 process.stdout.on("error", () => { closed = true; finish(); }); // client went away (EPIPE)
 const write = (obj) => { if (!closed) process.stdout.write(JSON.stringify(obj) + "\n"); };
-const handleLine = makeLineHandler({ serve, write, runnerKey, audit: audit.enabled });
+const handleLine = makeLineHandler({ serve, write, runnerKey, audit: gate || audit.enabled });
 
 const UPLOADS = uploadDir();
 setInterval(() => { try { sweepUploads(UPLOADS); } catch {} }, 300000).unref();
-if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
+if (!gate && audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
 
 // Calls that were admitted and are still running (stdio lines, HTTP requests).
 const pending = new Set();
@@ -197,7 +214,8 @@ function finish(left) {
   if (finishing) return finishing;
   if (typeof left !== "function") left = null;
   // P3: with the console tail on, its last upload runs beside the last audit flush, inside the same time limit.
-  const lastWrites = () => (liveLog
+  const lastWrites = () => gate ? Promise.all([gate.flush().finally(() => gate.stop()).catch(() => {}),
+    liveLog ? stopTail(left ? left(true) : undefined).catch(() => {}) : null]) : (liveLog
     ? Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, stopTail(left ? left(true) : undefined).catch(() => {})])
     : audit.flush().catch(() => {}));
   finishing = (audit.enabled || liveLog
@@ -235,7 +253,7 @@ process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
 
 if (httpCfg.enabled) {
-  front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: audit.enabled, version: SERVER_VERSION, log });
+  front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: gate || audit.enabled, version: SERVER_VERSION, log });
   const srv = http.createServer((req, res) => {
     const t0 = Date.now();
     track(front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }).then(() => diag("http_request", { status: res.statusCode, ms: Date.now() - t0 })));
@@ -252,7 +270,7 @@ if (httpCfg.enabled) {
     diag("ready", { transport: "http", audit: audit.enabled ? sink.mode : "off", official: useGms ? "gms" : remote ? "hosted" : "off", owners: String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).length });
   });
   // no new connections; with the tail on, the requests already running may end first (bounded)
-  const stop = (signal) => () => { srv.close(); if (liveLog) finishAfterPending(signal); else finish(); };
+  const stop = (signal) => () => { srv.close(); if (liveLog || gate) finishAfterPending(signal); else finish(); };
   process.removeListener("SIGTERM", finish);
   process.removeListener("SIGINT", finish);
   process.on("SIGTERM", stop("sigterm"));
@@ -270,7 +288,7 @@ rl.on("line", (line) => {
 let stopSignal = "eof", readerClosed = false;
 rl.on("close", async () => {
   readerClosed = true;
-  if (liveLog && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
+  if ((liveLog || gate) && stopSignal !== "eof") return finishAfterPending(stopSignal); // a signal: bounded wait
   if (liveLog) diag("stopping", { signal: "eof", pending: pending.size });
   await Promise.allSettled([...pending]);
   // a signal came while this was waiting: its stop owns the time limit - the last writes run inside what is left of
@@ -278,7 +296,7 @@ rl.on("close", async () => {
   if (stopping) return stopping;
   finish();
 });
-if (liveLog) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
+if (liveLog || gate) { // tail on: SIGTERM / SIGINT stop reading, let the running calls end (bounded), then finish
   process.removeListener("SIGTERM", finish);
   process.removeListener("SIGINT", finish);
   for (const [sig, name] of [["SIGTERM", "sigterm"], ["SIGINT", "sigint"]]) process.on(sig, () => {

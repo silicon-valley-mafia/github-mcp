@@ -85,8 +85,18 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     const ev = audit ? auditEventFor(msg, now(), conn) : null;
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);
-    await serve(x.req, x.res);
-    const r = await x.result();
+    let r;
+    if (ev && typeof audit.run === 'function') {
+      // Both transports await this boundary, including every member of a batch.
+      r = await audit.run(msg, ev, async (capture, initial) => {
+        x.req.headers['x-audit'] = Buffer.from(JSON.stringify([initial])).toString('base64url');
+        await serve(x.req, x.res, capture);
+        return x.result();
+      });
+    } else {
+      await serve(x.req, x.res);
+      r = await x.result();
+    }
     if (!r.body) return null; // notification (202, no body)
     try { return JSON.parse(r.body); } catch {
       return { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: `internal error (HTTP ${r.status})` } };
