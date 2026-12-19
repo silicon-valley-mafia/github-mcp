@@ -40,12 +40,27 @@ export function pcTransport(env,fetchImpl=globalThis.fetch) {
     const res=await fetchImpl(origin.origin+PC.path,{method:'POST',redirect:'error',cache:'no-store',
       headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body,
       signal:signal?AbortSignal.any([signal,timeout]):timeout});
+    // A competing poll displaced this one. No response body or call to trust.
+    if(type==='poll' && res.status===204)return {...identity,type:'idle'};
+    if(res.status===400 || res.status===503) {
+      const error=await readJson(res).catch(()=>null);
+      if(res.status===400)throw refusal(error?.code==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL');
+      const offline=refusal('PC_OFFLINE');
+      offline.reregister=error?.code==='PC_OFFLINE' && error.reregister===true &&
+        ['heartbeat','poll','reply'].includes(type);
+      throw offline;
+    }
     if(res.status!==200) {
       await res.body?.cancel().catch(()=>{});
       throw refusal([401,403].includes(res.status)?'PC_AUTH':res.status===409?'PC_STALE':
         res.status===429||res.status>=500?'PC_OFFLINE':'PC_PROTOCOL');
     }
     const msg=await readJson(res);
+    // Only the exact compact discard acknowledgement is identity-free. It
+    // completes this HTTP exchange, never authorizes or delivers a new call.
+    if(type==='reply' && msg?.ack===true && msg.discarded===true && Object.keys(msg).length===2)
+      return {...identity,type:'ack',discarded:true};
+    if(msg && Object.hasOwn(msg,'v') && msg.v!==PC.version)throw refusal('PC_BAD_VERSION');
     if(!sameOwner(identity,msg))throw refusal('PC_STALE');
     if(!responses[type].includes(msg.type) || (msg.type==='call' &&
       (typeof msg.call_id!=='string'||!PC.call.test(msg.call_id))))throw refusal('PC_PROTOCOL');
