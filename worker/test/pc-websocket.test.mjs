@@ -59,7 +59,7 @@ class Socket {
   close(code,reason){this.readyState=3;this.code=code;this.reason=reason;}
   send(text){assert.equal(this.readyState,1);this.frames.push(JSON.parse(text));}
 }
-function fixture(t) {
+function fixture(t,env={}) {
   const original=globalThis.WebSocketRequestResponsePair;
   globalThis.WebSocketRequestResponsePair=class {constructor(request,response){Object.assign(this,{request,response});}};
   const db=new sqlite.DatabaseSync(':memory:'), sockets=[],events=[];
@@ -75,7 +75,7 @@ function fixture(t) {
     waitUntil:p=>events.push(p)};
   function reopen() {
     if(hub)for(const c of hub.calls.values())clearTimeout(c.timer);
-    hub=new PcHub(ctx,{PC_CALL_TIMEOUT_S:'5'});hub.now=()=>now;
+    hub=new PcHub(ctx,{PC_CALL_TIMEOUT_S:'5',...env});hub.now=()=>now;
   }
   reopen();
   t.after(async()=>{
@@ -97,6 +97,35 @@ function fixture(t) {
     http:(type,extra)=>hub.fetch(new Request('https://pc.internal/connect',{method:'POST',body:frame(type,extra)}))};
 }
 const check=(name,fn)=>test('pc-ws '+name,{skip:!sqlite&&'requires node:sqlite',timeout:15000},t=>fn(fixture(t)));
+test('pc-ws inbox: explicit negotiation, wake, hash fence, replay and stale socket',{skip:!sqlite},async t=>{
+  let through=0,reads=0;
+  const record={seq:1,id:'1'.repeat(32),at:'2026-12-19T00:00:00.000Z',body:{code:'PC_BUSY'}};
+  const box={peek(){reads++;return {stream:'a'.repeat(32),records:through?[]:[record],more:false,released_through:through};},
+    status(){return {stream:'a'.repeat(32),released_through:through};},
+    release(a){through=a.through;return {ok:true,released:1};}};
+  const f=fixture(t,{PC_PROVIDER:'on',PC_AUDIT_INBOX:'on',PC_INBOX:{idFromName:s=>s,get:()=>box}});
+  const legacy=f.open();
+  assert.deepEqual(legacy.frames,[{...owner,type:'registered'}]);
+  await f.send(legacy,'inbox_fetch');
+  assert.equal(legacy.frames.at(-1).code,'PC_BAD_REQUEST');assert.equal(reads,0);
+  const cap={generation:2,capabilities:['v1.1']};
+  const ws=f.open(true,cap);
+  assert.deepEqual(ws.frames,[{...owner,...cap,type:'registered'}]);
+  const send=(type,fields)=>f.send(ws,type,{generation:2,...fields});
+  await send('inbox_fetch');
+  assert.deepEqual(ws.frames.at(-1).records,[record]);
+  f.reopen();
+  const receipt_hash=createHash('sha256').update(JSON.stringify(record)+'\n').digest('hex');
+  await send('inbox_release',{through_seq:1,receipt_hash:'0'.repeat(64)});
+  assert.equal(ws.frames.at(-1).code,'PC_BAD_REQUEST');assert.equal(through,0);
+  for(const n of [1,0]) {
+    await send('inbox_release',{through_seq:1,receipt_hash});
+    assert.equal(ws.frames.at(-1).released,n);
+  }
+  await send('inbox_fetch');assert.deepEqual(ws.frames.at(-1).records,[]);
+  f.open(true,{generation:3});
+  await send('inbox_fetch');assert.equal(reads,2);assert.equal(ws.code,4409);
+});
 check('register first, 10 s limit, text, ID, version and no polls',async f=>{
   for(const raw of [ping,'[]','{',new Uint8Array(2),frame('heartbeat',{draining:true}),
     frame('register',{connection_id:'pc_B'}),frame('register',{v:2})]) {

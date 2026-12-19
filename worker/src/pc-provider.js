@@ -1,5 +1,6 @@
 // PC protocol v1. PC_PROVIDER=on selects a PC-only Worker. No Actions
 // client, runner registration, queue service, client headers or fallback here.
+import {inboxOn,peerInbox} from './pc-inbox-client.js';
 const limit=8*1024*1024, encoder=new TextEncoder();
 const size=s=>encoder.encode(s).byteLength;
 const object=x=>x!==null && typeof x==='object' && !Array.isArray(x);
@@ -28,7 +29,18 @@ const validRequest=m=>object(m) && m.jsonrpc==='2.0' && validId(m.id) &&
 function validMessage(m) {
   if(!connection(m.connection_id)||!uuid(m.boot_id)||!Number.isSafeInteger(m.generation)||m.generation<1)return false;
   const keys=['v','type','boot_id','connection_id','generation'];
-  if(m.type==='heartbeat') {
+  if(m.type==='register' && 'capabilities' in m) {
+    if(!Array.isArray(m.capabilities)||m.capabilities.length!==1||m.capabilities[0]!=='v1.1')return false;
+    keys.push('capabilities');
+  } else if(m.type==='inbox_fetch') {
+    if('after' in m && (!Number.isSafeInteger(m.after)||m.after<0))return false;
+    if('limit' in m && (!Number.isSafeInteger(m.limit)||m.limit<1||m.limit>128))return false;
+    keys.push('after','limit');
+  } else if(m.type==='inbox_release') {
+    if(!Number.isSafeInteger(m.through_seq)||m.through_seq<1||
+       typeof m.receipt_hash!=='string'||!/^[a-f0-9]{64}$/.test(m.receipt_hash))return false;
+    keys.push('through_seq','receipt_hash');
+  } else if(m.type==='heartbeat') {
     if(typeof m.draining!=='boolean')return false;
     keys.push('draining');
   } else if(m.type==='reply') {
@@ -166,6 +178,7 @@ const ping='{"t":"ping"}', pong='{"t":"pong"}';
 export class PcHub {
   constructor(ctx,env) {
     this.ctx=ctx;
+    this.env=env;
     this.storage=ctx.storage;
     this.sql=ctx.storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS pc_owner (k INTEGER PRIMARY KEY, body TEXT NOT NULL)');
@@ -285,6 +298,9 @@ export class PcHub {
     let m;
     try {m=JSON.parse(text);} catch {return this.drop(ws,4400);}
     if(!object(m)||m.v!==1)return this.drop(ws,4400,object(m)&&'v' in m?'PC_BAD_VERSION':'PC_PROTOCOL');
+    if(a.boot_id && same(a,m) && (m.type==='inbox_fetch'||m.type==='inbox_release') && !validMessage(m)) {
+      ws.send(JSON.stringify({...tuple(m),type:'error',code:'PC_BAD_REQUEST'}));return;
+    }
     if(!validMessage(m)||m.connection_id!==a.connection_id)return this.drop(ws,4400);
     const ack=type=>ws.send(JSON.stringify({...tuple(m),type}));
     if(!a.boot_id) {
@@ -293,10 +309,17 @@ export class PcHub {
       this.clearHandshake(a);
       ws.serializeAttachment({...a,...tuple(m),last:now});
       this.autoResponse();
-      try {ack('registered');} catch {this.drop(ws,4503);}
+      try {ws.send(JSON.stringify(this.registered(m)));} catch {this.drop(ws,4503);}
       return;
     }
     if(!same(a,m))return this.drop(ws,4409);
+    if(m.type==='inbox_fetch'||m.type==='inbox_release') {
+      return this.inbox(m,a.socket).then(async response=>{
+        const reply=await response.json();
+        if(ws.readyState===1 && this.current(ws) && this.live(this.now()))
+          ws.send(JSON.stringify(response.ok?reply:{...tuple(m),type:'error',code:reply.code}));
+      });
+    }
     if(m.type==='heartbeat' && m.draining) {
       if(!this.owner.draining)this.save({...this.owner,draining:true});
       ack('ack');return;
@@ -313,6 +336,51 @@ export class PcHub {
     this.finish(c,m.response?json(m.response):pcError(c.id,m.code));
     ack('ack');
   }
+  registered(m) {
+    return {...tuple(m),type:'registered',...(m.capabilities && this.owner.inbox && inboxOn(this.env)
+      ? {capabilities:['v1.1']} : {})};
+  }
+  async inbox(m,socket) {
+    const current=()=>same(this.owner,m) && this.owner.socket===socket && this.live(this.now());
+    if(!current())return stale();
+    if(!this.owner.inbox || !inboxOn(this.env))return bad();
+    if(this.inboxBusy)return json({code:'PC_BUSY'},503);
+    this.inboxBusy=true;
+    try {
+      const box=peerInbox(this.env,m.connection_id);
+      const proofs=this.owner.proofs || [];
+      if(m.type==='inbox_fetch') {
+        const page=await box.peek({after:m.after??0,limit:m.limit??128});
+        if(!current())return stale();
+        if(!Array.isArray(page?.records))return json({code:'PC_UNAVAILABLE'},503);
+        const records=page.records;
+        if(records.length) {
+          const bytes=encoder.encode(records.map(r=>JSON.stringify(r)+'\n').join(''));
+          const digest=await crypto.subtle.digest('SHA-256',bytes);
+          if(!current())return stale();
+          const sha256=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
+          const proof={stream:page.stream,first:records[0].seq,last:records.at(-1).seq,sha256};
+          // Persist only the receipt, never the page. A lost proof requires refetch.
+          this.save({...this.owner,proofs:[...proofs.filter(p=>p.sha256!==sha256),proof].slice(-16)});
+        }
+        return json({...tuple(m),type:'inbox',...page});
+      }
+      const proof=proofs.find(p=>p.last===m.through_seq && p.sha256===m.receipt_hash);
+      if(!proof)return bad();
+      const {stream,first,last,sha256}=proof;
+      const state=await box.status();
+      if(!current())return stale();
+      if(state?.code==='unavailable')return json({code:'PC_UNAVAILABLE'},503);
+      if(state.stream!==stream)return bad();
+      if(state.released_through>=last)return json({...tuple(m),type:'ack',released:0,through_seq:last});
+      if(state.released_through+1!==first)return bad();
+      const result=await box.release({stream,through:last,receipt:{first,last,sha256}});
+      if(!current())return stale();
+      if(result?.code==='unavailable')return json({code:'PC_UNAVAILABLE'},503);
+      return result?.ok ? json({...tuple(m),type:'ack',released:result.released,through_seq:last}) : bad();
+    } catch {return json({code:'PC_UNAVAILABLE'},503);}
+    finally {this.inboxBusy=false;}
+  }
   register(m,socket) {
     const now=this.now(),old=this.owner;
     if(old && old.connection_id!==m.connection_id)return false;
@@ -323,7 +391,8 @@ export class PcHub {
     if(old && !changed && m.generation<=old.generation)
       return same(old,m) && this.live(now) && old.socket===socket;
     const prior=this.socket();
-    this.save({...tuple(m),socket,until:socket?0:now+60000,draining:false},changed?old.boot_id:null);
+    const capability=m.capabilities && inboxOn(this.env) ? {inbox:true} : {};
+    this.save({...tuple(m),socket,until:socket?0:now+60000,draining:false,...capability},changed?old.boot_id:null);
     this.reset(stale());
     if(prior)this.drop(prior,4409);
     return true;
@@ -428,10 +497,11 @@ export class PcHub {
     const now=this.now(),old=this.owner,who=tuple(m);
     const answer=type=>json({...who,type});
     if(old && old.connection_id!==m.connection_id)return stale();
-    if(m.type==='register')return this.register(m)?answer('registered'):stale();
+    if(m.type==='register')return this.register(m)?json(this.registered(m)):stale();
     if(!old)return expired();
     if(!same(old,m)||old.socket)return stale();
     if(!this.live(now))return expired();
+    if(m.type==='inbox_fetch'||m.type==='inbox_release')return this.inbox(m);
     if(m.type==='unregister') {
       this.save({...old,until:0});
       this.reset(expired());
