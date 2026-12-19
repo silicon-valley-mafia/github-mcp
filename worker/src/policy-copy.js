@@ -78,6 +78,9 @@ export async function policyResponse(env, action, clientKeys) {
   result.count = ids.length;
   result.follow = followOn(env);
   result.counters = counters(copy.counters);
+  if (result.publish_pending) result.warning='saved, not yet in force (publishing)';
+  else if (result.behind) result.warning='live copy behind the store';
+  else if (result.fenced) result.warning='live copy differs';
   if (detail) {
     result.kv = rows(kv.connections,ids);
     result.book = rows(copy.connections,ids);
@@ -87,8 +90,34 @@ export async function policyResponse(env, action, clientKeys) {
   return result;
 }
 
+// Only admin.js calls this, after a fresh session check and the JSON/CSRF checks.
+export async function policyControl(env,action,body,clientKeys) {
+  const refused={ok:false,error:'Compare copies again before continuing.'};
+  if (!followOn(env) || body?.confirm!==action) return refused;
+  const stub=book(env);
+  if (action==='retry') {
+    const r=await stub.retry();
+    return {ok:true,publish_pending:r.publish_pending===true};
+  }
+  const proof=await policyResponse(env,'digests',clientKeys);
+  if (proof.publish_pending) return {ok:false,error:'saved, not yet in force (publishing)'};
+  if (proof.kv_digest!==body.digest || proof.digest!==body.prior || proof.mode!==body.from) return refused;
+  if (action==='reseed') {
+    if (proof.behind || (proof.mode==='book' && !proof.fenced)) return refused;
+    const r=await stub.reseed(body.digest,body.prior);
+    return r.ok ? {ok:true,changed:r.changed===true} : refused;
+  }
+  if (action!=='mode' || !proof.identical || proof.behind || !validHash(body.digest) ||
+      body.mode!==(proof.mode==='book'?'kv':'book')) return refused;
+  const r=await stub.setMode(body.mode,body.digest,proof.mode);
+  return r.ok ? {ok:true,mode:body.mode} : refused;
+}
+
+export const writerControls = `<p><button id="policyFlip" type="button" disabled>Flip to new store</button>
+<button id="policyBack" type="button" disabled>Flip back to KV</button>
+<button id="policyRetry" type="button" disabled>Retry publication</button></p>`;
 export const policyPanel = `<h3>Policy store</h3>
-<p class="muted">KV controls access. Re-seeding only copies the current KV document to the comparison store. It does not change permissions.</p>
+<p class="muted">Calls use the live KV copy. Compare before switching writers or re-seeding. Only the owner should change the writer.</p>
 <p><button type="button" id="policyCheck">Compare copies</button> <button type="button" id="policySeed">Re-seed copy</button></p>
 <p role="status" aria-live="polite" id="policyResult">Choose Compare copies to check the stored rules.</p>`;
 
@@ -97,27 +126,57 @@ export const policyScript = `
 if ($('policyCheck')) {
   const check = $('policyCheck'), seed = $('policySeed'), out = $('policyResult');
   const compare = async reseed => {
-    check.disabled = seed.disabled = true;
-    out.textContent = 'Checking the policy copy…';
+    const flip=$('policyFlip'), back=$('policyBack'), retry=$('policyRetry');
+    const controls=[flip,back,retry].filter(Boolean);
+    const last=check.proof;
+    check.proof=null;
+    for (const button of controls) button.disabled=true;
+    check.disabled=seed.disabled=true;
+    const fetchProof=async()=>{
+      const {s,d}=await api('/admin/api/policy/digests');
+      if(s!==200 || typeof d.identical!=='boolean') throw new Error();
+      return d;
+    };
+    const render=(d,prefix='')=>{
+      const c=d.counters;
+      out.textContent=prefix+'All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). Mode: '+d.mode+
+        '. Revision: '+d.revision+'. Last seed: '+(d.last_seed_at||'not seeded')+'.'+
+        (d.different.length?' Different IDs: '+d.different.join(', '):'')+
+        ' Follow: '+(d.follow?'on':'off')+'. followed: '+c.followed+', gap: '+c.gap+', would_conflict: '+c.would_conflict+
+        ', seed_equal: '+(c.seed_equal===null?'not checked':c.seed_equal?'yes':'no')+'.'+(d.warning?' '+d.warning:'');
+    };
     try {
-      let prefix = '';
+      let prefix='';
       if (reseed) {
-        const saved = await api('/admin/api/policy/seed', {});
-        if (saved.s !== 200) throw new Error();
-        prefix = saved.d.changed ? 'Copy refreshed. ' : 'Copy already current. ';
+        const d=reseed===true ? await fetchProof() : last;
+        if (!d) throw new Error();
+        render(d);
+        const action=reseed===true ? (d.follow?'reseed':'seed') : reseed==='retry'?'retry':'mode';
+        const question=action==='mode' ? (reseed==='book'?'Flip to new store? Future saves will go through the new store.':'Flip back to KV for future saves?') :
+          action==='retry'?'Retry publishing the latest saved permissions to KV?':'Re-seed from live KV? This replaces the stored copy. Investigate unexpected differences first.';
+        if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) return;
+        const reply=await api('/admin/api/policy/'+action,{confirm:action,mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest});
+        if (reply.s!==200) {out.textContent=reply.d.error||'Compare copies again.';return;}
+        if(reseed===true) prefix=reply.d.changed?'Copy refreshed. ':'Copy already current. ';
       }
-      const {s,d} = await api('/admin/api/policy/digests');
-      if (s !== 200 || typeof d.identical !== 'boolean') throw new Error();
-      out.textContent = prefix + 'All connections identical: ' + (d.identical ? 'yes' : 'no') +
-        ' (' + d.count + '). Mode: ' + d.mode + '. Revision: ' + d.revision + '. Last seed: ' +
-        (d.last_seed_at || 'not seeded') + '.' + (d.different.length ? ' Different IDs: ' + d.different.join(', ') : '');
-      const c = d.counters;
-      out.textContent += ' Follow: ' + (d.follow ? 'on' : 'off') + '. followed: ' + c.followed +
-        ', gap: ' + c.gap + ', would_conflict: ' + c.would_conflict + ', seed_equal: ' +
-        (c.seed_equal === null ? 'not checked' : c.seed_equal ? 'yes' : 'no') + '.';
-    } catch { out.textContent = 'Policy comparison unavailable. KV permissions are unchanged.'; }
-    finally { check.disabled = seed.disabled = false; }
+      const d=await fetchProof();render(d,prefix);check.proof=d;
+      if (flip && d.follow) {
+        const ready=d.identical && !d.publish_pending && !d.behind;
+        flip.disabled=!ready || d.mode==='book';back.disabled=!ready || d.mode!=='book';
+        retry.disabled=d.mode!=='book'||!(d.publish_pending||d.behind);
+      }
+    } catch { out.textContent='Policy comparison unavailable. Compare copies again.'; }
+    finally {
+      check.disabled=false;
+      const d=check.proof;
+      seed.disabled=!!d && (d.publish_pending||d.behind||(d.mode==='book'&&!d.fenced));
+    }
   };
+  if ($('policyFlip')) {
+    $('policyFlip').addEventListener('click',()=>compare('book'));
+    $('policyBack').addEventListener('click',()=>compare('kv'));
+    $('policyRetry').addEventListener('click',()=>compare('retry'));
+  }
   check.addEventListener('click', () => compare(false));
   seed.addEventListener('click', () => compare(true));
 }

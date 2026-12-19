@@ -107,9 +107,10 @@ export class PolicyPublisher {
     const state=this.#state();
     return state.mode==='book' && state.pending!==null ? this.#recover(state) : this.#core.read();
   }); }
-  setMode(mode,expected) {
+  setMode(mode,expected,from) {
     return this.#run(async()=>{
       const state = this.#state();
+      if (from!==undefined && from!==state.mode) return {ok:false,code:'mode_changed'};
       if (state.active || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};

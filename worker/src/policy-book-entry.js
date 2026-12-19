@@ -16,7 +16,7 @@ export class PolicyBook extends DurableObject {
   status() { return this.#book.status(); }
   digests(ids) { return this.#book.digests(ids); }
   mode() { return this.#book.mode(); }
-  setMode(mode, expected) { return this.#book.setMode(mode, expected); }
+  setMode(mode, expected, from) { return this.#book.setMode(mode, expected, from); }
   beginClassic(epoch) { return this.#book.beginClassic(epoch); }
   endClassic(token,digest) { return this.#book.endClassic(token,digest); }
   reseed(expected,prior) { return this.#book.reseed(expected,prior); }

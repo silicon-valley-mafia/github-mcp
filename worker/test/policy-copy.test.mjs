@@ -119,7 +119,7 @@ test('4.3 RPC failure never echoes error text or alters permissions',async t=>{
 sqlTest('4.4 followed and gap repair persist; repeated base reports conflict without publishing',async t=>{
   const {book,reopen}=sqliteBook(t), f=await fixture(t,book);
   f.env.POLICY_FOLLOW='on';
-  await f.api('seed');
+  await book.seed(text);
   const next=text+' ', truth=text+'  ';
   let repairs=0;
   const readKV=async()=>{repairs++;return f.db.get('profiles');};
@@ -139,7 +139,7 @@ sqlTest('4.4 seed_equal is the pre-repair cron result; manual seed cannot clear 
   const {book,changes}=sqliteBook(t), f=await fixture(t,book);
   f.env.POLICY_FOLLOW='on'; await f.cron();
   assert.equal(book.status().counters.seed_equal,false);
-  await f.api('seed');assert.equal(book.status().counters.seed_equal,false);
+  await book.seed(text);assert.equal(book.status().counters.seed_equal,false);
   await f.cron();assert.equal(book.status().counters.seed_equal,true);
   const n=changes();await f.cron();assert.equal(changes(),n);
   f.db.set('profiles',text+' ');await f.cron();

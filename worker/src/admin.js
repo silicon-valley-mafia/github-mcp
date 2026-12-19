@@ -7,7 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing } from './policy-writer.js';
-import { policyOn, policyPath, policyResponse, policyPanel, policyScript } from './policy-copy.js';
+import { policyOn, followOn, policyPath, policyResponse, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
@@ -668,11 +668,11 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
-  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env));
+  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env)); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env)); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -713,6 +713,13 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed'].includes(action)) {
+      try {
+        const result=await policyControl(env,action,await readBody(request),clientKeys);
+        return j(result,result.ok?200:409);
+      } catch { return j({error:'Policy store unavailable. Compare copies again.'},503); }
+    }
+    if (action==='seed' && followOn(env)) return notFound();
     if (!(request.method === 'GET' && ['status','digests'].includes(action)) &&
         !(request.method === 'POST' && action === 'seed')) return notFound();
     try { return j(await policyResponse(env, action, clientKeys)); }
@@ -1337,7 +1344,7 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview", preview = false, copy = false) {
+function page(mode, view = "overview", preview = false, copy = false, switchable = false) {
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const U = V === "usage";
   const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
@@ -1358,7 +1365,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <section data-v="overview"${hid("overview")}>
 <p id="faov" class="muted"></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
-<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>${preview ? rulesPanel : ''}${copy ? policyPanel : ''}
+<p><button id="sref">Refresh</button> <button id="hand" title="start a new runner now (other slot); the current one finishes its calls and stops — about 60 s, at most once per 10 minutes">Hand over runner now</button> <button id="clock" class="danger" title="G8: one click refuses writes to workflow files AND the guarded server code for every connection (also those allowed to write workflows); one click unlocks">Lock code</button> <button id="stop" class="danger" title="switch every enabled connection off in one step; Resume switches exactly those back on">Emergency stop</button> <span id="smsg"></span></p>${preview ? rulesPanel : ''}${copy ? policyPanel : ''}${switchable ? writerControls : ''}
 <details><summary>Code guard (server code treated like workflow files)</summary><p class="muted">One line per repository: owner/repo:folder,folder (top-level folders). Writing there needs workflow permission (admin page \u2192 workflows); <b>Lock code</b> above refuses it for everyone. <span id="cgnote"></span></p><textarea id="cgspec" rows="3" cols="60" spellcheck="false"></textarea><p><button id="cgsave">Save code guard</button> <button id="cgdef">Back to default</button> <span id="cgmsg"></span></p></details>
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
