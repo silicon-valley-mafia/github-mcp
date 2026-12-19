@@ -28,10 +28,13 @@ export function followState({dir,load,save,log,env,binding,record}) {
     save(inbox,{binding,id,target:match[2],version:item.version});
   }
   function update(sources,started=false) {
-    const admin=sources.findLast(s=>s.name==='admin')?.doc;
+    const admin=sources.find(s=>s.name==='admin'&&!s.held)?.doc;
     const list=Object.keys(admin?.connections??{}).map(id=>conflictFor(sources,id)).filter(Boolean);
     const command=load(inbox);
-    const next={};let matched=false;
+    // A proposed agreement is not an owner decision. Even when another
+    // source changes, defer automatic deletion until every hold has cleared.
+    const next=sources.some(s=>s.held||s.pending)?{...choices}:{};
+    let matched=false;
     conflicts=list.map(c=>{
       const {id,fields,page,files}=c,version=digest([binding,c]);
       const old=choices[id],selected=old?.follow==='file'?'file':DEFAULT_FOLLOW;

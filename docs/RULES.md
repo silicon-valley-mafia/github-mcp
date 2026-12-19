@@ -51,7 +51,7 @@ node runner/local.mjs --rules-follow local=file
 node runner/local.mjs --rules-follow local=page
 ```
 
-Replace `local` with the full 16-hex HTTP connection ID when applicable. **Follow file** selects the file side; if both files list the connection, both must allow the call. **Follow page** selects the admin row. Neither command changes the source documents. The running process checks requests every second and stores choices in `rules-follow.json` under `MCP_DATA_DIR`. A choice survives restart and clears when the rows agree or no longer overlap. A later disagreement starts with the page again.
+Replace `local` with the full 16-hex HTTP connection ID when applicable. **Follow file** selects the file side; if both files list the connection, both must allow the call. **Follow page** selects the admin row. Neither command changes the source documents. The running process checks requests every second and stores choices in `rules-follow.json` under `MCP_DATA_DIR`. A choice survives restart. Only approved rows determine whether a conflict exists. The choice clears when those rows agree or no longer overlap and no source approval is pending. An unapproved edit cannot reset the choice. A later disagreement starts with the page again.
 
 A narrower choice takes effect on processing. If the choice could widen access, both versions apply while you review it. Use `node runner/local.mjs --approve-rules <digest>` with the exact pending digest. A changed proposal invalidates the old digest. Separate source-update holds may still apply. `MCP_RULES_WIDEN=apply` skips the normal approval hold.
 

@@ -22,12 +22,14 @@ function canonical(value) {
   return value;
 }
 export function conflictFor(sources,id) {
-  const latest=new Map(sources.filter(s=>!s.held).map(s=>[s.name,s.doc]));
-  const page=latest.get('admin')?.connections[id];
+  // Pending rows still restrict calls in compose(), but they must never
+  // select a winner or establish agreement with the page.
+  const approved=new Map(sources.filter(s=>!s.held).map(s=>[s.name,s.doc]));
+  const page=approved.get('admin')?.connections[id];
   if(!page)return null;
   const files=[],fields=new Set();
   for(const name of ['repo','file']) {
-    const row=latest.get(name)?.connections[id];
+    const row=approved.get(name)?.connections[id];
     if(!row)continue;
     const different=Object.keys(page).filter(k=>!['label','listing','note'].includes(k) &&
       (k==='expires_at'?Date.parse(page[k])!==Date.parse(row[k]) && page[k]!==row[k]:

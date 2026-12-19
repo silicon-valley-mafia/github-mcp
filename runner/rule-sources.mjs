@@ -131,7 +131,8 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
   remote.forEach(restore);
   let busy,closed=false,timer,watch,audit,lastSync=load(path.join(folder,'sync.json'))?.id;
   const layers=()=>names.flatMap(name=>name==='file'?[{name,doc:file.snapshot(),machine:true}]:
-    remote.find(r=>r.name===name).docs.map((doc,i,docs)=>({name,doc,held:i<docs.length-1})));
+    remote.find(r=>r.name===name).docs.map((doc,i)=>({name,doc,held:i>0,
+      pending:!!remote.find(r=>r.name===name).waiting})));
   function reconcile(){follow.update(layers(),started);save(statusFile,stats());}
   function stats() {
     const sources=layers(),ids=new Set(['local',...sources.flatMap(s=>Object.keys(s.doc.connections))]);
@@ -166,7 +167,9 @@ export async function openRuleSources(env,{log=console.error,fetchImpl=globalThi
       if(s.texts?.at(-1)===text)return;
       // Preserve every already-effective tightening during repeated mixed edits.
       const hold=env.MCP_RULES_WIDEN!=='apply'&&s.docs?.some(old=>mayWiden(old,doc));
-      const texts=hold?[...new Set([...s.texts.filter(v=>v!==text),text])]:[text];
+      // Slot zero remains the approved baseline; the final slot is the
+      // proposal to approve. A revert can still widen an intermediate hold.
+      const texts=hold?[s.texts[0],...new Set(s.texts.slice(1).filter(v=>v!==text)),text]:[text];
       if(texts.length>16)fail('approval queue full');
       publish(s,texts,hold?hash(s.binding+JSON.stringify(texts)):null,Date.now());
     } catch {
