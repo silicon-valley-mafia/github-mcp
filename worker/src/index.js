@@ -52,6 +52,8 @@ import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js
 import { completionPlan, cachedList, storeList, parseList, suggest, EMPTY as EMPTY_COMPLETION, LIST_CALL } from "./completions.js";
 import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from "./branch-lock.js";
 import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
+import { pcConnect, pcForward, pcError } from './pc-provider.js';
+export { PcHub } from './pc-provider.js';
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
 export { AuthGuard } from "./auth-guard.js"; // G9-G12 step 1
@@ -361,6 +363,7 @@ let wakeMem = { a: 0, b: 0 };
 // lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
 const WAKE_MEM_MS_WITH_LOCK = 20000;
 export async function wake(env, role = "a") {
+  if (env.PC_PROVIDER === 'on') return 'error: PC offline';
   if (Date.now() - wakeMem[role] < (env.WAKE_LOCK ? WAKE_MEM_MS_WITH_LOCK : WAKE_DEDUP_MS)) return "already-starting";
   const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return "error: GH_REPO is not set (re-run the deploy workflow)";
@@ -441,6 +444,7 @@ async function ghApi(env, method, path, timeout = 10000) {
 }
 // Returns { wait, why, run_id } | { slot, why, cancelled } | null (could not tell).
 export async function wakePlan(env, repo, wf, role, now = Date.now()) {
+  if (env.PC_PROVIDER === 'on') return null;
   // RUNNER_STUCK_MIN (Worker setting, admin page / variable + "Worker settings"): default 10 min, "off" = no check.
   // A healthy start registers within ~1-2 min.
   const stuckMin = parseRunnerSetting("RUNNER_STUCK_MIN", env.RUNNER_STUCK_MIN).value;
@@ -678,13 +682,17 @@ async function handleMcp(request, env, ctx) {
   if (typeof method !== "string") return rpcError(id, -32600, "Invalid Request", 400);
   if (id === null) return rpcError(null, -32600, "Invalid Request: id must not be null", 400);
   if (id === undefined) return new Response(null, { status: 202 }); // notification
+  const pc = env.PC_PROVIDER === 'on';
+  if (pc && (msg.jsonrpc !== '2.0' || 'result' in msg || 'error' in msg ||
+      !(typeof id === 'string' || Number.isSafeInteger(id)) ||
+      !['initialize','ping','server/discover','tools/list','tools/call'].includes(method))) return pcError(id, 'PC_BAD_REQUEST');
   const modern = eraOf(msg, protocol, PROTOCOLS) === "modern";
   if (modern) {
     const bad = checkModern(msg, request.headers, PROTOCOLS);
     if (bad) return json({ jsonrpc: "2.0", id, error: { code: bad.code, message: bad.message, ...(bad.data ? { data: bad.data } : {}) } }, bad.status);
     if (!MODERN_METHODS.has(method)) return json({ jsonrpc: "2.0", id, error: { code: ERR.METHOD_NOT_FOUND, message: `Method not found: ${method}` } }, 404);
     if (method === "server/discover") {
-      ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
+      if (!pc) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
       const ext = {};
       if (tasksOn(env)) ext[TASKS_EXT] = {};
       if (filesOn(env)) ext[FILES_EXT] = serverSettings(env, maxBodyBytes(env)); // F3 (src/files.js)
@@ -768,7 +776,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "initialize") {
     const asked = params && params.protocolVersion;
     // Warm the runner in the background so the first real tool call is fast.
-    ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
+    if (!pc)     ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {}));
     return rpcResult(id, {
       protocolVersion: answerVersion(asked, PROTOCOLS), // owner rule 2026-12-14: echo any version, older or newer
       capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false }, completions: {},
@@ -786,6 +794,15 @@ async function handleMcp(request, env, ctx) {
     const g = getPrompt(params || {});
     return g.error ? json({ jsonrpc: "2.0", id, error: g.error }) : reply(g.result);
   }
+  if (pc && conn && connectionOff(conn.profile)) return pcError(id, 'PC_BAD_REQUEST');
+  if (pc && method === 'tools/list') {
+    return pcForward(env, await keyId(clientKey), msg, tools => {
+      const visible = conn ? filterTools(conn.profile, tools) : tools;
+      return visible.filter(t => !['full_app','github','github_call','github_tools','wake_runner'].includes(t.name));
+    });
+  }
+  if (pc && method === 'tools/call' && (!params || typeof params.name !== 'string' ||
+      ['github','github_call','github_tools','full_app'].includes(params.name))) return pcError(id, 'PC_BAD_REQUEST');
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await env.STATE.get("tools", "json");
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
@@ -831,7 +848,7 @@ async function handleMcp(request, env, ctx) {
       fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
-      if (!auditOn(env)) return;
+      if (pc || !auditOn(env)) return;
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
       if (isTest) rev.test = "1";
       if (trace) rev.trace = trace;
@@ -868,6 +885,7 @@ async function handleMcp(request, env, ctx) {
     if (g.error) return json({ jsonrpc: "2.0", id, error: g.error }, 400);
     if (g.ask) return reply(g.ask);
     if (g.cancel) {
+      if (pc) return tt(g.cancel, true);
       if (auditOn(env)) {
         const ev = auditEvent(principal, String(params.name || ""), params.arguments || {}, "deny", "user_declined");
         if (trace) ev.trace = trace;
@@ -883,6 +901,13 @@ async function handleMcp(request, env, ctx) {
       unwrapped = false;
       bodyOut = JSON.stringify({ ...msg, params });
     }
+  }
+  // Use only the normalized, authorized inner call. Never forward the
+  // original wrapper, headers, an Actions runner session or a wake command.
+  if (pc) {
+    if (method !== 'tools/call') return pcError(id, 'PC_BAD_REQUEST');
+    if (params.name === WAKE_TOOL.name) return pcError(id);
+    return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params });
   }
   const confirmedNow = userConfirmed && !fileConfirmed; // this request carried the person's yes (F2 form)
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
@@ -1472,12 +1497,14 @@ let cronUncounted = CRON_UNCOUNTED;
 export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CRON_UNCOUNTED; } // tests only
 export default {
   async fetch(request, rawEnv, ctx) {
+    if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') return pcConnect(request, rawEnv);
     const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
+      if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') || path === '/admin/api/wake' || path === '/admin/api/handover')) return pcError(null);
       if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
       if (path === "/runner/register" && request.method === "POST") return await handleRegister(request, env);
       if (path === "/runner/unregister" && request.method === "POST") return await handleUnregister(request, env);
@@ -1526,6 +1553,7 @@ export default {
           if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
           wOff = false;
         } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
+        if (env.PC_PROVIDER === 'on') return pcError(null);
         return json({ result: await wake(env) });
       }
       if (path === "/admin" || path.startsWith("/admin/")) {

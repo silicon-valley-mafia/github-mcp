@@ -776,8 +776,9 @@ test("3b-2 bound, not called: binding + migration v5 (v1-v4 untouched), wrangler
   assert.deepEqual(migs, [
     ["v1", 'new_sqlite_classes = ["WakeLock"]'], ["v2", 'new_sqlite_classes = ["BranchLock"]'], ["v3", 'new_sqlite_classes = ["TaskStore"]'],
     ["v4", 'new_sqlite_classes = ["AuthGuard"]'], ["v5", 'new_sqlite_classes = ["TimedShadow"]'],
+    ["v6", 'new_sqlite_classes = ["PcHub"]'],
   ]);
-  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 5);
+  assert.equal((toml.match(/^\[\[migrations\]\]$/gm) || []).length, 6);
   assert.match(toml, /\[\[durable_objects\.bindings\]\]\nname = "TIMED_SHADOW"\nclass_name = "TimedShadow"\n/);
   assert.equal((code(toml.replace(/^#.*$/gm, "")).join("\n").match(/TimedShadow/g) || []).length, 2, "binding + migration only");
   assert.match(toml, /^main = "src\/worker-entry\.js"$/m);
