@@ -160,14 +160,14 @@ means the drain tries again by itself with a growing wait; act only if it does n
 | `MCP_TAIL_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`, server exits | Built-in SQLite is unavailable. | Use Node 22.13+ on the 22 line or Node 23.4+, or unset `MCP_TAIL_DURABLE` to restore the previous tail behavior. |
 | `MCP_TAIL_DURABLE: check storage, LOCAL_LOG_TAIL, private LOG_KEEP_REPO and MCP_TAIL_UPLOAD_AUTH`, server exits | The tail could not start or store its first diagnostic. | Check write access and space in `<MCP_JOURNAL_DIR>/tail/`, `LOCAL_LOG_TAIL=on`, a reachable private `LOG_KEEP_REPO` on first start, and [tail upload authentication](JOURNAL.md#console-tail-preview). |
 | `MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`, server exits | this Node has no `node:sqlite` (Node 20, or 22 before 22.13) | Use Node 22.13 or newer, or unset `MCP_AUDIT_DURABLE`. |
-| `MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`, server exits | no usable destination (`AUDIT_SINK=off`; `repo` without `MCP_AUDIT_UPLOAD_AUTH`; repository not private or not reachable on the first start), a journal setting outside its range, or the journal folder cannot be opened (not private, damaged, another audit writer already runs on it) | Check the settings table in [JOURNAL.md](JOURNAL.md). Make sure only one server uses this `MCP_JOURNAL_DIR`. On Linux / macOS the folder and its files must belong to you with no access for others. |
+| `MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`, server exits | A journal setting is out of range or the journal folder cannot be opened. | Check the [journal settings](JOURNAL.md) and folder permissions. On Linux and macOS, only the owner may access the folder and its files. For destination, authentication or competing-writer messages, see [Durable audit startup and recovery](#durable-audit-startup-and-recovery). |
 
 **A call fails**
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `AUDIT_STORAGE_FULL` | the audit record could not be stored: journal at its size limit, 8,192 records waiting, disk below the free-space floor, or the journal file is busy or failing. A writing call was **not** run; a read-only call ran but its reply is withheld | Look at `server_info` -> `audit_durable.backlog` and at stderr for a halted or retrying drain. Free disk space or fix the destination; the backlog drains by itself and calls work again. Raise `MCP_JOURNAL_MAX_MIB` only if the disk has room. |
-| `OUTCOME_UNKNOWN` (durable audit) | A write ran but its audit outcome could not be stored. | Check the target before retrying. The next start writes an `outcome_unknown` line for the outstanding intent. |
+| `OUTCOME_UNKNOWN` (durable audit) | A write ran but its audit outcome could not be stored. | Check the target before retrying. The running audit writer retries about once a second and records `outcome_unknown` once storage works again. Restart is a fallback for intents still outstanding. |
 | `OUTCOME_UNKNOWN` (durable tail, JSON-RPC `-32603`, HTTP `500`) | The server could not store a required diagnostic after handling the request. This can affect reads and tail-only setups, even if an audit entry says `ok`. | Verify any write before retrying. Check disk space and the tail drain's `last_error`. Restore uploads if the backlog reached its default quota of 8192 records or 6 MiB. Keep the journal files. |
 | No diagnostic on stderr and `oversize` increased | The sanitized JSON string plus newline exceeded 1024 bytes. | Check `oversize` and `rejected` in `server_info.local_log_tail`. Increasing `LIVE_LOG_MAX_KB` only enlarges the view; it does not change the line limit. |
 | An audit line with `"code": "outcome_unknown"` | the server stopped between a writing call and its outcome record | Check what that call did; the log cannot know. |
@@ -228,3 +228,20 @@ the failing step. They use the environment `custom-github-mcp`, so start them fr
 - **"dev: test - tool matrix"** and **"dev: test - git sessions"**: every tool / git sessions.
   They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
   the name must contain "sandbox").
+
+## Durable audit startup and recovery
+
+With `MCP_AUDIT_DURABLE=1`, startup errors exit with status 1 instead of falling back to RAM. Both durability switches remain off by default.
+
+| Diagnostic or symptom | What to do |
+|---|---|
+| `AUDIT_SINK=off is incompatible` | Set `AUDIT_SINK=file` with a dedicated empty folder or `AUDIT_SINK=repo` with a private destination. Otherwise turn durable audit off. |
+| `AUDIT_SINK=repo requires MCP_AUDIT_UPLOAD_AUTH=token, app or main` | Choose one method explicitly and configure its credentials. A token alone is not a selector. |
+| `set AUDIT_LOG_REPO to a private owner/repo`, `cannot verify private AUDIT_LOG_REPO` or `AUDIT_LOG_REPO must be private and have a verified repository ID` | Check name, privacy, connectivity and upload identity access. A public repository or denied access cannot use the offline fallback. |
+| `journal folder … already owned (pid=…, boot=…)` | Check the PID and startup UUID, stop the other writer cleanly or use a separate `MCP_JOURNAL_DIR`. `unknown` means diagnostic metadata was unavailable. Never delete the lock database or `audit-owner.json` to force access. |
+| `check storage, AUDIT_SINK and repo upload authentication` | Check numeric settings against their allowed ranges and verify that the journal folder can be opened. |
+| `repository lookup unavailable; keeping the pinned repository ID and branch` | Temporary lookup failure. Only an existing matching name and branch can continue. Restore connectivity and restart to verify the current ID. |
+| `repository ID changed …; new stream, old backlog stays pinned` | Confirm the replacement is intended. Restore access to the original ID to drain old records. Never redirect those records by name. A rename alone with unchanged ID and branch keeps the stream. |
+| `AUDIT_STORAGE_FULL` or `OUTCOME_UNKNOWN` | A row-specific failure does not invalidate other rows. A failed storage transaction can affect the whole group. Free space or restore uploads. An admission refusal prevents the write; for an unknown result, inspect the destination before repeating it. The writer attempts settlement every 1 second for up to 64 failed outcomes, releases each 12 KiB reservation only with a committed replacement record and never reruns the effect. Still-pending intents are recovered on restart. |
+
+See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.

@@ -175,7 +175,10 @@ if (durable) {
   try {
     const { startLocalAudit } = await import('./pc-audit-gate.mjs');
     gate = await startLocalAudit({ env, sink, auditClient, secrets, log });
-  } catch { log('MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication'); process.exit(1); }
+  } catch (e) {
+    const { auditStartupMessage } = await import('./pc-audit-gate.mjs');
+    log(auditStartupMessage(e)); process.exit(1);
+  }
 }
 const auditBuffer = gate ? null : sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
   repoSpec: sink.mode === "repo" ? env.AUDIT_LOG_REPO : "", appendText: makeAuditAppend(auditGh, auditClient.commit),

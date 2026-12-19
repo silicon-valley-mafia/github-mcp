@@ -204,3 +204,75 @@ export function openJournalBatch({dir,name,log,env=process.env,now=Date.now}={})
     close,
   };
 }
+
+// Additive audit producer API. A reservation and its terminal row never
+// coexist in committed capacity. SQLite statement failures are isolated;
+// a lost transaction or failed COMMIT still rejects every uncommitted row.
+export function openAuditRows({dir,now=Date.now}) {
+  const db=openJournalConnection({dir});
+  const {stmt,tx,close}=db;
+  const charge=12*1024;
+  try {
+    if(db.settings.synchronous!==2 || db.settings.journal_mode!=='wal')throw Error('audit requires WAL/FULL');
+    tx(()=>stmt(`CREATE TABLE IF NOT EXISTS pc_audit_intents(id TEXT PRIMARY KEY,stream TEXT NOT NULL REFERENCES streams(id),
+      body TEXT NOT NULL,charge INTEGER NOT NULL)`).run());
+  } catch(e) { close(); throw e; }
+  function apply({id,kind,body,target}) {
+    requireArg(typeof body==='string' && Buffer.byteLength(body)+128<=charge);
+    if(kind==='intent') {
+      requireArg(id && stmt(`SELECT 1 FROM streams WHERE id=? AND sink='audit' AND active=1 AND destination IS NOT NULL`).get(target));
+      if(!stmt(`UPDATE writer_capacity SET used_records=used_records+1,used_bytes=used_bytes+?
+        WHERE sink='audit' AND used_records<max_records AND used_bytes+?<=max_bytes`).run(charge,charge).changes)
+        throw fail('journal_full','journal capacity exhausted');
+      stmt('INSERT INTO pc_audit_intents(id,stream,body,charge) VALUES(?,?,?,?)').run(id,target,body,charge);
+      return;
+    }
+    requireArg(kind==='outcome' || (kind==='outcome_unknown' && id));
+    if(id) {
+      const row=stmt('DELETE FROM pc_audit_intents WHERE id=? AND stream=? RETURNING charge').get(id,target);
+      if(!row)throw fail('JOURNAL_STATE','missing audit intent');
+      stmt(`UPDATE writer_capacity SET used_records=used_records-1,used_bytes=used_bytes-? WHERE sink='audit'`).run(row.charge);
+    }
+    // Only an already reserved outcome can finish on a rotated stream.
+    const s=stmt(`UPDATE streams SET last_seq=last_seq+1 WHERE id=? AND sink='audit' AND destination IS NOT NULL
+      AND (active=1 OR ?=1) RETURNING last_seq`).get(target,id?1:0);
+    if(!s)throw fail('JOURNAL_STATE','audit stream unavailable');
+    stmt(`INSERT INTO records(sink,kind,body,created_ms,stream_id,stream_seq) VALUES('audit',?,?,?,?,?)`)
+      .run(kind,body,timestamp(now),target,s.last_seq);
+  }
+  function commit(rows,admit=()=>{}) {
+    return tx(()=>{
+      let admitted=0;
+      return rows.map(row=>{
+        stmt('SAVEPOINT audit_row').run();
+        try {
+          const admission=row.kind==='intent'||!row.id;
+          if(admission)admit(admitted+1);
+          apply(row);
+          stmt('RELEASE audit_row').run();
+          if(admission)admitted++;
+          return null;
+        } catch(e) {
+          // If SQLite aborted the entire transaction, ROLLBACK TO throws:
+          // propagate to tx rather than reporting any false successes.
+          stmt('ROLLBACK TO audit_row').run();
+          stmt('RELEASE audit_row').run();
+          return e;
+        }
+      });
+    });
+  }
+  return {close,commit,charge,
+    backlog:()=>stmt(`SELECT used_records AS n FROM writer_capacity WHERE sink='audit'`).get().n,
+    pending:()=>stmt('SELECT * FROM pc_audit_intents ORDER BY rowid LIMIT 64').all(),
+    intent:id=>stmt('SELECT * FROM pc_audit_intents WHERE id=?').get(id)};
+}
+
+// Never hold a spool transaction while a tool runs. Only this separate
+// connection owns the process-lifetime write lock; the OS releases it on exit.
+export function claimAuditWriter(dir) {
+  const owner=openJournalConnection({dir,name:'audit-owner.sqlite3'});
+  try { owner.run(()=>owner.stmt('BEGIN IMMEDIATE').run()); }
+  catch(e) { owner.close(); throw e; }
+  return owner.close;
+}
