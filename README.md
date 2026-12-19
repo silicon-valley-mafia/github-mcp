@@ -38,6 +38,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | every command explained one by one (this server's and the official GitHub tools): when to use, example call and reply, limits | [docs/commands/](docs/commands/README.md) |
 | give an AI agent the rules for using this server | [docs/AGENT-INSTRUCTIONS.md](docs/AGENT-INSTRUCTIONS.md) |
 | use the admin page (permissions, extra tokens, status, hand-over, emergency stop) | [docs/ADMIN.md](docs/ADMIN.md) |
+| keep the local audit log across crashes (durable journal, preview) | [docs/JOURNAL.md](docs/JOURNAL.md) |
 | fix something that does not work | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | understand keys and tokens | [docs/AUTH.md](docs/AUTH.md), [docs/PERMISSIONS.md](docs/PERMISSIONS.md) |
 | understand how it is built | [docs/DESIGN.md](docs/DESIGN.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) |

@@ -1,0 +1,257 @@
+# Durable journal (preview)
+
+What this file is for: how the durable audit journal of local mode works, how to switch it on, what it writes
+where, what its error codes mean and what is still open. For recovery steps after a damaged file folder or a
+rolled-back log repository see [journal-recovery.md](journal-recovery.md).
+
+## Status
+
+- **Preview.** Every switch is off by default. With the switches off nothing changes: the audit log works as
+  described in [LOCAL.md](LOCAL.md) (events kept in memory and written in the background).
+- **Local mode only** (stdio and self-hosted HTTP). The hosted runner does not use it.
+- **Audit log only.** The console tail is not on the journal yet (see "Console tail" below).
+- **Needs Node 22.13 or newer** on the 22 line (or 23.4 and newer), for the built-in `node:sqlite`. On an older
+  Node, `MCP_AUDIT_DURABLE=1` prints one line
+  (`MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`) and the server exits.
+  It never falls back to memory.
+
+## What it does
+
+Without the journal, an audit event lives in memory until the next upload. A crash loses it.
+
+With `MCP_AUDIT_DURABLE=1` every tool call is written to a local SQLite file **before the reply goes back**, and a
+background drain copies the records to your audit destination.
+
+```
+tool call
+   |
+   |  writing call: an "intent" record first, then the call runs
+   v
+journal  (SQLite file, WAL mode, synchronous=FULL, in MCP_JOURNAL_DIR)
+   |  outcome record -> the reply is sent only after it is on disk
+   v
+sealed batch  (a frozen block of records with first-last numbers and a SHA-256)
+   |
+   v
+drain  (one per journal: seal -> publish -> mark -> acknowledge -> prune)
+   |
+   +--> AUDIT_SINK=repo : one commit per batch = day file lines + receipt + frontier.json
+   |
+   +--> AUDIT_SINK=file : day file lines + receipt + frontier.json + offsets.bin in a local folder
+```
+
+Step by step:
+
+1. **Read-only call:** the call runs, then one outcome record is stored, then the reply is sent.
+2. **Writing call:** an intent record is stored first. If that fails the call is **not** run. After the call, the
+   outcome record replaces the intent in one transaction, then the reply is sent.
+3. Records wait at most `MCP_JOURNAL_GROUP_MS` so that several calls share one disk sync.
+4. The drain cuts a **batch** when it is full, when its oldest record is `MCP_UPLOAD_BATCH_MIN_AGE_S` old, or
+   when the server stops cleanly.
+5. The batch is published. The destination stores a **receipt** for the batch together with the data.
+6. Only then is the batch acknowledged and removed from the journal. Nothing is removed before that; a full
+   journal refuses new records instead of dropping old ones.
+
+### What is promised
+
+- A record that was accepted is not dropped: it stays in the journal until its batch is acknowledged.
+- A batch is appended to the destination **once**. After a crash at any point the same batch is sent again, the
+  receipt is found, and the answer is "already published" with no second append.
+- Batches of one stream are published in order, without gaps.
+- A stream publishes only to the destination it was bound to. If the destination changes, a new stream starts;
+  the old one keeps draining to the old place until it is empty.
+- A GitHub destination is addressed by repository ID and must be private at every publish.
+
+### What is not promised
+
+- **The effect of a call that was cut off.** If the server dies between a writing call and its outcome record,
+  the next start writes an `outcome_unknown` record for it. The log says "this call was started, the result is
+  not known"; it cannot say more.
+- **Protection against two computers.** The claim files are for processes on one machine. They are not a
+  distributed lock (see "Known limits").
+- **Automatic repair of a rewound destination.** If receipts or data in the log repository or file folder are
+  removed or rolled back, publishing stops with `receipt_divergent` and waits for you.
+- **Instant upload.** By default a record may wait up to 30 seconds locally before it is sent.
+
+## Switching it on
+
+Set in the client's `env` block (see [LOCAL.md](LOCAL.md), "Client settings"):
+
+| Destination | Settings |
+|---|---|
+| Local folder | `MCP_AUDIT_DURABLE=1`, `AUDIT_SINK=file` (folder: `AUDIT_FILE_DIR`) |
+| Private GitHub repository | `MCP_AUDIT_DURABLE=1`, `AUDIT_SINK=repo`, `AUDIT_LOG_REPO=owner/repo`, **and** `MCP_AUDIT_UPLOAD_AUTH=token`, `main` or `app` |
+
+Anything else stops the server at start with
+`MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`. That includes `AUDIT_SINK=off`,
+`AUDIT_SINK=repo` without `MCP_AUDIT_UPLOAD_AUTH`, a repository that is not private, a setting outside its
+range, and a journal folder that cannot be opened.
+
+`server_info` then has an `audit_durable` section: `enabled`, `sink` (`file` or `repo`), `backlog` (records
+waiting), `buffered`, `calls`, `syncs`, `syncs_per_call` and `ack_ms` (p50 / p95 / p99 of the time a call waited
+for its record).
+
+## Settings
+
+Only the exact value `1` switches the two switches on.
+
+| Variable | Default | Allowed | Effect |
+|---|---|---|---|
+| `MCP_AUDIT_DURABLE` | off | `1` | The audit log goes through the journal as described above. Needs a destination (table above) and a Node with `node:sqlite`. |
+| `MCP_JOURNAL_DIR` | `<MCP_DATA_DIR>/journal` | a folder | Where the journal files live. The folder must belong to you and be private (see "Local files"). |
+| `MCP_JOURNAL_GROUP_MS` | `5` | `0` to `60000` | How long a record may wait for others before the shared disk sync, in milliseconds. `0` = sync each record at once. A group is also written when it reaches 64 records or 256 KiB. |
+| `MCP_JOURNAL_MAX_MIB` | `256` | whole number | Upper size of the journal folder. A new call is refused when the folder plus the reserve would pass it. |
+| `MCP_JOURNAL_RESERVE_MIB` | `16` | whole number | Space kept free inside that size for the outcomes of calls already started. |
+| `MCP_JOURNAL_MIN_FREE_MIB` | `64` | whole number | Free disk space that must remain. Below it new calls are refused. |
+| `MCP_UPLOAD_BATCH_MIN_AGE_S` | `30` | `0` to `86400` | A batch that is not full is sent when its oldest record is this many seconds old. `0` = send as soon as there is a record. |
+| `MCP_UPLOAD_BATCH_EVENTS` | `128` | `1` to `4096` | Most records in one batch. |
+| `MCP_UPLOAD_BATCH_KIB` | `256` | `1` to `4096` | Most kibibytes in one batch. |
+| `MCP_JOURNAL_CLAIM_MODE` | (process checks) | `lease` | `lease` = never ask the operating system whether the owner of a claim file is alive; rely only on the heartbeat (see "Claims"). |
+| `MCP_AUDIT_UPLOAD_AUTH` | (not set) | `token`, `main`, `app` | Which identity uploads the audit log ([LOCAL.md](LOCAL.md), "Upload identities"). **Required** for `AUDIT_SINK=repo` with the journal. |
+| `AUDIT_SINK`, `AUDIT_LOG_REPO`, `AUDIT_LOG_BRANCH`, `AUDIT_FILE_DIR` | as in [LOCAL.md](LOCAL.md) | | Choose the destination. With the journal, `off` is not accepted. |
+| `MCP_JOURNAL_DRAIN_TEST` | off | `1` | Test switch, not for normal use. Without `MCP_AUDIT_DURABLE=1` it starts a drain for whatever `MCP_JOURNAL_DIR` holds (nothing writes new records into it), and makes the ordinary file audit writer refuse a folder the drain owns. With `MCP_AUDIT_DURABLE=1` no extra drain is started. It also enables the offline migration helper named in [journal-recovery.md](journal-recovery.md). |
+
+A value outside the allowed range is never replaced by a guess: the journal does not open.
+
+Two more limits are fixed in the code: at most 8,192 records or 6 MiB may wait in the journal per log, and one
+audit record may not be larger than 12 KiB.
+
+### How `AUDIT_SINK` and the journal fit together
+
+- `AUDIT_SINK` still decides **where** the audit log goes. `MCP_AUDIT_DURABLE` decides **how** it gets there.
+- The destination is fixed when a stream is first bound. For a repository that is its ID, name and branch; the
+  first bind needs the network (to read the ID and check that the repository is private), later starts do not.
+- Naming another repository in `AUDIT_LOG_REPO`, or another folder in `AUDIT_FILE_DIR`, starts a new stream.
+  Records already in the journal still go to the old destination.
+- Do not let the ordinary file writer and the journal write the same folder. Use a new, empty folder when you
+  switch the journal on for `AUDIT_SINK=file` (see `LEGACY_ROOT_UNMIGRATED` in
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#durable-journal-preview)).
+
+## Requirements for a repository destination
+
+- The repository must be **private**. It is checked when the stream is bound and again at every publish. A
+  public repository, or one whose ID no longer matches, stops publishing with `dest_mismatch`.
+- The upload identity must be able to read and write file contents of that repository:
+  - `MCP_AUDIT_UPLOAD_AUTH=app`: install the GitHub App on the repository with **Contents: write** and
+    **Metadata: read**.
+  - `token` (uses `AUDIT_LOG_TOKEN`) or `main` (the primary token): a token that can push to that repository,
+    for example a fine-grained token with **Contents: read and write** on it.
+- The branch must exist. The drain never force-pushes; each batch is one ordinary commit named
+  `journal <stream>/<first>-<last>`, so rules that forbid direct pushes to that branch stop the drain too.
+
+## What is written where
+
+`<stream>` is a 32-character hexadecimal ID made when a destination is bound. `<first>-<last>` are the record
+numbers of one batch, for example `1-128`.
+
+### GitHub repository
+
+| Path | Content |
+|---|---|
+| `github-mcp-audit/YYYY-MM/YYYY-MM-DD.jsonl` | Audit lines, one JSON object per line, appended. Same line format as the audit log without the journal. The day is the event's own day. |
+| `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` | Reserved for console-tail batches: one file per batch, never changed afterwards. |
+| `.mcp-receipts/v1/<stream>/<bucket>/<first>-<last>.json` | Receipt of one batch: `{stream, first, last, sha256, paths, schema: 1}`. `<bucket>` is `first` divided by 4096, rounded down, written with 8 digits (`00000000`, `00000001`, ...). |
+| `.mcp-receipts/v1/<stream>/frontier.json` | Checkpoint: `{schema: 1, through, sha256, receipts}` = last record number published, digest of that batch, number of receipts. |
+
+Data, receipt and checkpoint of a batch are always in **one commit**. Publishing reads the checkpoint and one
+receipt path; it does not list the receipt folders.
+
+Older streams may have receipts directly in `.mcp-receipts/v1/<stream>/` (no bucket folder, no `frontier.json`).
+They are still accepted: the folder is listed once, and the next batch writes the checkpoint. That listing
+accepts at most 8,192 entries (`legacy_inventory_limit` above that).
+
+Do not edit, move or delete anything under `.mcp-receipts/`. The receipts are the proof of what was already
+published.
+
+### Local folder (`AUDIT_SINK=file`)
+
+Inside `AUDIT_FILE_DIR`:
+
+| Path | Content |
+|---|---|
+| `github-mcp-audit/YYYY-MM/YYYY-MM-DD.jsonl` | Audit lines, appended. |
+| `.mcp-receipts/v1/<stream>/<first>-<last>.json` | Receipt of one batch (no bucket folders here). |
+| `.mcp-receipts/v1/<stream>/frontier.json` | Checkpoint `{through, sha, count}`. |
+| `.mcp-receipts/v1/<stream>/offsets.bin` | Binary index that belongs to the checkpoint. |
+| `.mcp-pending-<stream>.json` | Intent: written before a batch touches a day file, removed after its receipt and checkpoint are stored. If it is still there after a crash, the next publish finishes or repairs that batch. |
+| `.mcp-lock-...` | Root claim: the one process that may write this folder right now (see "Claims"). |
+| `.mcp-drain-owner` | Root marker: says the folder belongs to the journal. Written once, when the journal first uses an empty folder. |
+| `.mcp-<uuid>.tmp` | Short-lived scratch file. |
+
+The folder is resolved to its real path when the stream is bound. If the same path later leads somewhere else
+(a replaced link, another disk mounted there), publishing stops with `dest_mismatch` and nothing is written to
+the new place.
+
+A folder that already has files but no `.mcp-drain-owner` is refused with `LEGACY_ROOT_UNMIGRATED`.
+
+### Local files (the journal itself)
+
+Inside `MCP_JOURNAL_DIR`:
+
+| File | Content |
+|---|---|
+| `spool.sqlite3` (+ `-wal`, `-shm`) | The journal: records, sealed batches, streams and how far each is acknowledged. |
+| `audit-owner.sqlite3` (+ `-wal`, `-shm`) | Lock that allows one audit writer per journal. |
+| `.drain-claim-...` | Drain claim: the one drain of this journal. |
+
+The folder is created with owner-only access. On Linux and macOS the journal refuses to open (`JOURNAL_UNSAFE`)
+when the folder or a file belongs to another user or is readable by group or others; on every system when a
+journal file is not a plain file.
+
+Back up or move the journal only while the server is stopped, and always all files together.
+
+## Claims
+
+Two things may be done by one process at a time: draining a journal, and writing a file folder. Each is guarded
+by a claim file with a unique name.
+
+- The owner refreshes its claim every 30 seconds.
+- Another process takes over when the claim was not refreshed for more than 120 seconds, or - on the same
+  machine and boot - when the operating system confirms that the owning process is gone.
+- A second drain on the same journal does nothing, logs `drain_locked` once and waits. It stops nothing and
+  loses nothing.
+- When a stale claim is removed, one line is logged: `journal claim: stale claim removed`.
+- `MCP_JOURNAL_CLAIM_MODE=lease` switches the process checks off; only the 120-second rule is used.
+
+## Console tail (row 12, coming)
+
+> Placeholder. The console tail (`LOCAL_LOG_TAIL`, [LOCAL.md](LOCAL.md)) is still kept in memory and is **not**
+> written through the journal. The durable tail and its switch (`MCP_TAIL_DURABLE`) are being built; this section
+> will describe them. The path `runner-logs/YYYY-MM/pc/<stream>/<first>-<last>.jsonl` above is reserved for it.
+
+## Error codes
+
+The full table, with what to do for each code, is in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#durable-journal-preview). In short:
+
+- **A call fails with `AUDIT_STORAGE_FULL`:** the record could not be stored. A writing call was not run.
+- **A call fails with `OUTCOME_UNKNOWN`:** a writing call ran, but its result could not be stored. Check the
+  target before you repeat it.
+- **`journal drain: audit stream <id> halted: <code> (data kept)`** on stderr: publishing of that stream stopped
+  until you fix the cause and restart the server. Records keep collecting in the journal until it is full.
+- Codes such as `rate_limited`, `github_request_failed`, `disk_full` or `root_locked` are retried by the drain
+  itself with a growing wait (about 1 second, doubling up to 5 minutes; a wait asked for by GitHub is honoured
+  up to one hour).
+
+## Known limits
+
+Open points before this can be on by default:
+
+1. **A stopped stream is only visible on stderr.** `server_info` shows the backlog, but not that a stream is
+   halted or why. A halted stream resumes only after a restart.
+2. **A full journal blocks calls.** When the destination is unreachable for long enough, the journal fills up
+   and calls fail with `AUDIT_STORAGE_FULL` until it drains. This is on purpose (no record is dropped), but it
+   means the audit destination can stop your work.
+3. **Claims are not a distributed lock.** Do not put the journal folder or the file folder on a network share
+   used by several machines. A process that was suspended for more than 120 seconds can lose its claim.
+4. **No automatic repair after a rollback** of the log repository or file folder: `receipt_divergent` needs the
+   manual steps in [journal-recovery.md](journal-recovery.md).
+5. **No automatic move from the ordinary file log.** An existing `AUDIT_FILE_DIR` with day files cannot simply
+   be taken over; the offline migration is a manual, single-stream procedure.
+6. **Old flat receipt folders** are listed once and may not hold more than 8,192 entries.
+7. **Extra files under `.mcp-receipts/`** are not noticed once a checkpoint exists.
+8. **Windows:** the process check for a claim starts PowerShell, which is slow, and folder syncs are not
+   available there.
+9. **Node 20** cannot use the journal at all.
+10. **Console tail** is not durable yet.
+11. **Hosted runner** does not use the journal.
