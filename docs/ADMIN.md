@@ -816,7 +816,7 @@ cookie. Every POST also needs the header `x-admin: 1` and `content-type: applica
 An agent normally does **not** use these endpoints, because it has no session. Agents change the same things through
 GitHub instead:
 - repo variables plus the workflow "ops: apply Worker settings";
-- the secret `PROFILES_CONFIG` plus a deploy;
+- the secret `PROFILES_CONFIG` plus a deploy (see the import note below);
 - for a hand-over: `gh workflow run runner.yml -f reason=handover -f slot=<other slot>`. The live slot is in
   `server_info` → `lifecycle.slot` (`default` or `h`); use the other one (`h`, or `""` for default). A runner the
   Worker wakes after a sleep always starts on the default slot, so do not assume the slot of the last hand-over.
@@ -909,3 +909,9 @@ Run it after changing the page script or its HTML. The page's Content-Security-P
 | An agent is refused and you don't know why | | Open its connection → **Test a call** with the same tool / repo / branch / path; the answer names the rule. |
 | runner check stays "not seen yet" | No runner has started since the token was added. | Click **Hand over runner now**, or wait for the next start. |
 | runner check shows yellow "works · ... · only 60/h" (alert: "extra token X works, but GitHub allows this account only N calls/hour") | GitHub accepted the token but limits that **account** below the normal 5,000 calls/hour (60 is GitHub's number for unauthenticated calls). A new token of the same account does not help. | Logged in as that account: verify an e-mail (github.com/settings/emails), look for a restriction / verification banner, and check `curl -s -H "Authorization: Bearer <token>" https://api.github.com/rate_limit` (`resources.core.limit`). If it stays low, only GitHub Support can lift it. The token keeps working at the lower limit meanwhile. |
+
+## Config import and emergency stop
+
+A deploy with `PROFILES_CONFIG` replaces only listed profiles. Like backup restore, it keeps Emergency stop active. A listed connection requested on stays off and joins the Resume list once. Importing the same settings again does not lift the stop. Only use Resume when ready to restore access.
+
+The authenticated import response reports the number listed (`imported`), the number changed (`changed`), IDs held off (`held_off_by_emergency_stop`) and any wider access by ID (`widened`). The admin event log summarizes widenings, such as a higher tier or a removed limit. The deploy log does not print the full profile details. After initial key seeding, identical normalized rows and unchanged Resume membership cause no profile write, history entry, event or snapshot request. Invalid connection IDs, non-object profiles and invalid tiers reject the import before applying any row.

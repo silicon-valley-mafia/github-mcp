@@ -32,7 +32,7 @@ export const ADMIN_VIEWS = [["overview", "Overview"], ["connections", "Connectio
 const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
 
 import { BACKSTOPS } from "./schedule-backstop.js";
-import { backupsView, backupsAdmin, storeCatalog, restoreState, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
+import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
 import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 
@@ -525,27 +525,38 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     // the optional secret PROFILES_CONFIG: { "default_tier"?: tier, "connections": { "<16-hex id>": profile, ... } }.
     // Listed connections are replaced; others are left as they are. Works whether the admin page is on or off.
     const cfg = b.config && typeof b.config === "object" ? b.config : null;
-    if (!cfg || !cfg.connections || typeof cfg.connections !== "object") return j({ error: "config.connections (object) required" }, 400);
+    if (!cfg || !cfg.connections || typeof cfg.connections !== "object" || Array.isArray(cfg.connections)) return j({ error: "config.connections (object) required" }, 400);
     const ids = Object.keys(cfg.connections);
     const bad = ids.filter((id) => !/^[a-f0-9]{16}$/.test(id));
     if (bad.length) return j({ error: `connection ids must be 16-hex: ${bad.slice(0, 3).join(", ")}` }, 400);
     for (const id of ids) {
-      const t = cfg.connections[id] && cfg.connections[id].tier;
+      const row = cfg.connections[id];
+      if (!row || typeof row !== "object" || Array.isArray(row)) return j({ error: `${id}: profile object required` }, 400);
+      const t = row.tier;
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
+    const result = { ok: true, imported: ids.length };
+    if (!ids.length) return j({ ...result, changed: 0, snapshot: null });
     const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadProfiles(env);
-    for (const id of ids) {
-      const before = profileFor(data, id, env);
-      const wasStored = !!data.connections[id];
-      data.connections[id] = normalizeProfile(cfg.connections[id] || {}, before.tier);
-      pushHistory(data, id, before, profileFor(data, id, env), { reason: "before PROFILES_CONFIG import", stored: wasStored });
-    }
+    if (data.paused && !Array.isArray(data.paused.ids)) return j({ error: "invalid emergency stop state" }, 409);
+    const { widened, heldOff, changed } = applyProfileRows(data, cfg.connections, ids, env, "before PROFILES_CONFIG import", true);
+    if (heldOff.length) result.held_off_by_emergency_stop = heldOff;
+    if (!changed) return j({ ...result, changed: 0, snapshot: null });
+    const wider = Object.entries(widened);
+    if (wider.length) result.widened = widened;
     data.imported_at = new Date().toISOString();
     await saveProfiles(env, data);
-    const s = await env.STATE.get("admin", "json");
-    if (s) { logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)`); await saveState(env, s); }
+    const s = await env.STATE.get("admin", "json") || (wider.length ? { enabled: false, sessions: [], log: [] } : null);
+    if (s) {
+      // Do not copy user-supplied rule values into the event archive.
+      const summary = wider.map(([id, reasons]) => `${id} (${reasons.map(r => r.split(':')[0]).join('; ')})`).join(', ');
+      logEvent(s, `profiles imported from PROFILES_CONFIG: ${ids.length} connection(s)` +
+        (heldOff.length ? `; held off by emergency stop: ${heldOff.length}` : '') +
+        (wider.length ? `; WIDENED ${wider.length}: ${summary}` : ''));
+      await saveState(env, s);
+    }
     const snapshot = await requestSnapshot(env, `PROFILES_CONFIG import (${ids.length})`);
-    return j({ ok: true, imported: ids.length, snapshot });
+    return j({ ...result, changed, snapshot });
   }
   if (b.action === "settings") {
     // Runtime settings sent by the workflow "Worker settings" (and by every deploy): the current GitHub variables.
