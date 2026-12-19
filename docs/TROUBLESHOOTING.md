@@ -188,7 +188,8 @@ means the drain tries again by itself with a growing wait; act only if it does n
 |---|---|---|
 | `LEGACY_ROOT_UNMIGRATED` | the folder has files but no `.mcp-drain-owner` marker (for example day files of the ordinary file log), or the marker is wrong | Halted. Point `AUDIT_FILE_DIR` at a new, empty folder, or follow [journal-recovery.md](journal-recovery.md). Never create the marker by hand. |
 | `root_locked` | another process is writing this folder, or an ordinary file-log writer is active in it | Retried. A claim left by a dead process expires after 120 s. |
-| `disk_full`, `file_io` | no space, or a passing file error | Retried. Free space. |
+| `disk_full` | no space or quota | Retried. Free space. |
+| `file_io` | a file error. Passing ones (busy, interrupted, missing entry, I/O error) are retried; any other one halts | If stderr shows `halted: file_io`: check the disk and the folder, then restart. |
 | `dest_mismatch` | the folder is gone, or its path now leads to another place than when the stream was bound | Halted. Restore the folder or mount; or choose a new folder (new stream). |
 | `receipt_divergent` | receipts, checkpoint, index or day files do not fit the batch | Halted. Restore the folder from one consistent backup; see [journal-recovery.md](journal-recovery.md). |
 | `unsafe_path` | a link or a non-folder inside the destination path | Halted. Remove the link. |
