@@ -1,6 +1,7 @@
 // Local-only. Measure the actual SQL cursor after draining it, not just output rows.
 import { DurableObject } from 'cloudflare:workers';
 import { PcAuditInboxStore } from '../../src/pc-audit-inbox.js';
+import { InboxArchive } from '../../src/pc-inbox-archive.js';
 
 const at = '2026-12-19T00:00:00.000Z';
 const event = {id:'e'.repeat(32),at,body:{at,conn:'a'.repeat(16),tool:'fixture',decision:'deny',code:'denied'}};
@@ -8,6 +9,23 @@ function check(ok) { if (!ok) throw Error('inbox probe failed'); }
 export class Meter extends DurableObject {
   #box;
   #wakeReads;
+  archive() {
+    const env={PC_PROVIDER:'on',PC_AUDIT_INBOX:'on',PC_INBOX_ARCHIVE:'on',PC_INBOX_PAT_TEST:'fixture',
+      PC_INBOX_ARCHIVE_TARGETS:'[{"repo":"example/fixture","auth":"pat","secret":"PC_INBOX_PAT_TEST"}]'};
+    return new InboxArchive(this.ctx.storage,this.#box,env,async()=>Response.json({private:false,visibility:'public'}));
+  }
+  async armArchive() {
+    check(this.#box.submit(event).ok);
+    await this.archive().schedule(true);
+  }
+  async alarm() { await this.archive().alarm(); }
+  async archiveChecked() {
+    const state=await this.archive().status();
+    if(!state.failures)return false;
+    check(state.error==='not_private' && state.next_due && this.#box.status().rows===1 && this.#box.archiveSeal());
+    await this.ctx.storage.deleteAlarm();
+    return true;
+  }
   constructor(ctx, env) {
     super(ctx,env);
     const storage=ctx.storage;
@@ -83,6 +101,11 @@ export async function probeInbox(request,env,path) {
   check((await send('inbox_release',receipt)).released===0);
   check((await send('inbox_fetch')).records.length===0);
   await send('unregister');
+  const archive=env.METER.get(env.METER.idFromName('archive'));
+  await archive.armArchive();
+  for(let i=0;!(await archive.archiveChecked());i++) {
+    check(i<40);await new Promise(resolve=>setTimeout(resolve,100));
+  }
   return new Response('PASS inbox restart, replay, release; 1000 waiting, wake rowsRead='+reads+'; checkFolds passed\n'+
-    'PASS v1.1 inbox fetch -> release -> refetch empty\n');
+    'PASS v1.1 inbox fetch -> release -> refetch empty\nPASS inbox archive alarm retained sealed records on public target\n');
 }

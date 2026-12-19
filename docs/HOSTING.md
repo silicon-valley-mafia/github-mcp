@@ -176,6 +176,8 @@ These integer settings belong to each SQLite store, not to the account or the de
 | `softRecords` | 1 | 750 records |
 | `softBytes` | 1 | 6,291,456 (6 MiB) |
 
-Soft thresholds only report `archive_due` and are capped at the hard settings. There is no daily admission limit. Each RPC counts against shared quotas, including retries. See JOURNAL.md for batching and failure handling.
+Soft thresholds report `archive_due` and are capped at the hard settings. There is no daily admission limit. Each RPC counts against shared quotas, including retries. See JOURNAL.md for batching and failure handling.
+
+**Archive quota (optional, SQLite only).** With `PC_INBOX_ARCHIVE` unset, no archive alarm or GitHub traffic is added. No KV, cron or new binding is needed. Each alarm handles one page of at most 128 records and 256 KiB before adding stream IDs. It produces at most 2 parts and 1 manifest. Per target: up to 2 App calls, 1 privacy check and 3 files × 3 calls (lookup, create, read-back). Three App targets use at most 36 subrequests; a guard refuses a 41st. No redirects. Further pages run on later alarms. Alarm scheduling, verification, deletes and retries consume shared Free quotas; this is not an account-wide reservation or a CPU benchmark.
 
 Bodies are limited to 2,048 bytes. Pages hold at most 128 records and 256 KiB. Waking reads metadata and the two sequence endpoints, not all queued bodies. Workers Free quotas are shared across objects. The local PC probe restarts workerd on the same state directory and checks persistence, retry, release and SQL cursor reads with 1,000 waiting records.

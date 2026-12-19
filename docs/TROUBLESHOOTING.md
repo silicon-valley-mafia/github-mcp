@@ -323,3 +323,11 @@ Before switching, repair gaps and require `seed_equal` yes on every check for 72
 - **All connections identical: no**: the store is unseeded or the serialized documents differ. Check the differing IDs. Metadata, history or formatting alone can also cause a mismatch. Do not edit permissions just to make the comparison pass.
 - **Policy comparison unavailable** or **Policy store unavailable**: check login, storage and bindings, then compare again. A missing source is not an empty policy.
 - **Panel absent / 404**: check `POLICY_COPY=on` and `POLICY_BOOK`. The owner controls also require `POLICY_FOLLOW=on`. Keep the v7 binding and export.
+
+## PC inbox archive (preview)
+
+When enabled, private inbox status includes `archive.last_archive`, cumulative `failures`, `next_due` (Unix milliseconds), `requested`, `error` and `targets` with each repository and its result. A pending target has not been verified. No credential or log content is returned.
+
+- `invalid_config`, `credential`, `installation` or `http_401`/`http_403`: check Worker settings, App installation and Contents access. `not_private` refuses public, internal or mismatched repositories.
+- `seal_changed`: restore the original target list and branch. `divergent`: inspect the exact path and read-back hashes; never overwrite a conflicting part, delete the seal or force a release. `archive_pending` means the PC must wait for the sealed prefix.
+- `unconfirmed`, `release_failed`, `http_429` or server errors: records stay queued. Alarms retry after 1 minute, doubling to 1 hour, honoring longer numeric `Retry-After` seconds. A retry rechecks previously written files. No target is silently skipped. If the switch was disabled, re-enable only after checking configuration and schedule Archive now for a remaining backlog.

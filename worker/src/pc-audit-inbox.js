@@ -240,7 +240,15 @@ export class PcAuditInboxStore {
         more:(records.at(-1)?.seq ?? Math.max(after,m.released_through)) < m.next_seq-1};
     });
   }
-  release(options = {}) {
+  // Only the alarm engine can supply the exact seal to the release transaction.
+  archiveSeal() { return this.#meta().sealed_batch; }
+  seal(batch) {
+    const m=this.#meta();
+    if (m.sealed_batch || batch.stream!==m.stream || batch.first!==m.released_through+1 ||
+        batch.last>=m.next_seq || batch.last<batch.first) throw Error();
+    this.#sql('UPDATE meta SET sealed_batch=? WHERE k=1',JSON.stringify(batch));
+  }
+  release(options = {}, seal = null) {
     if (!plain(options)) return fail('bad_receipt');
     const {stream,through,receipt} = options;
     const result = this.#run(() => this.#storage.transactionSync(() => {
@@ -251,13 +259,19 @@ export class PcAuditInboxStore {
       if (!text || receipt.last !== through) return fail('bad_receipt');
       if (through === m.released_through) return text === m.last_receipt ?
         {ok:true,released:0,released_through:through} : fail('bad_receipt');
+      if (m.sealed_batch!==seal) return fail('archive_pending');
+      if (seal) {
+        const batch=JSON.parse(seal);
+        if (batch.stream!==stream || batch.first!==receipt.first || batch.last!==through ||
+            batch.sha256!==receipt.sha256) return fail('bad_receipt');
+      }
       if (receipt.first !== m.released_through+1) return fail('bad_receipt');
       const released = through-m.released_through;
       const [a] = this.#sql('SELECT COUNT(*) AS n,SUM(length(CAST(body AS BLOB))) AS bytes FROM records WHERE seq<=?',through);
       if (a.n !== released || a.bytes > m.bytes || (released === m.rows && a.bytes !== m.bytes)) throw Error();
       this.#sql('DELETE FROM folds WHERE seq<=?',through);
       this.#sql('DELETE FROM records WHERE seq<=?',through);
-      this.#sql('UPDATE meta SET rows=rows-?,bytes=bytes-?,released_through=?,last_receipt=? WHERE k=1',
+      this.#sql('UPDATE meta SET rows=rows-?,bytes=bytes-?,released_through=?,last_receipt=?,sealed_batch=NULL WHERE k=1',
         released,a.bytes,through,text);
       return {ok:true,released,released_through:through};
     }));

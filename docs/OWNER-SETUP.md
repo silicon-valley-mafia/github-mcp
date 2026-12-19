@@ -294,3 +294,15 @@ Measured 2026-12-04 (same load profile as the Quick Tunnel run of 2026-12-02: 90
 
 Hand-over works in both directions on the named tunnel (slot default to h: runs 47238297481 to 47240109239; h to default:
 47240109239 to 47242411264), each taking over about 60 s after the successor started, with old runners drained and signed off.
+
+## PC inbox archive (preview)
+
+Leave `PC_INBOX_ARCHIVE` unset until owner controls are ready. The additional switch requires `PC_INBOX_ARCHIVE=on`, `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Configure the following on the **Worker**, not in a PC request. Worker secrets can carry the settings across deploys. Runner-only or Actions secrets are not automatically available to the Worker.
+
+`PC_INBOX_ARCHIVE_DAYS` is an integer from 0 to 3650, default 7; 0 disables the age trigger only. `PC_INBOX_ARCHIVE_TARGETS` is a JSON array of 1–3 distinct private repositories with an existing branch (default `main`). Example:
+
+```json
+[{"repo":"example/pc-logs","branch":"main","auth":"pat","secret":"PC_INBOX_PAT_LOGS"},{"repo":"example/second-copy","auth":"app"}]
+```
+
+For `pat`, set the named Worker secret (`PC_INBOX_PAT_` followed by 1–64 uppercase letters, digits or underscores) to a fine-grained token with Contents read/write only on its target. Never put a token in the JSON. For `app`, provide the existing `GH_APP_ID` and `GH_APP_PRIVATE_KEY` as Worker secrets. Install the App on the target with Contents read/write. Each alarm looks up the installation and requests a token restricted to that repository and permission. There is no credential fallback. Keep target order, repository, branch and secret names unchanged while a batch is sealed; rotate the credential value in place.
