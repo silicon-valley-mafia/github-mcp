@@ -130,6 +130,22 @@ Writes to one branch run one at a time, in two layers:
 | Tests fail: "stale pages" / "no docs/commands/notes/<name>.md" | the per-command reference is generated, and every tool of this server needs a hand-written note | write `docs/commands/notes/<name>.md` (sections When to use, Example call, Example reply, Limits and refusals, Related), run `node scripts/gen-commands-doc.mjs`, commit `docs/commands/`. |
 | A variable change has no effect | Worker settings apply after **"ops: apply Worker settings"**; runner variables after the next runner start | Run that workflow, or let the runner restart. |
 
+## PC connector (preview)
+
+See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Actions handover.
+
+| Code | What to do |
+|---|---|
+| `PC_CONFIG` | Check the Worker origin, connection ID and dedicated secret. Unset `MCP_HTTP_PORT`. |
+| `PC_AUTH` | The Worker refused authentication or authorization (401 or 403). Check the shared secret and connection grant before restarting. |
+| `PC_STALE` | A registration, call or response belongs to a different or expired generation. Stop duplicate connectors, wait for the old 60-second lease to expire, then restart. |
+| `PC_PROTOCOL` | Check the `/pc/connect` endpoint and PC v1 compatibility. Check for malformed or duplicate calls and the 8 MiB message limit. |
+| `PC_OFFLINE` | Check connectivity and Worker availability. The foreground connector retries transient failures with backoff; start it manually if it is not running. |
+| `PC_DRAINING` | Shutdown has begun. This new call was refused; wait for a fresh registration. |
+| `PC_BUSY` | The connector already has 16 calls in progress. Wait for capacity. |
+| `PC_BAD_REQUEST` | Send one MCP JSON-RPC 2.0 request with a string or safe integer ID, not a notification or batch. |
+| `OUTCOME_UNKNOWN` | Execution may have finished but the reply could not be confirmed or was too large. Verify the target before retrying a write. |
+
 ## Durable journal (preview)
 
 With `MCP_AUDIT_DURABLE=1` or `MCP_TAIL_DURABLE=1` in local mode ([JOURNAL.md](JOURNAL.md)). "Halted" means: publishing of that

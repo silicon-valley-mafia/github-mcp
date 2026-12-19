@@ -45,6 +45,13 @@ const { httpConfig, makeHttpFront } = await import("./local-http.mjs");
 const http = await import("node:http");
 
 const env = process.env;
+let pc = null;
+if (env.MCP_PC_CONNECT === '1') {
+  try { pc = (await import('./pc-transport.mjs')).pcTransport(env); }
+  catch { console.error('PC_CONFIG'); process.exit(1); }
+  // The bearer belongs to this transport only, never the tools or child processes.
+  delete env.MCP_PC_TOKEN;
+}
 const durable = env.MCP_AUDIT_DURABLE === '1';
 const durableTail = env.MCP_TAIL_DURABLE === '1';
 let tailHooks = null;
@@ -239,7 +246,7 @@ function finish(left) {
     ? Promise.race([lastWrites(), new Promise((r) => setTimeout(r, left ? left(true) : shutdownMs(env)))])
     : Promise.resolve())
     .then(() => (closed ? null : flushStream(process.stdout, left ? left() : shutdownMs(env))))
-    .finally(() => process.exit(0));
+    .finally(() => process.exit(pc ? process.exitCode || 0 : 0));
   return finishing;
 }
 // Tail on (re-review #459 blocker 3): an orderly signal first lets the admitted calls end and only then detaches
@@ -269,7 +276,21 @@ function finishAfterPending(signal) {
 process.on("SIGTERM", finish);
 process.on("SIGINT", finish);
 
-if (httpCfg.enabled) {
+if (pc) {
+  const { connectPC, localCalls } = await import('./pc-connector.mjs');
+  const execute = localCalls({ serve, runnerKey, audit: gate || audit.enabled, diag,
+    connection_id: pc.connection_id, tailLine: tailHooks?.tailLine });
+  const connector = connectPC({ transport: pc, execute, log });
+  let signal;
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.removeListener(sig, finish);
+    process.on(sig, () => { signal ??= sig.toLowerCase(); connector.stop().catch(() => {}); });
+  }
+  try { await connector.done; }
+  catch (e) { log(e.code || 'PC_PROTOCOL'); process.exitCode = 1; }
+  diag('stopping', { signal: signal || 'other', pending: 0 });
+  await finish();
+} else if (httpCfg.enabled) {
   front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: gate || audit.enabled, version: SERVER_VERSION, log });
   const srv = http.createServer((req, res) => {
     const t0 = Date.now();
