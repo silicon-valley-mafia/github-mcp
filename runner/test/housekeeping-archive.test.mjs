@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { makeExtraTools } from '../extra-tools.mjs';
+import { buildZip } from '../folder-tools.mjs';
+import { gitBlobSha, makeGh, sha256 } from '../aggregator.mjs';
+delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;
+delete process.env.LOG_KEEP_REPO;
+
+process.env.ALLOWED_OWNERS = 'me';
+process.env.HOUSEKEEPING_BACKUP_REPO = 'me/store';
+const zip = buildZip([{ name: 'job.txt', data: Buffer.from('ok'), unixMode: 0o100644 }]);
+const args = { owner: 'me', repo: 'src', confirm: 'me/src', keep_latest: 0, dry_run: false };
+function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {} } = {}) {
+  const downloads = [];
+  const events = [], files = new Map(), rows = [];
+  const runs = [3, 2, 1].map(id => ({ id, run_attempt: attempts, status: 'completed', created_at: '2026-12-01T00:00:00Z' }));
+  const gh = async (method, url) => {
+    if (url.includes('/runs?')) return { data: { workflow_runs: runs, total_count: 3 } };
+    if (url === '/repos/me/store') return { data: { private: !publicRepo } };
+    const id = Number(url.match(/runs\/(\d+)/)?.[1]);
+    if (method === 'DELETE') { events.push(`delete ${id}`); return { status: 204 }; }
+    if (url.includes('/git/blobs/')) return [...files.values()].find(b => url.endsWith(gitBlobSha(b)));
+    if (url.includes('/artifacts?')) return { data: { artifacts: [{ id: 21 }] } };
+    if (url.endsWith('/logs')) {
+      downloads.push(url);
+      const code = failures[url];
+      if (code) throw Object.assign(new Error('download'), { status: code });
+      if (failures[id]) throw Object.assign(new Error('download'), { status: failures[id] });
+      return body;
+    }
+    if (id) return { data: { ...runs.find(r => r.id === id), run_attempt: changed ? attempts + 1 : attempts } };
+    const [path, ref] = url.split('/contents/')[1].split('?ref=');
+    if (ref === 'base' || ref === 'main') return { data: [...files].map(([p, b]) => ({ type: 'file', sha: gitBlobSha(b), name: p.split('/').pop() })) };
+    assert.equal(ref, 'saved');
+    events.push('verify');
+    return corrupt ? Buffer.from('wrong') : files.get(path);
+  };
+  const commit = async (_, { build }) => {
+    if (rejectCommit) throw new Error('failed');
+    for (const { path, bytes } of await build('base')) {
+      assert.match(path, /^actions-logs\/me\/src\/2026-12\/part-\d{4}\.(zip|jsonl)$/);
+      assert.ok(!files.has(path));
+      files.set(path, bytes);
+      if (path.endsWith('.jsonl')) rows.push(...bytes.toString().trim().split('\n').map(s => JSON.parse(s)));
+      else assert.ok(bytes.length < (limit || 95000000));
+    }
+    events.push('commit');
+    onCommit?.();
+    return { commit: 'saved' };
+  };
+  const tools = makeExtraTools({ gh, sleep, archiveOptions: { limit, commit } });
+  return { clean: opts => tools.actions_cleanup({ ...args, ...opts }), events, rows, files, downloads };
+}
+
+test('commit and verify both files before deleting; only 410 counts as expired', async () => {
+  const f = fake({ failures: { 2: 410, 1: 404 } });
+  const result = await f.clean();
+  assert.deepEqual(f.events, ['commit', 'verify', 'verify', 'delete 3', 'delete 2']);
+  assert.equal(f.rows[0].sha256, sha256(zip));
+  assert.equal(f.rows[0].bytes, zip.length);
+  assert.equal(f.rows[1].logs, 'expired');
+  assert.deepEqual(result.logs_missing, [1]);
+  assert.equal(result.errors.length, 0);
+});
+test('size includes ZIP headers and strict boundary; no overwrite', async () => {
+  const f = fake({ limit: 22 + 2 * (zip.length + 90) });
+  assert.equal((await f.clean()).deleted_runs, 3);
+  assert.equal(f.files.size, 6);
+});
+test('commit, read-back, oversize or changed attempt failures prevent deletion', async () => {
+  for (const options of [{ rejectCommit: true }, { corrupt: true }, { limit: 50 }, { changed: true }]) {
+    const f = fake(options);
+    assert.equal((await f.clean()).deleted_runs, 0);
+    assert.ok(!f.events.some(s => s.startsWith('delete')));
+  }
+});
+test('public sink refused; dry run has no side effects', async () => {
+  const f = fake({ publicRepo: true });
+  await f.clean({ dry_run: true });
+  await assert.rejects(f.clean(), /private/);
+  assert.deepEqual(f.events, []);
+});
+test('rate limits stop and delete budget returns resumable cursor', async () => {
+  const f = fake({ failures: { 3: 429 } });
+  assert.ok((await f.clean()).stopped);
+  assert.deepEqual(f.events, []);
+  const batch = await fake().clean({ max_deletes: 1 });
+  assert.equal(batch.below_run_id, 3);
+  assert.equal(batch.deleted_runs, 1);
+  assert.equal(batch.done, false);
+});
+
+test('all attempts must verify, including across part boundaries', async () => {
+  const f = fake({ attempts: 2, limit: 22 + 2 * (zip.length + 90) });
+  assert.equal((await f.clean({ max_deletes: 1 })).deleted_runs, 1);
+  assert.deepEqual(f.downloads, [1, 2].map(n => `/repos/me/src/actions/runs/3/attempts/${n}/logs`));
+  assert.deepEqual(f.rows.map(r => r.logs), ['3-1.zip', '3-2.zip']);
+  assert.deepEqual(f.events, ['commit', 'verify', 'verify', 'commit', 'verify', 'verify', 'delete 3']);
+  const bad = fake({ attempts: 2, failures: { '/repos/me/src/actions/runs/3/attempts/2/logs': 404 } });
+  const result = await bad.clean({ max_deletes: 1 });
+  assert.equal(result.deleted_runs, 0);
+  assert.deepEqual(result.logs_missing, [3]);
+});
+
+test('drain verified group after deadline, never re-download archived attempts', async t => {
+  let now = 100;
+  t.mock.method(Date, 'now', () => now);
+  const f = fake({ onCommit: () => { now += 90000; } });
+  assert.equal((await f.clean()).deleted_runs, 3);
+  assert.equal((await f.clean()).deleted_runs, 3);
+  assert.equal(f.downloads.length, 3);
+  assert.equal(f.files.size, 2);
+});
+
+test('logs_artifacts verifies before deleting artifacts or logs; repeat uses manifests', async () => {
+  const f = fake();
+  const result = await f.clean({ mode: 'logs_artifacts' });
+  assert.equal(result.deleted_logs, 3);
+  assert.equal(result.deleted_artifacts, 3);
+  assert.deepEqual(f.events.slice(0, 3), ['commit', 'verify', 'verify']);
+  await f.clean({ mode: 'logs_artifacts' });
+  assert.equal(f.downloads.length, 3);
+  assert.equal(f.files.size, 2);
+});
+
+test('invalid or truncated downloads retain source; permission failure throws immediately', async () => {
+  for (const body of [Buffer.from('not a zip'), zip.subarray(0, -1)]) {
+    const f = fake({ body });
+    assert.equal((await f.clean()).deleted_runs, 0);
+    assert.deepEqual(f.events, []);
+  }
+  await assert.rejects(fake({ failures: { 3: 403 } }).clean(), /403/);
+});
+
+test('no client-side opt-out in either mode, even with no backup configured', async () => {
+  for (const mode of ['runs', 'logs_artifacts']) {
+    await assert.rejects(fake().clean({ mode, archive_logs: false }), /Deletion refused/);
+    delete process.env.HOUSEKEEPING_BACKUP_REPO;
+    try { await assert.rejects(fake().clean({ mode }), /Deletion refused/); }
+    finally { process.env.HOUSEKEEPING_BACKUP_REPO = 'me/store'; }
+  }
+});
+
+test('unarchived deadline inside spacing gap is not a rate limit and retains the cursor', async t => {
+  let now = 100;
+  t.mock.method(Date, 'now', () => now);
+  process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
+  try {
+    const f = fake({ sleep: async () => { now += 90000; } });
+    const result = await f.clean({ archive_logs: false });
+    assert.equal(result.deleted_runs, 1);
+    assert.equal(result.stopped, undefined);
+    assert.equal(result.remaining, 2);
+  } finally { delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED; }
+});
+
+test('raw streaming cap rejects oversized downloads', async () => {
+  const gh = makeGh('fake', async () => new Response(zip));
+  await assert.rejects(gh('GET', '/fake', undefined, { raw: true, maxRawBytes: zip.length - 1 }), /size limit/);
+  assert.deepEqual(await gh('GET', '/fake', undefined, { raw: true, maxRawBytes: zip.length }), zip);
+});

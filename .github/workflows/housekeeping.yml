@@ -26,6 +26,10 @@ on:
       workflow:
         description: "Optional: only this workflow file (e.g. ci.yml)"
         required: false
+      archive_logs:
+        description: "Archive and verify logs before deletion when a backup repository is configured"
+        type: boolean
+        default: true
       dry_run:
         description: "Only report what would be deleted"
         type: boolean
@@ -79,6 +83,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           KEEP: ${{ inputs.keep_latest }}
           WORKFLOW: ${{ inputs.workflow }}
+          ARCHIVE_LOGS: ${{ inputs.archive_logs }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: node runner/housekeeping.mjs
       - name: "Weekly clean-up (HOUSEKEEPING_SCHEDULE)"

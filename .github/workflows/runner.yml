@@ -174,6 +174,8 @@ jobs:
           USAGE_ROLLUP: ${{ vars.USAGE_ROLLUP }}
           USAGE_DIR: ${{ vars.USAGE_DIR }}
           # #172 (b): copy this runner's finished job logs to this repo (unset = off).
+          HOUSEKEEPING_BACKUP_REPO: ${{ vars.HOUSEKEEPING_BACKUP_REPO }}
+          HOUSEKEEPING_ALLOW_UNARCHIVED: ${{ vars.HOUSEKEEPING_ALLOW_UNARCHIVED }}
           LOG_KEEP_REPO: ${{ vars.LOG_KEEP_REPO }}
           # fetch_url default target repo (name only, owner = first ALLOWED_OWNERS entry); unset = github-mcp-artifacts-1.
           FETCH_URL_REPO: ${{ vars.FETCH_URL_REPO }}
