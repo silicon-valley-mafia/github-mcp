@@ -2142,7 +2142,8 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   const codeOnly = (t) => t.split("\n").map((l) => l.replace(/\s*\/\/.*$/, "")).join("\n");
   for (const f of fs.readdirSync(srcDir, { recursive: true }).filter((x) => /\.m?js$/.test(x))) {
     const t = codeOnly(fs.readFileSync(nodePath.join(srcDir, f), "utf8"));
-    assert.doesNotMatch(t, /\bPOLICY_BOOK\b/, f + ': no Book binding lookup in this slice');
+    if (base(f) !== 'policy-copy.js') assert.doesNotMatch(t, /\bPOLICY_BOOK\b/, f + ': binding restricted to comparison module');
+    else assert.doesNotMatch(t, /\.commit\(|\.put\(|\.delete\(|\bpolicyTxn\b|\bsaveProfiles\b/);
     // 3d: the binding is named only by timed-mirror.js (the one call site); settings TIMED_SHADOW_* are not the binding
     if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);

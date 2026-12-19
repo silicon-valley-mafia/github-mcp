@@ -93,6 +93,12 @@ PC calls still pass server checks first. PC protocol v1 supplies no client key I
 
 The Worker still reads and writes the same `profiles` KV document. One internal function (`policyTxn`) commits changes from initial key seeding, config import, reconnect offers, connection saves/resets/history loads, App commands, presets, code guard, Emergency stop, Resume, backup restore, OAuth sign-in, and OAuth cleanup (revoke or sweep). The save path adds no lock or retry. No setup or change to existing connections is required.
 
-`PolicyBook` exists as a private SQLite Durable Object but is **unused**. Its binding does not copy, read or publish permissions. KV remains authoritative for all reads and saves, including Emergency stop. There is no switch to turn on or profile migration to run.
+`PolicyBook` is an optional **comparison copy**, never the writer. With `POLICY_COPY=on` and the `POLICY_BOOK` binding, the Worker copies the exact KV text every 5 minutes and on request. Only changed copies advance the seed revision and timestamp. Identical seeds write no rows. The internal CAS commit counter, unlike seed, advances on every accepted commit. KV remains authoritative for every read and save, including Emergency stop. No rule migration or switch of writer takes place.
+
+### Decisions for a later change of writer
+
+- S4-1: Verify Stop and Resume with automated fixtures only, never a live trial.
+- S4-2: Once the Book is authoritative, an unreachable Book must refuse ordinary Save with “policy storage unavailable, nothing changed”. Stop and sign-ins must still work. Today a comparison outage does not block a KV save.
+- S4-3: Only the owner may switch writers from the admin page after “All connections identical: yes”. No such switch exists in this release. For any future live probe, identify the sign-in by the exact name `e2e-oauth probe`, not a previous connection ID. Each sign-in creates a new ID.
 
 The Worker tests compare the serialized write and SHA-256 digests of untouched rows, including older formats and unknown fields. A connection inheriting defaults has no stored row. These checks use fixtures, not live permissions. As before, saving a connection replaces that row; Stop targets enabled connections and Resume targets those recorded by Stop. The checks do not run on MCP calls.

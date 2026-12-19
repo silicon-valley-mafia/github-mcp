@@ -2,12 +2,25 @@
 // i.e. exactly the RPC path the production binding will use later. GET /health -> "ok" (no object touched);
 // GET /run?name=<object> -> JSON of the stub calls.
 export { TimedShadow } from "../src/timed-shadow-entry.js";
+export { PolicyBook } from '../src/policy-book-entry.js';
 
 const ID = "aaaaaaaaaaaaaaaa";
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === '/book') {
+      const book = env.POLICY_BOOK.get(env.POLICY_BOOK.idFromName(crypto.randomUUID()));
+      const text = ` {"connections":{"${ID}":{ "label":"local-marker", "old":1.0 }}}\r\n`;
+      const seeded = await book.seed(text);
+      const replay = await book.seed(text);
+      const status = await book.status();
+      const proof = await book.digests(['bbbbbbbbbbbbbbbb']);
+      const same = (await book.read()).text === text;
+      const stale = await book.commit(null,'{}');
+      const accepted = await book.commit(status.digest,'{}');
+      return Response.json({seeded,replay,status,proof,same,stale,accepted});
+    }
     if (url.pathname !== "/run") return new Response("not found", { status: 404 });
     const stub = env.TIMED_SHADOW.get(env.TIMED_SHADOW.idFromName(url.searchParams.get("name") || "probe"));
     const out = {};
