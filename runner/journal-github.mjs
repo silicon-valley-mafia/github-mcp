@@ -1,5 +1,6 @@
 // Standalone projection: callers retain the sealed batch until row 10 verifies and acknowledges it.
-import {daySeparator,projectBytes,receiptPath,parseReceipt,verifyReceipt,frontier} from './journal-receipt.mjs';
+import {daySeparator,projectBytes,receiptPath,parseReceipt,verifyReceipt,frontier,shardedReceiptPath,checkpointPath,
+  buildCheckpoint,parseCheckpoint} from './journal-receipt.mjs';
 
 const halt=code=>({state:'halted',code});
 const retry=code=>({state:'retry',code});
@@ -64,7 +65,9 @@ export async function publishBatch(gh,batch){
     /[\x00-\x20\x7f~^:?*\\[]|\.\.|@\{/.test(branch))return halt('dest_mismatch');
   let projection;
   try{projection=projectBytes(batch);}catch{return halt('invalid_batch');}
-  const {files,receipt,sink}=projection, marker=receiptPath(receipt), ref=encode(branch);
+  // New receipts go to the sharded path; flat is the legacy layout (read only).
+  const {files,receipt,sink}=projection, marker=shardedReceiptPath(receipt), flat=receiptPath(receipt), ref=encode(branch);
+  const checkpoint=checkpointPath(receipt.stream);
   let uncertain=false;
   try{
     // At most five attempted updates, plus a final read-only reconciliation.
@@ -78,22 +81,48 @@ export async function publishBatch(gh,batch){
       const api=async(method,path,body)=>(await gh(method,root+path,body)).data;
       const head=oid((await api('GET','/git/ref/heads/'+ref))?.object?.sha);
       const base=oid((await api('GET','/git/commits/'+head))?.tree?.sha);
-      const directory=walker(api,base),folder=marker.slice(0,marker.lastIndexOf('/'));
-      const receipts=await directory(folder);
-      for(const e of receipts.values())if(e.type!=='blob'||e.mode!=='100644')return divergent();
-      const status=frontier([...receipts.keys()].map(p=>folder+'/'+p),receipt);
-      if(status==='divergent')return divergent();
+      const directory=walker(api,base),folder=flat.slice(0,flat.lastIndexOf('/'));
+      // One file at the pinned head, without listing its folder. null = not there.
+      const fetchFile=async path=>{
+        try{return Buffer.from(await gh('GET',`${root}/contents/${encode(path)}?ref=${head}`,undefined,
+          {raw:true,accept:'application/vnd.github.raw'}));}
+        catch(e){if(e?.status===404 || e?.code==='http_404')return null;throw e;}
+      };
       const read=async path=>{
         const slash=path.lastIndexOf('/');
         const entry=(await directory(path.slice(0,slash))).get(path.slice(slash+1));
         if(!entry)return null;
         if(entry.type!=='blob' || entry.mode!=='100644')return false;
-        try{return Buffer.from(await gh('GET',`${root}/contents/${encode(path)}?ref=${head}`,undefined,
-          {raw:true,accept:'application/vnd.github.raw'}));}
-        catch(e){if(e.status===404)return false;throw e;}
+        return await fetchFile(path)??false;
       };
+      // The checkpoint decides. Only a stream without one (new, or the legacy flat layout)
+      // is listed, once: its first publication from here writes the checkpoint.
+      const saved=await fetchFile(checkpoint);
+      let status,raw,count;
+      if(saved){
+        const at=parseCheckpoint(saved);
+        if(!at)return divergent();
+        count=at.receipts;
+        if(receipt.last<=at.through){
+          raw=await fetchFile(marker)??await fetchFile(flat);
+          if(!raw || (receipt.last===at.through && at.sha256!==receipt.sha256))return divergent();
+          status='present';
+        }else if(receipt.first===at.through+1){
+          // A checkpoint that was set back (bad restore, edit) must not append the rows again:
+          // the receipt itself is asked for, by its exact path.
+          raw=await fetchFile(marker);
+          status=raw?'present':'new';
+        }
+        else return divergent();
+      }else{
+        const receipts=await directory(folder);
+        for(const e of receipts.values())if(e.type!=='blob'||e.mode!=='100644')return divergent();
+        status=frontier([...receipts.keys()].map(p=>folder+'/'+p),receipt);
+        if(status==='divergent')return divergent();
+        count=receipts.size;
+        if(status==='present')raw=await read(flat);
+      }
       if(status==='present'){
-        const raw=await read(marker);
         if(!raw || !verifyReceipt(parseReceipt(raw),receipt))return divergent();
         for(const [path,part] of files){
           const current=await read(path);
@@ -109,6 +138,8 @@ export async function publishBatch(gh,batch){
         updates.set(path,old?.length?Buffer.concat([old,daySeparator(old.at(-1)),part]):part);
       }
       updates.set(marker,Buffer.from(JSON.stringify(receipt)+'\n'));
+      updates.set(checkpoint,Buffer.from(JSON.stringify(buildCheckpoint(
+        {through:receipt.last,sha256:receipt.sha256,receipts:count+1}))+'\n'));
       // Recheck privacy without ever addressing the repository by its mutable name.
       const named=await api('GET','');
       if(named?.id!==repo_id || named.private!==true)return halt('dest_mismatch');
