@@ -7,7 +7,7 @@ import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
 import { leadingFlags } from "./regex-flags.mjs";
 import zlib from "node:zlib";
-import { archiveTarget, archiveGroups } from './housekeeping-archive.mjs';
+import { archiveTarget, archiveGroups, rateLimited } from './housekeeping-archive.mjs';
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind, regexBudget } from "./text-edits.mjs";
@@ -318,7 +318,7 @@ export const EXTRA_TOOLS = [
       keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
       workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
       dry_run: bool("Only report (default true); pass false to delete"),
-      archive_logs: bool("Verify log ZIPs before deleting (default on with a configured private backup)"),
+      archive_logs: bool("Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy"),
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("logs_artifacts: continue with runs whose id is below this (from the previous answer)"),
@@ -591,6 +591,8 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       };
       if (dry) {
         if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a));
+        if (out.archive_ready) out.archive_version = 2;
+        if (a.archive_logs === false) out.allow_unarchived = process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on';
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
         out.done = !unseen;
         if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }
@@ -602,11 +604,12 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
       const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
       const sink = await archiveTarget(gh, a);
-      if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0 });
+      if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0, logs_missing: [] });
+      let exhausted = false;
       const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
       const del = async (url) => {
         if (used > 0) await sleep(GAP_MS);
-        if (Date.now() >= deadline || used >= budget) { stopped = 'Batch budget reached'; return false; }
+        if ((!sink && Date.now() >= deadline) || used >= budget) { exhausted = true; return false; }
         used++;
         try {
           const r = await gh("DELETE", url, undefined, { allow: [404, 410] });
@@ -618,9 +621,10 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
           return false;
         }
       };
-      while (!stopped && used < budget && Date.now() < deadline) {
+      // The archive generator controls admission by time. Drain an already verified group even after deadline.
+      while (!stopped && !exhausted && used < budget && (sink || Date.now() < deadline)) {
         const item = await queue.next();
-        if (item.done || Date.now() >= deadline) break;
+        if (item.done || (!sink && Date.now() >= deadline)) break;
         const { run, skip } = item.value;
         if (skip) { last = run.id; continue; }
         if (sink) {
@@ -628,7 +632,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
             const current = (await gh('GET', `${base}/runs/${run.id}`)).data;
             if (current.status !== 'completed' || current.run_attempt !== run.run_attempt) throw new Error('Run changed');
           } catch (e) {
-            if ([403, 429].includes(e.status)) { stopped = 'Run access or rate limit'; break; }
+            if (rateLimited(e)) { stopped = 'Run rate limit'; break; }
             out.errors.push(`Run ${run.id}: cannot confirm unchanged attempt`);
             last = run.id; continue;
           }
@@ -641,14 +645,14 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
           const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
           if (used + ids.length + 1 > budget && used > 0) break;
           for (const id of ids) {
-            if (stopped || used >= budget || Date.now() >= deadline) break;
+            if (stopped || exhausted || used >= budget || (!sink && Date.now() >= deadline)) break;
             if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
           }
-          if (used >= budget || Date.now() >= deadline) break;
+          if (exhausted || used >= budget || (!sink && Date.now() >= deadline)) break;
           if (stopped) break;
           if (await del(`${base}/runs/${run.id}/logs`)) out.deleted_logs++;
         }
-        if (!stopped) last = run.id;
+        if (!stopped && !exhausted) last = run.id;
       }
       const processed = last === null ? 0 : cand.findIndex((r) => r.id === last) + 1;
       out.remaining = cand.length - processed;

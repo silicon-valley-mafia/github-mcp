@@ -51,7 +51,7 @@ const say = (s) => { console.log(s); if (process.env.GITHUB_STEP_SUMMARY) append
 await callTool("wake_runner", {});
 
 // Back up the records of the runs that may be deleted (BACKUP_REPO, e.g. the private artifacts repo). A failed backup
-// stops here: nothing is deleted without its record. No BACKUP_REPO = old behaviour (delete without a backup).
+// stops here. Only the runner's owner-controlled escape hatch permits unarchived cleanup.
 const backupRepo = String(process.env.BACKUP_REPO || "").trim();
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const hide = (s) => String(s).replace(new RegExp(esc(target), "gi"), "<repo>").replace(backupRepo ? new RegExp(esc(backupRepo), "gi") : /$^/, "<backup repo>").slice(0, 300);
@@ -70,20 +70,26 @@ if (!args.dry_run) {
     }
     const meta = info.data?.data ?? info.data;
     if (meta?.private !== true || meta.visibility && meta.visibility !== 'private') throw new Error('An accessible private backup repository is required');
-    if (args.archive_logs) {
+    {
       const probe = await callTool('actions_cleanup', { ...args, dry_run: true });
-      if (probe.data?.archive_ready !== true) throw new Error('Archive preflight failed; check runner version, configuration and permissions');
+      if (args.archive_logs ? probe.data?.archive_version !== 2 : !probe.data?.allow_unarchived) {
+        throw new Error('Archive preflight failed; enable archiving and check runner version, configuration and permissions');
+      }
     }
     const b = await backupRuns({ callTool, owner: args.owner, repo: args.repo, keep: args.keep_latest, workflow: args.workflow || "",
       backupRepo, waitMs: Number(process.env.RETRY_MS) || 20000 });
     if (b.error) { say(`**FAIL** (backup; nothing was deleted): ${hide(b.error)}`); process.exit(1); }
     say(`- backed up: ${b.records} run records in ${b.files} file(s) before deleting`);
   } else {
-    say("- no BACKUP_REPO: deleting without a backup of the run records");
+    if (process.env.ARCHIVE_LOGS === 'true') throw new Error('Archiving requires a private backup repository');
+    args.archive_logs = false;
+    const probe = await callTool('actions_cleanup', { ...args, dry_run: true });
+    if (!probe.data?.allow_unarchived) throw new Error('Deletion refused: configure a private backup repository');
   }
 }
 const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
 let failures = 0;
+let missing = 0;
 let last = null;
 for (let i = 0; i < 60; i++) {
   const r = await callTool("actions_cleanup", args);
@@ -95,9 +101,11 @@ for (let i = 0; i < 60; i++) {
   }
   last = r.data;
   failures += last.errors?.length || 0;
+  missing += last.logs_missing?.length || 0;
   tot.batches++;
   tot.runs += last.deleted_runs || 0; tot.logs += last.deleted_logs || 0; tot.artifacts += last.deleted_artifacts || 0;
   if (last.dry_run || last.done) break;
+  if (last.errors?.length && !last.below_run_id && !last.stopped) break;
   if (last.stopped) { await sleep(60000); }
   if (last.below_run_id) args.below_run_id = last.below_run_id;
   else if (!last.stopped && !last.remaining) delete args.below_run_id;
@@ -107,5 +115,6 @@ say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`)
 say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
 if (args.dry_run) say(`- would process: ${last.candidates} runs`);
 else say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches; done: ${last.done}; errors in last batch: ${last.errors.length}`);
+if (missing) say(`- retained runs with missing logs (404): ${missing}`);
 if (failures) say(`- errors across batches: ${failures}; retry from the top`);
 if (!args.dry_run && (!last.done || failures)) process.exit(1);

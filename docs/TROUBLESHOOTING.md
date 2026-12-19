@@ -1,12 +1,5 @@
 # Troubleshooting
 
-## Housekeeping skipped runs or failed before deletion
-
-Check that the runner and workflow use the same private `HOUSEKEEPING_BACKUP_REPO` (fallback `LOG_KEEP_REPO`),
-with Contents read/write and Actions read/write on the source. Restart stale runners. Retry from the top after rate
-limits or verification failures. HTTP 404 is not proof of expiration; only 410 is. For a single ZIP too large for
-a part (95,000,000 bytes including headers is already too big), retain the run and archive manually. Never publish logs.
-
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: a symptom -> cause -> fix list for the hosted server (Worker + Actions runner) and local mode.
@@ -14,6 +7,14 @@ Find the symptom, check the cause, apply the fix. First check is always the heal
 `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/health` (no key needed) shows `runner`: `up` /
 `starting` / `sleeping`. With your key (header `Authorization`, value `Bearer` + space + key) it also shows which
 secrets are set (true / false only), the layout and the cached tool count.
+
+## Housekeeping skipped runs or failed before deletion
+
+Check that runner and workflow use the same private `HOUSEKEEPING_BACKUP_REPO` (fallback `LOG_KEEP_REPO`),
+with Contents read/write and Actions read/write on the source. Restart stale runners. Fix permission 403s before
+retrying. A verified manifest and matching part cover that attempt on retries. Otherwise HTTP 404 retains the run
+in `logs_missing` without failing the job; only 410 means expired. Retain oversized attempts (95,000,000 bytes
+including headers is already too big). Do not enable `HOUSEKEEPING_ALLOW_UNARCHIVED=on`: it deletes logs without a copy.
 
 ## Connecting
 

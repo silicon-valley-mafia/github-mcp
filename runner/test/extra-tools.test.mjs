@@ -6,6 +6,9 @@ import { EXTRA_TOOLS, makeExtraTools, untar } from "../extra-tools.mjs";
 import { addExtraTools, buildHandler } from "../server.mjs";
 
 process.env.ALLOWED_OWNERS = "me";
+// These legacy cleanup fixtures exercise the explicit owner opt-out; default refusal is tested separately.
+process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
+delete process.env.HOUSEKEEPING_BACKUP_REPO; delete process.env.LOG_KEEP_REPO;
 
 // Fake GitHub: routes = [[method, regex, handler(url, body, opts)]]; unknown calls fail like a 404.
 function fakeGh(routes) {

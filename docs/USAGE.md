@@ -368,7 +368,7 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | keep_latest | newest runs never touched (default 5; counted over all runs, or over `workflow` when given) |
 | workflow | optional workflow file name or id, e.g. `ci.yml` |
 | dry_run | **default true**: only reports what would go. Pass `false` to delete |
-| archive_logs | Default on if a backup is configured. Explicit false disables log protection. True requires a private sink. |
+| archive_logs | Default on. Both modes refuse real deletion without a private backup and active archiving. Only owner-set `HOUSEKEEPING_ALLOW_UNARCHIVED=on` (default off) permits bypass: **deletes logs without a copy**. |
 | backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | `logs_artifacts` only: continue below this run id (returned by the previous batch) |
@@ -390,15 +390,18 @@ repository, every real (non-dry) clean-up first commits the records of the runs 
 `actions-runs/<owner>/<repo>/<yyyy-mm-dd>T<hhmm>Z-pN.jsonl` (id, workflow name and file, run number / attempt, event,
 status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted.
 The destination must be **private**. Both cleanup modes also archive full logs by default (manual `archive_logs`
-checkbox; scheduled cleanup uses the default). Artifacts are not copied. With neither variable set there is no backup.
+checkbox; scheduled cleanup uses the default). Artifacts are not copied. Without a destination deletion is refused by default.
 
 Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, strictly under 95,000,000 bytes)
-contains `<run_id>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
+contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
 and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
 as `logs: expired`; other download failures, oversized logs and failed verification leave the run untouched.
 In either mode pass back `below_run_id` when returned; if unfinished without a cursor, retry from the top after
-any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top. An interrupted
-batch can leave duplicate verified copies. Dry runs never write archives or delete anything.
+any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top.
+Each attempt must be verified or recorded expired. Monthly manifest entries with matching part blob IDs are reused
+without downloading logs again. A 404 without a matching entry retains the run in `logs_missing` and is not a job
+failure. Verified groups (up to 12 runs) finish after the deadline, subject to the delete cap. Permission errors
+fail immediately. Dry runs never write archives or delete anything.
 
 **Weekly (optional):** the same workflow also runs every Sunday at 02:30 UTC. It cleans the repositories listed
 in the repository variable `HOUSEKEEPING_SCHEDULE` (Settings → Secrets and variables → Actions → Variables),
