@@ -45,6 +45,12 @@ const { httpConfig, makeHttpFront } = await import("./local-http.mjs");
 const http = await import("node:http");
 
 const env = process.env;
+let rules;
+if (env.MCP_RULES_FILE !== undefined) {
+  const { loadLocalRules } = await import('./local-rules.mjs');
+  try { rules = loadLocalRules(env); }
+  catch (e) { console.error(e.message); process.exit(1); }
+}
 let pc = null;
 if (env.MCP_PC_CONNECT === '1') {
   try { pc = (await import('./pc-transport.mjs')).pcTransport(env); }
@@ -217,6 +223,8 @@ const chain = withIdempotency(withTokenChoice(withQueue(withCallContext((req, re
 const serve = gate ? (req, res, capture) => capture
   ? withAudit(chain, { enabled: true, add: events => capture(events[0]) }, keyOk)(req, res)
   : chain(req, res) : withAudit(chain, audit, keyOk);
+// All transports, including durable tail and PC, share this private dispatch function.
+if (rules) { rules.start(audit); serve.localRules = rules; }
 
 let closed = false;
 process.stdout.on("error", () => { closed = true; finish(); }); // client went away (EPIPE)
@@ -235,6 +243,7 @@ let finishing = null;
 // time limit - left(true) for the last writes, left() for the stdout flush. Every other caller (a signal handler gets
 // the signal name, the others nothing) keeps a full shutdownMs(env) for each step, exactly as before.
 function finish(left) {
+  rules?.close();
   if (finishing) return finishing;
   if (typeof left !== "function") left = null;
   // P3: with the console tail on, its last upload runs beside the last audit flush, inside the same time limit.

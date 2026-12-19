@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GitHub MCP access rules v1",
+  "description": "Structural checks. The runner also checks byte length, duplicate keys, credential patterns, profile semantics and local capabilities.",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "default_tier", "connections"],
+  "properties": {
+    "schema": {"const": "github-mcp-rules/1"},
+    "default_tier": {"$ref": "#/$defs/tier"},
+    "note": {"type": "string"},
+    "connections": {
+      "type": "object", "maxProperties": 1024,
+      "propertyNames": {"pattern": "^(local|[0-9a-fA-F]{16})$"},
+      "additionalProperties": {"$ref": "#/$defs/profile"}
+    }
+  },
+  "$defs": {
+    "tier": {"enum": ["read-only", "read-write", "full"]},
+    "list": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
+    "names": {"$ref": "#/$defs/list", "minItems": 1},
+    "profile": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "note": {"type": "string"}, "label": {"type": "string"},
+        "tier": {"$ref": "#/$defs/tier"}, "enabled": {"type": "boolean"},
+        "expires_at": {"type": ["null", "string"], "minLength": 1},
+        "repos": {"$ref": "#/$defs/list"}, "write_branches": {"$ref": "#/$defs/list"},
+        "allow_tools": {"$ref": "#/$defs/list"}, "deny_tools": {"$ref": "#/$defs/list"},
+        "deny_paths": {"$ref": "#/$defs/list"}, "api_rules": {"$ref": "#/$defs/list"},
+        "calls_per_minute": {"type": ["null", "integer"], "minimum": 1, "maximum": 9007199254740991},
+        "workflow_writes": {"oneOf": [{"enum": ["off", "on"]}, {"$ref": "#/$defs/names", "maxItems": 100}]},
+        "copy_needs_workflows": {"type": "boolean"},
+        "token_access": {"oneOf": [{"const": "default"}, {"$ref": "#/$defs/names", "maxItems": 22}]},
+        "token_choice": {"enum": ["auto", "user", "reserve"]},
+        "extra_tokens": {"oneOf": [{"enum": ["default", "all", "none"]}, {"$ref": "#/$defs/names", "maxItems": 20}]},
+        "listing": {"enum": ["", "prefix", "compact", "full"]},
+        "oauth_idle_days": {"type": ["integer", "null"], "minimum": 0, "maximum": 3650},
+        "full_app": {"oneOf": [{"const": "off"}, {
+          "type": "object", "additionalProperties": false, "required": ["max_risk"],
+          "properties": {
+            "max_risk": {"type": "integer", "minimum": 1, "maximum": 5},
+            "allow": {"$ref": "#/$defs/list"}, "deny": {"$ref": "#/$defs/list"}, "tokens": {"type": "boolean"}
+          }
+        }]}
+      }
+    }
+  }
+}

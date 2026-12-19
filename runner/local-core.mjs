@@ -83,6 +83,17 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     if (!("method" in msg) && ("result" in msg || "error" in msg)) return null;
     const headers = { "x-runner-key": runnerKey };
     const ev = audit ? auditEventFor(msg, now(), conn) : null;
+    // Decide each batch member before the idempotency cache, queue or runner.
+    // conn comes from the authenticated front, never the request body.
+    const policy = serve.localRules?.decide(conn, msg);
+    if (policy?.code) {
+      const rate = policy.code === 'rate_limited';
+      if (ev) await serve.localRules.record({ ...ev, decision: rate ? 'rate' : 'deny', code: policy.code, outcome: 'error' });
+      if (msg.id == null) return null;
+      const text = `${rate ? 'RATE_LIMITED' : 'PERMISSION_DENIED'} (${policy.code}): local rules file. Nothing was read or changed.`;
+      return { jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text }] } };
+    }
+    if (policy?.headers) Object.assign(headers, policy.headers);
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);
     let r;
@@ -98,7 +109,11 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
       r = await x.result();
     }
     if (!r.body) return null; // notification (202, no body)
-    try { return JSON.parse(r.body); } catch {
+    try {
+      const reply = JSON.parse(r.body);
+      if (policy?.filter && reply?.result) reply.result.tools = policy.filter(reply.result.tools);
+      return reply;
+    } catch {
       return { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: `internal error (HTTP ${r.status})` } };
     }
   }
