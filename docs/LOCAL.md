@@ -162,6 +162,31 @@ Installation tokens are kept only in memory. They normally last one hour; concur
 
 These logs remain RAM previews, not durable queues. `server_info.sinks.audit` and `.tail` report the identity (`auth`), state (`off`, `ready` or `paused`), and a reason code when paused; they never report token values. `auth: token` for a selector-less audit describes its existing credential, not strict mode.
 
+## PC connector (preview)
+
+Use this only with a **trusted Worker** that implements PC v1, authenticates clients and checks their tool permissions.
+The Worker can submit calls to this runner with its local permissions. Do not point it at an untrusted origin.
+The connector does not install a service, listen on a port, wake a sleeping PC or automatically start, cancel
+or hand work to GitHub Actions. With `MCP_PC_CONNECT` unset or `0`, ordinary stdio and HTTP are unchanged.
+
+1. Configure the normal local GitHub credentials and allowed owners. Leave `MCP_HTTP_PORT` unset.
+2. Set `MCP_PC_URL` to the Worker's HTTPS origin (no path, query or credentials). Set `MCP_PC_CONNECTION_ID`
+   to the connection authorized by that Worker: 1–64 ASCII letters, digits, underscores or hyphens.
+3. Supply `MCP_PC_TOKEN` through your secret manager. Use a dedicated random bearer secret shared with the
+   Worker (32–512 printable ASCII characters without spaces), **not** a GitHub token. Do not put it in a URL.
+4. Set `MCP_PC_CONNECT=1` and run `node runner/local.mjs` in the foreground from the repository root.
+   This replaces stdio with outbound HTTPS POSTs to `/pc/connect`. Plain HTTP is only accepted on the literal
+   loopback addresses `127.0.0.1` and `[::1]` for local tests. Redirects are not followed.
+
+The connector registers a new boot ID, sends heartbeats every 15 seconds and holds one poll for up to 20 seconds.
+Each JSON message is limited to 8 MiB. The Worker must expire a registration after 60 seconds without renewal.
+After a network failure the connector waits 1, 2, 4, 8, 16 then 30 seconds (capped) and increments its generation.
+A successful heartbeat resets the delay. Calls stay with their original registration; the connector never replays them.
+
+Use Ctrl+C or SIGTERM to stop accepting work, finish admitted calls and unregister. A stuck call can delay exit.
+After a hard stop, wait for the lease to expire. Optional `MCP_AUDIT_DURABLE=1` and `MCP_TAIL_DURABLE=1` use
+[the existing journals](JOURNAL.md), not a separate connector log. See [connector errors](TROUBLESHOOTING.md#pc-connector-preview).
+
 ## Running programs: `run_command` (off by default)
 
 Lets the AI run programs on your computer, e.g. `npm test` in a project. It is **off** unless you switch it on, and only
