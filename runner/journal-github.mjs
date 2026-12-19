@@ -16,6 +16,8 @@ function contains(data,part){
   return false;
 }
 
+const oversized=Symbol('legacy_inventory_limit');
+const legacyLimit=8192;
 const incomplete=Symbol('incomplete'),unsafe=Symbol('unsafe');
 const permanent=new Set(['http_401','http_403','http_404','missing_token','invalid_auth','invalid_branch',
   'app_key','app_config','app_installation','app_scope','app_grant','sink_off']);
@@ -31,12 +33,15 @@ function refusal(e){
 // Cache only within this head. Missing directories are empty; incomplete ones never are.
 function walker(api,base){
   const cache=new Map();
-  return async dir=>{
+  return async (dir,limit=Infinity)=>{
     let sha=base;
     for(const part of [...dir.split('/'),null]){
       if(!cache.has(sha)){
         const listing=await api('GET','/git/trees/'+sha);
         if(listing?.truncated!==false || !Array.isArray(listing.tree))throw incomplete;
+        // Git trees have no page cursor. Bound the complete, nonrecursive
+        // leaf before allocating the directory index. Never trust a prefix.
+        if(part===null && listing.tree.length>limit)throw oversized;
         const map=new Map();
         for(const e of listing.tree){
           if(!e || typeof e.path!=='string' || !e.path || e.path.includes('/') || map.has(e.path))throw incomplete;
@@ -45,7 +50,7 @@ function walker(api,base){
         cache.set(sha,map);
       }
       const entries=cache.get(sha);
-      if(part===null)return entries;
+      if(part===null){if(entries.size>limit)throw oversized;return entries;}
       const child=entries.get(part);
       if(!child)return new Map();
       if(child.type!=='tree' || child.mode!=='040000')throw unsafe;
@@ -115,9 +120,10 @@ export async function publishBatch(gh,batch){
         }
         else return divergent();
       }else{
-        const receipts=await directory(folder);
+        const receipts=await directory(folder,legacyLimit);
         for(const e of receipts.values())if(e.type!=='blob'||e.mode!=='100644')return divergent();
-        status=frontier([...receipts.keys()].map(p=>folder+'/'+p),receipt);
+        function* flatPaths(){for(const name of receipts.keys())yield folder+'/'+name;}
+        status=frontier(flatPaths(),receipt);
         if(status==='divergent')return divergent();
         count=receipts.size;
         if(status==='present')raw=await read(flat);
@@ -165,6 +171,7 @@ export async function publishBatch(gh,batch){
     }
   }catch(e){
     if(e===unsafe)return divergent();
+    if(e===oversized)return halt('legacy_inventory_limit');
     if(e===incomplete)return retry('incomplete_tree');
     return refusal(e)??retry('github_request_failed');
   }
