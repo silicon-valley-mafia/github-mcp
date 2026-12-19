@@ -208,3 +208,20 @@ the failing step. They use the environment `custom-github-mcp`, so start them fr
 - **"dev: test - tool matrix"** and **"dev: test - git sessions"**: every tool / git sessions.
   They write only to a throwaway repository you create first (input `repo`, default `mcp-tool-sandbox`, same owner;
   the name must contain "sandbox").
+
+## Durable audit startup and recovery
+
+With `MCP_AUDIT_DURABLE=1`, startup errors exit with status 1 instead of falling back to RAM. Both durability switches remain off by default.
+
+| Diagnostic or symptom | What to do |
+|---|---|
+| `AUDIT_SINK=off is incompatible` | Set `AUDIT_SINK=file` with a dedicated empty folder or `AUDIT_SINK=repo` with a private destination. Otherwise turn durable audit off. |
+| `AUDIT_SINK=repo requires MCP_AUDIT_UPLOAD_AUTH=token, app or main` | Choose one method explicitly and configure its credentials. A token alone is not a selector. |
+| `set AUDIT_LOG_REPO to a private owner/repo`, `cannot verify private AUDIT_LOG_REPO` or `AUDIT_LOG_REPO must be private and have a verified repository ID` | Check name, privacy, connectivity and upload identity access. A public repository or denied access cannot use the offline fallback. |
+| `journal folder … already owned (pid=…, boot=…)` | Check the PID and startup UUID, stop the other writer cleanly or use a separate `MCP_JOURNAL_DIR`. `unknown` means diagnostic metadata was unavailable. Never delete the lock database or `audit-owner.json` to force access. |
+| `check storage, AUDIT_SINK and repo upload authentication` | Check journal folder permissions, available space, numeric settings and destination settings. |
+| `repository lookup unavailable; keeping the pinned repository ID and branch` | Temporary lookup failure. Only an existing matching name and branch can continue. Restore connectivity and restart to verify the current ID. |
+| `repository ID changed …; new stream, old backlog stays pinned` | Confirm the replacement is intended. Restore access to the original ID to drain old records. Never redirect those records by name. A rename alone with unchanged ID and branch keeps the stream. |
+| `AUDIT_STORAGE_FULL` or `OUTCOME_UNKNOWN` | A row-specific failure does not invalidate other rows. A failed storage transaction can affect the whole group. Free space or restore uploads. An admission refusal prevents the write; for an unknown result, inspect the destination before repeating it. The writer attempts settlement every 1 second for up to 64 failed outcomes, releases each 12 KiB reservation only with a committed replacement record and never reruns the effect. Still-pending intents are recovered on restart. |
+
+See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
