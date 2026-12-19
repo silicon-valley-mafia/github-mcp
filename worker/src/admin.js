@@ -23,6 +23,8 @@ import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit 
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
+import {archiveAccess} from './pc-inbox-archive.js';
+const pcRotationReason='Rotate now requires a hosted Actions runner; PC_PROVIDER=on disables runner rotation.';
 const storageNames=[...REPO_SETTING_NAMES,'ALLOWED_OWNERS',...Object.keys(roles).map(historyKey)];
 function storageRows(env,vars,live,audit) {
   const view=registry({ALLOWED_OWNERS:env.GH_REPO?.split('/')[0],...vars});
@@ -35,7 +37,8 @@ function storageRows(env,vars,live,audit) {
     return {role,name,current,old:unique([...view[role].old,...(active?.old||[])]).filter(x=>!eq(x,current)),
       size:Number.isFinite(measured?.size_mb)?measured.size_mb:null,level:measured?.level||'unchecked',
       last:last && Number.isSafeInteger(last.at)?new Date(last.at).toISOString():null,
-      ready:!!(current && eq(active?.repo,current) && !storage?.rollover?.pending && !storage?.off)};
+      ...(env.PC_PROVIDER==='on'?{rotation_reason:pcRotationReason}:{}),
+      ready:!!(env.PC_PROVIDER!=='on' && current && eq(active?.repo,current) && !storage?.rollover?.pending && !storage?.off)};
   });
 }
 import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
@@ -727,7 +730,10 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path === '/admin/api/pc-inbox') {
     const result=await inboxAdmin(env,request,request.method==='POST'?await readBody(request):null,
-      async text=>{logEvent(s,text);await saveState(env,s);},sha256hex);
+      async text=>{logEvent(s,text);await saveState(env,s);},sha256hex,async()=>{
+        const vars=await getRepoVariables(env,['PC_INBOX_REPO','LOG_KEEP_REPO']);
+        return vars.error?null:registry(vars.values).pc_inbox.repo;
+      });
     return result?j(result.data,result.status):notFound();
   }
 
@@ -853,11 +859,16 @@ async function handleAdminLocked(request, env, path, deps) {
     ]);
     const auditNow = live?.storage?.roles?.audit?.repo || live?.storage?.repos?.find(r=>r.roles?.some(x=>x==='audit'||x==='audit log'))?.repo || '';
     const used = REPO_SETTING_NAMES.map((n) => vars.values[n]).filter(Boolean);
+    const storage=storageRows(env,vars.values,live,sec.at.length?auditNow:'');
+    if(inboxOn(env)) {
+      const row=storage.find(x=>x.role==='pc_inbox');
+      row.archive_access=vars.error?'role_unavailable':await archiveAccess(env,row.current);
+    }
     return j({
       settings: REPO_SETTING_NAMES.map((name) => ({ name, value: vars.values[name] ?? "", label: REPO_SETTINGS[name].label, help: REPO_SETTINGS[name].help,
         list: !!REPO_SETTINGS[name].list, off: !!REPO_SETTINGS[name].off })),
       audit_in_use: auditNow, audit_secret: sec.at.map((x) => x.where),
-      storage:storageRows(env,vars.values,live,sec.at.length?auditNow:''),
+      storage,
       choices: repoOptions(rc.repos.filter((r) => !r.endsWith("/*")), used), choices_error: rc.error || null,
       ...(vars.error ? { error: `could not read the repo variables: ${vars.error}` } : {}),
     });
@@ -868,6 +879,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = await readBody(request);
     const name = String((b && b.name) || "");
     if(b?.action==='rotate') {
+      if(env.PC_PROVIDER==='on')return j({error:pcRotationReason},409);
       if(b.confirm!=='rotate' || !Object.hasOwn(roles,b.role) || !validRepo(b.repo))
         return j({error:'Confirm the selected storage role and repository.'},400);
       const current=await getRepoVariables(env,storageNames);
@@ -1665,6 +1677,8 @@ $("rpstorage").replaceChildren(...(d.storage||[]).map(x=>{
 const p=document.createElement("p"),b=document.createElement("button");
 p.textContent=x.role+": "+(x.current||"not set")+" · "+(x.size===null?"size unavailable":x.size+" MB")+" · "+x.level+" · Previous: "+(x.old.join(", ")||"none")+" · Last rollover: "+(x.last||"none")+" ";
 b.type="button";b.dataset.rotate=x.role;b.textContent="Rotate now";b.disabled=!x.ready;
+if(x.rotation_reason){b.title=x.rotation_reason;p.append(x.rotation_reason+" ")}
+if(x.archive_access)p.append("Deployment archive credential: "+x.archive_access+". ");
 b.addEventListener("click",async()=>{
 if(!confirm("Rotate "+x.current+" now? All roles sharing it will move to a private successor and the runner will hand over."))return;
 b.disabled=true;

@@ -141,6 +141,12 @@ jobs:
             n=$((n + 1))
           done <<< "$out"
           echo "Workers VPC bindings added: $n"
+      - name: "Validate archive secret references"
+        id: inbox_refs
+        env:
+          PC_INBOX_ARCHIVE_TARGETS: ${{ vars.PC_INBOX_ARCHIVE_TARGETS }}
+          PC_INBOX_PAT_NAMES: ${{ vars.PC_INBOX_PAT_NAMES }}
+        run: node scripts/worker-inbox-secrets.mjs names
       - name: "Deploy Worker"
         working-directory: worker
         env:
@@ -161,7 +167,57 @@ jobs:
           TIMED_SHADOW_COHORT: ${{ vars.TIMED_SHADOW_COHORT }}
           POLICY_COPY: ${{ vars.POLICY_COPY }}
           POLICY_FOLLOW: ${{ vars.POLICY_FOLLOW }}
+          TIMED_SHADOW_RECONCILE_BATCH: ${{ vars.TIMED_SHADOW_RECONCILE_BATCH }}
+          PC_PROVIDER: ${{ vars.PC_PROVIDER }}
+          PC_CALL_TIMEOUT_S: ${{ vars.PC_CALL_TIMEOUT_S }}
           PC_AUDIT_INBOX: ${{ vars.PC_AUDIT_INBOX }}
+          PC_INBOX_ARCHIVE: ${{ vars.PC_INBOX_ARCHIVE }}
+          PC_INBOX_ARCHIVE_TARGETS: ${{ vars.PC_INBOX_ARCHIVE_TARGETS }}
+          PC_INBOX_ARCHIVE_DAYS: ${{ vars.PC_INBOX_ARCHIVE_DAYS }}
+          PC_INBOX_REPO: ${{ vars.PC_INBOX_REPO }}
+          LOG_KEEP_REPO: ${{ vars.LOG_KEEP_REPO }}
+          STORAGE_VIEW_MIN: ${{ vars.STORAGE_VIEW_MIN }}
+          STORAGE_WATCH: ${{ vars.STORAGE_WATCH }}
+          STORAGE_ROLLOVER: ${{ vars.STORAGE_ROLLOVER }}
+          STORAGE_EVERY_MIN: ${{ vars.STORAGE_EVERY_MIN }}
+          STORAGE_WARN_MB: ${{ vars.STORAGE_WARN_MB }}
+          STORAGE_FULL_MB: ${{ vars.STORAGE_FULL_MB }}
+          AUDIT: ${{ vars.AUDIT }}
+          ADMIN_DISABLE_WORKFLOW: ${{ vars.ADMIN_DISABLE_WORKFLOW }}
+          ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS }}
+          BRANCH_LOCK_WAIT_MS: ${{ vars.BRANCH_LOCK_WAIT_MS }}
+          CODE_GUARD: ${{ vars.CODE_GUARD }}
+          CONFIRM_DESTRUCTIVE: ${{ vars.CONFIRM_DESTRUCTIVE }}
+          FILES: ${{ vars.FILES }}
+          FORWARD_TIMEOUT_MS: ${{ vars.FORWARD_TIMEOUT_MS }}
+          HOUSEKEEPING_BACKSTOP: ${{ vars.HOUSEKEEPING_BACKSTOP }}
+          HOUSEKEEPING_WORKFLOW: ${{ vars.HOUSEKEEPING_WORKFLOW }}
+          ICONS: ${{ vars.ICONS }}
+          LISTED_TOOLS: ${{ vars.LISTED_TOOLS }}
+          MCP_MAX_BODY_MB: ${{ vars.MCP_MAX_BODY_MB }}
+          OAUTH: ${{ vars.OAUTH }}
+          PROFILE_SNAPSHOTS: ${{ vars.PROFILE_SNAPSHOTS }}
+          RERUN_DROPPED: ${{ vars.RERUN_DROPPED }}
+          RERUN_DROPPED_HOURS: ${{ vars.RERUN_DROPPED_HOURS }}
+          RERUN_DROPPED_MAX: ${{ vars.RERUN_DROPPED_MAX }}
+          RERUN_DROPPED_MINUTES: ${{ vars.RERUN_DROPPED_MINUTES }}
+          RERUN_DROPPED_REPOS: ${{ vars.RERUN_DROPPED_REPOS }}
+          RULES_PREVIEW: ${{ vars.RULES_PREVIEW }}
+          RUNNER_LAYOUT: ${{ vars.RUNNER_LAYOUT }}
+          RUNNER_REF: ${{ vars.RUNNER_REF }}
+          RUNNER_STUCK_MIN: ${{ vars.RUNNER_STUCK_MIN }}
+          RUNNER_WORKFLOW: ${{ vars.RUNNER_WORKFLOW }}
+          SCHEDULED_ALERTS: ${{ vars.SCHEDULED_ALERTS }}
+          SCHEDULE_BACKSTOP: ${{ vars.SCHEDULE_BACKSTOP }}
+          SCHEDULE_BACKSTOP_SKIP: ${{ vars.SCHEDULE_BACKSTOP_SKIP }}
+          SCHEDULE_WATCH: ${{ vars.SCHEDULE_WATCH }}
+          SKILLS: ${{ vars.SKILLS }}
+          SNAPSHOT_WORKFLOW: ${{ vars.SNAPSHOT_WORKFLOW }}
+          TASKS: ${{ vars.TASKS }}
+          TOOL_LISTING: ${{ vars.TOOL_LISTING }}
+          WAKE_POLL_MS: ${{ vars.WAKE_POLL_MS }}
+          WAKE_WAIT_MS: ${{ vars.WAKE_WAIT_MS }}
+          WORKER_BRANCH_LOCK: ${{ vars.WORKER_BRANCH_LOCK }}
         run: |
           # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
           # with every *.workers.dev address replaced.
@@ -169,10 +225,24 @@ jobs:
           [ -z "$pre" ] || { echo "::add-mask::$pre"; echo "::add-mask::${pre#https://}"; }
           rc=0
           extra=()
-          if [ -n "$PC_AUDIT_INBOX" ]; then extra+=(--var "PC_AUDIT_INBOX:$PC_AUDIT_INBOX"); fi
-          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT POLICY_COPY POLICY_FOLLOW; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
+          # A fixed allowlist, no eval or word splitting. JSON stays a single CLI argument.
+          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES \
+            TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT TIMED_SHADOW_RECONCILE_BATCH \
+            POLICY_COPY POLICY_FOLLOW PC_PROVIDER PC_CALL_TIMEOUT_S PC_AUDIT_INBOX PC_INBOX_ARCHIVE \
+            PC_INBOX_ARCHIVE_TARGETS PC_INBOX_ARCHIVE_DAYS PC_INBOX_REPO LOG_KEEP_REPO \
+            STORAGE_VIEW_MIN STORAGE_WATCH STORAGE_ROLLOVER STORAGE_EVERY_MIN STORAGE_WARN_MB STORAGE_FULL_MB \
+            AUDIT ADMIN_DISABLE_WORKFLOW ALLOWED_OWNERS BRANCH_LOCK_WAIT_MS CODE_GUARD CONFIRM_DESTRUCTIVE \
+            FILES FORWARD_TIMEOUT_MS HOUSEKEEPING_BACKSTOP HOUSEKEEPING_WORKFLOW ICONS LISTED_TOOLS \
+            MCP_MAX_BODY_MB OAUTH PROFILE_SNAPSHOTS RERUN_DROPPED RERUN_DROPPED_HOURS RERUN_DROPPED_MAX \
+            RERUN_DROPPED_MINUTES RERUN_DROPPED_REPOS RULES_PREVIEW RUNNER_LAYOUT RUNNER_REF RUNNER_STUCK_MIN \
+            RUNNER_WORKFLOW SCHEDULED_ALERTS SCHEDULE_BACKSTOP SCHEDULE_BACKSTOP_SKIP SCHEDULE_WATCH \
+            SKILLS SNAPSHOT_WORKFLOW TASKS TOOL_LISTING WAKE_POLL_MS WAKE_WAIT_MS WORKER_BRANCH_LOCK; do
+            value=$(printenv "$v" || true)
+            [ -z "$value" ] || extra+=(--var "$v:$value")
+          done
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
-          sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
+          # Do not publish binding values (including private repository names) in public logs.
+          if [ "$rc" != 0 ]; then echo "::error::Worker deployment failed (binding output suppressed)"; fi
           [ "$rc" = 0 ] || exit "$rc"
           url=$(grep -o 'https://[a-z0-9.-]*\.workers\.dev' deploy.log | head -1 || true)
           [ -n "$url" ] || url="$pre"
@@ -189,7 +259,17 @@ jobs:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
+          PC_CONNECTIONS: ${{ secrets.PC_CONNECTIONS }}
+          GH_APP_ID: ${{ vars.GH_APP_ID || secrets.GH_APP_ID }}
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          PAT_NAME_1: ${{ steps.inbox_refs.outputs.pat1 }}
+          PAT_NAME_2: ${{ steps.inbox_refs.outputs.pat2 }}
+          PAT_NAME_3: ${{ steps.inbox_refs.outputs.pat3 }}
+          PAT_VALUE_1: ${{ secrets[steps.inbox_refs.outputs.pat1] }}
+          PAT_VALUE_2: ${{ secrets[steps.inbox_refs.outputs.pat2] }}
+          PAT_VALUE_3: ${{ secrets[steps.inbox_refs.outputs.pat3] }}
         run: |
+          node ../scripts/worker-inbox-secrets.mjs sync
           printf '%s' "$MCP_KEY" | npx --yes wrangler@4.169.1 secret put MCP_KEY
           printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4.169.1 secret put RUNNER_KEY
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT

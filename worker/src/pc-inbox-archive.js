@@ -3,6 +3,16 @@ import {appJwtWeb,validAppId} from './app-key.js';
 import {roles,registry,validRepo} from './storage-roles.js';
 
 const utf8=new TextEncoder(), day=86400000, max=262144;
+// Shared by the publisher and the owner API. Unknown exceptions are never reflected.
+export const archiveCodes=Object.freeze({
+  verified:'verified',pending:'pending',credential:'credential',installation:'installation',
+  invalid_config:'invalid_config',seal_changed:'seal_changed',not_private:'not_private',
+  unconfirmed:'unconfirmed',release_failed:'release_failed',oversize:'oversize',
+  schedule_failed:'schedule_failed',divergent:'divergent',sequence:'sequence',
+  empty_page:'empty_page',request_budget:'request_budget',role_unavailable:'role_unavailable',
+  write_denied:'write_denied',not_targeted:'not_targeted',branch_missing:'branch_missing'
+});
+export const archiveResult=v=>typeof v==='string' && (Object.hasOwn(archiveCodes,v)||/^http_\d{3}$/.test(v))?v:'unknown';
 export const archiveEnabled=e=>e.PC_PROVIDER==='on' && e.PC_AUDIT_INBOX==='on' &&
   e.PC_INBOX_ARCHIVE==='on' && String(e.AUDIT||'on').toLowerCase()!=='off';
 function requireOk(ok,code='invalid_config') {
@@ -119,9 +129,9 @@ async function prepare(store,list,now) {
 function client(fetchImpl) {
   let requests=0;
   return async (token,path,body,allow=[])=>{
-    requireOk(++requests<=40,'request_budget');
+    requireOk(++requests<=40,archiveCodes.request_budget);
     const response=await fetchImpl('https://api.github.com'+path,{
-      method:body ? (path.startsWith('/app/')?'POST':'PUT') : 'GET',
+      method:body ? (path.startsWith('/app/') || path.endsWith('/git/blobs')?'POST':'PUT') : 'GET',
       redirect:'error',signal:AbortSignal.timeout(10000),
       headers:{authorization:`Bearer ${token}`,'user-agent':'pc-inbox-archive',
         accept:'application/vnd.github+json','content-type':'application/json'},
@@ -137,22 +147,69 @@ function client(fetchImpl) {
     return response.json();
   };
 }
-async function publish(env,request,target,files) {
-  const {repo,branch,auth,secret}=target, root='/repos/'+repo;
-  let token;
+async function authorize(env,request,target) {
+  const {repo,auth,secret}=target, root='/repos/'+repo;
+  let token,grant;
   if (auth==='app') {
     requireOk(validAppId(env.GH_APP_ID),'credential');
     const jwt=await appJwtWeb(env.GH_APP_ID,env.GH_APP_PRIVATE_KEY);
     const installation=await request(jwt,root+'/installation');
     requireOk(Number.isSafeInteger(installation.id) && installation.id>0,'installation');
-    token=(await request(jwt,`/app/installations/${installation.id}/access_tokens`,{
+    const minted=await request(jwt,`/app/installations/${installation.id}/access_tokens`,{
       repositories:[repo.split('/')[1]],permissions:{contents:'write'}
-    })).token;
+    });
+    token=minted.token;
+    grant=minted.permissions?.contents;
   } else token=env[secret];
   requireOk(typeof token==='string' && !!token,'credential');
   const info=await request(token,root);
   requireOk(info.private===true && info.visibility==='private' &&
     info.full_name?.toLowerCase()===repo.toLowerCase(),'not_private');
+  return {token,grant,push:info.permissions?.push};
+}
+
+// Separate from the alarm's 40-call budget. Cache only the fixed result, never
+// the installation token, response body or a promise owned by another request.
+const accessCache=new Map();
+export async function archiveAccess(env,repo,configured,fetchImpl=fetch,now=Date.now) {
+  if(!validRepo(repo))return 'role_unavailable';
+  try {
+    const list=configured??targets(env);
+    const target=list.find(t=>t.role==='pc_inbox') ||
+      list.find(t=>t.repo?.toLowerCase()===repo.toLowerCase());
+    if(!target)return 'not_targeted';
+    const identity=target.auth==='app'?env.GH_APP_PRIVATE_KEY:env[target.secret];
+    if(!identity)return 'credential';
+    const key=await hash(JSON.stringify([repo,target,env.GH_APP_ID,identity]));
+    const hit=accessCache.get(key);
+    if(hit && hit.until>now())return hit.code;
+    const request=client(fetchImpl);
+    let code;
+    try {
+      const {token,grant,push}=await authorize(env,request,{...target,repo});
+      requireOk(push!==false,'write_denied');
+      // The App grant is scoped to Contents, unlike a user's repository role.
+      // Never create a file or a probe commit on a status GET.
+      if(target.auth==='app')requireOk(grant==='write','unconfirmed');
+      const branch=await request(token,`/repos/${repo}/branches/${encodeURIComponent(target.branch)}`,null,[404]);
+      requireOk(branch?.name===target.branch,'branch_missing');
+      if(target.auth==='pat') {
+        // permissions.push describes the user, not a fine-grained PAT. Like
+        // rollover, verify Contents write with an empty, unreferenced blob.
+        const probe=await request(token,`/repos/${repo}/git/blobs`,{content:'',encoding:'utf-8'});
+        requireOk(probe.sha==='e69de29bb2d1d6434b8b29ae775ad8c2e48c5391','unconfirmed');
+      }
+      code='verified';
+    } catch(e) { code=archiveResult(e.archiveCode||'unconfirmed'); }
+    if(accessCache.size>=64)accessCache.delete(accessCache.keys().next().value);
+    accessCache.set(key,{code,until:now()+60000});
+    return code;
+  } catch {return 'invalid_config';}
+}
+
+async function publish(env,request,target,files) {
+  const root='/repos/'+target.repo,branch=target.branch;
+  const {token}=await authorize(env,request,target);
   for (const f of files) {
     const path=root+'/contents/'+f.path;
     const read=()=>request(token,path+'?ref='+encodeURIComponent(branch),null,[404]);

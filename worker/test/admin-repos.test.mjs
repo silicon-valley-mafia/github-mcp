@@ -56,6 +56,20 @@ async function loggedIn(env) {
 }
 const SEC_ENV = "https://api.github.com/repos/o/github-mcp/environments/custom-github-mcp/secrets/AUDIT_LOG_REPO";
 
+test('PC mode disables rotation with reason and exposes only the archive access verdict',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  Object.assign(env,{PC_PROVIDER:'on',PC_AUDIT_INBOX:'on',AUDIT:'on',
+    PC_INBOX_ARCHIVE_TARGETS:'[{"role":"pc_inbox","auth":"app"}]'});
+  repoVars={PC_INBOX_REPO:'o/current'};
+  const {d}=await call(env,'/admin/api/repos',{method:'GET',cookie});
+  assert.ok(d.storage.every(row=>!row.ready && row.rotation_reason.includes('PC_PROVIDER=on')));
+  assert.equal(d.storage.find(row=>row.role==='pc_inbox').archive_access,'credential');
+  const reply=await call(env,'/admin/api/repos',{cookie,body:{action:'rotate',role:'pc_inbox',repo:'o/current',confirm:'rotate'}});
+  assert.equal(reply.r.status,409);assert.match(reply.d.error,/PC_PROVIDER=on/);
+  const page=await worker.fetch(new Request('https://x.workers.dev/admin/all',{headers:{cookie}}),env,ctx);
+  assert.match(await page.text(),/b\.title=x\.rotation_reason/);
+});
+
 test('Repos: non-audit switches remove the selected repository from history and keep prior targets',async()=>{
   const env=setup(),cookie=await loggedIn(env);
   repos={'o/prior':{private:true,permissions:{push:true}}};
