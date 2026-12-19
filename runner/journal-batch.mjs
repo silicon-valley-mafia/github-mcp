@@ -239,6 +239,7 @@ export function openAuditRows({dir,now=Date.now}) {
     if(!s)throw fail('JOURNAL_STATE','audit stream unavailable');
     stmt(`INSERT INTO records(sink,kind,body,created_ms,stream_id,stream_seq) VALUES('audit',?,?,?,?,?)`)
       .run(kind,body,timestamp(now),target,s.last_seq);
+    return s.last_seq;
   }
   function commit(rows,admit=()=>{}) {
     return tx(()=>{
@@ -262,7 +263,54 @@ export function openAuditRows({dir,now=Date.now}) {
       });
     });
   }
-  return {close,commit,charge,
+  // Lazy schema: ordinary audit writers never create inbox tables. The watermark
+  // survives pruning. Only mappings for unacknowledged remote records are needed.
+  function inboxTables() {
+    stmt(`CREATE TABLE IF NOT EXISTS pc_inbox_sources(source TEXT PRIMARY KEY,taken INTEGER NOT NULL,
+      released INTEGER NOT NULL,first INTEGER,last INTEGER,proof TEXT)`).run();
+    stmt(`CREATE TABLE IF NOT EXISTS pc_inbox_map(source TEXT,seq INTEGER,event_id TEXT NOT NULL,
+      digest TEXT NOT NULL,target TEXT NOT NULL,local_seq INTEGER NOT NULL,
+      PRIMARY KEY(source,seq), UNIQUE(source,event_id))`).run();
+  }
+  function retire(source,through) {
+    stmt('DELETE FROM pc_inbox_map WHERE source=? AND seq<=?').run(source,through);
+    stmt(`UPDATE pc_inbox_sources SET released=?,taken=max(taken,?),first=NULL,last=NULL,proof=NULL
+      WHERE source=? AND released<?`).run(through,through,source,through);
+  }
+  function ingest({source,first,last,hash,rows},target,admit) {
+    return tx(()=>{
+      inboxTables();
+      stmt('INSERT OR IGNORE INTO pc_inbox_sources(source,taken,released) VALUES(?,?,?)').run(source,first-1,first-1);
+      const state=stmt('SELECT * FROM pc_inbox_sources WHERE source=?').get(source);
+      requireArg(first>state.released && last===first+rows.length-1);
+      retire(source,first-1);
+      let added=0;
+      for(const [i,row] of rows.entries()) {
+        requireArg(row.seq===first+i);
+        if(row.seq<=state.taken) {
+          const prior=stmt('SELECT * FROM pc_inbox_map WHERE source=? AND seq=?').get(source,row.seq);
+          requireArg(prior?.event_id===row.id && prior.digest===row.digest);
+          continue;
+        }
+        admit(++added);
+        // Not an intent settlement. An outer id would consume an unrelated reservation.
+        const seq=apply({kind:'outcome',target,body:row.body});
+        stmt('INSERT INTO pc_inbox_map VALUES(?,?,?,?,?,?)').run(source,row.seq,row.id,row.digest,target,seq);
+      }
+      stmt('UPDATE pc_inbox_sources SET taken=max(taken,?),first=?,last=?,proof=? WHERE source=?')
+        .run(last,first,last,hash,source);
+      return {source,first,last,hash,added};
+    });
+  }
+  function mapped({source,first,last,hash}) {
+    const state=stmt('SELECT * FROM pc_inbox_sources WHERE source=?').get(source);
+    requireArg(state?.first===first && state.last===last && state.proof===hash && state.released===first-1);
+    const rows=stmt('SELECT target,local_seq FROM pc_inbox_map WHERE source=? AND seq BETWEEN ? AND ?').all(source,first,last);
+    requireArg(rows.length===last-first+1);
+    return rows;
+  }
+  return {close,commit,charge,ingest,mapped,
+    released:(source,through)=>tx(()=>{inboxTables();retire(source,through);}),
     backlog:()=>stmt(`SELECT used_records AS n FROM writer_capacity WHERE sink='audit'`).get().n,
     pending:()=>stmt('SELECT * FROM pc_audit_intents ORDER BY rowid LIMIT 64').all(),
     intent:id=>stmt('SELECT * FROM pc_audit_intents WHERE id=?').get(id)};

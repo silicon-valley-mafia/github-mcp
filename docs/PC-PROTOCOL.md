@@ -116,6 +116,13 @@ Forward a valid JSON-RPC response unchanged. For provider failures use JSON-RPC 
 
 ## v1.1 capability: refusal inbox
 
+The local connector offers this extension only with `MCP_PC_INBOX=1` and an active durable audit writer.
+After negotiation it collects at registration and every 15 minutes after a pass. It fetches again immediately
+after a verified release when `more` is true. While publication catches up it checks local frontiers once a
+second for up to 60 seconds; pending records stay in the inbox for a later pass. HTTP exchanges are paired
+by request. On WebSocket only one inbox operation may be pending, separately from ordinary calls and acks;
+a 10-second inbox timeout retires the socket so a late frame cannot satisfy a new request.
+
 The optional Worker sender records policy denials, rate limits, declined confirmations, invalid requests, offline, busy, draining and unknown outcomes. Authentication failures are summarized separately. Internal hub refusal metadata is never a connector message or client header. No successful PC result is inspected for refusal codes. Delivery adds at most a 1,500 ms wait for the inbox; leave `PC_AUDIT_INBOX` unset. See JOURNAL.md.
 
 The wire version stays `v:1`. Use the usual authenticated HTTP POST or registered WebSocket, with the same `connection_id`, `boot_id` and `generation` on every message. Add `"capabilities":["v1.1"]` to `register`. Only an echo of that field in `registered` enables collection. Use a fresh generation to change capabilities. The inbox is `pc:<connection_id>`; no client-supplied inbox name or access to `unattributed`. Inbox requests do not renew the lease. Send one at a time.
@@ -128,7 +135,7 @@ The wire version stays `v:1`. Use the usual authenticated HTTP POST or registere
 | v1.1 | New, enabled | Both PC switches on and audit not off: fetch explicitly; never receive a page on poll or heartbeat. |
 
 1. `{"type":"inbox_fetch","after":0,"limit":128}` (identity omitted here). `after` is an optional nonnegative safe integer, exclusive, default 0. `limit` is an optional integer 1–128, default 128. `type:"inbox"` returns `stream`, `released_through`, `more` and `records` in sequence order. The encoded array is at most 256 KiB. An empty page has no receipt.
-2. Keep the exact returned `{seq,id,at,body}` records. In order, concatenate `JSON.stringify(record)` plus one LF **after every record**, including the last. Hash the UTF-8 bytes with SHA-256; use lowercase hex. No sorting, envelope or stream field. Keep the stream and range with the local journal. Publish and verify the whole page before requesting release. The hash checks page identity, not proof of publication by itself.
+2. Keep the exact returned `{seq,id,at,body}` records. The hub emits compact `JSON.stringify(record)` bytes. The connector hashes the received record slices in order, without re-serialization, plus one LF **after every record**, including the last. Hash the UTF-8 bytes with SHA-256; use lowercase hex. No sorting, envelope or stream field. Keep the stream and range with the local journal. Publish and verify the whole page before requesting release. The hash checks page identity, not proof of publication by itself.
 3. `{"type":"inbox_release","through_seq":42,"receipt_hash":"<64 lowercase hex>"}` names the last sequence of one fetched page. Release in contiguous order. `type:"ack"` echoes `through_seq` and returns `released` (zero for a matching replay or an already archived page). The hub retains the last 16 distinct page proofs for the registration across wake. After replacement or proof eviction, refetch from the released frontier. Never release a partial page or an unseen prefix.
 
 Invalid inbox requests, missing negotiation, a wrong hash or a skipped range return HTTP 400 `PC_BAD_REQUEST` or a WebSocket `type:"error"` with that code. Stop probing that registration. Concurrent inbox work can return `PC_BUSY`; temporary storage failure returns `PC_UNAVAILABLE` (HTTP 503 or WebSocket error). Existing stale/expired owner rules take precedence. No inbox message initiates a tool call.

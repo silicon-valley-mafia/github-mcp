@@ -230,6 +230,13 @@ or hand work to GitHub Actions. With `MCP_PC_CONNECT` unset or `0`, ordinary std
    This replaces stdio with outbound connections to `/pc/connect`. Keep `MCP_PC_URL` as an HTTPS origin even
    for WebSocket. Redirects are not followed. Plain HTTP is only for loopback tests on `127.0.0.1` or `[::1]`.
 
+**Refusal inbox (preview, off by default).** In a test deployment only, set `MCP_PC_INBOX=1` together with
+`MCP_PC_CONNECT=1`, `MCP_AUDIT_DURABLE=1` and a configured `AUDIT_SINK=file` or `AUDIT_SINK=repo`.
+The connector needs the SQLite audit writer; without it collection stays disabled. Restart to change the
+switch. Unset `MCP_PC_INBOX` to stop collecting; do not remove the journal or its receipts. The Worker
+must separately enable and echo [v1.1](PC-PROTOCOL.md#v11-capability-refusal-inbox). Keep production
+`PC_AUDIT_INBOX` unset pending verified archive and owner controls.
+
 On WebSocket, a wrong token, connection ID or a Worker without the opt-in shows as repeated `PC_OFFLINE` (the refusal happens before the upgrade and is invisible to the client). Run once with `MCP_PC_TRANSPORT=http` to see `PC_AUTH` / `PC_PROTOCOL`.
 
 | `MCP_PC_TRANSPORT` | Behavior |

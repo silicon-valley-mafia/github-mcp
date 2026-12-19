@@ -298,7 +298,9 @@ if (pc) {
   const { connectPC, localCalls } = await import('./pc-connector.mjs');
   const execute = localCalls({ serve, runnerKey, audit: gate || audit.enabled, diag,
     connection_id: pc.connection_id, tailLine: tailHooks?.tailLine });
-  const connector = connectPC({ transport: pc, execute, log });
+  const inbox = env.MCP_PC_INBOX === '1' ? gate : null;
+  if (env.MCP_PC_INBOX === '1' && !inbox) log('MCP_PC_INBOX requires MCP_AUDIT_DURABLE=1; collection disabled');
+  const connector = connectPC({ transport: pc, execute, log, inbox });
   let signal;
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.removeListener(sig, finish);

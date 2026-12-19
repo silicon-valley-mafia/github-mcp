@@ -1,8 +1,10 @@
 // PC v1. The Worker authenticates and authorizes before assignment. It owns
 // the atomic lease/high-water mark and never requeues an assigned call.
+import {decodePage,releaseAck} from './pc-inbox.mjs';
 export const PC = Object.freeze({version:1,path:'/pc/connect',heartbeatMs:15000,leaseMs:60000,
   pollMs:20000,maxBytes:8*1024*1024,connection:/^[A-Za-z0-9_-]{1,64}$/,call:/^[A-Za-z0-9_-]{1,128}$/});
-export const responses={register:['registered'],heartbeat:['ack'],poll:['call','idle'],reply:['ack'],unregister:['ack']};
+export const responses={register:['registered'],heartbeat:['ack'],poll:['call','idle'],reply:['ack'],unregister:['ack'],
+  inbox_fetch:['inbox'],inbox_release:['ack']};
 export const refusal=code=>Object.assign(Error(code),{code});
 export const sameOwner=(a,b)=>a?.v===PC.version && b?.v===PC.version && a.connection_id===b.connection_id &&
   a.boot_id===b.boot_id && a.generation===b.generation;
@@ -10,7 +12,7 @@ export const validRequest=r=>r?.jsonrpc==='2.0' && typeof r.method==='string' &&
   !r.method.startsWith('notifications/') && (typeof r.id==='string'||Number.isSafeInteger(r.id)) &&
   !Object.hasOwn(r,'result') && !Object.hasOwn(r,'error');
 
-async function readJson(response) {
+async function readJson(response,page=false) {
   const chunks=[];let total=0;
   if(!response.body)throw refusal('PC_PROTOCOL');
   for await(const part of response.body) {
@@ -18,7 +20,10 @@ async function readJson(response) {
     if(total>PC.maxBytes)throw refusal('PC_PROTOCOL');
     chunks.push(part);
   }
-  try {return JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+  try {
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));
+    return page?decodePage(text):JSON.parse(text);
+  }
   catch {throw refusal('PC_PROTOCOL');}
 }
 
@@ -56,6 +61,8 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
     if(type==='poll' && res.status===204)return {...identity,type:'idle'};
     if(res.status===400 || res.status===503) {
       const error=await readJson(res).catch(()=>null);
+      if(res.status===400 && error?.code==='PC_BAD_REQUEST' &&
+        (type.startsWith('inbox_') || (type==='register' && data.capabilities)))throw refusal('PC_BAD_REQUEST');
       if(res.status===400)throw refusal(error?.code==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL');
       const offline=refusal('PC_OFFLINE');
       offline.reregister=error?.code==='PC_OFFLINE' && error.reregister===true &&
@@ -67,13 +74,15 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
       throw refusal([401,403].includes(res.status)?'PC_AUTH':res.status===409?'PC_STALE':
         res.status===429||res.status>=500?'PC_OFFLINE':'PC_PROTOCOL');
     }
-    const msg=await readJson(res);
+    const msg=await readJson(res,type==='inbox_fetch');
     // Only the exact compact discard acknowledgement is identity-free. It
     // completes this HTTP exchange, never authorizes or delivers a new call.
     if(type==='reply' && msg?.ack===true && msg.discarded===true && Object.keys(msg).length===2)
       return {...identity,type:'ack',discarded:true};
     if(msg && Object.hasOwn(msg,'v') && msg.v!==PC.version)throw refusal('PC_BAD_VERSION');
     if(!sameOwner(identity,msg))throw refusal('PC_STALE');
+    if(type==='inbox_release' && !releaseAck(msg,data.through_seq))throw refusal('PC_PROTOCOL');
+    if(type!=='inbox_release' && msg.type==='ack' && ('through_seq' in msg || 'released' in msg))throw refusal('PC_PROTOCOL');
     if(!responses[type].includes(msg.type) || (msg.type==='call' &&
       (typeof msg.call_id!=='string'||!PC.call.test(msg.call_id))))throw refusal('PC_PROTOCOL');
     return msg;
@@ -82,15 +91,33 @@ export function pcTransport(env,fetchImpl,Socket=globalThis.WebSocket) {
 }
 
 export const WS=Object.freeze({ping:'{"t":"ping"}',pong:'{"t":"pong"}',pingMs:30000,expiryMs:90000});
-function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=globalThis}) {
+function socketSession(socket,identity,{onCall,onPong,onInboxReady,now=Date.now,timers=globalThis}) {
   let phase='opening',lastPong,pulse,resolve;
+  let pending;
+  function finishInbox(error,value) {
+    const p=pending;
+    if(!p)return;
+    pending=null;timers.clearTimeout(p.timer);
+    if(error)p.reject(error);else p.resolve(value);
+  }
+  function exchange(type,data) {
+    if(phase!=='live'||pending||expired())return Promise.reject(refusal('PC_OFFLINE'));
+    return new Promise((resolve,reject)=>{
+      // No request ID in v1.1: on timeout retire this socket before another fetch.
+      pending={type,through:data.through_seq,resolve,reject,timer:timers.setTimeout(()=>end(4503),10000)};
+      if(!send(type,data))finishInbox(refusal('PC_OFFLINE'));
+    });
+  }
   const done=new Promise(r=>resolve=r);
   const timeout=timers.setTimeout(()=>end(4503),10000);
   function end(code,reason,remote=false) {
     if(phase==='closed')return;
+    const legacy=remote && code===4400 && reason!=='PC_BAD_VERSION' && onInboxReady && phase==='registering';
     phase='closed';timers.clearTimeout(timeout);timers.clearInterval(pulse);
+    finishInbox(refusal('PC_OFFLINE'));
     if(!remote)try {socket.close(code===1011?undefined:code);} catch { /* already disconnected */ }
-    if(code===4400)resolve(refusal(reason==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL'));
+    if(legacy)resolve(refusal('PC_BAD_REQUEST'));
+    else if(code===4400)resolve(refusal(reason==='PC_BAD_VERSION'?'PC_BAD_VERSION':'PC_PROTOCOL'));
     else if(code===4409)resolve(refusal('PC_STALE'));
     else resolve(Object.assign(refusal('PC_OFFLINE'),{reregister:code===4503}));
   }
@@ -114,7 +141,7 @@ function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=global
   }
   socket.onopen=()=>{
     if(phase!=='opening')return;
-    phase='registering';send('register');
+    phase='registering';send('register',onInboxReady?{capabilities:['v1.1']}:{});
   };
   socket.onclose=e=>end(e.code,e.reason,true);
   socket.onerror=()=>end(1011);
@@ -134,9 +161,23 @@ function socketSession(socket,identity,{onCall,onPong,now=Date.now,timers=global
     if(phase==='registering' && m.type==='registered') {
       phase='live';timers.clearTimeout(timeout);lastPong=now();
       pulse=timers.setInterval(()=>{if(!expired())write(WS.ping);},WS.pingMs);
+      if(Array.isArray(m.capabilities) && m.capabilities.length===1 && m.capabilities[0]==='v1.1')
+        onInboxReady?.(exchange);
       return;
     }
     if(phase!=='live')return end(4400);
+    if(m.type==='error' && pending) {
+      finishInbox(refusal(m.code==='PC_BAD_REQUEST'?'PC_BAD_REQUEST':'PC_UNAVAILABLE'));return;
+    }
+    if(m.type==='inbox') {
+      if(pending?.type!=='inbox_fetch')return end(4400);
+      try {finishInbox(null,decodePage(data));} catch {end(4400);}
+      return;
+    }
+    if(m.type==='ack' && ('through_seq' in m || 'released' in m)) {
+      if(pending?.type!=='inbox_release' || !releaseAck(m,pending.through))return end(4400);
+      finishInbox(null,m);return;
+    }
     if(m.type==='ack')return;
     if(m.type!=='call'||typeof m.call_id!=='string'||!PC.call.test(m.call_id))return end(4400);
     try {onCall(m);} catch {end(4400);}

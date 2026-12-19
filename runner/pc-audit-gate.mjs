@@ -9,6 +9,7 @@ import {journalAvailable} from './journal-store.mjs';
 import {openJournalWriter} from './journal-writer.mjs';
 import {openJournalBatch,openAuditRows,claimAuditWriter} from './journal-batch.mjs';
 import {openJournalDrain} from './journal-drain.mjs';
+import {preparePage} from './pc-inbox.mjs';
 
 const KiB=1024, MiB=KiB*KiB, maxGroup=256*KiB;
 const boot=randomUUID();
@@ -228,5 +229,17 @@ export function openAuditGate({dir,destination,env=process.env,secrets=()=>[],lo
     return reply;
   }
   return {enabled:true,run,stats,flush:async()=>{flush();await drain.tick();},
+    ingestInbox(page) {
+      const prepared=preparePage(page,clean);
+      flush();
+      return store.ingest(prepared,stream,capacity());
+    },
+    inboxPublished(proof) {
+      const high=new Map();
+      for(const {target,local_seq} of store.mapped(proof))
+        high.set(target,Math.max(high.get(target)||0,local_seq));
+      return high.size>0 && [...high].every(([id,seq])=>journal.status(id).frontier.seq>=seq);
+    },
+    inboxReleased:(source,through)=>store.released(source,through),
     async stop(){flush();try {await drain.stop();} finally {close();}}};
 }

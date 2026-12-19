@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
 import {PC,refusal,validRequest} from './pc-transport.mjs';
 import {makeLineHandler} from './local-core.mjs';
+import {collectInbox} from './pc-inbox.mjs';
 
 // One local exchange per call; never forward transport headers to the runner.
 export function localCalls({serve,runnerKey,audit,connection_id,diag,tailLine}) {
@@ -19,15 +20,44 @@ export function localCalls({serve,runnerKey,audit,connection_id,diag,tailLine}) 
   };
 }
 
-export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeatMs,baseMs=1000,now=()=>performance.now()}) {
+export function connectPC({transport,execute,inbox,log=()=>{},heartbeatMs=PC.heartbeatMs,baseMs=1000,now=()=>performance.now()}) {
   const {connection_id,send}=transport,boot_id=randomUUID();
   const shutdown=new AbortController(),active=new Set(),recent=new Set();
   let generation=0,failures=0,current;
+  let plainNext=false;
   const stopping=()=>shutdown.signal.aborted;
   const settle=async()=>{while(active.size)await Promise.allSettled([...active]);};
   async function session() {
     const identity=Object.freeze({v:PC.version,connection_id,boot_id,generation:++generation});
     const controller=new AbortController(),{signal}=controller;
+    const offer=!!inbox && !plainNext;
+    plainNext=false;
+    let collectionTimer,collecting,disabled=false;
+    const canCollect=()=>!disabled && !stopping() && !signal.aborted;
+    function begin(exchange) {
+      // The normal publisher may wait for its age threshold or drain multiple
+      // batches. Poll only the local frontier while it works, never the Worker.
+      async function waitForPublication(proof) {
+        for(let i=0;i<60 && canCollect();i++) {
+          await wait(1000,undefined,{signal});
+          if(!canCollect() || inbox.inboxPublished(proof))return;
+        }
+      }
+      async function tick() {
+        if(!canCollect())return;
+        try { await collectInbox(exchange,inbox,canCollect,waitForPublication); }
+        catch(e) {
+          if(e?.code==='PC_BAD_REQUEST')disabled=true;
+          if(canCollect())log('PC_INBOX_PENDING');
+        }
+        if(canCollect())collectionTimer=setTimeout(()=>{collecting=tick();},15*60*1000);
+      }
+      collecting=tick();
+    }
+    async function stopCollection() {
+      disabled=true; clearTimeout(collectionTimer);
+      await collecting;
+    }
     let channel;
     const post=(type,data)=>send(identity,type,data,signal);
     let live=false,timer,reason,beating=false,deadline=now()+PC.leaseMs;
@@ -72,11 +102,13 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
       active.add(task);task.then(()=>active.delete(task));
     }
     if(transport.mode==='ws') {
-      channel=transport.open(identity,{onCall:admit,onPong:()=>{failures=0;}});
+      channel=transport.open(identity,{onCall:admit,onPong:()=>{failures=0;},...(offer?{onInboxReady:begin}:{})});
       current=async()=>{channel.drain();await settle();channel.finish();};
       const error=await channel.done;
+      controller.abort();await stopCollection();
       current=null;
       await settle();
+      if(offer && error?.code==='PC_BAD_REQUEST') { plainNext=true;return; }
       if(!stopping())throw error;
       return;
     }
@@ -88,8 +120,16 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
     }
     current=drain;
     try {
-      await post('register');live=true;
+      let registration;
+      try { registration=await post('register',offer?{capabilities:['v1.1']}:undefined); }
+      catch(e) {
+        if(offer && e?.code==='PC_BAD_REQUEST') { plainNext=true;return; }
+        throw e;
+      }
+      live=true;
       timer=setInterval(beat,heartbeatMs);
+      if(offer && Array.isArray(registration?.capabilities) && registration.capabilities.length===1 &&
+        registration.capabilities[0]==='v1.1')begin(post);
       if(stopping())await drain();
       while(!signal.aborted && !stopping()) {
         const msg=await post('poll');
@@ -103,6 +143,7 @@ export function connectPC({transport,execute,log=()=>{},heartbeatMs=PC.heartbeat
       current=null;
       if(!stopping())controller.abort();
       await settle();clearInterval(timer);controller.abort();
+      await stopCollection();
       if(stopping() && live && !reason) {
         try {await send(identity,'unregister');} catch {log('PC_OFFLINE');}
       }

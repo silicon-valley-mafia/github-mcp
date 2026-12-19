@@ -162,6 +162,13 @@ Writes to one branch run one at a time, in two layers:
 
 ## PC connector (preview)
 
+**`PC_INBOX_PENDING` or records not released:** check `MCP_PC_INBOX=1`, `MCP_AUDIT_DURABLE=1`, journal capacity,
+free disk, and the file or private repository destination. Confirm publication and ordered acknowledgement on
+the original bound stream, even after rotation. A page may span several batches. Leave the journal intact:
+the connector refetches on registration and after 15 minutes, reusing verified positions. A strict old Worker
+gets a plain v1 registration retry; without a capability echo there is no collection. Do not manually release
+based on a successful fetch or flush.
+
 **No refusal records:** the inbox is intentionally dormant. Leave `PC_AUDIT_INBOX` unset until collection and verified archiving are available. In a test deployment check `PC_PROVIDER=on`, `PC_AUDIT_INBOX=on`, audit not off, the private `PC_INBOX` binding and `PC_CONNECTIONS`. Unmapped callers and authentication failures go to `unattributed`. An `archive_failed` gap can mean both submit attempts failed; check object availability and quotas. Do not retry counted `inbox_full`, `bad_record` or `too_large` replies or discard waiting records.
 
 **Inbox fetch or release refused:** keep wire version 1. Without a `v1.1` capability echo, use normal calls only. On `PC_BAD_REQUEST`, stop probing this registration. Check the live owner, contiguous page order and lowercase SHA-256 over the exact returned record lines including final LF. Refetch after re-registration; do not delete or replay tools. A matching release replay reports zero. Serialize requests on `PC_BUSY`; retry `PC_UNAVAILABLE` later. Anonymous summaries are not part of a PC page.
