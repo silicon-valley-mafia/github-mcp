@@ -399,8 +399,11 @@ as `logs: expired`; other download failures, oversized logs and failed verificat
 In either mode pass back `below_run_id` when returned; if unfinished without a cursor, retry from the top after
 any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top.
 Each attempt must be verified or recorded expired. Monthly manifest entries with matching part blob IDs are reused
-without downloading logs again. A 404 without a matching entry retains the run in `logs_missing` and is not a job
-failure. Verified groups (up to 12 runs) may finish after the deadline, subject to the delete cap. In `logs_artifacts`
+without downloading logs again. After a log-download 404, housekeeping checks the run. If it exists, the run is
+retained in `logs_missing`. If the run check or artifact list returns 404, `already_gone` reports the batch
+`count` and up to 50 run `ids`. The job prints the count only. Neither case fails the job or counts as a deletion.
+If many runs disappear unexpectedly, check the token's access to the source repository.
+Verified groups (up to 12 runs) may finish after the deadline, subject to the delete cap. In `logs_artifacts`
 the drain stops 10 seconds after the deadline or 100 seconds from call start, whichever comes first. The next batch
 resumes unfinished runs from their manifests. The workflow retries an archive lookup, commit or verification failure
 twice (2 seconds between attempts by default). Permission errors fail immediately. Dry runs never write archives

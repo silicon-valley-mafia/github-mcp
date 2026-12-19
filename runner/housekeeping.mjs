@@ -90,6 +90,7 @@ if (!args.dry_run) {
 const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
 let failures = 0;
 let missing = 0;
+let gone = 0;
 let last = null;
 for (let i = 0; i < 60; i++) {
   // A cold runner may need multiple calls to populate its immutable manifest cache. Keep the
@@ -98,6 +99,7 @@ for (let i = 0; i < 60; i++) {
   let r;
   for (let attempt = 0; attempt < 3; attempt++) {
     r = await callTool('actions_cleanup', args);
+    gone += r.data?.already_gone?.count || 0;
     const errors = r.data?.errors || [];
     const cold = r.error?.includes(archiveFailure) ||
       (errors.length && errors.every(message => message.startsWith(archiveFailure)));
@@ -137,5 +139,6 @@ say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skip
 if (args.dry_run) say(`- would process: ${last.candidates} runs`);
 else say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches; done: ${last.done}; errors in last batch: ${last.errors.length}`);
 if (missing) say(`- retained runs with missing logs (404): ${missing}`);
+if (gone) say(`- already gone (run or artifact list returned 404): ${gone}`);
 if (failures) say(`- errors across batches: ${failures}; retry from the top`);
 if (!args.dry_run && (!last.done || failures)) process.exit(1);
