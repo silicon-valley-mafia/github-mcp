@@ -246,3 +246,17 @@ With `MCP_AUDIT_DURABLE=1`, startup errors exit with status 1 instead of falling
 | `AUDIT_STORAGE_FULL` or `OUTCOME_UNKNOWN` | A row-specific failure does not invalidate other rows. A failed storage transaction can affect the whole group. Free space or restore uploads. An admission refusal prevents the write; for an unknown result, inspect the destination before repeating it. The writer attempts settlement every 1 second for up to 64 failed outcomes, releases each 12 KiB reservation only with a committed replacement record and never reruns the effect. Still-pending intents are recovered on restart. |
 
 See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
+
+## PC provider (preview)
+
+[PC mode](HOSTING.md#pc-mode-preview-off-by-default) returns caller failures as JSON-RPC `-32000` with `error.data.code`. It cannot start a PC or fall back to Actions.
+
+| Symptom | Action |
+|---|---|
+| `PC_OFFLINE` — PC offline | No execution. Check the Worker opt-in, principal mapping and foreground connector. Reconnect before retrying. Wake and handover are disabled. |
+| `PC_BUSY` or `PC_DRAINING` | Not executed. Wait for capacity or a new registration. |
+| `PC_BAD_REQUEST` | Correct the request, ID, method or envelope size before retrying. |
+| `OUTCOME_UNKNOWN` | Execution may have occurred. Check the target; never automatically retry a write. |
+| Connector `PC_AUTH` (401/403) or `PC_BAD_VERSION` (400) | Check the connection-specific token hash or upgrade to protocol v1. Do not send secrets in URLs or logs. |
+| Connector `PC_STALE` (409) | Stop the old process. A competing boot must wait for release or for the 60-second lease to expire. |
+| Connector 503 `PC_OFFLINE` with `reregister:true` | Register the same boot at the next generation; do not replay the old exchange. Ordinary 503 `PC_UNAVAILABLE` is transient. A discarded reply is acknowledged, not executed again. |
