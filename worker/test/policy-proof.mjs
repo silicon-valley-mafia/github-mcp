@@ -31,8 +31,15 @@ export function tracePolicy(env, initial) {
   }
   return async (targets, edit) => {
     Object.assign(state, {get, put, delete:del});
-    assert.deepEqual(ops, ['get','put']);
+    // Authoritative writer reads and commit each verify the publication fence.
+    assert.deepEqual(ops, env.fixtureBook ? ['get','get','put'] : ['get','put']);
     const after = state.m.get('profiles');
+    if (env.fixtureBook) {
+      const head = await env.fixtureBook.read();
+      assert.equal(head.version,2);
+      assert.equal(head.text,after);
+      assert.equal((await env.fixtureBook.status()).publish_pending,false);
+    }
     assert.deepEqual(writes, [after]);
     const expected = JSON.parse(before), actual = JSON.parse(after);
     edit(expected, actual);

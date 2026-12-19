@@ -403,8 +403,23 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
   assert.deepEqual(calls,['sign-in','revoke']);
 });
 
-test("sign-in indexes its connection; revoke removes the row at once, other rows untouched", async () => {
-  const { env, ctx } = setup();
+import { modes, arrange, bookOptions } from './book-fixture.mjs';
+import { writerScope, pendingPrefix } from '../src/policy-writer.js';
+import { registerDeferred } from '../src/oauth.js';
+test('4.5a sign-in during outage queues only registration and recovers against a live grant',bookOptions,async t=>{
+  const {env:base,ctx}=setup();
+  const doc=proofDocument();const recovered=await arrange(t,'book',base,doc);
+  const down=writerScope(base,()=>{throw Error('offline');});
+  const {status,tok}=await signIn(down,ctx);assert.equal(status,200);
+  const {conn}=await connOf(down,tok);assert.ok(base.STATE.m.has(pendingPrefix+conn));
+  assert.deepEqual(profilesOf(base),doc);
+  await registerDeferred(recovered);assert.ok(!base.STATE.m.has(pendingPrefix+conn));
+  assert.equal(profilesOf(base).connections[conn].label,'OAuth: Claude');
+  assert.equal(profilesOf(base).connections[conn].tier,'read-only');
+});
+for(const mode of modes) test(`[${mode}] sign-in indexes its connection; revoke removes the row at once, other rows untouched`, async t => {
+  const { env:base, ctx } = setup();
+  let env=await arrange(t,mode,base,proofDocument());
   const other = await keyId(MCP_KEY);
   const signed = tracePolicy(env, proofDocument());
   const { client, tok } = await signIn(env, ctx);
@@ -418,6 +433,7 @@ test("sign-in indexes its connection; revoke removes the row at once, other rows
   assert.equal(p.oauth[conn].g, gid);
   p.connections[other] = { tier: "full", label: "my key" };
   env.STATE.m.set("profiles", JSON.stringify(p));
+  env=await arrange(t,mode,base,p);
   const revoked = tracePolicy(env, p);
   const rv = await call(env, ctx, "/oauth/revoke", form({ token: tok.refresh_token, client_id: client.client_id }));
   assert.equal(rv.status, 200);
@@ -430,8 +446,8 @@ test("sign-in indexes its connection; revoke removes the row at once, other rows
   assert.equal((await call(env, ctx, "/oauth/revoke", form({ token: tok.refresh_token, client_id: client.client_id }))).status, 200);
 });
 
-test("sweep: expired sign-in removed after 10 min; live and brand-new kept; runs at most every 6 h", async () => {
-  const { env, ctx } = setup();
+for(const mode of modes) test(`[${mode}] sweep: expired sign-in removed after 10 min; live and brand-new kept; runs at most every 6 h`, async t => {
+  let { env, ctx } = setup();
   const a = await connOf(env, (await signIn(env, ctx)).tok);
   const b = await connOf(env, (await signIn(env, ctx)).tok);
   env.STATE.m.delete(`oauth_grant:${a.gid}`); // KV expired it (30 days unused)
@@ -439,8 +455,10 @@ test("sweep: expired sign-in removed after 10 min; live and brand-new kept; runs
   assert.deepEqual((await oauthSweep(env, t0 + 2 * MIN)).removed, [], "too new to judge");
   assert.ok(profilesOf(env).connections[a.conn]);
   assert.equal((await oauthSweep(env, t0 + 3 * HOUR)).skipped, "ran recently");
-  const swept = tracePolicy(env, { ...proofDocument(), ...profilesOf(env),
-    connections: { ...proofDocument().connections, ...profilesOf(env).connections } });
+  const fixture = { ...proofDocument(), ...profilesOf(env),
+    connections: { ...proofDocument().connections, ...profilesOf(env).connections } };
+  env=await arrange(t,mode,env,fixture);
+  const swept = tracePolicy(env,fixture);
   const r = await oauthSweep(env, t0 + 7 * HOUR);
   await swept([a.conn], d => ended(d, a.conn));
   assert.deepEqual(r.removed, [a.conn]);

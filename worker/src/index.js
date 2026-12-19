@@ -46,6 +46,8 @@ import { listingMode, listFor, searchTools, unwrapCall, unwrapPrefix, GITHUB_TOO
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES } from "./runner-settings.js";
 import { mirrorOn, mirrorScope, flushMirror, reconcileTick, noteReconcile } from "./timed-mirror.js"; // 3d: shadow-only lifecycle mirror (off by default)
 import { observe as tapObserve } from "./timed-tap.js"; // 3f-2: sampled tap of already-made classic decisions (shadow only, off by default)
+import { hasWriter } from './policy-writer.js';
+import { registerDeferred } from './oauth.js';
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
 import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
@@ -1600,6 +1602,7 @@ export default {
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
     if (policyOn(env)) ctx0.waitUntil(seedPolicy(env, true).catch(() => {})); // independent, one KV read and one internal RPC
     if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
+    if (hasWriter(env)) ctx0.waitUntil(registerDeferred(env).catch(() => {}));
     const sweep = withStateLock(env, (e) => oauthSweep(e)).catch(() => {});
     ctx.waitUntil(tracking(env) ? sweep.finally(() => flushPolicy(env, ctx0)) : sweep); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
