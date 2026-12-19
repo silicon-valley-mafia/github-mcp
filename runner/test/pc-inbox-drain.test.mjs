@@ -44,7 +44,8 @@ check('v1.1 HTTP through the real hub: offline refusal reaches the file before r
       transactionSync(fn){db.exec('BEGIN');try{const result=fn();db.exec('COMMIT');return result;}
         catch(e){db.exec('ROLLBACK');throw e;}}};
   }
-  const box=new PcAuditInboxStore(storage()),r=record(1);
+  const box=new PcAuditInboxStore(storage(),{},()=>Date.parse(at)),r=record(1);
+  assert.ok(box.archiveGap(3).ok);
   const {level,n,last_at,at_least,...body}=r.body;
   assert.ok(box.submit({id:r.id,at,body,n,at_least}).ok);
   const f=fixture(t),g=f.gate=f.start();
@@ -57,8 +58,11 @@ check('v1.1 HTTP through the real hub: offline refusal reaches the file before r
   const transport=pcTransport(env,async(url,init)=>{
     const msg=JSON.parse(init.body);seen.push(msg.type);
     if(msg.type==='inbox_release') {
-      assert.equal(box.status().rows,1);
-      assert.equal(JSON.parse(fs.readFileSync(path.join(f.root,day),'utf8')).id,r.id);
+      assert.equal(box.status().rows,2);
+      const [gap,event]=fs.readFileSync(path.join(f.root,day),'utf8').trim().split('\n').map(s=>JSON.parse(s));
+      assert.equal(gap.decision,'gap');assert.equal(gap.count,3);
+      assert.equal(gap.reasons.archive_failed.count,3);
+      assert.equal(event.id,r.id);
     }
     return pcConnect(new Request(url,init),cfg);
   });
@@ -197,6 +201,32 @@ check('no release when flush has not published, fetch fails or session becomes s
 
 const mockGate={ingestInbox:()=>({source:stream,last:1,hash:'a'.repeat(64)}),
   flush:async()=>{},inboxPublished:()=>true,inboxReleased:()=>{}};
+test('legacy refusal is remembered per Worker version across reconnects',async t=>{
+  const offers=[];
+  let version='old',health=0;
+  const transport=pcTransport(env,async(url,init)=>{
+    if(url.endsWith('/health')) {
+      health++;assert.equal(init.headers,undefined);
+      return Response.json({version});
+    }
+    const m=JSON.parse(init.body);
+    if(m.type==='register') {
+      offers.push(!!m.capabilities);
+      if(offers.length===1)return Response.json({code:'PC_BAD_REQUEST'},{status:400});
+      return Response.json({...m,type:'registered'});
+    }
+    if(m.type==='poll' && offers.length<4) {
+      if(offers.length===3)version='new';
+      return Response.json({code:'PC_OFFLINE',reregister:true},{status:503});
+    }
+    if(m.type==='poll')return new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(Error()),{once:true}));
+    return Response.json({...m,type:'ack'});
+  });
+  const c=connectPC({transport,inbox:mockGate,baseMs:1,execute:()=>assert.fail()});
+  t.after(()=>c.stop());
+  for(let i=0;i<100 && offers.length<4;i++)await new Promise(r=>setTimeout(r,5));
+  assert.deepEqual(offers,[true,false,false,true]);assert.ok(health>=3);
+});
 test('waiting for the publisher never substitutes for the frontier or session checks',async()=>{
   for(const outcome of ['verified','still pending','disconnected']) {
     let active=true,verified=false,confirmed=false;

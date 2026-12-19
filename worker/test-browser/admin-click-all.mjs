@@ -829,6 +829,39 @@ try {
   step("login shows the connections list", rows && n === 3, `${n} rows`);
   if (!rows) throw new Error("login failed - no inventory");
 
+  if (!process.env.CLICK_ALL_NO_CLICK && CLICK_PAGES.includes('/admin/maintenance')) {
+    admin.enableInbox();
+    await openLogged('/admin/maintenance');
+    await page.waitForSelector('#ibAbandon:enabled');
+    const viewport=page.viewportSize();
+    for(const [width,height,colorScheme] of [[390,844,'dark'],[1400,900,'light']]) {
+      await page.setViewportSize({width,height});await page.emulateMedia({colorScheme});
+      step('PC inbox: '+colorScheme+' fits '+width,await page.locator('#pcInbox').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    if(viewport)await page.setViewportSize(viewport);
+    await page.emulateMedia({colorScheme:null});
+    const message=()=>page.locator('#ibMessage').innerText();
+    step('PC inbox: pending seal blocks edits',await page.isDisabled('#ibSave') && (await page.innerText('#ibWarning')).includes('BLOCKED'));
+    await page.click('#ibRefresh');
+    await page.waitForSelector('#ibNow:enabled');
+    await page.click('#ibNow');
+    step('PC inbox: archive now',await until(async()=> (await message()).includes('Archive requested')));
+    cur={events:[],http:[],dialogs:[]};dialogMode='dismiss';
+    await page.click('#ibAbandon');
+    step('PC inbox: cancellation retains the seal',!admin.inboxCalls.includes('abandon'));
+    dialogMode='accept';await page.click('#ibAbandon');
+    await page.waitForSelector('#ibSave:enabled');
+    step('PC inbox: confirmed abandon',admin.inboxCalls.includes('abandon') && (await message()).includes('Records retained'));
+    await page.fill('#ibDays','9');await page.click('#ibSave');
+    step('PC inbox: save and conflict warning',await until(async()=> (await message()).includes('Settings saved') && (await page.innerText('#ibWarning')).includes('override')));
+    await page.reload();await page.waitForSelector('#ibReset:enabled');
+    step('PC inbox: persisted settings',await page.inputValue('#ibDays')==='9');
+    await page.click('#ibReset');
+    step('PC inbox: restore deployment settings',await until(async()=> (await message()).includes('Deployment settings restored') && await page.inputValue('#ibDays')==='7'));
+    cur=null;admin.disableInbox();
+    await openLogged('/admin/all');
+  }
+
   if (!process.env.CLICK_ALL_NO_CLICK && CLICK_PAGES.includes('/admin')) {
     const original = admin.m.get('profiles');
     const result = () => page.locator('#policyResult').innerText();
