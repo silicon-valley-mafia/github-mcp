@@ -46,6 +46,13 @@ const http = await import("node:http");
 
 const env = process.env;
 const durable = env.MCP_AUDIT_DURABLE === '1';
+const durableTail = env.MCP_TAIL_DURABLE === '1';
+let tailHooks = null;
+if (durableTail) {
+  tailHooks = await import('./pc-console.mjs');
+  try { tailHooks.requireTailEngine(); }
+  catch (e) { console.error(e.message); process.exit(1); }
+}
 let gate = null;
 if (durable) {
   try { (await import('./pc-audit-gate.mjs')).requireAuditEngine(); }
@@ -84,7 +91,7 @@ const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enab
 const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
 sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
 // Row 10: internal test switch, default off. Without it nothing here runs and journal-drain.mjs is not loaded.
-if (!durable) {
+if (!durable && !durableTail) {
 if (env.MCP_JOURNAL_DRAIN_TEST === "1") (await import("./journal-drain.mjs")).startTestDrain({ env, log });
 }
 const secrets = () => [...pool.secrets(), token, ...sinkSecrets(), ...(httpCfg.enabled ? httpCfg.keys : [])].filter(x => typeof x === "string" && x.length >= 4);
@@ -99,7 +106,14 @@ let liveLog = null, stopTail = null, diag = () => {};
   const { makeLiveLog, makeLineRing, captureConsole, makeTailSanitizer, diagLine } = await import("./live-log.mjs");
   // Unset and the OFF values (off, 0, false, no) print nothing; only a switch-on that cannot work says why.
   if (tailCfg.warn) log(`local log tail: off (${tailCfg.why})`);
-  if (tailCfg.enabled) {
+  if (durableTail) {
+    try {
+      liveLog = await tailHooks.startLocalTail({ env, tailCfg, tailClient, secrets, log });
+      diag = liveLog.diag;
+      stopTail = liveLog.stop;
+      if (!diag('tail_on', { max_kb: Math.round(tailCfg.max_bytes / 1024) })) throw Error('tail unavailable');
+    } catch { log('MCP_TAIL_DURABLE: check storage, LOCAL_LOG_TAIL, private LOG_KEEP_REPO and MCP_TAIL_UPLOAD_AUTH'); process.exit(1); }
+  } else if (tailCfg.enabled) {
     const ring = makeLineRing(tailCfg.max_bytes);
     let unrecorded = 0, open = true;
     // the only way into the tail: a record of the allowlist
@@ -256,6 +270,7 @@ if (httpCfg.enabled) {
   front = makeHttpFront({ cfg: httpCfg, serve, runnerKey, audit: gate || audit.enabled, version: SERVER_VERSION, log });
   const srv = http.createServer((req, res) => {
     const t0 = Date.now();
+    if (durableTail) return track(tailHooks.tailHttp({ front, req, res, diag, t0 }).catch(() => res.destroy()));
     track(front(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} }).then(() => diag("http_request", { status: res.statusCode, ms: Date.now() - t0 })));
   });
   srv.requestTimeout = 0; // long tool calls (big pushes) must not be cut by Node's 5-minute default
@@ -281,6 +296,8 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 const methodOf = (line) => { try { const m = JSON.parse(line); return typeof m.method === "string" ? (m.method.startsWith("notifications/") ? "notification" : m.method) : "other"; } catch { return "other"; } };
 rl.on("line", (line) => {
   const t0 = Date.now();
+  if (durableTail) return track(tailHooks.tailLine({ line, write, diag, method: methodOf(line), t0,
+    handle: send => makeLineHandler({ serve, write: send, runnerKey, audit: gate || audit.enabled }) }));
   track(handleLine(line).then(
     () => { if (liveLog) diag("message", { method: methodOf(line), outcome: "ok", ms: Date.now() - t0 }); },
     (e) => { diag("message", { method: liveLog ? methodOf(line) : "other", outcome: "error", ms: Date.now() - t0 }, "error"); log(`message failed: ${String(e.message || e).slice(0, 200)}`); }));
