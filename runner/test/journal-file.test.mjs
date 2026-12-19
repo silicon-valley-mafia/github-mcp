@@ -96,7 +96,7 @@ for (const stop of ['day-temp','day-rename','mid-append','before-receipt','inten
     await check(b,['receipt-link','frontier-temp','frontier-rename'].includes(stop)?'already_published':'published');
     await check(b,'already_published');
     assert.equal(read(dir,day),line.repeat(stop.startsWith('day-')?2:3));
-    assert.ok(!fs.existsSync(path.join(dir,'.mcp-pending.json')));
+    assert.ok(!fs.existsSync(path.join(dir,pending)));
   });
 }
 test('05 killed live append leaves a partial span; replay truncates then repairs',async t => {
@@ -158,7 +158,7 @@ test('09 Windows exclusive day handle retries then publishes once',
     await check(b);
     await check(b,'already_published');
     assert.equal(read(dir,day),line.repeat(3));
-    assert.ok(!fs.existsSync(path.join(dir,'.mcp-pending.json')));
+    assert.ok(!fs.existsSync(path.join(dir,pending)));
   });
 test('10 stream at least 50 MiB in order with bounded chunks',async t => {
   const file=path.join(root(t),'large.jsonl'), pad='é'.repeat(2048), count=12800;
@@ -216,7 +216,7 @@ test('12 America/Los_Angeles and Asia/Kolkata produce identical trees',t => {
   assert.equal(read(a,day),line+line.replace(at,events[1].at));
 });
 
-const pending='.mcp-pending.json';
+const pending=`.mcp-pending-${stream}.json`;
 const divergent={state:'halted',code:'receipt_divergent'};
 const fault=(where,code,syscall)=>({point(name){
   if (name===where) throw Object.assign(Error(code),{code,syscall});
@@ -239,7 +239,7 @@ test('R1 50 MiB existing day: bounded tail reads and only appended bytes written
   assert.equal(writes,Buffer.byteLength(line.repeat(2)));
   assert.equal(after.size-before.size,writes);
 });
-test('R2 live process owns root; contender retries; dead owner reclaimed',{timeout:30000},async t=>{
+test('R2 live process owns root; contender retries; dead owner reclaimed',{timeout:90000},async t=>{
   const dir=root(t), b=seal(dir);
   const code=`
     import {publishBatch} from ${JSON.stringify(new URL('../journal-file.mjs',import.meta.url).href)};
@@ -248,7 +248,7 @@ test('R2 live process owns root; contender retries; dead owner reclaimed',{timeo
     const result=await publishBatch(b,{point(name){
       if(name==='locked') {
         process.stdout.write('held');
-        return new Promise(resolve=>{process.stdin.once('data',resolve);setTimeout(resolve,15000).unref();});
+        return new Promise(resolve=>{process.stdin.once('data',resolve);setTimeout(resolve,60000).unref();});
       }
     }});
     process.exit(result.state==='published'?0:1);`;
@@ -285,7 +285,7 @@ for (const [err,code,syscall] of [
 ]) test(`R4 ${err} ${syscall??'I/O'} -> ${code}`,async t=>{
   const dir=root(t), b=seal(dir);
   assert.deepEqual(await publishBatch(b,fault('intent-temp',err,syscall)),
-    {state:code==='file_io'?'retry':'halted',code});
+    {state:['file_io','disk_full'].includes(code)?'retry':'halted',code});
   assert.deepEqual(fs.readdirSync(dir),[]);
 });
 test('R5 missing final LF gets exactly one separator',async t=>{
@@ -356,7 +356,7 @@ test('T2 crash between midnight targets completes only the second day',async t=>
   assert.equal(read(dir,day),line);
   assert.equal(read(dir,tomorrow),line.replace(at,next.at));
 });
-for (const what of ['digest','suffix','pre-tail','append sha']) {
+for (const what of ['digest','pre-tail','append sha']) {
   test(`T3 intent without receipt: ${what} divergence preserves evidence`,async t=>{
     const dir=root(t), b=seal(dir);
     put(dir,day,line);
@@ -366,7 +366,6 @@ for (const what of ['digest','suffix','pre-tail','append sha']) {
     const saved=JSON.parse(read(dir,pending));
     if (what==='digest') saved.receipt.sha256='0'.repeat(64);
     if (what==='append sha') saved.bases[0].appendSha='0'.repeat(64);
-    if (what==='suffix') put(dir,day,line+'x');
     if (what==='pre-tail') put(dir,day,read(dir,day).replace('allow','block'));
     put(dir,pending,JSON.stringify(saved)+'\n');
     const before=snapshot(dir);
@@ -402,3 +401,172 @@ test('T3 malformed intent cannot treat a torn span as a new prefix',async t=>{
   assert.deepEqual(await publishBatch(b),divergent);
   assert.deepEqual(snapshot(dir),before);
 });
+
+const claims=dir=>fs.readdirSync(dir).filter(p=>p.startsWith('.mcp-lock-'));
+const busy={state:'retry',code:'root_locked'};
+test('D1 concurrent publishes in one process serialize, then release',async t=>{
+  const dir=root(t), b=seal(dir);
+  let release,entered;
+  const gate=new Promise(r=>{ release=r; });
+  const ready=new Promise(r=>{ entered=r; });
+  const first=publishBatch(b,{point(name){ if (name==='locked') { entered(); return gate; } }});
+  try {
+    await Promise.race([ready,first.then(r=>assert.fail(JSON.stringify(r)))]);
+    assert.deepEqual(await publishBatch(b),busy);
+    assert.equal(claims(dir).length,1);
+  } finally { release(); }
+  assert.equal((await first).state,'published');
+  await check(b,'already_published');
+  assert.deepEqual(claims(dir),[]);
+});
+test('D1 failed self-unlink reuses exact claim and removes it on retry',async t=>{
+  const dir=root(t), b=seal(dir);
+  assert.equal((await publishBatch(b,fault('before-unlock','EBUSY'))).state,'retry');
+  const saved=claims(dir);
+  assert.equal(saved.length,1);
+  let seen;
+  const r=await publishBatch(b,{point(name){if(name==='locked') seen=claims(dir);}});
+  assert.deepEqual(seen,saved);
+  assert.equal(r.state,'already_published');
+  assert.deepEqual(claims(dir),[]);
+  assert.equal(read(dir,day),line.repeat(2));
+});
+test('D1 live unrelated pid with different OS start identity is stale',async t=>{
+  const dir=root(t), b=seal(dir);
+  const proc=spawn(process.execPath,['-e','setInterval(()=>{},1000)']);
+  const closed=once(proc,'close');
+  try {
+    await once(proc,'spawn');
+    const wrong=win?'win1':process.platform==='linux'?'linux0':'ps'+'0'.repeat(64);
+    put(dir,`.mcp-lock-${proc.pid}-${wrong}-abc`,'');
+    await check(b);
+    assert.equal(proc.exitCode,null);
+    assert.deepEqual(claims(dir),[]);
+  } finally { proc.kill(); await closed; }
+});
+for (const label of ['unknown','malformed']) test(`D1 ${label} identity respects heartbeat then expires`,async t=>{
+  const dir=root(t), b=seal(dir);
+  const name=label==='unknown'?`.mcp-lock-${process.pid}-unknown-abc`:'.mcp-lock-bad';
+  put(dir,name,'');
+  assert.deepEqual(await publishBatch(b),busy);
+  const then=new Date(Date.now()-125000);
+  fs.utimesSync(path.join(dir,name),then,then);
+  await check(b);
+  assert.deepEqual(claims(dir),[]);
+});
+
+function rotated(b) {
+  const id='b'.repeat(32);
+  const bytes=Buffer.from(b.bytes.toString().replaceAll(stream,id));
+  return {...b,stream:id,id:b.id.replace(stream,id),bytes,sha256:createHash('sha256').update(bytes).digest('hex')};
+}
+test('D2 divergent audit intent cannot block a different tail stream',async t=>{
+  const dir=root(t), a=seal(dir), b=rotated(seal(dir,undefined,'tail'));
+  put(dir,day,line);
+  await publishBatch(a,fault('mid-append','EBUSY'));
+  put(dir,day,'x');
+  assert.deepEqual(await publishBatch(a),divergent);
+  const saved=read(dir,pending);
+  await check(b);
+  await check(b,'already_published');
+  assert.equal(read(dir,pending),saved);
+  assert.deepEqual(await publishBatch(a),divergent);
+});
+for (const cut of ['intent-link','mid-append','before-receipt']) {
+  test(`D2 same day stream rotation after ${cut} preserves both published ranges`,async t=>{
+    const dir=root(t), a=seal(dir), b=rotated(seal(dir,[{...event,tool:'other'}]));
+    put(dir,day,line);
+    assert.equal((await publishBatch(a,fault(cut,'EBUSY'))).state,'retry');
+    await check(b);
+    await check(a);
+    await check(b,'already_published');
+    await check(a,'already_published');
+    const other=line.replace('list_é','other');
+    assert.equal(read(dir,day),cut==='before-receipt'?line.repeat(3)+other:line+other+line.repeat(2));
+  });
+}
+for (const [label,damage] of [
+  ['zero-filled',Buffer.alloc(Buffer.byteLength(line.repeat(2)))],
+  ['garbage',Buffer.from([255,0,254,1])],
+  ['overlong',Buffer.alloc(5000,42)]
+]) test(`D3 ${label} uncommitted suffix is replaced after pre-tail check`,async t=>{
+  const dir=root(t), b=seal(dir);
+  put(dir,day,line);
+  child(b,'mid-append');
+  put(dir,day,Buffer.concat([Buffer.from(line),damage]));
+  await check(b);
+  await check(b,'already_published');
+  assert.equal(read(dir,day),line.repeat(3));
+});
+test('D3 changed byte at start of 4096-byte pre-tail halts without truncation',async t=>{
+  const dir=root(t), b=seal(dir);
+  const prefix=Buffer.alloc(4097,97);
+  put(dir,day,prefix);
+  await publishBatch(b,fault('mid-append','EBUSY'));
+  prefix[1]=98;
+  put(dir,day,Buffer.concat([prefix,Buffer.alloc(30)]));
+  const before=snapshot(dir);
+  assert.deepEqual(await publishBatch(b),divergent);
+  assert.deepEqual(snapshot(dir),before);
+});
+test('D4 ENOSPC after partial write retries without resume and without duplicates',async t=>{
+  const dir=root(t), b=seal(dir);
+  put(dir,day,line);
+  assert.deepEqual(await publishBatch(b,fault('mid-append','ENOSPC')),{state:'retry',code:'disk_full'});
+  await check(b);
+  assert.equal(read(dir,day),line.repeat(3));
+});
+test('POSIX chmod 0500 receipt parent after data sync halts then recovers',
+  {skip:win||process.getuid?.()===0?'Requires non-root POSIX permissions':false},async t=>{
+    const dir=root(t), b=seal(dir), parent=path.join(dir,'.mcp-receipts');
+    fs.mkdirSync(parent);
+    const result=await publishBatch(b,{point(n){if(n==='after-target') fs.chmodSync(parent,0o500);}});
+    try {
+      assert.deepEqual(result,{state:'halted',code:'access_denied'});
+      assert.equal(read(dir,day),line.repeat(2));
+    } finally { fs.chmodSync(parent,0o700); }
+    await check(b);
+    assert.equal(read(dir,day),line.repeat(2));
+  });
+test('file in place of receipt directory after data sync halts then recovers',async t=>{
+  const dir=root(t), b=seal(dir);
+  const result=await publishBatch(b,{point(n){if(n==='after-target') put(dir,'.mcp-receipts','not a directory');}});
+  assert.deepEqual(result,{state:'halted',code:'unsafe_path'});
+  assert.equal(read(dir,day),line.repeat(2));
+  fs.unlinkSync(path.join(dir,'.mcp-receipts'));
+  await check(b);
+  assert.equal(read(dir,day),line.repeat(2));
+});
+for (const mode of ['truncated','damaged','missing']) test(`offsets.bin ${mode}: halt without guessing`,async t=>{
+  const dir=root(t), b=seal(dir);
+  await check(b);
+  const file=path.join(dir,path.dirname(marker),'offsets.bin');
+  const data=fs.readFileSync(file);
+  if (mode==='truncated') fs.truncateSync(file,data.length-1);
+  if (mode==='damaged') { data[16]^=1; fs.writeFileSync(file,data); }
+  if (mode==='missing') fs.unlinkSync(file);
+  const before=snapshot(dir);
+  assert.deepEqual(await publishBatch(b),divergent);
+  assert.deepEqual(snapshot(dir),before);
+});
+test('Windows native 8.3 short-name binding and long spelling share a receipt',
+  {skip:win?false:'Requires Windows Scripting.FileSystemObject'},async t=>{
+    const dir=path.join(root(t),'Journal hardening long folder name');
+    fs.mkdirSync(dir);
+    const args=['-NoLogo','-NoProfile','-NonInteractive','-Command',
+      "$ErrorActionPreference='Stop'; $p=$env:ROW9_ROOT; (New-Object -ComObject Scripting.FileSystemObject).GetFolder($p).ShortPath"];
+    const opts={encoding:'utf8',env:{...process.env,ROW9_ROOT:dir},timeout:60000};
+    let ps=spawnSync('pwsh.exe',args,opts);
+    if (ps.error?.code==='ENOENT') ps=spawnSync('powershell.exe',args,opts);
+    assert.ifError(ps.error);
+    assert.equal(ps.status,0,ps.stderr);
+    const short=ps.stdout.trim();
+    assert.ok(short);
+    if (path.basename(short).length>12 || path.basename(short).includes(' '))
+      return t.skip('8.3 short names disabled on this volume');
+    assert.notEqual(short.toLowerCase(),dir.toLowerCase());
+    const b={...seal(short),destination:bindFileRoot(short)};
+    await check(b);
+    await check({...b,destination:{...b.destination,path:dir}},'already_published');
+    assert.equal(read(dir,day),line.repeat(2));
+  });

@@ -1,12 +1,14 @@
 // One private, local filesystem root. Acquire a process claim before checking
-// the single pending intent. Existing days append in place; only new days use
-// rename. A retry verifies the pre-tail and the exact span before truncating a
-// matching partial append. Sync data and offsets, link receipt, replace frontier,
+// a per-stream intent. Existing days append in place; only new days use
+// rename. Once the pre-tail is verified, an uncommitted suffix may be torn
+// or zero-filled. Sync data and offsets, link receipt, replace frontier,
 // then unlink intent. No ack here. Windows lacks portable directory fsync.
 import fs from 'node:fs/promises';
 import {realpathSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {projectBytes,receiptPath,parseReceipt,verifyReceipt,daySeparator,frontier} from './journal-receipt.mjs';
 
 const chunk = 65536;
@@ -18,7 +20,11 @@ const fail = code => { throw Object.assign(Error(code),{reason:code}); };
 const match = ok => { if (!ok) fail('receipt_divergent'); };
 const stat = p => fs.lstat(p).catch(e => { if (e.code!=='ENOENT') throw e; });
 const ignoreGone = e => { if (e.code!=='ENOENT') throw e; };
-const started = Math.floor(performance.timeOrigin);
+const run=promisify(execFile);
+const nonce=randomUUID();
+const active=new Set();
+const retained=new Map();
+const leaseMs=120000;
 const rootKey = p => process.platform==='win32' ? p.toLowerCase() : p;
 
 // Persist this result with the stream, not a freshly resolved path on retry.
@@ -33,7 +39,7 @@ function classify(e) {
   if (e.reason) return halt(e.reason);
   if (e instanceof SyntaxError) return halt('receipt_divergent');
   switch (e.code) {
-    case 'ENOSPC': case 'EDQUOT': return halt('disk_full');
+    case 'ENOSPC': case 'EDQUOT': return retry('disk_full');
     case 'EROFS': return halt('read_only');
     case 'EACCES': return halt('access_denied');
     case 'EPERM':
@@ -53,29 +59,94 @@ async function syncDir(dir) {
   try { await h.sync(); } finally { await h.close(); }
 }
 
-// Publish an exclusive, uniquely named claim BEFORE listing contenders. Of
-// simultaneous claimants at most one can see no other live claim. Never steal
-// a shared pathname (two stale-lock cleaners cannot remove a new owner's lock).
-// Unknown live PIDs, including possible PID reuse, conservatively block.
-async function locked(root,work) {
-  const name=`.mcp-lock-${process.pid}-${started}-${randomUUID()}`;
-  const claim=path.join(root,name);
-  const h=await fs.open(claim,'wx',0o600);
+// Use the same OS identity source for owner and observer. No shell, and
+// only validated numeric pids. A failed lookup falls back to the lease.
+async function identity(pid) {
   try {
-    await h.close();
-    for (const other of await fs.readdir(root)) {
-      if (other===name || !other.startsWith('.mcp-lock-')) continue;
-      const m=/^\.mcp-lock-(\d+)-(\d+)-[a-f0-9-]+$/.exec(other);
-      if (!m) fail('root_locked');
-      const pid=Number(m[1]);
-      if (pid!==process.pid || Number(m[2])>=started) {
-        try { process.kill(pid,0); fail('root_locked'); }
-        catch (e) { if (e.code!=='ESRCH') fail('root_locked'); }
-      }
-      await fs.unlink(path.join(root,other)).catch(ignoreGone);
+    if (process.platform==='linux') {
+      const text=await fs.readFile(`/proc/${pid}/stat`,'utf8');
+      const ticks=text.slice(text.lastIndexOf(')')+2).split(' ')[19];
+      return /^\d+$/.test(ticks) ? `linux${ticks}` : null;
     }
+    const win=process.platform==='win32';
+    if (win) {
+      // Avoid cmdlet discovery and emulated Windows PowerShell startup on
+      // ARM. A slow observer may defer to the lease; never infer death.
+      const args=['-NoLogo','-NoProfile','-NonInteractive','-Command',
+        `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().Ticks`];
+      const opts={timeout:pid===process.pid?5000:30000,windowsHide:true};
+      const {stdout}=await run('pwsh.exe',args,opts).catch(e=>{
+        if (e.code!=='ENOENT') throw e;
+        return run('powershell.exe',args,opts);
+      });
+      return /^\d+$/.test(stdout.trim()) ? `win${stdout.trim()}` : null;
+    }
+    const {stdout}=await run('/bin/ps',['-p',String(pid),'-o','lstart='],
+      {timeout:5000,env:{...process.env,LC_ALL:'C',TZ:'UTC'}});
+    if (stdout.trim()) return `ps${hash(stdout.trim())}`;
+  } catch { /* OS query restricted or owner exited */ }
+  return null;
+}
+let ownIdentity;
+async function stale(file,name) {
+  const s=await regular(file);
+  if (!s) return true;
+  const m=/^\.mcp-lock-(\d+)-(linux\d+|win\d+|ps[a-f0-9]{64}|unknown|\d+)-[a-f0-9-]+$/.exec(name);
+  const pid=Number(m?.[1]);
+  if (Number.isInteger(pid) && pid>0 && pid<=2147483647) {
+    try { process.kill(pid,0); } catch (e) { if (e.code==='ESRCH') return true; }
+    if (/^(linux|win|ps)/.test(m[2])) {
+      const live=await identity(pid);
+      if (live) return live!==m[2];
+    }
+  }
+  const latest=await stat(file);
+  return !latest || Date.now()-latest.mtimeMs>leaseMs;
+}
+
+// Create before listing, never steal a shared pathname. A failed unlink
+// retains this exact claim for reuse; a new acquisition gets a fresh name.
+// The in-memory guard covers reentry; worker isolates have different nonces.
+async function locked(root,point,work) {
+  const key=rootKey(root);
+  if (active.has(key)) fail('root_locked');
+  active.add(key);
+  let claim,beat,handle;
+  try {
+    const start=await (ownIdentity??=identity(process.pid));
+    const old=retained.get(key);
+    if (old && await regular(old)) {
+      claim=old;
+      handle=await fs.open(claim,'r+');
+    } else {
+      const file=path.join(root,`.mcp-lock-${process.pid}-${start??'unknown'}-${nonce}-${randomUUID()}`);
+      handle=await fs.open(file,'wx+',0o600);
+      claim=file;
+    }
+    const pulse=()=>{ const now=new Date(); return handle.utimes(now,now); };
+    await pulse();
+    beat=setInterval(()=>pulse().catch(()=>{}),leaseMs/4);
+    beat.unref();
+    for (const other of await fs.readdir(root)) {
+      if (other===path.basename(claim) || !other.startsWith('.mcp-lock-')) continue;
+      const file=path.join(root,other);
+      if (!await stale(file,other)) fail('root_locked');
+      await fs.unlink(file).catch(ignoreGone);
+    }
+    if (!await stat(claim)) fail('root_locked');
     return await work();
-  } finally { await fs.unlink(claim); }
+  } finally {
+    clearInterval(beat);
+    try {
+      if (claim) {
+        retained.set(key,claim);
+        await handle?.close();
+        point('before-unlock',claim);
+        await fs.unlink(claim).catch(ignoreGone);
+        retained.delete(key);
+      }
+    } finally { active.delete(key); }
+  }
 }
 
 // Resolve ancestors only at binding. Refuse links below the canonical root.
@@ -133,9 +204,15 @@ async function slice(p,pos,len,point) {
   } finally { await h.close(); }
 }
 
-// One 8-byte slot per sequence, not one file per intent. Sorted target i
-// uses slot first+i (there cannot be more targets than records). Slot zero
-// caches the receipt directory change stamp to detect out-of-band additions.
+// Header: 8-byte directory stamp. One slot per sequence (unused slots
+// padded); bind each used offset to its receipt and day. A missing, short
+// or corrupt committed slot halts receipt_divergent, never guess or rebuild
+// offsets from repeated JSONL. The stamp is only a listing cache hint.
+const slot=40;
+const indexEnd=seq=>8+slot*seq;
+function checksum(receipt,rel,offset) {
+  return Buffer.from(hash(json([receipt.stream,receipt.first,receipt.sha256,rel,offset])),'hex');
+}
 async function writeAt(p,pos,buf) {
   const h=await fs.open(p,await regular(p)?'r+':'wx+',0o600);
   try {
@@ -174,25 +251,67 @@ async function inspect(ctx,rel,bytes,saved,offset) {
   const end=await slice(p,pre-n,n,point);
   const sep=daySeparator(end.at(-1));
   const data=Buffer.concat([sep,bytes]);
-  const base={day:rel,size:pre,tailHash:hash(end),appendSha:hash(data),fresh:saved?saved.fresh:!s};
+  const base={day:rel,size:pre,tailHash:hash(end),appendSha:hash(data),length:data.length,fresh:saved?saved.fresh:!s};
   if (saved) {
-    match(typeof saved.fresh==='boolean' && json(saved)===json(base));
+    match(typeof saved.fresh==='boolean' && json({...saved,shared:undefined})===json(base));
     match(saved.fresh ? pre===0 : !!s);
+    if (saved.shared) base.shared=true;
   }
   const length=size-pre;
-  match(length<=data.length);
-  const complete=length===data.length;
-  if (length) {
-    const actual=await slice(p,pre,length,point);
-    match(complete ? hash(actual)===base.appendSha : actual.equals(data.subarray(0,length)));
-  }
-  match(!base.fresh || !s || complete);
+  const complete=(length===data.length || (base.shared && length>data.length)) &&
+    hash(await slice(p,pre,data.length,point))===base.appendSha;
+  if (base.shared || (tail && s)) match(complete);
   return {base,p,data,complete,offset:pre+sep.length};
+}
+
+// Rotated streams can share a day. Before appending behind another stream,
+// protect its complete span, or roll back its interrupted append and release
+// that target to rebase on retry. Persist the handoff BEFORE writing new data.
+// A damaged pre-tail is never truncated. Unrelated targets need no handoff.
+async function shareDays(ctx,paths,stream) {
+  const {root,point}=ctx;
+  for (const name of await fs.readdir(root)) {
+    const id=/^\.mcp-pending-([a-f0-9]{32})\.json$/.exec(name)?.[1];
+    if (!id || id===stream) continue;
+    const file=path.join(root,name);
+    if (!(await stat(file))?.isFile()) continue;
+    let other;
+    try { other=JSON.parse(await fs.readFile(file,'utf8')); }
+    catch (e) { if (e instanceof SyntaxError) continue; throw e; }
+    if (!Array.isArray(other?.bases) || other.receipt?.stream!==id ||
+        !parseReceipt(Buffer.from(json(other.receipt)))) continue;
+    if (!other.bases.some(b=>paths.includes(b?.day) && !b.shared && !b.released)) continue;
+    const marker=path.join(root,receiptPath(other.receipt));
+    if (await parents(root,marker) && await stat(marker)) continue;
+    let changed=false;
+    for (const b of other.bases) {
+      if (!paths.includes(b?.day) || !other.receipt.paths.includes(b.day) || b.shared || b.released) continue;
+      const p=path.join(root,b.day);
+      await parents(root,p);
+      const s=await regular(p);
+      const size=s?.size??0;
+      if (!Number.isSafeInteger(b.size) || b.size<0 || size<b.size ||
+          !Number.isSafeInteger(b.length) || b.length<=0) continue;
+      const n=Math.min(4096,b.size);
+      if (hash(await slice(p,b.size-n,n,point))!==b.tailHash) continue;
+      if (size-b.size===b.length && hash(await slice(p,b.size,b.length,point))===b.appendSha) {
+        b.shared=true;
+      } else {
+        if (size>b.size) {
+          const h=await fs.open(p,'r+');
+          try { await h.truncate(b.size); await h.sync(); } finally { await h.close(); }
+        }
+        b.released=true;
+      }
+      changed=true;
+    }
+    if (changed) await atomic(ctx,file,json(other),'handoff',true);
+  }
 }
 
 async function apply(ctx,{base,p,data,complete}) {
   const {root,point,tail}=ctx;
-  if (base.fresh && !complete) {
+  if (base.fresh && !complete && !await regular(p)) {
     await atomic(ctx,p,data,tail?'segment':'day',!tail);
     return;
   }
@@ -222,13 +341,12 @@ async function project(ctx,{files,receipt},state) {
   const dir=path.dirname(marker);
   const checkpoint=path.join(dir,'frontier.json');
   const index=path.join(dir,'offsets.bin');
-  const intent=path.join(root,'.mcp-pending.json');
+  const intent=path.join(root,`.mcp-pending-${stream}.json`);
   const exists=await parents(root,marker);
   const hasIntent=await regular(intent);
   const pending=hasIntent ? JSON.parse(await fs.readFile(intent,'utf8')) : null;
   if (hasIntent) match(pending && parseReceipt(Buffer.from(json(pending.receipt))));
   if (pending) {
-    if (pending.receipt?.stream!==stream) fail('root_locked');
     match(verifyReceipt(pending.receipt,receipt) && Array.isArray(pending.bases) &&
       pending.bases.length===paths.length && pending.bases.every(Boolean));
   }
@@ -241,8 +359,8 @@ async function project(ctx,{files,receipt},state) {
   const published=!!await regular(marker);
   ctx.published=published;
   const indexed=await regular(index);
-  if (f) match(indexed && indexed.size>=8*(f.count+1));
-  // Only an outstanding root intent can be beyond the committed frontier.
+  if (f) match(indexed && indexed.size>=indexEnd(through));
+  // Only an outstanding stream intent can be beyond the committed frontier.
   // Normal lookups probe the exact receipt, never enumerate historical names.
   // Reconcile an external directory change or interrupted metadata update.
   if (exists && (!f || !indexed || indexed.size<8 ||
@@ -257,21 +375,34 @@ async function project(ctx,{files,receipt},state) {
   if (last===through) match(f.sha===sha256);
   if (published) match(verifyReceipt(parseReceipt(await fs.readFile(marker)),receipt) && indexed);
   else match(state==='sealed');
-  const offsets=published ? await slice(index,8*first,8*paths.length,point) : Buffer.alloc(8*paths.length);
+  const pos=indexEnd(first-1);
+  if (published) match(indexed.size>=indexEnd(last));
+  if (!published && !ctx.tail) await shareDays(ctx,paths,stream);
+  const span=slot*(last-first+1);
+  const offsets=published ? await slice(index,pos,span,point) : Buffer.alloc(span);
+  if (published) match(offsets.subarray(slot*paths.length).every(byte=>byte===0));
   const targets=[];
   for (const [i,rel] of paths.entries()) {
-    const t=await inspect(ctx,rel,files.get(rel),pending?.bases[i],offsets.readDoubleLE(i*8));
-    if (!published) { targets.push(t); offsets.writeDoubleLE(t.offset,i*8); }
+    const saved=pending?.bases[i];
+    const offset=offsets.readDoubleLE(i*slot);
+    if (published) match(offsets.subarray(i*slot+8,(i+1)*slot).equals(checksum(receipt,rel,offset)));
+    const t=await inspect(ctx,rel,files.get(rel),saved?.released?null:saved,offset);
+    if (!published) {
+      targets.push(t);
+      offsets.writeDoubleLE(t.offset,i*slot);
+      checksum(receipt,rel,t.offset).copy(offsets,i*slot+8);
+    }
   }
   if (!published) {
-    if (!pending) await atomic(ctx,intent,json({receipt,bases:targets.map(t=>t.base)}),'intent');
+    if (!pending || pending.bases.some(b=>b.released))
+      await atomic(ctx,intent,json({receipt,bases:targets.map(t=>t.base)}),'intent',!!pending);
     else await syncDir(root);
     for (const t of targets) {
       await apply(ctx,t);
       point('after-target',t.p);
     }
     await parents(root,marker,true);
-    await writeAt(index,8*first,offsets);
+    await writeAt(index,pos,offsets);
     point('before-receipt',marker);
     await atomic(ctx,marker,json(receipt),'receipt');
   } else if (pending) await syncDir(dir);
@@ -309,7 +440,7 @@ export async function publishBatch(batch,{point=()=>{}}={}) {
     const pinned=realPath===undefined ? bindFileRoot(p).realPath : realPath;
     const root=bindFileRoot(p).realPath;
     if (typeof pinned!=='string' || rootKey(pinned)!==rootKey(root)) return halt('dest_mismatch');
-    return await locked(root,async()=>{
+    return await locked(root,point,async()=>{
       await point('locked',root);
       return project({root,point,tail:projection.sink==='tail'},projection,batch.state);
     });
