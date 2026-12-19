@@ -75,10 +75,10 @@ export class PolicyBookCore {
         Object.keys(rows).some(id => !/^[a-f0-9]{16}$/.test(id))) throw new Error('Invalid profiles document');
     return this.#write(this.#head().digest, text, true, cron ? 'cron' : null);
   }
-  async commit(baseDigest, text) {
-    return this.#write(baseDigest, text, false);
+  async commit(baseDigest, text, onCommit) {
+    return this.#write(baseDigest, text, false, null, onCommit);
   }
-  async #write(baseDigest, text, seed, operation = null) {
+  async #write(baseDigest, text, seed, operation = null, onCommit) {
     if (typeof text !== 'string' || /[\uD800-\uDFFF]/u.test(text)) throw new TypeError('Expected well-formed policy text');
     const bytes = new TextEncoder().encode(text);
     const digest = await sha256(bytes);
@@ -120,6 +120,8 @@ export class PolicyBookCore {
         sql.exec('INSERT OR REPLACE INTO book_seed VALUES (1,?)',new Date().toISOString());
         return {...this.status(),changed:true};
       }
+      // Local callback only, never supplied by an RPC caller. Failure rolls back both records.
+      if (onCommit) onCommit({version,digest});
       return { committed: true, version, digest };
     });
   }
