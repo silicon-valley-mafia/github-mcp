@@ -151,6 +151,11 @@ jobs:
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
           # OWNER_ALIASES = old=new owner names of a renamed account (comma separated); calls naming the old one are mapped
           OWNER_ALIASES: ${{ vars.OWNER_ALIASES }}
+          # Timed-access shadow canary (observe only, never changes an answer). Empty = off.
+          #   TIMED_SHADOW_MIRROR = on | (empty)   TIMED_SHADOW_SAMPLE = 0..0.01   TIMED_SHADOW_COHORT = connection ids (comma separated, empty = all)
+          TIMED_SHADOW_MIRROR: ${{ vars.TIMED_SHADOW_MIRROR }}
+          TIMED_SHADOW_SAMPLE: ${{ vars.TIMED_SHADOW_SAMPLE }}
+          TIMED_SHADOW_COHORT: ${{ vars.TIMED_SHADOW_COHORT }}
         run: |
           # Public logs: the Worker address is masked before anything can print it, and wrangler's output is shown
           # with every *.workers.dev address replaced.
@@ -158,7 +163,7 @@ jobs:
           [ -z "$pre" ] || { echo "::add-mask::$pre"; echo "::add-mask::${pre#https://}"; }
           rc=0
           extra=()
-          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
+          for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT; do [ -z "${!v}" ] || extra+=(--var "$v:${!v}"); done
           npx --yes wrangler@4.169.1 deploy --var "GH_REPO:$GH_REPO" "${extra[@]}" > deploy.log 2>&1 || rc=$?
           sed -E 's#(https://)?[A-Za-z0-9.-]+\.workers\.dev#<worker address>#g' deploy.log
           [ "$rc" = 0 ] || exit "$rc"
