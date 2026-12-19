@@ -192,6 +192,35 @@ export async function previewState(env, b, deps, from, parts) {
   return { ok: true, dry_run: true, from, parts, diff, problems };
 }
 
+// Only the listed profiles participate. The live stop, never a supplied
+// stop record, decides which rows must wait for an explicit Resume.
+export function applyProfileRows(data, rows, ids, env, reason, skipUnchanged = false) {
+  const paused = data.paused && Array.isArray(data.paused.ids) ? data.paused : null;
+  const widened = {}, heldOff = [];
+  let changed = 0;
+  for (const id of ids) {
+    const before = profileFor(data, id, env);
+    const stored = !!data.connections[id];
+    let next = normalizeProfile(rows[id] || {}, before.tier);
+    let enrolled = false;
+    if (paused && next.enabled) {
+      next = normalizeProfile({ ...next, enabled: false }, next.tier);
+      if (!paused.ids.includes(id)) { paused.ids.push(id); enrolled = true; }
+      heldOff.push(id);
+    }
+    if (skipUnchanged && stored && JSON.stringify(before) === JSON.stringify(next)) {
+      if (enrolled) changed++;
+      continue; // preserve the stored row, including any server-owned fields
+    }
+    data.connections[id] = next;
+    changed++;
+    const w = wideningChanges(before, next, TIERS);
+    if (w.length) widened[id] = w;
+    pushHistory(data, id, before, profileFor(data, id, env), { reason, stored });
+  }
+  return { widened, heldOff, changed };
+}
+
 export async function restoreState(env, b, deps) {
   const from = parseFrom(b && b.from);
   if (!from) return { status: 400, error: "from: latest, save:<name> or commit:<40-hex sha>" };
@@ -207,25 +236,7 @@ export async function restoreState(env, b, deps) {
     else {
       const ids = Object.keys(pr.connections).filter((id) => /^[a-f0-9]{16}$/.test(id));
       const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadProfiles(env);
-      // Agent review G15 (2026-12-13): a restore during an emergency stop switched the restored connections back on.
-      // Now they stay off while the stop is active (and are added to its list, so "resume" switches them on), and every
-      // connection the restore WIDENS (tier up, limits removed, switched on ...) is listed in the answer.
-      const paused = data.paused && Array.isArray(data.paused.ids) ? data.paused : null;
-      const widened = {}, heldOff = [];
-      for (const id of ids) {
-        const before = profileFor(data, id, env);
-        const was = !!data.connections[id];
-        let next = normalizeProfile(pr.connections[id] || {}, before.tier);
-        if (paused && next.enabled) {
-          next = normalizeProfile({ ...next, enabled: false }, next.tier);
-          if (!paused.ids.includes(id)) paused.ids.push(id);
-          heldOff.push(id);
-        }
-        data.connections[id] = next;
-        const w = wideningChanges(before, next, TIERS);
-        if (w.length) widened[id] = w;
-        pushHistory(data, id, before, profileFor(data, id, env), { reason: `before restore (${from})`.slice(0, 80), stored: was });
-      }
+      const { widened, heldOff } = applyProfileRows(data, pr.connections, ids, env, `before restore (${from})`.slice(0, 80));
       let presets = null;
       if (pr.presets && typeof pr.presets === "object" && !Array.isArray(pr.presets)) {
         const e = Object.entries(pr.presets).slice(0, PRESETS_MAX);
