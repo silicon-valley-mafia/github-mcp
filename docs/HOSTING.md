@@ -130,6 +130,16 @@ public `/health` page does not show that name.
 4. Leave `RUN_COMMAND_HTTP` off unless every key holder may run programs on that machine.
 5. Watch `server_info` -> `http`: counts of refused keys / origins / oversize calls since start.
 
+## Recent SQLite Durable Object migrations
+
+| Tag | Class | Worker binding |
+| --- | --- | --- |
+| `v5` | `TimedShadow` | `TIMED_SHADOW` |
+| `v6` | `PcHub` | `PC_HUB` |
+| `v7` | `PolicyBook` | `POLICY_BOOK` |
+
+These migrations are **forward-only**. After deployment, keep the migration history, class exports and bindings when rolling back application logic. Do not deploy an older build that omits an already deployed class. `v7` registers an unused SQLite class on Workers Free; it does not migrate KV data. The Worker makes no requests to the Book, schedules no Book alarms and writes no Book rows.
+
 ## PC mode (preview, off by default)
 
 **Tested in workerd.** From the repository root on Linux with Node 22, npm, Bash, curl, setsid and timeout, run `bash worker/test-workerd/pc/run.sh`. Keep port 8798 free. The probe starts Wrangler 4.169.1 locally on loopback with temporary SQLite state and generated credentials. No Cloudflare account or deployed configuration is needed. It checks both real connector transports against a stub runner, including WebSocket wake after idle, replacement (4409), and the first call after disconnect or HTTP lease expiry (`PC_OFFLINE`). Each check prints elapsed milliseconds and cumulative SQL cursor rows written per object instance, not a billing estimate.
