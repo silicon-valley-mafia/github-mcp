@@ -58,7 +58,8 @@ test('4.5a unknown KV fences; a verified Stop supersedes pending publication',bo
   await book.commit(seed.digest,doc(1),'guard');kv.put=put;
   const at=new Date().toISOString();kv.value=JSON.stringify({connections:{},paused:{at,ids:[]},policy_stop:at});
   const stopped=await book.writerRead();assert.equal(stopped.text,kv.value);
-  assert.equal(stopped.publish_pending,false);await book.retry();assert.deepEqual(writes,[]);
+  assert.equal(stopped.publish_pending,false);await book.retry();assert.deepEqual(writes,[stopped.text]);
+  assert.equal(JSON.parse(stopped.text).n,1); // retained unpublished head
 });
 test('4.5a 32 most recent publications tolerate KV lag; the 33rd triggers the fence',bookOptions,async t=>{
   const {book,kv,activate,seed}=await fixture(t);await activate();
@@ -75,6 +76,35 @@ test('4.5a a superseded pending version is never delivered after its successor',
   const a=await book.commit(seed.digest,doc(1),'connection');
   const b=await book.commit(a.digest,doc(2),'connection');assert.ok(b.publish_pending);
   kv.put=put;await reopen().retry();await reopen().retry();assert.deepEqual(writes,[doc(2)]);
+});
+test('B1 older published KV is visible and repaired on cron, not a status read',bookOptions,async t=>{
+  const {book,activate,seed,kv,writes}=await fixture(t);await activate();
+  await book.commit(seed.digest,doc(1),'connection');kv.value=doc(0);
+  assert.equal((await book.status()).behind,true);assert.equal((await book.digests([])).behind,true);
+  assert.equal(writes.length,1);await book.seed(kv.value,true);
+  assert.equal(kv.value,doc(1));assert.equal((await book.status()).behind,false);
+  kv.value=doc(8);await book.seed(kv.value,true);assert.equal((await book.status()).fenced,true);
+  assert.equal(writes.length,2);
+});
+test('B3 Stop overlays unpublished narrowing; Resume cannot restore broader KV permissions',bookOptions,async t=>{
+  const {book,kv,activate,seed}=await fixture(t);await activate();
+  const id='a'.repeat(16),off='b'.repeat(16),at=new Date().toISOString();
+  const narrow={connections:{[id]:{tier:'read-only',repos:['x/y'],enabled:true},[off]:{tier:'full',enabled:false}}};
+  const put=kv.put;kv.put=async()=>{throw Error('offline');};
+  assert.equal((await book.commit(seed.digest,JSON.stringify(narrow),'connection')).publish_pending,true);
+  kv.put=put;kv.value=JSON.stringify({connections:{[id]:{tier:'full',enabled:false},[off]:{tier:'full',enabled:false}},paused:{at,ids:[id,off]},policy_stop:at});
+  const env=writerScope({STATE:kv},()=>book),d=await loadForWrite(env);
+  assert.deepEqual(d.paused.ids,[id]);assert.equal(d.connections[id].enabled,false);
+  for(const key of d.paused.ids)d.connections[key].enabled=true;
+  delete d.paused;await policyTxn(env,'resume',d);
+  assert.deepEqual(JSON.parse(kv.value),narrow);
+});
+test('4.5b classic write in flight prevents flip; stale epoch cannot start another write',bookOptions,async t=>{
+  const {book,seed,activate}=await fixture(t);const {epoch}=await book.writerRead();
+  const token=await book.beginClassic(epoch);assert.ok(token);
+  assert.equal((await book.setMode('book',seed.digest)).code,'writer_busy');
+  await book.endClassic(token,seed.digest);await activate();assert.equal(await book.beginClassic(epoch),null);
+  await book.setMode('kv',seed.digest);assert.equal(await book.beginClassic(epoch),null);
 });
 test('4.5a overlap replays the loser from a fresh document, one effect per winner',bookOptions,async t=>{
   const {book,kv,activate,writes}=await fixture(t);await activate();

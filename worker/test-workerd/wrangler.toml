@@ -20,3 +20,8 @@ class_name = "PolicyBook"
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["PolicyBook"]
+
+# Local workerd only, synthetic namespace.
+[[kv_namespaces]]
+binding = "STATE"
+id = "00000000000000000000000000000000"

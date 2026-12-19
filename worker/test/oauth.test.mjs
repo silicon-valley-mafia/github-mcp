@@ -406,6 +406,14 @@ test('4.4 sign-in, MCP and revoke finish while observation is pending',{timeout:
 import { modes, arrange, bookOptions } from './book-fixture.mjs';
 import { writerScope, pendingPrefix } from '../src/policy-writer.js';
 import { registerDeferred } from '../src/oauth.js';
+test('B5 deferred sign-in joins Resume once while stopped',bookOptions,async t=>{
+  const {env,ctx}=setup();const doc=proofDocument();doc.paused={at:new Date().toISOString(),ids:[]};
+  const recovered=await arrange(t,'book',env,doc);
+  const down=writerScope(env,()=>{throw Error('offline');});
+  const {tok,status}=await signIn(down,ctx);assert.equal(status,200);
+  const {conn}=await connOf(env,tok);await registerDeferred(recovered);await registerDeferred(recovered);
+  const d=profilesOf(env);assert.equal(d.connections[conn].enabled,false);assert.deepEqual(d.paused.ids,[conn]);
+});
 test('4.5a sign-in during outage queues only registration and recovers against a live grant',bookOptions,async t=>{
   const {env:base,ctx}=setup();
   const doc=proofDocument();const recovered=await arrange(t,'book',base,doc);

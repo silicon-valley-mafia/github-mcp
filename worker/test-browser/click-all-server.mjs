@@ -39,8 +39,17 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   // Per-server comparison copy, with real row digests and no live binding.
   const { policyDigests } = await import('../src/policy-digest.js');
   let copy = null, revision = 0, last_seed_at = null;
-  const status = () => ({mode:'kv',revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
-  const book = {status,async seed(text) {
+  let mode='kv', pending=false;
+  const status = () => ({mode,publish_pending:pending,revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
+  const book = {status,writerRead:()=>({...status(),text:copy,epoch:0}),
+    beginClassic:()=>1,endClassic:()=>true,observe:()=>{},
+    setMode(next,digest,from){
+      if(from!==mode||pending||digest!==status().digest||copy!==m.get('profiles'))return {ok:false};
+      mode=next;return {ok:true,mode};
+    },
+    retry(){pending=false;return status();},
+    async reseed(){return {ok:true,...await this.seed(m.get('profiles'))};},
+    async seed(text) {
     const changed = text !== copy;
     if (changed) {copy=text; revision++; last_seed_at=new Date().toISOString();}
     return {...status(),changed};
@@ -131,6 +140,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const ids = await Promise.all(KEYS.map((k) => keyId(k)));
 
   return { base, handle, env, m, vars, evFiles, outbound, crashes, ids, planted, passcode: CANARY.passcode, password: CANARY.master_password,
+    pendingPolicy:()=>{pending=true;},policyMode:()=>mode,
     stored: () => JSON.parse(m.get("profiles") || "{}"),
     close: () => { globalThis.fetch = realFetch; if (listen) server.close(); } };
 }

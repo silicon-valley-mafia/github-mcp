@@ -834,12 +834,31 @@ try {
     const result = () => page.locator('#policyResult').innerText();
     await page.click('#policyCheck');
     step('Policy store: unseeded comparison',await until(async()=> (await result()).includes('identical: no')));
+    cur={events:[],http:[],dialogs:[]};dialogMode='accept';
     await page.click('#policySeed');
     step('Policy store: re-seed and verify',await until(async()=> (await result()).includes('Copy refreshed. All connections identical: yes')));
     await page.click('#policyCheck');
     step('Policy store: compare after seed',await until(async()=> (await result()).startsWith('All connections identical: yes')));
     step('Policy store: no KV row changes',typeof original === 'string' && admin.m.get('profiles') === original);
     step('Policy store: read-only follow diagnostics', (await result()).includes('Follow: off. followed: 0, gap: 0, would_conflict: 0, seed_equal: not checked.'));
+    step('Policy store: comparison before re-seed',cur.dialogs.length===1 && cur.dialogs[0].message.includes('identical: no'));
+    cur=null;
+    admin.env.POLICY_FOLLOW='on';
+    await openLogged('/admin');
+    step('Policy store: flip initially disabled',await page.isDisabled('#policyFlip'));
+    await page.click('#policyCheck');
+    await page.waitForSelector('#policyFlip:enabled');
+    cur={events:[],http:[],dialogs:[]};dialogMode='accept';
+    await page.click('#policyFlip');
+    step('Policy store: owner flips after comparison',await until(async()=>admin.policyMode()==='book' && (await result()).includes('Mode: book')));
+    admin.pendingPolicy();await page.click('#policyCheck');
+    await page.waitForSelector('#policyRetry:enabled');
+    step('Policy store: pending blocks rollback',await page.isDisabled('#policyBack') && (await result()).includes('saved, not yet in force'));
+    await page.click('#policyRetry');await page.waitForSelector('#policyBack:enabled');
+    await page.click('#policyBack');
+    step('Policy store: retry and flip back',await until(async()=>admin.policyMode()==='kv' && (await result()).includes('Mode: kv')));
+    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===3 && !cur.http.length && admin.m.get('profiles')===original);
+    cur=null;delete admin.env.POLICY_FOLLOW;
   }
 
   // ---- every admin page ----

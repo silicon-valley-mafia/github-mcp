@@ -21,6 +21,13 @@ export default {
       const accepted = await book.commit(status.digest,'{}');
       const observation = await book.observe(accepted.digest,text,'connection');
       const checked = await book.seed(text,true);
+      await env.STATE.put('profiles',text);
+      const flip=await book.setMode('book',checked.digest,'kv');
+      const base=await book.writerRead();
+      const published=await book.commit(base.digest,text+' ','connection');
+      const exact=await env.STATE.get('profiles')===text+' ';
+      const back=await book.setMode('kv',published.digest,'book');
+      if (!flip.ok || !published.published || !exact || !back.ok) throw Error('local writer probe failed');
       return Response.json({seeded,replay,status,proof,same,stale,accepted,observation,checked});
     }
     if (url.pathname !== "/run") return new Response("not found", { status: 404 });
