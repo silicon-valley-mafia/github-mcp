@@ -132,15 +132,17 @@ Writes to one branch run one at a time, in two layers:
 
 ## Durable journal (preview)
 
-Only with `MCP_AUDIT_DURABLE=1` in local mode ([JOURNAL.md](JOURNAL.md)). "Halted" means: publishing of that
+With `MCP_AUDIT_DURABLE=1` or `MCP_TAIL_DURABLE=1` in local mode ([JOURNAL.md](JOURNAL.md)). "Halted" means: publishing of that
 stream stopped, the data stays in the journal, and stderr has
-`journal drain: audit stream <id> halted: <code> (data kept)`. Fix the cause, then restart the server. "Retried"
+`journal drain: audit stream <id> halted: <code> (data kept)` or `journal drain: tail stream <id> halted: <code> (data kept)`. Fix the cause, then restart the server. "Retried"
 means the drain tries again by itself with a growing wait; act only if it does not go away.
 
 **At start**
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `MCP_TAIL_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`, server exits | Built-in SQLite is unavailable. | Use Node 22.13+ on the 22 line or Node 23.4+, or unset `MCP_TAIL_DURABLE` to restore the previous tail behavior. |
+| `MCP_TAIL_DURABLE: check storage, LOCAL_LOG_TAIL, private LOG_KEEP_REPO and MCP_TAIL_UPLOAD_AUTH`, server exits | The tail could not start or store its first diagnostic. | Check write access and space in `<MCP_JOURNAL_DIR>/tail/`, `LOCAL_LOG_TAIL=on`, a reachable private `LOG_KEEP_REPO` on first start, and [tail upload authentication](JOURNAL.md#console-tail-preview). |
 | `MCP_AUDIT_DURABLE=1 requires built-in node:sqlite (Node 22.13+); no RAM fallback`, server exits | this Node has no `node:sqlite` (Node 20, or 22 before 22.13) | Use Node 22.13 or newer, or unset `MCP_AUDIT_DURABLE`. |
 | `MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`, server exits | no usable destination (`AUDIT_SINK=off`; `repo` without `MCP_AUDIT_UPLOAD_AUTH`; repository not private or not reachable on the first start), a journal setting outside its range, or the journal folder cannot be opened (not private, damaged, another audit writer already runs on it) | Check the settings table in [JOURNAL.md](JOURNAL.md). Make sure only one server uses this `MCP_JOURNAL_DIR`. On Linux / macOS the folder and its files must belong to you with no access for others. |
 
@@ -149,7 +151,9 @@ means the drain tries again by itself with a growing wait; act only if it does n
 | Symptom | Cause | Fix |
 |---|---|---|
 | `AUDIT_STORAGE_FULL` | the audit record could not be stored: journal at its size limit, 8,192 records waiting, disk below the free-space floor, or the journal file is busy or failing. A writing call was **not** run; a read-only call ran but its reply is withheld | Look at `server_info` -> `audit_durable.backlog` and at stderr for a halted or retrying drain. Free disk space or fix the destination; the backlog drains by itself and calls work again. Raise `MCP_JOURNAL_MAX_MIB` only if the disk has room. |
-| `OUTCOME_UNKNOWN` | a writing call ran, but its outcome record could not be stored | Do not repeat blindly: check the target (branch, file, issue) first. The next start writes an `outcome_unknown` line for it. |
+| `OUTCOME_UNKNOWN` (durable audit) | A write ran but its audit outcome could not be stored. | Check the target before retrying. The next start writes an `outcome_unknown` line for the outstanding intent. |
+| `OUTCOME_UNKNOWN` (durable tail, JSON-RPC `-32603`, HTTP `500`) | The server could not store a required diagnostic after handling the request. This can affect reads and tail-only setups, even if an audit entry says `ok`. | Verify any write before retrying. Check disk space and the tail drain's `last_error`. Restore uploads if the backlog reached its default quota of 8192 records or 6 MiB. Keep the journal files. |
+| No diagnostic on stderr and `oversize` increased | The sanitized JSON string plus newline exceeded 1024 bytes. | Check `oversize` and `rejected` in `server_info.local_log_tail`. Increasing `LIVE_LOG_MAX_KB` only enlarges the view; it does not change the line limit. |
 | An audit line with `"code": "outcome_unknown"` | the server stopped between a writing call and its outcome record | Check what that call did; the log cannot know. |
 | `AUDIT_INVALID` | the call could not be turned into an audit event | Report it with the tool name; the call was not run. |
 
