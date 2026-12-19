@@ -645,6 +645,7 @@ export async function registerDeferred(env) {
       if (data.connections[conn]) return true;
       const label = String(grant.client_name || '').slice(0,120);
       data.connections[conn] = normalizeProfile({tier:profileFor(data,conn,e).tier,label:(OAUTH_LABEL+label).slice(0,120),enabled:!data.paused});
+      if (data.paused && !data.paused.ids.includes(conn)) data.paused.ids.push(conn);
       data.oauth ??= {};
       data.oauth[conn] = {g:item.gid,at:grant.created,name:label,via:item.via};
       await policyTxn(e,'sign-in',data);
@@ -660,8 +661,13 @@ export async function oauthSweep(env, now = Date.now()) {
   if (!env.STATE) return { skipped: "no KV" };
   const last = Number(await env.STATE.get("oauth_sweep_at").catch(() => null)) || 0;
   if (now - last < SWEEP_EVERY_MS) return { skipped: "ran recently" };
-  await env.STATE.put("oauth_sweep_at", String(now));
-  return replayPolicy(env,()=>sweepRows(env,now));
+  if (!hasWriter(env)) {
+    await env.STATE.put("oauth_sweep_at", String(now));
+    return replayPolicy(env,()=>sweepRows(env,now));
+  }
+  const result=await replayPolicy(env,()=>sweepRows(env,now));
+  await env.STATE.put('oauth_sweep_at',String(now));
+  return result;
 }
 async function sweepRows(env,now) {
   const data = await loadForWrite(env);

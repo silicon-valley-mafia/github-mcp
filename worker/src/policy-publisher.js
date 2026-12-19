@@ -22,6 +22,26 @@ function stopped(d) {
     Object.values(d.connections).every(row=>row?.enabled === false || row?.enabled === 0 ||
       (typeof row?.enabled === 'string' && row.enabled.toLowerCase() === 'false')); 
 }
+// Apply only the stop, never the older KV permissions. In particular a row
+// disabled in the acknowledged head must not be re-enabled by Resume.
+function overlayStop(text,live) {
+  const d=documentOf(text);
+  if (!d) throw new Error('Invalid policy head');
+  const ids=new Set(d.paused?.ids || []);
+  for (const [id,row] of Object.entries(d.connections)) {
+    if (row.enabled===false || row.enabled===0 || String(row.enabled).toLowerCase()==='false') continue;
+    if (!live.connections[id] || live.paused.ids.includes(id)) ids.add(id);
+    d.connections[id]={...row,enabled:false};
+  }
+  // Keys previously inheriting a default may have been materialized by Stop.
+  for (const [id,row] of Object.entries(live.connections)) if (!Object.hasOwn(d.connections,id)) {
+    d.connections[id]={...row,enabled:false};
+    // Never resurrect permissions for a deleted connection on Resume.
+  }
+  d.paused={at:live.paused.at,ids:[...ids].filter(id=>Object.hasOwn(d.connections,id))};
+  d.policy_stop=live.policy_stop;
+  return JSON.stringify(d);
+}
 export class PolicyPublisher {
   #core;
   #sql;
@@ -48,14 +68,41 @@ export class PolicyPublisher {
   #record(state,digest) {
     state.published = [digest,...state.published].slice(0,32);
     state.pending = null;
+    state.behind = false;
     this.#save(state);
   }
   #info(state) {
-    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced};
+    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced,behind:!!state.behind};
   }
   mode() { return this.#run(()=>this.#state().mode); }
-  status() { return this.#run(()=>({...this.#core.status(),...this.#info(this.#state())})); }
-  digests(ids) { return this.#run(async()=>({...await this.#core.digests(ids),...this.#info(this.#state())})); }
+  async #inspect(ids,detail) {
+    const state=this.#state();
+    const info=detail ? await this.#core.digests(ids) : this.#core.status();
+    if (state.mode==='book') {
+      const digest=await hash(await this.#kv.get('profiles','text'));
+      const different=digest!==info.digest;
+      state.behind=different && state.pending===null && state.published.includes(digest);
+      if (different && !state.published.includes(digest)) state.fenced=true;
+    }
+    return {...info,...this.#info(state)};
+  }
+  status() { return this.#run(()=>this.#inspect([],false)); }
+  digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
+  // Explicit recovery only. Refuse a stale comparison or a pending narrowing.
+  reseed(expected,prior) {
+    return this.#run(async()=>{
+      const state=this.#state(), head=await this.#core.read();
+      if (state.pending!==null || head.digest!==prior) return {ok:false};
+      const text=await this.#kv.get('profiles','text');
+      if (!documentOf(text) || !expected || expected!==await hash(text)) return {ok:false};
+      if (state.mode!=='book') return {ok:true,...await this.#core.seed(text)};
+      if (state.published.includes(expected) || stopped(documentOf(text))) return {ok:false};
+      const r=await this.#core.commit(prior,text,({digest})=>{
+        state.fenced=false;this.#record(state,digest);
+      });
+      return {ok:r.committed,changed:r.committed};
+    });
+  }
   read() { return this.#run(async()=>{
     const state=this.#state();
     return state.mode==='book' && state.pending!==null ? this.#recover(state) : this.#core.read();
@@ -70,6 +117,7 @@ export class PolicyPublisher {
           expected !== await hash(await this.#kv.get('profiles','text'))) return {ok:false,code:'digest_mismatch'};
       if (state.mode !== 'book') state.published = [];
       state.mode = mode;
+      state.epoch=(state.epoch||0)+1;
       state.fenced = false;
       this.#record(state,expected);
       return {ok:true,mode};
@@ -80,7 +128,7 @@ export class PolicyPublisher {
       const state = this.#state();
       if (state.mode !== 'book') return this.#core.seed(text,cron);
       // A late cron or page seed must never demote an authoritative head.
-      if (cron) await this.#recover(state);
+      if (cron) await this.#recover(state,true);
       return {...this.#core.status(),...this.#info(state),changed:false};
     });
   }
@@ -95,7 +143,7 @@ export class PolicyPublisher {
     this.#record(state,head.digest);
     return true;
   }
-  async #recover(state) {
+  async #recover(state,repair=false) {
     const head = await this.#core.read();
     const live = await this.#kv.get('profiles','text');
     const digest = await hash(live);
@@ -108,15 +156,24 @@ export class PolicyPublisher {
       if (stopped(d)) {
         // Stop is the only external writer. Never let a queued publication
         // replace it, even after restart. A later Resume clears the marker.
-        const result = await this.#core.commit(head.digest,live,({digest})=>{
-          state.fenced = false;
-          this.#record(state,digest);
+        const merged=overlayStop(head.text,d);
+        const result = await this.#core.commit(head.digest,merged,({version})=>{
+          state.fenced=false;
+          // Remember the observed marked text so lag cannot re-adopt it.
+          state.published=[digest,...state.published].slice(0,32);
+          state.pending=version;this.#save(state);
         });
         if (!result.committed) throw new Error('Stop adoption failed');
-        return this.#core.read();
+        const adopted={version:result.version,digest:result.digest,text:merged};
+        if (result.digest===digest) this.#record(state,digest);
+        else await this.#publish(state,adopted);
+        return adopted;
       }
       if (!state.fenced) { state.fenced=true; this.#save(state); }
       return head;
+    }
+    if (!state.fenced && state.pending===null && repair) {
+      state.pending=head.version;this.#save(state);
     }
     if (!state.fenced && state.pending !== null) await this.#publish(state,head);
     return head;
@@ -124,15 +181,25 @@ export class PolicyPublisher {
   retry() {
     return this.#run(async()=>{
       const state = this.#state();
-      if (state.mode === 'book') await this.#recover(state);
+      if (state.mode === 'book') await this.#recover(state,true);
       return this.#info(state);
+    });
+  }
+  // Serialize the last classic put with setMode. Never publish a request
+  // prepared against the previous writer after a successful flip.
+  classicPut(text,epoch) {
+    return this.#run(async()=>{
+      const state=this.#state();
+      if (state.mode==='book' || (state.epoch||0)!==epoch) return false;
+      await this.#kv.put('profiles',text);
+      return true;
     });
   }
   // Writer-specific read avoids changing classic read() or the MCP call path.
   writerRead() {
     return this.#run(async()=>{
       const state = this.#state();
-      if (state.mode !== 'book') return this.#info(state);
+      if (state.mode !== 'book') return {...this.#info(state),epoch:state.epoch||0};
       const head = await this.#recover(state);
       return {...head,...this.#info(state)};
     });
