@@ -141,7 +141,7 @@ See [foreground setup](LOCAL.md#pc-connector-preview). There is no automatic Act
 | `PC_STALE` | A registration, call or response belongs to a different or expired generation. Stop duplicate connectors, wait for the old 60-second lease to expire, then restart. |
 | `PC_BAD_VERSION` | The connector and Worker disagree on the protocol version. Use matching [PC v1](PC-PROTOCOL.md) versions and restart. The connector exits without retrying. |
 | `PC_PROTOCOL` | Check the `/pc/connect` endpoint and PC v1 compatibility. Check for malformed or duplicate calls and the 8 MiB message limit. |
-| `PC_OFFLINE` | Check connectivity and Worker availability. The foreground connector retries transient failures with backoff; start it manually if it is not running. |
+| `PC_OFFLINE` | Check connectivity and Worker availability. The foreground connector retries transient failures with backoff; start it manually if it is not running. On WebSocket a wrong token, connection ID or a Worker without the opt-in also shows as repeated `PC_OFFLINE`: run once with `MCP_PC_TRANSPORT=http` to see `PC_AUTH` / `PC_PROTOCOL`. |
 | `PC_DRAINING` | Shutdown has begun. This new call was refused; wait for a fresh registration. |
 | `PC_BUSY` | The connector already has 16 calls in progress. Wait for capacity. |
 | `PC_BAD_REQUEST` | Send one MCP JSON-RPC 2.0 request with a string or safe integer ID, not a notification or batch. |

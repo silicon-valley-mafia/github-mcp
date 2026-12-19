@@ -178,6 +178,8 @@ or hand work to GitHub Actions. With `MCP_PC_CONNECT` unset or `0`, ordinary std
    This replaces stdio with outbound connections to `/pc/connect`. Keep `MCP_PC_URL` as an HTTPS origin even
    for WebSocket. Redirects are not followed. Plain HTTP is only for loopback tests on `127.0.0.1` or `[::1]`.
 
+On WebSocket, a wrong token, connection ID or a Worker without the opt-in shows as repeated `PC_OFFLINE` (the refusal happens before the upgrade and is invisible to the client). Run once with `MCP_PC_TRANSPORT=http` to see `PC_AUTH` / `PC_PROTOCOL`.
+
 | `MCP_PC_TRANSPORT` | Behavior |
 |---|---|
 | `auto` (default) | Use the built-in WebSocket client for HTTPS when available, otherwise HTTP long polling (including standard Node 20). Plain HTTP loopback fixtures use HTTP by default. |

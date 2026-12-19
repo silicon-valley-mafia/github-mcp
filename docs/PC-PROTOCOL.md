@@ -14,6 +14,8 @@ Use a dedicated random token per connection (32–512 printable ASCII characters
 
 ### Upgrade and frames
 
+Note: a refusal **before** the `101` upgrade (bad token, unknown connection ID, Worker without the opt-in: 400/401/403/404) cannot be seen by a WebSocket client. The connector treats it as transient (`PC_OFFLINE`, retry with backoff). Over HTTP the same mistake stops at once with `PC_AUTH` / `PC_PROTOCOL`.
+
 1. Convert the configured HTTPS origin to `wss:` (loopback HTTP tests use `ws:`). Send `GET /pc/connect` with `Upgrade: websocket`, `Authorization: Bearer <MCP_PC_TOKEN>` and `X-PC-Connection-ID: <connection_id>`. Verify the per-connection token hash **before** accepting the upgrade. The registered connection ID must match the authenticated ID. Never put a token in the URL or subprotocol. Do not follow redirects.
 2. Each message is one UTF-8 JSON text message, not a batch. The first client message **must** be the normal v1 `register` envelope, otherwise close **4400**. Send `registered` with the exact identity before pushing any work. No calls before that acknowledgement. Registration must complete within 10 seconds.
 3. Push `call` envelopes directly; no `poll` or `idle` messages. The connector sends `reply` with the same identity and `call_id`, and either `response` or `code`. A 17th concurrent call gets `PC_BUSY` without execution. Normal `ack` envelopes may echo `call_id`; a compact discarded acknowledgement is also valid for a late reply. Acknowledgements do not authorize execution. Never replay a sent reply or transfer a delivered call after disconnect.
