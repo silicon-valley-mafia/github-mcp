@@ -10,7 +10,7 @@
 // The public dispatch carries only op / name or commit / parts: never profile data.
 // KV "profiles_backups": { saves: [{ name, at, connections }], versions: [{ sha, at, message }], catalog_at,
 //   pending: { op, arg, at }, last: { op, arg, ok, at, detail } }.
-import { loadProfiles, policyTxn, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
+import { loadProfiles, loadForWrite, policyTxn, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
 import { pushHistory, PRESETS_MAX, wideningChanges } from "./admin-status.js";
 import { TIERS } from "./profiles.js";
 import { loadExtra, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
@@ -235,7 +235,7 @@ export async function restoreState(env, b, deps) {
     if (!pr || typeof pr !== "object" || !pr.connections || typeof pr.connections !== "object") problems.push("profiles: not in this backup");
     else {
       const ids = Object.keys(pr.connections).filter((id) => /^[a-f0-9]{16}$/.test(id));
-      const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadProfiles(env);
+      const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadForWrite(env);
       const { widened, heldOff } = applyProfileRows(data, pr.connections, ids, env, `before restore (${from})`.slice(0, 80));
       let presets = null;
       if (pr.presets && typeof pr.presets === "object" && !Array.isArray(pr.presets)) {

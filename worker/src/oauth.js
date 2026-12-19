@@ -17,7 +17,8 @@
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
 import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
-import { keyId, loadProfiles, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
+import { PolicyError, hasWriter, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
+import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
 const enc = new TextEncoder();
 const ACCESS_TTL_S = 3600;
@@ -435,8 +436,8 @@ async function token(request, env) {
     if (!(await guard.claim(env, k.g, k.exp))) return oauthError("invalid_grant", "code was already used");
     const conn = await keyId(`oauth:${k.g}`);
     // Label the new connection on the admin page; its permissions = the default tier (read-only unless changed).
-    const data = await withStateLock(env, async (env) => { // G9-G12 step 2: no lost admin-page save
-      const data = await loadProfiles(env);
+    const register = () => withStateLock(env, async (env) => { // G9-G12 step 2: no lost admin-page save
+      const data = await loadForWrite(env);
       if (!data.connections[conn]) {
         data.connections[conn] = normalizeProfile({ tier: profileFor(data, conn, env).tier, label: `${OAUTH_LABEL}${k.n}`.slice(0, 120) });
         // Index connection -> sign-in, so revoke and the cron sweep can remove the row once the sign-in is gone.
@@ -446,6 +447,13 @@ async function token(request, env) {
       }
       return data;
     });
+    let data;
+    try { data = await replayPolicy(env, register); }
+    catch (e) {
+      if (!(e instanceof PolicyError)) throw e;
+      await queueRegistration(env,conn,k.g,hostOf(k.ru));
+      data = {connections:{}};
+    }
     return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() }, data);
   }
 
@@ -599,12 +607,12 @@ export async function resetRow(env, data, conn) {
 
 export async function forgetSignIn(env, conn) {
   if (!env.STATE) return false;
-  return withStateLock(env, async (env) => { // G9-G12 step 2
-    const data = await loadProfiles(env);
+  return replayPolicy(env,()=>withStateLock(env, async (env) => {
+    const data = await loadForWrite(env);
     const d = dropRow(data, conn, env);
     if (d.changed) await policyTxn(env, "revoke", data);
     return d.removed;
-  });
+  }));
 }
 
 export async function liveConns(env) { // also read by the timed-access shadow reconcile (index.js); unchanged
@@ -620,12 +628,39 @@ export async function liveConns(env) { // also read by the timed-access shadow r
   return null; // too many to be sure: leave the old rows alone
 }
 
+// Bounded cron recovery. Never recreate a revoked grant or replace an edited row.
+export async function registerDeferred(env) {
+  if (!hasWriter(env)) return;
+  const page = await env.STATE.list({prefix:pendingPrefix,limit:4});
+  for (const {name} of page.keys) {
+    const conn = name.slice(pendingPrefix.length);
+    const item = await env.STATE.get(name,'json');
+    if (!item || !/^[a-f0-9]{32}$/.test(item.gid) || await keyId(`oauth:${item.gid}`)!==conn) continue;
+    const done = await withStateLock(env,e=>replayPolicy(e,async()=>{
+      const grant = await e.STATE.get(`oauth_grant:${item.gid}`,'json');
+      if (!grant || grant.conn!==conn) return false;
+      const data = await loadForWrite(e);
+      if (data.connections[conn]) return true;
+      const label = String(grant.client_name || '').slice(0,120);
+      data.connections[conn] = normalizeProfile({tier:profileFor(data,conn,e).tier,label:(OAUTH_LABEL+label).slice(0,120),enabled:!data.paused});
+      data.oauth ??= {};
+      data.oauth[conn] = {g:item.gid,at:grant.created,name:label,via:item.via};
+      await policyTxn(e,'sign-in',data);
+      return true;
+    }));
+    if (done) await env.STATE.delete(name);
+  }
+}
+
 export async function oauthSweep(env, now = Date.now()) {
   if (!env.STATE) return { skipped: "no KV" };
   const last = Number(await env.STATE.get("oauth_sweep_at").catch(() => null)) || 0;
   if (now - last < SWEEP_EVERY_MS) return { skipped: "ran recently" };
   await env.STATE.put("oauth_sweep_at", String(now));
-  const data = await loadProfiles(env);
+  return replayPolicy(env,()=>sweepRows(env,now));
+}
+async function sweepRows(env,now) {
+  const data = await loadForWrite(env);
   const removed = [];
   let changed = false;
   for (const [conn, e] of Object.entries(data.oauth || {})) {

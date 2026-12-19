@@ -6,10 +6,11 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
+import { PolicyError, hasWriter, replayPolicy } from './policy-writer.js';
 import { policyOn, policyPath, policyResponse, policyPanel, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
-import { TIERS, normalizeProfile, keyId, loadProfiles, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
+import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
 import { loadExtra, publicView, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
 import { FULL_PERMISSIONS } from "./app-manifest.js";
 import { rerunConfig, RERUN_KEY } from "./rerun-dropped.js";
@@ -538,7 +539,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     }
     const result = { ok: true, imported: ids.length };
     if (!ids.length) return j({ ...result, changed: 0, snapshot: null });
-    const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadProfiles(env);
+    const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadForWrite(env);
     if (data.paused && !Array.isArray(data.paused.ids)) return j({ error: "invalid emergency stop state" }, 409);
     const { widened, heldOff, changed } = applyProfileRows(data, cfg.connections, ids, env, "before PROFILES_CONFIG import", true);
     if (heldOff.length) result.held_off_by_emergency_stop = heldOff;
@@ -616,6 +617,17 @@ async function logLocked(env, text) {
   });
 }
 export async function handleAdmin(request, env, path, deps) {
+  if (!hasWriter(env)) return adminAttempt(request,env,path,deps);
+  // Each attempt gets its own request body, admin document and after-lock list.
+  // Only an explicit pre-commit CAS refusal can trigger a replay.
+  try {
+    return await replayPolicy(env,()=>adminAttempt(request.clone(),env,path,deps));
+  } catch (e) {
+    if (e instanceof PolicyError) return j({error:e.message},e.status);
+    throw e;
+  }
+}
+async function adminAttempt(request, env, path, deps) {
   // Fresh session check only under the lock: Book I/O cannot delay sign-ins.
   if (path.startsWith(policyPath)) {
     if (!policyOn(env)) return notFound();
@@ -1286,7 +1298,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = await readBody(request);
     // The stop record lives in the profiles store (not the admin session state), so it survives the page being
     // turned off and on again, and the snapshot workflow records it with the permissions.
-    const data = (await seedExistingKeys(env, clientKeys(env))).data;
+    const data = (await seedExistingKeys(env, clientKeys(env), b.action === 'stop' && b.confirm === 'stop')).data;
     if (b.action === "stop") {
       if (b.confirm !== "stop") return j({ error: "send {action: \"stop\", confirm: \"stop\"}" }, 400);
       if (data.paused) return j({ error: `already stopped since ${data.paused.at}` }, 409);
