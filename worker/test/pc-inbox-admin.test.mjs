@@ -66,6 +66,22 @@ test('owner page and API: independent controls, save/reset, recent events and re
   assert.equal(JSON.parse(text).choices.length,2);
 });
 
+test('owner status keeps request_budget and checks the selected override against the current role',async t=>{
+  const {server,req}=await setup(t);server.enableInbox();
+  server.vars.set('PC_INBOX_REPO','fixture/next');
+  const {box}=await (await req()).json();
+  const stub=server.env.PC_INBOX.get();
+  const status=stub.ownerStatus();
+  server.env.PC_INBOX.get=()=>({ownerStatus:()=>({...status,settings:{days:7,targets:[{role:'pc_inbox',auth:'app'}]},
+    results:[{repo:'fixture/old',result:'request_budget'}],error:'request_budget'})});
+  const view=await (await req()).json();
+  assert.equal(view.box,box);
+  assert.equal(view.current,'fixture/next');
+  assert.equal(view.access,'credential');
+  assert.equal(view.error,'request_budget');
+  assert.equal(view.results[0].result,'request_budget');
+});
+
 test('settings enforce age, target count, credential references and branch parser',()=>{
   assert.deepEqual(settings(config),config);
   const role={role:'pc_inbox',auth:'app',branch:'main'};

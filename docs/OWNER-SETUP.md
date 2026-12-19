@@ -299,7 +299,62 @@ Hand-over works in both directions on the named tunnel (slot default to h: runs 
 
 ## PC inbox archive (preview)
 
-Leave `PC_INBOX_ARCHIVE` unset until the owner has verified test deployment behavior. The additional switch requires `PC_INBOX_ARCHIVE=on`, `PC_AUDIT_INBOX=on`, `PC_PROVIDER=on` and audit not off. Configure the following on the **Worker**, not in a PC request. Worker secrets can carry the settings across deploys. Runner-only or Actions secrets are not automatically available to the Worker.
+**Routing change:** `PC_PROVIDER=on` makes the whole deployment PC-only. There is no automatic Actions fallback.
+Use a separate test Worker first. Provision the connector and archive permissions before switching routing.
+Do not disable the archive or remove an identity while an inbox has a sealed batch.
+
+### Switch-on checklist: rolling repository, GitHub App, 7 days
+
+Set these Actions **repository variables**. Use the actual private storage owner and repository in place of `owner/github-mcp-artifacts-1`.
+
+| Variable | Value |
+|---|---|
+| `GH_APP_ID` | Numeric GitHub App ID, not its installation ID. A same-name Actions secret is the fallback if the variable is absent. |
+| `PC_INBOX_REPO` | `owner/github-mcp-artifacts-1` (current private repository with an existing `main` branch) |
+| `PC_INBOX_ARCHIVE_TARGETS` | `[{"role":"pc_inbox","auth":"app"}]` (literal JSON, no outer shell quotes) |
+| `PC_INBOX_ARCHIVE_DAYS` | `7` |
+| `AUDIT` | `on` (also the default; check the runtime setting is not off) |
+| `PC_INBOX_ARCHIVE` | `on` |
+| `PC_AUDIT_INBOX` | `on` |
+| `PC_PROVIDER` | `on` — set last, then deploy |
+
+Set these **Actions secrets** for the `custom-github-mcp` deployment environment or repository:
+
+- `GH_APP_PRIVATE_KEY`: the complete App PEM including header, footer and line breaks. Install the App with
+  **Contents: read and write** on the private repository and all successors. An installation covering all
+  repositories of that owner includes newly created successors; with selected repositories grant each new one
+  access before rotation. Keep access to old sealed destinations. No `GH_APP_INSTALLATION_ID` or archive PAT is
+  required for the App profile.
+- `PC_CONNECTIONS`: JSON object, for example
+  `{"home":{"principal":"<16 lowercase hex>","sha256":"<64 lowercase hex>"}}`.
+  Each key is a unique `MCP_PC_CONNECTION_ID` (1–64 letters, digits, `_` or `-`). The principal is the existing
+  Worker connection ID (first 16 hex characters of SHA-256 of that client's MCP key). The digest is SHA-256
+  of the **separate** PC connector token, UTF-8 without a newline. Use distinct principals and token hashes.
+  Never upload the raw PC token to the Worker.
+
+Retain the five existing deployment secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `MCP_KEY`,
+`RUNNER_KEY`, `MCP_GH_PAT`. The last needs **Variables: read** on the deployment repository for role discovery.
+`ADMIN_MASTER_PASSWORD` is also needed for the default `both` admin login. No storage, timed or policy switches
+need changing for this profile. `PC_CALL_TIMEOUT_S` defaults to 60 (5–300 seconds).
+
+On the **PC**, use Node 22.13+ with built-in SQLite, normal local GitHub credentials and allowed owners.
+Set `MCP_PC_URL` to the HTTPS Worker origin, `MCP_PC_CONNECTION_ID=home` (matching the map),
+`MCP_PC_TOKEN` to the dedicated random 32–512 printable ASCII character token without spaces,
+`MCP_PC_CONNECT=1`, `MCP_PC_INBOX=1`, `MCP_AUDIT_DURABLE=1` and `AUDIT_SINK=file` for a local durable
+destination. Leave `MCP_HTTP_PORT` unset. Start `node runner/local.mjs`. For a PC repository destination
+instead, follow [LOCAL.md](LOCAL.md) for `AUDIT_SINK=repo` and its separate upload identity.
+
+After merging, run **ops: test + deploy Worker** from main after changing variables or secrets. Deploy syncs
+`PC_CONNECTIONS`, `GH_APP_ID`, `GH_APP_PRIVATE_KEY` and the selected `PC_INBOX_PAT_*` names, removing absent
+managed secrets. Move any dashboard-only values into Actions first. For PAT-only page overrides, include the
+secret **names** in `PC_INBOX_PAT_NAMES` (comma/space separated). At most 3 distinct PAT references total,
+including those in the target JSON. The `PC_INBOX_PAT_` prefix is deployment-managed: unlisted names are removed.
+
+In **Repos**, check the deployment credential for `pc_inbox`; in **Maintenance → PC inbox**, check each
+inbox's effective override. `verified` checks the current private repository, target branch and a scoped
+Contents-write grant. A PAT check creates only an empty unreferenced blob, not a file, ref or commit.
+Results are cached for 60 seconds per identity, repository and configuration. This does not bypass branch
+rules or replace archive read-back. Verify a test refusal and its manifest before relying on the archive.
 
 In **Maintenance → PC inbox**, check every inbox including Unattributed. Per-inbox page settings win over deployment
 defaults; resolve warnings with **Use deployment settings** if appropriate. Verify private target access, alarm

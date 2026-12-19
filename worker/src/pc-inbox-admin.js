@@ -1,5 +1,6 @@
 import {inboxOn,ownerInbox} from './pc-inbox-client.js';
 import {settings} from './pc-inbox-control.js';
+import {archiveAccess,archiveResult as result} from './pc-inbox-archive.js';
 
 const errors={
   busy:'Archive operation in progress. Refresh and retry.',
@@ -8,7 +9,6 @@ const errors={
   archive_pending:'A sealed batch blocks configuration changes. Resolve it first.',
   invalid_config:'Use 0–3650 days and 1–3 distinct targets with a valid repository, branch and credential reference.'
 };
-const result=v=>typeof v==='string' && /^(verified|pending|credential|installation|invalid_config|seal_changed|not_private|unconfirmed|release_failed|oversize|schedule_failed|http_\d{3}|divergent|sequence|empty_page|request_limit)$/.test(v)?v:'unknown';
 const number=v=>Number.isSafeInteger(v)&&v>=0?v:null;
 const repo=v=>typeof v==='string'&&/^[\w-]{1,39}\/[\w.-]{1,100}$/.test(v)?v:'unknown';
 const generation=v=>typeof v==='string' && /^(legacy|[0-9a-f-]{36})$/.test(v)?v:null;
@@ -29,7 +29,7 @@ function view(s) {
     results:s.results.map(t=>({repo:repo(t.repo),result:result(t.result)}))};
 }
 
-export async function inboxAdmin(env,request,body,log,hash) {
+export async function inboxAdmin(env,request,body,log,hash,currentRepo) {
   if(!inboxOn(env))return null;
   const fail=(status,error)=>({status,data:{error}});
   const read=request.method==='GET';
@@ -61,7 +61,11 @@ export async function inboxAdmin(env,request,body,log,hash) {
     }
     const status=await box.ownerStatus();
     if(!status?.ok)throw Error();
-    return {status:200,data:{choices:choices.map(({key,label})=>({key,label})),box:selected.key,...view(status)}};
+    const safe=view(status);
+    const current=safe.settings.targets.some(t=>t.role==='pc_inbox')?await currentRepo():null;
+    const access=current?await archiveAccess(env,current,safe.settings.targets):null;
+    return {status:200,data:{choices:choices.map(({key,label})=>({key,label})),box:selected.key,...safe,
+      ...(safe.settings.targets.some(t=>t.role==='pc_inbox')?{current,access:access||'role_unavailable'}:{})}};
   } catch {return fail(503,'Inbox unavailable. Refresh before retrying.');}
 }
 
@@ -70,7 +74,7 @@ export const inboxPanel=`<section id="pcInbox" data-v="maintenance">
 <p>Inspect one inbox at a time. Records stay queued until verified publication.</p>
 <label>Inbox <select id="ibBox"></select></label> <button id="ibRefresh">Refresh inbox</button>
 <p id="ibWarning" role="alert" class="err"></p>
-<p id="ibCounts"></p><p id="ibStats"></p><ul id="ibResults"></ul>
+<p id="ibCounts"></p><p id="ibStats"></p><p id="ibAccess"></p><ul id="ibResults"></ul>
 <p><button id="ibNow" disabled>Archive now</button>
 <button id="ibAbandon" class="danger" disabled>Abandon sealed batch</button></p>
 <fieldset id="ibSettings"><legend>Archive settings for this inbox</legend>
@@ -111,6 +115,8 @@ async function ibLoad(message=''){
     $('ibBox').replaceChildren(...d.choices.map(c=>new Option(c.label,c.key)));
     $('ibBox').value=d.box;
     const warnings=[];
+    $('ibAccess').textContent=d.access?'Current pc_inbox: '+(d.current||'unavailable')+' · Archive credential: '+d.access:'';
+    if(d.access && d.access!=='verified')warnings.push('Archive write access not confirmed. Check the current repository and archive identity.');
     if(d.sealed)warnings.push('BLOCKED: PC release waits for '+d.sealed.count+' sealed records. Do not switch PC_INBOX_ARCHIVE off. Seal age: '+(d.sealed.created==null?'unknown':Math.max(0,Math.floor((Date.now()-d.sealed.created)/60000))+' minutes')+'. Targets: '+(d.sealed.repos.join(', ')||'unknown')+'.');
     if(!d.settings.targets.length)warnings.push('No valid archive targets. Configure a private repository before enabling the engine.');
     if(!d.active)warnings.push('Archive engine off. A pending seal still blocks PC release.');

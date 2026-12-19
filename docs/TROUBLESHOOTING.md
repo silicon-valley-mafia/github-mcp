@@ -326,6 +326,21 @@ Before switching, repair gaps and require `seed_equal` yes on every check for 72
 
 ## PC inbox archive (preview)
 
+- After changing Actions settings, deploy from main. [Switch-on checklist](OWNER-SETUP.md#switch-on-checklist-rolling-repository-github-app-7-days).
+  `PC_CONNECTIONS` is a secret, not a repository variable. Use the connector token digest, not the token itself.
+  Missing optional secrets are deleted on deploy. Check `PC_INBOX_PAT_NAMES` for page-only PAT overrides.
+- **Rotate now disabled:** `PC_PROVIDER=on` prevents hosted runner rotation. This is not a failed credential
+  check. Do not change routing just to clear the warning. Check the current role and coordinate rollover with
+  the owner. Previously sealed ranges remain pinned to their original destinations.
+- **Archive write access not confirmed:** compare Repos (deployment configuration) with the selected inbox
+  (effective override). `not_targeted` means the deployment is not using this role/repository. `role_unavailable`
+  means check Variables read on the deployment repository and `PC_INBOX_REPO` or its `LOG_KEEP_REPO` fallback.
+  `write_denied`, `unconfirmed` or `branch_missing` require checking Contents write and the configured branch.
+  For `http_404` after rotation, check the App installation includes the successor. All-repository installations
+  cover new repositories for that owner. Refresh after 60 seconds; status is not a successful archive receipt.
+- `request_budget`: the alarm's 40-request ceiling was reached. Records remain queued. Check target count
+  and variable-page count before retrying; the owner status check has its own budget.
+
 When enabled, private inbox status includes `archive.last_archive`, cumulative `failures`, `next_due` (Unix milliseconds), `requested`, `error` and `targets` with each repository and its result. A pending target has not been verified. No credential or log content is returned.
 
 - `invalid_config`, `credential`, `installation` or `http_401`/`http_403`: check Worker settings, App installation and Contents access. `not_private` refuses public, internal or mismatched repositories.
