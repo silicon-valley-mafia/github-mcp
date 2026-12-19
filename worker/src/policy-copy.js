@@ -89,6 +89,10 @@ export async function policyResponse(env, action, clientKeys) {
   const ids = [...new Set([...Object.keys(kv.connections),...(detail ? Object.keys(copy.connections) : [])])].sort();
   result.count = ids.length;
   result.follow = followOn(env);
+  if (result.follow) {
+    const age=copy.oldest_marker_age_ms;
+    result.oldest_marker_age_ms=result.outstanding_markers && Number.isSafeInteger(age) && age>=0 ? age : null;
+  }
   result.counters = counters(copy.counters);
   if (result.publish_pending) result.warning='saved, not yet in force (publishing)';
   else if (result.behind) result.warning='live copy behind the store';
@@ -169,6 +173,8 @@ if ($('policyCheck')) {
         ' Follow: '+(d.follow?'on':'off')+'. followed: '+c.followed+', gap: '+c.gap+', would_conflict: '+c.would_conflict+
         ', seed_equal: '+(c.seed_equal===null?'not checked':c.seed_equal?'yes':'no')+'.'+(d.warning?' '+d.warning:'');
       if (d.follow) out.textContent+=' Outstanding write markers: '+d.outstanding_markers+'.';
+      if (d.follow && d.outstanding_markers) out.textContent+=' Oldest marker age: '+
+        (d.oldest_marker_age_ms===null?'unknown':Math.floor(d.oldest_marker_age_ms/1000)+' s')+'.';
     };
     try {
       let prefix='';

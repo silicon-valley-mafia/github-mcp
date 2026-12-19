@@ -40,7 +40,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const { policyDigests } = await import('../src/policy-digest.js');
   let copy = null, revision = 0, last_seed_at = null;
   let mode='kv', pending=false, markers=0, generation=0;
-  const status = () => ({mode,outstanding_markers:markers,marker_generation:generation,publish_pending:pending,revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
+  const status = () => ({mode,outstanding_markers:markers,oldest_marker_age_ms:markers?42000:null,marker_generation:generation,publish_pending:pending,revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
   const book = {status,writerRead:()=>({...status(),text:copy,epoch:0}),
     beginClassic:()=>1,endClassic:()=>true,observe:()=>{},
     setMode(next,digest,from){

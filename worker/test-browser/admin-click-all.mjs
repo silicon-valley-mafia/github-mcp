@@ -854,6 +854,7 @@ try {
     admin.abandonMarker();await page.click('#policyCheck');
     await page.waitForSelector('#policyClear:enabled');
     step('Policy store: one outstanding marker blocks flip',await page.isDisabled('#policyFlip') && (await result()).includes('Outstanding write markers: 1.'));
+    step('Policy store: oldest outstanding marker age', (await result()).includes('Oldest marker age: 42 s.'));
     await page.click('#policyClear');
     step('Policy store: clear confirmed marker',await until(async()=> (await result()).includes('Cleared 1 stuck markers.') && await page.isEnabled('#policyFlip')));
     await page.click('#policyFlip');

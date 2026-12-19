@@ -286,7 +286,7 @@ See [Journal](JOURNAL.md) for the corresponding stdio and HTTP guarantees.
 
 **Follow affects saves before you switch writers.** With both switches on, even KV saves wait for the Book to check mode and acknowledge the start and finish of a write. If the Book cannot be reached, ordinary saves return 503 and admin lists that load profiles may fail. Sign-ins continue with registration queued. Emergency Stop uses a direct marked KV write if a marker is unavailable or conflicts exhaust the retries. Resume removes the marker from the policy document.
 
-**Outstanding write markers:** a missing finish can leave a marker. Ordinary saves continue past 32; switching remains blocked. Wait for all writes and sign-ins to finish. Compare the copies and, if necessary, refresh the comparison copy from verified KV. When identical, the owner can confirm **Clear stuck markers**. Check the reported count and compare again. Never clear a marker for a running write.
+**Outstanding write markers:** a missing finish can leave a marker. Ordinary saves continue past 32; switching remains blocked. Wait for all writes and sign-ins to finish. Compare the copies and, if necessary, refresh the comparison copy from verified KV. When identical, the owner can confirm **Clear stuck markers**. Check the reported count and compare again. Never clear a marker for a running write. After **Clear stuck markers**, the store ignores a late finish from a cleared write, so **Flip** may still be refused until the next ordinary save completes.
 
 Before switching, repair gaps and require `seed_equal` yes on every check for 72 hours. Historical gaps need not reset to zero.
 
