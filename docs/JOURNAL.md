@@ -82,10 +82,17 @@ Set in the client's `env` block (see [LOCAL.md](LOCAL.md), "Client settings"):
 | Local folder | `MCP_AUDIT_DURABLE=1`, `AUDIT_SINK=file` (folder: `AUDIT_FILE_DIR`) |
 | Private GitHub repository | `MCP_AUDIT_DURABLE=1`, `AUDIT_SINK=repo`, `AUDIT_LOG_REPO=owner/repo`, **and** `MCP_AUDIT_UPLOAD_AUTH=token`, `main` or `app` |
 
-Anything else stops the server at start with
-`MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`. That includes `AUDIT_SINK=off`,
-`AUDIT_SINK=repo` without `MCP_AUDIT_UPLOAD_AUTH`, a repository that is not private, a setting outside its
-range, and a journal folder that cannot be opened.
+Invalid durable audit settings stop startup with exit status 1. See **Durable audit startup and recovery** below for specific diagnostics. Other configuration or storage failures report `MCP_AUDIT_DURABLE: check storage, AUDIT_SINK and repo upload authentication`.
+
+### Durable audit startup and recovery
+
+`MCP_AUDIT_DURABLE=1` requires `AUDIT_SINK=file` or `repo`. `AUDIT_SINK=off is incompatible` means the server exits without accepting calls. For `repo`, set `AUDIT_LOG_REPO` to a private `owner/repo` and select `MCP_AUDIT_UPLOAD_AUTH=token`, `app` or `main`. Missing settings, a public destination or an unverifiable first binding stop startup. See [Troubleshooting](TROUBLESHOOTING.md#durable-audit-startup-and-recovery) for the messages and remedies.
+
+Each online start checks the repository ID. A rename with the same ID and branch keeps the stream. `repository ID changed <old> -> <new>; new stream, old backlog stays pinned` means only new events go to the replacement. Without an explicit branch, a continuing ID keeps its branch and a new ID uses its default branch. `repository lookup unavailable; keeping the pinned repository ID and branch` applies only to a transient request failure, throttling or server error with a matching saved name and unchanged branch. This does not bypass a privacy or authentication refusal.
+
+One audit writer owns the journal folder. `journal folder … already owned (pid=…, boot=…); choose a separate MCP_JOURNAL_DIR` identifies the competing process and its startup UUID. `audit-owner.json` is diagnostic only; the SQLite writer lock controls access. A missing diagnostic can show `unknown`. Give independent local runners separate private folders.
+
+The journal batch writer applies each row under a savepoint. A row-specific refusal rolls back only that call, including its sequence and capacity changes. A transaction or disk commit failure still fails the entire uncommitted group. No success is returned before commit. `AUDIT_STORAGE_FULL` before admission means the write did not run. After an effect, `OUTCOME_UNKNOWN` means **check the destination before retrying**. Every 1 second the writer retries up to 64 failed outcomes, not live calls, without executing the tool again. Each 12 KiB reservation is retired atomically with its `outcome_unknown` record on the original stream; if storage remains unavailable the reservation stays charged. Restart still reconciles unfinished intents. These rules apply to stdio and HTTP. Both durability switches remain off by default.
 
 `server_info` then has an `audit_durable` section: `enabled`, `sink` (`file` or `repo`), `backlog` (records
 waiting), `buffered`, `calls`, `syncs`, `syncs_per_call` and `ack_ms` (p50 / p95 / p99 of the time a call waited
@@ -120,7 +127,7 @@ audit record may not be larger than 12 KiB.
 
 - `AUDIT_SINK` still decides **where** the audit log goes. `MCP_AUDIT_DURABLE` decides **how** it gets there.
 - The destination is fixed when a stream is first bound. For a repository that is its ID, name and branch; the
-  first bind needs the network (to read the ID and check that the repository is private), later starts do not.
+  first bind needs the network. Audit rechecks the ID and privacy at startup; a temporary outage can use the existing pin.
 - Naming another repository in `AUDIT_LOG_REPO`, or another folder in `AUDIT_FILE_DIR`, starts a new stream.
   Records already in the journal still go to the old destination.
 - Do not let the ordinary file writer and the journal write the same folder. Use a new, empty folder when you
