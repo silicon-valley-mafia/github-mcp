@@ -155,7 +155,8 @@ export class PolicyPublisher {
       try {await this.#kv.put('profiles',head.text);}
       catch {return {ok:false,publish_pending:true,fenced:true};}
       state.fenced=false;
-      state.published=[expected,...state.published].slice(0,32);
+      // The archived external version was never published by this writer.
+      // If it reappears, require another comparison rather than auto-repair.
       this.#record(state,head.digest);
       return {ok:true,revision,publish_pending:false};
     });

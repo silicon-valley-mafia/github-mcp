@@ -203,10 +203,13 @@ if ($('policyCheck')) {
           action==='reconcile'?'RISKY CHANGE: replace live permissions with pending revision '+d.revision+'? Access may expand. Both versions will be archived. Confirm only after reviewing the changes. Different IDs: '+(d.different.join(', ')||'document metadata')+'. Live digest: '+d.kv_digest+'. Pending digest: '+d.digest+'.':
           action==='clear'?'Clear '+d.outstanding_markers+' stuck write markers? Confirm only after checking no save or sign-in is still running. This removes the protection against switching during a write.':
           action==='retry'?'Retry publishing the latest saved permissions to KV?':'Re-seed from live KV? This replaces the stored copy. Investigate unexpected differences first.';
-        if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) return;
+        if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) { if(d.blocked)check.proof=d;return; }
         const reply=await api('/admin/api/policy/'+action,{confirm:action,...(action==='reconcile'?{reviewed:true,revision:d.revision}:{}),mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
         if (reply.s!==200) {out.textContent=reply.d.error||'Compare copies again.';return;}
-        if(action==='reconcile')prefix='Reviewed pending version published. Both versions archived. ';
+        if(action==='reconcile'){
+          if(reply.d?.ok!==true||reply.d.revision!==d.revision||reply.d.publish_pending!==false)throw new Error();
+          prefix='Reviewed pending version published. Both versions archived. ';
+        }
         if(action==='clear') prefix='Cleared '+reply.d.cleared+' stuck markers. ';
         if(reseed===true) prefix=reply.d.changed?'Copy refreshed. ':'Copy already current. ';
       }
