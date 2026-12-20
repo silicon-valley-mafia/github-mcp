@@ -54,7 +54,8 @@ export async function rebuildRepo(day, env = process.env, request = fetch) {
   const ref = branch.split("/").map(encodeURIComponent).join("/");
   const head = (await api(`/git/ref/heads/${ref}`)).object.sha;
   const read = path => api(`/contents/${path}?ref=${head}`, "GET", undefined, true);
-  const audit = usageSettings({ USAGE_DIR: env.AUDIT_DIR_IN || "github-mcp-audit" }).dir;
+  const audit = (env.AUDIT_DIR_IN || "").trim().replace(/^\/+|\/+$/g, "") || "github-mcp-audit";
+  if (usageSettings({ USAGE_DIR: audit }).dir !== audit) throw Error("Invalid audit directory");
   const usage = usageSettings({ USAGE_DIR: env.USAGE_DIR_IN }).dir;
   const stem = `${day.slice(0, 7)}/${day}`;
   const file = `${usage}/${stem}.json`, marker = `${usage}/${stem}.rebuild.json`;

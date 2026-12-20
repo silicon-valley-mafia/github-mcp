@@ -7,7 +7,7 @@ import path from "node:path";
 import { addEvent, emptyRollup, mergeRollups, rollupOf, rollupUpdater, inspectRollup, parseRollup, stringifyRollup, sourceKey, usageSettings, MS_BUCKETS, SLOWEST_MAX } from "../usage-rollup.mjs";
 import { makeAuditLog, makeAuditAppend } from "../audit.mjs";
 import { makeFileAppend } from "../audit-sink.mjs";
-import { rollupFromJsonl } from "../../scripts/usage-rollup.mjs";
+import { rollupFromJsonl, rebuildDay, rebuildRepo } from "../../scripts/usage-rollup.mjs";
 
 const D = "2026-12-08";
 const ev = (o) => ({ at: `${D}T13:05:00.000Z`, conn: "c1", tool: "read_file_any_size", effect: "read", decision: "allow", code: "ok", repo: "o/r", outcome: "ok", ms: 120, ...o });
@@ -81,6 +81,31 @@ test("backfill script agrees with the live path and skips bad lines", () => {
   const { rollup, bad } = rollupFromJsonl(raw, D);
   assert.equal(bad, 1);
   assert.equal(stringifyRollup(rollup), rollupUpdater(D, events)(null));
+});
+
+test("rebuild refuses incomplete history and removes the marker even for identical counts", async () => {
+  const raw = JSON.stringify(ev({})) + "\n";
+  const current = rebuildDay(raw, D, "broken");
+  assert.throws(() => rebuildDay(raw + "{", D, current, true), /Incomplete/);
+  assert.throws(() => rebuildDay(raw, D, rebuildDay(raw + raw, D)), /Fewer/);
+  const writes = [];
+  const env = { PTR_AUDIT_LOG_REPO: "o/r", BRANCH_IN: "logs", DRY_RUN: "true" };
+  const request = async (url, { method, body }) => {
+    if (url.includes("/contents/")) {
+      assert.ok(url.endsWith("?ref=pinned"));
+      return new Response(url.includes(".jsonl?") ? raw : url.includes(".rebuild.json?") ? "{}" : current);
+    }
+    if (method !== "GET") writes.push(JSON.parse(body));
+    return Response.json({ object: { sha: "pinned" }, tree: { sha: "base" }, sha: "next" });
+  };
+  await rebuildRepo(D, env, request);
+  assert.deepEqual(writes, []);
+  await rebuildRepo(D, { ...env, DRY_RUN: "false" }, request);
+  assert.equal(writes[0].tree[0].content, current);
+  assert.equal(writes[0].tree[1].path, `github-mcp-usage/2026-12/${D}.rebuild.json`);
+  assert.equal(writes[0].tree[1].sha, null);
+  assert.deepEqual(writes[1].parents, ["pinned"]);
+  assert.deepEqual(writes[2], { sha: "next", force: false });
 });
 
 test("audit flush: the rollup goes in the SAME append call, under USAGE_DIR/<yyyy-mm>/<day>.json; off = not sent", async () => {
