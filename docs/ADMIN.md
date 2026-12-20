@@ -789,6 +789,12 @@ The card **Keep the events for good** sits under the event list on the Overview 
   `worker-settings workflow`, `layout test`, `layout test restore`, `workflow`, `restore …`); any other `source`
   sent to `/admin/control` is recorded as `workflow (other)`.
 
+## PC: Actions fallback
+
+With `PC_PROVIDER=on`, open **Maintenance → PC: Actions fallback** or **All**. This control does not require the audit inbox. The default is **OFF**. Enabling would send eligible calls and data to GitHub Actions when the PC is offline and use Actions minutes. Even after confirmation, enabling is refused until eligible routing is ready.
+
+Clear the checkbox and choose **Save** to persist OFF. **Reload** discards edits and reads the saved time and actor. If the policy cannot be read, fallback stays OFF and saving is blocked. Restore access or repair the policy, then reload. Wake and Hand over now cannot override this decision.
+
 ## PC inbox (preview)
 
 Open **Maintenance → PC inbox** or **All** with the owner login. The section requires PC mode, inbox recording

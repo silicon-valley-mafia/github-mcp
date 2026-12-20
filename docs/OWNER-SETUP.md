@@ -300,6 +300,8 @@ Hand-over works in both directions on the named tunnel (slot default to h: runs 
 ## PC inbox archive (preview)
 
 **Routing change:** `PC_PROVIDER=on` makes the whole deployment PC-only. There is no automatic Actions fallback.
+
+**Maintenance → PC: Actions fallback** stores the owner choice in `STATE` under `pc_actions_fallback`, separate from the admin login. No new binding, migration or variable is required. Missing means OFF. Invalid or unavailable data fails closed. No environment setting can enable fallback before the eligible route ships. Keep the PC connected for PC calls.
 Use a separate test Worker first. Provision the connector and archive permissions before switching routing.
 Do not disable the archive or remove an identity while an inbox has a sealed batch.
 
