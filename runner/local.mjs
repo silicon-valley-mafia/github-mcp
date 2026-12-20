@@ -306,6 +306,7 @@ if (pc) {
     process.removeListener(sig, finish);
     process.on(sig, () => { signal ??= sig.toLowerCase(); connector.stop().catch(() => {}); });
   }
+  // TODO R03: bound PC shutdown and reconnect drain; reserve time for final audit and tail flushes.
   try { await connector.done; }
   catch (e) { log(e.code || 'PC_PROTOCOL'); process.exitCode = 1; }
   diag('stopping', { signal: signal || 'other', pending: 0 });

@@ -230,13 +230,16 @@ async function archived(gh, sink, dir, deadline, known, dependencies) {
   }
 }
 
-async function persist(gh, sink, dir, entries, rows, commit) {
+async function persist(gh, sink, dir, entries, rows, commit, io) {
   const zip = buildZip(entries);
   if (zip.length >= 95000000) throw new Error('Oversize archive');
   const part_blob_sha = gitBlobSha(zip);
   const manifest = Buffer.from(rows.map(row => JSON.stringify({ ...row, part_blob_sha })).join('\n') + '\n');
   let files;
-  const result = await commit(gh, { ...sink, message: `Archive ${rows.length} Actions log records`, build: async head => {
+  // gh is deadline-fenced, including every commitChanges retry. A lost ref
+  // response never releases pending runs: next call re-lists the live branch
+  // and verifies manifest bytes and the sibling ZIP blob ID in archived().
+  const write = () => commit(gh, { ...sink, signal:io?.signal, message: `Archive ${rows.length} Actions log records`, build: async head => {
     const names = await directory(gh, sink, dir, head);
     let n = 1;
     for (const name of names.keys()) {
@@ -248,6 +251,7 @@ async function persist(gh, sink, dir, entries, rows, commit) {
     files = [{ path: `${stem}.zip`, bytes: zip }, { path: `${stem}.jsonl`, bytes: manifest }];
     return files;
   } });
+  const result = await (io ? io.wait(write) : write());
   if (!result.commit || !files) throw new Error('Missing archive commit');
   for (const { path, bytes } of files) {
     const saved = await gh('GET', `${root(sink)}/contents/${path}?ref=${result.commit}`, undefined, raw);
@@ -257,14 +261,14 @@ async function persist(gh, sink, dir, entries, rows, commit) {
 
 // Pending contains only complete runs. An attempt can force a part boundary mid-run; that run is
 // queued only after all earlier parts verified and the final attempt was staged. Never start a new
-// download past deadline, but yield the entire verified group even when read-back ran long.
-export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live, backup_repo } = {}) {
+// download past the soft deadline. Persistence and drain share the hard I/O fence.
+export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live, backup_repo, io } = {}) {
   let entries = [], rows = [], pending = [], dir, known, size = 22;
   const months = new Map(), branches = new Map();
   const flush = async function* () {
     if (rows.length) {
-      try { await persist(gh, sink, dir, entries, rows, commit); }
-      catch (e) { await live?.failed(`${sink.owner}/${sink.repo}`,e); throw e; }
+      try { await persist(gh, sink, dir, entries, rows, commit, io); }
+      catch (e) { if (io?.expired()) throw e; await live?.failed(`${sink.owner}/${sink.repo}`,e); throw e; }
       out.archived_logs += entries.length;
       // Publish evidence only after both ZIP and manifest passed read-back.
       for (const row of rows) if (row.bytes>emptyZip.length && row.run_attempt<row.record.run_attempt) {
@@ -381,6 +385,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
     }
     yield* flush();
   } catch (e) {
+    if (io?.expired()) return;
     if(e.code==='destination_changed')out.destination_changed=true;
     else if (rateLimited(e)) out.stopped = 'Archive rate limit';
     else out.errors.push('Archive lookup, commit or verification failed; remaining runs retained');
