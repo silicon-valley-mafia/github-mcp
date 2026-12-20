@@ -55,7 +55,8 @@ test("write_branches: every branch field is checked; branch writers must name on
   denied(checkCall(p, "create_or_update_file", { owner: "o", repo: "r", path: "a" }), "branch_not_allowed");
   denied(checkCall(p, "merge_pull_request", { owner: "o", repo: "r", pullNumber: 1 }), "branch_not_allowed");
   ok(checkCall(p, "commit_files", { owner: "o", repo: "r", branch: "agent/x", files: [{ path: "a", text: "x" }] }));
-  ok(checkCall(p, "update_ref", { owner: "o", repo: "r", ref: "heads/agent/y" }));
+  denied(checkCall(p, 'update_ref', {owner:'o', repo:'r', ref:'heads/agent/y'}), 'branch_not_allowed');
+  ok(checkCall(p, 'update_ref', {owner:'o', repo:'r', ref:'agent/y'}));
   ok(checkCall(p, "issue_write", { owner: "o", repo: "r", method: "create", title: "t" }), "issues are not branch writes");
 });
 
@@ -147,10 +148,10 @@ test("wake: network error is a clear error (not 500) and does not block the next
 test("register refuses api.trycloudflare.com and non-quick-tunnel names", async () => {
   const { env, ctx } = setup();
   for (const url of ["https://api.trycloudflare.com", "https://single.trycloudflare.com"]) {
-    const r = await worker.fetch(new Request("https://w.example.workers.dev/runner/register", { method: "POST", headers: { "x-runner-key": RUNNER_KEY, "content-type": "application/json" }, body: JSON.stringify({ url }) }), env, ctx);
+    const r = await worker.fetch(new Request('https://w.example.workers.dev/runner/register', {method:'POST', headers:{'x-runner-key':RUNNER_KEY,'content-type':'application/json'},body:JSON.stringify({url,run_id:'7'})}),env,ctx);
     assert.equal(r.status, 400, url);
   }
-  const r = await worker.fetch(new Request("https://w.example.workers.dev/runner/register", { method: "POST", headers: { "x-runner-key": RUNNER_KEY, "content-type": "application/json" }, body: JSON.stringify({ url: TUNNEL }) }), env, ctx);
+  const r = await worker.fetch(new Request('https://w.example.workers.dev/runner/register', {method:'POST', headers:{'x-runner-key':RUNNER_KEY,'content-type':'application/json'},body:JSON.stringify({url:TUNNEL,run_id:'7'})}),env,ctx);
   assert.equal(r.status, 200);
 });
 

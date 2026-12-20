@@ -528,7 +528,10 @@ export function pathsOf(args) {
   return out;
 }
 
-const SCOPED_SEARCH_TOOLS = new Set(["search_code", "search_issues", "search_pull_requests", "search_commits"]);
+const SCOPED_SEARCH_TOOLS = new Set(['search_code','search_issues','search_pull_requests','search_commits','search_repositories']);
+// Session tools are bound to the opener; git_push must still name its destination.
+const REPO_FREE = new Set(['get_me','server_info','wake_runner','upload_chunk','delete_upload',
+  'git_run','git_session_write','git_session_close']);
 // Tools that span every repository of the account (unless given owner + repo): "*/*" for a repo-limited connection.
 const ACCOUNT_WIDE_TOOLS = new Set(["list_notifications", "get_notification_details", "dismiss_notification",
   "mark_all_notifications_read", "manage_notification_subscription", "list_gists", "get_gist", "create_gist", "update_gist"]);
@@ -536,19 +539,28 @@ const ACCOUNT_WIDE_TOOLS = new Set(["list_notifications", "get_notification_deta
 export function reposOf(tool, args) {
   const out = [];
   const add = (o, r) => { if (o || r) out.push(`${o || "*"}/${r || "*"}`); };
+  // Organization and user operations cover the whole owner, not one repo.
+  if (tool !== 'github_api') for (const key of ['org','user','organization']) {
+    if (key === 'organization' && ['create_repository','create_repository_using_template'].includes(tool) && args.name) continue;
+    if (args[key]) add(args[key], '*');
+  }
+  // These tools don't use arbitrary owner/repo fields to constrain their result.
+  if (tool === 'search_users' || tool === 'get_teams') return [];
+  if (tool === 'get_team_members') return args.org ? out : [];
   // Security review G4: code / issue / commit searches name their repositories inside the query (repo:, user:, org:);
   // without one they cover everything ("*/*"), so a repo-limited connection must name an allowed repository.
   const searchRepos = (queries) => {
-    let any = false;
+    if (!queries.length) out.push('*/*');
     for (const q of queries) {
+      let any = false;
       // A qualifier the scope reader can't see (e.g. "(repo:x/y OR ...)") counts as "everything".
       const seen = (q.match(/(?:^|\s)-?(repo|user|org):/gi) || []).length;
       if ((q.match(/(repo|user|org|owner):/gi) || []).length !== seen) { out.push("*/*"); any = true; }
       const s = searchScopes(q);
       for (const r of s.repos) { add(r.owner, r.repo); any = true; }
       for (const o of s.owners) { add(o, "*"); any = true; }
+      if (!any) out.push('*/*');
     }
-    if (!any) out.push("*/*");
   };
   if (tool === "github_api") {
     const c = parseApiCall(args);
@@ -570,7 +582,7 @@ export function reposOf(tool, args) {
       if (!no) out.push("*/*");
       else add(no, typeof b.new_name === "string" && b.new_name ? b.new_name : c.repo);
     }
-    if (!c.error && /^\/search\/(code|issues|commits)\/?$/i.test(c.path)) {
+    if (!c.error && /^\/search\/(code|issues|commits|repositories)\/?$/i.test(c.path)) {
       const qs = [];
       const raw = String(args.path).split("?").slice(1).join("?");
       for (const kv of raw.split("&")) {
@@ -584,7 +596,7 @@ export function reposOf(tool, args) {
   }
   if (SCOPED_SEARCH_TOOLS.has(tool)) {
     if (args.owner || args.repo) add(args.owner, args.repo);
-    searchRepos([args.query, args.q].filter((x) => x !== undefined).map(String));
+    searchRepos([String(args.query ?? ''), ...(args.q === undefined ? [] : [String(args.q)])]);
     return out;
   }
   if (ACCOUNT_WIDE_TOOLS.has(tool) && (/gist/.test(tool) || !(args.owner && args.repo))) { out.push("*/*"); return out; }
@@ -593,10 +605,7 @@ export function reposOf(tool, args) {
   // search / fetch: the repositories are inside the query (repo:/user:/org:) or the id. A search without a scope
   // covers every allowed owner, so it counts as "*/*" (a connection with a repo list must name a repo: in the query).
   if (tool === "search") {
-    const s = searchScopes(args.query);
-    for (const r of s.repos) add(r.owner, r.repo);
-    for (const o of s.owners) add(o, "*");
-    if (!s.repos.length && !s.owners.length) out.push("*/*");
+    searchRepos([String(args.query ?? '')]);
     return out;
   }
   if (tool === "fetch") { const p = parseResearchId(args.id); if (!p.error) add(p.owner, p.repo); else out.push("*/*"); return out; }
@@ -747,7 +756,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
       return no("api_not_allowed", `github_api ${api.method} ${api.path} is not in this connection's API rules (admin page → API rules, e.g. "GET *" or "POST /repos/OWNER/*/releases*").`);
     }
     // A repo-limited connection: GraphQL and account-wide writes can't be tied to a repository, so they are refused;
-    // /orgs and /users paths are checked as OWNER/* by the repo list below; account-wide reads (/user, /search...) pass.
+    // /orgs and /users require OWNER/*; global reads also need explicit scope or an exception.
     if (p.repos.length && (api.graphql || (api.scope === "global" && api.write))) {
       return no("repo_not_allowed", "This connection is limited to listed repositories, and this github_api call cannot be tied to one of them (GraphQL or an account-wide write). Use a /repos/OWNER/REPO/... path (admin page → repos).");
     }
@@ -761,8 +770,20 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     }
   }
   if (p.repos.length) {
-    const bad = reposOf(tool, args).find((full) => !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full));
+    const targets = reposOf(tool, args);
+    const quotaOnly = api?.method === 'GET' && api.path === '/rate_limit';
+    const completionOnly = opts?.completionList === true && api?.method === 'GET' && api.path === '/user/repos';
+    if (!targets.length && !REPO_FREE.has(tool) && !quotaOnly && !completionOnly)
+      return no('repo_not_allowed', 'This connection requires a listed repository. Name an allowed repository or use a scoped search.');
+    const bad = targets.find(full => full === '*/*' || !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full)
+      || (full.endsWith('/*') && !p.repos.some(rule => rule.toLowerCase() === full.toLowerCase())));
     if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
+  }
+  if (p.write_branches.length) {
+    const fields = [args.branch, args.from_branch, args.source_branch, args.target_branch, args.save_to?.branch,
+      ...(effect !== 'read' && tool !== 'download_folder' ? [args.ref] : [])];
+    if (fields.some(b => b != null && (typeof b !== 'string' || /^(?:heads|refs|tags)\/|\.\.|@\{/.test(b.trim()))))
+      return no('branch_not_allowed', 'Use a plain branch name without heads/, refs/, tags/, .. or @{.');
   }
   if (tool === "wait_for_checks" && effect !== "read" && p.write_branches.length) {
     return no("branch_not_allowed", "This connection may write only to listed branches, and re-running CI jobs (rerun_cancelled) cannot be tied to one branch; call wait_for_checks without rerun_cancelled (admin page → write branches).");
@@ -781,8 +802,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
       // git_branch_transfer writes the target branch (default: source_branch) and, as a move, deletes source_branch
       const names = (tool === "download_folder" ? [args.save_to && args.save_to.branch]
         : tool === "git_branch_transfer" ? [args.branch || args.source_branch, args.delete_source ? args.source_branch : null]
-        : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
-        .map((v) => v.replace(/^(refs\/)?heads\//, ""));
+        : [args.branch, args.ref]).filter(v => typeof v === 'string' && v);
       if (COPILOT_AGENT_WRITERS.has(tool)) return no('branch_not_allowed', 'This connection may write only to listed branches. The Copilot agent chooses its own branch (admin page → write branches).');
       if (tool === "merge_pull_request" || tool === "enable_pull_request_auto_merge") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
       if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
