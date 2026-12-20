@@ -137,7 +137,8 @@ function blockObj(env, pred) { const real = env.AUTH_GUARD.get; env.AUTH_GUARD.g
 const addDown = (env) => blockObj(env, (b) => b.op === "ev" && b.args && b.args.op === "add");
 const control = (env, body) => worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify(body) }), env, ctx);
 const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
-const AUTH_GUARD_SHA256 = '1fd5aef2a9a47ea7a8d9ac9a981c0a85e3eaa5b13dd498e8375cd2edb27caf48'; // PR 537, complete file at bd6d272e
+// S4b-02 adds a serialized metadata-fetch budget; the event and state boundaries remain pinned.
+const AUTH_GUARD_SHA256 = 'af5d5760d78064de78b667f72a2e1d172f2d6f5e1ea24e3aa9d236edd9f50db2';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

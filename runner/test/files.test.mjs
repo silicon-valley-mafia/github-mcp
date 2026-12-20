@@ -79,6 +79,20 @@ test("PUT respects the upload limits (UPLOAD_MAX_OPEN)", async () => {
   assert.equal(r.status, 507); assert.match(r.json().error, /UPLOAD_MAX_OPEN/);
   assert.equal(fs.existsSync(path.join(root, ID)), false);
 });
+test('blob path rejects leading dots before fetch and failures hide private details',async t=>{
+  let calls=0;
+  const {h,root}=setup({fetchBlob:async()=>{calls++;throw Error('private-path');}});
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const get=async name=>{const r=res(); await h(req('GET',`/files/blob/o/${name}/${'a'.repeat(40)}`),r);return r;};
+  for(const name of ['.','..','.hidden','%2e%2e']) assert.equal((await get(name)).status,400);
+  assert.equal(calls,0);
+  const r=await get('valid.repo');
+  assert.equal(r.status,502); assert.equal(r.json().error,'could not fetch blob');
+  assert.equal(calls,1);
+  fs.rmSync(root,{recursive:true}); fs.writeFileSync(root,'not a directory');
+  const out=res(); await h(req('PUT',`/files/${ID}`,['test'],{'x-mcp-file-size':'4'}),out);
+  assert.equal(out.status,507); assert.ok(!out.text().includes(root));
+});
 
 test("GET blob streams; owner check; other paths and methods pass through", async () => {
   const { h, n } = setup();

@@ -167,6 +167,19 @@ test("weakening to either never asks for the password again (owner 2026-12-16: o
   assert.equal((await call(env, "/admin/api/state", { method: "GET", cookie })).r.status, 404);
 });
 
+test('S4b: reject malformed and oversized JSON before changing admin state, including logout',async()=>{
+  const env=setup(); await enable(env);
+  const {cookie}=await login(env,PASSCODE,MASTER);
+  const post=(path,body)=>worker.fetch(new Request(base+path,{method:'POST',body,headers:{cookie,'x-admin':'1','content-type':'application/json','x-runner-key':RUNNER_KEY}}),env,ctx);
+  const before=env.STATE.m.get('admin');
+  for(const path of ['/admin/login','/admin/api/connection','/admin/logout','/admin/control']) {
+    for(const body of ['{','null','[]','']) assert.equal((await post(path,body)).status,400,path);
+    assert.equal((await post(path,'{}'.padEnd(2000001))).status,413,path);
+  }
+  assert.equal(env.STATE.m.get('admin'),before);
+  assert.equal((await post('/admin/logout','{}'.padEnd(2000000))).status,200);
+});
+
 test('S4: no KV writes per failed login; global throttling never overrides the address lock or both-factor mode', async () => {
   const env = setup({ADMIN_LOGIN_MODE:'both'});
   await enable(env);

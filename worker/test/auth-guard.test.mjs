@@ -1,3 +1,4 @@
+import {metadataReservation,reserveMetadata} from '../src/auth-guard.js';
 // G9-G12 step 1 (owner yes 2026-12-14): AuthGuard pure logic + the Durable Object's serialization.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -21,6 +22,21 @@ test("G11 lockout: per address (IPv6 per /64); a stranger can't lock the owner o
   assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).all, true);
   await failClear(s, "admin", "203.0.113.9");
   assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).locked, false, "the owner's right password clears the wide count");
+});
+
+test('S4b: serialized metadata reservations enforce both limits, expiry and guard outage',async()=>{
+  let chain=Promise.resolve();
+  const storage=mem(), obj=new AuthGuard({storage,blockConcurrencyWhile:fn=>(chain=chain.then(fn))},{});
+  const env={AUTH_GUARD:{idFromName:name=>name,get:()=>({fetch:(url,init)=>obj.fetch(new Request(url,init))})}};
+  const batch=await Promise.all(Array.from({length:25},()=>reserveMetadata(env,'192.0.2.1')));
+  assert.equal(batch.filter(Boolean).length,20);
+  assert.equal(await reserveMetadata(env,'192.0.2.2'),true);
+  let entries=[];
+  for(let i=0;i<200;i++) entries=metadataReservation(entries,String(i%10),100);
+  assert.equal(entries.length,200);
+  assert.equal(metadataReservation(entries,'new',600099),null);
+  assert.equal(metadataReservation(entries,'new',600100).length,1);
+  assert.equal(await reserveMetadata({AUTH_GUARD:{get(){throw Error('offline');},idFromName:n=>n}},'192.0.2.3'),false);
 });
 
 test('recent admin addresses: hashes only, latest 20, exact IP, expiry at 30 days',async()=>{

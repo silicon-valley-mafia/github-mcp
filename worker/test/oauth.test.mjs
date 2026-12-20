@@ -413,17 +413,59 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
     doc = { ...doc, token_endpoint_auth_methods_supported: ["private_key_jwt"] };
     const only = await consent(env, ctx, DOC);
     assert.equal(only.status, 400, "none not in the list: refused");
-    assert.match(await only.text(), /private_key_jwt is not supported/);
+    assert.match(await only.text(), /client metadata document could not be used/);
     _resetOAuth();
     doc = { client_id: DOC, client_name: "Old", redirect_uris: [CB], token_endpoint_auth_method: "client_secret_basic" };
     assert.equal((await consent(env, ctx, DOC)).status, 400, "no plural field: the singular stays binding");
     redirectTo = "https://evil.example/doc.json"; _resetOAuth();
     const red = await consent(env, ctx, DOC);
     assert.equal(red.status, 400, "a redirecting metadata document is refused");
-    assert.match(await red.text(), /redirect \(HTTP 302\) not followed/);
+    const refusal=await red.text();
+    assert.match(refusal,/client metadata document could not be used/);
+    assert.doesNotMatch(refusal,/HTTP 302|app\.example|evil\.example/);
   } finally { globalThis.fetch = real; }
 });
 
+test('S4b: metadata rejects literal/local hosts, hides fetch errors and charges only uncached requests',async()=>{
+  const {env,ctx}=setup();
+  const original=globalThis.fetch;
+  let hits=0;
+  globalThis.fetch=async()=>{
+    hits++;
+    if(hits===1) throw new Error('private-detail');
+    if(hits===2) return new Response('private-detail');
+    return new Response('private-detail',{status:503});
+  };
+  try {
+    for(const host of ['127.0.0.1','[::1]','[::ffff:127.0.0.1]','2130706433','0x7f000001','127.1','0177.0.0.1','localhost','x.localhost.','test.LOCAL','test.internal.','example.com:8443']) {
+      const denied=await consent(env,ctx,`https://${host}/doc`);
+      assert.equal(denied.status,400,host);
+      assert.match(await denied.text(),/client metadata document could not be used/);
+    }
+    assert.equal(hits,0);
+    const url=i=>`https://metadata.example:443/client-${i}`;
+    let fixed;
+    for(let i=0;i<20;i++) {
+      const r=await consent(env,ctx,url(i));
+      assert.equal(r.status,400);
+      const body=await r.text();
+      fixed ??= body;
+      assert.equal(body,fixed);
+      assert.doesNotMatch(body,/private-detail|503|metadata\.example/);
+    }
+    assert.equal((await consent(env,ctx,url(0))).status,400,'cached error is free');
+    assert.equal((await consent(env,ctx,url(20))).status,429);
+    for(const route of ['/oauth/token','/oauth/revoke']) {
+      const r=await call(env,ctx,route,form({client_id:url(20),grant_type:'authorization_code',token:'example'}));
+      assert.equal(r.status,429,route);
+    }
+    assert.equal(hits,20);
+    const fresh=form({client_id:url(20),token:'example'});
+    fresh.headers['cf-connecting-ip']='192.0.2.44';
+    assert.equal((await call(env,ctx,'/oauth/revoke',fresh)).status,401);
+    assert.equal(hits,21);
+  } finally {globalThis.fetch=original; _resetOAuth();}
+});
 test("grant cache expires after five seconds and KV errors never renew access", async (t) => {
   const { env, ctx } = setup();
   let now = Date.now();
