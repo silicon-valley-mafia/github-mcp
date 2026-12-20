@@ -7,9 +7,10 @@
 // classic MCP answers are byte-identical to a Worker with the mirror off.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectionRequest } from "./connection-request.mjs";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
-import { keyId, _resetRate } from "../src/profiles.js";
+import { keyId, _resetRate, seedExistingKeys } from "../src/profiles.js";
 import { TimedShadowCore, TABLES, SEED_TABLES } from "../src/timed-shadow-do.js";
 import { TIMED_GRANTS_PATH, TIMED_PREVIEW_PATH, TIMED_STATUS_PATH, TIMED_FEATURE_PATH, TIMED_CODES, TIMED_FIELDS } from "../src/timed-admin.js";
 import { mirrorRid } from "../src/timed-shadow-do.js";
@@ -106,7 +107,8 @@ async function world(opts) {
   const w = setup(opts);
   const cookie = await login(w.env, w.ctx);
   const A = await keyId(MCP_KEY);
-  const sv = await post(w.env, w.ctx, "/admin/api/connection", { id: A, profile: { tier: "read-only", enabled: true } }, { cookie });
+  await seedExistingKeys(w.env, [MCP_KEY]);
+  const sv = await post(w.env, w.ctx, "/admin/api/connection", await connectionRequest(w.env, { id: A, profile: { tier: "read-only", enabled: true } }), { cookie });
   assert.equal(sv.status, 200, await sv.clone().text());
   await w.settle();
   if (w.env.TIMED_SHADOW_MIRROR === "on" && w.s.core) {
@@ -340,7 +342,7 @@ test("3e-2 on, shadow unavailable: the grants route answers 503 applied:false re
   assert.doesNotMatch(t, /SECRET|exploded/);
   const norm = (x) => String(x).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<iso>").replace(/\b1\d{12}\b/g, "<ms>");
   const both = async (f) => { const [x, y] = [await raw(await f(w)), await raw(await f(healthy))]; assert.deepEqual({ ...x, body: norm(x.body) }, { ...y, body: norm(y.body) }); return x; };
-  assert.equal((await both((v) => post(v.env, v.ctx, "/admin/api/connection", { id: v.A, profile: { tier: "read-only" } }, { cookie: v.cookie }))).status, 200);
+  assert.equal((await both(async (v) => post(v.env, v.ctx, "/admin/api/connection", await connectionRequest(v.env, { id: v.A, profile: { tier: "read-only" } }), { cookie: v.cookie }))).status, 200);
   assert.equal((await both((v) => post(v.env, v.ctx, "/admin/login", { passcode: PASSCODE, password: "wrong" }))).status, 401);
   assert.equal((await both((v) => mcp(v.env, v.ctx, "tools/call", { name: "get_me", arguments: {} }))).status, 200);
   assert.equal((await both((v) => get(v.env, v.ctx, UNKNOWN, { cookie: v.cookie }))).status, 404);
@@ -363,7 +365,7 @@ test("3e-2 on: a grants request waiting on the shadow holds no lock - a save, a 
   const within = (p, ms) => Promise.race([p.then((v) => ({ v })), new Promise((r) => setTimeout(() => r({ timeout: true }), ms))]);
   await new Promise((r) => setTimeout(r, 20));
   const U = "9".repeat(16);
-  for (const [what, p] of [["save", post(w.env, w.ctx, "/admin/api/connection", { id: U, profile: { tier: "read-only" } }, { cookie: w.cookie })],
+  for (const [what, p] of [["save", post(w.env, w.ctx, "/admin/api/connection", await connectionRequest(w.env, { id: U, profile: { tier: "read-only" } }), { cookie: w.cookie })],
     ["slow save", post(w.env, w.ctx, "/admin/api/listed", { value: "none" }, { cookie: w.cookie })],
     ["login", post(w.env, w.ctx, "/admin/login", { passcode: PASSCODE, password: PW })],
     ["mcp", mcp(w.env, w.ctx, "tools/call", { name: "get_me", arguments: {} })]]) {
@@ -632,7 +634,8 @@ test("review item 2: fresh object - status -> grants (unknown connection) -> fea
   assert.equal(w.s.core.command({ type: "reconcile_note", summary: { deleted: 0 } }).receipt.code, "not_seeded");
   // after a REAL seed (a reconcile run over classic's connections): seeded, and the same request ids now get outcomes
   const A = await keyId(MCP_KEY);
-  assert.equal((await post(w.env, w.ctx, "/admin/api/connection", { id: A, profile: { tier: "read-only" } }, { cookie })).status, 200);
+  await seedExistingKeys(w.env, [MCP_KEY]);
+  assert.equal((await post(w.env, w.ctx, "/admin/api/connection", await connectionRequest(w.env, { id: A, profile: { tier: "read-only" } }), { cookie })).status, 200);
   const rec = await _timedReconcile(w.env, w.clock.t);
   assert.ok(rec.seeded >= 1, JSON.stringify(rec));
   assert.equal((await status()).shadow.seeded, true);

@@ -6,6 +6,7 @@
 // Only the known loss (server-owned unknown data dropped by a classic save) is a test.todo: reported, never fails CI.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectionRequest } from "./connection-request.mjs";
 import worker, { _resetMemory, connectionOff } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
 import { keyId, normalizeProfile, profileFor, checkCall, filterTools, loadProfilesForCall, _resetProfilesMemo, _profilesMemo, TIERS, DEFAULT_TIER } from "../src/profiles.js";
@@ -18,6 +19,9 @@ const SALT = "00112233445566778899aabbccddeeff", MASTER = "master-password-long-
 const ctx = { waitUntil() {} };
 function kv() { const m = new Map(); return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } }; }
 async function raw(env, path, { method = "POST", body, cookie } = {}) {
+  if (path === "/admin/api/connection" && !body.restore && !body.dismiss_restore && !('page_build' in body)) {
+    body = await connectionRequest(env, body);
+  }
   const h = {};
   if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
   if (cookie) h.cookie = cookie;
@@ -88,6 +92,7 @@ function assertSaved(s, d, view) {
 test("pin: classic save REPLACES the whole stored row with normalizeProfile(profile) (no merge with what was stored); 200 {ok, profile, snapshot, warnings}", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
+  await raw(env, "/admin/api/state", { method: "GET", cookie });
   let { s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { tier: "read-write", label: "first", repos: ["o/a"], deny_tools: ["x"] } }, cookie });
   assertSaved(s, d, normalizeProfile({ tier: "read-write", label: "first", repos: ["o/a"], deny_tools: ["x"] }));
   assert.deepEqual(stored(env).connections[id], normalizeProfile({ tier: "read-write", label: "first", repos: ["o/a"], deny_tools: ["x"] }));
@@ -115,7 +120,7 @@ test("pin: 400s - cold store: malformed request = 0 KV writes; bad tier/date = u
     const [a, b] = [await keyId(KEY), await keyId(KEY2)];
     const what = JSON.stringify(body(a));
     assert.equal(env.STATE.m.get("profiles"), undefined, "cold");
-    const { r: { s, d }, seen } = await ops(env, () => raw(env, "/admin/api/connection", { body: body(a), cookie }));
+    const { r: { s, d }, seen } = await ops(env, () => raw(env, "/admin/api/connection", { body: { ...body(a), base: normalizeProfile({ tier: "full", label: "existing key (seeded)" }) }, cookie }));
     assert.equal(s, 400, what);
     assert.ok(d && typeof d.error === "string");
     if (!seedAllowed || seen.length === 0) {
@@ -154,7 +159,7 @@ test("pin: seeded store - every 400 and every stale 409 (save and reset) makes 0
   }
 });
 
-test("pin: base -> 409 {code:'stale', current}; matching base saves; base is compared NORMALIZED; no base = legacy contract", async () => {
+test("pin: base -> 409 {code:'stale', current}; matching base saves; base is compared NORMALIZED; missing base cannot overwrite", async () => {
   const { env, cookie } = await setup();
   const id = await keyId(KEY);
   const cur = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
@@ -166,11 +171,10 @@ test("pin: base -> 409 {code:'stale', current}; matching base saves; base is com
   assert.equal(d.code, "stale");
   assert.deepEqual(d.current, profileFor(stored(env), id));
   assert.equal(stored(env).connections[id].label, "a");
-  // legacy caller: no base -> saves over whatever is there
-  ({ s, d } = await raw(env, "/admin/api/connection", { body: { id, profile: { ...cur, label: "legacy" } }, cookie }));
-  assertSaved(s, d);
-  assert.equal(stored(env).connections[id].label, "legacy");
-  // see also admin-status.test.mjs "edit-conflict guard" (page wiring: base:profs[id])
+  const { page_build } = await connectionRequest(env, { id, base: d.current });
+  const missing = await raw(env, "/admin/api/connection", { body: { id, page_build, profile: { ...cur, label: "legacy" } }, cookie });
+  assert.ok(missing.s >= 400 && missing.s < 500, JSON.stringify(missing));
+  assert.equal(stored(env).connections[id].label, "a");
 });
 
 // Unknown-field round trip (design section 1 + 8.1). Setup, save success, the known-field change and the rejection of
@@ -367,6 +371,7 @@ test("pin: stop writes paused = {at, ids} only; a restricted, dated row keeps EV
   assert.equal((await raw(env, "/admin/api/stop", { body: { action: "resume" }, cookie })).s, 409, "resume without a stop");
   const future = new Date(Date.now() + 86400000).toISOString();
   const policy = { tier: "read-write", label: "restricted", expires_at: future, repos: ["o/a"], deny_tools: ["delete_*"], write_branches: ["agent/*"], calls_per_minute: 7, workflow_writes: "on", full_app: { max_risk: 2, allow: [], deny: [] } };
+  await raw(env, "/admin/api/state", { method: "GET", cookie });
   { const r0 = await raw(env, "/admin/api/connection", { body: { id: a, profile: policy }, cookie }); assertSaved(r0.s, r0.d); }
   // an expired but enabled row is still stopped (stop filters on .enabled, not on expiry)
   await raw(env, "/admin/api/connection", { body: { id: b, profile: { tier: "full", expires_at: "2020-01-01T00:00:00Z" } }, cookie });
@@ -587,7 +592,8 @@ test('4.5a three retries exhausted: 409, no history, admin log or snapshot persi
   const env=writerScope(rawEnv,()=>({writerRead:async()=>({mode:'book',digest:'a'.repeat(64),text:JSON.stringify(proofDocument())}),
     commit:async()=>{attempts++;return {committed:false,code:'base_changed'};}}));
   const before=[...env.STATE.m];
-  const r=await raw(env,'/admin/api/connection',{cookie,body:{id:await keyId(KEY),profile:{tier:'full'}}});
+  const id = await keyId(KEY);
+  const r=await raw(env,'/admin/api/connection',{cookie,body:{id,base:profileFor(proofDocument(),id,env),profile:{tier:'full'}}});
   assert.equal(r.s,409);assert.equal(r.d.error,'changed meanwhile, nothing saved');
   assert.equal(attempts,4);assert.deepEqual([...env.STATE.m],before);
 });
@@ -675,6 +681,7 @@ for (const mode of [...modes,'refused']) for (const kind of ['import','backup','
         };
         break;
     }
+    if (path === 'connection' && !body.restore && !body.dismiss_restore) body.base = profileFor(doc, id, original);
     if (mode==='refused') {
       let attempts=0;
       original.STATE.m.set('profiles',JSON.stringify(doc));

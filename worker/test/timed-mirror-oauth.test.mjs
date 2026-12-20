@@ -5,10 +5,11 @@
 // still end the shadow grant; client keys and profiles that never were a sign-in stay.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectionRequest } from "./connection-request.mjs";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { _resetOAuth } from "../src/oauth.js";
 import { sha256hex } from "../src/admin.js";
-import { keyId, _resetRate } from "../src/profiles.js";
+import { keyId, _resetRate, seedExistingKeys } from "../src/profiles.js";
 import { RECON_OAUTH_KEY, RECON_PENDING_KEY } from "../src/timed-mirror.js";
 
 const MCP_KEY = "client-key-aaaaaaaaaaaaaaaa";
@@ -79,7 +80,9 @@ async function login(env, ctx) {
   assert.equal(r.status, 200);
   return (r.headers.get("set-cookie") || "").split(";")[0];
 }
-const rename = (env, ctx, cookie, id, label) => admin(env, ctx, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", enabled: true, label } } });
+const rename = async (env, ctx, cookie, id, label) => admin(env, ctx, "/admin/api/connection", {
+  cookie, body: await connectionRequest(env, { id, profile: { tier: "read-only", enabled: true, label } }),
+});
 const P = (env) => JSON.parse(env.STATE.m.get("profiles"));
 const dels = (s) => s.log.filter((c) => c.type === "mirror" && c.observation.kind === "delete").map((c) => c.observation.id);
 const remembered = (env) => (env.STATE.m.has(RECON_OAUTH_KEY) ? JSON.parse(env.STATE.m.get(RECON_OAUTH_KEY)) : []);
@@ -95,6 +98,7 @@ for (const order of ["tick, rename, revoke", "rename, tick, revoke"]) {
     // that never was a sign-in (it even gets the same new name as the renamed sign-in)
     const [k1, k2] = [await keyId(MCP_KEY), await keyId(MCP_KEY2)];
     const plain = "9".repeat(16);
+    await seedExistingKeys(env, [MCP_KEY, MCP_KEY2]);
     assert.equal((await rename(env, ctx, cookie, k1, "Work laptop")).status, 200);
     assert.equal((await rename(env, ctx, cookie, plain, "Work laptop")).status, 200);
     for (const id of [x.conn, k1, k2, plain]) s.live.add(id);

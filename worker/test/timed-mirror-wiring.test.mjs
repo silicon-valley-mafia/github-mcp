@@ -6,9 +6,10 @@
 // (d) mirror off (flag missing / not "on") = ZERO touches of the binding, through the whole admin flow and the cron
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectionRequest } from "./connection-request.mjs";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
-import { keyId } from "../src/profiles.js";
+import { keyId, seedExistingKeys } from "../src/profiles.js";
 import { mirrorScope, noteLifecycle, flushMirror } from "../src/timed-mirror.js";
 
 const KEY = "client-key-aaaaaaaaaaaaaaaa";
@@ -51,6 +52,7 @@ const settle = (ctx) => Promise.allSettled(ctx.jobs);
 const within = (p, ms) => Promise.race([p.then((v) => ({ v })), new Promise((r) => setTimeout(() => r({ timeout: true }), ms))]);
 
 async function call(env, ctx, path, { method = "POST", body, headers = {}, cookie } = {}) {
+  if (path === "/admin/api/connection") body = await connectionRequest(env, body);
   const h = { ...headers };
   if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
   if (cookie) h.cookie = cookie;
@@ -68,6 +70,7 @@ const norm = (s) => String(s).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g
 async function adminFlow(env) {
   const ctx = ctxOf();
   const cookie = await loggedIn(env, ctx);
+  await seedExistingKeys(env, [KEY, KEY2]);
   const a = await keyId(KEY);
   const out = [];
   for (const body of [{ id: a, profile: { tier: "read-only" } }, { action: "stop", confirm: "stop" }, { action: "resume" }, { id: a, reset: true }]) {
@@ -275,6 +278,7 @@ test("3b-3 (1): two overlapping admin requests on ONE shared env (no AUTH_GUARD,
   assert.equal(env.AUTH_GUARD, undefined);
   const ctx = ctxOf();
   const cookie = await loggedIn(env, ctx);
+  await seedExistingKeys(env, [KEY, KEY2]);
   const [a, b] = [await keyId(KEY), await keyId(KEY2)];
   // hold request A after its reset is committed AND noted: at its session write ("admin") that follows the "profiles" write
   const put = env.STATE.put.bind(env.STATE);
@@ -352,6 +356,7 @@ test("3d stamps (re-review 5b / 6): Stop, Resume and reset are observed AT the c
   const flow = async (env) => {
     const ctx = ctxOf();
     const cookie = await loggedIn(env, ctx);
+    await seedExistingKeys(env, [KEY, KEY2]);
     const put = env.STATE.put.bind(env.STATE);
     env.STATE.put = async (k, v, o) => { await put(k, v, o); if (k === "profiles") await new Promise((r) => setTimeout(r, DELAY)); };
     const a = await keyId(KEY);
