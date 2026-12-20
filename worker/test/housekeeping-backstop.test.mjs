@@ -30,23 +30,70 @@ test("not due before Sunday 03:30 UTC; off switch", async () => {
   assert.equal(await housekeepingTick(env({ HOUSEKEEPING_BACKSTOP: "off" }), SUN_0400), "off");
   assert.equal(calls.length, 0);
 });
-test("missed run -> dispatches once with empty repo input, then done for the week", async () => {
+const scheduled = { id: 41, event: "schedule", created_at: "2026-12-13T02:30:00Z", run_attempt: 2,
+  status: "completed", conclusion: "success" };
+const dispatched = { ...scheduled, id: 42, event: "workflow_dispatch" };
+const hour = n => new Date(+SUN_0400 + n * 3600e3);
+const state = e => e.STATE.get(HK_KEY, "json");
+function github(runs, name = "Weekly live complete", conclusion = "success") {
+  return stub([VAR, [/\/runs\?/, { status: 200, body: { workflow_runs: runs } }],
+    [/\/attempts\/2\/jobs$/, { status: 200, body: { jobs: [{ conclusion: "success", steps: [{ name, conclusion }] }] } }],
+    [/\/dispatches$/, { status: 200, body: { workflow_run_id: 42 } }]]);
+}
+
+test("dispatch waits for its own full live run, not a manual success", async () => {
   const e = env();
-  const calls = stub([VAR, [/\/runs\?/, { status: 200, body: { total_count: 0, workflow_runs: [] } }], [/\/dispatches$/, { status: 204 }]]);
+  const runs = [{ ...dispatched, id: 43 }];
+  const calls = github(runs, "Weekly live partial with reasons");
   assert.equal(await housekeepingTick(e, SUN_0400), "dispatched");
-  const d = calls.find((c) => c.url.endsWith("/dispatches"));
-  assert.equal(d.method, "POST");
-  assert.deepEqual(JSON.parse(d.body), { ref: "main", inputs: { repo: "" } });
-  assert.ok(calls.find((c) => c.url.includes("/runs?")).url.includes(encodeURIComponent(">=2026-12-13T00:00:00.000Z")));
-  assert.equal(await housekeepingTick(e, new Date("2026-12-15T09:00:00Z")), "done");
-  assert.equal(calls.filter((c) => c.url.endsWith("/dispatches")).length, 1);
-  // next week it checks again
-  assert.equal(await housekeepingTick(e, new Date("2026-12-20T04:00:00Z")), "dispatched");
+  const d = calls.find(c => c.method === "POST");
+  assert.deepEqual(JSON.parse(d.body), { ref: "main", inputs: { repo: "", dry_run: false }, return_run_details: true });
+  assert.equal((await state(e)).done, false);
+  runs.push({ ...dispatched, status: "in_progress", conclusion: null });
+  assert.equal(await housekeepingTick(e, hour(1)), "wait");
+  assert.equal((await state(e)).done, false);
+  runs[1] = dispatched;
+  assert.equal(await housekeepingTick(e, hour(2)), "ran");
+  assert.equal((await state(e)).partial, true);
+  assert.equal(await housekeepingTick(e, hour(3)), "done");
+  assert.equal(calls.filter(c => c.method === "POST").length, 1);
+  assert.equal(await housekeepingTick(e, hour(168)), "dispatched");
 });
-test("run already there -> no dispatch", async () => {
-  const calls = stub([VAR, [/\/runs\?/, { status: 200, body: { total_count: 1 } }]]);
+test("newer manual and failed runs do not hide a successful scheduled run", async () => {
+  const calls = github([dispatched, { ...scheduled, id: 45, conclusion: "failure" }, scheduled]);
   assert.equal(await housekeepingTick(env(), SUN_0400), "ran");
-  assert.equal(calls.filter((c) => c.url.endsWith("/dispatches")).length, 0);
+  assert.equal(calls.some(c => c.method === "POST"), false);
+});
+test("ignore stale done flags, unsuccessful runs, skipped markers and unqualified partials", async () => {
+  for (const [run, marker, conclusion] of [
+    [{ ...scheduled, conclusion: "cancelled" }], [{ ...scheduled, conclusion: "failure" }],
+    [scheduled, "Weekly live complete", "skipped"], [scheduled, "Weekly live partial"],
+    [scheduled, "Clean up"], [dispatched], [{ ...scheduled, created_at: "2026-12-12T23:59:59Z" }],
+  ]) {
+    const e = env();
+    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-13", result: "dispatched", done: true }));
+    github([run], marker, conclusion);
+    assert.equal(await housekeepingTick(e, SUN_0400), "dispatched");
+    assert.equal((await state(e)).done, false);
+  }
+});
+test("failed backstop run is retried and failure time survives recovery", async () => {
+  const e = env();
+  github([]);
+  await housekeepingTick(e, SUN_0400);
+  github([{ ...dispatched, conclusion: "failure" }]);
+  assert.equal(await housekeepingTick(e, hour(1)), "dispatched");
+  github([scheduled]);
+  assert.equal(await housekeepingTick(e, hour(2)), "ran");
+  assert.match((await state(e)).last, /failure/);
+  assert.equal((await state(e)).failed_at, hour(1).toISOString());
+});
+test("dry-only plan never completes or triggers a live retry", async () => {
+  const e = env();
+  const calls = stub([[/variables/, { status: 200, body: { value: "o/a runs 30 dry # preview" } }]]);
+  assert.equal(await housekeepingTick(e, SUN_0400), "no schedule");
+  assert.equal((await state(e)).done, false);
+  assert.equal(calls.length, 1);
 });
 test("no variable / only comments -> nothing started", async () => {
   let calls = stub([[/variables/, { status: 404 }]]);
@@ -57,11 +104,12 @@ test("no variable / only comments -> nothing started", async () => {
 });
 test("GitHub error -> retried at most hourly", async () => {
   const e = env();
-  const calls = stub([VAR, [/\/runs\?/, { status: 200, body: { total_count: 0 } }], [/\/dispatches$/, { status: 403 }]]);
+  const calls = stub([VAR, [/\/runs\?/, { status: 200, body: { total_count: 0, workflow_runs: [] } }], [/\/dispatches$/, { status: 403 }]]);
   assert.match(await housekeepingTick(e, SUN_0400), /dispatch: GitHub answered 403/);
   assert.equal(await housekeepingTick(e, new Date("2026-12-13T04:30:00Z")), "wait");
   const st = JSON.parse(e.STATE.m.get(HK_KEY));
   assert.equal(st.tries, 1);
+  assert.equal(st.failed_at, SUN_0400.toISOString());
   assert.match(await housekeepingTick(e, new Date("2026-12-13T05:01:00Z")), /403/);
   assert.equal(calls.filter((c) => c.url.endsWith("/dispatches")).length, 2);
 });
