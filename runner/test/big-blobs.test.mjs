@@ -101,12 +101,19 @@ test("isTooLarge only matches GitHub's 422 too-large answer", () => {
   assert.equal(isTooLarge(null), false);
 });
 
-test("pusher: git commands, token only in env (never args), throwaway ref, tag fallback when the namespace is refused, token scrubbed", async () => {
+test("pusher: git commands, token absent from env and args, throwaway ref, tag fallback when the namespace is refused, token scrubbed", async () => {
   const TOKEN = "ghp_secret_token_value_123";
   const runs = [];
   let denyCustom = true;
   const exec = async (args, { env }) => {
     runs.push({ args, env });
+    const snapshot=JSON.stringify([args,env]);
+    assert.doesNotMatch(snapshot,/extraheader|authorization:/i);
+    assert.ok(!snapshot.includes(TOKEN) && !snapshot.includes(Buffer.from(`x-access-token:${TOKEN}`).toString('base64')));
+    if(args.includes('push')) {
+      assert.ok(fs.existsSync(env.MCP_GIT_STORE));
+      assert.notEqual(path.dirname(path.resolve(env.MCP_GIT_STORE)),path.resolve(env.HOME));
+    } else assert.equal(env.MCP_GIT_STORE,undefined);
     assert.ok(!args.join(" ").includes(TOKEN), "token in args");
     if (args.includes("push") && args.some((a) => a.startsWith("HEAD:refs/mcp-tmp/")) && denyCustom) return { code: 1, stdout: "", stderr: "! [remote rejected] HEAD -> refs/mcp-tmp/x (deny updating a hidden ref)" };
     if (args.includes("push") && args.some((a) => a.startsWith("HEAD:refs/tags/")) && process.env.__FAIL_TAG) return { code: 1, stdout: "", stderr: `fatal: ${TOKEN}` };
@@ -118,8 +125,7 @@ test("pusher: git commands, token only in env (never args), throwaway ref, tag f
   assert.match(c.ref, /^refs\/tags\/mcp-tmp-blobs-[0-9a-f]{16}$/, "fell back to a tag");
   const pushes = runs.filter((r) => r.args.includes("push")).map((r) => r.args[r.args.length - 1]);
   assert.match(pushes[0], /^HEAD:refs\/mcp-tmp\/blobs-/);
-  assert.equal(runs[0].env.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
-  assert.ok(runs[0].env.GIT_CONFIG_VALUE_0.includes(Buffer.from(`x-access-token:${TOKEN}`).toString("base64")));
+  for(const {env} of runs) if(env.MCP_GIT_STORE)assert.equal(fs.existsSync(env.MCP_GIT_STORE),false);
   assert.equal(await c.cleanup(), true);
   assert.equal(runs[runs.length - 1].args[runs[runs.length - 1].args.length - 1], `:${c.ref}`);
   assert.equal(fs.readdirSync(root).length, 0, "work folder removed");

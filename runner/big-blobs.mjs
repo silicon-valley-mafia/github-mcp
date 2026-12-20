@@ -4,7 +4,7 @@
 // (refs/mcp-tmp/blobs-<random>, not a branch or tag, so no push workflow fires; a tag is used only if GitHub refuses
 // that namespace), then commitChanges builds the real commit with the REST tree API as always (atomic, never
 // forced, expected_head_sha / retries unchanged) pointing at those blob shas, and the throwaway ref is deleted.
-// No clone or fetch: the carrier commit has no parent. The token goes only through GIT_CONFIG_* environment variables.
+// No clone or fetch: the carrier commit has no parent. Only pushes get a temporary repository-scoped Git credential store.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
