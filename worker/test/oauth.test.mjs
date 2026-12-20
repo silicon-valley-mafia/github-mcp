@@ -426,6 +426,26 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
   } finally { globalThis.fetch = real; }
 });
 
+test('S4b: metadata diagnostics contain the local category, never remote text or client URL',async()=>{
+  const {env,ctx}=setup();
+  const events=[];
+  env.AUTH_GUARD={idFromName:name=>name,get:name=>({fetch:async(url,init)=>{
+    const message=JSON.parse(init.body);
+    if(name==='admin-events' && message.op==='ev') events.push(...message.args.events);
+    return Response.json({ok:true});
+  }})};
+  const original=globalThis.fetch;
+  globalThis.fetch=async()=>new Response('private-response-fragment');
+  try {
+    const r=await consent(env,ctx,'https://metadata.example/diagnostic?private-query');
+    assert.equal(r.status,400);
+    assert.doesNotMatch(await r.text(),/private-|invalid JSON|metadata\.example/);
+    assert.equal(events.length,1);
+    assert.match(events[0].text,/invalid JSON/);
+    assert.doesNotMatch(JSON.stringify(events),/private-|metadata\.example/);
+  } finally {globalThis.fetch=original; _resetOAuth();}
+});
+
 test('S4b: metadata rejects literal/local hosts, hides fetch errors and charges only uncached requests',async()=>{
   const {env,ctx}=setup();
   const original=globalThis.fetch;

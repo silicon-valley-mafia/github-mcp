@@ -514,7 +514,6 @@ async function checkCreds(env, s, passcode, password, safeEqual, mode) {
 // low list: admin bodies are small JSON (restore files are read by the Worker itself); 2 MB is far above any of them
 export const ADMIN_BODY_MAX = 2000000;
 class AdminBodyError extends Error {}
-const parsedBodies = new WeakMap();
 async function readBody(request) { try { const t = await readCapped(request.body, ADMIN_BODY_MAX);
     if (t === null) throw new AdminBodyError('too large');
     const value = JSON.parse(t);
@@ -525,7 +524,6 @@ async function readBody(request) { try { const t = await readCapped(request.body
     throw new AdminBodyError('invalid JSON object');
   }
 }
-const adminPayload = request => parsedBodies.has(request) ? parsedBodies.get(request) : readBody(request);
 
 async function connectionsView(env, clientKeys) {
   const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -786,7 +784,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const lock = await guard.check(env, "admin", ip);
     const limited = () => j({ error: 'too many failed logins; try again later', retry_after_s: Math.max(1, Math.ceil(lock.retry_ms / 1000)) }, 429);
     if (lock.locked && (!lock.all || !lock.trusted)) return limited();
-    const b = (await adminPayload(request)) || {};
+    const b = await readBody(request);
     const mode = loginMode(s, env);
     const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, mode);
     if (!c.ok) {
@@ -807,17 +805,17 @@ async function handleAdminLocked(request, env, path, deps) {
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
   if (foreignAdminWrite(request)) return originRefusal();
   // Validate once before handlers with their own catch blocks (including logout).
-  if (request.method === 'POST') parsedBodies.set(request, await readBody(request));
+  const postBody = request.method === 'POST' ? await readBody(request) : null;
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
     if(env.PC_PROVIDER!=='on')return notFound();
-    return fallbackAdmin(env,request.method,request.method==='POST'?await adminPayload(request):null,j);
+    return fallbackAdmin(env,request.method,request.method==='POST'?postBody:null,j);
   }
   if((path==='/admin/api/wake'||path==='/admin/api/handover') && await blocked(env))
     return j({error:'PC offline. Actions fallback is OFF.'},409);
 
   if (path === '/admin/api/pc-inbox') {
-    const result=await inboxAdmin(env,request,request.method==='POST'?await adminPayload(request):null,
+    const result=await inboxAdmin(env,request,request.method==='POST'?postBody:null,
       async text=>{logEvent(s,text);await saveState(env,s);},sha256hex,async()=>{
         const vars=await getRepoVariables(env,['PC_INBOX_REPO','LOG_KEEP_REPO']);
         return vars.error?null:registry(vars.values).pc_inbox.repo;
@@ -835,12 +833,12 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
     if (request.method==='POST' && followOn(env) && ['reviews','download'].includes(action)) {
-      try { return await policyArchive(env,action,await adminPayload(request)); }
+      try { return await policyArchive(env,action,postBody); }
       catch { return j({error:'Archived policy unavailable or could not be verified.'},503); }
     }
     if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
       try {
-        const result=await policyControl(env,action,await adminPayload(request),clientKeys);
+        const result=await policyControl(env,action,postBody,clientKeys);
         return j(result,result.ok?200:409);
       } catch { return j({error:'Policy store unavailable. Compare copies again.'},503); }
     }
@@ -852,7 +850,7 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (env.RULES_PREVIEW === 'on' && path === '/admin/api/rules_preview' && request.method === 'POST') {
-    try { return j(rulesPreview(await loadProfiles(env), env, await adminPayload(request))); }
+    try { return j(rulesPreview(await loadProfiles(env), env, postBody)); }
     catch { return j({ error: 'Invalid rules document or unavailable profiles' }, 400); }
   }
 
@@ -860,11 +858,11 @@ async function handleAdminLocked(request, env, path, deps) {
   // paths fall through to the same "not found" as any unknown admin route. No lock is held here (GET: none; the
   // preview POST was routed lock-free above).
   if (timedAdminOn(env) && path === TIMED_STATUS_PATH && request.method === "GET") return timedStatus(env);
-  if (timedAdminOn(env) && path === TIMED_PREVIEW_PATH && request.method === "POST") return timedPreview(env, await adminPayload(request));
+  if (timedAdminOn(env) && path === TIMED_PREVIEW_PATH && request.method === "POST") return timedPreview(env, postBody);
   // 3e-2: shadow-only grant commands (start / extend / end). Answered after the object committed; classic is not touched.
-  if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, await adminPayload(request));
+  if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, postBody);
   // 3e-3: the shadow's own feature switch (default off). Shadow only: no classic right is touched.
-  if (timedAdminOn(env) && path === TIMED_FEATURE_PATH && request.method === "POST") return timedFeature(env, await adminPayload(request));
+  if (timedAdminOn(env) && path === TIMED_FEATURE_PATH && request.method === "POST") return timedFeature(env, postBody);
 
   if (path === "/admin/api/state" && request.method === "GET") {
     return j({
@@ -885,7 +883,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/listed" && request.method === "POST") {
     // "Tools listed directly" (prefix listing). Applied at once (KV) AND written to the repo variable LISTED_TOOLS so a
     // later worker-settings run / deploy keeps it. Body: { value: "" | "none" | "a,b,c" }.
-    const b = await adminPayload(request);
+    const b = postBody;
     // Phase 0 (2026-12-16): a body WITHOUT value is a mistake, not "back to default" (it used to reset LISTED_TOOLS + the repo variable)
     if (!Object.prototype.hasOwnProperty.call(b || {}, "value")) return j({ error: 'value is required: "" (default), "none" or tool names' }, 400);
     const p = parseListed(b.value);
@@ -913,7 +911,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/runner-settings" && request.method === "POST") {
     // Body: { values: { UPLOAD_MAX_OPEN: "500" | "off" | "" (= default, variable deleted), ... } }. ALL values are checked
     // first; one bad value = nothing written. Only the repo variables change: the runner reads them at its next start.
-    const b = await adminPayload(request);
+    const b = postBody;
     const given = b && typeof b.values === "object" && b.values ? b.values : {};
     const names = Object.keys(given);
     if (!names.length) return j({ error: "values: give at least one runner setting" }, 400);
@@ -969,7 +967,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/repos" && request.method === "POST") {
     // Body: { name, value, drop_secret?: true }. One setting per save. A repository must exist and be writable with the
     // main token. AUDIT_LOG_REPO: the one used until now moves to AUDIT_LOG_REPOS_OLD (still read by the Usage page).
-    const b = await adminPayload(request);
+    const b = postBody;
     const name = String((b && b.name) || "");
     if(b?.action==='resolve'||b?.action==='clear') {
       if(!env.WAKE_LOCK)return j({error:'Storage lock unavailable'},503);
@@ -1063,7 +1061,7 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (path === "/admin/api/connection" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
     // Check both preconditions before seeding or touching stored policy.
     if (!b.restore && !b.dismiss_restore && (b.reset || b.profile)) {
@@ -1151,7 +1149,7 @@ async function handleAdminLocked(request, env, path, deps) {
       connections: (cv.rows || []).map((r) => ({ id: r.id, label: (r.profile && r.profile.label) || r.label || "", tier: r.profile && r.profile.tier, full_app: policyText(r.profile && r.profile.full_app) })) });
   }
   if (path === "/admin/api/fullapp" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     if (b.action === "set") {
       const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
       const on = b.on === undefined ? cfg.on : b.on === true;
@@ -1231,7 +1229,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // #131 extra GitHub tokens (other accounts' PATs). The page never receives a token back.
   if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });
   if (path === "/admin/api/tokens" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const r = await extraAdmin(env, b, { origin: new URL(request.url).origin });
     if (r.error) return j({ error: r.error, ...(r.confirm ? { confirm: true } : {}) }, r.status || 400);
     if (b.action === "device_poll" && r.pending) return j(r); // still waiting for the user: nothing to log
@@ -1260,7 +1258,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // Owner request 2026-12-11: named saves + restore from the private config repo (backups.js, profiles-backups.yml).
   if (path === "/admin/api/backups" && request.method === "GET") return j(await backupsView(env));
   if (path === "/admin/api/backups" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const r = await backupsAdmin(env, b, { dispatch: (inputs) => dispatchWorkflow(env, BACKUP_WORKFLOW, inputs) });
     if (r.error) return j({ error: r.error, ...(r.exists ? { exists: true } : {}) }, r.status || 400);
     logEvent(s, `backups: ${r.started.op}${r.started.arg ? " " + r.started.arg : ""}${r.started.op === "restore" || r.started.op === "preview" ? " (" + r.started.parts + ")" : ""} started`);
@@ -1271,7 +1269,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // #187 connect App: approve / revoke installations of other accounts (approval = installation id + account).
   if (path === "/admin/api/connect" && request.method === "GET") return j(await connectView(env));
   if (path === "/admin/api/connect" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const r = await connectAdmin(env, b);
     if (r.error) return j({ error: r.error }, r.status || 400);
     logEvent(s, r.approved ? `connect App: approved ${r.approved.account} (installation ${r.approved.id})` : `connect App: revoked ${r.revoked.account} (installation ${r.revoked.id})`);
@@ -1281,7 +1279,7 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (path === "/admin/api/timer" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     // Phase 0 (2026-12-16): a body without minutes is a mistake, not "remove the timer" (null / "" / 0 still remove it)
     if (!Object.prototype.hasOwnProperty.call(b || {}, "minutes")) return j({ error: "minutes is required: 1..525600, or null for no timer" }, 400);
     if (b.minutes === null || b.minutes === undefined || b.minutes === "" || Number(b.minutes) === 0) s.expires_at = null;
@@ -1296,7 +1294,7 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (path === "/admin/api/mode" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     if (!["both", "either", "default"].includes(b.mode)) return j({ error: "mode must be both, either or default" }, 400);
     const next = b.mode === "default" ? (String(env.ADMIN_LOGIN_MODE || "both").toLowerCase() === "either" ? "either" : "both") : b.mode;
     // Owner rule 2026-12-16: the password is asked ONLY at login. Weakening both -> either is no longer re-checked here
@@ -1318,7 +1316,7 @@ async function handleAdminLocked(request, env, path, deps) {
       started_here: (s.last_tests && s.last_tests[k]) || null })) });
   }
   if (path === "/admin/api/tests" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const suite = TEST_SUITES[String(b.suite || "")];
     if (!suite || !Object.prototype.hasOwnProperty.call(TEST_SUITES, b.suite)) return j({ error: `suite must be one of ${Object.keys(TEST_SUITES).join(", ")}` }, 400);
     const last = s.last_tests && s.last_tests[b.suite] ? Date.parse(s.last_tests[b.suite]) : NaN;
@@ -1338,7 +1336,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // SAME checkCall the Worker applies to every MCP call; nothing is called or written. Body: { id, profile?, tool,
   // args }. With profile, those values are tested (what you see in the panel); without, the stored ones.
   if (path === "/admin/api/test" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
     const tool = String(b.tool || "").trim();
     if (!/^[A-Za-z0-9_.-]{1,80}$/.test(tool)) return j({ error: "tool: a tool name, e.g. create_or_update_file" }, 400);
@@ -1356,7 +1354,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // "profiles" .presets), so they survive admin OFF/ON and are in every snapshot. { action: "save", name, fields } |
   // { action: "delete", name }. Only the permission fields are kept (presetFields).
   if (path === "/admin/api/presets" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const name = String(b.name || "").trim();
     if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return j({ error: "preset name: 1-40 letters, digits, spaces or _ . ( ) + -" }, 400);
     if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESETS, name)) return j({ error: `"${name}" is a built-in preset; choose another name` }, 400);
@@ -1407,7 +1405,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // (GitHub I/O); its own KV writes are single keys of their own, the event line goes through logLocked.
   if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url, { s }); return j(r.body, r.status); }
   if (path === "/admin/api/events" && request.method === "POST") {
-    const r = await eventsPost(env, await adminPayload(request), { s });
+    const r = await eventsPost(env, postBody, { s });
     if (r.log) await logLocked(env, r.log);
     return j(r.body, r.status);
   }
@@ -1443,7 +1441,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // #135 "Hand over now": starts runner.yml (reason=handover) in the OTHER concurrency slot, exactly like a runner near
   // its time limit does; the new runner registers and the old one drains and stops. At most one per 10 minutes.
   if (path === "/admin/api/handover" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     if (b.confirm !== "handover") return j({ error: "send {confirm: \"handover\"}" }, 400);
     const last = s.last_handover && Date.parse(s.last_handover.at);
     if (Number.isFinite(last) && Date.now() - last < HANDOVER_GAP_MS) {
@@ -1466,7 +1464,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // which repositories / folders are guarded. Stored in the profiles store like the emergency stop (snapshot too);
   // the Worker reads it per call (KV can take up to about 60 s to reach every location).
   if (path === "/admin/api/codeguard" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
     const cur = data.code_guard && typeof data.code_guard === "object" ? { ...data.code_guard } : {};
     let what;
@@ -1495,7 +1493,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // #135 emergency stop: switch every enabled connection off in ONE profile write, remember which ones, and "resume"
   // switches exactly those back on (connections switched off before the stop stay off).
   if (path === "/admin/api/stop" && request.method === "POST") {
-    const b = await adminPayload(request);
+    const b = postBody;
     // The stop record lives in the profiles store (not the admin session state), so it survives the page being
     // turned off and on again, and the snapshot workflow records it with the permissions.
     const data = (await seedExistingKeys(env, clientKeys(env), b.action === 'stop' && b.confirm === 'stop')).data;
