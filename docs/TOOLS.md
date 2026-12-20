@@ -88,10 +88,11 @@ Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run wi
 | `keep_latest` | integer |  | Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow) |
 | `workflow` | string |  | Optional: only runs of this workflow file name or id (e.g. ci.yml) |
 | `dry_run` | boolean |  | Only report (default true); pass false to delete |
-| `archive_logs` | boolean |  | Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy |
+| `archive_logs` | boolean |  | Verify logs and metadata before deletion (default on). False refuses deletion. |
 | `backup_repo` | string |  | Require this exact deployment backup owner/repo |
 | `max_deletes` | integer |  | Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms) |
 | `below_run_id` | integer |  | Continue below this run ID when returned in logs_artifacts or in runs mode with archiving |
+| `backed_attempts` | array of string |  | Restrict cleanup to committed metadata snapshot entries (id:attempt); never expands eligibility. |
 | `retry_run_ids` | array of integer |  | Restrict cleanup to 1–50 previously errored run IDs. Keep, completion and archive checks still apply. |
 | `time_budget_ms` | integer |  | Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false |
 

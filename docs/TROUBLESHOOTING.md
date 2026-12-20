@@ -15,7 +15,15 @@ with Contents read/write and Actions read/write on the source. Restart stale run
 retrying. A verified manifest and matching part cover that attempt on retries. A log-download 404 retains an existing
 run in `logs_missing`. A run or artifact-list 404 counts as `already_gone`; check source access if unexpected.
 Neither fails the job; only 410 means expired. Retain oversized attempts (95,000,000 bytes
-including headers is already too big). Do not enable `HOUSEKEEPING_ALLOW_UNARCHIVED=on`: it deletes logs without a copy.
+including headers is already too big). Cleanup refuses unarchived deletion.
+
+The scheduled summary separates initial and final listings from distinct runs processed across batches. Failed targets are counted separately from the exit status. A `partial` audit outcome means the RPC returned but not all operations succeeded. Persistent reasons use `stage:class` without IDs or raw errors:
+
+- `metadata:invalid` or `recheck:changed`: check run metadata or wait for the rerun to finish. Start a fresh backup; a changed attempt cannot use the old snapshot.
+- `log_download:invalid_zip`, `empty_unconfirmed` or `oversize`: retain the source. Check the attempt jobs and log availability. Only the exact empty ZIP with confirmation that no current job ran can be archived as empty. Save large logs separately before investigating limits.
+- `artifact_list:incomplete`: retry after GitHub catches up. The current run stays eligible if the delete budget runs out. `artifact_delete`, `log_delete` and `run_delete` identify the failed operation.
+- `http_NNN`, `transport` or `timeout`: check permissions for 401/403, wait for quota on 429, and retry service or network failures. `unknown` means the runner gave no recognized reason; check runner version.
+- `destination_changed`: stop, confirm the new private backup destination and restart with a fresh preflight and metadata snapshot. Never override the destination assertion.
 
 ## Connecting
 

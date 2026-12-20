@@ -11,7 +11,7 @@ process.env.ALLOWED_OWNERS = 'me';
 process.env.HOUSEKEEPING_BACKUP_REPO = 'me/store';
 const zip = buildZip([{ name: 'job.txt', data: Buffer.from('ok'), unixMode: 0o100644 }]);
 const args = { owner: 'me', repo: 'src', confirm: 'me/src', keep_latest: 0, dry_run: false };
-function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {}, gone } = {}) {
+function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {}, gone, resolveArchive, intercept, live } = {}) {
   const downloads = [];
   const events = [], files = new Map(), rows = [];
   const runs = [3, 2, 1].map(id => ({ id, run_attempt: attempts, status: 'completed', created_at: '2026-12-01T00:00:00Z' }));
@@ -54,7 +54,7 @@ function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit
     onCommit?.();
     return { commit: 'saved' };
   };
-  const tools = makeExtraTools({ gh, sleep, archiveOptions: { limit, commit },resolveArchive:arguments[0]?.resolveArchive });
+  const tools = makeExtraTools({ gh:intercept?((...a)=>intercept(gh,...a)):gh, sleep, archiveOptions: { limit, commit, live },resolveArchive });
   return { clean: opts => tools.actions_cleanup({ ...args, ...opts }), events, rows, files, downloads };
 }
 
@@ -243,7 +243,7 @@ test('unarchived deadline inside spacing gap is not a rate limit and retains the
   t.mock.method(Date, 'now', () => now);
   process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
   try {
-    const f = fake({ sleep: async () => { now += 90000; } });
+    const f = fake({ resolveArchive:async()=>null, sleep: async () => { now += 90000; } });
     const result = await f.clean({ archive_logs: false });
     assert.equal(result.deleted_runs, 1);
     assert.equal(result.stopped, undefined);
