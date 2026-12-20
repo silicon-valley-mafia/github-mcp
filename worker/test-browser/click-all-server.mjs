@@ -58,6 +58,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   let copy = null, revision = 0, last_seed_at = null;
   let mode='kv', pending=false, fenced=false, markers=0, generation=0;
   const status = () => ({mode,outstanding_markers:markers,oldest_marker_age_ms:markers?42000:null,marker_generation:generation,publish_pending:pending,fenced,revision,last_seed_at,digest:copy === null ? null : createHash('sha256').update(copy).digest('hex')});
+  const archived=[];
   const book = {status,writerRead:()=>({...status(),text:copy,epoch:0}),
     beginClassic:()=>1,endClassic:()=>true,observe:()=>{},
     setMode(next,digest,from){
@@ -68,8 +69,14 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
       if (mode!=='kv'||g!==generation||!markers||digest!==status().digest||copy!==m.get('profiles'))return {ok:false};
       const cleared=markers;markers=0;generation++;return {ok:true,cleared};
     },
+    reviews(offset){return archived.slice(offset,offset+26).map(r=>r.key);},
+    reviewBytes(key,side){
+      const item=archived.find(r=>r.key.revision===key.revision && r.key.live_digest===key.live_digest && r.key.pending_digest===key.pending_digest);
+      return item?new TextEncoder().encode(item[side]).buffer:null;
+    },
     reconcile(expected,prior,version){
       if(!pending||!fenced||version!==revision||prior!==status().digest||expected!==createHash('sha256').update(m.get('profiles')).digest('hex'))return {ok:false};
+      archived.unshift({key:{revision,live_digest:expected,pending_digest:prior},live:m.get('profiles'),pending:copy});
       m.set('profiles',copy);pending=fenced=false;return {ok:true,revision,publish_pending:false};
     },
     retry(){pending=false;return status();},

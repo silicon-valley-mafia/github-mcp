@@ -1284,6 +1284,18 @@ try {
     dialogMode='accept';await page.click('#policyCheck');await page.waitForSelector('#policyReconcile:enabled');
     await page.click('#policyReconcile');await page.waitForSelector('#policyBack:enabled');
     step('Policy store: confirmed review publishes the pending version', (await result()).includes('Both versions archived') && admin.m.get('profiles')===original);
+    await page.click('#policyReviews');
+    await page.waitForSelector('#policyDownload:enabled');
+    step('Policy store: archive lists only metadata',await page.locator('#policyVersion option').count()===2 && !(await page.content()).includes(original));
+    for (const [index,side] of ['live','pending'].entries()) {
+      await page.selectOption('#policyVersion',{index});
+      const [file]=await Promise.all([page.waitForEvent('download',{timeout:10000}),page.click('#policyDownload')]);
+      const chunks=[];
+      for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+      step('Policy store: exact archived '+side+' bytes',file.suggestedFilename().includes('-'+side+'-') &&
+        Buffer.concat(chunks).equals(Buffer.from(side==='live'?original+' ':original)) && admin.m.get('profiles')===original);
+      await file.delete();
+    }
     await page.click('#policyBack');
     step('Policy store: retry and flip back',await until(async()=>admin.policyMode()==='kv' && (await result()).includes('Mode: kv')));
     step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===7 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);

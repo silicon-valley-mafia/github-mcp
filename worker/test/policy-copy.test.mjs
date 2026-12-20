@@ -57,7 +57,7 @@ async function fixture(t,book) {
     return JSON.parse(payload);
   };
   const cron=async()=>{const jobs=[];await worker.scheduled({},env,{waitUntil:p=>jobs.push(p)});await Promise.allSettled(jobs);};
-  return {env,api,db,cron,page:async()=> (await request('',null,{cookie})).text(),counts:()=>[reads,gets]};
+  return {env,api,db,cron,request,cookie,page:async()=> (await request('',null,{cookie})).text(),counts:()=>[reads,gets]};
 }
 
 test('4.3 disabled or missing binding: no panel, API or seed work',async t=>{
@@ -79,6 +79,32 @@ test('4.3 authentication, CSRF and method guards precede all Book access',async 
   await f.api('seed',404,{},false);await f.api('status',404,{},true);await f.api('read',404);
   assert.equal(f.counts()[1],0);
   const page=await f.page();assert.match(page,/Policy store/);assert.match(page,/Re-seed copy/);
+});
+test('archive requires session and CSRF, returns metadata only until a verified download',async t=>{
+  const key={revision:2,live_digest:hash(text),pending_digest:hash(text+' ')};
+  const book={reviews:()=>[{...key,text}],reviewBytes:()=>new TextEncoder().encode(text).buffer};
+  const f=await fixture(t,book);
+  await f.api('reviews',404,{},true);
+  f.env.POLICY_FOLLOW='on';
+  for (const action of ['reviews','download']) {
+    await f.api(action,401,{cookie:''},true);
+    await f.api(action,400,{'x-admin':''},true);
+    await f.api(action,404);
+  }
+  assert.equal(f.counts()[1],0);
+  const post=(action,body)=>f.request('/api/policy/'+action,body,{cookie:f.cookie});
+  const list=await post('reviews',{offset:0});
+  assert.equal(list.headers.get('cache-control'),'no-store');
+  assert.deepEqual(await list.json(),{reviews:[key],more:false});
+  const r=await post('download',{...key,side:'live'});
+  assert.equal(r.headers.get('cache-control'),'no-store');
+  assert.equal(r.headers.get('x-content-type-options'),'nosniff');
+  assert.match(r.headers.get('content-disposition'),/^attachment; filename="policy-2-live-/);
+  assert.ok(await r.text()===text);
+  const bad=await post('download',{...key,side:'pending'});
+  assert.equal(bad.status,503);assert.ok(!(await bad.text()).includes(secret));
+  assert.ok(!(await f.page()).includes(secret));
+  assert.ok(!f.db.get('admin').includes(secret));
 });
 sqlTest('page seed, raw UTF-8 bytes, inherited keys, revision and identical seed with zero SQLite changes',async t=>{
   const {book,reopen,changes}=sqliteBook(t), f=await fixture(t,book);
