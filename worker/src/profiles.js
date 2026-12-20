@@ -540,7 +540,7 @@ export function reposOf(tool, args) {
   const out = [];
   const add = (o, r) => { if (o || r) out.push(`${o || "*"}/${r || "*"}`); };
   // Organization and user operations cover the whole owner, not one repo.
-  for (const key of ['org','user','organization']) {
+  if (tool !== 'github_api') for (const key of ['org','user','organization']) {
     if (key === 'organization' && ['create_repository','create_repository_using_template'].includes(tool) && args.name) continue;
     if (args[key]) add(args[key], '*');
   }
@@ -550,16 +550,17 @@ export function reposOf(tool, args) {
   // Security review G4: code / issue / commit searches name their repositories inside the query (repo:, user:, org:);
   // without one they cover everything ("*/*"), so a repo-limited connection must name an allowed repository.
   const searchRepos = (queries) => {
-    let any = false;
+    if (!queries.length) out.push('*/*');
     for (const q of queries) {
+      let any = false;
       // A qualifier the scope reader can't see (e.g. "(repo:x/y OR ...)") counts as "everything".
       const seen = (q.match(/(?:^|\s)-?(repo|user|org):/gi) || []).length;
       if ((q.match(/(repo|user|org|owner):/gi) || []).length !== seen) { out.push("*/*"); any = true; }
       const s = searchScopes(q);
       for (const r of s.repos) { add(r.owner, r.repo); any = true; }
       for (const o of s.owners) { add(o, "*"); any = true; }
+      if (!any) out.push('*/*');
     }
-    if (!any) out.push("*/*");
   };
   if (tool === "github_api") {
     const c = parseApiCall(args);
@@ -595,7 +596,7 @@ export function reposOf(tool, args) {
   }
   if (SCOPED_SEARCH_TOOLS.has(tool)) {
     if (args.owner || args.repo) add(args.owner, args.repo);
-    searchRepos([args.query, args.q].filter((x) => x !== undefined).map(String));
+    searchRepos([String(args.query ?? ''), ...(args.q === undefined ? [] : [String(args.q)])]);
     return out;
   }
   if (ACCOUNT_WIDE_TOOLS.has(tool) && (/gist/.test(tool) || !(args.owner && args.repo))) { out.push("*/*"); return out; }

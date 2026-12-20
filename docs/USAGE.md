@@ -11,6 +11,17 @@ Every tool's arguments: [TOOLS.md](TOOLS.md) (generated from the code); every co
 
 ## Connection
 
+### Repository and branch limits
+
+With a repository list, calls must identify an allowed repository. An owner, user or organization alone requires the explicit `OWNER/*` entry. For example, `acme/widget` allows `repo:acme/widget` in a search, but not `org:acme` or a team membership listing. Unscoped searches, `search_users`, `get_teams` and account-wide REST reads such as `/user/repos` are refused. To search repositories, include an allowed scope in the query itself.
+
+The repository-free exceptions are `get_me`, `server_info`, `wake_runner`, `upload_chunk`, `delete_upload`, `GET /rate_limit` via `github_api`, and the session-bound `git_run`, `git_session_write` and `git_session_close`. Other permission checks still apply. Opening a session and pushing still require a repository.
+
+When write branches are limited, supply plain names such as `agent/topic`, including for `update_ref`. Do not prefix them with `heads/` or `refs/`, or include `..` or `@{`. For a transfer, name the destination branch explicitly or the source name becomes the destination. Moving also requires permission to delete the source branch.
+
+**`full_app` has a separate account boundary.** It uses the selected App’s approved installations, not `ALLOWED_OWNERS`. A connection’s repository list further restricts visible installation owners and repository commands must pass the repository checks. Without that list, an enabled connection can reach every approved installation of the selected App, including owners outside `ALLOWED_OWNERS`, subject to App permissions and connection policy. Review installation approvals before enabling it.
+
+
 | Field | Value |
 |---|---|
 | Server URL | `https://github-mcp.<your-account-subdomain>.workers.dev/mcp` |
