@@ -58,6 +58,7 @@ export async function failAdd(store, kind, ip, now = Date.now()) {
   const k = `fail:${kind}:ip:${ipKey(ip)}`, ka = `fail:${kind}:all`;
   const a = await counter(store, k, now), all = await counter(store, ka, now);
   a.n += 1; all.n += 1;
+  if (all.n === FAIL_MAX_ALL) console.warn(`${kind}: ${FAIL_MAX_ALL} refused sign-ins in the current 15-minute window`);
   await store.put(k, a); await store.put(ka, all);
   return { left: Math.max(0, FAIL_MAX - a.n) };
 }
@@ -261,10 +262,33 @@ const kvStore = (env) => ({
   put: (k, v) => env.STATE.put(`guard:${k}`, JSON.stringify(v), { expirationTtl: 3600 }),
   delete: (k) => env.STATE.delete(`guard:${k}`),
 });
+// Without a responding Durable Object, keep failures local to this isolate
+// and namespace. Do not spend a KV write for each refused login.
+const localFailures = new WeakMap();
+function failureStore(env) {
+  const key = env.__rawState || env.STATE || env;
+  let entries = localFailures.get(key);
+  if (!entries) localFailures.set(key, entries = new Map());
+  return {
+    get: k => entries.get(k),
+    put(k,v) {
+      if (entries.size >= 4096 && !entries.has(k)) {
+        const cutoff = Date.now() - FAIL_WINDOW_MS;
+        for (const [id,c] of entries) if (c.since < cutoff) entries.delete(id);
+        if (entries.size >= 4096) {
+          const oldest = [...entries.keys()].find(id => id.includes(':ip:'));
+          entries.delete(oldest);
+        }
+      }
+      entries.set(k,v);
+    },
+    delete: k => entries.delete(k),
+  };
+}
 export const guard = {
-  async check(env, kind, ip) { return (await call(env, { op: "fail_check", kind, ip })) || failCheck(kvStore(env), kind, ip); },
-  async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(kvStore(env), kind, ip); },
-  async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(kvStore(env), kind, ip); },
+  async check(env, kind, ip) { return (await call(env, { op: "fail_check", kind, ip })) || failCheck(failureStore(env), kind, ip); },
+  async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(failureStore(env), kind, ip); },
+  async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(failureStore(env), kind, ip); },
   async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },
   async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
   async revoke(env, b) { return (await call(env, { op: "revoke", ...b })) || revokeKV(env, b); },
