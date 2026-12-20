@@ -805,7 +805,8 @@ for(const lost of [false,true])test(`marker failure after commit only retries ma
     timers.push(fn);return {unref(){}};
   });
   const live=makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},credential:()=>f.admin,
-    log:line=>lines.push(line),notify:result=>{markers.push(result);if(markers.length<3)throw Error('private-fixture');}});
+    log:line=>lines.push(line),notify:result=>f.events.push(result),
+    writeMarker:()=>{markers.push('write');if(markers.length<3)throw Error('private-fixture');}});
   assert.equal(await live.rotate(source),true);
   assert.equal(live.current().logs.repo,next);assert.equal(live.stats().last.ok,true);assert.equal(live.stats().error,null);
   assert.equal(live.stats().status,'committed, handover pending');assert.equal(live.stats().handoverPending,true);
@@ -814,6 +815,6 @@ for(const lost of [false,true])test(`marker failure after commit only retries ma
   const before=[...ops],variables=[...f.vars];
   await timers.shift()();assert.equal(live.stats().handoverPending,true);
   await timers.shift()();assert.ok(!live.stats().handoverPending);assert.equal(timers.length,0);
-  assert.deepEqual(markers,['rotated','rotated','rotated']);assert.deepEqual(ops,before);
+  assert.deepEqual(f.events,['rotated']);assert.deepEqual(markers,['write','write','write']);assert.deepEqual(ops,before);
   assert.deepEqual([...f.vars],variables);assert.deepEqual(f.creates,['art-3']);
 });

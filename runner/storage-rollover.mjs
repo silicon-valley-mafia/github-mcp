@@ -188,7 +188,7 @@ function writerHint({kind,reason},repo) {
   if(reason.startsWith('not answering'))return `retrying ${repo} next cycle`;
   return `check the repository ${repo}`;
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
+export function makeRollover({env,control,admin,credential,notify=()=>{},writeMarker,now=Date.now,drill=false,probePause=sleep,
   internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,extraWriter,appLimited=()=>false,log=console.log}) {
   function writersFor(role) {
     if(drill)return [{kind:'user PAT',client:credential(role),detect:true,drill:true}];
@@ -225,10 +225,13 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
     if(markerTimer)clearTimeout(markerTimer);
     markerTimer=undefined;
     try {
-      await notify('rotated');
+      if(writeMarker)await writeMarker();
+      else await notify('rotated'); // combined notifier for existing callers
       markerPending=false;
     } catch {
-      if(!markerPending)log('storage rollover: committed, handover pending');
+      if(!markerPending) {
+        try {log('storage rollover: committed, handover pending');} catch {} // diagnostics cannot undo publication
+      }
       markerPending=true;
       markerTimer=setTimeout(signalHandover,30000);
       markerTimer.unref?.();
@@ -493,6 +496,9 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       }
       invalidate();
       notify('failed');return false;
+    }
+    if(writeMarker) {
+      try {await notify('rotated');} catch {} // one event, never replayed by marker retries
     }
     await signalHandover();
     return true;
