@@ -74,7 +74,7 @@ test("ignore stale done flags, unsuccessful runs, skipped markers and unqualifie
     [scheduled, "Clean up"], [dispatched], [{ ...scheduled, created_at: "2026-12-06T23:59:59Z" }],
   ]) {
     const e = env();
-    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-13", result: "dispatched", done: true }));
+    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-07", result: "dispatched", done: true }));
     github([run], marker, conclusion);
     assert.equal(await housekeepingTick(e, SUN_0400), "dispatched");
     assert.equal((await state(e)).done, false);

@@ -111,6 +111,7 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
         problem ??= `weekly run ${run.id}: no full live completion summary`;
       }
       if (runs.length < 100) break;
+      if (page === 10) return fail('runs: incomplete listing');
     }
     state.starts = Math.max(state.starts, backstops.size);
     if (pending) return save("wait");
@@ -130,9 +131,9 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
     state.dispatched_at = at;
     state.dispatch_id = undefined;
     const id = (await d.json().catch(() => null))?.workflow_run_id;
-    if (!Number.isSafeInteger(id) || id <= 0) return save('dispatched');
+    if (Number.isSafeInteger(id) && id > 0) state.dispatch_id = id;
     if (problem) failure(problem);
-    return save("dispatched", { dispatch_id: id });
+    return save('dispatched');
   } catch (e) {
     return fail(String(e?.message || e).slice(0, 120));
   }
