@@ -1,6 +1,7 @@
 // G9-G12 step 2 (owner yes 2026-12-14): profiles/admin load-change-save runs under one lock in the AuthGuard object,
 // and locked reads use the object's fresh copy, so neither interleaving nor stale KV can lose a save.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { AuthGuard, Locks, wrapState, withStateLock, DOC_FRESH_MS } from "../src/auth-guard.js";
@@ -176,7 +177,7 @@ test("Phase 0b (gaAA01 S4): a locked save queues its snapshot start until AFTER 
   const real = globalThis.fetch;
   globalThis.fetch = async (u) => { if (/profiles-snapshot\.yml\/dispatches/.test(String(u))) { dispatchSeen = true; await stalled; return new Response(null, { status: 204 }); } return new Response("{}", { status: 404 }); };
   try {
-    const save = call("/admin/api/connection", { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile }, { cookie });
+    const save = call("/admin/api/connection", await connectionRequest(env, { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile }), { cookie });
     for (let i = 0; i < 100 && !dispatchSeen; i++) await new Promise((r) => setTimeout(r, 10));
     assert.ok(dispatchSeen, "the snapshot start was reached");
     const t0 = Date.now();

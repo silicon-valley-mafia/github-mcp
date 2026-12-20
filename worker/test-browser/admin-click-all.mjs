@@ -829,6 +829,231 @@ try {
   step("login shows the connections list", rows && n === 3, `${n} rows`);
   if (!rows) throw new Error("login failed - no inventory");
 
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/connections') || CLICK_PAGES.includes('/admin/all'))) {
+    const [id, other] = admin.ids;
+    const row = key => page.locator(`#rows tr[data-id="${key}"]`);
+    const label = page.locator('#cpb [data-k="label"]');
+    const limit = page.locator('#cpb [data-k="calls_per_minute"]');
+    const save = page.locator('#cpb [data-a="save"]');
+    const write = base + '/admin/api/connection', state = base + '/admin/api/state';
+    const profile = () => page.evaluate(async key => {
+      const response = await fetch('/admin/api/state');
+      if (!response.ok) throw new Error('state read failed');
+      return (await response.json()).rows.find(r => r.id === key).profile;
+    }, id);
+    const outcome = pattern => until(async () => {
+      const result = row(id).locator('[data-save-outcome]');
+      return await result.isVisible() && pattern.test(await result.innerText());
+    });
+    const saved = /^(?![\s\S]*\b(?:not saved|still unknown)\b)[\s\S]*\bsaved\b/i;
+    const start = async () => {
+      await openLogged('/admin/connections');
+      cur = { events: [], http: [], dialogs: [], sent: [] };
+      await row(id).click();
+    };
+    const finish = async (name, expected) => {
+      await settle();
+      await takeCsp();
+      const unexpected = cur.events.filter(e => !expected(e));
+      step(name + ': no unexpected browser errors', !unexpected.length && cur.http.every(h => h.status === 409 && h.url === '/admin/api/connection'), unexpected.map(e => e.text).join('; '));
+      cur = null;
+    };
+    const original = admin.m.get('profiles');
+    try {
+      for (const choice of ['mine', 'theirs']) {
+        await start();
+        const before = await profile(), draft = 'local ' + choice;
+        await label.fill(draft);
+        await limit.fill('12');
+        const data = admin.stored();
+        data.connections ||= {};
+        data.connections[id] = { ...before, label: 'other tab', calls_per_minute: 45 };
+        admin.m.set('profiles', JSON.stringify(data));
+        // Refresh as on re-login: the list sees the new row but the draft must keep its opening base.
+        await page.evaluate(() => window.load());
+        const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+        const stale = await response.json(), sent = response.request().postDataJSON();
+        const conflict = page.locator('[data-conflict-field="calls_per_minute"]');
+        await conflict.waitFor({ timeout: 5000 });
+        step('W2-01 ' + choice + ': refreshed draft submits original base and gets current values',
+          sent.base.label === before.label && sent.base.calls_per_minute === before.calls_per_minute &&
+          response.status() === 409 && stale.code === 'stale' && !!stale.error && stale.current.calls_per_minute === 45 &&
+          stale.current.label === 'other tab' && await page.locator('[data-conflict-field]').count() === 2 &&
+          (await conflict.innerText()).includes('12') && (await conflict.innerText()).includes('45'));
+        await page.locator('[data-conflict-field="label"] [data-choice="mine"]').click();
+        await conflict.locator(`[data-choice="${choice}"]`).click();
+        const selected = choice === 'mine' ? 12 : 45;
+        step('W2-01 ' + choice + ': choices only update the draft', await label.inputValue() === draft &&
+          await limit.inputValue() === String(selected) && (await profile()).label === 'other tab' && cur.sent.filter(s => s === 'POST /admin/api/connection').length === 1);
+        const [retry] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+        step('W2-01 ' + choice + ': explicit Save rebases and persists both choices', retry.ok() &&
+          retry.request().postDataJSON().base.calls_per_minute === 45 && await outcome(saved) &&
+          (await profile()).label === draft && (await profile()).calls_per_minute === selected);
+        await finish('W2-01', e => e.kind === 'console' && /status of 409/.test(e.text));
+        if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
+      }
+
+      await start();
+      const previousLabel = (await profile()).label;
+      let sentBuild;
+      await page.route(write, async route => {
+        const body = route.request().postDataJSON();
+        sentBuild = body.page_build;
+        await route.continue({postData: JSON.stringify({...body,page_build:'older-worker-version'})});
+      });
+      try {
+        await label.fill('keep this outdated draft');
+        const [refusal] = await Promise.all([page.waitForResponse(write,{timeout:5000}),save.click()]);
+        step('outdated editor keeps the draft and refuses to write', !!sentBuild && refusal.status()===409 &&
+          (await refusal.json()).error==='page outdated - reload' && await outcome(/page outdated - reload/) &&
+          await label.inputValue()==='keep this outdated draft' && (await profile()).label===previousLabel);
+      } finally { await page.unroute(write); }
+      await finish('outdated editor', e=>e.kind==='console' && /status of 409/.test(e.text));
+
+      for (const target of [id, other]) {
+        await start();
+        const submitted = 'slow ' + target;
+        let release, waiting = false;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route(write, async route => {
+          const response = await route.fetch();
+          waiting = true;
+          await gate;
+          await route.fulfill({ response });
+        });
+        try {
+          await label.fill(submitted);
+          await save.click();
+          if (!await until(async () => waiting)) throw new Error('slow Save never reached the fixture');
+          if (target !== id) await row(other).locator('code').click();
+          await label.fill('newer draft');
+          release();
+          const shown = await outcome(saved);
+          await settle();
+          step('W2-08 delayed response preserves draft on ' + (target === id ? 'same' : 'different') + ' connection',
+            shown && (await profile()).label === submitted && await page.getAttribute('#cpb', 'data-id') === target &&
+            await label.inputValue() === 'newer draft' && (target === id || !/\bsaved\b/i.test((await page.locator('#cpb .m').allTextContents()).join(' '))) &&
+            !/\bsaved\b/i.test((await row(other).locator('[data-save-outcome]').allTextContents()).join(' ')));
+        } finally { release(); await page.unroute(write); }
+        await finish('W2-08', () => false);
+      }
+
+      for (const [mode, pattern] of [['committed', saved], ['unchanged', /\bnot saved\b/i], ['unreadable', /\bstill unknown\b/i]]) {
+        await start();
+        const draft = 'lost ' + mode, before = await profile();
+        let posts = 0, reads = 0;
+        await page.route(write, async route => {
+          posts++;
+          if (mode === 'committed') await route.fetch();
+          await route.abort('failed');
+        });
+        await page.route(state, async route => {
+          if (posts && route.request().method() === 'GET') reads++;
+          if (mode === 'unreadable') return route.abort('failed');
+          return route.fallback();
+        });
+        try {
+          await label.fill(draft);
+          await save.click();
+          const shown = await outcome(pattern);
+          await settle();
+          step('W2-09 lost reply: ' + mode, shown && posts === 1 && reads > 0 && await label.inputValue() === draft &&
+            (mode !== 'unreadable' || !/\bnot saved\b/i.test(await row(id).locator('[data-save-outcome]').innerText())));
+        } finally { await page.unroute(write); await page.unroute(state); }
+        step('W2-09 fixture state: ' + mode, (await profile()).label === (mode === 'committed' ? draft : before.label));
+        await finish('W2-09', e => (e.kind === 'console' || e.kind === 'requestfailed') && /ERR_FAILED/.test(e.text));
+      }
+
+      const expiry = '2099-05-04T12:34:56.789Z', data = admin.stored();
+      data.connections[id] = { ...await profile(), expires_at: expiry };
+      admin.m.set('profiles', JSON.stringify(data));
+      await start();
+      await label.fill('label only');
+      const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+      const sent = response.request().postDataJSON();
+      const stored = await profile();
+      step('W2-15 label-only save preserves untouched expiry down to milliseconds', response.ok() &&
+        sent.base.expires_at === expiry && sent.profile.expires_at === expiry &&
+        stored.label === 'label only' && stored.expires_at === expiry && await outcome(saved));
+      await finish('W2-15', () => false);
+    } finally {
+      cur = null;
+      if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
+    }
+  }
+
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin') || CLICK_PAGES.includes('/admin/all'))) {
+    const events = base + '/admin/api/events*';
+    const cfg = { on: true, repo: 'me/archive', branch: 'main', identity: 'main', rev: 7 };
+    const recent = { key: '2026-W51', path: 'events/2026/W51.jsonl' };
+    const older = { key: '2021-W10', path: 'events/2021/W10.jsonl' };
+    const previousMode = dialogMode;
+    let outbox = null, opens = 0, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const cursors = [];
+    await page.route(events, async route => {
+      const req = route.request(), params = new URL(req.url()).searchParams;
+      if (req.method() !== 'GET') return route.fulfill({ status: 405 });
+      if (params.has('path')) {
+        if (params.get('path') !== recent.path) return route.fulfill({ status: 404 });
+        const first = ++opens === 1;
+        if (first) await gate;
+        return route.fulfill({ json: { ...recent, rev: cfg.rev, total: 1, more: false, next: null,
+          events: [{ at: '2026-12-15T12:00:00Z', text: first ? 'obsolete reply' : 'current reply' }] } });
+      }
+      const card = { cfg, outbox, receipts: { kept: 1, dropped: 0 } };
+      if (params.has('years_before')) {
+        cursors.push(params.get('years_before'));
+        return route.fulfill({ json: { ...card, weeks: [recent, older, older] } });
+      }
+      return route.fulfill({ json: { ...card, weeks: [recent], weeks_more: '2022' } });
+    });
+    try {
+      dialogMode = 'dismiss';
+      for (outbox of [null, { count: 1, unqueued: 0, dropped: 0, busy: false }]) {
+        await openLogged('/admin');
+        cur = { events: [], http: [], dialogs: [], sent: [] };
+        await page.locator('#evflush:enabled').click({ timeout: 5000 });
+        const status = await page.locator('#evstat').innerText();
+        const dialog = cur.dialogs[0];
+        step('W2-13 status and Write now agree: ' + (outbox ? 'one waiting' : 'unknown'),
+          cur.dialogs.length === 1 && dialog.type === 'confirm' && !cur.sent.includes('POST /admin/api/events') &&
+          (outbox ? /\b1 event is waiting/i.test(status) && /^Waiting: 1 event$/im.test(dialog.message) :
+            /not known|unknown/i.test(status) && !/nothing is waiting|\d+ events? (is|are) waiting/i.test(status) &&
+            /^Waiting: (not known|unknown)$/im.test(dialog.message)));
+        step('W2-13 no unexpected browser errors', !cur.events.length && !cur.http.length);
+      }
+
+      const weeks = page.locator('#evweeks button[data-evw]'), years = page.locator('#evyears');
+      step('W2-12 Older years offered after first page', await weeks.count() === 1 &&
+        await weeks.first().getAttribute('data-evw') === recent.path && /older years/i.test(await years.innerText()));
+      await years.click({ timeout: 5000 });
+      await page.locator(`[data-evw="${older.path}"]`).first().waitFor({ timeout: 5000 });
+      const paths = await weeks.evaluateAll(buttons => buttons.map(b => b.dataset.evw));
+      step('W2-12 follows years_before and appends unique paths once', cursors.length === 1 && cursors[0] === '2022' &&
+        paths.length === 2 && paths[0] === recent.path && paths[1] === older.path && await years.isHidden());
+
+      const week = page.locator(`[data-evw="${recent.path}"]`);
+      await week.click();
+      if (!await until(async () => opens === 1)) throw new Error('first week request never arrived');
+      await week.click();
+      await page.locator('#evvl li').filter({ hasText: 'current reply' }).waitFor({ timeout: 5000 });
+      const late = page.waitForResponse(r => new URL(r.url()).searchParams.get('path') === recent.path, { timeout: 5000 });
+      release();
+      await (await late).finished();
+      const idle = await settle();
+      const rows = await page.locator('#evvl li').allTextContents();
+      step('W2-14 reopening the same week ignores the slow first reply and its count', idle && opens === 2 &&
+        rows.length === 1 && rows[0].includes('current reply') && /^1 of 1\b/.test(await page.locator('#evvmsg').innerText()));
+      await takeCsp();
+      step('W2-12/14 no unexpected browser errors', !cur.events.length && !cur.http.length);
+    } finally {
+      release();
+      await page.unroute(events);
+      dialogMode = previousMode;
+      cur = null;
+    }
+  }
   if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/server') || CLICK_PAGES.includes('/admin/all'))) {
     const viewport=page.viewportSize();
     const rotate='[data-rotate="pc_inbox"]';

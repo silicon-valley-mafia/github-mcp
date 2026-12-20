@@ -5,9 +5,10 @@
 // diagnostic of these routes only, no lock is held while the shadow is asked, and nothing is written.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectionRequest } from "./connection-request.mjs";
 import worker, { _resetMemory, _resetSettings, _timedReconcile } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
-import { keyId, _resetRate } from "../src/profiles.js";
+import { keyId, _resetRate, seedExistingKeys } from "../src/profiles.js";
 import { TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_CODES, TIMED_FIELDS, _vocab } from "../src/timed-admin.js";
 import fs from "node:fs";
 import { TERMINAL_REASONS, PATCH_KEYS } from "../src/timed-access.js";
@@ -256,7 +257,7 @@ for (const mode of ["throw", "unavailable", "garbage"]) {
     const norm = (x) => String(x).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<iso>").replace(/\b1\d{12}\b/g, "<ms>");
     const both = async (f) => { const [x, y] = [await raw(await f(env, ctx, cookie)), await raw(await f(healthy.env, healthy.ctx, cookie2))]; assert.deepEqual({ ...x, body: norm(x.body) }, { ...y, body: norm(y.body) }); return x; };
     assert.equal((await both((e, c, ck) => get(e, c, "/admin/api/state", { cookie: ck }))).status, 200);
-    assert.equal((await both((e, c, ck) => post(e, c, "/admin/api/connection", { id: A, profile: { tier: "read-only" } }, { cookie: ck }))).status, 200);
+    assert.equal((await both(async (e, c, ck) => post(e, c, "/admin/api/connection", await connectionRequest(e, { id: A, profile: { tier: "read-only" } }), { cookie: ck }))).status, 200);
     assert.equal((await both((e, c, ck) => get(e, c, UNKNOWN, { cookie: ck }))).status, 404);
     const mcp = (e, c) => call(e, c, "/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + MCP_KEY, accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) });
     await both((e, c) => mcp(e, c));
@@ -271,7 +272,8 @@ test("3e-1 on: preview compares classic with the model for one connection - shad
   const { env, s, STATE, ctx } = setup();
   const cookie = await login(env, ctx);
   const A = await keyId(MCP_KEY);
-  const sv = await post(env, ctx, "/admin/api/connection", { id: A, profile: { tier: "read-only", enabled: true, label: "SECRET-LABEL" } }, { cookie });
+  await seedExistingKeys(env, [MCP_KEY]);
+  const sv = await post(env, ctx, "/admin/api/connection", await connectionRequest(env, { id: A, profile: { tier: "read-only", enabled: true, label: "SECRET-LABEL" } }), { cookie });
   assert.equal(sv.status, 200, await sv.clone().text());
   s.log.length = 0; STATE.ops.length = 0;
   const before = JSON.stringify([...STATE.m]);
@@ -304,7 +306,7 @@ test("3e-1 on: preview compares classic with the model for one connection - shad
   assert.deepEqual([b2.model.stored, b2.model.grant, b2.model.elevated], [false, null, false]);
   assert.deepEqual(b2.comparison, { comparable: true, same: true, differences: [] });
   // classic switched off, the model still says no_grant: the off state differs
-  const off = await post(env, ctx, "/admin/api/connection", { id: U, profile: { tier: "read-only", enabled: false } }, { cookie });
+  const off = await post(env, ctx, "/admin/api/connection", await connectionRequest(env, { id: U, profile: { tier: "read-only", enabled: false } }), { cookie });
   assert.equal(off.status, 200, await off.clone().text());
   const b3 = await (await post(env, ctx, TIMED_PREVIEW_PATH, { id: U }, { cookie })).json();
   assert.deepEqual([b3.classic.enabled, b3.comparison.same], [false, false]);
@@ -324,6 +326,7 @@ test("3e-1 on: a shadow that never answers holds no lock - while status and prev
   const { env, s, ctx } = setup();
   const cookie = await login(env, ctx);
   const A = await keyId(MCP_KEY);
+  await seedExistingKeys(env, [MCP_KEY]);
   let release;
   const barrier = new Promise((r) => { release = r; });
   const stub = s.ns.get("x");
@@ -333,7 +336,7 @@ test("3e-1 on: a shadow that never answers holds no lock - while status and prev
   const hung = [get(env, ctx, TIMED_STATUS_PATH, { cookie }), post(env, ctx, TIMED_PREVIEW_PATH, { id: A }, { cookie })];
   const within = (p, ms) => Promise.race([p.then((v) => ({ v })), new Promise((r) => setTimeout(() => r({ timeout: true }), ms))]);
   await new Promise((r) => setTimeout(r, 20)); // both are waiting on the shadow now
-  const save = await within(post(env, ctx, "/admin/api/connection", { id: A, profile: { tier: "read-only" } }, { cookie }), 2000);
+  const save = await within(post(env, ctx, "/admin/api/connection", await connectionRequest(env, { id: A, profile: { tier: "read-only" } }), { cookie }), 2000);
   assert.equal(save.timeout, undefined, "the admin save (state lock) is not blocked");
   assert.equal(save.v.status, 200);
   const slow = await within(post(env, ctx, "/admin/api/listed", { value: "none" }, { cookie }), 2000);

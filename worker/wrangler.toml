@@ -1,3 +1,5 @@
+# Bind the deployed Worker version so an old editor cannot write after a deploy.
+version_metadata = { binding = "ADMIN_BUILD" }
 # custom GitHub MCP front door. Deployed by .github/workflows/deploy.yml (environment custom-github-mcp).
 # The KV id below is a placeholder: the deploy job finds (or creates) the namespace "custom-github-mcp-state"
 # through the Cloudflare API and writes its id here before `wrangler deploy`. Secrets (MCP_KEY, RUNNER_KEY,

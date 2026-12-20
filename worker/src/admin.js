@@ -22,6 +22,7 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
+import {connectionDraft,pageBuild} from './connection-draft.js';
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
 import {storageCommand,reconcile,withOwner} from './storage-recovery.js';
 export function recoverStorage(env,call,request) {
@@ -714,11 +715,11 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
-  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
+  if (path === "/admin" && request.method === "GET") return page(pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(pageBuild(env), loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -990,6 +991,12 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    // Check both preconditions before seeding or touching stored policy.
+    if (!b.restore && !b.dismiss_restore && (b.reset || b.profile)) {
+      if (b.base === undefined) return j({error:'base required (reload the admin page)'},400);
+      if (!b.base || typeof b.base !== 'object' || Array.isArray(b.base)) return j({error:'Invalid connection baseline'},400);
+      if (b.page_build !== pageBuild(env)) return j({error:'page outdated - reload',code:'page_outdated'},409);
+    }
     // gaAA01 N5: refuse a profile-less save BEFORE anything is written (seeding below can write)
     if (!b.reset && !b.restore && !b.dismiss_restore && (!b.profile || typeof b.profile !== "object" || Array.isArray(b.profile))) return j({ error: "profile (object) is required; to reset send reset: true" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -1009,11 +1016,10 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     // #138 edit-conflict guard: the page sends the profile it showed (base). If the stored one differs (another tab,
     // an emergency stop, a PROFILES_CONFIG deploy, an OAuth restore), refuse instead of silently overwriting it.
-    if (b.base && typeof b.base === "object") {
-      const now = JSON.stringify(profileFor(data, b.id, env));
-      if (JSON.stringify(normalizeProfile(b.base, profileFor(data, b.id, env).tier)) !== now) {
-        return j({ error: "this connection was changed since you opened it (another tab, emergency stop, deploy or restore); reload it and make your change again", code: "stale", current: profileFor(data, b.id, env) }, 409);
-      }
+    {
+      const original=normalizeProfile(b.base,before.tier);
+      const changed=Object.keys(before).filter(k=>JSON.stringify(original[k])!==JSON.stringify(before[k]));
+      if (changed.length) return j({error:'this connection was changed since you opened it. Review the differences before saving.',code:'stale',current:before,changed},409);
     }
     if (b.reset) {
       const keep = await resetRow(env, data, b.id); // G13: a live OAuth sign-in stays listed (and reachable by the stop)
@@ -1453,7 +1459,7 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
+function page(buildId, mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
   const showFallback=pc && (view==='maintenance'||view==='all');
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const showInbox=inbox && (V==='maintenance'||V==='all');
@@ -1466,7 +1472,7 @@ ${showInbox?inboxStyle:''}body{font:14px system-ui,sans-serif;margin:1.5rem;max-
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 .warn{color:#9a6700}.ok{color:#1a7f37}input.w{width:100%;box-sizing:border-box}.pk{margin:.2rem 0 .4rem}.chip{display:inline-block;margin:.1rem .2rem .1rem 0;padding:0 .1rem 0 .4rem;border:1px solid #8c959f;border-radius:10px;background:#f6f8fa}.chip button{border:0;background:none;padding:0 .3rem;cursor:pointer;color:#cf222e}.pkb{margin-top:.2rem;padding:.3rem;border:1px solid #d0d7de;border-radius:4px;max-height:220px;overflow:auto}.pkb input{width:100%;box-sizing:border-box;margin-bottom:.3rem}.pko button{margin:.1rem .2rem .1rem 0;border:1px solid #d0d7de;border-radius:10px;background:#fff;cursor:pointer}.pko button.on{background:#ddf4ff;border-color:#0969da}.rst{margin-top:.3rem;padding:.3rem;border:1px solid #bf8700;border-radius:4px;background:#fff8c5}code{background:#f6f8fa;padding:0 .2rem}
-#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}.evc{--evb:#fff;--evf:#1f2328;--evm:#656d76;--evl:#d0d7de;--evi:#fff;--eve:#cf222e;--evo:#1a7f37;color-scheme:light;margin-top:1rem;padding:.8rem 1rem;border:1px solid var(--evl);border-radius:8px;background:var(--evb);color:var(--evf);max-width:60rem;box-sizing:border-box}.evc h3{margin:.3rem 0 .5rem;font-size:1rem}.evc .muted{color:var(--evm)}.evc .err{color:var(--eve)}.evc .ok{color:var(--evo)}.evc input,.evc select,.evc button{min-height:2.2rem;box-sizing:border-box;max-width:100%;color:var(--evf);background:var(--evi);border:1px solid var(--evl);border-radius:4px}.evc button{cursor:pointer;padding:.25rem .8rem}.evc button:disabled{cursor:default;opacity:.55}.evc input[type=checkbox]{min-height:0;width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.3rem}.evg{display:grid;grid-template-columns:minmax(7rem,max-content) minmax(0,28rem);gap:.5rem .8rem;align-items:center}.evg .evchk{grid-column:1/-1}.evg input:not([type=checkbox]),.evg select{width:100%}.evw,.evl{list-style:none;padding:0;margin:.3rem 0}.evw li{display:inline-block;margin:.15rem .4rem .15rem 0}.evl{max-height:28rem;overflow:auto}.evl li{padding:.35rem 0;border-top:1px solid var(--evl);overflow-wrap:anywhere}.evl time{color:var(--evm);margin-right:.6rem}@media (max-width:600px){.evc{padding:.6rem}.evg{grid-template-columns:minmax(0,1fr)}.evc button{min-height:2.75rem}.evl time{display:block}}@media (prefers-color-scheme:dark){.evc{--evb:#0d1117;--evf:#e6edf3;--evm:#9198a1;--evl:#3d444d;--evi:#151b23;--eve:#ff7b72;--evo:#3fb950;color-scheme:dark}}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
+#app{display:none}nav.tabs{margin:.2rem 0 1rem;border-bottom:1px solid #d0d7de}nav.tabs a{display:inline-block;padding:.35rem .8rem;margin-right:.2rem;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}nav.tabs a[aria-current]{border-color:#d0d7de;background:#fff;color:#1f2328;font-weight:600;margin-bottom:-1px}button.danger{border:1px solid #cf222e;color:#cf222e;background:#fff}#alerts ul{margin:.3rem 0;padding-left:1.2rem}#rwarn{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9}#rwarn>div{max-width:640px;margin:10vh auto;background:#fff;border:4px solid #cf222e;border-radius:8px;padding:1.2rem 1.5rem;font-size:16px}#rwarn h3{color:#cf222e;font-size:1.4rem;margin:0 0 .6rem}#rwarn li{margin:.3rem 0}#rwyes{background:#cf222e;color:#fff;border:0;padding:.5rem 1rem;font-weight:bold}#cp [data-conflicts]{min-width:0;overflow-wrap:anywhere}#cp [data-conflict-field]{margin:.75rem 0}#cp [data-choice]{margin:.25rem .4rem .25rem 0;min-height:44px}[data-save-outcome]{overflow-wrap:anywhere;font-weight:bold}#cp{display:none;position:fixed;top:0;right:0;bottom:0;width:min(480px,96vw);overflow-y:auto;background:#fff;border-left:2px solid #d0d7de;box-shadow:-4px 0 14px rgba(0,0,0,.18);padding:.8rem 1rem;z-index:5}#cp fieldset{margin:.6rem 0;border:1px solid #d0d7de;border-radius:6px}#cp legend{font-weight:bold}#cp label{display:block;margin:.55rem 0 .1rem;font-weight:600}#cp .h{font-size:12px;color:#656d76;margin:.15rem 0 .2rem}#cp .bar{position:sticky;bottom:-.8rem;background:#fff;padding:.6rem 0;border-top:1px solid #d0d7de}#rows tr{cursor:pointer}#rows tr:hover{background:#f6f8fa}#rows tr.sel{background:#ddf4ff}pre.fout{max-height:30rem;overflow:auto;white-space:pre-wrap}input.s5{width:5rem}input.s7{width:7rem}input.s8{width:8rem}input.s9{width:9rem}input.s22{width:22rem}.s12{width:12rem}input.s28{width:28rem}.fr{float:right}.mt{margin-top:.3rem}.mr{margin-right:1rem}.evc{--evb:#fff;--evf:#1f2328;--evm:#656d76;--evl:#d0d7de;--evi:#fff;--eve:#cf222e;--evo:#1a7f37;color-scheme:light;margin-top:1rem;padding:.8rem 1rem;border:1px solid var(--evl);border-radius:8px;background:var(--evb);color:var(--evf);max-width:60rem;box-sizing:border-box}.evc h3{margin:.3rem 0 .5rem;font-size:1rem}.evc .muted{color:var(--evm)}.evc .err{color:var(--eve)}.evc .ok{color:var(--evo)}.evc input,.evc select,.evc button{min-height:2.2rem;box-sizing:border-box;max-width:100%;color:var(--evf);background:var(--evi);border:1px solid var(--evl);border-radius:4px}.evc button{cursor:pointer;padding:.25rem .8rem}.evc button:disabled{cursor:default;opacity:.55}.evc input[type=checkbox]{min-height:0;width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.3rem}.evg{display:grid;grid-template-columns:minmax(7rem,max-content) minmax(0,28rem);gap:.5rem .8rem;align-items:center}.evg .evchk{grid-column:1/-1}.evg input:not([type=checkbox]),.evg select{width:100%}.evw,.evl{list-style:none;padding:0;margin:.3rem 0}.evw li{display:inline-block;margin:.15rem .4rem .15rem 0}.evl{max-height:28rem;overflow:auto}.evl li{padding:.35rem 0;border-top:1px solid var(--evl);overflow-wrap:anywhere}.evl time{color:var(--evm);margin-right:.6rem}@media (max-width:600px){.evc{padding:.6rem}.evg{grid-template-columns:minmax(0,1fr)}.evc button{min-height:2.75rem}.evl time{display:block}}@media (prefers-color-scheme:dark){.evc{--evb:#0d1117;--evf:#e6edf3;--evm:#9198a1;--evl:#3d444d;--evi:#151b23;--eve:#ff7b72;--evo:#3fb950;color-scheme:dark}}${USAGE_VIEW_CSS}@media (max-width:600px){body{margin:.8rem;overflow-wrap:anywhere}code{word-break:break-all}select{max-width:100%}input.s22,input.s28,textarea{width:100%;max-width:100%;box-sizing:border-box}table{display:block;overflow-x:auto}}</style></head><body><h1>github-mcp — connection permissions</h1>
 <div id="login"><p class="muted">Login mode: <b>${mode}</b> (${mode === "both" ? "passcode from the enable run AND master password" : "passcode OR master password"}).</p>
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
@@ -1574,7 +1580,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <span>Written with</span><span id="evwith">the main token</span></div>
 <p id="evnote" class="muted"></p>
 <p><button type="button" id="evsave" disabled>Save</button> <button type="button" id="evflush" disabled>Write now</button> <button type="button" id="evretry" hidden>Try again</button> <button type="button" id="evack" hidden>I have checked the week list</button> <span id="evmsg" role="status"></span></p>
-<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
+<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul><button type="button" id="evyears" hidden>Older years</button>
 <div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
 <script nonce="${nonce}">
@@ -1582,8 +1588,8 @@ const VIEW=${JSON.stringify(view)};
 const onPage=(...v)=>VIEW==="all"||v.indexOf(VIEW)>=0;
 function fapT(v){return !v||v==="off"?"off":typeof v==="string"?v:[String(v.max_risk)].concat((v.allow||[]).map((x)=>"+"+x),(v.deny||[]).map((x)=>"-"+x),v.tokens?["tokens"]:[]).join(" ")}var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);${preview ? rulesScript : ''}${copy ? policyScript : ''}
-const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}clearTimeout(tm);let d={};try{d=await r.json()}catch{}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
-const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (this click did not save; send this text to the bridge agent)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
+const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}let d={};try{d=await r.json()}catch(e){if(ac.signal.aborted||p==='/admin/api/connection')throw e}finally{clearTimeout(tm)}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
+const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (check the current state before retrying)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
@@ -1637,6 +1643,62 @@ const psum=(p)=>[p.tier,p.enabled===false?"disabled":"",p.repos&&p.repos.length?
 const rbox=(r)=>{if(!r.restore)return"";const x=r.restore;const warn=x.via&&r.via&&x.via!==r.via;
 return '<div class="rst"><b>Reconnected?</b> '+(x.live?"Another sign-in":"An earlier sign-in")+' of this app (<code>'+esc(x.from)+'</code>'+(x.ended?", ended "+esc(x.ended):"")+(x.via?", sent back to <code>"+esc(x.via)+"</code>":"")+') had: <b>'+esc(psum(x.profile))+'</b>'+(warn?' <span class="err">— different site than this sign-in ('+esc(r.via)+'): check before restoring</span>':'')+'<br><button data-a="restore">Restore these permissions</button> <button data-a="dismiss">Dismiss</button></div>'};
 let cur=null;let dirty=false;let rowsById={};let presets={builtin:{},custom:{}};
+let exactExpiry=null;
+const readExpiry=(original,input)=>original===undefined?localToIso(input.value):original;
+function expiryInput(ev){if(ev.target.dataset.k==='expires_at')exactExpiry=undefined;}
+$('cp').addEventListener('input',expiryInput);
+$('cp').addEventListener('change',expiryInput);
+const editorBuild=${JSON.stringify(buildId)};
+const editor=(${connectionDraft.toString()})(fapT);
+let listGeneration=0;
+function edited(){dirty=true;editor.edit();const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
+function showOutcomes(){
+  for(const row of $('rows').querySelectorAll('tr[data-id]')){
+    const text=editor.outcomes.get(row.dataset.id);if(!text)continue;
+    let el=row.querySelector('[data-save-outcome]');
+    if(!el){el=document.createElement('div');el.dataset.saveOutcome='';el.setAttribute('role','status');row.cells[0].append(el)}
+    el.textContent=text;
+  }
+}
+function conflictView(box,id,mine,theirs,reason){
+  const fields=editor.differences(editor.base,mine,theirs);
+  const section=document.createElement('fieldset'),title=document.createElement('legend');
+  section.dataset.conflicts='';title.textContent='Review changes';section.append(title,reason);
+  box.querySelector('[data-conflicts]')?.remove();box.querySelector('.bar').before(section);
+  const pending=new Set(fields);
+  function resolved(){
+    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();
+    box.querySelector('.m').textContent='Review your draft, then press Save.';
+  }
+  if(!fields.length){resolved();return}
+  for(const key of fields){
+    const card=document.createElement('div');card.dataset.conflictField=key;
+    const label=document.createElement('strong');label.textContent=key;card.append(label);
+    for(const [name,value] of [['Their value',theirs[key]],['Your value',mine[key]]]){
+      const line=document.createElement('div');line.textContent=name+': '+JSON.stringify(value);card.append(line);
+    }
+    for(const choice of ['mine','theirs']){
+      const button=document.createElement('button');button.type='button';button.dataset.choice=choice;
+      button.textContent=choice==='mine'?'Keep mine':'Take theirs';
+      button.onclick=()=>{
+        if(!section.isConnected||cur!==id)return;
+        if(choice==='theirs'){
+          const input=Array.from(box.querySelectorAll('[data-k]')).find(el=>el.dataset.k===key);
+          const value=theirs[key];
+          if(!editor.takeField(input,key,value,isoToLocal,fields=>fill(box,fields))){
+            box.querySelector('.m').textContent='Field unavailable: '+key+'. Draft kept. Reload before saving.';
+            return;
+          }
+          if(key==='expires_at')exactExpiry=value??null;
+        }
+        editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();
+      };
+      card.append(button);
+    }
+    section.append(card);
+  }
+  section.scrollIntoView({block:'nearest'});
+}
 ${applyPreset.toString()}
 ${pickList.toString()}
 ${pickToggle.toString()}
@@ -1660,8 +1722,8 @@ const popts=()=>{const b=Object.keys(presets.builtin);const og=(l,i)=>{const a=b
 const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.custom[v.slice(2)]||{}).fields;
 const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):v===true?"on":v===false?"off":(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","copy_needs_workflows","api_rules","extra_tokens","token_choice","token_access","listing","allow_tools","deny_tools","calls_per_minute","full_app"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=k==="full_app"?fapT(p[k]):J(p[k])}if(typeof pkSync==="function")pkSync(box)};
 const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
-function closeP(){cur=null;dirty=false;$("cp").style.display="none";selRow()}
-function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
+function closeP(){editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
+function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;editor.open(id,p);exactExpiry=p.expires_at??null;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
 box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
 +F("label","Your name for this connection.",t("label",p.label))+rbox(r)
 +'<fieldset><legend>Preset</legend><select data-p>'+popts()+'</select> <button data-a="preset">Apply</button><div class="h" data-pnote></div><div class="h">Fills the permission fields below. Nothing is saved until you press Save, so the warnings still apply. Label, on/off and expiry stay as they are.</div><input class="w" data-pn placeholder="name for a new preset, e.g. TDrive project"><div class="mt"><button data-a="psave">Save these settings as a preset</button> <button data-a="pdel">Delete the chosen preset</button></div><div class="h">A preset keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, tools and calls/min: one per project works well.</div></fieldset>'
@@ -1685,7 +1747,7 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +F("allow tools","When set, ONLY these tools (names, comma-separated).",t("allow_tools",p.allow_tools.join(", ")))
 +F("deny tools","Never these tools.",t("deny_tools",p.deny_tools.join(", ")))
 +'</fieldset><fieldset><legend>Lifetime</legend>'
-+F("expires (your local time; empty = never)","After this time its calls are refused. The Status panel warns 7 days before.",'<input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':''))
++F("expires (your local time; empty = never)","After this time its calls are refused. The Status panel warns 7 days before. Editing sets minute precision. Otherwise seconds and milliseconds are preserved.",'<input type="datetime-local" data-k="expires_at" value="'+isoToLocal(p.expires_at)+'"> <button data-a="noexp" title="clear: this connection never expires">never</button>'+(p.expires_at?'<div class="muted">UTC '+esc(p.expires_at)+'</div>':''))
 +(r.oauth?F("sign-in idle limit (OAuth only; days, empty = 30, off = never)","The sign-in ends after this many days unused.",'<input class="w s5" data-k="oauth_idle_days" placeholder="30" value="'+(p.oauth_idle_days===0?"off":esc(p.oauth_idle_days??""))+'"> <button data-a="noidle" title="this sign-in never ends for inactivity">off</button>'+(r.idle&&r.idle.live?'<div class="muted">last used '+esc(r.idle.last_used||"?")+(r.idle.ends_if_unused?'<br>ends if unused until '+esc(r.idle.ends_if_unused):'<br>never ends for inactivity')+'</div>':'')):'')
 +'</fieldset><fieldset><legend>Test a call</legend><div class="h">Would this connection be allowed? Uses the values shown above (saved or not) and the same check as a real call. Nothing is called or changed.</div>'
 +'<input class="w" data-tt list="ttools" placeholder="tool, e.g. create_or_update_file"><input class="w" data-tr placeholder="repository: owner/repo"><input class="w" data-tb placeholder="branch (for writes), e.g. main"><input class="w" data-tp placeholder="file path, e.g. .github/workflows/ci.yml"><div class="mt"><button data-a="test">Test</button> <span data-tres></span></div></fieldset>'
@@ -1693,18 +1755,18 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li'+(i>=5?' hidden data-hx':'')+'><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>'+(r.history.length>5?'<button data-a="hall">Show all '+r.history.length+' earlier versions</button>':''):'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
 $("cp").style.display="block";$("cp").scrollTop=0;pkSync(box);selRow()}
-$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
-$("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
-$("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
+$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
+$("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)edited()});
+$("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)edited()});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
 ${showFallback?fallbackScript:''}${showInbox?inboxScript:''}
-async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
+async function load(owner,feedback){const seq=++listGeneration;const {s,d}=await api("/admin/api/state");if(seq!==listGeneration)return;if(s!==200){$("login").style.display="";$("app").style.display="none";return}
 ${showFallback?'if(!fbLoaded)fbRequest();':''}${showInbox?'if(!ibCurrent)ibLoad();':''}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;if(VIEW==="usage"){if(!uAuto){uAuto=true;uLoad().catch((e)=>pageErr(e&&e.message))}}else{sLoad();if(!tLoaded){tLoaded=true;tLoad()}}
 defTier=d.default_tier;curMode=d.mode;$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";
 $("rows").innerHTML=d.rows.map((r)=>{const p=r.profile;return '<tr data-id="'+r.id+'"><td><code>'+r.id+'</code> '+esc(p.label)+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default)</span>')+(r.restore?' <span class="err">Reconnected? open it to restore</span>':'')+'</td><td>'+esc(p.tier)+'</td><td>'+(p.enabled?'<span class="ok">on</span>':'<span class="err">off</span>')+'</td><td class="muted">'+esc(psum(p))+'</td></tr>'}).join("");
-if(cur&&rowsById[cur]){if(!dirty)panel(cur);else selRow()}else if(cur)closeP();
+showOutcomes();if(cur&&(!owner||editor.owns(owner))){if(dirty)selRow();else if(rowsById[cur]){panel(cur);if(owner&&feedback)$('cpb').querySelector('.m').innerHTML=feedback}else closeP()}else selRow();
 $("log").innerHTML=d.log.map((e)=>"<li>"+esc(e.at)+" — "+esc(e.what)+"</li>").join("");
 lst=d.listed;$("lchecks").innerHTML=lst.defaults.map((n)=>'<label class="mr"><input type="checkbox" data-t="'+esc(n)+'"'+(lst.names.includes(n)?" checked":"")+"> <code>"+esc(n)+"</code></label>").join("");
 $("lextra").value=lst.names.filter((n)=>!lst.defaults.includes(n)).join(", ");if(VIEW!=="usage"&&!rsLoaded){rsLoaded=true;rsLoad();rpLoad();evLoad()}}
@@ -1767,29 +1829,61 @@ $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};
 $("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
 $("cp").addEventListener("click",async(ev)=>{const btn=ev.target.closest("[data-a]");if(!btn)return;const a=btn.dataset.a;const tr=$("cpb");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
-const rf=()=>({full_app:g("full_app")?(g("full_app").value.trim()||"off"):"off",label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",copy_needs_workflows:g("copy_needs_workflows")?g("copy_needs_workflows").value==="on":false,api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",token_choice:g("token_choice")?g("token_choice").value:"auto",token_access:g("token_access")?(g("token_access").value.trim()||"default"):"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:localToIso(g("expires_at").value),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
+const rf=()=>({full_app:g("full_app")?(g("full_app").value.trim()||"off"):"off",label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",copy_needs_workflows:g("copy_needs_workflows")?g("copy_needs_workflows").value==="on":false,api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",token_choice:g("token_choice")?g("token_choice").value:"auto",token_access:g("token_access")?(g("token_access").value.trim()||"default"):"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:readExpiry(exactExpiry,g("expires_at")),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
 const msg=(h)=>{tr.querySelector(".m").innerHTML=h};
 if(a==="close"){if(dirty&&!confirm("Discard the unsaved changes?"))return;closeP();return}
-if(a==="reload"){dirty=false;load();return}
+if(a==='reload'){if(dirty&&!confirm('Discard the unsaved changes?'))return;editor.edit();dirty=false;load();return}
+if(['save','reset','restore','dismiss'].includes(a)&&tr.querySelector('[data-conflicts]')){msg('Choose a value for each conflict first.');return}
 if(a==="test"){const v=(s)=>tr.querySelector(s).value.trim();const rp=v("[data-tr]").split("/");const args={};if(rp.length===2&&rp[0]&&rp[1]){args.owner=rp[0];args.repo=rp[1]}if(v("[data-tb]"))args.branch=v("[data-tb]");if(v("[data-tp]"))args.path=v("[data-tp]");
 const out=tr.querySelector("[data-tres]");const r=await api("/admin/api/test",{id,profile:rf(),tool:v("[data-tt]"),args});out.innerHTML=r.s!==200?'<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>':r.d.allowed?'<span class="ok"><b>ALLOWED</b> ('+esc(r.d.effect)+' action)</span>':'<span class="err"><b>REFUSED</b> ('+esc(r.d.code)+'): '+esc(r.d.reason)+'</span>';return}
-if(a==="preset"){const f=pget(tr.querySelector("[data-p]").value);if(!f){msg('<span class="err">choose a preset first</span>');return}fill(tr,applyPreset(rf(),f));dirty=true;msg('<span class="ok">preset filled in: check the fields, then Save</span>');return}
+if(a==="preset"){const f=pget(tr.querySelector("[data-p]").value);if(!f){msg('<span class="err">choose a preset first</span>');return}fill(tr,applyPreset(rf(),f));edited();msg('<span class="ok">preset filled in: check the fields, then Save</span>');return}
 if(a==="hall"){for(const li of tr.querySelectorAll("[data-hx]"))li.hidden=false;btn.remove();return}
-if(a==="hload"){const e=((rowsById[id]||{}).history||[])[Number(btn.dataset.i)];if(!e){msg('<span class="err">that version is gone: reload the page</span>');return}const p=e.profile;fill(tr,p);g("label").value=p.label||"";g("enabled").checked=p.enabled!==false;g("expires_at").value=isoToLocal(p.expires_at);if(g("oauth_idle_days"))g("oauth_idle_days").value=p.oauth_idle_days===0?"off":(p.oauth_idle_days??"");tr.dataset.fh=e.at;dirty=true;msg('<span class="ok">version of '+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC filled in: check the fields, then Save</span>');return}
+if(a==="hload"){const e=((rowsById[id]||{}).history||[])[Number(btn.dataset.i)];if(!e){msg('<span class="err">that version is gone: reload the page</span>');return}const p=e.profile;fill(tr,p);g("label").value=p.label||"";g("enabled").checked=p.enabled!==false;exactExpiry=p.expires_at??null;g("expires_at").value=isoToLocal(p.expires_at);if(g("oauth_idle_days"))g("oauth_idle_days").value=p.oauth_idle_days===0?"off":(p.oauth_idle_days??"");tr.dataset.fh=e.at;edited();msg('<span class="ok">version of '+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC filled in: check the fields, then Save</span>');return}
 if(a==="psave"||a==="pdel"){const sel=tr.querySelector("[data-p]").value;const name=a==="psave"?tr.querySelector("[data-pn]").value.trim():(sel.startsWith("c:")?sel.slice(2):"");if(!name){msg('<span class="err">'+(a==="psave"?"type a name for the preset":"choose one of your presets to delete")+'</span>');return}
 if(a==="psave"&&presets.custom[name]&&!confirm("Replace your preset "+name+"?"))return;if(a==="pdel"&&!confirm("Delete your preset "+name+"?"))return;
 const r=await api("/admin/api/presets",a==="psave"?{action:"save",name,fields:rf()}:{action:"delete",name});if(r.s!==200){msg('<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>');return}presets.custom=r.d.presets;tr.querySelector("[data-p]").innerHTML=popts();$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";msg('<span class="ok">preset '+esc(name)+(a==="psave"?" saved":" deleted")+'</span>');return}
 if((a==="restore"||a==="dismiss")&&!confirm(a==="restore"?"Give this sign-in the permissions shown?":"Stop offering these permissions for this sign-in?"))return;
-if(a==="noidle"){g("oauth_idle_days").value="off";return}
-if(a==="wfon"){g("workflow_writes").value="on";pkSync(tr);dirty=true;return}
-if(a==="wfoff"){g("workflow_writes").value="off";pkSync(tr);dirty=true;return}
-if(a==="reset"){const rr=rowsById[id]||{};const ac=assessChange("connection.reset",profs[id]||{},null,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const it=ac.items.map((x)=>(x.level==="danger"?"!! ":x.level==="warn"?"! ":"")+x.text);if(!confirm("Reset this connection to the server default? Its stored settings (limits, repos, end date, on/off) are removed - this can give it MORE access. Earlier versions stay in its history."+(it.length?"\\n\\nWhat changes:\\n- "+it.join("\\n- "):"")))return}
-if(a==="noexp"){g("expires_at").value="";return}
-const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:profs[id]}:{id,profile:rf(),base:profs[id],...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
-let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",profs[id]||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
-msg('<span class="muted">saving…</span>');let res;try{res=await api("/admin/api/connection",body)}catch(e){msg('<span class="err">Not saved: the page could not reach the server ('+esc(String((e&&e.message)||e))+'). Your changes are still in the form: press Save again.</span>');return}
-const {s,d}=res;${copy ? `if(s===200&&d.publish_pending){dirty=false;msg('<span class="err">saved, not yet in force (publishing)</span>');return}` : ''}if(s===200){dirty=false;await load();const wf=d.profile&&d.profile.workflow_writes;msg('<span class="ok"><b>saved</b> at '+new Date().toISOString().slice(11,19)+' UTC'+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(", "):String(wf))+')')+'</span>'+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':''));return}
-msg('<span class="err"><b>Not saved:</b> '+esc(d.error||("the server answered HTTP "+s))+(s===401?' (your admin login ended: log in again, then redo the change)':'')+"</span>"+(d.code==="stale"?' <button data-a="reload">Reload this connection</button>':""))});
+if(a==="noidle"){g("oauth_idle_days").value="off";edited();return}
+if(a==="wfon"){g("workflow_writes").value="on";pkSync(tr);edited();return}
+if(a==="wfoff"){g("workflow_writes").value="off";pkSync(tr);edited();return}
+if(a==="reset"){const rr=rowsById[id]||{};const ac=assessChange("connection.reset",editor.base||{},null,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const it=ac.items.map((x)=>(x.level==="danger"?"!! ":x.level==="warn"?"! ":"")+x.text);if(!confirm("Reset this connection to the server default? Its stored settings (limits, repos, end date, on/off) are removed - this can give it MORE access. Earlier versions stay in its history."+(it.length?"\\n\\nWhat changes:\\n- "+it.join("\\n- "):"")))return}
+if(a==="noexp"){exactExpiry=null;g("expires_at").value="";edited();return}
+const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:editor.base}:{id,profile:rf(),base:editor.base,...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
+if(body.reset||body.profile)body.page_build=editorBuild;
+let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",editor.base||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
+const ticket=editor.submit(id);
+const report=(text,html)=>{
+  if(!editor.latest(ticket))return;
+  editor.outcomes.set(id,text);showOutcomes();
+  if(editor.owns(ticket))msg(html||esc(text));
+};
+dirty=true;report('saving…');
+let res;
+try{res=await api('/admin/api/connection',body)}catch{}
+if(!editor.latest(ticket))return;
+if(!res||res.s>=500||res.s===408||!res.d||res.s===200&&res.d.ok!==true){
+  report('Outcome unknown. Checking saved values…');
+  let check;try{check=await api('/admin/api/state')}catch{}
+  const result=editor.verify(ticket,body.profile,check);
+  report(result+' (read-back). Draft kept.');return;
+}
+const {s,d}=res;
+if(s===200){
+  const wf=d.profile&&d.profile.workflow_writes;
+  const text=d.publish_pending?'saved, not yet in force (publishing)':'saved at '+new Date().toISOString().slice(11,19)+' UTC';
+  const detail=esc(text)+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(', '):String(wf))+')')+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':'');
+  report(text,detail);
+  if(!editor.owns(ticket)||d.publish_pending)return;
+  dirty=false;
+  try{await load(ticket,detail)}catch{report(text+'. Refresh unavailable.');return}
+  return;
+}
+if(s===409&&d.code==='page_outdated'){
+  report('page outdated - reload. Draft kept. Copy your changes before reloading.');return;
+}
+report('Not saved: '+(d.error||('HTTP '+s)));
+if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket))conflictView(tr,id,body.profile||rf(),d.current,d.error);
+});
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const mv=String($("mins").value).trim();if(mv===""){$("tmsg").textContent="type the minutes first (0 = no timer)";return}if(Number(mv)===0&&!confirm("Remove the auto-off timer? The admin page then stays on until the workflow admin-disable runs."))return;const {s,d}=await api("/admin/api/timer",{minutes:Number(mv)});$("tmsg").textContent=s===200?"":d.error;load()};
@@ -1926,6 +2020,37 @@ const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!=
 function evGate(){const ok=evOk&&!evBusy&&!evUnk&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
 const pre=evD&&evD.cfg_unconfirmed?"Saved state unconfirmed - reload (Try again). Last known: ":"Saved: ";$("evnote").textContent=!evOk?"":(evD.cfg.repo?pre+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:pre+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
 /* -> true: shown; false: could not be loaded; null: the answer was overtaken (a newer action or a newer read) and was dropped untouched */
+let evYearCursor=null,evYearSeq=0,evSource=null,evWeekSeq=0;
+const evDestination=c=>JSON.stringify([c.repo,c.branch,c.identity,c.rev]);
+function evDestinationChanged(c){
+  const key=evDestination(c);if(evSource===key)return;
+  evSource=key;evYearSeq++;evWeekSeq++;evYearCursor=null;evW=null;
+  $('evview').hidden=true;$('evvl').innerHTML='';$('evweeks').innerHTML='';$('evyears').hidden=true;
+}
+function evRenderYears(data,append){
+  const weeks=new Map();
+  for(const w of [...(append?evD.weeks:[]),...data.weeks])if(w&&w.path)weeks.set(w.path,w);
+  evD.weeks=Array.from(weeks.values());
+  $('evweeks').innerHTML=evD.weeks.map(w=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+'</button></li>').join('');
+  evYearCursor=/^[0-9]{4}$/.test(data.weeks_more||'')?String(data.weeks_more):null;
+  $('evyears').hidden=!evYearCursor;$('evyears').disabled=false;
+}
+$('evyears').onclick=async()=>{
+  if(!evYearCursor||$('evyears').disabled||evBusy)return;
+  const cursor=evYearCursor,source=evSource,seq=++evYearSeq;
+  $('evyears').disabled=true;$('evwmsg').textContent='Loading older years…';
+  const {s,d}=await evApi('/admin/api/events?years_before='+encodeURIComponent(cursor));
+  if(seq!==evYearSeq||cursor!==evYearCursor||source!==evSource)return;
+  $('evyears').disabled=false;
+  if(s!==200||!d?.cfg||d.weeks_error||!Array.isArray(d.weeks)||d.cfg_unconfirmed){
+    $('evwmsg').textContent=d?.weeks_error||d?.error||'Older years unavailable. Try again.';return;
+  }
+  if(evDestination(d.cfg)!==source){await evLoad();return}
+  if(d.weeks_more&&(!/^[0-9]{4}$/.test(d.weeks_more)||String(d.weeks_more)>=cursor)){
+    $('evwmsg').textContent='Older years could not be confirmed. Try again.';return;
+  }
+  evRenderYears(d,true);$('evwmsg').textContent=evD.weeks.length?'Choose a week to read it.':'No week files found in these years.';
+};
 async function evLoad(fill){if(!onPage("overview"))return false;const g=evGen,q=++evSeq,r=await evApi("/admin/api/events"),s=r.s,d=r.d;
 if(g!==evGen||q!==evSeq)return null;
 if(s!==200||!d||!d.cfg){if(s!==401){if(r.lost)evSay("The server could not be reached. Nothing was loaded; what you typed is still here.");else $("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
@@ -1935,7 +2060,7 @@ const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;evUnk=!!evPend;$("evretry").hi
 if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
 const n=o?o.count+(o.unqueued||0):0,nf=o&&o.full?o.full.length:0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",nf?nf+(nf===1?" week file is":" week files are")+" full; "+(nf===1?"its":"their")+" events wait":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
 evGate();
-$("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
+evDestinationChanged(c);evYearSeq++;evRenderYears(d,false);
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
 sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
 for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
@@ -1964,7 +2089,7 @@ const n=evD.cfg;if(n.rev===c.rev){evUnk=true;$("evretry").hidden=false;evGate();
 else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
 else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
 const {s,d}=r;if(s!==200){$("evmsg").innerHTML=evErr(d,s);await evLoad();if(g!==evGen)return;$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
-if(d.cfg&&Number.isFinite(d.cfg.rev))evD.cfg=d.cfg;evGate();evSay("saved",true);if(d.note)alert(d.note);
+if(d.cfg&&Number.isFinite(d.cfg.rev)){evDestinationChanged(d.cfg);evD.cfg=d.cfg;}evGate();evSay("saved",true);if(d.note)alert(d.note);
 const l=await evLoad(true);if(g!==evGen)return;if(l===false)evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
 $("evflush").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null,op=evId();
 if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
@@ -1973,9 +2098,19 @@ if(r.lost||(r.s===200&&!(r.d&&Array.isArray(r.d.wrote)))){evPend={op};await evCh
 const {s,d}=r,out=()=>{$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
 out();await evLoad();if(g===evGen)out()};
 evGate();
-async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
-const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;
-if(s!==200){$("evvmsg").innerHTML=evErr(d,s);$("evmore").hidden=!evW.next;return}
+async function evOpen(path,before){
+  if(!evD?.cfg)return;
+  const cursor=before||null;
+  if(cursor&&(!evW||evW.path!==path||evW.next!==cursor||evW.loading))return;
+  if(!cursor){evW={path,next:null,n:0,source:evSource};$('evvt').textContent='Week '+path.slice(7,11)+'-'+path.slice(12,15);$('evvl').innerHTML='';$('evview').hidden=false}
+  const view=evW,seq=++evWeekSeq,rev=evD.cfg.rev;view.loading=true;
+  $('evvmsg').textContent='loading…';$('evmore').hidden=true;
+  const {s,d}=await evApi('/admin/api/events?path='+encodeURIComponent(path)+'&limit=50'+(cursor?'&before='+encodeURIComponent(cursor):''));
+  if(view!==evW||seq!==evWeekSeq||view.source!==evSource||view.next!==cursor||rev!==evD.cfg.rev)return;
+  view.loading=false;
+  if(s!==200){$('evvmsg').innerHTML=evErr(d,s);$('evmore').hidden=!view.next;return}
+  if(!d||d.rev!==rev||d.path!==path||!Array.isArray(d.events)||!Number.isSafeInteger(d.total)||view.n+d.events.length>d.total||
+     (d.more&&(!d.next||d.next===cursor))){$('evvmsg').textContent='Week or settings changed. Refresh and open the week again.';$('evretry').hidden=false;return}
 $("evvl").insertAdjacentHTML("beforeend",d.events.map((e)=>"<li><time>"+esc(evTime(e.at))+"</time>"+esc(e.text)+"</li>").join(""));evW.n+=d.events.length;evW.next=d.more?d.next:null;$("evmore").hidden=!d.more;
 $("evvmsg").textContent=evW.n+" of "+d.total+" events, newest first"+(d.bad?" · "+d.bad+" lines could not be read":"");if(!before)$("evview").scrollIntoView({block:"nearest"})}
 $("evweeks").addEventListener("click",(e)=>{const b=e.target.closest("button[data-evw]");if(b)evOpen(b.dataset.evw)});

@@ -476,12 +476,17 @@ export async function eventsGet(env, url, opts = {}) {
   }
   if (sp.has("years_before") && !/^\d{4}$/.test(sp.get("years_before") || "")) return { status: 400, body: { error: "years_before must be a year (YYYY)" } };
   const s = opts.s || null;
-  const offered = s ? await offer(env, s, { tries: [0] }) : { ok: true };
-  const info = await evCall(env, { op: "info", ids: receiptsOf(s).map((e) => e.id) }).catch(() => null);
+  // A lost add reply may still have queued the events. Ask about exactly
+  // these IDs; never add all local receipts to the queue's own count.
+  const ids = receiptsOf(s).map(e => e.id);
+  if (s) await offer(env, s, { tries: [0] });
+  const answer = await evCall(env, { op: 'info', ids }).catch(() => null);
+  const info = Number.isSafeInteger(answer?.count) && answer.count >= 0 &&
+    Number.isSafeInteger(answer.unknown) && answer.unknown >= 0 && answer.unknown <= ids.length ? answer : null;
   const body = { cfg: { on: cfg.on, repo: cfg.repo, branch: cfg.branch, identity: cfg.identity, rev: cfg.rev },
     // outbox null = the numbers are not known right now (NOT "nothing is waiting"); unqueued = saved in the admin log
     // but not yet taken by the queue
-    outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: offered ? info.unknown : receiptsOf(s).length, busy: !!info.busy, ...(Array.isArray(info.full) && info.full.length ? { full: info.full.filter((p) => WEEK_PATH_RE.test(p)) } : {}) } : null,
+    outbox: info ? { count: info.count, dropped: info.dropped, oldest: info.oldest, newest: info.newest, unqueued: info.unknown, busy: !!info.busy, ...(Array.isArray(info.full) && info.full.length ? { full: info.full.filter((p) => WEEK_PATH_RE.test(p)) } : {}) } : null,
     // receipts: kept with the admin doc until the queue confirmed them; dropped = lost because more than the limit waited there
     receipts: { kept: receiptsOf(s).length, dropped: Number(s && s.pending_dropped) || 0, max: PENDING_MAX },
     last: info ? lastResult(info.last) : null,

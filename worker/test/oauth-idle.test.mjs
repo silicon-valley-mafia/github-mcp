@@ -1,6 +1,7 @@
 // OAuth sign-in idle limit (owner 2026-12-05): a sign-in ends after N days without a token refresh.
 // Default 30 days; per connection on the admin page: 1..3650 days, or off (never ends for inactivity).
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
 import { _resetOAuth } from "../src/oauth.js";
@@ -109,7 +110,7 @@ async function adminLogin(env) {
   assert.equal(r.status, 200);
   return (r.headers.get("set-cookie") || "").split(";")[0];
 }
-const save = (env, cookie, id, extra) => adminCall(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", enabled: true, label: "OAuth: Claude", ...extra } } });
+const save = async (env, cookie, id, extra) => adminCall(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "read-only", enabled: true, label: "OAuth: Claude", ...extra } }) });
 
 test("admin page: the idle limit applies to the live grant at once, off = no expiry, reset = 30 again, bad values refused", async () => {
   const { env, ctx } = setup();
@@ -146,7 +147,7 @@ test("admin page: the idle limit applies to the live grant at once, off = no exp
   }
   assert.equal(env.STATE.ttl.get(K), undefined, "a refused save changes nothing");
 
-  r = await adminCall(env, "/admin/api/connection", { cookie, body: { id: s.conn, reset: true } });
+  r = await adminCall(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: s.conn, reset: true }) });
   assert.equal(r.r.status, 200);
   assert.equal(env.STATE.ttl.get(K), 30 * DAY, "reset = default 30 days, applied at once");
 
@@ -160,7 +161,7 @@ test("admin page: saving a NON-OAuth (key) connection with no idle field still w
   const { env } = setup();
   const cookie = await adminLogin(env);
   const id = await keyId(MCP_KEY);
-  const r = await adminCall(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "full", enabled: true } } });
+  const r = await adminCall(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "full", enabled: true } }) });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
   assert.equal(r.d.profile.oauth_idle_days, null);
   assert.equal(r.d.oauth_idle_days_applied, undefined);
@@ -172,6 +173,6 @@ test("admin page html: OAuth rows get an idle-limit box with an 'off' button; th
   const html = await (await worker.fetch(new Request(HOST + "/admin"), env, { waitUntil() {} })).text();
   assert.match(html, /sign-in idle limit \(OAuth only; days, empty = 30, off = never\)/);
   assert.match(html, /data-k="oauth_idle_days"/);
-  assert.match(html, /if\(a==="noidle"\)\{g\("oauth_idle_days"\)\.value="off";return\}/);
+  assert.match(html, /if\(a==="noidle"\)\{g\("oauth_idle_days"\)\.value="off";edited\(\);return\}/);
   assert.match(html, /oauth_idle_days:g\("oauth_idle_days"\)\?g\("oauth_idle_days"\)\.value\.trim\(\)\|\|null:null/);
 });

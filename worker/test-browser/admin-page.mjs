@@ -220,10 +220,12 @@ try {
   await P('[data-k="calls_per_minute"]').fill("30");
   expect409 = true;
   await P('[data-a="save"]').click();
-  step("stale save refused with a Reload button", await until(async () => (await P('[data-a="reload"]').count()) === 1), await P(".m").innerText());
+  step("stale save offers the changed label only", await until(async () =>
+    await P('[data-conflict-field="label"]').isVisible() && await P('[data-conflict-field]').count() === 1));
   expect409 = false;
-  await P('[data-a="reload"]').click();
-  step("Reload shows the other tab's label", await until(async () => (await P('[data-k="label"]').inputValue()) === "changed in another tab"));
+  await P('[data-conflict-field="label"] [data-choice="theirs"]').click();
+  step("Take theirs keeps my unrelated limit without saving", await P('[data-k="label"]').inputValue() === "changed in another tab" &&
+    await P('[data-k="calls_per_minute"]').inputValue() === "30" && !stored().connections[id].calls_per_minute);
 
   // admin Phase 1 D11 (review F5): Reset asks first; Cancel sends nothing and keeps the stored settings.
   const rsC = await cancelled(() => P('[data-a="reset"]').click(), "/admin/api/connection");
@@ -285,7 +287,7 @@ try {
 
   // #158: the owner's exact steps on a row stored in the OLD shape (like a live row saved before #154/#155: no
   // api_rules / listing / workflow_writes keys): workflow writes "on", then "on" + one repo, Save, red warning, Yes.
-  // Each save must store the value AND show "saved" next to the Save button (before 0.26.1 the line stayed empty).
+  // Each save must store the value AND show "saved" on the submitted connection row.
   {
     const oldShape = { allow_tools: [], calls_per_minute: null, deny_paths: [], deny_tools: [], enabled: true, expires_at: null, label: "old-shape row", repos: [], tier: "full", write_branches: [] };
     const p0 = stored(); p0.connections = { ...(p0.connections || {}), [id]: oldShape }; m.set("profiles", JSON.stringify(p0));
@@ -303,9 +305,14 @@ try {
       const warned = await until(() => page.locator("#rwarn").isVisible());
       step(`#158 ${variant}: red warning before saving "${want}"`, warned);
       if (warned) await page.click("#rwyes");
-      const ok = await until(async () => /saved/.test(await P(".m").innerText()));
+      const result = page.locator(`#rows tr[data-id="${id}"] [data-save-outcome]`);
+      const ok = await until(async () => {
+        if (!await result.isVisible()) return false;
+        const text = await result.innerText();
+        return /\bsaved\b/i.test(text) && !/not saved|still unknown/i.test(text);
+      });
       const got = ((stored().connections || {})[id] || {}).workflow_writes;
-      step(`#158 ${variant}: stored and "saved" shown`, ok && JSON.stringify(got) === JSON.stringify(variant === "on" ? "on" : ["me/site"]), `stored=${JSON.stringify(got)} msg=${await P(".m").innerText()}`);
+      step(`#158 ${variant}: stored and "saved" shown`, ok && JSON.stringify(got) === JSON.stringify(variant === "on" ? "on" : ["me/site"]), `stored=${JSON.stringify(got)} msg=${(await result.allTextContents()).join(' ')}`);
       await shot(`06b-save-${variant}`);
       const p1 = stored(); p1.connections[id] = { ...p1.connections[id], workflow_writes: "off" }; m.set("profiles", JSON.stringify(p1));
     }

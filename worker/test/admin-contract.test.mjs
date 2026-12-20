@@ -2,6 +2,7 @@
 // Pins status codes and response KEYS (never wording) so the new page (/admin/next) and the classic page can share the
 // same API, and a server change that would break either page fails here first. GitHub is stubbed (every call 404).
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
@@ -118,8 +119,8 @@ test("no-interrupt: everyday admin saves leave the runner, workflows, sessions a
   const otherBefore = JSON.stringify(prof.connections[other]);
   const base = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((r) => r.id === id).profile;
   const saves = [
-    ["connection", { id, profile: { ...base, tier: "read-only" }, base }],
-    ["connection", { id, profile: { ...base, tier: "read-only", enabled: false }, base: { ...base, tier: "read-only" } }],
+    ["connection", await connectionRequest(env, { id, profile: { ...base, tier: "read-only" }, base })],
+    ["connection", await connectionRequest(env, { id, profile: { ...base, tier: "read-only", enabled: false }, base: { ...base, tier: "read-only" } })],
     ["timer", { minutes: 120 }],
     ["timer", { minutes: null }],
     ["fullapp", { action: "set", on: false }],
@@ -137,9 +138,9 @@ test("Phase 0b fix (gaOA01 R8): repos without value and connection without profi
   const st = (await raw(env, "/admin/api/state", { method: "GET", cookie })).d;
   const id = st.rows[0].id;
   const base = st.rows[0].profile;
-  assert.equal((await raw(env, "/admin/api/connection", { body: { id, profile: { ...base, tier: "read-only", calls_per_minute: 7 }, base }, cookie })).s, 200);
+  assert.equal((await raw(env, "/admin/api/connection", { body: await connectionRequest(env, { id, profile: { ...base, tier: "read-only", calls_per_minute: 7 }, base }), cookie })).s, 200);
   const before = env.STATE.m.get("profiles");
-  const r = await raw(env, "/admin/api/connection", { body: { id }, cookie });
+  const r = await raw(env, "/admin/api/connection", { body: await connectionRequest(env, { id }), cookie });
   assert.equal(r.s, 400);
   assert.match(r.d.error, /reset: true/);
   assert.equal(env.STATE.m.get("profiles"), before, "stored profile unchanged");
