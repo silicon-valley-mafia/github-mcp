@@ -128,7 +128,7 @@ test('only the opening connection may run, write, push or close; revoked extra t
   const before=log.length;
   for(const [name,args] of [['git_run',{args:['status']}],['git_session_write',{files:[{path:'blocked',text:'no'}]}],['git_push',{...repo,branch:'dev'}],['git_session_close',{}]]) {
     for (const id of [session_id,'unknown','0'.repeat(24)]) {
-      await assert.rejects(invoke('b',name,{session_id:id,connectionId:'a',...args}),{message:missing});
+      await assert.rejects(invoke('b',name,{session_id:id,connectionId:'a',...args}),{message:`${missing}. Nothing was changed.`});
     }
     await assert.rejects(invoke(undefined,name,{session_id,...args}),/trusted connection/);
   }
@@ -149,7 +149,7 @@ test('only the opening connection may run, write, push or close; revoked extra t
   selected=null;
   await assert.rejects(invoke('a','git_run',{session_id,args:['fetch','origin']}),/credential changed/);
   assert.equal((await invoke('a','git_session_close',{session_id})).closed,true);
-  await assert.rejects(invoke('b','git_session_close',{session_id}),{message:missing});
+  await assert.rejects(invoke('b','git_session_close',{session_id}),{message:`${missing}. Nothing was changed.`});
 });
 
 test("open: owner checks, token absent from env and argv, session limit, unknown session", async () => {
