@@ -739,3 +739,81 @@ for(const [reason,hint] of [['no access','grant write access to me/art-3 for use
     assert.deepEqual(f.creates,['art-3']);
   });
 }
+
+function auditSuccessor(branch='records/weekly') {
+  const f=fixture({AUDIT_LOG_REPO:source,AUDIT_LOG_BRANCH:branch,AUDIT_LOG_TOKEN:'fixture',LOG_KEEP_REPO:'me/other'});
+  f.vars.set('AUDIT_LOG_REPO',source);
+  const sha='a'.repeat(40),calls=[],ops=[],posts=[];
+  const writer=async(method,url,body)=>{
+    calls.push(`${method} ${url}`);
+    if(url.endsWith('/branches/main'))return {status:200,data:{name:'main',commit:{sha}}};
+    if(url.endsWith('/branches/'+encodeURIComponent(branch))){
+      if(!f.head)return {status:404};
+      ops.push('verified');
+      return {status:200,data:{name:branch,commit:{sha:f.head}}};
+    }
+    if(url.endsWith('/git/refs')){
+      posts.push({method,url,body});ops.push('create branch');
+      if(f.deny)throw Object.assign(Error('private-fixture'),{status:403});
+      f.head=f.badRead?'b'.repeat(40):body.sha;
+      return {status:201};
+    }
+    return f.admin(method,url,body);
+  };
+  const make=()=>makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},
+    credential:role=>role==='audit'?writer:f.admin,log:()=>{}});
+  return Object.assign(f,{make,sha,calls,ops,posts});
+}
+test('audit role creates the configured branch from the default head and verifies it before plan',async()=>{
+  const f=auditSuccessor();
+  assert.equal(await f.make().rotate(source),true);
+  assert.deepEqual(f.posts,[{method:'POST',url:`/repos/${next}/git/refs`,body:{ref:'refs/heads/records/weekly',sha:f.sha}}]);
+  assert.ok(f.ops.indexOf('create branch')<f.ops.indexOf('verified'));
+  assert.ok(f.ops.indexOf('verified')<f.ops.indexOf('plan'));
+  assert.ok(f.ops.lastIndexOf('verified')>f.ops.indexOf('plan'));
+  assert.equal(f.vars.get('AUDIT_LOG_REPO'),next);
+});
+test('audit creation denial reports missing branch before plan and retries the same successor',async()=>{
+  const f=auditSuccessor();f.deny=true;
+  const first=f.make();assert.equal(await first.rotate(source),false);
+  assert.match(first.stats().error,/missing branch records\/weekly/);
+  assert.doesNotMatch(first.stats().error,/no access|private-fixture|grant write/);
+  assert.ok(!f.ops.includes('plan'));assert.equal(f.vars.get('AUDIT_LOG_REPO'),source);
+  const id=f.repos.get(next).id;f.deny=false;
+  assert.equal(await f.make().rotate(source),true);
+  assert.equal(f.repos.get(next).id,id);assert.deepEqual(f.creates,['art-3']);assert.equal(f.posts.length,2);
+});
+test('audit read-back mismatch aborts; matching branch on retry needs no second POST',async()=>{
+  const f=auditSuccessor();f.badRead=true;
+  const live=f.make();assert.equal(await live.rotate(source),false);
+  assert.match(live.stats().error,/missing branch records\/weekly/);assert.ok(!f.ops.includes('plan'));
+  f.head=f.sha;assert.equal(await f.make().rotate(source),true);
+  assert.equal(f.posts.length,1);assert.deepEqual(f.creates,['art-3']);
+});
+test('audit never provisions an unrelated existing repository or the default branch',async()=>{
+  const existing=auditSuccessor();existing.repos.set(next,{...existing.repos.get(source),full_name:next,size:1});
+  const live=existing.make();assert.equal(await live.rotate(source),false);
+  assert.match(live.stats().error,/missing branch records\/weekly/);assert.deepEqual(existing.posts,[]);
+  const normal=auditSuccessor('main');assert.equal(await normal.make().rotate(source),true);
+  assert.ok(!normal.calls.some(call=>call.includes('/branches/')));assert.deepEqual(normal.posts,[]);
+});
+for(const lost of [false,true])test(`marker failure after commit only retries marker (lost acknowledgement=${lost})`,async t=>{
+  const f=fixture(),ops=[],markers=[],timers=[],lines=[];f.lose=lost;
+  const real=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...rest)=>{
+    if(ms!==30000)return real(fn,ms,...rest);
+    timers.push(fn);return {unref(){}};
+  });
+  const live=makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},credential:()=>f.admin,
+    log:line=>lines.push(line),notify:result=>{markers.push(result);if(markers.length<3)throw Error('private-fixture');}});
+  assert.equal(await live.rotate(source),true);
+  assert.equal(live.current().logs.repo,next);assert.equal(live.stats().last.ok,true);assert.equal(live.stats().error,null);
+  assert.equal(live.stats().status,'committed, handover pending');assert.equal(live.stats().handoverPending,true);
+  assert.ok(lines.includes('storage rollover: committed, handover pending'));assert.doesNotMatch(lines.join(' '),/private-fixture/);
+  assert.equal(ops.filter(op=>op==='commit').length,1);assert.ok(!ops.includes('fail'));
+  const before=[...ops],variables=[...f.vars];
+  await timers.shift()();assert.equal(live.stats().handoverPending,true);
+  await timers.shift()();assert.ok(!live.stats().handoverPending);assert.equal(timers.length,0);
+  assert.deepEqual(markers,['rotated','rotated','rotated']);assert.deepEqual(ops,before);
+  assert.deepEqual([...f.vars],variables);assert.deepEqual(f.creates,['art-3']);
+});
