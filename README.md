@@ -82,3 +82,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md`; `gen-commands-doc.mjs` writes `docs/commands/` (per-command reference) and `snapshot-official-tools.mjs` refreshes its official-tool snapshot |
 | `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, backups, housekeeping (full list: [DESIGN.md](docs/DESIGN.md#workflows)) |
 | `docs/` | everything above |
+
+## License
+
+[MIT](LICENSE). The official GitHub MCP server that the runner starts is a separate project under its own license.
