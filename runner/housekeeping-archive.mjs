@@ -22,6 +22,7 @@ export async function archiveTarget(gh, args, live) {
 }
 
 export function rateLimited(e) {
+  if (e.status === 401) throw e;
   if (e.status === 403 && !/rate limit|secondary/i.test(e.message)) throw Object.assign(new Error('GitHub 403: check Actions permissions on the source and Contents permissions on the backup repository'), { status: 403 });
   return e.status === 403 || e.status === 429;
 }
@@ -126,7 +127,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
       if (Date.now() >= deadline) break;
       const month = String(run.created_at).slice(0, 7);
       if (!/^\d{4}-\d{2}$/.test(month) || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
-        yield* flush(); out.errors.push(`Run ${run.id}: invalid metadata`); yield { run, skip: true }; continue;
+        yield* flush(); yield { run, skip: true, error:`Run ${run.id}: invalid metadata` }; continue;
       }
       const next = `actions-logs/${full}/${month}`;
       // Reuse the call's pinned target unless the local coordinator published
@@ -157,7 +158,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
           months.set(key,known);
         }
       }
-      let skip = false, vanished = false;
+      let skip = false, vanished = false, error;
       for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
         if (Date.now() >= deadline) { yield* flush(); return; }
         const key = `${run.id}-${attempt}`;
@@ -180,20 +181,20 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
               } catch (check) {
                 if (check.status === 404) vanished = true;
                 else if (rateLimited(check)) { out.stopped = 'Run rate limit'; return; }
-                else out.errors.push(`Run ${run.id}: cannot confirm run after log download 404`);
+                else error=`Run ${run.id}: cannot confirm run after log download 404`;
               }
-            } else out.errors.push(`Run ${run.id} attempt ${attempt}: log download failed or invalid`);
+            } else error=`Run ${run.id} attempt ${attempt}: log download failed or invalid`;
             skip = true; break;
           }
         }
         const cost = data ? data.length + 76 + 2 * name.length : 0;
-        if (cost + 22 >= limit) { out.errors.push(`Run ${run.id}: oversized logs`); skip = true; break; }
+        if (cost + 22 >= limit) { error=`Run ${run.id}: oversized logs`; skip = true; break; }
         if (size + cost >= limit || rows.length >= 100) yield* flush();
         if (data) entries.push({ name, data, unixMode: 0o100644 });
         rows.push({ run_id: run.id, run_attempt: attempt, ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
         size += cost;
       }
-      pending.push({ run, skip, vanished });
+      pending.push({ run, skip, vanished, error });
       if (pending.length >= 12 || deadline - Date.now() < 15000) yield* flush();
     }
     yield* flush();

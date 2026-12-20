@@ -92,6 +92,7 @@ Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run wi
 | `backup_repo` | string |  | Require this exact deployment backup owner/repo |
 | `max_deletes` | integer |  | Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms) |
 | `below_run_id` | integer |  | Continue below this run ID when returned in logs_artifacts or in runs mode with archiving |
+| `retry_run_ids` | array of integer |  | Restrict cleanup to 1–50 previously errored run IDs. Keep, completion and archive checks still apply. |
 | `time_budget_ms` | integer |  | Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false |
 
 ### `append_text`

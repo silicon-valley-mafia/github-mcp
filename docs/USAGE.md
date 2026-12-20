@@ -372,6 +372,7 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | Continue below this run ID when returned in `logs_artifacts` or in `runs` mode with archiving. |
+| retry_run_ids | Optional array of 1–50 positive integer run IDs from `errored`. Restricts the normal candidate set after protecting the newest runs. Never bypasses completion, workflow, archive or permission checks. |
 | time_budget_ms | stop a batch after this long (default 70000, 5000–90000; runner 0.8.7, see below); the reply then says `done: false` |
 
 - Runs that are not completed (queued, in progress) are never touched.
@@ -382,8 +383,19 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 
 **From the Actions tab:** workflow *ops: Actions housekeeping* (`housekeeping.yml`): inputs `repo`,
 `mode`, `keep_latest`, `workflow`, `dry_run` (ticked by default). It calls the tool through the Worker in batches
-until done and writes counts only to the log (the target repository name is masked; this repository is public).
+and writes counts only to the log (the target repository name is masked; this repository is public).
 Leave `repo` empty to run the weekly schedule below right now.
+
+**Exit status:** A real pass ends at `done` or 60 batches. Each answer lists up to 50 distinct failed run IDs
+in `errored`; the tool stops at that bound rather than losing failures. The workflow makes **one** targeted
+retry pass over the collected IDs in groups of up to 50, starting each group without the original cursor.
+It reuses the same mode, workflow, retention and backup settings. It does not retry `logs_missing`,
+`already_gone`, protected or unfinished runs as errors. A clean cap prints **continues next run** and exits 0.
+Persistent errors, permission failures, refusals or exhausted batch-wide retries exit 1. The schedule continues
+with the other targets and preserves failures. Dry runs report only; no retry pass or deletion.
+
+The summary counts deleted runs, logs and artifacts separately, newly archived and expired attempts, distinct
+`logs_missing` runs, `already_gone` reports, distinct runs submitted for retry and those still failing.
 
 **Backup before deleting:** when the repository variable `HOUSEKEEPING_BACKUP_REPO` (else `LOG_KEEP_REPO`) names a
 repository, every real (non-dry) clean-up first commits the records of the runs it may delete there, as JSON lines in
@@ -397,7 +409,7 @@ contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run 
 and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
 as `logs: expired`; other download failures, oversized logs and failed verification leave the run untouched.
 In either mode pass back `below_run_id` when returned; if unfinished without a cursor, retry from the top after
-any rate limit clears. Check `errors` even when `done` (end of pass); retry skipped runs from the top.
+any rate limit clears. Check `errors` even when `done` (end of pass); use `retry_run_ids` for failed runs.
 Each attempt must be verified or recorded expired. Monthly manifest entries with matching part blob IDs are reused
 without downloading logs again. After a log-download 404, housekeeping checks the run. If it exists, the run is
 retained in `logs_missing`. If the run check or artifact list returns 404, `already_gone` reports the batch

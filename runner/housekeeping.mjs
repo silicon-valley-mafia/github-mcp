@@ -87,58 +87,92 @@ if (!args.dry_run) {
     if (!probe.data?.allow_unarchived) throw new Error('Deletion refused: configure a private backup repository');
   }
 }
-const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0 };
-let failures = 0;
-let missing = 0;
-let gone = 0;
-let last = null;
-for (let i = 0; i < 60; i++) {
-  // A cold runner may need multiple calls to populate its immutable manifest cache. Keep the
-  // cursor fixed and count completed work, but do not carry a recovered lookup error forward.
-  const archiveFailure = 'Archive lookup, commit or verification failed';
-  let r;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    r = await callTool('actions_cleanup', args);
-    gone += r.data?.already_gone?.count || 0;
-    const errors = r.data?.errors || [];
-    const cold = r.error?.includes(archiveFailure) ||
-      (errors.length && errors.every(message => message.startsWith(archiveFailure)));
-    if (!cold || args.dry_run) break;
-    if (attempt === 2) {
-      say(`**FAIL**: ${archiveFailure} after 3 attempts`);
-      process.exit(1);
-    }
-    if (r.data) {
-      tot.runs += r.data.deleted_runs || 0;
-      tot.logs += r.data.deleted_logs || 0;
-      tot.artifacts += r.data.deleted_artifacts || 0;
-      tot.batches++;
-    }
-    await sleep(Number(process.env.RETRY_MS) || 2000);
-  }
-  if (r.error) {
-    // Starting / busy / a batch that ran too long: repeating is safe (the tool re-lists what is left).
-    if (/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable/i.test(r.error)) { await sleep(Number(process.env.RETRY_MS) || 20000); continue; }
-    say(`**FAIL**: ${r.error.replace(new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<repo>").slice(0, 300)}`);
-    process.exit(1);
-  }
-  last = r.data;
-  failures += last.errors?.length || 0;
-  missing += last.logs_missing?.length || 0;
+
+const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0, archived: 0, expired: 0, gone: 0 };
+const missing = new Set(), retry = new Set(), persistent = new Set();
+const archiveFailure = 'Archive lookup, commit or verification failed';
+const validId = id => Number.isSafeInteger(id) && id > 0;
+const pause = ms => sleep(Number(process.env.RETRY_MS) || ms);
+let last, capped = false, retried = 0;
+
+function count(d) {
   tot.batches++;
-  tot.runs += last.deleted_runs || 0; tot.logs += last.deleted_logs || 0; tot.artifacts += last.deleted_artifacts || 0;
-  if (last.dry_run || last.done) break;
-  if (last.errors?.length && !last.below_run_id && !last.stopped) break;
-  if (last.stopped) { await sleep(60000); }
-  if (last.below_run_id) args.below_run_id = last.below_run_id;
-  else if (!last.stopped && !last.remaining) delete args.below_run_id;
+  tot.runs += d.deleted_runs || 0;
+  tot.logs += d.deleted_logs || 0;
+  tot.artifacts += d.deleted_artifacts || 0;
+  tot.archived += d.archived_logs || 0;
+  tot.expired += d.expired_logs || 0;
+  tot.gone += d.already_gone?.count || 0;
+  for (const id of d.logs_missing || []) missing.add(id);
 }
-if (!last) { say("**FAIL**: the runner never answered"); process.exit(1); }
+
+// Batch-wide transport and cold-cache failures have no safe run ID. Retry
+// the same cursor, separately from the one pass over run-specific errors.
+async function batch(request, failures) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let response;
+    try { response = await callTool('actions_cleanup', request); }
+    catch { response = { error: 'retryable transport failure' }; }
+    const { data, error } = response;
+    const errors = data?.errors || [];
+    if (data) {
+      if (typeof data.done !== 'boolean' || !Array.isArray(errors)) throw Error('Invalid cleanup answer');
+      if (request.dry_run) return data;
+      count(data);
+      const failed = data.errored ?? [];
+      if (!Array.isArray(failed) || failed.length > 50 ||
+          failed.some(id => !validId(id) || (request.retry_run_ids && !request.retry_run_ids.includes(id)))) {
+        throw Error('Invalid cleanup retry list');
+      }
+      for (const id of failed) failures.add(id);
+      if (errors.some(e => !e.startsWith(archiveFailure)) && !failed.length)
+        throw Error('Unattributed cleanup error; check runner version');
+    }
+    const cold = error?.includes(archiveFailure) || errors.some(e => e.startsWith(archiveFailure));
+    if (!error && !cold && data) return data;
+    if (error && /permission|refus|unauthori[sz]ed|\b401\b|\b403\b/i.test(error))
+      throw Error('Cleanup refused or permission denied');
+    if (!cold && !/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable|QUEUE_TIMEOUT|HTTP 5\d\d/i.test(error))
+      throw Error('Cleanup request failed');
+    if (attempt === 3) throw Error(`${cold ? archiveFailure : 'Worker unavailable'} after 3 attempts`);
+    await pause(cold ? 2000 : 20000);
+  }
+}
+
+// ID groups are disjoint. A cursor can advance within a group but never
+// escapes the filter, even if a run disappeared between listing and retry.
+async function pass(ids) {
+  const request = { ...args };
+  if (ids) request.retry_run_ids = ids;
+  for (let i = 0; i < 60; i++) {
+    const d = await batch(request, ids ? persistent : retry);
+    if (!ids) last = d;
+    if (args.dry_run || d.done) return;
+    if (d.below_run_id) request.below_run_id = d.below_run_id;
+    else if (!d.stopped && !d.remaining) delete request.below_run_id;
+    if (d.stopped && i < 59) await pause(60000);
+  }
+  capped = true;
+}
+
+let fatal;
+try {
+  await pass();
+  const ids = [...retry];
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    const group = ids.slice(offset,offset+50);
+    retried += group.length;
+    await pass(group);
+  }
+} catch (e) { fatal = e; }
 say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`);
-say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
-if (args.dry_run) say(`- would process: ${last.candidates} runs`);
-else say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches; done: ${last.done}; errors in last batch: ${last.errors.length}`);
-if (missing) say(`- retained runs with missing logs (404): ${missing}`);
-if (gone) say(`- already gone (run or artifact list returned 404): ${gone}`);
-if (failures) say(`- errors across batches: ${failures}; retry from the top`);
-if (!args.dry_run && (!last.done || failures)) process.exit(1);
+if (last) say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
+if (args.dry_run && last) say(`- would process: ${last.candidates} runs`);
+if (!args.dry_run) {
+  say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches`);
+  say(`- archived: ${tot.archived}; expired: ${tot.expired}; logs_missing: ${missing.size}; already_gone: ${tot.gone}`);
+  say(`- retried: ${retried}; still failing: ${persistent.size}`);
+  if (capped) say('- batch cap reached; continues next run');
+}
+if (fatal) say(`**FAIL**: ${hide(fatal.message)}`);
+if (fatal || persistent.size) process.exitCode = 1;
