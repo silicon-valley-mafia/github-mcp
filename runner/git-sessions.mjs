@@ -28,7 +28,7 @@ import { remotePushBase, defaultMergeBase } from './git-push-base.mjs';
 import { matchingRefBase } from './ref-base-policy.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
-import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
+import { gitConnection, workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
 const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
 const NET_LFS = new Set(["push", "fetch", "pull"]);
@@ -413,11 +413,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sessions.delete(id);
     try { fs.rmSync(s.base, { recursive: true, force: true }); } catch {}
   }
+  function binding() {
+    const id=gitConnection();
+    if(!id) refuse('git session requires a trusted connection identity; reconnect and open a new session');
+    return id;
+  }
   function get(id) {
     sweep();
     const found = typeof id === "string" ? sessions.get(id) : null;
     const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
     if (!s) refuse(`git session "${id}" ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
+    // Before touching idle time, private worktree, command queue or pinned token.
+    if(!s.connection) refuse('git session has no connection binding; open a new session');
+    if(s.connection!==binding()) refuse('git session belongs to a different connection; open a new session');
     s.last = now();
     return s;
   }
@@ -435,7 +443,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   // bare "close one" left callers stuck). Session ids are never shown: only their owner may close them.
   function fullMessage() {
     const t = now();
-    const rows = [...sessions.values()].map((s) => {
+    const rows = [...sessions.values()].filter(s=>!s.internal && s.connection===gitConnection()).map((s) => {
       const idle = Math.max(0, t - s.last);
       const left = Math.max(1, Math.ceil((cfg.idleMs - idle) / 60000));
       const what = s.busy ? "running a command" : `idle ${Math.floor(idle / 60000)} min, expires in ~${left} min`;
@@ -460,6 +468,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_open(a = {}) {
+    const connection=binding();
     sweepGitCredentials(root);
     const owner = String(a.owner || ""), repo = String(a.repo || "");
     if (!NAME_RE.test(owner) || !REPO_RE.test(repo) || repo === "." || repo === "..") refuse("bad owner or repo");
@@ -484,8 +493,9 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     await ensureIdentity();
     const id = runTag + crypto.randomBytes(10).toString("hex"); // 24 hex: 4 = this runner (#172), 20 random
     const base = path.join(root, id);
-    const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
+    const s = { id, connection, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
     // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
+    // The pinned repository credential is accessible only via the bound session.
     s.tok = tokenFor ? await tokenFor(owner, repo, true).catch(() => null) : null;
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
@@ -688,11 +698,10 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       const evidence=await pushEvidence(s,branch);
       const {tip}=evidence;
       const selected=await verifyLanding(s,'HEAD',evidence,'a commit to push');
-      }
       for(const t of tags) {
         const ref=`refs/tags/${t}^{commit}`;
+        if((await git(s,['rev-parse','--verify','-q',ref])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
         await verifyLanding(s,ref,{base:selected},`tag ${t}`,true);
-        }
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
