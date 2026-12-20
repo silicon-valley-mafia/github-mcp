@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
+import { withCallContext, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -49,6 +49,24 @@ export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
   },{credentialKind,retries:0});
   return {
     internalToken:()=>extras.internalToken(),
+    // Use the same clean context, write intent and precedence as pool.fetch.
+    extraWriter:(role,full)=>runInternal(role,async()=>{
+      const [owner,repo]=full.split('/');
+      const target={owner,repo,write:true};
+      const rule=pool.ruleToken?.(target);
+      if(rule?.src)return null; // main and reserve already have fixed checks
+      const selected=rule || await pool.extraFor?.(target);
+      if(!selected)return null;
+      const name=rule?.error?extras.ruleFor(owner,repo)?.token:selected.name;
+      // Only a bounded administrative label may cross the alert boundary.
+      const safe=typeof name==='string' && /^(?:[a-z0-9_-]{1,32}|app:[a-z0-9-]{1,39})$/i.test(name) &&
+        !/(?:gh[pousr]_|github_pat_)/i.test(name) &&
+        ![selected.token,env.MCP_GH_PAT,env.RESERVE_PAT,env.AUDIT_LOG_TOKEN].some(t=>t && (t===name || (name.length>=6 && t.startsWith(name))));
+      const kind=rule?.error && ['main','reserve'].includes(name)?'repository rule '+name:
+        safe?'extra token '+name:'extra token';
+      if(rule?.error || !selected.token)return {kind,denied:true};
+      return {kind,client:fixed(selected.token,fetchImpl)};
+    },{inherit:false}),
     appLimited:()=>pool.storageAppLimited?.()===true,
     pinApp:()=>{
       const pinned=pool.pinStorageApp();

@@ -43,9 +43,9 @@ const hidden=status=>status===403 || status===404;
 const WRITER_DEADLINE_MS=6500;
 // Only local labels enter alerts. Never interpolate a response, exception or token.
 class WriterFailure extends Error {
-  constructor(kind,reason) {
+  constructor(kind,reason,skipCandidate=false) {
     super(`Storage rollover failed; writer check failed: ${kind} - ${reason}`);
-    this.kind=kind;this.reason=reason;
+    this.kind=kind;this.reason=reason;this.skipCandidate=skipCandidate;
   }
 }
 const limited=r=>r?.status===429 || (r?.status===403 &&
@@ -57,7 +57,7 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
   const signal=AbortSignal.timeout(WRITER_DEADLINE_MS);
   const opts={allow:[403,404],includeCredential:true,signal};
   let retries=0,kind,failed,anonymous=false;
-  const fail=reason=>{throw new WriterFailure(kind,reason);};
+  const fail=(reason,skip=false)=>{throw new WriterFailure(kind,reason,skip);};
   const request=async(client,method,url,body)=>{
     signal.throwIfAborted();
     if(!client)fail('not answering');
@@ -67,10 +67,10 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     if(r.status>=400 && !hidden(r.status))fail(failureReason(r));
     return r;
   };
-  const validate=d=>{
+  const validate=(d,pat=false)=>{
     if(!d || !eq(d.full_name,full))fail('wrong probe result');
-    if(!d.private || d.visibility!=='private')fail('repo not private');
-    if(!isPrivateRepo(full,d))fail('no access');
+    if(!d.private || d.visibility!=='private')fail('repo not private',pat);
+    if(!isPrivateRepo(full,d))fail('no access',pat);
   };
   async function proveApp(client,meta,pin) {
     let reason='not answering';
@@ -98,8 +98,25 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
   }
   let first;
   try {
-    for(const writer of writers) {
-      kind=writer.kind;
+    for(const source of writers) {
+      kind=source.kind;
+      let writer=source;
+      if(source.resolve) {
+        // Discovery can do I/O. Bound it by this same role deadline, and never
+        // start a late probe if discovery finishes after cancellation.
+        let abort;
+        const cancelled=new Promise((_,reject)=>{
+          abort=()=>reject(signal.reason);
+          signal.addEventListener('abort',abort,{once:true});
+        });
+        try {
+          signal.throwIfAborted();
+          writer=await Promise.race([source.resolve(full),cancelled]);
+        } finally {signal.removeEventListener('abort',abort);}
+        if(!writer)continue;
+        kind=writer.kind;
+        if(writer.denied)fail('no access');
+      }
       let client=writer.client,data;
       const meta=writer.pin?null:writer.metadata??await request(client,'GET',path);
       if(writer.pin || (writer.detect && meta.credentialKind==='app')) {
@@ -108,13 +125,13 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
         kind='App';
         [client,data]=await proveApp(client,meta,writer.pin);
       } else {
-        if(hidden(meta.status))fail('no access');
-        data=meta.data;validate(data);
+        if(hidden(meta.status))fail('no access',meta.status===404);
+        data=meta.data;validate(data,true);
         if(data.permissions?.push===undefined) {
           const proof=await request(client,'POST',path+'/git/blobs',blobBody);
           if(hidden(proof.status))fail('no access');
-          if(!confirmsBlob(proof))fail('wrong probe result');
-        } else if(data.permissions.push!==true)fail('no write access (push=false)');
+          if(!confirmsBlob(proof))fail('wrong probe result',true);
+        } else if(data.permissions.push!==true)fail('no write access (push=false)',true);
       }
       if(branch && branch!==data.default_branch) {
         const result=await request(client,'GET',path+'/branches/'+encodeURIComponent(branch));
@@ -134,14 +151,15 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
   }
 }
 export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
-  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,appLimited=()=>false,log=console.log}) {
+  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,extraWriter,appLimited=()=>false,log=console.log}) {
   function writersFor(role) {
     if(drill)return [{kind:'user PAT',client:credential(role),detect:true,drill:true}];
     if(role==='audit' && env.AUDIT_LOG_TOKEN)
       return [{kind:'user PAT (audit)',client:auditPat??credential(role)}];
     if(role!=='logs' && role!=='audit')return [{kind:'user PAT',client:credential(role)}];
     const route=parseInternalToken(internalToken()).value[role];
-    const reserve=route!=='user' && parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0;
+    // Internal user is a preference, not a ban on rate-limit fallback.
+    const reserve=parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0;
     const app=reserve && env.GH_APP_ID && env.GH_APP_PRIVATE_KEY;
     const user={kind:'user PAT',client:userPat??(app?admin:credential(role)),detect:!userPat && !app};
     const writers=[user];
@@ -150,9 +168,10 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       if(route==='reserve')writers.unshift(installation);else writers.push(installation);
     }
     if(reserve && env.RESERVE_PAT)writers.push({kind:'reserve PAT',client:reservePat});
+    if(route==='auto' && extraWriter)writers.push({kind:'extra token',resolve:full=>extraWriter(role,full)});
     return writers;
   }
-  const verifyWriter=(role,full,selecting=true)=>writerAccess(full,writersFor(role),{
+  const verifyWriter=(role,full,selecting=true,writers=writersFor(role))=>writerAccess(full,writers,{
     pause:probePause,log,appLimited,branch:!selecting && role==='audit' && env.AUDIT_LOG_BRANCH
   });
   const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
@@ -288,7 +307,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         }
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
-        let next;
+        let next,lastSkipped;
         for(let i=1;i<=(drill?1:20);i++) {
           const candidate=stem+'-'+(Number(suffix||0)+i),full=owner+'/'+candidate;
           check(validRepo(full),'invalid successor name');
@@ -308,11 +327,20 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
-          // Reuse the candidate read. Never create another repo to bypass a denied deployment PAT.
-          await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
-          for(const role of group)await verifyWriter(role,full);
+          // Reuse the candidate read. Only existing PAT-only candidates can be skipped.
+          const checks=group.map(role=>[role,writersFor(role)]);
+          const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
+          try {
+            await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
+            for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
+          } catch(e) {
+            if(hasApp || r.status===201 || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            lastSkipped=e;
+            continue;
+          }
           next=full;break;
         }
+        if(!next && lastSkipped)throw lastSkipped;
         check(next,'no private writable successor');
         const changes={};
         for(const role of group) {
