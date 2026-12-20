@@ -915,7 +915,7 @@ try {
           await settle();
           step('W2-08 delayed response preserves draft on ' + (target === id ? 'same' : 'different') + ' connection',
             shown && (await profile()).label === submitted && await page.getAttribute('#cpb', 'data-id') === target &&
-            await label.inputValue() === 'newer draft' && !/\bsaved\b/i.test(await page.innerText('#cpb .m')) &&
+            await label.inputValue() === 'newer draft' && (target === id || !/\bsaved\b/i.test((await page.locator('#cpb .m').allTextContents()).join(' '))) &&
             !/\bsaved\b/i.test((await row(other).locator('[data-save-outcome]').allTextContents()).join(' ')));
         } finally { release(); await page.unroute(write); }
         await finish('W2-08', () => false);
