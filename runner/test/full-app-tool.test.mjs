@@ -41,6 +41,22 @@ const ALL = { max_risk: 5, allow: [], deny: [] };
 const mk = (env = { WORKER_URL: "https://w" }) => { const t = fakeTokens(), g = fakeGitHub(); const x = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: t, fetchImpl: g.fetchImpl, env, ghFor: () => async () => ({ status: 200, data: {} }) }); return { t, g, run: x.tools.full_app, x }; };
 const as = (h, fn) => runWithContext(contextFromHeaders(h), fn);
 
+test('full_app falls back only to GH_REPO owner when configured owners are empty',async()=>{
+  for(const [ALLOWED_OWNERS,GH_REPO,expected] of [[undefined,'Me/r',['me']],['','ME/r',['me']],['  ','me/r',['me']],['friend','me/r',['friend']],['','',[]]]) {
+    const t=fakeTokens(), g=fakeGitHub();
+    const run=makeFullAppTool({appTokens:t,env:{WORKER_URL:'https://w',ALLOWED_OWNERS,GH_REPO},fetchImpl:g.fetchImpl}).tools.full_app;
+    await as(hdr(ALL),async()=>{
+      assert.deepEqual((await run({action:'accounts'})).accounts.map(x=>x.account),expected);
+      for(const owner of ['me','friend']) {
+        const result=run({command:'get-a-repository',params:{owner,repo:'r'}});
+        if(expected.includes(owner)) assert.equal((await result).account,owner);
+        else await assert.rejects(result,/ALLOWED_OWNERS/);
+      }
+      assert.deepEqual(t.minted.map(x=>x.account),expected);
+    });
+  }
+});
+
 test('full_app intersects case-insensitive deployment limits with approved installations and connection owners',async()=>{
   const t=fakeTokens(), g=fakeGitHub();
   const run=makeFullAppTool({appTokens:t,env:{WORKER_URL:'https://w',ALLOWED_OWNERS:'Me'},fetchImpl:g.fetchImpl}).tools.full_app;

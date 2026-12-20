@@ -6,7 +6,7 @@ import {signingRoot,signingStatus} from '../src/signing-key.js';
 import {sign,verify} from '../src/oauth.js';
 import {makeState,readState,confirmGate} from '../src/confirm.js';
 import {seal,unseal} from '../src/files.js';
-import {sealToken,openToken} from '../src/extra-tokens.js';
+import {sealToken,runnerTokens} from '../src/extra-tokens.js';
 
 const legacy={RUNNER_KEY:'transport-fixture-only-0123456789'};
 const separate={...legacy,SIGNING_KEY_MODE:'separate',MCP_SIGNING_KEY:'independent-fixture-only-12345678'};
@@ -33,10 +33,27 @@ test('default and explicit runner_key match pre-switch bytes; separate keys inva
     assert.deepEqual(await unseal(signingRoot(legacy),label,old,1000),obj);
     assert.equal(await unseal(next,label,old,1000),null);
   }
-  const record=await sealToken(legacy.RUNNER_KEY,'sample');
-  assert.equal(await openToken(signingRoot(legacy),record),'sample');
-  await assert.rejects(openToken(next,record));
-  assert.equal(await openToken(next,await sealToken(next,'new')),'new');
+  assert.equal(signingRoot({...legacy,SIGNING_KEY_MODE:''}),legacy.RUNNER_KEY);
+});
+
+test('changing signing mode preserves legacy stored PAT, App and device credentials without migration',async()=>{
+  const stored = value => sealToken(legacy.RUNNER_KEY,value);
+  const records = {tokens:[{name:'fixture-pat',...await stored('old-pat')},
+    {name:'fixture-app',kind:'app',app_id:'123',...await stored('old-app'),approved:{},user_signin:true,
+      user_tokens:{alice:{access:await stored('old-user')}}}]};
+  const STATE={get:async key=>key==='extra_tokens'?structuredClone(records):null};
+  for(const config of [legacy,separate,{...separate,MCP_SIGNING_KEY:undefined}]) {
+    const env={...config,STATE};
+    const result=await runnerTokens(env);
+    assert.equal(result.errors,undefined);
+    assert.equal(result.tokens[0].token,'old-pat');
+    assert.equal(result.tokens[1].key,'old-app');
+    assert.equal(result.tokens[1].users.alice.token,'old-user');
+    const response=await worker.fetch(new Request('https://worker.example/runner/tokens',{
+      headers:{'x-runner-key':legacy.RUNNER_KEY}}),env,{waitUntil(){}});
+    assert.equal(response.status,200);
+    assert.deepEqual((await response.json()).tokens,result.tokens);
+  }
 });
 
 test('no downgrade for invalid mode or missing, weak or reused Worker key',async()=>{
