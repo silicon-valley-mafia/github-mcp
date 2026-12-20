@@ -273,6 +273,25 @@ function fixture() {
   return { dir, bare, seed, g };
 }
 
+test('real git: diverged topic may retain workflows from its merge base or match the new default', {skip:!hasGit}, async t=>{
+  const {dir,bare,seed,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  fs.writeFileSync(path.join(work,'topic.txt'),'ordinary');
+  G(work,'add','-A');G(work,'commit','-m','topic change');
+  const workflow='.github/workflows/default.yml';
+  fs.mkdirSync(path.join(seed,'.github','workflows'),{recursive:true});
+  fs.writeFileSync(path.join(seed,workflow),'fixture\n');
+  G(seed,'add','-A');G(seed,'commit','-m','new default workflow');G(seed,'push',bare,'main');
+  const push=branch=>g.tools.git_push({session_id,owner:'me',repo:'r',branch});
+  // Topic differs from the default, but matches their common ancestor.
+  assert.equal((await push('from-common')).pushed,true);
+  await g.tools.git_session_write({session_id,files:[{path:workflow,text:'fixture\n'}]});
+  G(work,'add','-A');G(work,'commit','-m','same workflow as current default');
+  assert.equal((await push('from-default')).pushed,true);
+});
+
 test('real git: merge-only workflow on a tag is refused before publishing either ref', {skip:!hasGit}, async t=>{
   const {dir,bare,g}=fixture();
   t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
