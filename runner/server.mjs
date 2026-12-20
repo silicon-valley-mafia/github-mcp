@@ -38,8 +38,7 @@ import { makeAuditLog, withAudit, makeAuditAppend, auditSettings, makeCallTally 
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
 import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
 
-// #160 part 3: where the day rollups are read from - the same place the audit log writes them (repo or file sink).
-// null when the audit log or USAGE_ROLLUP is off (the page then says so).
+// Fixed clients for rollover only. Normal writes still use the live pool.
 export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
   return {
     internalToken:()=>extras.internalToken(),
@@ -47,10 +46,13 @@ export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
       const pinned=pool.pinStorageApp();
       return pinned ? makeGh('',pinned,{credentialKind:'app',retries:0}) : null;
     },
+    userPat:makeGh(env.MCP_GH_PAT,fetchImpl,{retries:0}),
     reservePat:env.RESERVE_PAT ? makeGh(env.RESERVE_PAT,fetchImpl,{retries:0}) : null
   };
 }
 
+// #160 part 3: where the day rollups are read from - the same place the audit log writes them (repo or file sink).
+// null when the audit log or USAGE_ROLLUP is off (the page then says so).
 export function makeServerUsageReader(audit, sink, auditGh, env = process.env, live) {
   const usage = usageSettings(env);
   if (!audit || !audit.enabled || !usage.on) return null;

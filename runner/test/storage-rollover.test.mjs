@@ -4,6 +4,7 @@ import {coordinate,registry} from '../../worker/src/storage-roles.js';
 import {makeRollover,workerControl} from '../storage-rollover.mjs';
 import {storageConfig,makeStorageWatch} from '../storage-watch.mjs';
 import {makeLogKeeper,logKeepConfig} from '../log-keeper.mjs';
+import {storageProofSources} from '../server.mjs';
 
 const source='me/art-1',next='me/art-3';
 function fixture(extra={}) {
@@ -286,7 +287,7 @@ async function checkFallback(kinds,configured=true) {
     return {status:201,credentialKind:'app',data:{sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'}};
   };
   const live=makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},
-    credential:role=>role==='logs'?writer:f.admin,log:line=>lines.push(line),
+    credential:role=>role==='logs'?writer:f.admin,pinApp:()=>writer,log:line=>lines.push(line),
     probePause:async ms=>{waits.push(ms);assert.equal(f.vars.get('LOG_KEEP_REPO'),source);}});
   const ok=await live.rotate(source);
   assert.deepEqual(f.creates,['art-3']);
@@ -324,3 +325,70 @@ test('configured App: PAT fallback at the final check aborts before publication'
   assert.ok(ops.includes('plan') && ops.includes('fail') && !ops.includes('commit'));
   assert.equal(reads,5);assert.equal(probes,1);assert.deepEqual(waits,[500,1000,2000]);
 });
+
+const appEnv={GH_APP_ID:'123',GH_APP_PRIVATE_KEY:'fixture-key'};
+for(const [name,extra,expectedPins,override] of [
+  ['logs=user',{INTERNAL_TOKEN:'logs=user'},0],
+  ['reserve off',{TOKEN_RESERVE_SWITCH_AT:'off'},0],
+  ['ID only',{GH_APP_PRIVATE_KEY:''},0],
+  ['key only',{GH_APP_ID:''},0],
+  ['fixed audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source,AUDIT_LOG_TOKEN:'fixed'},0],
+  ['reserve audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source},2],
+  ['live user overrides reserve',{},0,'logs=user'],
+  ['live reserve overrides user',{INTERNAL_TOKEN:'logs=user'},2,'logs=reserve']
+])test(`rollover writer detection: ${name}`,async()=>{
+  const f=fixture({...appEnv,...extra});
+  if(extra.AUDIT_LOG_REPO)f.vars.set('AUDIT_LOG_REPO',source);
+  let pins=0,routing=f.env.INTERNAL_TOKEN||'';
+  const pool={pinStorageApp(){
+    pins++;
+    return async(url,init)=>init.method==='GET'?Response.json(f.repos.get(next)):
+      Response.json({sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'},{status:201});
+  }};
+  const sources=storageProofSources(pool,{internalToken:()=>routing},f.env,async()=>Response.json(f.repos.get(next)));
+  const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,...sources,probePause:async()=>{}});
+  if(override)routing=override;
+  assert.equal(await live.rotate(source),true);
+  assert.equal(pins,expectedPins);
+});
+
+for(const mode of ['all writable','reserve denied','user denied','reserve missing push','reserve denied on recheck','App unavailable','App recovers']) {
+  test(`App plus reserve PAT: ${mode}`,async()=>{
+    const f=fixture({...appEnv,RESERVE_PAT:'B',MCP_GH_PAT:'P'}),calls=[],waits=[],ops=[];
+    let pins=0,routed=0;
+    const reply=(who,init)=>{
+      calls.push([who,init.method,init.signal]);
+      if(init.method==='POST')return Response.json({sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'},{status:201});
+      const denied=who==='app' || mode===who+' denied' ||
+        (who==='reserve' && mode==='reserve denied on recheck' && ops.includes('plan'));
+      const permissions=who==='reserve' && mode==='reserve missing push'?{}:{push:!denied};
+      return Response.json({...f.repos.get(next),permissions});
+    };
+    const pool={pinStorageApp(){
+      pins++;
+      if(mode==='App unavailable' || (mode==='App recovers' && pins===1))return null;
+      return (url,init)=>reply('app',init);
+    }};
+    const sources=storageProofSources(pool,{internalToken:()=>''},f.env,(url,init)=>
+      reply(init.headers.authorization==='Bearer B'?'reserve':'user',init));
+    const live=makeRollover({env:f.env,admin:f.admin,...sources,probePause:async ms=>waits.push(ms),
+      control:b=>{ops.push(b.op);return f.control(b);},credential:role=>{
+        if(role==='logs')routed++;
+        return f.admin;
+      }});
+    const ok=['all writable','reserve missing push','App recovers'].includes(mode);
+    assert.equal(await live.rotate(source),ok);
+    assert.equal(routed,0);assert.deepEqual(f.creates,['art-3']);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),ok?next:source);
+    assert.equal(ops.includes('fail'),!ok);assert.equal(ops.includes('commit'),ok);
+    assert.equal(!!live.stats().error,!ok);
+    assert.deepEqual(waits,mode==='App unavailable'?[500,1000,2000]:mode==='App recovers'?[500]:[]);
+    const one=['app GET','app POST','user GET'];
+    if(mode!=='user denied')one.push('reserve GET');
+    if(mode==='reserve missing push')one.push('reserve POST');
+    const rounds=mode==='App unavailable'?0:ok || mode==='reserve denied on recheck'?2:1;
+    assert.deepEqual(calls.map(([who,method])=>who+' '+method),Array(rounds).fill(one).flat());
+    assert.equal(new Set(calls.map(c=>c[2])).size,rounds);
+    assert.equal(pins,mode==='App unavailable'?4:mode==='App recovers'?3:rounds);
+  });
+}

@@ -101,7 +101,7 @@ async function writerAccess(client,full,{pause,requireApp,log,allowMissingPat=tr
   }
 }
 export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
-  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,reservePat,log=console.log}) {
+  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat=admin,reservePat,log=console.log}) {
   // Match internal routing, including live Worker overrides, not current quota.
   const requiresApp=role=>!drill && (role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)) &&
     !!(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY) &&
@@ -112,7 +112,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
     const branch=!allowMissingPat && role==='audit' && env.AUDIT_LOG_BRANCH;
     const data=await writerAccess(requireApp?null:credential(role),full,{
       pause:probePause,requireApp,log,allowMissingPat,pinApp,branch:requireApp && branch,
-      pats:requireApp ? (env.RESERVE_PAT ? [admin,reservePat] : [admin]) : []
+      pats:requireApp ? (env.RESERVE_PAT ? [userPat,reservePat] : [userPat]) : []
     });
     if(!requireApp && data && branch && branch!==data.default_branch)
       await credential(role)('GET',`/repos/${full}/branches/${encodeURIComponent(branch)}`);
