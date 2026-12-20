@@ -65,7 +65,14 @@ export async function coordinate(storage,b,now=Date.now()) {
     if(b.op==='plan'&&!validPlan(b.plan))return {error:'Invalid storage plan',stale:true};
     if(b.op==='lateFailure') {
       if(!validRepo(b.source))return {stale:true};
-      s.last={source:b.source,at:now,ok:false,late:true};
+      // The revision read at report time alone cannot detect an intervening
+      // commit that finished before the report even arrived.
+      const origin=s.claims?.find(c=>c.lease===b.lease);
+      s.lastLateFailure={source:b.source,at:now,ok:false,late:true};
+      if(!s.last || (origin && origin.revision===s.revision && origin.status===(s.statusGeneration||0) &&
+          origin.order>(s.lastOrder||0) && origin.at>=s.last.at)) {
+        s.last=s.lastLateFailure;s.lastOrder=origin?.order||0;
+      }
       if(b.current && b.revision===s.revision && !s.manual && !s.plan && !s.writerRetries?.[b.source.toLowerCase()])remember(s,b);
       await tx.put('rollover',s);return {...view(),late:true};
     }
@@ -86,6 +93,7 @@ export async function coordinate(storage,b,now=Date.now()) {
     } else if (b.op==='claim') {
       if (s.until>now || b.revision!==s.revision || (s.plan&&b.workerManaged)) return {busy:true};
       delete s.manual;
+      s.claimOrder=(s.claimOrder||0)+1;
       s.lease=crypto.randomUUID();
     } else if (!b.lease || b.lease!==s.lease || s.until<=now) return {stale:true};
     else if (b.op==='dropWriterRetry') {
@@ -109,7 +117,7 @@ export async function coordinate(storage,b,now=Date.now()) {
       delete s.plan;
       delete s.lease;
     } else if(b.op==='blocked'&&s.plan) {
-      s.problem=b.invalid?'Invalid stored plan':s.edited?'Manual change since failed recovery':'Could not read or restore Actions variables';
+      s.problem=b.invalid?'Invalid stored plan':s.edited?'Manual change since failed recovery':({read:'Could not read Actions variables',write:'Could not restore Actions variables',verify:'Restored variables did not match'})[b.phase]||'Recovery not confirmed';
       delete s.lease;
     } else if (b.op==='unlock' && (!s.plan||s.manual)) {
       if(s.manual){
@@ -133,9 +141,22 @@ export async function coordinate(storage,b,now=Date.now()) {
       }
       delete s.lease;
     } else if (b.op!=='renew') return {stale:true};
+    if(b.op==='claim')s.claims=[...(s.claims||[]),{lease:s.lease,revision:s.revision,at:now,
+      order:s.claimOrder,status:s.statusGeneration||0}].slice(-8);
+    if(b.op==='commit'||b.op==='fail')s.statusGeneration=(s.statusGeneration||0)+1;
+    let notice;
+    if(b.op==='plan')delete s.recoveryNotice;
+    if(b.op==='blocked'||b.op==='clear'||b.recovery&&['commit','fail'].includes(b.op)) {
+      const reason=b.op==='blocked'?s.problem:'';
+      const prior=s.recoveryNotice;
+      const notify=prior?.outcome!==b.op||prior.reason!==reason||
+        (b.op==='blocked'&&now-prior.at>=3600000);
+      if(notify)s.recoveryNotice={outcome:b.op,reason,at:now};
+      notice={notify,reason};
+    }
     s.until=s.lease ? now+120000 : 0;
     await tx.put('rollover',s);
     const retry=b.op==='claim' && validRepo(b.source) && s.writerRetries?.[b.source.toLowerCase()];
-    return {...view(),lease:s.lease,plan:s.plan,...(s.edited&&s.plan?{edited:true}:{}),...(retry?{writerRetry:retry}:{})};
+    return {...view(),...notice,lease:s.lease,plan:s.plan,...(s.edited&&s.plan?{edited:true}:{}),...(retry?{writerRetry:retry}:{})};
   });
 }

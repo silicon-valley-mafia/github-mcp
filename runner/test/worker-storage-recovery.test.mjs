@@ -19,7 +19,7 @@ async function fixture(values={}){
   const io={command,event:text=>events.push(text),refresh:()=>events.push('refresh'),read:()=>({values:{...values}}),
     write:(k,v)=>{writes.push(k);if(v)values[k]=v;else delete values[k];return 'ok';}};
   const {lease}=await command({op:'claim',revision:0,source});
-  return {command,events,writes,io,lease,state:()=>state,expire:()=>{now+=120001;},stage:()=>command({op:'plan',lease,plan})};
+  return {command,events,writes,io,lease,state:()=>state,expire:(ms=120001)=>{now+=ms;},stage:()=>command({op:'plan',lease,plan})};
 }
 for(const [label,values,ok,count] of [['after',plan.changes,true,0],['before',plan.vars,false,0],['mixed',{LOG_KEEP_REPO:'o/third',LOG_KEEP_REPO_OLD:source},false,2]])test('recovery: '+label,async()=>{
   const f=await fixture({...values});await f.stage();f.expire();
@@ -50,7 +50,7 @@ for(const mode of ['same','changed','race','offline'])test('late report: '+mode,
     if(mode==='race'){await f.command({op:'plan',plan,lease:fresh.lease});await f.command({op:'commit',lease:fresh.lease});}
     if(mode==='offline')throw Error('offline');return {values:{LOG_KEEP_REPO:mode==='changed'?next:source}};
   });
-  assert.ok(answer.late);assert.equal(answer.last.ok,false);assert.equal(answer.lease,undefined);
+  assert.ok(answer.late);assert.equal(answer.last.ok,mode==='race');assert.equal(f.state().lastLateFailure.ok,false);assert.equal(answer.lease,undefined);
   assert.equal(f.state().moves.length,mode==='race'?1:0);if(mode!=='race')assert.equal(f.state().lease,fresh.lease);
   assert.deepEqual(f.state().writerRetries?.[source],mode==='same'?writerRetry:undefined);
 });

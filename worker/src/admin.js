@@ -30,7 +30,13 @@ export function recoverStorage(env,call,request) {
     refresh:()=>Promise.allSettled(['a','b'].map(layer=>call?.(env,'refresh',null,null,layer)))},request);
 }
 export function backstopAlerts(state) {
-  return state?.last&&state.failed_at?[{level:state.done?'info':'warn',text:'Weekly housekeeping backstop last failure at '+state.failed_at+': '+state.last}]:[];
+  const alerts=[];
+  if(state?.partial){
+    const counts=Object.entries(state.reason_counts||{}).map(([reason,n])=>reason+': '+n);
+    alerts.push({level:'warn',text:'Weekly housekeeping partial — '+(counts.join(', ')||'see the run summary')});
+  }
+  if(state?.last&&state.failed_at)alerts.push({level:state.done?'info':'warn',text:'Weekly housekeeping backstop last failure at '+state.failed_at+': '+state.last});
+  return alerts;
 }
 import {archiveAccess} from './pc-inbox-archive.js';
 const pcRotationReason='Rotate now requires a hosted Actions runner; PC_PROVIDER=on disables runner rotation.';

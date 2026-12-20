@@ -20,7 +20,7 @@ export async function lateFailure(command,env,b,read) {
     const names=b.failedRoles??Object.keys(roles);
     current=!error&&Array.isArray(names)&&names.some(k=>Object.hasOwn(roles,k)&&eq(live[k].repo,b.source));
   } catch {} // Keep the alert even if the pointer cannot be proven.
-  return command({op:'lateFailure',source:b.source,writerRetry:b.writerRetry,current,revision});
+  return command({op:'lateFailure',lease:b.lease,source:b.source,writerRetry:b.writerRetry,current,revision});
 }
 export async function reconcile({command,read,write,event,refresh},request={}) {
   const info=await command({op:'inspect'});
@@ -29,13 +29,15 @@ export async function reconcile({command,read,write,event,refresh},request={}) {
   if(request.action&&request.confirm!==(clear?'CLEAR '+info.source:'resolve'))return {error:'Confirmation required.'};
   const claim=await command({op:clear?'clear':'recover',revision:info.revision});
   if(claim.busy)return {error:'Plan changed or active. Refresh first.'};
-  let outcome='cleared; kept live pointers',error;
+  let outcome='cleared; kept live pointers',error,notify=claim.notify!==false,phase='read';
   if(!clear){
     const {lease,plan,edited}=claim;
     const invalid=!validPlan(plan,false);
     const step=async op=>{
-      const answer=await command({op,lease,source:info.source,rolledBack:op==='fail',invalid});
+      const answer=await command({op,lease,source:info.source,rolledBack:op==='fail',invalid,recovery:true,phase});
       if(answer.stale||answer.error)throw Error('Lease lost');
+      if(op!=='renew')notify=answer.notify!==false;
+      return answer;
     };
     try {
       if(invalid)throw Error('Invalid plan');
@@ -53,19 +55,22 @@ export async function reconcile({command,read,write,event,refresh},request={}) {
         const mixed=!matches(live,plan.vars);
         if(mixed){
           if(edited)throw Error('Manual override');
+          phase='write';
           for(const k of keys.reverse())if((live[k]??null)!==plan.vars[k]){
             await step('renew');
             if((await write(k,plan.vars[k]??'')).startsWith('error'))throw Error('Restore failed');
           }
+          phase='verify';
           if(!matches(await load(),plan.vars))throw Error('Verification failed');
         }
         await step('fail');outcome=mixed?'restored previous variables':'already rolled back';
       }
     } catch {
-      await step('blocked').catch(()=>{});
-      outcome='recovery not confirmed';error='Check Actions variables and permissions. Refresh before retrying.';
+      notify=false;
+      const blocked=await step('blocked').catch(()=>null);
+      outcome=blocked?.reason||'recovery not confirmed';error='Check Actions variables and permissions. Refresh before retrying.';
     }
   }
-  await Promise.allSettled([event(`Storage ${info.source} to ${info.next}: ${outcome}`),refresh()]);
+  if(notify)await Promise.allSettled([event(`Storage ${info.source} to ${info.next}: ${outcome}`),refresh()]);
   return error?{error}:{ok:true,outcome};
 }
