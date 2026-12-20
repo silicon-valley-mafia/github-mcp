@@ -627,6 +627,43 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     });
   }
 
+  // Both entry points verify the actual remote before comparing any paths.
+  async function pushEvidence(s,branch) {
+    return remotePushBase(argv=>git(s,argv),branch,async()=>{
+      if(!gh || s.repo.endsWith('.wiki'))return null;
+      return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
+    },s.internal ? 'refs/mcp/verified-target' : null);
+  }
+
+  // Compare the actual outgoing commit, not HEAD (transfer has no checkout).
+  // Guard checks never trim, line-split or accept incomplete Git output.
+  async function verifyLanding(s,ref,{tip,base},what,tag=false) {
+    if(workflowsAllowed())return base;
+    const tool=s.internal?'git_branch_transfer':'git_push';
+    const guarded=async argv=>{
+      const result=await git(s,argv);
+      if(result.code!==0 || result.truncated || (result.stdout && !result.stdout.endsWith('\0')))
+        refuse(`${tool}: cannot verify ${what}; nothing pushed`);
+      return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
+    };
+    const changes=async (candidate,treeOnly=false)=>{
+      const tree=candidate ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',candidate,ref,'--']
+        : ['ls-tree','-r','--name-only','-z',ref,'--'];
+      const changed=await guarded(tree);
+      if(changed || treeOnly)return changed;
+      return guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(candidate?['--not',candidate]:[]),'--']);
+    };
+    let selected=base, bad;
+    if(!tag && !tip && base) {
+      selected=await matchingRefBase(base,
+        def=>defaultMergeBase(argv=>git(s,argv),def,ref),
+        async candidate=>{bad=await changes(candidate,true);return !bad;});
+      if(!selected && !bad)refuse(`${tool}: cannot verify guarded tree; nothing pushed`);
+    } else bad=await changes(base);
+    if(bad)refuse(`${tool}: ${what} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+    return selected;
+  }
+
   async function git_push(a = {}) {
     const denied = uncheckableWriteRefusal("git_push"); // TODO 376b: like the Worker (protected paths)
     if (denied) refuse(denied);
@@ -648,50 +685,13 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
-        if(!gh || s.repo.endsWith('.wiki'))return null;
-        return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
-      });
-      const wfOk=workflowsAllowed();
-      const guarded=async (argv,what)=>{
-        const result=await git(s,argv);
-        if(result.code!==0 || result.truncated) refuse(`git_push: cannot verify ${what}; nothing pushed`);
-        return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
-      };
-      // A merge can introduce paths absent from ordinary per-commit name lists.
-      // Existing branches, tags and unknown defaults retain history checks.
-      const changes=async (ref,base,what,treeOnly=false)=>{
-        const tree=base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,ref,'--']
-          : ['ls-tree','-r','--name-only','-z',ref,'--'];
-        const changed=await guarded(tree,what);
-        if(changed || treeOnly)return changed;
-        return await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
-      };
-      let selected=null;
-      if(!wfOk) {
-        let bad;
-        if(!tip && base) {
-          // API parity: the guarded landing tree, not the history of the
-          // source branch, decides whether the new ref is permitted.
-          selected=await matchingRefBase(base,
-            def=>defaultMergeBase(argv=>git(s,argv),def),
-            async candidate=>{
-              bad=await changes('HEAD',candidate,'a commit to push',true);
-              return !bad;
-            });
-          if(!selected && !bad) refuse('git_push: cannot verify guarded tree; nothing pushed');
-        } else {
-          selected=base;
-          bad=await changes('HEAD',base,'a commit to push');
-        }
-        if(bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+      const evidence=await pushEvidence(s,branch);
+      const {tip}=evidence;
+      const selected=await verifyLanding(s,'HEAD',evidence,'a commit to push');
       }
       for(const t of tags) {
         const ref=`refs/tags/${t}^{commit}`;
-        if((await git(s,['rev-parse','--verify','-q',ref])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
-        if(!wfOk) {
-          const bad=await changes(ref,selected,`tag ${t}`);
-          if(bad) refuse(`git_push: tag ${t} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+        await verifyLanding(s,ref,{base:selected},`tag ${t}`,true);
         }
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
@@ -777,18 +777,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         checkSize(s);
         await step(["config", "remote.origin.promisor", "true"], "preparing the target fetch");
         await step(["config", "remote.origin.partialclonefilter", "blob:none"], "preparing the target fetch");
-        const tf = await git(s, ["fetch", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/*:refs/remotes/origin/*"], 110000);
+        const tf = await git(s, ["fetch", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/*:refs/mcp/count/*"], 110000);
         if (tf.code !== 0) throw fail(`fetching the target ${to}/${tr}`, tf);
         checkSize(s);
         const srcSha = await step(["rev-parse", "refs/mcp/source^{commit}"], "reading the source tip");
-        const tv = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${tb}^{commit}`]);
-        const prev = tv.code === 0 && /^[0-9a-f]{40,64}$/.test(tv.stdout.trim()) ? tv.stdout.trim() : null;
+        const evidence=await pushEvidence(s,tb);
+        const prev=evidence.tip;
+        checkSize(s);
         const result = (extra) => ({ mode, source: { owner: so, repo: sr, branch: sb, commit: srcSha }, target: { owner: to, repo: tr, branch: tb, previous: prev, ...extra.target }, ...extra.rest });
-        const wfCheck = (names, what) => {
-          if (workflowsAllowed()) return;
-          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(to, tr, p)); // + G8
-          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; ${guardedText(to, tr, bad)}`);
-        };
         let newSha, commits;
         if (mode === "history") {
           if (prev === srcSha) {
@@ -799,10 +795,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
             if (anc.code === 1) refuse(`git_branch_transfer: target branch "${tb}" already exists in ${to}/${tr} with commits that are not in the source; history mode never rewrites a branch (pick another target branch, or use mode "snapshot" to add one commit on top)`);
             if (anc.code !== 0) throw fail("comparing the branches", anc);
           }
-          wfCheck(await step(["log", "--format=", "--name-only", srcSha, "--not", "--remotes=origin"], "listing the commits to push"), "a commit to push");
-          // G8 review: commits already on another target branch are not listed above; the target's real change is prev..src
-          if (prev) wfCheck(await step(["diff", "--name-only", "--no-renames", prev, srcSha], "comparing with the target branch"), "the transfer");
-          commits = Number(await step(["rev-list", "--count", srcSha, "--not", "--remotes=origin"], "counting the commits"));
+          // The all-head snapshot is for counts only, never permission evidence.
+          commits = Number(await step(['rev-list','--count',srcSha,'--not','--glob=refs/mcp/count/*'],'counting the commits'));
           newSha = srcSha;
         } else {
           const tree = await step(["rev-parse", `${srcSha}^{tree}`], "reading the source tree");
@@ -810,11 +804,11 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           if (baseTree === tree) {
             return result({ target: { commit: prev, tree }, rest: { transferred: false, note: "the target branch already has exactly these files; nothing to do", commits_pushed: 0, source_deleted: false } });
           }
-          wfCheck(await step(["diff-tree", "-r", "--name-only", "--no-renames", baseTree, tree], "comparing the trees"), "the snapshot");
           const msg = a.message || `Snapshot of ${so}/${sr} ${sb} (${srcSha.slice(0, 12)})`;
           newSha = await step(["commit-tree", tree, ...(prev ? ["-p", prev] : []), "-m", msg], "creating the snapshot commit");
           commits = 1;
         }
+        await verifyLanding(s,newSha,evidence,mode==='history'?'a commit to push':'the snapshot');
         // Git LFS: download from the source, upload to the target, before the push (GitHub needs the objects first).
         const pre = await lfsArgs();
         let wantLfs = a.lfs === true;
@@ -832,7 +826,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           await step(["lfs", "push", "origin", "refs/heads/mcp-transfer-out"], "uploading Git LFS objects", 110000);
           lfsDone = true;
         }
-        const p = await git(s, ["push", "--porcelain", "origin", `${newSha}:refs/heads/${tb}`], 110000);
+        const p = await git(s, ['push','--porcelain',`--force-with-lease=refs/heads/${tb}:${prev || ''}`,'origin',`${newSha}:refs/heads/${tb}`], 110000);
         stats.pushes++;
         if (p.code !== 0) {
           const msg = `${p.stdout}\n${p.stderr}`.trim();
