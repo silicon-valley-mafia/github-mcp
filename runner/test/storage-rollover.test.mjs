@@ -39,7 +39,9 @@ function fixture(extra={}) {
     }
     if(url==='/orgs/me/repos'){
       assert.equal(body.private,true);assert.equal(body.auto_init,true);
-      f.creates.push(body.name);repos.set('me/'+body.name,repo('me/'+body.name));return {status:201};
+      f.creates.push(body.name);
+      const data={...repo('me/'+body.name),id:100+f.creates.length,description:body.description};
+      repos.set(data.full_name,data);return {status:201,data};
     }
     if(url.endsWith('/contents'))return {data:[{type:'file',name:'README.md'}]};
     const d=repos.get(url.slice(7));return d?{data:d}:{status:404};
@@ -436,7 +438,8 @@ async function routedCheck({route='auto',role='logs',fixed=false,noApp=false,off
   const alert=live.stats().error;
   assert.doesNotMatch([alert,...lines].join('\n'),/fixture-private|Bearer|user-fixture|reserve-fixture|audit-fixture/);
   if(failAt) {
-    assert.equal(alert,`Storage rollover failed; writer check failed: ${failAt} - ${reason}`);
+    const hint=fixed || noApp || off?`; grant write access to ${next} for ${failAt}`:'';
+    assert.equal(alert,`Storage rollover failed; writer check failed: ${failAt} - ${reason}${hint}`);
     const errors=lines.filter(line=>line.includes('failed='));
     assert.equal(errors.length,1);assert.match(errors[0],/^storage writer check duration_ms=\d+ retries=\d+ failed=/);
     assert.ok(errors[0].endsWith(`failed=${failAt}:${reason}`));
@@ -562,7 +565,7 @@ test('writer deadline attributes timeout to the active writer without exception 
     userPat:async()=>{controller.abort(Error('private-fixture'));return {status:200,data:f.repos.get(next)};},
     log:(...parts)=>lines.push(parts.join(' '))});
   assert.equal(await live.rotate(source),false);
-  assert.match(live.stats().error,/user PAT - not answering within 6\.5 s$/);
+  assert.match(live.stats().error,/user PAT - not answering within 6\.5 s; grant write access to me\/art-3 for user PAT$/);
   assert.match(lines.at(-1),/failed=user PAT:not answering within 6\.5 s$/);
   assert.doesNotMatch([...lines,live.stats().error].join(' '),/private-fixture/);
 });
@@ -582,7 +585,7 @@ for(const [token,limited] of [['main',true],['reserve',true],['reserve',false],[
     assert.equal(await live.rotate(source),false);
     const kind=(['main','reserve'].includes(token)?'repository rule ':'extra token ')+token;
     const reason=limited?'rate limited':'no access';
-    assert.equal(live.stats().error,`Storage rollover failed; writer check failed: ${kind} - ${reason}`);
+    assert.equal(live.stats().error,`Storage rollover failed; writer check failed: ${kind} - ${reason}; grant write access to ${next} for ${kind}`);
     assert.ok(lines.at(-1).endsWith(`failed=${kind}:${reason}`));
     assert.doesNotMatch(lines.join(' '),/fixture/);
     assert.equal(f.vars.get('LOG_KEEP_REPO'),source);assert.deepEqual(f.creates,['art-3']);
@@ -590,7 +593,7 @@ for(const [token,limited] of [['main',true],['reserve',true],['reserve',false],[
 }
 
 for(const app of [false,true])for(const mode of ['deployment push','deployment blob','role name']) {
-  test(`${mode} mismatch: ${app?'App group aborts':'PAT only skips'}`,async()=>{
+  test(`${mode} mismatch: ${app?'App group aborts':'PAT skips only existing candidates'}`,async()=>{
     const f=fixture(app?{...appEnv,INTERNAL_TOKEN:'logs=user'}:{});
     const existing='me/art-2',nameMismatch=mode==='role name';
     if(nameMismatch)f.repos.set(existing,{...f.repos.get(source),full_name:existing,size:1});
@@ -604,10 +607,11 @@ for(const app of [false,true])for(const mode of ['deployment push','deployment b
     const userPat=async(method,url)=>url===`/repos/${existing}`?
       {data:{...f.repos.get(existing),full_name:'me/different'}}:f.admin(method,url);
     const live=makeRollover({env:f.env,admin,control:f.control,credential:()=>f.admin,userPat,probePause:async()=>{}});
-    assert.equal(await live.rotate(source),!app);
-    assert.deepEqual(f.creates,nameMismatch?(app?[]:['art-3']):(app?['art-3']:['art-3','art-4']));
-    assert.equal(f.vars.get('LOG_KEEP_REPO'),app?source:nameMismatch?next:'me/art-4');
-    if(app)assert.match(live.stats().error,/user PAT - (wrong probe result|no write access)/);
+    const ok=nameMismatch && !app;
+    assert.equal(await live.rotate(source),ok);
+    assert.deepEqual(f.creates,nameMismatch && app?[]:['art-3']);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),ok?next:source);
+    if(!ok)assert.match(live.stats().error,/user PAT - (wrong probe result|no write access)/);
     else assert.equal(live.stats().error,null);
   });
 }
@@ -618,5 +622,71 @@ test('a role PAT name mismatch on a newly created repo still aborts',async()=>{
     userPat:async()=>({data:{...f.repos.get(next),full_name:'me/different'}})});
   assert.equal(await live.rotate(source),false);assert.deepEqual(f.creates,['art-3']);
   assert.match(live.stats().error,/user PAT - wrong probe result/);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+});
+
+for(const cap of [undefined,'2','5'])test(`new PAT denial stops immediately, retry adopts same ID: cap=${cap}`,async()=>{
+  const marker='private-fixture-value',lines=[],ids=[],deletes=[];
+  const f=fixture({GITHUB_REPOSITORY_ID:'123',STORAGE_ROLLOVER_MAX_CREATES:cap,MCP_GH_PAT:marker});
+  let granted=false;
+  const admin=async(method,url,body,opts)=>{
+    if(method==='DELETE')deletes.push(url);
+    const response=await f.admin(method,url,body,opts);
+    if(method==='GET' && url==='/repos/'+next && response.data){
+      ids.push(response.data.id);
+      return {data:{...response.data,message:marker,permissions:{push:granted}}};
+    }
+    return response;
+  };
+  const runner=()=>makeRollover({env:f.env,admin,control:f.control,credential:()=>admin,log:(...p)=>lines.push(p.join(' '))});
+  const first=runner();
+  assert.equal(await first.rotate(source),false);assert.deepEqual(f.creates,['art-3']);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+  assert.equal(first.stats().error,'Storage rollover failed; writer check failed: user PAT - no write access (push=false); grant write access to me/art-3 for user PAT');
+  assert.ok(![first.stats().error,...lines].join(' ').includes(marker));
+  assert.equal(f.repos.get(next).description,'github-mcp rollover / deployment 123');
+  const id=f.repos.get(next).id;f.creates.length=0;ids.length=0;
+  f.repos.delete('me/art-2'); // even a new gap must not displace a pending retry
+  assert.equal(await runner().rotate(source),false);assert.deepEqual(f.creates,[]);
+  granted=true;
+  const retry=runner();assert.equal(await retry.rotate(source),true);
+  assert.deepEqual(f.creates,[]);assert.deepEqual(deletes,[]);
+  assert.ok(ids.length>=3 && ids.every(value=>value===id));
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),next);assert.equal(retry.stats().error,null);
+});
+
+for(const [raw,limit,warning] of [[undefined,1,false],['',1,false],['1',1,false],['2',2,false],['5',5,false],
+  ['0',1,true],['6',1,true],['1.5',1,true],['-2',1,true],['invalid-secret',1,true]]) {
+  test(`creation budget ${String(raw)}: limits POSTs, not existing candidate reads`,async()=>{
+    const f=fixture({STORAGE_ROLLOVER_MAX_CREATES:raw}),lines=[];
+    const later='me/art-10';f.repos.set(later,{...f.repos.get(source),full_name:later,size:1});
+    const admin=async(...args)=>{
+      const r=await f.admin(...args);
+      if(r.status===201)r.data.size=65; // structural rejection, not a writer failure
+      return r;
+    };
+    const live=makeRollover({env:f.env,control:f.control,admin,credential:()=>admin,log:line=>lines.push(line)});
+    assert.equal(await live.rotate(source),true);assert.equal(f.creates.length,limit);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),later);
+    assert.equal(lines.filter(l=>l.includes('Warning: invalid STORAGE_ROLLOVER_MAX_CREATES')).length,warning?1:0);
+    assert.doesNotMatch(lines.join(' '),/invalid-secret/);
+  });
+}
+
+for(const change of ['id','tag','public','archived','size','contents','missing'])test(`failed writer retry rejects changed ${change}`,async()=>{
+  const f=fixture({GITHUB_REPOSITORY_ID:'123'});
+  const first=makeRollover({env:f.env,control:f.control,admin:f.admin,credential:()=>f.admin,
+    userPat:async()=>({data:{...f.repos.get(next),permissions:{push:false}}})});
+  assert.equal(await first.rotate(source),false);
+  const repo=f.repos.get(next);
+  if(change==='id')repo.id++;
+  if(change==='tag')repo.description='other';
+  if(change==='public')repo.private=false;
+  if(change==='archived')repo.archived=true;
+  if(change==='size')repo.size=65;
+  if(change==='missing')f.repos.delete(next);
+  const admin=async(...args)=>change==='contents' && args[1].endsWith('/contents')?{data:[{type:'file',name:'other'}]}:f.admin(...args);
+  const retry=makeRollover({env:f.env,control:f.control,admin,credential:()=>admin});
+  assert.equal(await retry.rotate(source),false);assert.deepEqual(f.creates,['art-3']);
   assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
 });
