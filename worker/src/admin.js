@@ -22,7 +22,7 @@ import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonica
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
-import {connectionDraft} from './connection-draft.js';
+import {connectionDraft,pageBuild} from './connection-draft.js';
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
 import {storageCommand,reconcile,withOwner} from './storage-recovery.js';
 export function recoverStorage(env,call,request) {
@@ -715,11 +715,11 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
-  if (path === "/admin" && request.method === "GET") return page(loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
+  if (path === "/admin" && request.method === "GET") return page(pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(pageBuild(env), loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -991,6 +991,12 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = await readBody(request);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
+    // Check both preconditions before seeding or touching stored policy.
+    if (!b.restore && !b.dismiss_restore && (b.reset || b.profile)) {
+      if (b.base === undefined) return j({error:'base required (reload the admin page)'},400);
+      if (!b.base || typeof b.base !== 'object' || Array.isArray(b.base)) return j({error:'Invalid connection baseline'},400);
+      if (b.page_build !== pageBuild(env)) return j({error:'page outdated - reload',code:'page_outdated'},409);
+    }
     // gaAA01 N5: refuse a profile-less save BEFORE anything is written (seeding below can write)
     if (!b.reset && !b.restore && !b.dismiss_restore && (!b.profile || typeof b.profile !== "object" || Array.isArray(b.profile))) return j({ error: "profile (object) is required; to reset send reset: true" }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -1010,8 +1016,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     // #138 edit-conflict guard: the page sends the profile it showed (base). If the stored one differs (another tab,
     // an emergency stop, a PROFILES_CONFIG deploy, an OAuth restore), refuse instead of silently overwriting it.
-    if (b.base !== undefined) {
-      if (!b.base || typeof b.base !== 'object' || Array.isArray(b.base)) return j({error:'Invalid connection baseline'},400);
+    {
       const original=normalizeProfile(b.base,before.tier);
       const changed=Object.keys(before).filter(k=>JSON.stringify(original[k])!==JSON.stringify(before[k]));
       if (changed.length) return j({error:'this connection was changed since you opened it. Review the differences before saving.',code:'stale',current:before,changed},409);
@@ -1454,7 +1459,7 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
+function page(buildId, mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
   const showFallback=pc && (view==='maintenance'||view==='all');
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const showInbox=inbox && (V==='maintenance'||V==='all');
@@ -1643,6 +1648,7 @@ const readExpiry=(original,input)=>original===undefined?localToIso(input.value):
 function expiryInput(ev){if(ev.target.dataset.k==='expires_at')exactExpiry=undefined;}
 $('cp').addEventListener('input',expiryInput);
 $('cp').addEventListener('change',expiryInput);
+const editorBuild=${JSON.stringify(buildId)};
 const editor=(${connectionDraft.toString()})(fapT);
 let listGeneration=0;
 function edited(){dirty=true;editor.edit();const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
@@ -1679,11 +1685,11 @@ function conflictView(box,id,mine,theirs,reason){
         if(choice==='theirs'){
           const input=Array.from(box.querySelectorAll('[data-k]')).find(el=>el.dataset.k===key);
           const value=theirs[key];
-          if(key==='enabled')input.checked=value;
-          else if(key==='label')input.value=value;
-          else if(key==='expires_at'){exactExpiry=value??null;input.value=isoToLocal(value);}
-          else if(key==='oauth_idle_days'&&input)input.value=value===0?'off':value??'';
-          else fill(box,{[key]:value});
+          if(!editor.takeField(input,key,value,isoToLocal,fields=>fill(box,fields))){
+            box.querySelector('.m').textContent='Field unavailable: '+key+'. Draft kept. Reload before saving.';
+            return;
+          }
+          if(key==='expires_at')exactExpiry=value??null;
         }
         editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();
       };
@@ -1843,6 +1849,7 @@ if(a==="wfoff"){g("workflow_writes").value="off";pkSync(tr);edited();return}
 if(a==="reset"){const rr=rowsById[id]||{};const ac=assessChange("connection.reset",editor.base||{},null,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const it=ac.items.map((x)=>(x.level==="danger"?"!! ":x.level==="warn"?"! ":"")+x.text);if(!confirm("Reset this connection to the server default? Its stored settings (limits, repos, end date, on/off) are removed - this can give it MORE access. Earlier versions stay in its history."+(it.length?"\\n\\nWhat changes:\\n- "+it.join("\\n- "):"")))return}
 if(a==="noexp"){exactExpiry=null;g("expires_at").value="";edited();return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:editor.base}:{id,profile:rf(),base:editor.base,...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
+if(body.reset||body.profile)body.page_build=editorBuild;
 let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",editor.base||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
 const ticket=editor.submit(id);
 const report=(text,html)=>{
@@ -1870,6 +1877,9 @@ if(s===200){
   dirty=false;
   try{await load(ticket,detail)}catch{report(text+'. Refresh unavailable.');return}
   return;
+}
+if(s===409&&d.code==='page_outdated'){
+  report('page outdated - reload. Draft kept. Copy your changes before reloading.');return;
 }
 report('Not saved: '+(d.error||('HTTP '+s)));
 if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket))conflictView(tr,id,body.profile||rf(),d.current,d.error);

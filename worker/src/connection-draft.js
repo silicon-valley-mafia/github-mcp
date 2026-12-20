@@ -1,3 +1,8 @@
+// Opaque version IDs are compared for equality, never ordered as strings.
+export function pageBuild(env) {
+  const id = env.ADMIN_BUILD?.id;
+  return typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id) ? id : 'local-editor-2';
+}
 // Self-contained: the admin HTML embeds this same implementation.
 export function connectionDraft(formatApp) {
   const latest = new Map(), outcomes = new Map();
@@ -46,6 +51,15 @@ export function connectionDraft(formatApp) {
     if (equal(submitted,stored)) return 'saved';
     return equal(ticket.base,stored) ? 'Not saved' : 'still unknown';
   }
-  return {open, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
+  function takeField(input,key,value,local,fill) {
+    if (!input) return false;
+    if (key==='enabled') input.checked=value;
+    else if (key==='label') input.value=value;
+    else if (key==='expires_at') input.value=local(value);
+    else if (key==='oauth_idle_days') input.value=value===0?'off':value??'';
+    else fill({[key]:value});
+    return true;
+  }
+  return {open, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
     latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}};
 }
