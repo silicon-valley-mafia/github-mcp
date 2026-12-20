@@ -54,7 +54,7 @@ Off = every OAuth address answers 404 and existing sign-ins stop working at once
 
 **Idle limit (per connection).** Admin page → the `OAuth: <app>` row → *sign-in idle limit*: empty = **30 days**
 (default), a number of days **1–3650**, or **off** (the sign-in never ends for inactivity; it still ends on revoke,
-disconnect or a `RUNNER_KEY` change). Saving applies it to the live sign-in **at once**, counted from that moment;
+disconnect or a signing key change). Saving applies it to the live sign-in **at once**, counted from that moment;
 the row shows *last used* and *ends if unused until*. Reset puts the row back to 30 days. Key connections (MCP_KEY)
 have no idle limit - the box shows — for them. The separate *expires* column is an absolute end date for any
 connection.
@@ -69,7 +69,15 @@ substituting an unrestricted read-only profile. The rollback switch still works 
 The revoking Worker invalidates its local grant entry. Other instances may reuse a positive grant check
 for up to **5 seconds**. KV propagation can add delay; 5 seconds is not a global revocation guarantee.
 When a grant read fails the Worker refuses access and does not renew a stale positive cache entry.
-Changing `RUNNER_KEY` signs out every app.
+### Optional Worker-only signing key
+
+`SIGNING_KEY_MODE=runner_key` is the default. It preserves the original signing and encryption bytes even when `MCP_SIGNING_KEY` is present. `RUNNER_KEY` always authenticates runner traffic.
+
+To switch, first provision `MCP_SIGNING_KEY` as an independent random Worker secret (at least 16 characters, different from `RUNNER_KEY`). Deploy once in default mode, then set the Actions variable `SIGNING_KEY_MODE=separate` and deploy again. Check the admin page for the active mode. The deploy workflow uploads the optional secret only when present and leaves a manually provisioned Worker binding alone. Never set the signing key on the runner.
+
+**Switching modes signs every OAuth app out once.** Reconnect clients, repeat pending confirmations and request fresh file links. Separate mode also binds refresh hashes to the selected secret. Stored extra tokens, App keys, client secrets, device sign-in state and signed-in user credentials remain encrypted with `RUNNER_KEY` in both modes. Switching signing mode does not require re-entry or migration. Do not rotate `RUNNER_KEY` as part of this switch: it still protects stored credentials and authenticates the runner.
+
+If the separate secret is missing, too short or identical to the transport key, or the mode is invalid, the Worker refuses MCP, file and OAuth requests with HTTP 503. Admin status and the independently authenticated `/runner/tokens` route remain available. Restore the correct secret rather than falling back to an old key; restoring a former root can make still-valid old credentials usable again.
 
 **Authorization code exchange:** if `redirect_uri` was supplied at authorization, repeat that exact
 registered URI at `/oauth/token`. Omitting it or changing it returns `invalid_grant`. Only a client
@@ -86,7 +94,7 @@ One **sign-in** = one connection row = one set of permissions. A sign-in lasts a
 | new chat / conversation in the same app | the app reuses its saved sign-in |
 | the hourly access-token expiry | the app renews it silently with its refresh token; every renewal restarts the idle-limit clock (30 days unless changed) |
 | runner restart, hand-over, sleep | sign-ins live in the Worker (Cloudflare KV), not in the runner |
-| Worker deploy / update | the signing key comes from `RUNNER_KEY`, which a deploy does not change |
+| Worker deploy / update | sessions survive if the active signing root is unchanged |
 | `OAUTH` switched off, then on again within the idle limit (30 days unless changed) | apps are refused while it is off and work again afterwards |
 
 **These END a sign-in** (the next connection is a **reconnect**: a new row with the default permissions):
@@ -94,7 +102,7 @@ One **sign-in** = one connection row = one set of permissions. A sign-in lasts a
 1. you remove the connector in the app and add it again, or press the app's "disconnect" (the app calls `/oauth/revoke`);
 2. the app is not used for the connection's **idle limit** - **30 days** unless changed on the admin page, never when
    it is **off** (its refresh token expires);
-3. `RUNNER_KEY` changes (signs **every** app out).
+3. The active signing key changes (signs **every** app out).
 
 **Old rows are tidied up:** the row of an ended sign-in can never be used again, so it disappears from the admin page -
 at once on revoke, within about 6 hours (cron) when it expired. Rows you renamed (label no longer starting with
@@ -141,6 +149,7 @@ GitHub App / extra tokens, see [OWNER-SETUP.md](OWNER-SETUP.md)), limited by the
 | `MCP_KEY` | one or more long random keys (comma or space separated, each 16+ chars) | Worker (checks clients); e2e test (first key) |
 | `MCP_GH_PAT` | fine-grained GitHub token ([PERMISSIONS.md](PERMISSIONS.md)) | runner (all GitHub work); Worker (only calls about its own repository: start workflows, read repo variables and workflow runs, list repositories for the admin page; see "Flow" step 5) |
 | `RUNNER_KEY` | long random key | Worker <-> runner |
+| `MCP_SIGNING_KEY` | optional independent random secret | Worker only; required in `separate` mode |
 | `CLOUDFLARE_API_TOKEN` | template "Edit Cloudflare Workers" | deploy, and looking up the Worker address |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account id | same |
 

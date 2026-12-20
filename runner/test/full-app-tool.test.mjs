@@ -38,9 +38,39 @@ function fakeGitHub() {
 }
 const hdr = (policy, ro = false, app = "full") => ({ "x-mcp-full-app": fullAppHeader({ on: true, app }, policy, ro) });
 const ALL = { max_risk: 5, allow: [], deny: [] };
-const mk = (env = { WORKER_URL: "https://w" }) => { const t = fakeTokens(), g = fakeGitHub(); const x = makeFullAppTool({ appTokens: t, fetchImpl: g.fetchImpl, env, ghFor: () => async () => ({ status: 200, data: {} }) }); return { t, g, run: x.tools.full_app, x }; };
+const mk = (env = { WORKER_URL: "https://w" }) => { const t = fakeTokens(), g = fakeGitHub(); const x = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: t, fetchImpl: g.fetchImpl, env, ghFor: () => async () => ({ status: 200, data: {} }) }); return { t, g, run: x.tools.full_app, x }; };
 const as = (h, fn) => runWithContext(contextFromHeaders(h), fn);
 
+test('full_app falls back only to GH_REPO owner when configured owners are empty',async()=>{
+  for(const [ALLOWED_OWNERS,GH_REPO,expected] of [[undefined,'Me/r',['me']],['','ME/r',['me']],['  ','me/r',['me']],['friend','me/r',['friend']],['','',[]]]) {
+    const t=fakeTokens(), g=fakeGitHub();
+    const run=makeFullAppTool({appTokens:t,env:{WORKER_URL:'https://w',ALLOWED_OWNERS,GH_REPO},fetchImpl:g.fetchImpl}).tools.full_app;
+    await as(hdr(ALL),async()=>{
+      assert.deepEqual((await run({action:'accounts'})).accounts.map(x=>x.account),expected);
+      for(const owner of ['me','friend']) {
+        const result=run({command:'get-a-repository',params:{owner,repo:'r'}});
+        if(expected.includes(owner)) assert.equal((await result).account,owner);
+        else await assert.rejects(result,/ALLOWED_OWNERS/);
+      }
+      assert.deepEqual(t.minted.map(x=>x.account),expected);
+    });
+  }
+});
+
+test('full_app intersects case-insensitive deployment limits with approved installations and connection owners',async()=>{
+  const t=fakeTokens(), g=fakeGitHub();
+  const run=makeFullAppTool({appTokens:t,env:{WORKER_URL:'https://w',ALLOWED_OWNERS:'Me'},fetchImpl:g.fetchImpl}).tools.full_app;
+  await as(hdr(ALL),async()=>{
+    assert.deepEqual((await run({action:'accounts'})).accounts.map(x=>x.account),['me']);
+    await assert.rejects(run({command:'get-a-repository',params:{owner:'friend',repo:'r'}}),/ALLOWED_OWNERS/);
+    await assert.rejects(run({action:'graphql',graphql:'{viewer{login}}',account:'Friend'}),/ALLOWED_OWNERS/);
+    await assert.rejects(run({command:'suspend-an-app-installation',params:{installation_id:2}}),/ALLOWED_OWNERS/);
+    assert.equal(t.minted.length,0); assert.equal(g.calls.length,0);
+    assert.equal((await run({command:'get-a-repository',params:{owner:'ME',repo:'r'}})).account,'me');
+  });
+  const header={'x-mcp-full-app':fullAppHeader({on:true,app:'full'},ALL,false,null,['friend'])};
+  await as(header,async()=>assert.deepEqual((await run({action:'accounts'})).accounts,[]));
+});
 test("no header from the Worker = refused (switched off), even with every argument right", async () => {
   const { run, g } = mk();
   await as({}, async () => {
@@ -200,7 +230,7 @@ test("second pass: secret-scanning secrets hidden, object pages merged + truncat
     return J(200, {});
   };
   const t = fakeTokens();
-  const run = makeFullAppTool({ appTokens: t, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: t, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as(hdr(ALL), async () => {
     const a = await run({ command: "get-a-secret-scanning-alert", params: { owner: "me", repo: "r", alert_number: 1 } });
     assert.notEqual(a.data.secret, "s3cr3t-value");
@@ -236,7 +266,7 @@ test("batch 2: accounts list missing permissions; a GitHub 403 names the missing
     async fullAppToken({ account }) { return { token: "ghs_x", account, installation: "1", perms: perms[account] || null }; },
   };
   const fetchImpl = async () => J(403, { message: "Resource not accessible by integration" });
-  const run = makeFullAppTool({ appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as(hdr(ALL), async () => {
     const a = await run({ action: "accounts" });
     const me = a.accounts.find((x) => x.account === "me");
@@ -253,7 +283,7 @@ test("batch 2: accounts list missing permissions; a GitHub 403 names the missing
 test("batch 2: graphql action with the App token - query risk 2, mutation risk 4, read-only refuses mutations", async () => {
   const sent = [];
   const fetchImpl = async (url, init) => { sent.push({ url: String(url), body: JSON.parse(init.body), auth: init.headers.authorization }); return J(200, { data: { viewer: { login: "bot" } } }); };
-  const run = makeFullAppTool({ appTokens: fakeTokens(), fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: fakeTokens(), fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as({ ...hdr(ALL), "x-mcp-workflows": "1" }, async () => {
     const q = await run({ action: "graphql", graphql: "query { viewer { login } }", account: "me" });
     assert.equal(q.command, "graphql-query"); assert.equal(q.risk, 2); assert.equal(q.data.data.viewer.login, "bot");
@@ -282,21 +312,21 @@ test("App-level commands (kind A): signed with the App key, refused for repo-lim
     if (path === "/app/hook/config") return { response: J(200, { url: "https://h", secret: "whsec", content_type: "json" }) };
     return { response: J(path.endsWith("/suspended") ? 204 : 200, path.endsWith("/suspended") ? undefined : [{ id: 1, account: { login: "me" } }]) };
   } };
-  const run = makeFullAppTool({ appTokens: tok, fetchImpl: async () => J(500, {}), env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: tok, fetchImpl: async () => J(500, {}), env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as(hdr(ALL), async () => {
     const l = await run({ command: "list-installations-for-the-authenticated-app" });
     assert.equal(l.signed_with, "the App's key"); assert.equal(l.data[0].id, 1);
     const h = await run({ command: "get-a-webhook-configuration-for-an-app" });
     assert.notEqual(h.data.secret, "whsec");
-    const s = await run({ command: "suspend-an-app-installation", params: { installation_id: 7 } });
+    const s = await run({ command: "suspend-an-app-installation", params: { installation_id: 1 } });
     assert.equal(s.status, 204);
-    assert.deepEqual(calls.map((c) => c.method + " " + c.path), ["GET /app/installations", "GET /app/hook/config", "PUT /app/installations/7/suspended"]);
+    assert.deepEqual(calls.map((c) => c.method + " " + c.path), ["GET /app/installations", "GET /app/hook/config", "PUT /app/installations/1/suspended"]);
   });
   await as(hdr({ max_risk: 4, allow: [], deny: [] }), async () => {
-    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 7 } }), /risk 5/);
+    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 1 } }), /risk 5/);
   });
   await as(hdr(ALL, true), async () => {
-    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 7 } }), /read-only/);
+    await assert.rejects(run({ command: "suspend-an-app-installation", params: { installation_id: 1 } }), /read-only/);
   });
   await as({ "x-mcp-full-app": fullAppHeader({ on: true, app: "full" }, ALL, false, ["me"]) }, async () => {
     await assert.rejects(run({ command: "list-installations-for-the-authenticated-app" }), /limited to listed repositories/);
@@ -334,7 +364,7 @@ test("user-token commands run with the signed-in user's token; never for repo-li
       return { token: "ghu_me", account: "me" };
     } };
   const fetchImpl = async (url, init) => { calls.push({ url: String(url), auth: init.headers.authorization }); return J(200, [{ email: "x" }]); };
-  const run = makeFullAppTool({ appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: tok, fetchImpl, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as(hdr(ALL), async () => {
     const r = await run({ command: userOnly.name });
     assert.equal(r.account, "me");
@@ -352,7 +382,7 @@ test("user-token commands run with the signed-in user's token; never for repo-li
 
 test("baOC02 round 8: a GraphQL mutation needs workflow writes on (runner second check)", async () => {
   const sent = [];
-  const run = makeFullAppTool({ appTokens: fakeTokens(), fetchImpl: async (u, i) => { sent.push(u); return J(200, { data: {} }); }, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: fakeTokens(), fetchImpl: async (u, i) => { sent.push(u); return J(200, { data: {} }); }, env: { WORKER_URL: "https://w" }, ghFor: () => async () => ({ status: 200, data: {} }) }).tools.full_app;
   await as(hdr(ALL), async () => {
     await assert.rejects(run({ action: "graphql", graphql: "mutation { createCommitOnBranch(input:{}) { clientMutationId } }", account: "me" }), /workflow writes ON/);
     assert.equal((await run({ action: "graphql", graphql: "{ viewer { login } }", account: "me" })).risk, 2, "queries need nothing more");
@@ -362,7 +392,7 @@ test("baOC02 round 8: a GraphQL mutation needs workflow writes on (runner second
 
 test("round 13: sync-a-fork (merge-upstream) is refused unless workflow writes are on", async () => {
   const calls = [];
-  const run = makeFullAppTool({ appTokens: fakeTokens(), env: { WORKER_URL: "https://w" }, ghFor: () => async (m, p) => { calls.push([m, p]); return { status: 200, data: { merge_type: "fast-forward" } }; } }).tools.full_app;
+  const run = makeFullAppTool({ allowedOwners:'me,friend,stranger,x', appTokens: fakeTokens(), env: { WORKER_URL: "https://w" }, ghFor: () => async (m, p) => { calls.push([m, p]); return { status: 200, data: { merge_type: "fast-forward" } }; } }).tools.full_app;
   const args = { command: "sync-a-fork-branch-with-the-upstream-repository", params: { owner: "me", repo: "app", branch: "main" } };
   await as(hdr(ALL), async () => { await assert.rejects(run(args), /workflow writes ON/); });
   await as(hdr(ALL), async () => { await assert.rejects(run({ command: "create-a-fork", params: { owner: "me", repo: "app" } }), /workflow writes ON/); });

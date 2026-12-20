@@ -651,3 +651,18 @@ test("G10-G12: a code is claimed once; a retired refresh token used again ends t
   assert.equal((await (await refresh(r1.refresh_token)).json()).error, "invalid_grant", "the thief's sibling token is dead too");
   assert.equal((await mcp(env, ctx, r1.access_token, "ping")).status, 401);
 });
+
+test('signing cutover rejects old OAuth sessions and separated logins survive a runner key change',async()=>{
+  const {env,ctx}=setup();
+  const before=await signIn(env,ctx);
+  assert.equal(before.status,200);
+  const after={...env,SIGNING_KEY_MODE:'separate',MCP_SIGNING_KEY:'independent-signing-fixture-123456789'};
+  assert.equal((await mcp(after,ctx,before.tok.access_token)).status,401);
+  const refresh=(cfg,session)=>call(cfg,ctx,'/oauth/token',form({grant_type:'refresh_token',client_id:session.client.client_id,refresh_token:session.tok.refresh_token}));
+  assert.notEqual((await refresh(after,before)).status,200);
+  const fresh=await signIn(after,ctx);
+  assert.equal(fresh.status,200);
+  const rotated={...after,RUNNER_KEY:'new-transport-fixture-123456789'};
+  assert.equal((await mcp(rotated,ctx,fresh.tok.access_token)).status,200);
+  assert.equal((await refresh(rotated,fresh)).status,200);
+});

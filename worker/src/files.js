@@ -1,3 +1,4 @@
+import {signingRoot} from './signing-key.js';
 // F3: MCP files extension (io.modelcontextprotocol/files, DRAFT 2026-11 for protocol 2026-07-28; experimental, expect
 // breaking changes - FILES=off switches it off). Bytes go between the client and the server without the model.
 // Uploads (write_binary, upload_release_asset): for a modern client that declares the extension, tools/list adds a
@@ -52,7 +53,7 @@ export function withFileArgs(tools, caps, env) {
     ? { ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, file: FILE_PROP } } } : t));
 }
 
-// ---- signing (HMAC-SHA256, key derived from RUNNER_KEY with a purpose label) ----
+// ---- signing (HMAC-SHA256, key derived from the Worker signing root with a purpose label) ----
 const b64u = (bytes) => { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 const unb64u = (s) => {
   if (typeof s !== "string" || !/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new Error("bad base64url");
@@ -136,7 +137,7 @@ export async function fileGate({ env, name, args, outer, caps, principal, maxBod
     if (n > maxInlineBytes(maxBody)) return { toolError: `${name}: inline file data is ${n} bytes, over maxInlineBytes ${maxInlineBytes(maxBody)}; send it out of band. Nothing was changed.` };
     return { args: toToolArgs(name, args, { content_base64: f.data }) };
   }
-  const secret = env && env.RUNNER_KEY;
+  const secret = env && signingRoot(env);
   const d = await digestOf(name, args);
   if (state !== undefined) {
     const s = secret ? await unseal(secret, "state", state, now) : null;
@@ -175,14 +176,14 @@ export async function fileGate({ env, name, args, outer, caps, principal, maxBod
 // the confirmation gate then lets the retry through instead of failing on a state it did not issue.
 export async function confirmedByFileState({ env, name, args, outer, principal, now = Date.now() }) {
   const st = outer && outer.requestState;
-  if (!filesOn(env) || !FILE_TOOLS.has(name) || typeof st !== "string" || !(env && env.RUNNER_KEY)) return false;
-  const s = await unseal(env.RUNNER_KEY, "state", st, now);
+  if (!filesOn(env) || !FILE_TOOLS.has(name) || typeof st !== "string" || !(env && signingRoot(env))) return false;
+  const s = await unseal(signingRoot(env), "state", st, now);
   return !!(s && s.c === 1 && s.p === String(principal) && s.d === (await digestOf(name, args)));
 }
 
 // PUT <MCP address>/files/u/<token>: the bytes, exactly the declared size, one write. Returns a Response.
 export async function handleUpload(request, env, principal, token, sendToRunner, now = Date.now()) {
-  const t = env && env.RUNNER_KEY ? await unseal(env.RUNNER_KEY, "put", token, now) : null;
+  const t = env && signingRoot(env) ? await unseal(signingRoot(env), "put", token, now) : null;
   if (!t || t.p !== String(principal)) return new Response(JSON.stringify({ error: "unknown or expired upload target" }), { status: 403, headers: { "content-type": "application/json" } });
   const len = request.headers.get("content-length");
   if (len === null || Number(len) !== t.s) return new Response(JSON.stringify({ error: `Content-Length must be exactly ${t.s}` }), { status: 400, headers: { "content-type": "application/json" } });
@@ -191,10 +192,10 @@ export async function handleUpload(request, env, principal, token, sendToRunner,
 
 // _meta download target for a read_file_any_size result (facts = the tool's JSON reply).
 export async function downloadMeta(env, principal, owner, repo, facts, now = Date.now()) {
-  if (!facts || !/^[0-9a-f]{40}$/.test(facts.git_blob_sha || "") || !Number.isInteger(facts.size) || facts.matches_github === false || !env.RUNNER_KEY) return null;
+  if (!facts || !/^[0-9a-f]{40}$/.test(facts.git_blob_sha || "") || !Number.isInteger(facts.size) || facts.matches_github === false || !signingRoot(env)) return null;
   const name = String(facts.path || "file").split("/").pop() || "file";
   const exp = now + DOWNLOAD_TTL_MS;
-  const tok = await seal(env.RUNNER_KEY, "get", { o: owner, r: repo, b: facts.git_blob_sha, s: facts.size, n: name, p: String(principal), e: exp });
+  const tok = await seal(signingRoot(env), "get", { o: owner, r: repo, b: facts.git_blob_sha, s: facts.size, n: name, p: String(principal), e: exp });
   const dg = b64uOfHex(facts.sha256);
   return { downloads: [{ name, mimeType: facts.mime || "application/octet-stream", size: facts.size, ...(dg ? { digest: { algorithm: "sha-256", value: dg } } : {}),
     path: `/files/d/${tok}`, credentials: "include", expiresAt: new Date(exp).toISOString() }] };
@@ -202,7 +203,7 @@ export async function downloadMeta(env, principal, owner, repo, facts, now = Dat
 
 // GET <MCP address>/files/d/<token>. fetchFromRunner(owner, repo, blobSha) -> Response.
 export async function handleDownload(env, principal, token, fetchFromRunner, now = Date.now()) {
-  const t = env && env.RUNNER_KEY ? await unseal(env.RUNNER_KEY, "get", token, now) : null;
+  const t = env && signingRoot(env) ? await unseal(signingRoot(env), "get", token, now) : null;
   if (!t || t.p !== String(principal)) return new Response(JSON.stringify({ error: "unknown or expired download target" }), { status: 403, headers: { "content-type": "application/json" } });
   const r = await fetchFromRunner(t.o, t.r, t.b);
   if (!r || !r.ok) return new Response(JSON.stringify({ error: `the file could not be read (${r ? r.status : "no runner"})` }), { status: 502, headers: { "content-type": "application/json" } });

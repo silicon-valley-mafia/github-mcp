@@ -7,7 +7,7 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
+import { deploymentOwners, catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
 import { noteRisk, fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -103,9 +103,28 @@ function guardWrite(call) {
 }
 
 // appTokens: runner/extra-tokens.mjs (fullAppAccounts / fullAppToken). fetchImpl: tests.
-export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = process.env, ghFor = (tok) => makeGh(tok) } = {}) {
+export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = process.env, allowedOwners = env.ALLOWED_OWNERS, ghFor = (tok) => makeGh(tok) } = {}) {
   const stats = { calls: 0, refused: 0, runs: 0, dry_runs: 0, by_risk: {}, last: null };
   const fail = (msg) => { stats.refused++; throw new Error(`full_app: ${msg}. Nothing was read or changed.`); };
+  // Never use the pool's extra-owner expansion as deployment authorization.
+  const base = new Set(deploymentOwners({ALLOWED_OWNERS: allowedOwners, GH_REPO: env.GH_REPO}));
+  const allowed = (ctx, login) => {
+    const id = String(login || '').toLowerCase();
+    return base.has(id) && (!ctx.deployment || ctx.deployment.includes(id));
+  };
+  const visible = (ctx,login) => allowed(ctx,login) && accountVisible(ctx.owners,login);
+  function checkTarget(ctx, account) {
+    if (!allowed(ctx,account)) fail('target account is not in ALLOWED_OWNERS');
+    if (!accountVisible(ctx.owners,account)) fail('account is not one of this connection’s repository owners');
+  }
+  function select(ctx, target, user=false) {
+    if (target) { checkTarget(ctx,target); return String(target).toLowerCase(); }
+    if (ctx.owners) fail('say which account; this connection is limited to listed repositories');
+    const list = user ? appTokens?.fullAppUsers?.(ctx.app) : appTokens?.fullAppAccounts?.(ctx.app);
+    const names = (list || []).map(x=>user ? x.login : x.account).filter(x=>visible(ctx,x));
+    if (names.length !== 1) fail(user ? 'say which signed in user (argument account)' : 'say which account (argument account) with an approved installation');
+    return String(names[0]).toLowerCase();
+  }
   // Local mode without a Worker: FULL_APP_TOOL=on + FULL_APP_NAME (+ FULL_APP_MAX_RISK) in the environment.
   const context = () => {
     const c = fullAppNow();
@@ -129,13 +148,14 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (write) { const w = uncheckableWriteRefusal("full_app graphql-mutation"); if (w) fail(w); }
     // baOC02 round 8: a mutation can write workflow files / guarded code it does not name (second check)
     if (write && !workflowsAllowed()) fail("a GraphQL mutation can write any file, including workflow files and guarded server code; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
-    const account = args.account ? String(args.account) : null;
-    if (account && !accountVisible(ctx.owners, account)) fail(`account "${account.slice(0, 80)}" is not one of this connection's repository owners`);
+    let account = args.account ? String(args.account).toLowerCase() : null;
+    if (account) checkTarget(ctx,account);
     if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, account, request: { method: "POST", path: "/graphql", body: { query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) } } }; }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
+    account = select(ctx,account);
     const t = await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly });
-    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
-    if (!accountVisible(ctx.owners, t.account)) fail("the App's installation is not on one of this connection's repository owners");
+    if (t.problem) fail('no approved installation available for the requested account');
+    checkTarget(ctx,t.account);
     stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; noteRisk(c.risk); stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
     const r = await fetchImpl(API + "/graphql", { method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
       body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
@@ -153,6 +173,9 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const req = toRequest(c, args);
     if (req.error) fail(req.error);
     if (req.query && Object.values(req.query).some((v) => !["string", "number", "boolean"].includes(typeof v))) fail("query values must be strings, numbers or booleans");
+    const approved = (appTokens?.fullAppAccounts?.(ctx.app) || []).filter(x=>visible(ctx,x.account));
+    const installation = req.path.match(/^\/app\/installations\/([^/]+)/);
+    if (installation && !approved.some(x=>String(x.installation)===installation[1])) fail('installation not approved for ALLOWED_OWNERS');
     const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
     if (args.dry_run === true) { stats.dry_runs++; return { dry_run: true, command: c.name, risk: c.risk, risk_text: RISK_TEXT[c.risk], app: ctx.app, signed_with: "the App's key", request: { method: req.method, path: req.path + qs, ...(req.body !== undefined ? { body: req.body } : {}) } }; }
     if (!appTokens || !appTokens.fullAppJwtFetch) fail("no App keys on this runner");
@@ -163,6 +186,10 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const text = (await o.response.text()).slice(0, MAX_TEXT);
     let data = text; try { data = text ? JSON.parse(text) : null; } catch {}
     if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    if (req.path === '/app/installations') {
+      if (!Array.isArray(data)) fail('invalid installation list');
+      data = data.filter(x=>approved.some(a=>String(a.installation)===String(x.id) && String(a.account).toLowerCase()===String(x.account?.login).toLowerCase()));
+    }
     const hidden = { n: 0 };
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
     return { command: c.name, risk: c.risk, app: ctx.app, signed_with: "the App's key", status: o.response.status, data: showTokens ? data : hideCreds(hideTokens(data, hidden), hidden), ...(hidden.n ? { note: `${hidden.n} credential value(s) hidden` } : {}) };
@@ -172,6 +199,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const ctx = context();
     if (!ctx) fail("switched off for the server or for this connection (owner: admin page -> App commands)");
     const action = actionOf(args);
+    if (args.account) checkTarget(ctx,args.account);
     if (action === "find") return { source: FULL_APP_SOURCE, your_max_risk: ctx.policy.max_risk, ...findCommands(args, ctx.policy) };
     if (action === "permissions") return { permissions: permissionsList() };
     if (action === "schema") {
@@ -185,11 +213,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
       if (!a) fail(`the App "${ctx.app || "(none chosen)"}" is not on this server (owner: admin page -> App commands -> App)`);
       // gaOA01 #8: a repo-limited connection sees only the accounts of its own repositories
       // gaAA01 #1: what each installation is missing compared with the catalog (null = GitHub did not say)
-      const accounts = a.filter((x) => accountVisible(ctx.owners, x.account)).map(({ permissions, ...x }) => {
+      const accounts = a.filter((x) => visible(ctx, x.account)).map(({ permissions, ...x }) => {
         const miss = missingForApp(permissions);
         return { ...x, ...(miss ? { missing_permissions: miss.length, missing: miss.slice(0, 200) } : {}) };
       });
-      const users = !ctx.owners && appTokens.fullAppUsers ? appTokens.fullAppUsers(ctx.app) : [];
+      const users = !ctx.owners && appTokens.fullAppUsers ? appTokens.fullAppUsers(ctx.app).filter(x=>visible(ctx,x.login)) : [];
       return { app: ctx.app, accounts, ...(users.length ? { signed_in_users: users } : {}), ...(ctx.owners ? { limited_to: ctx.owners } : {}) };
     }
     if (action === "graphql") return graphql(ctx, args);
@@ -209,10 +237,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (call.error) fail(call.error);
     const w = guardWrite({ ...call, write: c.effect !== "read" });
     if (w) fail(w);
-    const account = accountOf(c, args);
+    let account = accountOf(c, args);
+    if (account) checkTarget(ctx, account);
     if (args.dry_run === true) {
       stats.dry_runs++;
-      const accs = (appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) || [] : []).filter((x) => accountVisible(ctx.owners, x.account));
+      const accs = (appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) || [] : []).filter((x) => visible(ctx, x.account));
       const acc = account || (accs.length === 1 ? accs[0].account : null);
       const inst = acc ? accs.find((x) => x.account === String(acc).toLowerCase()) : null;
       const miss = inst ? missingPerms(c, inst.permissions) : [];
@@ -221,15 +250,15 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
         request: { method: req.method, path: req.path, ...(req.query ? { query: req.query } : {}), ...(req.body !== undefined ? { body: req.body } : {}) } };
     }
     if (!appTokens || !appTokens.fullAppToken) fail("no App tokens on this runner");
-    if (account && !accountVisible(ctx.owners, account)) fail(`account "${String(account).slice(0, 80)}" is not one of this connection's repository owners`);
     // commands GitHub accepts only with a user token: the signed-in user's token of the App (app-device.js); never
     // for repo-limited connections (they are about a user account, not a repository)
     if (!c.installation && ctx.owners) fail(`"${c.name}" acts as a signed-in user, and this connection is limited to listed repositories`);
+    account = select(ctx,account,!c.installation);
     const t = c.installation ? await appTokens.fullAppToken({ name: ctx.app, account, read: ctx.readOnly })
       : appTokens.fullAppUserToken ? appTokens.fullAppUserToken({ name: ctx.app, login: account }) : { problem: "user sign-ins are not supported by this runner" };
     // gaOA01 #8: never name other approved accounts to a repo-limited connection
-    if (t.problem) fail(ctx.owners && / approved/.test(t.problem) ? `App "${ctx.app}" has no approved installation for this connection's accounts (${ctx.owners.join(", ")})` : t.problem);
-    if (!accountVisible(ctx.owners, t.account)) fail(`the App's installation is not on one of this connection's repository owners`);
+    if (t.problem) fail(c.installation ? `no approved installation on "${account}"` : 'user is not signed in or user sign-ins unavailable');
+    checkTarget(ctx,t.account);
     // #126 merges / ref moves that bring in workflow changes, with the App's own token
     if (c.effect !== "read") {
       // baOC02 rounds 13-14: fork sync / fork / template copy bring in another repository's files (workflows included)

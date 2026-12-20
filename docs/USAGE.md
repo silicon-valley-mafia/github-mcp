@@ -19,7 +19,7 @@ The repository-free exceptions are `get_me`, `server_info`, `wake_runner`, `uplo
 
 When write branches are limited, supply plain names such as `agent/topic`, including for `update_ref`. Do not prefix them with `heads/`, `refs/` or `tags/`, or include `..` or `@{`. For a transfer, name the destination branch explicitly or the source name becomes the destination. Moving also requires permission to delete the source branch.
 
-**`full_app` has a separate account boundary.** It uses the selected App’s approved installations, not `ALLOWED_OWNERS`. A connection’s repository list further restricts visible installation owners and repository commands must pass the repository checks. Without that list, an enabled connection can reach every approved installation of the selected App, including owners outside `ALLOWED_OWNERS`, subject to App permissions and connection policy. Review installation approvals before enabling it.
+**`full_app` account limits.** The target must be in `ALLOWED_OWNERS` on the Worker and runner (exact login, case-insensitive). When `ALLOWED_OWNERS` is empty, both use the owner from `GH_REPO`; without either, no account is allowed. The App still needs an approved installation for installation commands, and a connection’s repository list can narrow access further. `accounts` lists only permitted accounts. Adding another token or approving an installation does not expand the deployment list. Update both deployments and restart the runner after changing owners.
 
 
 | Field | Value |

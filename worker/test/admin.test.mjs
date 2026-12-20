@@ -223,3 +223,17 @@ test('S4: no CORS on admin pages, JSON, preflight or refusals; admin writes chec
   const {r}=await call(env,'/admin',{method:'GET'});
   assert.match(r.headers.get('content-security-policy'),/form-action 'self';/); noCors(r);
 });
+
+test('admin displays only signing mode, cutover warning and configuration error',async()=>{
+  const env=setup(); await enable(env);
+  const page=async()=> (await call(env,'/admin',{method:'GET'})).r.text();
+  assert.match(await page(),/Worker signing mode: <b>runner_key/);
+  env.SIGNING_KEY_MODE='separate';
+  const blocked=await page();
+  assert.match(blocked,/Signing blocked: set MCP_SIGNING_KEY/);
+  env.MCP_SIGNING_KEY='worker-only-fixture-1234567890';
+  const html=await page();
+  assert.match(html,/Worker signing mode: <b>separate/);
+  assert.match(html,/signs every OAuth app out once/);
+  assert.ok(!html.includes(env.MCP_SIGNING_KEY) && !html.includes(env.RUNNER_KEY));
+});
