@@ -67,7 +67,8 @@ function fixture() {
   // Abandon the first call at the plan boundary, never throwing through
   // rotate's rollback handler. Only durable state survives in the next engine.
   const plan=async()=>{
-    const {promise,resolve}=Promise.withResolvers();
+    let resolve;
+    const promise=new Promise(r=>{resolve=r;});
     await Promise.race([promise,drillPhase({...ctx,phase:'plan',stop:()=>{resolve();return new Promise(()=>{});}})]);
   };
   const resume=()=>drillPhase({...ctx,phase:'resume'});
@@ -97,6 +98,39 @@ test('real watch, contention, crash, fresh follower, App probe, history and arch
   assert.equal(f.vars.LOG_KEEP_REPO,'demo/logs');
   assert.equal(f.lines.length,12);assert.doesNotMatch(f.lines.join(' '),/demo|github-mcp-drill/);
 });
+for(const failure of ['App','Variables'])test(`retry after ${failure} denial adopts the same successor and reprobes`,async()=>{
+  const f=fixture(),writer=f.ctx.writer;
+  if(failure==='App') {
+    f.ctx.writer=async(...args)=>args[1]==='/repos/'+repo(2)?{status:404}:writer(...args);
+    await assert.rejects(f.plan(),/writer Contents/);
+  } else {
+    await f.plan();f.expire();
+    f.ctx.admin=async(...args)=>{if(args[0]==='PATCH')throw Error('denied');return f.api(...args);};
+    await assert.rejects(f.resume(),/Variables: write/);
+  }
+  assert.equal((await f.ctx.control({op:'read'})).pending,undefined);
+  const id=f.repos.get(repo(2)).id;
+  f.ctx.admin=f.api;f.ctx.writer=writer;f.ctx.env.GITHUB_RUN_ID='56';
+  f.events.length=0;
+  await f.plan();
+  assert.ok(f.events.some(e=>e.url.endsWith('/git/blobs')));
+  f.expire();await f.resume();
+  assert.equal(f.vars[key],repo(2));assert.equal(f.vars[old],repo(1));
+  assert.equal(f.repos.get(repo(2)).id,id);
+  assert.ok(!f.events.some(e=>e.url==='/orgs/demo/repos'));
+});
+test('adoption rejects mismatched, public, archived, empty, occupied and unwritable successors',async()=>{
+  const readme={name:'README.md',type:'file'};
+  for(const [props,listing] of [[{description:'other'}],[{private:false}],[{archived:true}],
+    [{},[]],[{},[readme,{name:'data',type:'file'}]],[{},[{...readme,type:'dir'}]],[{permissions:{push:false}}]]) {
+    const f=fixture();
+    f.repos.set(repo(2),{full_name:repo(2),id:99,description:'github-mcp rollover drill / deployment 12',
+      default_branch:'main',private:true,visibility:'private',size:1,...props});
+    f.ctx.admin=async(...a)=>a[1].endsWith('/contents')?{data:listing||[readme]}:f.api(...a);
+    await assert.rejects(f.plan());
+    assert.equal(f.vars[key],repo(1));assert.ok(!f.ops.includes('plan'));
+  }
+});
 test('later dispatch resumes the original marker, not a fictional new marker',async()=>{
   const f=fixture();await f.plan();f.ctx.env.GITHUB_RUN_ID='77';await f.plan();
   f.expire();await f.resume();
@@ -123,6 +157,12 @@ test('Variables failure compensates and does not report success',async()=>{
   const f=fixture();await f.plan();f.expire();
   f.ctx.admin=async(...args)=>{if(args[0]==='PATCH')throw Error('denied');return f.api(...args);};
   await assert.rejects(f.resume(),/Variables: write/);
+  assert.equal(f.vars[key],repo(1));assert.equal(f.vars[old],undefined);
+});
+test('a replaced successor blocks publication even with the same tag',async()=>{
+  const f=fixture();await f.plan();f.expire();
+  f.repos.get(repo(2)).id+=100;
+  await assert.rejects(f.resume());
   assert.equal(f.vars[key],repo(1));assert.equal(f.vars[old],undefined);
 });
 test('a replaced pre-crash marker blocks publication',async()=>{

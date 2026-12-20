@@ -119,7 +119,15 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
   }
   const initial=await verify(source);
   const activeWriter=(...args)=>request('writer',writer,...args);
-  let created=false,claimed=false,contended=false;
+  let created=false,successorId,claimed=false,contended=false;
+  const readmeOnly=items=>Array.isArray(items) && items.length===1 &&
+    items[0]?.type==='file' && /^readme(\.md)?$/i.test(items[0].name);
+  const inspect=async d=>{
+    owned(env,next,d);
+    check(!d.archived && Number.isFinite(d.size) && d.size<=64);
+    check(readmeOnly((await request('admin',admin,'GET',`/repos/${next}/contents`)).data));
+    return d.id;
+  };
   // Fence every mutation including rollback. Never accept another role, a
   // different destination or an arbitrary value from a recovered plan.
   const expected={[pointer]:next,[history]:[source,...prior].join(',')};
@@ -133,14 +141,17 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
   const guarded=async(method,url,body,opts)=>{
     if(method==='GET') {
       const r=await request(url.startsWith(root)?'read':'admin',admin,method,url,body,opts);
-      if(url===`/repos/${next}` && r.status!==404)owned(env,next,r.data);
-      if(url===`/repos/${next}/contents`)check(r.data?.some(x=>/^readme(\.md)?$/i.test(x.name)),'create');
+      if(url===`/repos/${next}` && r.status!==404) {
+        owned(env,next,r.data);
+        check(r.data.id===successorId);
+      }
+      if(url===`/repos/${next}/contents`)check(readmeOnly(r.data),'conflict');
       return r;
     }
     if(method==='POST' && (url==='/user/repos'||url===`/orgs/${owner}/repos`)) {
-      check(body.name===next.split('/')[1] && body.private && body.auto_init && !created);
+      check(body.name===next.split('/')[1] && body.private && body.auto_init && successorId===undefined);
       const r=await create(next,initial.owner.type==='Organization');
-      created=true;return r;
+      successorId=r.data.id;created=true;return r;
     }
     if(method==='POST' && url===`/repos/${next}/git/blobs` && body?.content==='')return request('admin',admin,method,url,body,opts);
     const key=body?.name||url.split('/').at(-1);
@@ -165,7 +176,8 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
   const live=make(async body=>{
     if(body.op==='plan') {
       verifyPlan(body.plan);
-      check(phase==='plan' && claimed && created,'create');
+      check(phase==='plan' && claimed && successorId!==undefined,'create');
+      body.plan.drillRepoId=successorId;
       body.plan.markerRun=env.GITHUB_RUN_ID;
       body.plan.markerAttempt=env.GITHUB_RUN_ATTEMPT;
       // Real second engine, same coordinator, while the first still owns its lease.
@@ -184,7 +196,7 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
     }
     if(body.op==='plan') {
       check(!answer.stale && answer.pending===source && answer.after?.drill?.repo===next,'lock');
-      pass('private auto_init successor created and plan stored');
+      pass(created?'private auto_init successor created and plan stored':'private README-only successor rechecked and plan stored');
       // Production CLI exits here without commit, compensation or unlocking.
       return stop();
     }
@@ -196,13 +208,14 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
       pass('existing interrupted drill plan found; waiting for lease expiry');
       return stop();
     }
-    check((await get(next)).status===404,'conflict');
+    const candidate=await get(next);
+    if(candidate.status!==404)successorId=await inspect(candidate.data);
     await write(live,'before',source);
     pass('initial writer commit and read-back');
     // Override only this one-shot watch. Its view contains exactly one role.
     const cfg={...storageConfig(config,live.current()),full_mb:0,warn_mb:0};
     await makeStorageWatch({config:cfg,gh:activeWriter,rollover:live}).check();
-    fail(fault||(!claimed?'lock':!created?'create':'writer'));
+    fail(fault||(!claimed?'lock':successorId===undefined?'create':'writer'));
   }
   check(state.pending===source && state.after?.drill?.repo===next,'resume');
   let original;
@@ -214,7 +227,9 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
       const {markerRun,markerAttempt}=answer.plan;
       check([markerRun,markerAttempt].every(x=>typeof x==='string' && /^[1-9]\d*$/.test(x)),'resume');
       original={...env,GITHUB_RUN_ID:markerRun,GITHUB_RUN_ATTEMPT:markerAttempt};
-      await verify(next);
+      const successor=await verify(next);
+      check(successor.id===answer.plan.drillRepoId);
+      await inspect(successor);
       const saved=await request('marker',readRaw,activeWriter,...source.split('/'),marker(original,'before'),initial.default_branch);
       if(!saved.equals(payload(original,'before'))) {fault='marker';fail('marker');}
     }

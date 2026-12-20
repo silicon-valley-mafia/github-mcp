@@ -155,7 +155,20 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           if(!vars[key])check(role==='fetch_url' ? name==='github-mcp-artifacts-1' :
             ['housekeeping','pc_inbox'].includes(role) && group.includes('logs'),'missing role variable');
         }
-        const used=Object.values(snapshot).flatMap(r=>[r.repo,...r.old]);
+        // Rollback adds read-only search locations to the view. They are not
+        // configured history: allow a retry by the same roles, but never adopt
+        // a current, configured, previously published or unrelated destination.
+        const retryable=new Set(),used=[];
+        for(const [role,d] of Object.entries(snapshot)) {
+          used.push(d.repo);
+          const configured=String(vars[historyKey(role)]||'').split(/[\s,]+/);
+          for(const name of d.old) {
+            if(group.includes(role) && state.orphans?.[role]?.some(r=>eq(r,name)) &&
+              ![...configured,...base[role].old].some(r=>eq(r,name)) &&
+              !state.moves.some(m=>eq(m.source,name)||eq(m.next,name)))retryable.add(name.toLowerCase());
+            else used.push(name);
+          }
+        }
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
         let next;
@@ -165,6 +178,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           if(used.some(r=>eq(r,full)) || eq(full,env.GITHUB_REPOSITORY))continue;
           let r=await admin('GET','/repos/'+full,undefined,{allow:[404]});
           if(r.status===404) {
+            if(retryable.has(full.toLowerCase()))continue;
             const org=info.owner?.type==='Organization';
             check(org || eq((await admin('GET','/user')).data.login,owner),'wrong creation account');
             await step('renew');
@@ -175,7 +189,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
             !Number.isFinite(d.size)||d.size>64||!await writableRepo(admin,full,d))continue;
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
-          if(!Array.isArray(listing.data)||listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
+          if(!Array.isArray(listing.data)||listing.data.length!==1||
+            listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
           let writable=true;
           for(const role of group) {
             const client=credential(role);
