@@ -80,7 +80,7 @@ bytes back: `"mode": "send"`, then call again with `download_id` and `offset` = 
   "how_to_use": "saved in 3 parts; cat big-dataset.tar.gz.part?? > ..." }
 ```
 
-A long download first answers `"status": "running"` with `bytes_so_far`: call again with only `download_id`.
+A long download first answers `"status": "running"` with `bytes_so_far`: poll with `download_id`, not `url`. On a repository-limited connection, include `owner` and `repo` on the initial request (even in `send` mode) and repeat both on every poll and slice request.
 
 ## Limits and refusals
 

@@ -2,7 +2,7 @@
 
 ### Runner registration limits
 
-`POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object of at most 1,048,576 bytes, measured on the incoming stream. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. These are fixed protocol limits, independent of `MCP_MAX_BODY_MB`.
+`POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object measured on the incoming stream. The Worker environment variable `RUNNER_REGISTER_MAX_BYTES` defaults to 4,194,304 bytes (4 MiB). Set 1–16,777,216 bytes; invalid values use the default. Keep at least twice the measured schema payload available. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. For a Quick Tunnel only, `run.sh` can also send the literal `local` when outside Actions. VPC always requires a numeric ID. Registration is independent of `MCP_MAX_BODY_MB`.
 
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 

@@ -2,7 +2,7 @@
 // unwrap (no re-encode = half the Worker CPU for a big call), and no KV writes on the per-call path.
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { _resetMemory, _resetSettings, maxBodyBytes, readBodyCapped } from "../src/index.js";
+import worker, { _resetMemory, _resetSettings, maxBodyBytes, readBodyCapped, registrationMaxBytes } from "../src/index.js";
 import { applySettings } from "../src/admin.js";
 
 const MCP_KEY = "client-key-aaaaaaaaaaaaaaaa";
@@ -148,7 +148,10 @@ test("KV budget (free plan: 1,000 writes/day): initialize, tools/list and tool c
 });
 
 test('S3c-03: malformed registration cannot publish a runner or tool cache', async () => {
-  const {env,ctx} = setup();
+  assert.equal(registrationMaxBytes(),4*MB);
+  for (const bad of ['0','-1','off','17.5',String(16*MB+1)])
+    assert.equal(registrationMaxBytes({RUNNER_REGISTER_MAX_BYTES:bad}),4*MB);
+  const {env,ctx} = setup({RUNNER_REGISTER_MAX_BYTES:String(MB)});
   const post = (body,headers={}) => worker.fetch(new Request('https://w.example.workers.dev/runner/register', {
     method:'POST', headers:{'content-type':'application/json','x-runner-key':RUNNER_KEY,...headers},body
   }),env,ctx);
@@ -165,6 +168,8 @@ test('S3c-03: malformed registration cannot publish a runner or tool cache', asy
       assert.equal((await post(JSON.stringify({...transport,run_id:'7',tools:invalid}))).status,400);
     }
   }
+  assert.equal((await post(JSON.stringify({transport:'vpc',run_id:'local'}))).status,400);
+  assert.equal((await post(JSON.stringify({url:TUNNEL,run_id:'local-2'}))).status,400);
   const exact=JSON.stringify({url:TUNNEL,run_id:'9'.repeat(20),tools}).padEnd(MB,' ');
   assert.equal((await post(exact+' ')).status,413);
   assert.equal((await post(exact+' ',{'content-length':'8'})).status,413);
@@ -172,6 +177,8 @@ test('S3c-03: malformed registration cannot publish a runner or tool cache', asy
   assert.deepEqual(env.STATE.ops,before);
   assert.equal((await post(exact)).status,200);
   assert.equal(JSON.parse(env.STATE.m.get('tools')).tools.length,512);
+  assert.equal((await post(JSON.stringify({url:TUNNEL,run_id:'local'}))).status,200);
+  assert.equal(JSON.parse(env.STATE.m.get('runner')).run_id,'local');
 });
 
 test("register stores only well-formed caps", async () => {
