@@ -23,6 +23,7 @@ import { gitRunAs, gitCommand, gitIsolation, dirMode } from "./git-user.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { remotePushBase } from './git-push-base.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
@@ -187,6 +188,7 @@ export function checkRunArgs(args) {
     return `git ${sub} is not allowed here${hint} (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
   }
   if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
+  const fetching=sub==='fetch' || (sub==='lfs' && rest[0]==='fetch');
   let afterDashes = false;
   let messageNext = false;
   for (const a of rest) {
@@ -213,6 +215,8 @@ export function checkRunArgs(args) {
     }
     if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
+    if (fetching && (a.includes(':') || (a.startsWith('--') && a.length>2 && '--refmap'.startsWith(a.split('=')[0]))))
+      return 'fetch destination refspecs and refmaps are not allowed; fetch a source branch only';
   }
   return null;
 }
@@ -373,7 +377,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const argv=[...PRE, ...(await lfsArgs()), ...args];
     const options={cwd:s ? s.dir : root,env:baseEnv(s ? s.home : root),timeoutMs,runAs};
     const r=await withGitCredential(root,needsAuth ? selected : null,scopes,options,o=>exec(argv,o));
-    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected)};
+    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected),truncated:r.stdout.length>=4*MAX_OUT};
   }
   async function ensureIdentity() {
     if (identity) return;
@@ -626,30 +630,26 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      // What would be pushed: commits on HEAD not on any remote-tracking branch (fetch the target first).
-      await git(s, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
-      const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
-      if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
-      const wfOk = workflowsAllowed();
-      // G8 review (connected agent, PR #391): commits already on ANOTHER remote branch were not listed above, so a branch
-      // holding workflow / guarded-code changes could be pushed onto the target unchecked. The target's real change is
-      // the diff between its current tip and HEAD: check that too.
-      let landing = "";
-      if (!wfOk) {
-        const tip = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${branch}^{commit}`]);
-        if (tip.code === 0 && tip.stdout.trim()) {
-          const d = await git(s, ["diff", "--name-only", "--no-renames", tip.stdout.trim(), "HEAD"]);
-          if (d.code !== 0) refuse(`git_push: could not compare with ${branch} to check workflow / guarded files; nothing pushed`);
-          landing = d.stdout;
-        }
+      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch);
+      const wfOk=workflowsAllowed();
+      const exclude=base ? ['--not',base] : [];
+      const checkPaths=async (argv,what)=>{
+        const result=await git(s,argv);
+        if(result.code!==0 || result.truncated) refuse(`git_push: cannot verify ${what}; nothing pushed`);
+        const bad=result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
+        if(bad) refuse(`git_push: ${what} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+      };
+      if(!wfOk) {
+        // Always compare landing trees, even if the commits already exist on
+        // another branch. NUL separation preserves quoted or unusual paths.
+        await checkPaths(base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,'HEAD','--']
+          : ['ls-tree','-r','--name-only','-z','HEAD','--'],'a commit to push');
+        await checkPaths(['log','--format=','--name-only','-z','--no-renames','HEAD',...exclude,'--'],'a commit to push');
       }
-      const bad = wfOk ? null : (files.stdout + "\n" + landing).split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p)); // + G8
-      if (bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner, s.repo, bad)}`);
-      for (const t of tags) {
-        const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
-        if (tf.code !== 0) refuse(`git_push: tag ${t} not found in this session`);
-        const tb = wfOk ? null : tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p));
-        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; ${guardedText(s.owner, s.repo, tb)}`);
+      for(const t of tags) {
+        const ref=`refs/tags/${t}`;
+        if((await git(s,['rev-parse','--verify','-q',`${ref}^{commit}`])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
+        if(!wfOk) await checkPaths(['log','--format=','--name-only','-z','--no-renames',ref,'--not','HEAD',...(base?[base]:[]),'--'],`tag ${t}`);
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
@@ -659,7 +659,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         lfsPushed = true;
       }
       const refspecs = [`HEAD:refs/heads/${branch}`, ...tags.map((t) => `refs/tags/${t}:refs/tags/${t}`)];
-      const args = ["push", "--porcelain", ...(a.force_with_lease ? [`--force-with-lease=refs/heads/${branch}`] : []), "origin", ...refspecs];
+      const args = ["push", "--porcelain", ...(a.force_with_lease || !tip ? [`--force-with-lease=refs/heads/${branch}:${tip || ''}`] : []), "origin", ...refspecs];
       const r = await git(s, args, 110000);
       stats.pushes++;
       const head = (await git(s, ["rev-parse", "HEAD"])).stdout.trim();
