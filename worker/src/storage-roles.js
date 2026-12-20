@@ -44,6 +44,12 @@ export async function coordinate(storage,b,now=Date.now()) {
       if (s.until>now || b.revision!==s.revision) return {busy:true};
       s.lease=crypto.randomUUID();
     } else if (!b.lease || b.lease!==s.lease || s.until<=now) return {stale:true};
+    else if (b.op==='dropWriterRetry') {
+      const key=validRepo(b.source) && b.source.toLowerCase();
+      const retry=key && s.writerRetries?.[key];
+      if(s.plan || !retry || retry.repo!==b.repo || retry.id!==b.id)return {stale:true};
+      delete s.writerRetries[key];
+    }
     else if (b.op==='plan') {
       if (s.plan || !validRepo(b.plan?.source) || !validRepo(b.plan?.next)) return {stale:true};
       s.plan=b.plan;

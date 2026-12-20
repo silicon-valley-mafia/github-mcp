@@ -150,6 +150,22 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     else log(timing,`failed=${failed.kind}:${failed.reason}`);
   }
 }
+function adoptionFailure(full,d,retry,tag) {
+  if(!eq(d.full_name,full))return 'name changed';
+  if(retry && d.id!==retry.id)return 'repository ID changed';
+  if(retry && d.description!==tag)return 'deployment tag changed';
+  if(!d.private || d.visibility!=='private')return 'not private';
+  if(d.archived)return 'archived';
+  if(d.disabled)return 'disabled';
+  if(!Number.isFinite(d.size))return 'unknown size';
+  if(d.size>64)return 'larger than 64 KiB';
+}
+function writerHint({kind,reason},repo) {
+  if(reason==='no access' || reason==='no write access (push=false)')return `grant write access to ${repo} for ${kind}`;
+  if(reason==='rate limited')return `wait for quota reset; retrying ${repo} next cycle`;
+  if(reason.startsWith('not answering'))return `retrying ${repo} next cycle`;
+  return `check the repository ${repo}`;
+}
 export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
   internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,extraWriter,appLimited=()=>false,log=console.log}) {
   function writersFor(role) {
@@ -179,9 +195,6 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
   const mode=String(env.STORAGE_ROLLOVER||'auto').toLowerCase();
   let state={moves:[]}, alert=null, handover=false;
-  const rawCap=drill?'':String(env.STORAGE_ROLLOVER_MAX_CREATES??'').trim();
-  const maxCreates=/^[1-5]$/.test(rawCap)?Number(rawCap):1;
-  if(rawCap && !/^[1-5]$/.test(rawCap))log('Warning: invalid STORAGE_ROLLOVER_MAX_CREATES; expected 1-5, using 1');
   const deploymentTag=`github-mcp rollover / deployment ${env.GITHUB_REPOSITORY_ID || env.GITHUB_REPOSITORY}`;
   const minutes=Number(env.STORAGE_VIEW_MIN);
   const ttl=(Number.isInteger(minutes)&&minutes>=1&&minutes<=360?minutes:10)*60000;
@@ -258,7 +271,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
   };
   async function rotate(source) {
     if(mode!=='auto' || !validRepo(source)) return false;
-    let lease,plan,committing=false,writerRetry,creates=0;
+    let lease,plan,committing=false,writerRetry,created=false,dropped='';
     const step=async(op,extra={})=>{
       const r=await control({op,lease,...extra});
       check(!r.stale,'storage leader expired');
@@ -316,40 +329,62 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         const patOnly=!drill && !(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY &&
           parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0 &&
           group.some(role=>role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)));
-        for(let i=1;i<=(drill?1:20);i++) {
-          const candidate=stem+'-'+(Number(suffix||0)+i),full=owner+'/'+candidate;
+        const candidates=Array.from({length:drill?1:20},(_,i)=>owner+'/'+stem+'-'+(Number(suffix||0)+i+1));
+        // Inspect the remembered target first. Never reconsider that path as an
+        // ordinary candidate after dropping it, even when the name is free.
+        const validRetry=retry && candidates.some(full=>eq(full,retry.repo));
+        const drop=async reason=>{
+          await step('dropWriterRetry',{source,repo:retry.repo,id:retry.id});
+          dropped=`previous successor ${retry.repo} dropped: ${reason}`;
+          log(dropped);
+        };
+        if(retry && !validRetry)await drop('outside candidate range');
+        const order=validRetry?[retry.repo,...candidates.filter(full=>!eq(full,retry.repo))]:candidates;
+        for(const full of order) {
+          const candidate=full.split('/')[1],remembered=retry && eq(full,retry.repo);
           check(validRepo(full),'invalid successor name');
-          // Retry only the failed successor, even if a lower number is now free.
-          if(retry && !eq(full,retry.repo))continue;
-          if(used.some(r=>eq(r,full)) || eq(full,env.GITHUB_REPOSITORY))continue;
+          if(used.some(r=>eq(r,full)) || eq(full,env.GITHUB_REPOSITORY)) {
+            if(remembered)await drop('reserved repository');
+            continue;
+          }
           let r=await admin('GET','/repos/'+full,undefined,{allow:[404]});
           const creating=r.status===404;
           if(creating) {
-            if(retry || retryable.has(full.toLowerCase()) || creates>=maxCreates)continue;
+            if(remembered){await drop('missing');continue;}
+            if(created || retryable.has(full.toLowerCase()))continue;
             const org=info.owner?.type==='Organization';
             check(org || eq((await admin('GET','/user')).data.login,owner),'wrong creation account');
             await step('renew');
-            creates++;
+            created=true;
             r=await admin('POST',org?`/orgs/${owner}/repos`:'/user/repos',
               {name:candidate,private:true,auto_init:true,...(patOnly && {description:deploymentTag})},{signal:AbortSignal.timeout(20000)});
           }
-          const d=(await admin('GET','/repos/'+full)).data;
-          if(retry)check(d.id===retry.id && d.description===deploymentTag,'successor identity changed');
+          const d=remembered?r.data:(await admin('GET','/repos/'+full)).data;
           if(creating && r.data?.id)check(d.id===r.data.id,'created successor identity changed');
-          if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
-            !Number.isFinite(d.size)||d.size>64)continue;
+          const reason=adoptionFailure(full,d,remembered?retry:null,deploymentTag);
+          if(reason) {
+            if(remembered)await drop(reason);
+            continue;
+          }
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
-            listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
+            listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name))) {
+            if(remembered) {
+              // A denied or incomplete listing is not proof of changed contents.
+              if(!Array.isArray(listing.data))throw new WriterFailure('user PAT',failureReason(listing));
+              await drop('expected only a README');
+            }
+            continue;
+          }
           // The deployment PAT screens each candidate before the role checks.
           const checks=group.map(role=>[role,writersFor(role)]);
           const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
-          if(patOnly && (creating || retry))writerRetry={repo:full,id:d.id};
+          if(patOnly && (creating || remembered))writerRetry={repo:full,id:d.id};
           try {
             await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
             for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
           } catch(e) {
-            if(hasApp || creating || retry || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            if(hasApp || creating || remembered || !(e instanceof WriterFailure && e.skipCandidate))throw e;
             lastSkipped=e;
             continue;
           }
@@ -401,7 +436,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
     } catch(e) {
       alert=e instanceof WriterFailure?e.message:'Storage rollover failed; check private repository access and Actions variables';
       const failedWriter=e instanceof WriterFailure && writerRetry;
-      if(failedWriter)alert+=`; grant write access to ${writerRetry.repo} for ${e.kind}`;
+      if(failedWriter)alert+='; '+writerHint(e,writerRetry.repo);
+      if(dropped)alert=dropped+'; '+alert;
       if(lease && !committing) {
         let rolledBack=true;
         for(const [key,value] of Object.entries(plan?.changes||{}).reverse()) {
