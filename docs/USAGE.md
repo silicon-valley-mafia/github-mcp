@@ -373,12 +373,13 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | Continue below this run ID when returned in `logs_artifacts` or in `runs` mode with archiving. |
+| below_created_at | UTC timestamp paired with `below_run_id`. Return both unchanged; the ID breaks ties at the same instant. |
 | retry_run_ids | Optional array of 1–50 positive integer run IDs from `errored`. Restricts the normal candidate set after protecting the newest runs. Never bypasses completion, workflow, archive or permission checks. |
 | time_budget_ms | stop a batch after this long (default 70000, 5000–90000; runner 0.8.7, see below); the reply then says `done: false` |
 
 - Runs that are not completed (queued, in progress) are never touched.
 - Delete calls are spaced 0.6 s apart; on a GitHub rate limit the batch stops cleanly (`stopped`) and can be repeated later.
-- Works in batches: repeat while `done` is `false` with the same arguments, passing `below_run_id` when returned.
+- Repeat while `done` is `false`, passing `below_run_id` and `below_created_at` together when returned. A bare ID retains the legacy numeric filter.
 - Permission profiles: a dry run counts as a **read**; `dry_run: false` is **destructive** (full tier only).
 - The token needs **Actions: Read and write** on the target repository.
 
@@ -387,7 +388,7 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 and writes counts only to the log (the target repository name is masked; this repository is public).
 Leave `repo` empty to run the weekly schedule below right now.
 
-**Exit status:** A real pass ends at `done` or 60 batches. Each answer lists up to 50 distinct failed run IDs
+**Exit status:** A real pass ends at `done` or the batch cap (60 for `runs`, 300 for `logs_artifacts`). Each answer lists up to 50 distinct failed run IDs
 in `errored`; the tool stops at that bound rather than losing failures. The workflow makes **one** targeted
 retry pass over the collected IDs in groups of up to 50, starting each group without the original cursor.
 It reuses the same mode, workflow, retention and backup settings. It does not retry `logs_missing`,
@@ -412,8 +413,18 @@ Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, 
 contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
 and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
 as `logs: expired`; other download failures, oversized logs and failed verification leave the run untouched.
-In either mode pass back `below_run_id` when returned; if unfinished without a cursor, retry from the top after
-any rate limit clears. Check `errors` even when `done` (end of pass); use `retry_run_ids` for failed runs.
+In either mode return both cursor fields. The first listing spans up to 60 pages of 50 runs. Continuations
+recheck the newest `keep_latest` runs on the unfiltered workflow and search `created <= below_created_at`
+in windows of up to 20 pages of 50. The final second of a capped window is deferred so ties are not split.
+A window may have zero candidates and still have a continuation, including on targeted retries. A repeated
+window or an unresolvable timestamp tie stops the pass instead of restarting at the top or skipping runs.
+
+New archive work stops at `time_budget_ms` (default 70,000 ms, range 5,000–90,000 ms). Both modes allow
+10,000 ms more for persistence, verification and drain, never beyond 100,000 ms from the start. At the hard
+limit, resume at the first unprocessed run using the returned cursor, or repeat the same request if none was
+returned. A timed-out write may have landed. The next batch checks the current private archive listing,
+manifest and matching ZIP blob ID before reuse; a missing or changed part cannot authorize deletion.
+Check `errors` even when `done` (end of pass); use `retry_run_ids` for failed runs.
 Each attempt must be verified or recorded expired. Monthly manifest entries with matching part blob IDs are reused
 without downloading logs again. After a log-download 404, housekeeping checks the run. If it exists, the run is
 retained in `logs_missing`. If the run check or artifact list returns 404, `already_gone` reports the batch
