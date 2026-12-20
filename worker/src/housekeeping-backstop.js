@@ -2,9 +2,9 @@ import {runnerBlocked} from './pc-fallback.js';
 // Weekly housekeeping backstop (2026-12-13). GitHub's own "schedule" trigger for housekeeping.yml did not fire on
 // Sunday 2026-12-13 (no run, no backup commit): a cron is only (re)armed by a push from a user, and the file was last
 // changed by a bot App. The Worker's 5-minute cron therefore checks, at most once an hour from Sunday 03:30 UTC
-// (one hour after the workflow's own 02:30 slot), whether this week's housekeeping run exists. If not, and the
+// (one hour after the workflow's own 02:30 slot), whether this week's housekeeping completed or is running. Otherwise, if the
 // repository variable HOUSEKEEPING_SCHEDULE lists any target, it starts the workflow with an empty repo input (= run
-// the schedule now) using MCP_GH_PAT, so the run's actor is the owner. One start per week at most.
+// the schedule now) using MCP_GH_PAT, so the run's actor is the owner. Recheck hourly until confirmed.
 // Off switch: Worker variable HOUSEKEEPING_BACKSTOP=off. Workflow file: HOUSEKEEPING_WORKFLOW (default housekeeping.yml).
 export const HK_KEY = "housekeeping_backstop";
 const HOUR = 3600e3;
@@ -38,33 +38,84 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
   if (now.getTime() < ws + DUE_AFTER) return "not due";
   const week = new Date(ws).toISOString().slice(0, 10);
   const st = (await env.STATE.get(HK_KEY, "json").catch(() => null)) || {};
-  if (st.week === week && st.done) return "done";
-  if (st.week === week && st.checked_at && now.getTime() - Date.parse(st.checked_at) < HOUR) return "wait";
-  const repo = env.GH_REPO;
-  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
-  const save = (o) => env.STATE.put(HK_KEY, JSON.stringify({ week, ...o })).catch(() => {});
-  const fail = async (msg) => { await save({ done: false, checked_at: now.toISOString(), tries: (st.week === week ? Number(st.tries) || 0 : 0) + 1, last: msg }); return `error: ${msg}`; };
+  const current = st.week === week ? st : {};
+  // Old versions cached even a dispatch as done. Only trust verified results.
+  if (current.done && current.verified_run_id) return "done";
+  if (now.getTime() - Date.parse(current.checked_at) < HOUR) return "wait";
+  const at = now.toISOString();
+  const state = { week, checked_at: at, done: false, dispatch_id: current.dispatch_id,
+    last: st.last, failed_at: st.failed_at || (st.last && st.checked_at), tries: current.tries || 0 };
+  const save = async (result, extra = {}) => {
+    await env.STATE.put(HK_KEY, JSON.stringify({ ...state, result, at, ...extra }));
+    return result;
+  };
+  const failure = (last) => Object.assign(state, { last, failed_at: at, tries: state.tries + 1 });
+  const fail = async (msg) => {
+    failure(msg);
+    await save("error");
+    return `error: ${msg}`;
+  };
+  if (!/^[\w.-]+\/[\w.-]+$/.test(env.GH_REPO) || !env.MCP_GH_PAT) return fail("GH_REPO / MCP_GH_PAT not set");
   const wf = env.HOUSEKEEPING_WORKFLOW || "housekeeping.yml";
+  const workflow = `/actions/workflows/${encodeURIComponent(wf)}`;
+  const get = async (path, label) => {
+    const r = await gh(env, path, {}, f);
+    if (r.status !== 200) {
+      await r.body?.cancel();
+      if (label === "variable" && r.status === 404) return { value: "" };
+      throw Error(`${label}: GitHub answered ${r.status}`);
+    }
+    return r.json();
+  };
   try {
-    // 1. Anything to do at all?
-    const v = await gh(env, "/actions/variables/HOUSEKEEPING_SCHEDULE", {}, f);
-    if (v.status === 404) { try { await v.body?.cancel(); } catch {} await save({ done: true, result: "no schedule", at: now.toISOString() }); return "no schedule"; }
-    if (v.status !== 200) { try { await v.body?.cancel(); } catch {} return fail(`variable: GitHub answered ${v.status}`); }
-    const vd = await v.json().catch(() => ({}));
-    if (!scheduleTargets(vd && vd.value).length) { await save({ done: true, result: "no schedule", at: now.toISOString() }); return "no schedule"; }
-    // 2. Did this week's run already happen (schedule, or a manual run)?
-    const r = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/runs?per_page=1&created=${encodeURIComponent(">=" + new Date(ws).toISOString())}`, {}, f);
-    if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return fail(`runs: GitHub answered ${r.status}`); }
-    const rd = await r.json().catch(() => ({}));
-    if (rd && Number(rd.total_count) > 0) { await save({ done: true, result: "ran", at: now.toISOString() }); return "ran"; }
-    // 3. Start it.
-    if(await runnerBlocked(env,wf))return fail('PC offline');
-    const d = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/dispatches`, { method: "POST",
-      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "" } }) }, f);
-    try { await d.body?.cancel(); } catch {}
-    if (d.status === 204 || d.status === 200) { await save({ done: true, result: "dispatched", at: now.toISOString() }); return "dispatched"; }
-    return fail(`dispatch: GitHub answered ${d.status}`);
+    const plan = await get("/actions/variables/HOUSEKEEPING_SCHEDULE", "variable");
+    if (typeof plan.value !== "string") return fail("variable: missing value");
+    const targets = scheduleTargets(plan.value);
+    if (!targets.some(line => line.split("#")[0].trim().split(/\s+/)[3] !== "dry")) return save("no schedule");
+
+    const since = Math.max(ws, Date.parse(plan.updated_at) || 0);
+    const created = encodeURIComponent(">=" + new Date(since).toISOString());
+    let pending = false, problem;
+    for (let page = 1; page <= 10; page++) {
+      const { workflow_runs: runs } = await get(`${workflow}/runs?per_page=100&created=${created}&page=${page}`, "runs");
+      if (!Array.isArray(runs)) return fail("runs: invalid response");
+      for (const run of runs) {
+        if (!Number.isSafeInteger(run.id) || !(Date.parse(run.created_at) >= since)) continue;
+        if (run.event !== "schedule" && !(run.event === "workflow_dispatch" && run.id === current.dispatch_id)) continue;
+        if (run.status !== "completed") {
+          pending = true;
+          continue;
+        }
+        if (run.conclusion !== "success") {
+          problem ??= `weekly run ${run.id}: ${run.conclusion}`;
+          continue;
+        }
+        // Step conclusions are available via REST; the Markdown summary isn't.
+        const { jobs } = await get(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, "jobs");
+        if (!Array.isArray(jobs)) return fail("jobs: invalid response");
+        for (const job of jobs) {
+          if (job.conclusion !== "success") continue;
+          const marker = job.steps?.find(step => step.conclusion === "success" &&
+            (step.name === "Weekly live complete" || step.name === "Weekly live partial with reasons"));
+          if (marker) return save("ran", { done: true, verified_run_id: run.id, partial: marker.name !== "Weekly live complete" });
+        }
+        problem ??= `weekly run ${run.id}: no full live completion summary`;
+      }
+      if (runs.length < 100) break;
+    }
+    if (pending) return save("wait");
+    if (await runnerBlocked(env, wf)) return fail("PC offline");
+    const d = await gh(env, `${workflow}/dispatches`, { method: "POST",
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "", dry_run: false }, return_run_details: true }) }, f);
+    if (d.status !== 200 && d.status !== 204) {
+      await d.body?.cancel();
+      return fail(`dispatch: GitHub answered ${d.status}`);
+    }
+    const { workflow_run_id: id } = await d.json().catch(() => ({}));
+    if (!Number.isSafeInteger(id) || id <= 0) return fail("dispatch: no run ID returned");
+    if (problem) failure(problem);
+    return save("dispatched", { dispatch_id: id });
   } catch (e) {
-    return fail(String((e && e.message) || e).slice(0, 120));
+    return fail(String(e?.message || e).slice(0, 120));
   }
 }
