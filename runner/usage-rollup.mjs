@@ -169,14 +169,47 @@ export function rollupOf(day, events) {
   return r;
 }
 
-// Parses a stored day file; anything unreadable or of another version starts again from empty (the raw .jsonl stays
-// the source of truth and scripts/usage-rollup.mjs can rebuild it).
-export function parseRollup(text, day) {
+// Only a confirmed absence (null) permits initialization. A failed read is not an empty day.
+export function inspectRollup(text, day) {
+  if (text === null) return { status: "missing" };
+  if (typeof text !== "string" && !(text instanceof Uint8Array)) return { status: "unavailable" };
+  const invalid = { status: "invalid" };
+  const map = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  const counts = (v) => map(v) && Object.values(v).every(count);
+  const hour = (h) => /^(?:[01]\d|2[0-3])$/.test(h);
   try {
-    const r = JSON.parse(String(text || ""));
-    if (r && r.v === ROLLUP_VERSION && r.day === day && r.hours && r.repos && r.sources && Array.isArray(r.slowest)) return r;
-  } catch {}
-  return emptyRollup(day);
+    const r = JSON.parse(typeof text === "string" ? text : new TextDecoder("utf-8", { fatal: true }).decode(text));
+    if (!map(r) || r.v !== ROLLUP_VERSION || r.day !== day || !count(r.events) || !map(r.hours) ||
+        !map(r.repos) || !counts(r.sources) || !Array.isArray(r.slowest)) return invalid;
+    let total = 0;
+    for (const [h, cells] of Object.entries(r.hours)) {
+      if (!hour(h) || !map(cells)) return invalid;
+      for (const [key, c] of Object.entries(cells)) {
+        if (!/^[^|]+\|[^|]+\|[^|]+$/.test(key) || !map(c) ||
+            ![c.calls, c.errors, c.refused, c.writes, c.gh, c.ms, c.timed].every(count) ||
+            c.errors + c.refused + c.writes > c.calls || c.timed > c.calls ||
+            !Array.isArray(c.msb) || c.msb.length !== MS_BUCKETS.length + 1 || !c.msb.every(count) ||
+            c.msb.reduce((a, b) => a + b, 0) !== c.timed || (c.ek !== undefined && !counts(c.ek))) return invalid;
+        total += c.calls;
+      }
+    }
+    if (total !== r.events || !Object.values(r.repos).every(v => map(v) && count(v.calls) && count(v.writes) && v.writes <= v.calls) ||
+        !r.slowest.every(s => map(s) && typeof s.tool === "string" && typeof s.at === "string" && count(s.ms)) ||
+        (r.fa !== undefined && !counts(r.fa))) return invalid;
+    if (r.rate !== undefined && (!map(r.rate) || !Object.entries(r.rate).every(([h, sources]) => hour(h) && map(sources) &&
+        Object.values(sources).every(c => map(c) && count(c.min) && count(c.n) && (c.limit === null || count(c.limit)))))) return invalid;
+    if (r.msgs !== undefined && (!map(r.msgs) || !Object.values(r.msgs).every(ms => map(ms) &&
+        Object.values(ms).every(m => map(m) && count(m.n) && typeof m.k === "string" && typeof m.last === "string")))) return invalid;
+    return { status: "valid", rollup: r };
+  } catch { return invalid; }
+}
+
+export function parseRollup(text, day) {
+  const result = inspectRollup(text, day);
+  if (result.status === "valid") return result.rollup;
+  if (result.status === "missing") return emptyRollup(day);
+  throw Object.assign(new Error(`usage rollup ${result.status}; rebuild required`), { rollupStatus: result.status });
 }
 
 // Stable text (keys sorted) so the same numbers always give the same file.
@@ -189,9 +222,12 @@ export function stringifyRollup(r) {
 // The update the audit append applies to the day file: old text -> new text.
 // rate (#160 part 2b, optional): { at, samples: [{source, remaining, limit}] } - used only when at is on this day.
 export function rollupUpdater(day, events, rate = null) {
-  const add = rollupOf(day, events);
-  if (rate && String(rate.at || "").startsWith(day)) addRateSamples(add, rate.at, rate.samples);
-  return (oldText) => stringifyRollup(mergeRollups(parseRollup(oldText, day), add));
+  return (oldText) => {
+    const current = parseRollup(oldText, day);
+    const add = rollupOf(day, events);
+    if (rate && String(rate.at || "").startsWith(day)) addRateSamples(add, rate.at, rate.samples);
+    return stringifyRollup(mergeRollups(current, add));
+  };
 }
 
 // ---- #160 part 3: reading the rollups for the admin usage page --------------------------------------------------------

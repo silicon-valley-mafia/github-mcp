@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { addEvent, emptyRollup, mergeRollups, rollupOf, rollupUpdater, parseRollup, stringifyRollup, sourceKey, usageSettings, MS_BUCKETS, SLOWEST_MAX } from "../usage-rollup.mjs";
+import { addEvent, emptyRollup, mergeRollups, rollupOf, rollupUpdater, inspectRollup, parseRollup, stringifyRollup, sourceKey, usageSettings, MS_BUCKETS, SLOWEST_MAX } from "../usage-rollup.mjs";
 import { makeAuditLog, makeAuditAppend } from "../audit.mjs";
 import { makeFileAppend } from "../audit-sink.mjs";
 import { rollupFromJsonl } from "../../scripts/usage-rollup.mjs";
@@ -54,7 +54,7 @@ test("nothing from arguments, paths or tokens reaches the rollup", () => {
 test("incremental (flush by flush) equals one-shot; slowest keeps the top 20; stable text", () => {
   const events = Array.from({ length: 60 }, (_, i) => ev({ at: `${D}T${String(10 + (i % 5)).padStart(2, "0")}:00:${String(i % 60).padStart(2, "0")}.000Z`, ms: i * 37, tool: i % 3 ? "grep_repo" : "github_api", gh: i % 4 }));
   const one = rollupOf(D, events);
-  let text = "";
+  let text = null;
   for (let i = 0; i < events.length; i += 7) text = rollupUpdater(D, events.slice(i, i + 7))(text);
   assert.equal(text, stringifyRollup(one));
   assert.equal(one.slowest.length, SLOWEST_MAX);
@@ -62,10 +62,16 @@ test("incremental (flush by flush) equals one-shot; slowest keeps the top 20; st
   assert.equal(stringifyRollup(mergeRollups(emptyRollup(D), one)), stringifyRollup(one));
 });
 
-test("parseRollup: wrong day / version / garbage start from empty; other days' events are ignored", () => {
-  assert.equal(parseRollup("nope", D).events, 0);
-  assert.equal(parseRollup(JSON.stringify({ ...emptyRollup("2026-12-07"), events: 5 }), D).events, 0);
-  assert.equal(parseRollup(JSON.stringify({ ...emptyRollup(D), v: 99, events: 5 }), D).events, 0);
+test("parseRollup: only missing days initialize; reject corrupt or unavailable history", () => {
+  assert.deepEqual(inspectRollup(null, D), { status: "missing" });
+  assert.deepEqual(inspectRollup(undefined, D), { status: "unavailable" });
+  assert.deepEqual(inspectRollup(stringifyRollup(emptyRollup(D)), D), { status: "valid", rollup: emptyRollup(D) });
+  const update = rollupUpdater(D, [ev({})]);
+  for (const text of ["", Buffer.alloc(0), "nope", ...[{ day: "2026-12-07" }, { v: 99 }, { events: 5 }, { hours: { 13: { bad: {} } } }, { sources: [] }].map(p => JSON.stringify({ ...emptyRollup(D), ...p }))]) {
+    assert.deepEqual(inspectRollup(text, D), { status: "invalid" });
+    assert.throws(() => update(text), /invalid/);
+  }
+  assert.throws(() => update(undefined), /unavailable/);
   assert.equal(rollupOf(D, [ev({ at: "2026-12-07T23:59:00.000Z" })]).events, 0);
 });
 
@@ -74,7 +80,7 @@ test("backfill script agrees with the live path and skips bad lines", () => {
   const raw = events.map((e) => JSON.stringify(e)).join("\n") + "\nnot json\n";
   const { rollup, bad } = rollupFromJsonl(raw, D);
   assert.equal(bad, 1);
-  assert.equal(stringifyRollup(rollup), rollupUpdater(D, events)(""));
+  assert.equal(stringifyRollup(rollup), rollupUpdater(D, events)(null));
 });
 
 test("audit flush: the rollup goes in the SAME append call, under USAGE_DIR/<yyyy-mm>/<day>.json; off = not sent", async () => {
@@ -87,7 +93,7 @@ test("audit flush: the rollup goes in the SAME append call, under USAGE_DIR/<yyy
   assert.equal(calls[0].path, `github-mcp-audit/2026-12/${D}.jsonl`);
   assert.equal(calls[0].also.length, 1);
   assert.equal(calls[0].also[0].path, `github-mcp-usage/2026-12/${D}.json`);
-  assert.ok(JSON.parse(calls[0].also[0].update("")).events >= 2);
+  assert.ok(JSON.parse(calls[0].also[0].update(null)).events >= 2);
   const calls2 = [];
   const off = makeAuditLog({ repoSpec: "o/logs", appendText: async (a) => { calls2.push(a); }, branch: "main", usage: { on: false, dir: "x" } });
   off.add([ev({})]);
@@ -96,7 +102,7 @@ test("audit flush: the rollup goes in the SAME append call, under USAGE_DIR/<yyy
 });
 
 test("repo append: audit lines + rollup in one commit; a retry re-reads the rollup (no double count, no lost update); broken update keeps the lines", async () => {
-  const store = { "u/2026-12/d.json": "" };
+  const store = { "u/2026-12/d.json": stringifyRollup(emptyRollup(D)) };
   const gh = async (m, url) => {
     if (url.includes("/contents/a")) { const e = new Error("nf"); e.status = 404; throw e; }
     if (url.includes("/contents/u")) return Buffer.from(store["u/2026-12/d.json"]);
@@ -120,6 +126,22 @@ test("repo append: audit lines + rollup in one commit; a retry re-reads the roll
   assert.equal(JSON.parse(store["u/2026-12/d.json"]).events, 2, "ours once + the other writer kept (re-read on retry)");
   const files2 = await append({ owner: "o", repo: "r", branch: "main", path: "a/x.jsonl", message: "m", text: "{}\n", also: [{ path: "u/2026-12/d.json", update: () => { throw new Error("boom"); } }] });
   assert.deepEqual(files2.map((f) => f.path), ["a/x.jsonl"]);
+});
+
+test("repo flush preserves unreadable rollups and commits a repair marker alongside the audit append", async () => {
+  for (const [input, status] of [[Buffer.alloc(0), "invalid"], [Buffer.from([255]), "invalid"], [Buffer.from("{"), "invalid"], [503, "unavailable"], [404, "missing"]]) {
+    const gh = async (_, url) => {
+      if (url.includes(".jsonl?")) return Buffer.from("old\n");
+      if (typeof input === "number") throw Object.assign(Error("private details"), { status: input });
+      return input;
+    };
+    const append = makeAuditAppend(gh, async (_, { build }) => build("head"));
+    const files = await append({ owner: "o", repo: "r", path: "a.jsonl", text: "new\n",
+      also: [{ path: `u/2026-12/${D}.json`, update: rollupUpdater(D, [ev({})]) }] });
+    assert.deepEqual(files.map(f => f.path), ["a.jsonl", `u/2026-12/${D}.rebuild.json`]);
+    assert.equal(files[0].bytes.toString(), "old\nnew\n");
+    assert.deepEqual(JSON.parse(files[1].bytes), { day: D, status });
+  }
 });
 
 test("file sink: appends the lines and rewrites the rollup file next to them", async () => {
