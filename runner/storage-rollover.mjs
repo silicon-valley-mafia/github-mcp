@@ -514,7 +514,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
             else if(found!==plan.vars[key])rolledBack=false;
           } catch {rolledBack=false;}
         }
-        await step('fail',{source,rolledBack,...(failedWriter && {writerRetry})}).catch(()=>{});
+        await step('fail',{source,rolledBack,...(!drill && {failedRoles:keys.filter(k=>eq(view?.[k]?.repo,source))}),...(failedWriter && {writerRetry})}).catch(()=>{});
       }
       invalidate();
       notify('failed');return false;
