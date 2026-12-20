@@ -113,17 +113,23 @@ function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } =
 
 test('only the opening connection may run, write, push or close; revoked extra tokens fail closed',async t=>{
   const root=tmp(), log=[], exec=fakeExec(log);
-  let selected='synthetic-repository-credential', resolutions=0;
-  const g=makeGitSessions({root,env:ENV,runAs:null,exec,tokenFor:async()=>{resolutions++;return selected;}});
+  let selected={name:'app-entry',token:'synthetic-initial'}, resolutions=0;
+  const used=[];
+  const g=makeGitSessions({root,env:ENV,runAs:null,exec,sourceOf:value=>{used.push(value);return 'app-entry';},
+    tokenFor:async()=>{resolutions++;return selected;}});
   t.after(()=>{g.closeAll();fs.rmSync(root,{recursive:true,force:true});});
   const invoke=(id,name,args)=>runWithContext(contextFromHeaders({'x-mcp-conn':id}),()=>g.tools[name](args));
   const repo={owner:'me',repo:'r'};
   for(const id of [undefined,'','a,b',['a','b']]) await assert.rejects(invoke(id,'git_session_open',repo),/trusted connection/);
-  assert.match(sessionBindingError({},'a'),/no connection binding/);
+  const missing=sessionBindingError(null,'b');
+  assert.match(missing,/not found/);
+  assert.equal(sessionBindingError({},'a'),missing);
   const {session_id}=await invoke('a','git_session_open',repo);
   const before=log.length;
   for(const [name,args] of [['git_run',{args:['status']}],['git_session_write',{files:[{path:'blocked',text:'no'}]}],['git_push',{...repo,branch:'dev'}],['git_session_close',{}]]) {
-    await assert.rejects(invoke('b',name,{session_id,connectionId:'a',...args}),/different connection/);
+    for (const id of [session_id,'unknown','0'.repeat(24)]) {
+      await assert.rejects(invoke('b',name,{session_id:id,connectionId:'a',...args}),{message:missing});
+    }
     await assert.rejects(invoke(undefined,name,{session_id,...args}),/trusted connection/);
   }
   assert.equal(log.length,before);
@@ -131,9 +137,19 @@ test('only the opening connection may run, write, push or close; revoked extra t
   assert.equal(fs.existsSync(path.join(root,session_id,'w','blocked')),false);
   await invoke('a','git_session_write',{session_id,files:[{path:'allowed',text:'yes'}]});
   assert.equal((await invoke('a','git_run',{session_id,args:['status']})).exit_code,0);
+  // Renewal must reach the network command, not merely pass the session check.
+  selected={name:'app-entry',token:'synthetic-renewal'};
+  const fetchArgs={session_id,args:['fetch','origin']};
+  assert.equal((await invoke('a','git_run',fetchArgs)).exit_code,0);
+  assert.equal(used.at(-1),selected.token);
+  const commands=log.length;
+  selected={...selected,name:'another-entry'}; // even equal token text cannot authorize a different source
+  await assert.rejects(invoke('a','git_run',fetchArgs),/credential changed/);
+  assert.equal(log.length,commands);
   selected=null;
   await assert.rejects(invoke('a','git_run',{session_id,args:['fetch','origin']}),/credential changed/);
   assert.equal((await invoke('a','git_session_close',{session_id})).closed,true);
+  await assert.rejects(invoke('b','git_session_close',{session_id}),{message:missing});
 });
 
 test("open: owner checks, token absent from env and argv, session limit, unknown session", async () => {
@@ -629,8 +645,9 @@ test("#172: session ids carry the runner tag; gone sessions say why; closing a g
   assert.equal(again.already_gone, true); assert.match(again.note, /already closed/);
   await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
   const other = (tag === "0000" ? "0001" : "0000") + "a".repeat(20);
-  await assert.rejects(g.tools.git_run({ session_id: other, args: ["status"] }), /was opened on an earlier runner/);
-  assert.match((await g.tools.git_session_close({ session_id: other })).note, /was opened on an earlier runner/);
+  // A different runner prefix does not prove ownership; no session history is disclosed.
+  await assert.rejects(g.tools.git_run({session_id:other,args:['status']}),/not found/);
+  await assert.rejects(g.tools.git_session_close({session_id:other}),/not found/);
   await assert.rejects(g.tools.git_session_close({}), /session_id is required/);
   const r2 = makeGitSessions({ token: "t", env: { ...env, RUNNER_RESTARTS: "1" }, root: tmp(), exec: fakeExec([]) });
   const s2 = await r2.tools.git_session_open({ owner: "me", repo: "r" });
