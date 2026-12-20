@@ -276,7 +276,7 @@ jobs:
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
-          else npx --yes wrangler@4.169.1 secret delete ADMIN_MASTER_PASSWORD </dev/null >/dev/null 2>&1 || true; echo "ADMIN_MASTER_PASSWORD not set (admin login mode 'both' will refuse logins)"; fi
+          else node ../scripts/worker-inbox-secrets.mjs remove-admin; fi
       - name: "Health check"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
