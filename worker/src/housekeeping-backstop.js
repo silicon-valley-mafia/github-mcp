@@ -37,7 +37,11 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
   const st = (await env.STATE.get(HK_KEY, 'json')) || {};
   const configured = Number(env.HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK);
   const limit = Number.isInteger(configured) && configured >= 1 && configured <= 5 ? configured : 2;
-  const current = st.week === week ? st : {};
+  // Preserve accepted starts (including ID-less ones) during migration from
+  // Monday keys, but never trust a completion from the previous window.
+  const dispatched = Date.parse(st.dispatched_at);
+  const current = st.week === week ? st : dispatched >= start && dispatched < end ?
+    {starts:st.starts, dispatch_id:st.dispatch_id, dispatched_at:st.dispatched_at} : {};
   // Old versions cached even a dispatch as done. Only trust verified results.
   if (current.done && current.verified_run_id) return "done";
   if (now.getTime() - Date.parse(current.checked_at) < HOUR) return "wait";

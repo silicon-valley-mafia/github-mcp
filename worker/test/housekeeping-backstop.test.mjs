@@ -18,10 +18,13 @@ function stub(routes) {
 const SUN_0400 = new Date("2026-12-13T04:00:00Z"); // Sunday
 const VAR = [/\/actions\/variables\/HOUSEKEEPING_SCHEDULE$/, { status: 200, body: { value: "# c\no/a runs 30\n" } }];
 
-test("weekStartUTC = ISO Monday 00:00 UTC", () => {
-  for (const [date, monday] of [['2026-12-13', '2026-12-07'], ['2026-12-14', '2026-12-14'], ['2027-01-01', '2026-12-28']]) {
-    assert.equal(new Date(weekStartUTC(new Date(date))).toISOString(), monday + 'T00:00:00.000Z');
+test('weekStartUTC = Sunday 00:00 UTC for all seven dates across New Year', () => {
+  const sunday=Date.parse('2026-12-27T00:00:00Z');
+  for(let day=0;day<7;day++) {
+    assert.equal(weekStartUTC(new Date(sunday+day*86400000)),sunday);
+    assert.equal(weekStartUTC(new Date(sunday+(day+1)*86400000-1)),sunday);
   }
+  assert.equal(weekStartUTC(new Date('2027-01-03T00:00Z')),sunday+7*86400000);
 });
 test("scheduleTargets ignores comments and blanks", () => {
   assert.deepEqual(scheduleTargets("# x\n\n o/a runs 30 \r\n#y"), ["o/a runs 30"]);
@@ -74,7 +77,7 @@ test("ignore stale done flags, unsuccessful runs, skipped markers and unqualifie
     [scheduled, "Clean up"], [dispatched], [{ ...scheduled, created_at: "2026-12-06T23:59:59Z" }],
   ]) {
     const e = env();
-    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-07", result: "dispatched", done: true }));
+    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-13", result: "dispatched", done: true }));
     github([run], marker, conclusion);
     assert.equal(await housekeepingTick(e, SUN_0400), "dispatched");
     assert.equal((await state(e)).done, false);
@@ -119,7 +122,7 @@ test('200/204 without an ID spend a start and can still be verified after the ca
   }
 });
 
-test('late schedule skips only a successful full-plan backstop in this ISO week', async () => {
+test('late schedule skips only a successful full-plan backstop in this Sunday window', async () => {
   const run = { ...dispatched, display_title: 'Weekly housekeeping backstop' };
   for (const [changes, name, expected] of [
     [{}, 'Weekly live complete', true], [{}, 'Weekly live partial with reasons {"metadata:timeout":2}', true],
@@ -143,7 +146,7 @@ test('Sunday dispatch errors spend nothing; Tuesday retries and verifies under t
   runs.push({...dispatched, created_at:hour(48).toISOString()});
   assert.equal(await housekeepingTick(e, hour(49)), 'ran');
   assert.equal(await housekeepingTick(e, hour(150)), 'done');
-  assert.equal((await state(e)).week, '2026-12-07');
+  assert.equal((await state(e)).week, '2026-12-13');
   assert.equal(calls.filter(c=>c.method==='POST').length,1);
 });
 
@@ -152,11 +155,11 @@ test('Monday and New Year do not reset Sunday budget; Saturday 23:59 is eligible
   const tick=date=>housekeepingTick(e,new Date(date+'Z'));
   assert.equal(await tick('2026-12-27T03:30:00'),'dispatched');
   assert.equal(await tick('2027-01-02T23:59:59'),'dispatched');
-  assert.equal((await state(e)).week,'2026-12-21');
+  assert.equal((await state(e)).week,'2026-12-27');
   assert.equal((await state(e)).starts,2);
   assert.equal(await tick('2027-01-03T00:00:00'),'not due');
   assert.equal(await tick('2027-01-03T03:30:00'),'dispatched');
-  assert.equal((await state(e)).week,'2026-12-28');
+  assert.equal((await state(e)).week,'2027-01-03');
   assert.equal(await tick('2027-01-04T00:00:00'),'dispatched');
   assert.equal(await tick('2027-01-05T05:30:00'),'capped');
   assert.equal(calls.filter(c=>c.method==='POST').length,4);
