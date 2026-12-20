@@ -199,7 +199,7 @@ async function setup(profile, cfg) {
     }
     return new Response(null, { status: 204 });
   };
-  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", AUDIT: "off", ADMIN_MASTER_PASSWORD: MASTER, PROFILE_SNAPSHOTS: "off" };
+  const env = { MCP_KEY, RUNNER_KEY, MCP_GH_PAT: "pat", GH_REPO: "o/github-mcp", ALLOWED_OWNERS:'Me', STATE: kv(), WAKE_WAIT_MS: "0", WAKE_POLL_MS: "1", AUDIT: "off", ADMIN_MASTER_PASSWORD: MASTER, PROFILE_SNAPSHOTS: "off" };
   env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now(), caps: ["unwrap"] }));
   env.STATE.m.set("tools", JSON.stringify({ tools: [{ name: "full_app", description: "d", inputSchema: { type: "object" } }, { name: "read_file_any_size", description: "d", inputSchema: { type: "object" } }] }));
   env.STATE.m.set("profiles", JSON.stringify({ version: 1, seeded: "x", connections: { [await keyId(MCP_KEY)]: profile } }));
@@ -227,7 +227,10 @@ test("Worker: full_app call -> x-mcp-full-app with this connection's policy; off
     let j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "create-an-issue", params: { owner: "me", repo: "app", title: "t" } } }, { "x-mcp-full-app": "%7B%7D" })).json();
     assert.equal(j.result.content[0].text, "ran full_app");
     const h = parseFullAppHeader(forwarded[0].headers["x-mcp-full-app"]);
-    assert.deepEqual(h, { app: "full", policy: { max_risk: 3, allow: [], deny: ["delete-*"] }, readOnly: false, owners: null });
+    assert.deepEqual(h, { app:'full', policy:{max_risk:3,allow:[],deny:['delete-*']}, readOnly:false, owners:null, deployment:['me'] });
+    const denied=await (await rpc(env,'tools/call',{name:'full_app',arguments:{command:'get-a-repository',params:{owner:'Friend',repo:'app'}}})).json();
+    assert.match(denied.result.content[0].text,/ALLOWED_OWNERS/);
+    assert.equal(forwarded.length,1,'outside deployment refused before dispatch');
     j = await (await rpc(env, "tools/call", { name: "full_app", arguments: { command: "delete-a-repository", params: { owner: "me", repo: "app" } } })).json();
     assert.match(j.result.content[0].text, /PERMISSION_DENIED/);
     assert.equal(forwarded.length, 1, "refused in the Worker");

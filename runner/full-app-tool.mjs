@@ -119,6 +119,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
   }
   function select(ctx, target, user=false) {
     if (target) { checkTarget(ctx,target); return String(target).toLowerCase(); }
+    if (ctx.owners) fail('say which account; this connection is limited to listed repositories');
     const list = user ? appTokens?.fullAppUsers?.(ctx.app) : appTokens?.fullAppAccounts?.(ctx.app);
     const names = (list || []).map(x=>user ? x.login : x.account).filter(x=>visible(ctx,x));
     if (names.length !== 1) fail(user ? 'say which signed in user (argument account)' : 'say which account (argument account) with an approved installation');
