@@ -35,25 +35,97 @@ async function emptyAttempt(gh,full,id,attempt,signal) {
   if ((status!==undefined && status!==200) || signal.aborted || !Array.isArray(jobs) ||
       jobs.length>100 || data.total_count!==jobs.length) return null;
   const conclusions=[];
+  const copies=[];
   for (const job of jobs) {
-    if (!Number.isSafeInteger(job?.run_attempt) || job.run_attempt<1 || job.run_attempt>attempt) return null;
+    if (!Number.isSafeInteger(job?.run_attempt) || job.run_attempt<1 || job.run_attempt>attempt ||
+        (job.run_id!=null && job.run_id!==id)) return null;
     if (job.run_attempt<attempt) continue;
-    if (job.status!=='completed' || !Array.isArray(job.steps) || job.steps.length!==0 ||
-        job.runner_id!=null || !allowedEmptyConclusion(job.conclusion)) return null;
-    conclusions.push(job.conclusion);
+    if (job.status!=='completed' || !Array.isArray(job.steps)) return null;
+    if (!job.steps.length && (job.runner_id==null || job.runner_id===0)) {
+      if (!allowedEmptyConclusion(job.conclusion)) return null;
+      conclusions.push(job.conclusion);
+    } else if (attempt>1) copies.push(job);
+    else return null;
   }
-  if (!conclusions.length) return null;
-  return {jobs_listed:jobs.length,jobs_this_attempt:conclusions.length,conclusions,
-    all_zero_steps:true,all_no_runner:true,checked_at:new Date().toISOString()};
+  const count=conclusions.length+copies.length;
+  if (!count) return null;
+  const base={jobs_listed:jobs.length,jobs_this_attempt:count,conclusions,never_started_jobs:conclusions.length};
+  // Only transient: never serialize job names, runner IDs or step metadata.
+  if (copies.length) return {base,copies};
+  return {...base,inherited_jobs:[],all_zero_steps:true,all_no_runner:true,checked_at:new Date().toISOString()};
+}
+
+const positive=n=>Number.isSafeInteger(n) && n>0;
+const timestamp=t=>typeof t==='string' && Number.isFinite(Date.parse(t));
+function fingerprint(job) {
+  if (typeof job.name!=='string' || !job.name.trim() || !positive(job.runner_id) || !job.steps.length) return null;
+  const times=[];
+  for (const step of job.steps) {
+    if (!timestamp(step?.started_at) || !timestamp(step.completed_at)) return null;
+    times.push([step.started_at,step.completed_at]);
+  }
+  return JSON.stringify([job.name,job.runner_id,times]);
+}
+
+async function inheritedEvidence(gh,full,id,attempt,signal,known,{base,copies}) {
+  const prior=[];
+  for (let m=1;m<attempt;m++) {
+    const digest=known.get(`${id}-${m}`);
+    if (!digest) continue; // expired or empty, never an inheritance source
+    if (signal.aborted) return null;
+    const {status,data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${m}/jobs?per_page=100`,undefined,{signal});
+    const jobs=data?.jobs;
+    if (status!==200 || !Array.isArray(jobs) || jobs.length>100 || data.total_count!==jobs.length || signal.aborted) return null;
+    for (const job of jobs) {
+      if (!positive(job?.run_attempt) || job.run_attempt>m || (job.run_id!=null && job.run_id!==id)) return null;
+      if (job.run_attempt!==m || job.status!=='completed' || !Array.isArray(job.steps) ||
+          (!job.steps.length && !positive(job.runner_id))) continue;
+      prior.push({id:job.id,fp:fingerprint(job),attempt:m,sha256:digest});
+    }
+  }
+  // Reserve exact IDs first. One prior job cannot explain two copies.
+  const remaining=new Set(copies), groups=new Map(), usedIds=new Set();
+  for (const method of ['id','fingerprint']) for (const job of remaining) {
+    const fp=method==='fingerprint' && fingerprint(job);
+    const match=prior.find(p=>!p.used && !(positive(p.id)&&usedIds.has(p.id)) &&
+      (method==='id' ? positive(job.id)&&job.id===p.id : fp&&fp===p.fp));
+    if (!match) continue;
+    match.used=true;usedIds.add(match.id);remaining.delete(job);
+    const key=`${match.attempt}:${method}`;
+    if (!groups.has(key)) groups.set(key,{attempt:match.attempt,matched_by:method,count:0,sha256:match.sha256});
+    groups.get(key).count++;
+  }
+  if (remaining.size || signal.aborted) return null;
+  return {...base,inherited_jobs:[...groups.values()],checked_at:new Date().toISOString()};
+}
+
+function inheritedRow(row,known) {
+  const e=row.empty_evidence;
+  if (!positive(row.run_attempt) || !positive(e.jobs_listed) || e.jobs_listed>100 || !positive(e.jobs_this_attempt) ||
+      e.jobs_this_attempt>e.jobs_listed || !Array.isArray(e.conclusions) || e.never_started_jobs!==e.conclusions.length ||
+      !e.conclusions.every(allowedEmptyConclusion) || e.inherited_jobs.length>e.jobs_this_attempt) return false;
+  let count=e.never_started_jobs;
+  for (const group of e.inherited_jobs) {
+    if (!positive(group?.attempt) || group.attempt>=row.run_attempt || !positive(group.count) ||
+        !['id','fingerprint'].includes(group.matched_by) || typeof group.sha256!=='string' ||
+        known.get(`${row.run_id}-${group.attempt}`)!==group.sha256) return false;
+    count+=group.count;
+  }
+  return count===e.jobs_this_attempt;
 }
 
 // A pre-fix empty row without positive evidence cannot authorize a later delete.
-function verifiedLogRow(row) {
+function verifiedLogRow(row,known) {
   if (!Number.isSafeInteger(row.bytes) || !/^[a-f0-9]{64}$/.test(row.sha256)) return false;
   if (row.bytes>emptyZip.length) return !row.logs_empty_per_github && !row.zero_job_attempt && row.sha256!==sha256(emptyZip);
   const e=row.empty_evidence;
   if (row.bytes!==emptyZip.length || row.sha256!==sha256(emptyZip) || row.logs_empty_per_github!==true ||
       typeof e?.checked_at!=='string' || !Number.isFinite(Date.parse(e.checked_at))) return false;
+  if (e.inherited_jobs!==undefined) {
+    if (row.zero_job_attempt || !Array.isArray(e.inherited_jobs)) return false;
+    if (e.inherited_jobs.length) return inheritedRow(row,known);
+    if (e.never_started_jobs!==e.jobs_this_attempt) return false;
+  } else if (e.never_started_jobs!==undefined) return false;
   if (row.zero_job_attempt===true) {
     return e.jobs_this_attempt===0 && e.jobs_reads===2 && e.check_runs===0 && allowedZeroConclusion(e.run_conclusion) &&
       row.record.run_attempt===row.run_attempt && row.record.conclusion===e.run_conclusion;
@@ -120,9 +192,9 @@ async function directory(gh, sink, dir, ref) {
 // Cache immutable manifest blobs, never a mutable branch listing or a deletion decision. A matching
 // sibling blob in the same listing proves the exact ZIP built with the manifest still exists.
 const manifests = new Map();
-async function archived(gh, sink, dir, deadline) {
+async function archived(gh, sink, dir, deadline, known, dependencies) {
   const files = await directory(gh, sink, dir, sink.branch);
-  const known = new Set();
+  // Map values are verified non-empty digests, or null for empty/expired rows.
   for (const [name, sha] of files) {
     if (!/^part-\d+\.jsonl$/.test(name)) continue;
     const part = files.get(name.replace(/jsonl$/, 'zip'));
@@ -138,11 +210,19 @@ async function archived(gh, sink, dir, deadline) {
     }
     for (const row of rows) {
       const key = `${row.run_id}-${row.run_attempt}`;
-      if (row.record?.id===row.run_id && row.record.run_attempt>=row.run_attempt && row.record.status==='completed' && row.part_blob_sha === part && (row.logs === 'expired' ||
-          (row.logs === `${key}.zip` && verifiedLogRow(row)))) known.add(key);
+      if (row.record?.id!==row.run_id || !positive(row.run_attempt) || !Number.isSafeInteger(row.record.run_attempt) ||
+          row.record.run_attempt<row.run_attempt || row.record.status!=='completed' || row.part_blob_sha!==part) continue;
+      if (row.logs==='expired') {
+        if (!known.has(key) && !row.logs_empty_per_github) known.set(key,null);
+      } else if (row.logs===`${key}.zip`) {
+        if (row.empty_evidence?.inherited_jobs?.length) dependencies.push([key,row]);
+        else if (verifiedLogRow(row,known)) {
+          if (row.bytes>emptyZip.length) known.set(key,row.sha256);
+          else if (!known.has(key)) known.set(key,null);
+        }
+      }
     }
   }
-  return known;
 }
 
 async function persist(gh, sink, dir, entries, rows, commit) {
@@ -181,6 +261,8 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
       try { await persist(gh, sink, dir, entries, rows, commit); }
       catch (e) { await live?.failed(`${sink.owner}/${sink.repo}`,e); throw e; }
       out.archived_logs += entries.length;
+      // Publish evidence only after both ZIP and manifest passed read-back.
+      for (const row of rows) if (row.bytes>emptyZip.length) known.set(`${row.run_id}-${row.run_attempt}`,row.sha256);
       out.expired_logs += rows.length - entries.length;
     }
     yield* pending;
@@ -206,7 +288,9 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         const key=JSON.stringify([sink.owner,sink.repo,sink.branch,sink.old,dir]);
         known=months.get(key);
         if (!known) {
-          known = await archived(gh, sink, dir, deadline);
+          known = new Map();
+          const dependencies=[];
+          await archived(gh,sink,dir,deadline,known,dependencies);
           for (const prior of sink.old || []) {
             if (Date.now()>=deadline) return;
             const [owner,repo]=prior.split('/');
@@ -216,9 +300,10 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
               if (!data?.private || (data.visibility && data.visibility!=='private')) throw Error('Previous archive not private');
               branches.set(prior,data.default_branch||'main');
             }
-            const previous=await archived(gh,{owner,repo,branch:branches.get(prior)},dir,deadline);
-            for (const id of previous) known.add(id);
+            await archived(gh,{owner,repo,branch:branches.get(prior)},dir,deadline,known,dependencies);
           }
+          // Resolve after all private destinations, independent of listing order.
+          for (const [k,row] of dependencies) if (!known.has(k) && row.bytes===emptyZip.length && verifiedLogRow(row,known)) known.set(k,null);
           months.set(key,known);
         }
       }
@@ -257,6 +342,14 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
             }
             skip = true; break;
           }
+        }
+        if (evidence?.copies) {
+          // Outside the download catch: a failed commit/read-back (even 410)
+          // is never a reason to classify the source logs as expired.
+          if (rows.some(r=>r.run_id===run.id && r.bytes>emptyZip.length)) yield* flush();
+          if (Date.now()>=deadline) return;
+          evidence=await inheritedEvidence(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now())),known,evidence).catch(()=>null);
+          if (!evidence) {error='log_download:empty_unconfirmed';skip=true;break;}
         }
         const cost = data ? data.length + 76 + 2 * name.length : 0;
         if (cost + 22 >= limit) { error='log_download:oversize'; skip = true; break; }
