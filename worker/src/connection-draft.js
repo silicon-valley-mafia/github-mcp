@@ -39,22 +39,40 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
           Object.keys(controls).some(k => typeof controls[k] !== typeof item.fields[k]) ||
           (item.exactExpiry != null && (typeof item.exactExpiry !== 'string' || !Number.isFinite(Date.parse(item.exactExpiry)))) ||
           (item.historyAt != null && typeof item.historyAt !== 'string')) return null;
-      open(id,item.base);
+      item.stale=!equal(item.base,profile);
+      if(!item.stale)open(id,profile);
       drafts.set(id,raw);
       return item;
     } catch { return null; }
   }
   function saved(ticket) {
-    if (!owns(ticket) || !drafts.has(ticket.id)) return;
-    const raw = drafts.get(ticket.id);
-    drafts.delete(ticket.id);
-    try {
-      const store = storage();
-      if (store.getItem(key(ticket.id)) === raw) store.removeItem(key(ticket.id));
-    } catch { /* Storage may be disabled even after a successful write. */ }
+    // Remove the submitted snapshot, even after switching panels. Only a
+    // genuinely newer edit of the same row may survive a successful reply.
+    if(latest.get(ticket.id)!==ticket)return;
+    const newer=drafts.get(ticket.id);
+    discard(ticket.id);
+    if(newer && newer!==ticket.snapshot && !owns(ticket)) {
+      drafts.set(ticket.id,newer);
+      try{storage().setItem(key(ticket.id),newer);}catch{}
+    }
+  }
+  function discard(id){
+    if(!id)return;
+    drafts.delete(id);
+    try{storage().removeItem(key(id));}catch{}
+  }
+  function clearAll(){
+    generation++;latest.clear();outcomes.clear();drafts.clear();current=null;base=null;
+    try{
+      const store=storage();
+      for(let i=store.length-1;i>=0;i--){
+        const name=store.key(i);
+        if(name?.startsWith('admin:connection-draft:'))store.removeItem(name);
+      }
+    }catch{}
   }
   function submit(id) {
-    const ticket = {id, generation, base};
+    const ticket = {id, generation, base, snapshot:drafts.get(id)};
     latest.set(id, ticket);
     return ticket;
   }
@@ -94,6 +112,6 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
     else fill({[key]:value});
     return true;
   }
-  return {open, remember, restore, saved, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
+  return {open, remember, restore, saved, discard, clearAll, equal, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
     latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}};
 }
