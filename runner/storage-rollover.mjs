@@ -37,87 +37,143 @@ const blobBody={content:'',encoding:'utf-8'};
 const confirmsBlob=r=>r.status===201 && r.data?.sha===emptyBlob;
 const isPrivateRepo=(full,d)=>eq(d?.full_name,full) && d.private===true &&
   d.visibility==='private' && !d.archived && !d.disabled;
-// Preserve PAT behavior. A loose empty blob does not create a commit, change
-// a ref, or upload user data.
-async function writableRepo(client,full,d,opts) {
-  if(!isPrivateRepo(full,d))return false;
-  if(d.permissions?.push!==undefined)return d.permissions.push===true;
-  return confirmsBlob(await client('POST',`/repos/${full}/git/blobs`,blobBody,opts));
-}
+// Preserve PAT behavior. A loose empty blob changes no ref or commit.
 const sleep=(ms,signal)=>delay(ms,undefined,{signal});
 const hidden=status=>status===403 || status===404;
 const WRITER_DEADLINE_MS=6500;
-async function writerAccess(client,full,{pause,requireApp,log,allowMissingPat=true,pinApp,pats=[],branch}) {
+// Only local labels enter alerts. Never interpolate a response, exception or token.
+class WriterFailure extends Error {
+  constructor(kind,reason,skipCandidate=false) {
+    super(`Storage rollover failed; writer check failed: ${kind} - ${reason}`);
+    this.kind=kind;this.reason=reason;this.skipCandidate=skipCandidate;
+  }
+}
+const limited=r=>r?.status===429 || (r?.status===403 &&
+  /rate limit|too many requests/i.test(r.data?.message ?? r.message ?? ''));
+const failureReason=r=>limited(r)?'rate limited':
+  [401,403,404].includes(r?.status)?'no access':'not answering';
+async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
   const started=performance.now(),path=`/repos/${full}`;
   const signal=AbortSignal.timeout(WRITER_DEADLINE_MS);
   const opts={allow:[403,404],includeCredential:true,signal};
-  let retries=0;
-  try {
-    const read=()=>{
-      if(requireApp && !client)client=pinApp();
-      return client ? client('GET',path,undefined,opts) : null;
-    };
-    let r=await read();
-    if(!requireApp && r.credentialKind!=='app') {
-      check(r.status!==403 && (allowMissingPat || r.status!==404),'role cannot read successor');
-      return await writableRepo(client,full,r.data) ? r.data : null;
-    }
-    // Never use a fallback's permissions or blob as installation proof.
+  let retries=0,kind,failed,anonymous=false;
+  const fail=(reason,skip=false)=>{throw new WriterFailure(kind,reason,skip);};
+  const request=async(client,method,url,body)=>{
+    signal.throwIfAborted();
+    if(!client)fail('not answering');
+    const r=await client(method,url,body,opts);
+    signal.throwIfAborted();
+    if(limited(r))fail('rate limited');
+    if(r.status>=400 && !hidden(r.status))fail(failureReason(r));
+    return r;
+  };
+  const validate=(d,pat=false)=>{
+    if(!d || !eq(d.full_name,full))fail('wrong probe result');
+    if(!d.private || d.visibility!=='private')fail('repo not private',pat);
+    if(!isPrivateRepo(full,d))fail('no access',pat);
+  };
+  async function proveApp(client,meta,pin) {
+    let reason='not answering';
     for(const backoff of [500,1000,2000,0]) {
       signal.throwIfAborted();
-      const retryRead=r?.credentialKind!=='app' || hidden(r.status);
-      if(!retryRead) {
-        if(!isPrivateRepo(full,r.data))break;
-        const proof=await client('POST',path+'/git/blobs',blobBody,opts);
-        signal.throwIfAborted();
-        if(proof.credentialKind!=='app')break;
-        if(confirmsBlob(proof)) {
-          // All possible fallback writers must pass independently. Never skip
-          // to another numbered candidate on a denied PAT or a missing client.
-          const branchPath=branch && branch!==r.data.default_branch && path+'/branches/'+encodeURIComponent(branch);
-          if(branchPath)await client('GET',branchPath,undefined,{signal});
-          for(const pat of pats) {
-            check(pat,'missing storage PAT client');
-            const meta=await pat('GET',path,undefined,opts);
-            check(!hidden(meta.status) && await writableRepo(pat,full,meta.data,{signal}),
-              'storage PAT cannot write successor');
-            if(branchPath)await pat('GET',branchPath,undefined,{signal});
-          }
-          signal.throwIfAborted();
-          return r.data;
-        }
-        if(!hidden(proof.status))break;
-      } else if(!requireApp && r.credentialKind!=='app')break;
+      if(!client)client=pin();
+      if(client && !meta)meta=await request(client,'GET',path);
+      if(!meta || meta.credentialKind!=='app') {
+        reason=appLimited()?'rate limited':'not answering';
+        meta=null;
+      } else if(hidden(meta.status)) {
+        reason='no access';meta=null;
+      } else {
+        validate(meta.data);
+        const proof=await request(client,'POST',path+'/git/blobs',blobBody);
+        if(proof.credentialKind!=='app')fail('wrong probe result');
+        if(confirmsBlob(proof))return [client,meta.data];
+        if(!hidden(proof.status))fail('wrong probe result');
+        reason='no access';
+      }
       if(!backoff)break;
-      await pause(backoff,signal);
-      signal.throwIfAborted();
-      retries++;
-      if(retryRead)r=await read();
+      await pause(backoff,signal);signal.throwIfAborted();retries++;
     }
-    // Abort rather than create more repositories to work around missing access.
-    throw Error('App installation cannot read or write successor');
+    fail(reason);
+  }
+  let first;
+  try {
+    for(const source of writers) {
+      kind=source.kind;
+      let writer=source;
+      if(source.resolve) {
+        // Discovery can do I/O. Bound it by this same role deadline, and never
+        // start a late probe if discovery finishes after cancellation.
+        let abort;
+        const cancelled=new Promise((_,reject)=>{
+          abort=()=>reject(signal.reason);
+          signal.addEventListener('abort',abort,{once:true});
+        });
+        try {
+          signal.throwIfAborted();
+          writer=await Promise.race([source.resolve(full),cancelled]);
+        } finally {signal.removeEventListener('abort',abort);}
+        if(!writer)continue;
+        kind=writer.kind;
+        if(writer.denied)fail('no access');
+      }
+      let client=writer.client,data;
+      const meta=writer.pin?null:writer.metadata??await request(client,'GET',path);
+      if(writer.pin || (writer.detect && meta.credentialKind==='app')) {
+        // A legacy injected client can report App without a configured source.
+        anonymous=writer.detect && !writer.pin && !writer.drill;
+        kind='App';
+        [client,data]=await proveApp(client,meta,writer.pin);
+      } else {
+        if(hidden(meta.status))fail('no access',meta.status===404);
+        data=meta.data;validate(data,true);
+        if(data.permissions?.push===undefined) {
+          const proof=await request(client,'POST',path+'/git/blobs',blobBody);
+          if(hidden(proof.status))fail('no access');
+          if(!confirmsBlob(proof))fail('wrong probe result',true);
+        } else if(data.permissions.push!==true)fail('no write access (push=false)',true);
+      }
+      if(branch && branch!==data.default_branch) {
+        const result=await request(client,'GET',path+'/branches/'+encodeURIComponent(branch));
+        if(hidden(result.status))fail('no access');
+      }
+      first??=data;
+    }
+    return first;
+  } catch(e) {
+    failed=e instanceof WriterFailure?e:new WriterFailure(kind,signal.aborted?'not answering within 6.5 s':failureReason(e));
+    if(anonymous)throw Error('unidentified writer');
+    throw failed;
   } finally {
-    log(`storage writer check duration_ms=${Math.round(performance.now()-started)} retries=${retries}`);
+    const timing=`storage writer check duration_ms=${Math.round(performance.now()-started)} retries=${retries}`;
+    if(!failed)log(timing);
+    else log(timing,`failed=${failed.kind}:${failed.reason}`);
   }
 }
 export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
-  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat=admin,reservePat,log=console.log}) {
-  // Match internal routing, including live Worker overrides, not current quota.
-  const requiresApp=role=>!drill && (role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)) &&
-    !!(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY) &&
-    parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0 &&
-    parseInternalToken(internalToken()).value[role]==='reserve';
-  const verifyWriter=async(role,full,allowMissingPat=true)=>{
-    const requireApp=requiresApp(role);
-    const branch=!allowMissingPat && role==='audit' && env.AUDIT_LOG_BRANCH;
-    const data=await writerAccess(requireApp?null:credential(role),full,{
-      pause:probePause,requireApp,log,allowMissingPat,pinApp,branch:requireApp && branch,
-      pats:requireApp ? (env.RESERVE_PAT ? [userPat,reservePat] : [userPat]) : []
-    });
-    if(!requireApp && data && branch && branch!==data.default_branch)
-      await credential(role)('GET',`/repos/${full}/branches/${encodeURIComponent(branch)}`);
-    return data;
-  };
+  internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,extraWriter,appLimited=()=>false,log=console.log}) {
+  function writersFor(role) {
+    if(drill)return [{kind:'user PAT',client:credential(role),detect:true,drill:true}];
+    if(role==='audit' && env.AUDIT_LOG_TOKEN)
+      return [{kind:'user PAT (audit)',client:auditPat??credential(role)}];
+    if(role!=='logs' && role!=='audit')return [{kind:'user PAT',client:credential(role)}];
+    const route=parseInternalToken(internalToken()).value[role];
+    // Internal user is a preference, not a ban on rate-limit fallback.
+    const reserve=parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0;
+    const app=reserve && env.GH_APP_ID && env.GH_APP_PRIVATE_KEY;
+    const user={kind:'user PAT',client:userPat??(app?admin:credential(role)),detect:!userPat && !app};
+    const writers=[user];
+    if(app) {
+      const installation={kind:'App',pin:pinApp};
+      if(route==='reserve')writers.unshift(installation);else writers.push(installation);
+    }
+    if(reserve && env.RESERVE_PAT)writers.push({kind:'reserve PAT',client:reservePat});
+    if(route==='auto' && extraWriter)writers.push({kind:'extra token',resolve:full=>extraWriter(role,full)});
+    return writers;
+  }
+  const verifyWriter=(role,full,selecting=true,writers=writersFor(role))=>writerAccess(full,writers,{
+    pause:probePause,log,appLimited,branch:!selecting && role==='audit' && env.AUDIT_LOG_BRANCH
+  });
   const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
   const historyKey=drill?()=> 'STORAGE_DRILL_REPO_OLD':productionHistory;
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
@@ -251,7 +307,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         }
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
-        let next;
+        let next,lastSkipped;
         for(let i=1;i<=(drill?1:20);i++) {
           const candidate=stem+'-'+(Number(suffix||0)+i),full=owner+'/'+candidate;
           check(validRepo(full),'invalid successor name');
@@ -267,20 +323,24 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           }
           const d=(await admin('GET','/repos/'+full)).data;
           if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
-            !Number.isFinite(d.size)||d.size>64||!await writableRepo(admin,full,d))continue;
+            !Number.isFinite(d.size)||d.size>64)continue;
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
-          let writable=true;
-          for(const role of group) {
-            if(!await verifyWriter(role,full)) {writable=false;break;}
-          }
-          if(!writable) {
-            check(r.status!==201,'grant writer access to created repository');
+          // Reuse the candidate read. Only existing PAT-only candidates can be skipped.
+          const checks=group.map(role=>[role,writersFor(role)]);
+          const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
+          try {
+            await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
+            for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
+          } catch(e) {
+            if(hasApp || r.status===201 || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            lastSkipped=e;
             continue;
           }
           next=full;break;
         }
+        if(!next && lastSkipped)throw lastSkipped;
         check(next,'no private writable successor');
         const changes={};
         for(const role of group) {
@@ -323,8 +383,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       expires=now()+ttl;
       handover=true;alert=null;
       notify('rotated');return true;
-    } catch {
-      alert='Storage rollover failed; check private repository access and Actions variables';
+    } catch(e) {
+      alert=e instanceof WriterFailure?e.message:'Storage rollover failed; check private repository access and Actions variables';
       if(lease && !committing) {
         let rolledBack=true;
         for(const [key,value] of Object.entries(plan?.changes||{}).reverse()) {
