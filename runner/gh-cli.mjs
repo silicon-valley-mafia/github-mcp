@@ -42,7 +42,7 @@ export const GH_RUN_TOOL = {
 
 export function checkFileName(n) {
   const s = String(n || "");
-  if (!s || s.length > 200 || s.includes("\u0000") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
+  if (!s || s.length > 200 || s.includes("\u0000") || s.includes(":") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
       s.split("/").some((x) => x === "" || x === "." || x === "..")) return `file name "${s.slice(0, 80)}" must be a relative path without . or .. parts`;
   return null;
 }

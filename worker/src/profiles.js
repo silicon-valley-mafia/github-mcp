@@ -1022,7 +1022,7 @@ function ghInputError(input, group, sub, full) {
     const value=eq<0 ? args[i+1] : a.slice(eq+1);
     if(n==='--field' || (workflow && n==='-F')) return 'typed fields are not allowed; use -f or --raw-field for literal workflow inputs';
     if(group==='secret' && sub==='set' && ['--body','-b','--env-file','-f'].includes(n)) return 'secret values go in stdin_text, never in args';
-    if(n==='--recover' || (group==='issue' && sub==='create' && (n==='--template' || n==='-T')))
+    if(n==='--recover' || n==='--editor' || (n==='-e' && (group==='issue' || group==='pr')) || (group==='issue' && sub==='create' && (n==='--template' || n==='-T')))
       return 'local templates and recovery files are not allowed';
     if(n==='-F' || n==='-i' || n==='--input' || n==='--file' || n.endsWith('-file') ||
        (n==='-f' && (group==='variable' || group==='secret'))) {
@@ -1031,7 +1031,7 @@ function ghInputError(input, group, sub, full) {
     if(n==='--source' || (sync && n==='-s')) {
       if(!sync || value?.toLowerCase()!==full) return `gh repo sync may only name ${full}`;
     }
-    if(n==='--repository' || n==='--target-repo' || n==='--source-repo' || n==='--destination' ||
+    if(n==='--repository' || n==='--destination' ||
         n==='--repo-owner' || n==='--repo-name' || n.endsWith('-repository') || n.endsWith('-repo'))
       return 'repository overrides are not allowed';
     if(n==='--repos' || ((group==='secret' || group==='variable') && GH_SCOPE_OPTS.has(n))) return 'only repository-level options are allowed';
@@ -1099,7 +1099,7 @@ export function parseGhCall(input = {}) {
       if (group === "secret" && sub === "set" && ["--body", "-b", "--env-file", "-f"].includes(n)) return { error: "secret values go in stdin_text, never in args" };
       if (group === "repo" && sub === "sync" && n === "--force") effect = "destructive";
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : "";
-      if (group==='repo' && /^[\w.-]+\/[\w.-]+$/.test(v) && v.toLowerCase()!==full) return {error:`gh repo ${sub} may only name ${full}`};
+      if (group==='repo' && v.includes('/') && v.toLowerCase()!==full) return {error:`gh repo ${sub} may only name ${full}`};
       if (v && !GH_TEXT_OPTS.has(n) && (GH_BAD_PATH.test(v) || v.includes("://"))) return { error: `"${a.slice(0, 80)}" points outside the work folder or to a URL` };
       continue;
     }
@@ -1108,7 +1108,7 @@ export function parseGhCall(input = {}) {
     if (a.includes("://") || /(^|[^\w.-])github\.com\b/i.test(a) || /^[\w.-]+\/[\w.-]+#\d+$/.test(a)) {
       return { error: `"${a.slice(0, 80)}" points at a URL or another repository; give the number / name only` };
     }
-    if (group === "repo" && /^[\w.-]+\/[\w.-]+$/.test(a) && a.toLowerCase() !== full) return { error: `"gh repo ${sub}" may only name ${owner}/${repo}` };
+    if (group === 'repo' && a.includes('/') && a.toLowerCase() !== full) return { error: `"gh repo ${sub}" may only name ${owner}/${repo}` };
   }
   if(group==='release' && (sub==='create' || sub==='upload')) {
     const error=ghReleaseError(input);
