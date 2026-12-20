@@ -88,7 +88,7 @@ async function archived(gh, sink, dir, deadline) {
     }
     for (const row of rows) {
       const key = `${row.run_id}-${row.run_attempt}`;
-      if (row.record?.id===row.run_id && row.record.run_attempt===row.run_attempt && row.record.status==='completed' && row.part_blob_sha === part && (row.logs === 'expired' ||
+      if (row.record?.id===row.run_id && row.record.run_attempt>=row.run_attempt && row.record.status==='completed' && row.part_blob_sha === part && (row.logs === 'expired' ||
           (row.logs === `${key}.zip` && row.bytes > 0 && /^[a-f0-9]{64}$/.test(row.sha256)))) known.add(key);
     }
   }
@@ -141,7 +141,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
       if (Date.now() >= deadline) break;
       const month = String(run.created_at).slice(0, 7);
       if (!/^\d{4}-\d{2}$/.test(month) || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
-        yield* flush(); yield { run, skip: true, error:`Run ${run.id}: invalid metadata` }; continue;
+        yield* flush(); yield { run, skip: true, error:'metadata:invalid' }; continue;
       }
       const next = `actions-logs/${full}/${month}`;
       // Reuse the call's pinned target unless the local coordinator published
@@ -183,7 +183,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
           data = await gh('GET', `/repos/${full}/actions/runs/${run.id}/attempts/${attempt}/logs`, undefined,
             { raw: true, maxRawBytes: limit - 1, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
           if (Buffer.isBuffer(data) && data.equals(emptyZip)) {
-            if (!await emptyAttempt(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now()))))
+            if (!await emptyAttempt(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now()))).catch(()=>false))
               throw Object.assign(Error('Unconfirmed empty ZIP'),{code:'empty_unconfirmed'});
           } else if (!completeZip(data)) throw Object.assign(Error('Invalid ZIP'),{code:'invalid_zip'});
         } catch (e) {
@@ -198,7 +198,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
               } catch (check) {
                 if (check.status === 404) vanished = true;
                 else if (rateLimited(check)) { out.stopped = 'Run rate limit'; return; }
-                else error=`Run ${run.id}: cannot confirm run after log download 404`;
+                else error=`recheck:${reasonCode(check)}`;
               }
             } else {
               const code=['invalid_zip','empty_unconfirmed'].includes(e.code)?e.code:reasonCode(e);
@@ -208,7 +208,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
           }
         }
         const cost = data ? data.length + 76 + 2 * name.length : 0;
-        if (cost + 22 >= limit) { error=`Run ${run.id}: oversized logs`; skip = true; break; }
+        if (cost + 22 >= limit) { error='log_download:oversize'; skip = true; break; }
         if (size + cost >= limit || rows.length >= 100) yield* flush();
         if (data) entries.push({ name, data, unixMode: 0o100644 });
         rows.push({ run_id: run.id, run_attempt: attempt, record:runRecord(run), ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
