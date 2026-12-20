@@ -1702,7 +1702,7 @@ function selectDraft(id){
   }catch{}
 }
 let recoveryId=null;
-try{recoveryId=cur=history.state?.connectionDraft??null}catch{}
+try{if(performance.getEntriesByType('navigation')[0]?.type==='reload')recoveryId=cur=history.state?.connectionDraft??null}catch{}
 function clearEditorSession(){
   editor.clearAll();recoveryId=null;selectDraft(null);cur=null;dirty=false;exactExpiry=null;pend=null;
   $('cpb').replaceChildren();$('cp').style.display='none';$('rwarn').style.display='none';
@@ -1718,7 +1718,7 @@ function keepDraft(box){
 function restoreDraft(box,id,profile){
   const current=draftFields(box);
   const draft=editor.restore(id,profile,current);
-  if(!draft)return;
+  if(!draft){editor.discard(id);return}
   const expiry=draft.exactExpiry===undefined?localToIso(draft.fields.expires_at):draft.exactExpiry;
   if(editor.equal(current,draft.fields)&&expiry===profile.expires_at){editor.discard(id);return}
   if(draft.stale)editor.open(id,draft.base);
@@ -1961,7 +1961,10 @@ if(!res||res.s>=500||res.s===408||!res.d||res.s===200&&res.d.ok!==true){
   const result=editor.verify(ticket,body.profile,check);
   if(result==='saved'){
     editor.saved(ticket);
-    if(editor.owns(ticket)){selectDraft(null);dirty=false;editor.open(id,check.d.rows.find(row=>row.id===id).profile);msg('saved (read-back).')}
+    if(editor.owns(ticket)){
+      selectDraft(null);dirty=false;tr.querySelector('[data-restored-draft]').hidden=true;
+      editor.open(id,check.d.rows.find(row=>row.id===id).profile);msg('saved (read-back).');
+    }
     report('saved (read-back).');return;
   }
   report(result+' (read-back). Draft kept.');return;
@@ -1974,6 +1977,7 @@ if(s===200){
   report(text,detail);
   editor.saved(ticket);
   if(editor.owns(ticket)){
+    dirty=false;
     selectDraft(null);
     tr.querySelector('[data-restored-draft]').hidden=true;
     tr.querySelector('[data-storage-warning]').hidden=true;

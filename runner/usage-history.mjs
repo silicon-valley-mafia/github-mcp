@@ -46,14 +46,17 @@ export async function usageSnapshot(gh,env,live,usage,audit) {
   let incomplete=String(env.AUDIT_LOG_REPOS_OLD||'').split(/[\s,]+/).some(entry=>
     entry && entry.toLowerCase()!==current.toLowerCase() && !parseHistory('audit',entry).old.length);
   const history=role.old||[];
-  if(history.length>5)incomplete=true;
-  for(const repo of [role.repo,...history.slice(0,5)]) {
+  // Fetch content from at most five prior repositories. For deeper history
+  // use the branch tree only: it bounds affected days without reading logs.
+  const unread=new Set();
+  for(const [position,repo] of [role.repo,...history].entries()) {
+    const indexOnly=position>5;
     let ref=(repo!==role.repo && (role.oldBranches?.[repo.toLowerCase()]||configured.oldBranches[repo.toLowerCase()]))||audit.branch;
     try {
       if(!ref)ref=(await gh('GET',`/repos/${repo}`)).data.default_branch;
       if(!ref)throw Error('Unknown branch');
     } catch {incomplete=true;continue;}
-    const dest={repo,ref,index:new Map()};destinations.push(dest);
+    const dest={repo,ref,index:new Map()};if(!indexOnly)destinations.push(dest);
     try {
       const {data}=await gh('GET',`/repos/${repo}/git/trees/${encodeURIComponent(ref+':'+usage.dir)}?recursive=1`);
       if(data?.truncated||!Array.isArray(data?.tree))throw Error('Incomplete usage tree');
@@ -61,6 +64,7 @@ export async function usageSnapshot(gh,env,live,usage,audit) {
         const match=/^\d{4}-\d{2}\/(\d{4}-\d{2}-\d{2})(\.rebuild)?\.json$/.exec(entry.path);
         if(!match)continue;
         days.add(match[1]);
+        if(indexOnly){unread.add(match[1]);continue;}
         if(match[2]||!dest.index.has(match[1]))dest.index.set(match[1],match[2]?'rebuild':entry.sha||'listed');
       }
     } catch(e) {
@@ -77,10 +81,10 @@ export async function usageSnapshot(gh,env,live,usage,audit) {
     const bytes=await gh('GET',`/repos/${dest.repo}/contents/${path}?ref=${encodeURIComponent(dest.ref)}`,undefined,{accept:'application/vnd.github.raw',raw:true});
     return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
   }
-  return {days:[...days],incomplete,cacheKey:day=>JSON.stringify(destinations.map(d=>[d.repo,d.ref,d.index?.get(day)])),
+  return {days:[...days],incomplete,cacheKey:day=>JSON.stringify([unread.has(day),destinations.map(d=>[d.repo,d.ref,d.index?.get(day)])]),
     async readDay(day,today) {
       const parts=[],stem=`${day.slice(0,7)}/${day}`;
-      let issue=incomplete?'unavailable':null;
+      let issue=unread.has(day)?'history_limit':incomplete?'unavailable':null;
       for(const dest of destinations) {
         const entry=dest.index?.get(day);
         if(entry==='rebuild'){issue='rebuild';continue;}
