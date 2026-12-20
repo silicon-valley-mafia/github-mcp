@@ -157,13 +157,30 @@ async function batch(request, failures) {
 async function pass(ids) {
   const request = { ...args };
   if (ids) request.retry_run_ids = ids;
-  for (let i = 0; i < 60; i++) {
+  // Log-only deletes never shrink the list. Allow the full metadata snapshot
+  // to traverse multiple search windows, even with one artifact per run.
+  const cap=request.mode==='logs_artifacts' ? 300 : 60;
+  let stalls=0;
+  for (let i = 0; i < cap; i++) {
     const d = await batch(request, ids ? persistent : retry);
     if(args.dry_run)initial=last=d;
     if (args.dry_run || d.done) return;
-    if (d.below_run_id) request.below_run_id = d.below_run_id;
-    else if (!d.stopped && !d.remaining) delete request.below_run_id;
-    if (d.stopped && i < 59) await pause(60000);
+    if (d.below_created_at!==undefined) {
+      const at=Date.parse(d.below_created_at), prior=Date.parse(request.below_created_at);
+      if(!validId(d.below_run_id) || !Number.isFinite(at) || at>prior ||
+          (at===prior && d.below_run_id>request.below_run_id)) throw Error('Invalid cleanup window');
+      const same=at===prior && d.below_run_id===request.below_run_id;
+      if(same && !d.stopped && !d.deleted_artifacts && !d.deadline_reached) throw Error('Cleanup listing made no progress');
+      request.below_created_at=d.below_created_at;
+      request.below_run_id=d.below_run_id;
+    } else if (d.below_run_id) {
+      request.below_run_id=d.below_run_id;
+      delete request.below_created_at;
+    } else if (!d.stopped && !d.remaining && d.not_listed) throw Error('Cleanup listing made no progress');
+    if(d.deadline_reached && !d.processed_ids?.length && !d.deleted_artifacts && !d.archived_logs) {
+      if(++stalls>=3) throw Error('Cleanup deadline reached without progress three times');
+    } else stalls=0;
+    if (d.stopped && i+1<cap) await pause(60000);
   }
   capped = true;
 }

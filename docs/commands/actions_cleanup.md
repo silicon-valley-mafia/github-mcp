@@ -12,7 +12,7 @@
 
 ## What it does
 
-Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments and pass below_run_id if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. confirm must be exactly "owner/repo". The token needs Actions write.
+Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run with its logs and artifacts) or only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works in batches of max_deletes; when done is false call again with the same arguments and pass below_run_id and below_created_at if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. confirm must be exactly "owner/repo". The token needs Actions write.
 
 ## Arguments
 
@@ -29,6 +29,7 @@ Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run wi
 | `backup_repo` | string |  | Require this exact deployment backup owner/repo |
 | `max_deletes` | integer |  | Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms) |
 | `below_run_id` | integer |  | Continue below this run ID when returned in logs_artifacts or in runs mode with archiving |
+| `below_created_at` | string |  | UTC creation boundary; pass together with below_run_id when returned |
 | `backed_attempts` | array of string |  | Restrict cleanup to committed metadata snapshot entries (id:attempt); never expands eligibility. |
 | `retry_run_ids` | array of integer |  | Restrict cleanup to 1–50 previously errored run IDs. Keep, completion and archive checks still apply. |
 | `time_budget_ms` | integer |  | Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false |
@@ -68,7 +69,7 @@ Dry run:
   "would_delete": [ { "id": 8000, "workflow": "CI", "created_at": "...", "conclusion": "success" } ], "done": true }
 ```
 
-Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` when returned in `logs_artifacts` or in `runs` mode with archiving.
+Real batch: counts filled, `remaining`, `done`; when `done` is false, follow `next` and pass `below_run_id` and `below_created_at` when returned in `logs_artifacts` or in `runs` mode with archiving.
 
 With archiving, `already_gone` reports `count` and up to 50 run `ids` when the run or its artifact list returns 404. A log-download 404 triggers a run check: only runs that still exist go in `logs_missing`. Neither case counts as a deletion.
 
@@ -76,7 +77,7 @@ With archiving, `already_gone` reports `count` and up to 50 run `ids` when the r
 
 - `dry_run` defaults to true; `confirm` must be `owner/repo` (upper/lower case is ignored), otherwise nothing is deleted.
 - `mode`: `runs` (default) or `logs_artifacts`. `keep_latest` must be a whole number 0 or more.
-- Runs that are not completed and the newest `keep_latest` (default 5) are never touched.
+- Runs that are not completed and the newest `keep_latest` (default 5) are never touched. The kept set is recomputed on each call, so new runs can move a previously protected run out of that set.
 - Reads at most 3,000 runs per call (60 pages of 50); the dry run lists at most 200 in `would_delete`.
 - Batches of `max_deletes` (default 40, max 150) within `time_budget_ms` (default 70000, allowed 5000-90000); GitHub rate limits stop a batch early (`stopped`).
 - An unknown `workflow` is refused with the list of the repository's real workflows (file name and id).
