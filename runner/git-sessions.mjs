@@ -356,8 +356,6 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     }
     return lfsPre;
   }
-  async function git(s, args, timeoutMs = cfg.commandMs, tok = null) {
-    // #160: git talks to GitHub itself, so pool.fetch never sees it; count one request per network command as
   async function git(s, args, timeoutMs = cfg.commandMs, tok = null, scopes = s?.scopes || []) {
     // #177 (audit 2026-12-11, TDrive): a session whose folder vanished (disk clean-up / earlier failure) made git fail
     // with a bare "spawn git ENOENT" (Node reports a missing cwd that way). Say the session is gone instead.
@@ -592,7 +590,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         if (v && !v.startsWith("-") && insideGitDir(root, path.join(root, v))) refuse(`git_run: "${x}" leads into .git, which is off limits`);
         // TODO 376b step 2 review (baOC02): an argument that is (or ends in) a symlink to something OUTSIDE the work
         // tree could make git read that file (-F / --file= / -t, --pathspec-from-file, grep -f, apply, blame
-        // --contents), e.g. /proc/self/environ with the session token. Checked for the plain value, the value after
+        // --contents). Checked for the plain value, the value after
         // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
         for (const c of new Set([x, v, ...shortValues(x)])) {
           // round 6: no "-" exception - a file name may start with "-" (-F-env reads the file "-env")

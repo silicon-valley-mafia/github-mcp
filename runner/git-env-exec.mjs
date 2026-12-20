@@ -1,7 +1,6 @@
 // TODO 376b step 2: runs AS the separate git user (sudo -n -u <user> -- node git-env-exec.mjs). The runner sends one
 // JSON object on stdin: { args, env, cwd, timeoutMs, store? }. The optional credential file is created as this
-// user, not passed on to Git via environment or argv. No sudo -E is needed
-// every user) and without needing sudo -E (GitHub's runners drop the variables with it, CI 2026-12-14). Output and exit
+// user, not passed on to Git via environment or argv. No environment preservation is needed. Output and exit
 // code pass straight through; the timeout kills git here, as the same user. runner/git-user.sh installs this file
 // root-owned to /usr/local/lib/mcp-git/.
 import { installStore, removeStore } from './git-credential.mjs';
