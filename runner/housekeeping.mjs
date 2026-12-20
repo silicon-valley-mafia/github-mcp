@@ -193,4 +193,12 @@ if (!args.dry_run) {
   if (capped) say('- batch cap reached; continues next run');
 }
 if (fatal) say(`**FAIL**: ${hide(fatal.message)}`);
-if (fatal || persistent.size) process.exitCode = 1;
+// Only the weekly workflow can report a partial, and only after every
+// persistent error has appeared under a concrete reason in the step summary.
+const weekly = process.env.HK_WEEKLY_SUMMARY === 'true' && !args.dry_run &&
+  process.env.GITHUB_STEP_SUMMARY && process.env.GITHUB_OUTPUT;
+if (weekly && capped) appendFileSync(process.env.GITHUB_OUTPUT, 'incomplete=true\n');
+if (weekly && !fatal && !capped && persistent.size && [...persistent].every(id => reasons.has(id))) {
+  say('**Partial**: persistent failures by reason above.');
+  appendFileSync(process.env.GITHUB_OUTPUT, 'partial=true\n');
+} else if (fatal || persistent.size) process.exitCode = 1;

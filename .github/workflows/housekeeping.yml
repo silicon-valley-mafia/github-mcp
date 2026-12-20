@@ -82,9 +82,18 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: node runner/housekeeping.mjs
       - name: "Weekly clean-up (HOUSEKEEPING_SCHEDULE)"
+        id: weekly
         if: github.event_name == 'schedule' || inputs.repo == ''
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           BACKUP_REPO: ${{ vars.HOUSEKEEPING_BACKUP_REPO || vars.LOG_KEEP_REPO }}
           PLAN: ${{ vars.HOUSEKEEPING_SCHEDULE }}
+          HK_WEEKLY_SUMMARY: ${{ github.event_name == 'schedule' || (inputs.repo == '' && !inputs.dry_run) }}
         run: bash scripts/housekeeping-schedule.sh
+      # The Worker checks the successful step on the completed attempt, not just the run title.
+      - name: Weekly live complete
+        if: steps.weekly.outputs.live == 'true' && steps.weekly.outputs.incomplete != 'true' && steps.weekly.outputs.partial != 'true'
+        run: echo 'Full weekly plan completed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Weekly live partial with reasons
+        if: steps.weekly.outputs.live == 'true' && steps.weekly.outputs.incomplete != 'true' && steps.weekly.outputs.partial == 'true'
+        run: echo 'Full weekly plan completed with persistent errors by reason above.' >> "$GITHUB_STEP_SUMMARY"
