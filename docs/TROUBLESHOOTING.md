@@ -388,3 +388,11 @@ Check `storage.rollover` in runner status and the admin event log. Do not delete
 - **App quota:** A zero sample expires at GitHub’s reported reset without needing another request. A longer cooldown still applies. An expired installation token or one with 60 seconds or less remaining needs renewal before pinning.
 
 If GitHub accepted only some variable updates, the Worker keeps the previous view while the runner attempts to restore the values. A pending plan resumes on a later check. If handover fails, use **Hand over now** once the pointers are consistent. A failed archive upload never authorizes source deletion; retry housekeeping with the current backup repository. Size errors on individual files, rate limits and permission failures are not repository quota signals.
+
+## Pending storage changes and missed housekeeping
+
+**Admin → Repos** shows the affected roles, source, successor, age and recovery error. A live lease lasts 120 seconds from its last renewal. Wait while another writer holds it. After expiry the Worker cron (or a Save) checks the live Actions variables, including histories. A complete switch is committed; unchanged variables mean the switch was rolled back. For mixed values the Worker restores and verifies the previous values before closing the plan. Recovery records an admin event and requests a runner refresh, not a handover.
+
+To retry immediately, choose **Resolve pending change** and confirm. If recovery fails, check variable permissions and the current pointers. A stale plan does not lock out Save. Recovery will not overwrite a manual correction to a pending variable. Only after failed recovery, **Clear plan (keep current pointers)** lets you retain the current configuration. Check all affected roles first, confirm the risk and type `CLEAR owner/repo` using the source shown. Clearing does not delete repositories or logs. Both locations remain in read history. A late failure report cannot move pointers.
+
+**Admin → Status** shows the weekly housekeeping backstop’s last failure reason and time. A dispatch alone is not completion. Manual, dry, single-target, failed and cancelled runs do not satisfy the weekly schedule. Check permissions and the full scheduled run summary before intervening.
