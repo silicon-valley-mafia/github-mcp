@@ -754,6 +754,7 @@ function auditSuccessor(branch='records/weekly') {
     }
     if(url.endsWith('/git/refs')){
       posts.push({method,url,body});ops.push('create branch');
+      if(f.creationFailure)return f.creationFailure();
       if(f.deny)throw Object.assign(Error('private-fixture'),{status:403});
       f.head=f.badRead?'b'.repeat(40):body.sha;
       return {status:201};
@@ -761,7 +762,7 @@ function auditSuccessor(branch='records/weekly') {
     return f.admin(method,url,body);
   };
   const make=()=>makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},
-    credential:role=>role==='audit'?writer:f.admin,log:()=>{}});
+    credential:role=>role==='audit'?writer:f.admin,log:(...parts)=>f.events.push(parts.join(' '))});
   return Object.assign(f,{make,sha,calls,ops,posts});
 }
 test('audit role creates the configured branch from the default head and verifies it before plan',async()=>{
@@ -773,11 +774,11 @@ test('audit role creates the configured branch from the default head and verifie
   assert.ok(f.ops.lastIndexOf('verified')>f.ops.indexOf('plan'));
   assert.equal(f.vars.get('AUDIT_LOG_REPO'),next);
 });
-test('audit creation denial reports missing branch before plan and retries the same successor',async()=>{
+test('audit creation denial reports no access before plan and retries the same successor',async()=>{
   const f=auditSuccessor();f.deny=true;
   const first=f.make();assert.equal(await first.rotate(source),false);
-  assert.match(first.stats().error,/missing branch records\/weekly/);
-  assert.doesNotMatch(first.stats().error,/no access|private-fixture|grant write/);
+  assert.match(first.stats().error,/no access; grant write access to me\/art-3 for user PAT \(audit\)/);
+  assert.doesNotMatch(first.stats().error,/missing branch|private-fixture/);
   assert.ok(!f.ops.includes('plan'));assert.equal(f.vars.get('AUDIT_LOG_REPO'),source);
   const id=f.repos.get(next).id;f.deny=false;
   assert.equal(await f.make().rotate(source),true);
@@ -792,8 +793,11 @@ test('audit read-back mismatch aborts; matching branch on retry needs no second 
 });
 test('audit never provisions an unrelated existing repository or the default branch',async()=>{
   const existing=auditSuccessor();existing.repos.set(next,{...existing.repos.get(source),full_name:next,size:1});
-  const live=existing.make();assert.equal(await live.rotate(source),false);
-  assert.match(live.stats().error,/missing branch records\/weekly/);assert.deepEqual(existing.posts,[]);
+  const live=existing.make();assert.equal(await live.rotate(source),true);
+  assert.ok(existing.events.includes('me/art-3 skipped: missing branch records/weekly'));
+  assert.equal(live.stats().error,null);assert.deepEqual(existing.creates,['art-4']);
+  assert.equal(existing.vars.get('AUDIT_LOG_REPO'),'me/art-4');
+  assert.deepEqual(existing.posts.map(p=>p.url),['/repos/me/art-4/git/refs']);
   const normal=auditSuccessor('main');assert.equal(await normal.make().rotate(source),true);
   assert.ok(!normal.calls.some(call=>call.includes('/branches/')));assert.deepEqual(normal.posts,[]);
 });
@@ -817,4 +821,41 @@ for(const lost of [false,true])test(`marker failure after commit only retries ma
   await timers.shift()();assert.ok(!live.stats().handoverPending);assert.equal(timers.length,0);
   assert.deepEqual(f.events,['rotated']);assert.deepEqual(markers,['write','write','write']);assert.deepEqual(ops,before);
   assert.deepEqual([...f.vars],variables);assert.deepEqual(f.creates,['art-3']);
+});
+
+for(const [name,reply,reason,hint] of [
+  ['quota',()=>({status:403,data:{message:'secondary rate limit private-fixture'}}),'rate limited','wait for quota reset; retrying me/art-3 next cycle'],
+  ['429',()=>{throw Object.assign(Error('private-fixture'),{status:429});},'rate limited','wait for quota reset; retrying me/art-3 next cycle'],
+  ['timeout',()=>{throw Object.assign(Error('private-fixture'),{name:'TimeoutError'});},'not answering within 6.5 s','retrying me/art-3 next cycle'],
+  ['service failure',()=>({status:503}),'not answering','retrying me/art-3 next cycle'],
+  ['permission',()=>({status:403}),'no access','grant write access to me/art-3 for user PAT (audit)'],
+  ['missing ref',()=>({status:404}),'missing branch records/weekly','check the repository me/art-3'],
+  ['invalid ref',()=>{throw Object.assign(Error('private-fixture'),{status:422});},'missing branch records/weekly','check the repository me/art-3']
+])test(`audit branch POST ${name}: correct reason, hint and remembered retry`,async()=>{
+  const f=auditSuccessor();f.creationFailure=reply;
+  for(let i=0;i<2;i++){
+    const live=f.make();assert.equal(await live.rotate(source),false);
+    assert.equal(live.stats().error,`Storage rollover failed; writer check failed: user PAT (audit) - ${reason}; ${hint}`);
+    assert.equal(f.vars.get('AUDIT_LOG_REPO'),source);assert.ok(!f.ops.includes('plan'));
+    assert.deepEqual(f.creates,['art-3']);assert.doesNotMatch(f.events.join(' '),/private-fixture|skipped:/);
+  }
+  f.creationFailure=null;assert.equal(await f.make().rotate(source),true);
+  assert.deepEqual(f.creates,['art-3']);assert.equal(f.vars.get('AUDIT_LOG_REPO'),next);
+});
+test('PAT missing branch exhaustion reports the last skipped repository without creating refs',async()=>{
+  const f=auditSuccessor();
+  for(let n=2;n<=21;n++){
+    const full='me/art-'+n;f.repos.set(full,{...f.repos.get(source),full_name:full,size:1});
+  }
+  const live=f.make();assert.equal(await live.rotate(source),false);
+  assert.match(live.stats().error,/me\/art-21 skipped: missing branch records\/weekly/);
+  assert.equal(f.events.filter(line=>line.includes(' skipped: missing branch ')).length,20);
+  assert.deepEqual(f.posts,[]);assert.deepEqual(f.creates,[]);
+});
+test('App group still aborts on an ordinary existing candidate missing the audit branch',async()=>{
+  const f=auditSuccessor();Object.assign(f.env,appEnv,{AUDIT_LOG_TOKEN:'',INTERNAL_TOKEN:'audit=user'});
+  f.repos.set(next,{...f.repos.get(source),full_name:next,size:1});
+  const live=f.make();assert.equal(await live.rotate(source),false);
+  assert.match(live.stats().error,/missing branch records\/weekly/);
+  assert.deepEqual(f.posts,[]);assert.deepEqual(f.creates,[]);assert.ok(!f.ops.includes('plan'));
 });
