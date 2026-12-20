@@ -73,7 +73,9 @@ test("gh repo sync: refused when the parent's branch has other workflow files; s
   assert.equal(await checkGhWorkflows(fake(), gcall(main), main, st()), null);
   assert.equal(await checkGhWorkflows(fake({ fork: false }), gcall(main), main, st()), null);
   const src = ["repo", "sync", "--source=up/r", "-b", "dev"];
-  assert.match(await checkGhWorkflows(fake({ fork: false }), gcall(src), src, st()), /up\/r dev/);
+  // S2-02 now rejects this at admission; also retain the lower-level guard test.
+  assert.match(parseGhCall({owner:'me',repo:'r',args:src}).error,/may only name/);
+  assert.match(await checkGhWorkflows(fake({ fork: false }), gcall(main), src, st()), /up\/r dev/);
 });
 
 test("other gh commands are not checked (no GitHub calls)", async () => {

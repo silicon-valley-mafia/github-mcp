@@ -32,7 +32,7 @@ export const GH_RUN_TOOL = {
       owner: { type: "string" }, repo: { type: "string" },
       args: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 60, description: "gh arguments without the leading \"gh\", e.g. [\"release\",\"list\",\"--limit\",\"5\"]" },
       stdin_text: { type: "string", description: "Text given to the command on standard input (secret values for \"secret set\"; never echoed back)" },
-      files: { type: "array", maxItems: 50, description: "Files written into the command's empty work folder first (e.g. release assets, --body-file)",
+      files: { type: "array", maxItems: 50, description: "Release assets staged in the empty work folder; use exact relative names",
         items: { type: "object", properties: { name: { type: "string" }, text: { type: "string" }, content_base64: { type: "string" } }, required: ["name"], additionalProperties: false } },
     },
     required: ["owner", "repo", "args"],
@@ -42,7 +42,7 @@ export const GH_RUN_TOOL = {
 
 export function checkFileName(n) {
   const s = String(n || "");
-  if (!s || s.length > 200 || s.includes("\u0000") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
+  if (!s || s.length > 200 || s.includes("\u0000") || s.includes(":") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
       s.split("/").some((x) => x === "" || x === "." || x === "..")) return `file name "${s.slice(0, 80)}" must be a relative path without . or .. parts`;
   return null;
 }
@@ -105,6 +105,9 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
   const cap = (t) => (t.length > MAX_OUT ? `${t.slice(0, MAX_OUT)}\n...[${t.length - MAX_OUT} more characters cut]` : t);
 
   async function gh_run(a = {}) {
+    // Recheck local and forwarded requests alike. Execute only the immutable
+    // argv we checked, even if an asynchronous guard retains its input.
+    a = { ...a, args: Array.isArray(a.args) ? Object.freeze([...a.args]) : a.args };
     const call = parseGhCall(a);
     if (call.error) refuse(call.error);
     const owners = allowedOwners();
@@ -149,13 +152,18 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       // #160: gh calls GitHub itself; count one request per gh run as "<source>/gh" for the usage page.
       noteRequest(`${(sourceOf && tok && sourceOf(tok)) || "unknown"}/gh`);
       const cenv = {
-        ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
+        // No inherited authentication, pager, editor, proxy or debug settings.
+        ...childEnvBase(env), HOME: home, LANG: "C.UTF-8", TMPDIR: home, TEMP: home, TMP: home,
         GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
         GH_CONFIG_DIR: path.join(home, "gh"), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1",
-        GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "cat", PAGER: "cat", NO_COLOR: "1",
+        GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "", NO_COLOR: "1",
         CLICOLOR: "0", BROWSER: "false", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_DIR: gitDir, GIT_WORK_TREE: work,
       };
+      // Bind positional uploads to the files actually staged, not the original request.
+      const checked = parseGhCall({owner:call.owner,repo:call.repo,args:a.args,stdin_text:a.stdin_text,
+        files:bufs.map(([name])=>({name}))});
+      if (checked.error) refuse(checked.error);
       stats.calls++;
       const r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
       if (r.code !== 0) stats.failed++;
