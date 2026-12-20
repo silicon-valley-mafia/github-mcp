@@ -14,7 +14,7 @@ if [ -z "$(printf '%s' "$plan" | tr -d '[:space:]')" ]; then
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "Scheduled housekeeping: no HOUSEKEEPING_SCHEDULE variable, skipped." >> "$GITHUB_STEP_SUMMARY"
   exit 0
 fi
-fail=0; n=0; lineno=0
+fail=0; failed_targets=0; n=0; lineno=0
 while IFS= read -r raw || [ -n "$raw" ]; do
   lineno=$((lineno + 1))
   line="${raw%%#*}"
@@ -34,9 +34,12 @@ while IFS= read -r raw || [ -n "$raw" ]; do
   if [ $# -gt 4 ]; then echo "line $lineno: too many fields"; fail=1; continue; fi
   n=$((n + 1))
   echo "--- target $n (line $lineno): mode $mode, keep $keep, dry_run $dryrun"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "### Target $n" >> "$GITHUB_STEP_SUMMARY"; fi
   if ! TARGET="$target" MODE="$mode" KEEP="$keep" DRY_RUN="$dryrun" WORKFLOW="" "$NODE_BIN" runner/housekeeping.mjs </dev/null; then
-    echo "target $n failed"; fail=1
+    echo "target $n failed"; fail=1; failed_targets=$((failed_targets + 1))
   fi
 done <<< "$plan"
-echo "scheduled housekeeping: $n target(s), failed: $fail"
+summary="scheduled housekeeping: $n target(s), failed: $failed_targets"
+echo "$summary"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
 exit "$fail"

@@ -19,7 +19,7 @@ globalThis.fetch=async(_,init)=>{
   if(name==='wake_runner')return reply({});
   if(name==='github_api')return reply(a.path.includes('/actions/')?{workflow_runs:[]}:{private:true});
   if(name!=='actions_cleanup')throw Error('unexpected tool');
-  if(a.dry_run && process.env.DRY_RUN==='false')return reply({archive_version:2,allow_unarchived:true});
+  if(a.dry_run && process.env.DRY_RUN==='false')return reply({archive_version:2,metadata_scope:true});
   console.error('ARGS:'+JSON.stringify(a));
   const d=replies[index++]||{error:'unexpected batch'};
   if(d.error)return reply(d.error,true);
@@ -30,7 +30,7 @@ const failed=(...ids)=>({errors:ids.map(id=>'failed '+id),errored:ids});
 function run(replies,exit=0,extra={}) {
   const child=spawnSync(process.execPath,['--input-type=module','-e',
     fixture+`await import(${JSON.stringify(new URL('../housekeeping.mjs',import.meta.url).href)});`],
-    {env:{...process.env,...env,BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',ARCHIVE_LOGS:'true',
+    {env:{...process.env,...env,BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',
       REPLIES:JSON.stringify(replies),...extra},timeout:15000,encoding:'utf8'});
   assert.equal(child.status,exit,child.stdout+child.stderr);
   assert.doesNotMatch(child.stdout,/987654321|failed 123|local-test-placeholder/);
@@ -108,9 +108,6 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
   const old=process.env.ALLOWED_OWNERS;
   process.env.ALLOWED_OWNERS='me';
   t.after(()=>{if(old===undefined)delete process.env.ALLOWED_OWNERS;else process.env.ALLOWED_OWNERS=old;});
-  const previous=process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;
-  process.env.HOUSEKEEPING_ALLOW_UNARCHIVED='on';
-  t.after(()=>{if(previous===undefined)delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;else process.env.HOUSEKEEPING_ALLOW_UNARCHIVED=previous;});
   for(const failOn of ['GET','DELETE']) {
     const calls=[];
     const gh=async(method,url)=>{
@@ -119,7 +116,7 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
       if(method===failOn)throw Object.assign(Error('failed'),{status:500});
       return {data:{artifacts:[{id:1001}]}};
     };
-    const r=await makeExtraTools({gh,sleep:async()=>{}}).actions_cleanup({owner:'me',repo:'source',
+    const r=await makeExtraTools({gh,resolveArchive:async()=>null,sleep:async()=>{}}).actions_cleanup({owner:'me',repo:'source',
       confirm:'me/source',keep_latest:0,mode:'logs_artifacts',archive_logs:false,dry_run:false});
     assert.deepEqual(r.errored,[77]);
     assert.ok(!calls.some(url=>url.endsWith('/logs')));
@@ -127,7 +124,7 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
 });
 
 test('tool filtering cannot broaden retention or cross into an adjacent run',async t=>{
-  for(const [k,v] of Object.entries({ALLOWED_OWNERS:'me',HOUSEKEEPING_ALLOW_UNARCHIVED:'on'})) {
+  for(const [k,v] of Object.entries({ALLOWED_OWNERS:'me'})) {
     const old=process.env[k];process.env[k]=v;
     t.after(()=>{if(old===undefined)delete process.env[k];else process.env[k]=old;});
   }
@@ -141,7 +138,7 @@ test('tool filtering cannot broaden retention or cross into an adjacent run',asy
     if(method==='DELETE') {deleted.push(url);throw Object.assign(Error('transient'),{status:502});}
     throw Error('unexpected request');
   };
-  const tool=makeExtraTools({gh,sleep:async()=>{}}).actions_cleanup;
+  const tool=makeExtraTools({gh,resolveArchive:async()=>null,sleep:async()=>{}}).actions_cleanup;
   const args={owner:'me',repo:'source',confirm:'me/source',keep_latest:1,dry_run:false,archive_logs:false,max_deletes:100};
   for(const ids of [[],[0],[1.5],['5'],Array(51).fill(1)])await assert.rejects(tool({...args,retry_run_ids:ids}),/retry_run_ids/);
   const result=await tool({...args,retry_run_ids:[55,54,500,11]});
@@ -163,10 +160,23 @@ test('schedule runs subsequent targets and propagates only actual client failure
       const replies=exit?[failed(123),failed(123)]:Array(60).fill({done:false});
       const child=spawnSync('bash',['scripts/housekeeping-schedule.sh'],{cwd:root,timeout:15000,encoding:'utf8',
         env:{...process.env,...env,HK_NODE:process.execPath,NODE_OPTIONS:`--import=${pathToFileURL(fake).href}`,
-          BACKUP_REPO:'private/archive',ARCHIVE_LOGS:'true',GITHUB_STEP_SUMMARY:'',PLAN:'me/first runs 7\nme/second runs 7',
+          BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',PLAN:'me/first runs 7\nme/second runs 7',
           REPLIES:JSON.stringify(replies)}});
       assert.equal(child.status,exit,child.stdout+child.stderr);
       assert.match(child.stdout,/2 target\(s\)/);
+      assert.ok(child.stdout.includes('failed: '+(exit?2:0)));
       if(!exit)assert.equal(child.stdout.match(/continues next run/g).length,2);
     }
   });
+
+test('partial retries aggregate only safe reason counts and distinct processed IDs',()=>{
+  const {log}=run([{...failed(123,456),processed_ids:[123,456,789],failure_reasons:{123:'log_download:http_502',456:'private-fixture'}},
+    {...failed(123,456),total_runs:19,processed_ids:[123,456]}],1);
+  assert.match(log,/initial snapshot: 22/);assert.match(log,/final snapshot: 19/);
+  assert.match(log,/distinct runs processed: 3/);assert.match(log,/persistent log_download:http_502: 1/);
+  assert.match(log,/persistent unknown: 1/);assert.doesNotMatch(log,/private-fixture/);
+});
+test('destination change stops the job before another destructive batch',()=>{
+  const {calls,log}=run([{destination_changed:true,done:false}],1);
+  assert.equal(calls.length,1);assert.match(log,/destination_changed/);
+});

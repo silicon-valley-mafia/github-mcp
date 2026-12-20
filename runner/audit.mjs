@@ -43,6 +43,18 @@ export function decodeAuditHeader(v) {
 }
 
 // "ok" | "error" from a JSON-RPC reply body (string). Unknown -> undefined.
+export function cleanupAudit(body) {
+  try {
+    const result=JSON.parse(body)?.result;
+    if(!result || result.isError)return null;
+    const d=JSON.parse(result.content?.[0]?.text);
+    const failed=Array.isArray(d.errored)?new Set(d.errored).size:0;
+    const errors=Array.isArray(d.errors)?d.errors.length:0;
+    if(!failed && !errors && !d.destination_changed && !d.stopped)return null;
+    return {outcome:'partial',msg:`failed_runs=${failed} errors=${errors} destination_changed=${!!d.destination_changed} stopped=${!!d.stopped}`};
+  } catch {return null;}
+}
+
 export function outcomeOf(body) {
   try {
     const m = JSON.parse(body);
@@ -340,6 +352,10 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       const { src, gh } = requestSummary(callRequests()); // #160
       const risk = callRisk(); // usage batch 2: full_app risk level of this call
       for (const e of events) if (e.decision === "allow" && !e.outcome) { if (outcome) e.outcome = outcome; if (err) e.err = err; if (msg) e.msg = msg; e.ms = Date.now() - t0; if (used.length) e.token = used.join(","); if (gh) { e.src = src; e.gh = gh; } else e.gh = 0; if (risk) e.risk = String(risk); }
+      for(const event of events)if(event.tool==='actions_cleanup' && event.decision==='allow' && event.outcome==='ok') {
+        const partial=cleanupAudit(replyText);
+        if(partial)Object.assign(event,partial);
+      }
       if (tally) for (const e of events) tally.add(e);
       if (audit.enabled) audit.add(events);
       return end(c, ...rest);

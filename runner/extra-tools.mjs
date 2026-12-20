@@ -7,7 +7,7 @@ import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
 import { leadingFlags } from "./regex-flags.mjs";
 import zlib from "node:zlib";
-import { archiveTarget, archiveGroups, rateLimited } from './housekeeping-archive.mjs';
+import { archiveTarget, archiveGroups, rateLimited, reasonCode } from './housekeeping-archive.mjs';
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
 import { applyEdits, editKind, regexBudget } from "./text-edits.mjs";
@@ -319,10 +319,12 @@ export const EXTRA_TOOLS = [
       keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
       workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
       dry_run: bool("Only report (default true); pass false to delete"),
-      archive_logs: bool("Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy"),
+      archive_logs: bool("Verify logs and metadata before deletion (default on). False refuses deletion."),
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("Continue below this run ID when returned in logs_artifacts or in runs mode with archiving"),
+      backed_attempts: { type:'array', maxItems:6000, items:{type:'string',pattern:'^[1-9][0-9]*:[1-9][0-9]*$'},
+        description:'Restrict cleanup to committed metadata snapshot entries (id:attempt); never expands eligibility.' },
       retry_run_ids: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 50,
         description: "Restrict cleanup to 1–50 previously errored run IDs. Keep, completion and archive checks still apply." },
       time_budget_ms: num("Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false"),
@@ -399,7 +401,7 @@ const restNote = (what) => `GitHub's GraphQL ref write failed with a server erro
 
 // ---------- implementations ----------
 const GAP_MS = 600; // between delete calls (GitHub asks for spacing between writes)
-export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarget, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   return {
     async read_blob(a) {
       checkRepo(a.owner, a.repo);
@@ -545,6 +547,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
         throw new Error('retry_run_ids requires 1–50 positive integer run IDs; nothing deleted');
       }
       const retry = a.retry_run_ids && new Set(a.retry_run_ids);
+      const backed=a.backed_attempts===undefined?null:new Set(a.backed_attempts);
       const base = `/repos/${a.owner}/${a.repo}/actions`;
       const list = a.workflow ? `${base}/workflows/${encodeURIComponent(String(a.workflow))}/runs` : `${base}/runs`;
 
@@ -594,16 +597,24 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       const notDone = older.filter((r) => r.status !== "completed");
       // Narrow only AFTER selecting the protected prefix on the full workflow list.
       const cand = older.filter((r) => r.status === "completed" && r.id < below &&
+        (!backed || backed.has(`${r.id}:${r.run_attempt}`)) &&
         (!retry || retry.has(r.id))).sort((x, y) => y.id - x.id);
       const out = {
         repo: full, mode, dry_run: dry, total_runs: runs.length, kept: kept.map((r) => r.id),
         skipped_not_completed: notDone.map((r) => r.id), candidates: cand.length,
         deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [], errored: [],
       };
+      let sink;
+      if(!dry || a.archive_logs===true) {
+        try { sink=await resolveArchive(gh,a,archiveOptions?.live); }
+        catch(e) {
+          if(e.code!=='destination_changed')throw e;
+          return {...out,done:false,destination_changed:true};
+        }
+      }
       if (dry) {
-        if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a, archiveOptions?.live));
-        if (out.archive_ready) out.archive_version = 2;
-        if (a.archive_logs === false) out.allow_unarchived = process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on';
+        if (sink) Object.assign(out,{archive_ready:true,archive_version:2,metadata_scope:true});
+        if (a.archive_logs === false) out.allow_unarchived = false;
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
         out.done = !unseen;
         if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }
@@ -614,7 +625,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       let stopped = null;
       // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
       const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
-      const sink = await archiveTarget(gh, a, archiveOptions?.live);
+      out.failure_reasons={};
       // Allow verified runs to drain, but reserve at least 10s of the Worker window for the reply.
       const bounded = sink && mode === 'logs_artifacts';
       const drainUntil = !sink ? deadline : bounded ? Math.min(deadline + 10000, started + 100000) : Infinity;
@@ -627,78 +638,98 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       };
       let exhausted = false;
       const failed = (id,message) => {
-        if (!out.errored.includes(id)) out.errored.push(id);
-        out.errors.push(message);
+        if(!out.errored.includes(id))out.errored.push(id);
+        out.failure_reasons[id]=message;
+        out.errors.push(`Run ${id}: ${message}`);
       };
-      const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
-      const del = async (url,runId) => {
-        if (used > 0 && !timeUp()) await sleep(GAP_MS);
-        if (timeUp() || used >= budget) { exhausted = true; return false; }
+      const queue=sink?archiveGroups(gh,sink,full,cand.slice(0,budget),deadline,out,{...archiveOptions,backup_repo:a.backup_repo}):
+        cand.map(run=>({run}))[Symbol.iterator]();
+      const unchanged=async run=>{
+        if(!sink)return true;
+        try {
+          const {data}=await gh('GET',`${base}/runs/${run.id}`,undefined,drainOpts());
+          if(data?.status==='completed' && data.run_attempt===run.run_attempt)return true;
+          failed(run.id,'recheck:changed');
+        } catch(e) {
+          if(e.status===404)gone(run.id);
+          else if(timeUp())exhausted=true;
+          else if(rateLimited(e))stopped='Run rate limit';
+          else failed(run.id,`recheck:${reasonCode(e)}`);
+        }
+        return false;
+      };
+      const del=async(url,run,stage)=>{
+        if(used && !timeUp())await sleep(GAP_MS);
+        if(timeUp() || used>=budget){exhausted=true;return false;}
+        // Never pace or list artifacts between this check and the run-wide DELETE.
+        if(stage!=='artifact_delete' && !await unchanged(run))return false;
+        if(timeUp()){exhausted=true;return false;}
+        if(a.backup_repo && archiveOptions?.live?.current && archiveOptions.live.current().housekeeping.repo!==a.backup_repo){
+          out.destination_changed=true;exhausted=true;return false;
+        }
         used++;
         try {
-          const r = await gh("DELETE", url, undefined, { allow: [404, 410], ...drainOpts() });
-          return r.status < 400;
-        } catch (e) {
-          if (e.status === 404) return false; // already gone; advance without counting a new deletion
-          if (bounded && timeUp() && !e.status) { exhausted = true; return false; }
-          if (e.status === 403 && !/rate limit|secondary/i.test(e.message)) throw new Error(`${e.message} (the token needs Actions: write on ${full}); stopped`);
-          if (e.status === 403 || e.status === 429) { stopped = `GitHub rate limit: ${e.message}`; return false; }
-          if (e.status === 401) throw e;
-          failed(runId,`${url.split("/actions/")[1]}: ${e.message}`.slice(0, 200));
+          const r=await gh('DELETE',url,undefined,{allow:[404,410],...drainOpts()});
+
+          return r.status<400;
+        } catch(e) {
+          if(e.status===404 || e.status===410)return false;
+          if(bounded && timeUp() && !e.status){exhausted=true;return false;}
+          if(e.status===403 && !/rate limit|secondary/i.test(e.message))throw Error(`GitHub 403: the token needs Actions: write on ${full}; stopped`);
+          if(e.status===403 || e.status===429){stopped='GitHub rate limit';return false;}
+          if(e.status===401)throw e;
+          failed(run.id,`${stage}:${reasonCode(e)}`);
           return false;
         }
       };
-      // The archive generator controls admission by time. Drain an already verified group even after deadline.
-      while (!stopped && !exhausted && used < budget && out.errored.length < 50 && !timeUp()) {
-        const item = await queue.next();
-        if (item.done || timeUp()) break;
-        const { run, skip, vanished, error } = item.value;
-        if (error) failed(run.id,error);
-        if (vanished) gone(run.id);
-        if (skip) { last = run.id; continue; }
-        if (sink) {
-          try {
-            const current = (await gh('GET', `${base}/runs/${run.id}`, undefined, drainOpts())).data;
-            if (current.status !== 'completed' || current.run_attempt !== run.run_attempt) throw new Error('Run changed');
-          } catch (e) {
-            if (e.status === 404) { gone(run.id); last = run.id; continue; }
-            if (bounded && timeUp() && !e.status) break;
-            if (rateLimited(e)) { stopped = 'Run rate limit'; break; }
-            failed(run.id,`Run ${run.id}: cannot confirm unchanged attempt`);
-            last = run.id; continue;
-          }
-        }
-        if (mode === "runs") {
-          if (used >= budget) break;
-          if (await del(`${base}/runs/${run.id}`,run.id)) out.deleted_runs++;
+      drain: while(!stopped && !exhausted && used<budget && out.errored.length<50 && !timeUp()) {
+        const item=await queue.next();
+        if(item.done || timeUp())break;
+        const {run,skip,vanished,error}=item.value;
+        if(error)failed(run.id,error);
+        if(vanished)gone(run.id);
+        if(skip){last=run.id;continue;}
+        if(mode==='runs') {
+          if(await del(`${base}/runs/${run.id}`,run,'run_delete'))out.deleted_runs++;
         } else {
-          if (timeUp()) break;
-          let arts;
-          try {
-            arts = (await gh('GET', `${base}/runs/${run.id}/artifacts?per_page=100`, undefined, drainOpts())).data;
-          } catch (e) {
-            if (e.status === 404) { if (sink) gone(run.id); last = run.id; continue; }
-            if (bounded && timeUp() && !e.status) break;
-            if (rateLimited(e)) { stopped = 'Artifact rate limit'; break; }
-            failed(run.id,`Run ${run.id}: cannot list artifacts`);
-            last = run.id; continue;
+          const seen=new Set();
+          // Deletes shift later pages forward. Re-read page one rather than skipping a page.
+          for(;;) {
+            if(timeUp() || used>=budget)break drain;
+            if(!await unchanged(run))break;
+            let arts;
+            try {
+              arts=(await gh('GET',`${base}/runs/${run.id}/artifacts?per_page=100`,undefined,drainOpts())).data;
+            } catch(e) {
+              if(e.status===404){if(sink)gone(run.id);break;}
+              if(timeUp())break drain;
+              if(rateLimited(e)){stopped='Artifact rate limit';break drain;}
+              failed(run.id,`artifact_list:${reasonCode(e)}`);break;
+            }
+            const ids=arts?.artifacts?.map(x=>x.id);
+            if(!ids || ids.some(id=>!Number.isSafeInteger(id) || id<1 || seen.has(id)) || (!ids.length && arts.total_count>0)) {
+              failed(run.id,'artifact_list:incomplete');break;
+            }
+            if(!seen.size && used && used+ids.length+1>budget)break drain;
+            for(const id of ids) {
+              if(used>=budget || timeUp())break drain;
+              seen.add(id);
+              if(await del(`${base}/artifacts/${id}`,run,'artifact_delete'))out.deleted_artifacts++;
+              if(stopped || exhausted)break drain;
+              if(out.errored.includes(run.id))break;
+            }
+            if(out.errored.includes(run.id))break;
+            if(used>=budget || timeUp())break drain;
+            if(ids.length===100 || arts.total_count>ids.length)continue;
+            if(await del(`${base}/runs/${run.id}/logs`,run,'log_delete'))out.deleted_logs++;
+            break;
           }
-          const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
-          if (used + ids.length + 1 > budget && used > 0) break;
-          for (const id of ids) {
-            if (stopped || exhausted || used >= budget || timeUp()) break;
-            if (await del(`${base}/artifacts/${id}`,run.id)) out.deleted_artifacts++;
-            if (out.errored.includes(run.id)) break;
-          }
-          if (out.errored.includes(run.id)) { last = run.id; continue; }
-          if (exhausted || used >= budget || timeUp()) break;
-          if (stopped) break;
-          if (await del(`${base}/runs/${run.id}/logs`,run.id)) out.deleted_logs++;
         }
-        if (!stopped && !exhausted) last = run.id;
+        if(!stopped && !exhausted)last=run.id;
       }
       const processed = last === null ? 0 : cand.findIndex((r) => r.id === last) + 1;
       out.remaining = cand.length - processed;
+      out.processed_ids=cand.slice(0,processed).map(r=>r.id);
       // A filtered retry is complete once all its eligible IDs have been seen.
       const outside = retry && unseen ? [...retry].filter(id=>id<below && !byId.has(id)) : [];
       out.done = out.remaining === 0 && (retry ? !outside.length : !unseen);

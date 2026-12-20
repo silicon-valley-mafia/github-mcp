@@ -62,7 +62,7 @@ export async function backupRuns({ callTool, owner, repo, keep, workflow = "", b
   const base = workflow
     ? `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(workflow)}/runs`
     : `/repos/${owner}/${repo}/actions/runs`;
-  const all = [];
+  const all = [], seen = new Set();
   for (let page = 1; page <= maxPages; page++) {
     const r = await call(callTool, "github_api", { method: "GET", path: `${base}?per_page=100&page=${page}`,
       verbosity: "minimal", fields: RUN_FIELDS }, { sleep, waitMs });
@@ -71,7 +71,9 @@ export async function backupRuns({ callTool, owner, repo, keep, workflow = "", b
     const runs = d && Array.isArray(d.workflow_runs) ? d.workflow_runs : null;
     if (!runs) return { error: `listing runs (page ${page}): unexpected reply` };
     all.push(...runs);
-    if (runs.length < 100) break;
+    for (const run of runs) seen.add(run.id);
+    // Deletions can leave holes even on the first page.
+    if (!runs.length || (Number.isSafeInteger(d.total_count) && seen.size >= d.total_count)) break;
     if (page === maxPages) return { error: `more than ${maxPages * 100} runs; raise maxPages` };
   }
   const recs = pickDeletable(all, keep).map(runRecord);
@@ -86,7 +88,9 @@ export async function backupRuns({ callTool, owner, repo, keep, workflow = "", b
       message: `housekeeping backup: ${owner}/${repo} run records part ${i + 1}/${parts.length}`,
       files: [{ path, text: parts[i] }], idempotency_key: `hk-${owner}-${repo}-${stamp}-p${i + 1}` }, { sleep, waitMs });
     if (w.error) return { error: `writing backup part ${i + 1}: ${w.error}` };
+    if (w.data?.written !== true) return { error: 'Backup commit not confirmed' };
     paths.push(path);
   }
-  return { records: recs.length, files: paths.length, paths };
+  return { records: recs.length, files: paths.length, paths,
+    attempts: recs.filter(r=>Number.isSafeInteger(r.run_attempt) && r.run_attempt>0).map(r=>`${r.id}:${r.run_attempt}`) };
 }

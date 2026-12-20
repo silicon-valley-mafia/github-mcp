@@ -4,14 +4,13 @@ import assert from 'node:assert/strict';
 import { makeExtraTools } from '../extra-tools.mjs';
 import { buildZip } from '../folder-tools.mjs';
 import { gitBlobSha, makeGh, sha256 } from '../aggregator.mjs';
-delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;
 delete process.env.LOG_KEEP_REPO;
 
 process.env.ALLOWED_OWNERS = 'me';
 process.env.HOUSEKEEPING_BACKUP_REPO = 'me/store';
 const zip = buildZip([{ name: 'job.txt', data: Buffer.from('ok'), unixMode: 0o100644 }]);
 const args = { owner: 'me', repo: 'src', confirm: 'me/src', keep_latest: 0, dry_run: false };
-function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {}, gone } = {}) {
+function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit, attempts = 1, body = zip, onCommit, sleep = async () => {}, gone, resolveArchive, intercept, live } = {}) {
   const downloads = [];
   const events = [], files = new Map(), rows = [];
   const runs = [3, 2, 1].map(id => ({ id, run_attempt: attempts, status: 'completed', created_at: '2026-12-01T00:00:00Z' }));
@@ -54,7 +53,7 @@ function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit
     onCommit?.();
     return { commit: 'saved' };
   };
-  const tools = makeExtraTools({ gh, sleep, archiveOptions: { limit, commit } });
+  const tools = makeExtraTools({ gh:intercept?((...a)=>intercept(gh,...a)):gh, sleep, archiveOptions: { limit, commit, live },resolveArchive });
   return { clean: opts => tools.actions_cleanup({ ...args, ...opts }), events, rows, files, downloads };
 }
 
@@ -107,7 +106,7 @@ test('known archive runs across five groups use one resolution and one listing p
   const calls={resolve:0,current:0,old:0,lists:0,downloads:0};
   const runs=Array.from({length:60},(_,i)=>({id:i+1,status:'completed',created_at:'2026-12-01',run_attempt:1}));
   const part='e'.repeat(40);
-  const bytes=Buffer.from(runs.map(r=>JSON.stringify({run_id:r.id,run_attempt:1,part_blob_sha:part,logs:'expired'})).join('\n'));
+  const bytes=Buffer.from(runs.map(r=>JSON.stringify({run_id:r.id,run_attempt:1,record:r,part_blob_sha:part,logs:'expired'})).join('\n'));
   const live={resolve:async()=>{calls.resolve++;return {repo:'me/new',old:['me/old']};}};
   const gh=async(method,url)=>{
     if(url.includes('/runs?'))return {data:{workflow_runs:runs,total_count:runs.length}};
@@ -241,14 +240,11 @@ test('no client-side opt-out in either mode, even with no backup configured', as
 test('unarchived deadline inside spacing gap is not a rate limit and retains the cursor', async t => {
   let now = 100;
   t.mock.method(Date, 'now', () => now);
-  process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
-  try {
-    const f = fake({ sleep: async () => { now += 90000; } });
-    const result = await f.clean({ archive_logs: false });
-    assert.equal(result.deleted_runs, 1);
-    assert.equal(result.stopped, undefined);
-    assert.equal(result.remaining, 2);
-  } finally { delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED; }
+  const f = fake({ resolveArchive:async()=>null, sleep: async () => { now += 90000; } });
+  const result = await f.clean({ archive_logs: false });
+  assert.equal(result.deleted_runs, 1);
+  assert.equal(result.stopped, undefined);
+  assert.equal(result.remaining, 2);
 });
 
 test('raw streaming cap rejects oversized downloads', async () => {
@@ -368,8 +364,9 @@ for (const failures of [2, 3]) {
       globalThis.fetch = async (_, init) => {
         const { name, arguments: args } = JSON.parse(init.body).params;
         let data = {};
+        if(name==='github_api')data=args.path.includes('/actions/')?{workflow_runs:[]}:{private:true};
         if (name === 'actions_cleanup') {
-          if (args.dry_run) data = { allow_unarchived: true };
+          if (args.dry_run) data = { archive_version:2,metadata_scope:true };
           else {
             console.log('CALL:' + JSON.stringify(args));
             const cold = ++calls <= ${failures};
@@ -384,7 +381,7 @@ for (const failures of [2, 3]) {
     `;
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
       encoding: 'utf8', timeout: 10000,
-      env: { WORKER_URL: 'https://example.invalid', TARGET: 'me/src', MCP_KEY: 'test-only-placeholder', DRY_RUN: 'false', RETRY_MS: '1' },
+      env: { BACKUP_REPO:'me/store', WORKER_URL: 'https://example.invalid', TARGET: 'me/src', MCP_KEY: 'test-only-placeholder', DRY_RUN: 'false', RETRY_MS: '1' },
     });
     const calls = child.stdout.split('\n').filter(line => line.startsWith('CALL:'));
     assert.equal(calls.length, 3, child.stderr);
@@ -396,3 +393,146 @@ for (const failures of [2, 3]) {
     }
   });
 }
+
+import {backupRuns} from '../housekeeping-backup.mjs';
+import {cleanupAudit} from '../audit.mjs';
+
+test('short backup pages, new arrival and late completion cannot expand the committed snapshot',async()=>{
+  const pages=[[2],[1,3]],writes=[];
+  const callTool=async(name,a)=>{
+    if(name==='commit_files'){writes.push(a.files[0].text);return {data:{written:true}};}
+    return {data:{total_count:3,workflow_runs:pages.shift().map(id=>({id,run_attempt:1,status:id===3?'queued':'completed',created_at:`2026-12-0${id===3?1:id+1}`}))}};
+  };
+  const b=await backupRuns({callTool,owner:'me',repo:'src',backupRepo:'me/store',keep:1});
+  assert.deepEqual(b.attempts,['1:1']);assert.equal(JSON.parse(writes[0]).id,1);
+  const f=fake({intercept:async(gh,m,u,...rest)=>{
+    const response=await gh(m,u,...rest);
+    if(u.includes('/runs?')){response.data.workflow_runs=[{id:4,status:'completed',created_at:'2026-12-10',run_attempt:1},...response.data.workflow_runs];response.data.total_count=4;}
+    return response;
+  }});
+  const d=await f.clean({keep_latest:1,backed_attempts:b.attempts});
+  assert.deepEqual(d.processed_ids,[1]);assert.equal(d.deleted_runs,1);assert.equal(f.rows[0].record.id,1);
+  assert.equal((await f.clean({backed_attempts:['1:2'],retry_run_ids:[1]})).deleted_runs,0);
+  assert.equal((await f.clean({backed_attempts:[]})).deleted_runs,0);
+});
+for(const mode of ['runs','logs_artifacts'])test(`${mode}: rerun during pacing blocks run-wide deletion`,async()=>{
+  let rerun=false;const deleted=[];
+  const f=fake({sleep:async()=>{rerun=true;},intercept:async(gh,m,u,...rest)=>{
+    if(m==='GET' && rerun && /\/runs\/\d+$/.test(u))return {data:{status:'completed',run_attempt:2}};
+    if(m==='DELETE')deleted.push(u);
+    return gh(m,u,...rest);
+  }});
+  const result=await f.clean({mode});
+  assert.equal(result.deleted_logs,0);assert.equal(result.deleted_runs,mode==='runs'?1:0);
+  assert.equal(result.failure_reasons[mode==='runs'?2:3],'recheck:changed');
+  assert.ok(!deleted.some(u=>u.endsWith('/logs')));
+});
+for(const budget of [100,150])test(`101 artifacts, budget ${budget}: never advance past unfinished run`,async()=>{
+  const ids=Array.from({length:101},(_,i)=>i+1),events=[];
+  const f=fake({intercept:async(gh,m,u,...rest)=>{
+    if(u.includes('/artifacts?'))return {data:{total_count:ids.length,artifacts:ids.slice(0,100).map(id=>({id}))}};
+    if(m==='DELETE'){
+      if(u.endsWith('/logs'))events.push(ids.length);
+      else assert.equal(Number(u.split('/').pop()),ids.shift());
+      return {status:204};
+    }
+    return gh(m,u,...rest);
+  }});
+  const opts={mode:'logs_artifacts',max_deletes:budget,retry_run_ids:[3]};
+  const first=await f.clean(opts);
+  if(budget===100){assert.equal(first.done,false);assert.equal(first.below_run_id,undefined);assert.deepEqual(events,[]);assert.equal((await f.clean(opts)).done,true);}
+  assert.deepEqual(events,[0]);assert.equal(ids.length,0);
+});
+test('canonical empty ZIP needs matching job evidence and verified metadata',async()=>{
+  for(const ran of [true,false]){
+    const f=fake({body:Buffer.from('504b0506'+'00'.repeat(18),'hex'),intercept:(gh,m,u,...rest)=>u.includes('/jobs?')?
+      {data:{total_count:1,jobs:[{run_attempt:1,status:'completed',conclusion:'cancelled',steps:ran?[{}]:[],runner_id:ran?1:null}]}}:gh(m,u,...rest)});
+    const result=await f.clean();assert.equal(result.deleted_runs,ran?0:3);
+    if(ran)assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+    else assert.ok(f.rows.every(r=>r.bytes===22 && r.record.id===r.run_id));
+  }
+});
+test('pinned destination change on month refresh retains next group',async()=>{
+  let current='me/store';
+  const f=fake({live:{resolve:async()=>({repo:current,old:[]})},onCommit:()=>{current='me/other';},intercept:async(gh,m,u,...rest)=>{
+    const response=await gh(m,u,...rest);
+    if(u.includes('/runs?'))response.data.workflow_runs[2].created_at='2026-11-01';
+    return response;
+  }});
+  const d=await f.clean({backup_repo:'me/store'});assert.equal(d.destination_changed,true);
+  assert.equal(d.done,false);assert.ok(!f.events.includes('delete 1'));
+  assert.equal((await f.clean({backup_repo:'me/store'})).destination_changed,true);
+});
+test('audit marks partial results with counts and no raw failure details',()=>{
+  const reply=d=>JSON.stringify({result:{content:[{text:JSON.stringify(d)}]}});
+  const a=cleanupAudit(reply({errored:[1,2],errors:['private text']}));
+  assert.equal(a.outcome,'partial');assert.match(a.msg,/failed_runs=2/);assert.doesNotMatch(a.msg,/private/);
+  assert.equal(cleanupAudit(reply({errored:[],errors:[]})),null);
+});
+
+const canonicalEmpty=Buffer.from('504b0506'+'00'.repeat(18),'hex');
+const inherited={run_attempt:1,status:'completed',steps:[{name:'prior'}],runner_id:42,conclusion:'success'};
+const current={run_attempt:2,status:'completed',steps:[],runner_id:null,conclusion:'cancelled',name:'private-fixture'};
+function emptyRerun(jobsReply){
+  return fake({attempts:2,intercept:async(gh,method,url,...rest)=>{
+    if(url.endsWith('/attempts/2/logs'))return canonicalEmpty;
+    if(url.endsWith('/attempts/2/jobs?per_page=100'))return jobsReply();
+    return gh(method,url,...rest);
+  }});
+}
+const page=(jobs,total_count=jobs.length)=>({status:200,data:{jobs,total_count}});
+for(const [name,reply] of [
+  ['zero jobs',()=>page([])],
+  ['inherited only',()=>page([inherited])],
+  ['more pages',()=>page(Array(100).fill(current),101)],
+  ['oversized reply',()=>page(Array(101).fill(current))],
+  ['jobs call failed',()=>{throw Object.assign(Error('private-fixture'),{status:410});}],
+  ['jobs rate limit',()=>{throw Object.assign(Error('private-fixture'),{status:429});}],
+  ['HTTP error with plausible body',()=>({...page([current]),status:500})],
+  ['future attempt',()=>page([current,{...current,run_attempt:3}])],
+  ['invalid attempt',()=>page([current,{...current,run_attempt:0}])],
+  ['current job has steps',()=>page([inherited,current,{...current,steps:[{}]}])],
+  ['current job has runner',()=>page([inherited,current,{...current,runner_id:123}])],
+  ['current job not completed',()=>page([current,{...current,status:'queued'}])],
+  ['current job success',()=>page([current,{...current,conclusion:'success'}])]
+])test(`empty ZIP retains source: ${name}`,async()=>{
+  const f=emptyRerun(reply);
+  const result=await f.clean({mode:'logs_artifacts',retry_run_ids:[3]});
+  assert.deepEqual(result.errored,[3]);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.equal(result.expired_logs,0);assert.equal(result.deleted_artifacts,0);assert.equal(result.deleted_logs,0);
+  assert.ok(!f.events.some(s=>s.startsWith('delete')));
+  assert.ok(!f.rows.some(row=>row.run_attempt===2));
+  assert.doesNotMatch(JSON.stringify([result,f.rows]),/private-fixture/);
+});
+
+test('mixed attempts: verify and reuse evidence only for the current empty ZIP',async()=>{
+  let requests=0;
+  const f=emptyRerun(()=>{requests++;return page([inherited,current,{...current,conclusion:'skipped'},{...current,conclusion:'failure'}]);});
+  const opts={retry_run_ids:[3]};
+  assert.equal((await f.clean(opts)).deleted_runs,1);
+  const [first,row]=f.rows;
+  assert.equal(first.logs_empty_per_github,undefined);assert.equal(first.empty_evidence,undefined);
+  assert.equal(row.run_attempt,2);assert.equal(row.logs_empty_per_github,true);
+  assert.equal(row.bytes,22);assert.equal(row.sha256,sha256(canonicalEmpty));
+  const {checked_at,...evidence}=row.empty_evidence;
+  assert.equal(new Date(checked_at).toISOString(),checked_at);
+  assert.deepEqual(evidence,{jobs_listed:4,jobs_this_attempt:3,conclusions:['cancelled','skipped','failure'],all_zero_steps:true,all_no_runner:true});
+  assert.doesNotMatch(JSON.stringify(row),/private-fixture|prior/);
+  assert.deepEqual(f.events,['commit','verify','verify','delete 3']);
+  assert.equal((await f.clean(opts)).deleted_runs,1);assert.equal(requests,1);
+});
+
+test('legacy empty row without evidence must be rechecked, not reused',async()=>{
+  let valid=true;
+  const f=emptyRerun(()=>page(valid?[current]:[]));
+  const opts={retry_run_ids:[3]};
+  assert.equal((await f.clean(opts)).deleted_runs,1);
+  const manifest=[...f.files.keys()].find(path=>path.endsWith('.jsonl'));
+  const rows=f.files.get(manifest).toString().trim().split('\n').map(line=>JSON.parse(line));
+  delete rows[1].empty_evidence;delete rows[1].logs_empty_per_github;
+  f.files.set(manifest,Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  valid=false;f.events.length=0;
+  const result=await f.clean(opts);
+  assert.equal(result.deleted_runs,0);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.deepEqual(f.events,[]);
+});

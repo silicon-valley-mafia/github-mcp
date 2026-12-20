@@ -112,7 +112,6 @@ so the Worker picks it up.
 | `LIVE_LOG_EVERY_MIN` / `LIVE_LOG_MAX_KB` | `5`..`720` (30), or `off` / `16`..`2048` (256) | Live log (work item #194): every this many minutes and when the server stops, the tail of the runner's own log (secrets scrubbed) is written to `LOG_KEEP_REPO` at `runner-logs/<yyyy-mm>/live/run-<run_id>.txt`, so a runner whose VM dies still leaves a log. Off unless `LOG_KEEP_REPO` is set. |
 | `HOUSEKEEPING_SCHEDULE` | lines `owner/repo [runs\|logs_artifacts] [keep_latest] [dry]` / unset | Targets of the weekly **"ops: Actions housekeeping"** run (Sunday 02:30 UTC; `housekeeping.yml`). Unset = the weekly run does nothing. See "Actions housekeeping" in USAGE.md. |
 | `HOUSEKEEPING_BACKUP_REPO` | private `owner/repo` / unset | Run records and verified logs for every attempt. Falls back to `LOG_KEEP_REPO`; both unset = real deletion refused by default. Use an allowed owner, initialized `main` branch and Contents read/write. Restart the runner after changes. |
-| `HOUSEKEEPING_ALLOW_UNARCHIVED` | `on` / off (default) | Owner-only runner environment escape hatch for both modes: **deletes logs without a copy** when no backup is set or `archive_logs` is false. Leave off. |
 
 **Worker-only switches.** No workflow passes these; they are on unless set to `off` in `worker/wrangler.toml` under
 `[vars]` (a value typed in the Cloudflare dashboard is removed by the next deploy). `CONFIRM_DESTRUCTIVE` (ask a
