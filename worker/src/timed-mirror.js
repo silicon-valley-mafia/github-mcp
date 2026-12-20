@@ -132,6 +132,7 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
     const out = { deleted: 0, seeded: 0, skipped: 0, seed_refused: 0 };
     const live = await stub.command({ type: "active_connections" });
     const listedOk = !!live && live.ok === true && Array.isArray(live.ids);
+    if (!listedOk) out.partial = true;
     const ids = listedOk ? live.ids.filter((x) => CONN.test(x)) : [];
     // which grant is outstanding per listed connection (the object's "generation.seq"); "" = the listing does not say
     const gkey = (id) => { const g = listedOk && live.grants && typeof live.grants === "object" ? live.grants[id] : null; return typeof g === "string" ? g : ""; };
@@ -143,6 +144,7 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
       try { const v = await env.STATE.get(RECON_PENDING_KEY, "json"); pending = Array.isArray(v) ? v.filter((x) => typeof x === "string" && CONN.test(x)) : []; } catch { pending = null; }
       try { const v = await env.STATE.get(RECON_OAUTH_KEY, "json"); remembered = Array.isArray(v) ? v.filter((x) => typeof x === "string" && CONN.test(x)) : []; } catch { remembered = null; }
     }
+    if (env.STATE && rows && (pending === null || remembered === null)) out.partial = true;
     const rowOf = (x) => !!rows && Object.prototype.hasOwnProperty.call(rows, x);
     const pend0 = new Set(pending || []);
     // was a sign-in (recorded, or still waiting to be recorded), classic no longer says so
@@ -175,12 +177,12 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
       const putPending = async (set) => {
         const body = JSON.stringify([...set].sort());
         if (storedP === null || body === storedP) return;
-        try { await env.STATE.put(RECON_PENDING_KEY, body); storedP = body; } catch { /* best effort: the run itself still excludes them */ }
+        try { await env.STATE.put(RECON_PENDING_KEY, body); storedP = body; } catch { out.partial = true; }
       };
       pendNext = new Set([...pend0].filter((x) => keep.has(x)));
       for (const x of nextIds) if (!tracked.has(x)) pendNext.add(x);
       await putPending(pendNext);
-      if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); tracked = keep; } catch { /* not recorded: tried again next run */ } }
+      if (JSON.stringify(nextIds) !== JSON.stringify(remembered)) { try { await env.STATE.put(RECON_OAUTH_KEY, JSON.stringify(nextIds)); tracked = keep; } catch { out.partial = true; } }
       pendNext = new Set([...pendNext].filter((x) => !tracked.has(x)));
       await putPending(pendNext);
     }
@@ -211,11 +213,12 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
         let r = null;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { r = null; }
         out.gate = r && typeof r.mirror === "string" ? r.mirror : "refused";
+        if (r?.ok === false) out.partial = true;
       }
     }
     if (listedOk) { // a failed listing changes nothing (no deletes, the memory is left alone)
       let sent = {};
-      try { const v = env.STATE ? await env.STATE.get(RECON_DELETES_KEY, "json") : null; if (v && typeof v === "object" && !Array.isArray(v)) sent = v; } catch { /* none */ }
+      try { const v = env.STATE ? await env.STATE.get(RECON_DELETES_KEY, "json") : null; if (v && typeof v === "object" && !Array.isArray(v)) sent = v; } catch { out.partial = true; }
       // Pruned on EVERY successful listing, the empty one included: an entry lives only while its deletion is still
       // outstanding = the id is still listed with the SAME grant, classic still does not know it, and it is fresh.
       // A connection that left the listing (or came back to classic, or holds another grant) starts from nothing, so
@@ -231,13 +234,13 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
         // re-review item 4: the delete names the grant this run LISTED; the object applies it only to that grant
         const o = { kind: "delete", id, observed_at: at, ...(gkey(id) ? { grant: gkey(id) } : {}) };
         let r;
-        try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { continue; } // not delivered: retried next run
+        try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { out.partial = true; continue; } // not delivered: retried next run
         if (r && r.mirror === "stale_grant") { out.stale_grant = (out.stale_grant || 0) + 1; continue; } // the grant changed since the listing: nothing done, nothing remembered, judged afresh next run
         next[id] = { t: now, g: gkey(id) }; // delivered (applied or refused): not sent again for THIS grant within RECON_RESEND_MS
-        if (r && r.ok) out.deleted += 1;
+        if (r && r.ok) out.deleted += 1; else out.partial = true;
       }
       const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
-      if (env.STATE && canon(next) !== canon(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { /* best effort */ } }
+      if (env.STATE && canon(next) !== canon(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { out.partial = true; } }
     }
     // an ended sign-in whose row classic has not removed yet is not re-read in the run that ends it
     const ended = new Set(gone);
@@ -261,9 +264,11 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
           r = await stub.command({ type: "seed", request_id: `recon:${run}:${start}:${i}`, snapshot_at: at, ...src, default_tier: defaultTier,
             rows: part.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
         } catch { r = null; }
+        if (r?.counts?.unsynchronized || r?.counts?.stale_snapshot) out.partial = true;
         if (r && r.ok) out.seeded += part.length; else out.seed_refused += part.length;
       }
     }
+    if (asked && !(signedIn instanceof Set)) out.partial = true;
     return out;
   } catch { return null; }
 }

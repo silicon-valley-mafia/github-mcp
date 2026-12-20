@@ -2616,10 +2616,19 @@ for (const [name, make] of BACKENDS) {
     const n = d.command({ type: "reconcile_note", summary: { seeded: 2, deleted: 1, skipped: 0, seed_refused: 0, gate: "noted", stale_grant: 1 } });
     assert.deepEqual(n, { ok: true, shadow_only: true, noted: true });
     const s2 = d.command({ type: "status" });
-    assert.deepEqual(s2.last_reconcile, { at: ISOAT(clock.t), summary: { deleted: 1, gate: "noted", seed_refused: 0, seeded: 2, skipped: 0, stale_grant: 1 } });
+    assert.deepEqual(s2.last_reconcile, { at: ISOAT(clock.t), last_success_at: null, summary: { deleted: 1, gate: "noted", seed_refused: 0, seeded: 2, skipped: 0, stale_grant: 1 } });
     assert.deepEqual({ ...s2, last_reconcile: null }, s1, "the note changes nothing else");
     assert.equal(d.command({ type: "reconcile_note", summary: { failed: true } }).ok, true);
     assert.deepEqual(d.command({ type: "status" }).last_reconcile.summary, { failed: true });
+    const good = { deleted: 0, seeded: 1, skipped: 0, seed_refused: 0 };
+    const success = ISOAT(clock.t);
+    for (const summary of [good, { failed: true }, { failed: true }, { ...good, seed_refused: 1 }, { ...good, gate: "refused" }, { ...good, partial: true }, good]) {
+      assert.equal(d.command({ type: "reconcile_note", summary }).ok, true);
+      const note = d.command({ type: "status" }).last_reconcile;
+      assert.equal(note.at, ISOAT(clock.t));
+      assert.equal(note.last_success_at, summary === good ? note.at : success);
+      clock.t += MIN;
+    }
     // the gate after a mirrored Stop
     clock.t += MIN;
     assert.equal(d.command(mirrorCmd(obs({ kind: "stop", stop_at: ISOAT(clock.t - 1000) }, ISOAT(clock.t)))).mirror, "applied");

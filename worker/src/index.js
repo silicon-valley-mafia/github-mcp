@@ -1492,6 +1492,11 @@ export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now()
 const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
 async function timedReconcile(env, now = Date.now()) {
   if (!mirrorOn(env)) return null; // off: nothing is read or written
+  const out = await runTimedReconcile(env, now).catch(() => null);
+  await noteReconcile(env, out); // Include failures preparing the classic snapshot.
+  return out;
+}
+async function runTimedReconcile(env, now) {
   const data = await loadProfiles(env);
   const conns = (data && data.connections) || {}, signIns = (data && data.oauth) || {};
   const known = new Set(Object.keys(conns));
@@ -1516,11 +1521,7 @@ async function timedReconcile(env, now = Date.now()) {
   // the validated saved value (KV settings, overlaid by withSettings while the mirror is on); anything else = default
   const batch = parseRunnerSetting("TIMED_SHADOW_RECONCILE_BATCH", env.TIMED_SHADOW_RECONCILE_BATCH, TIMED_MIRROR_SETTINGS).value;
   // 3b-3: OAuth live-ness from classic's OAuth store (a live sign-in may have no row); null = could not list -> no deletes
-  const out = await reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
-  // 3e: the run's summary (counts and outcome codes only) is left in the shadow object for the admin status route.
-  // Best effort, mirror on only, after the run; a failure changes nothing.
-  await noteReconcile(env, out);
-  return out;
+  return reconcileTick(env, { data, known, oauth, oauthSeen, keyIds, defaultTier: profileFor({ connections: {} }, "", env).tier, batch, now, liveOAuth: () => liveConns(env) });
 }
 export { timedReconcile as _timedReconcile }; // tests
 

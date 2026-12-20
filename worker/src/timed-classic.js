@@ -27,6 +27,15 @@ export const COPIED_FIELDS = Object.freeze(CLASSIC_FIELDS.filter((k) => !NOT_COP
 const ID_RE = /^[a-f0-9]{16}$/;
 // step 3c: classic's tier list, for the shadow seed's default_tier check (the shadow object imports only this file)
 export const CLASSIC_TIERS = Object.freeze([...TIERS]);
+
+// Shared by the shadow store and admin, including for legacy notes without a success timestamp.
+export function reconcileOutcome(s) {
+  if (s.failed === true) return "failed";
+  if (s.partial === true || s.seed_refused !== 0 || s.stale_grant > 0 || s.skipped > 0
+    || ![s.deleted, s.seeded, s.skipped].every(Number.isSafeInteger)
+    || (s.gate !== undefined && !["applied", "adopted", "noted", "in_sync", "duplicate", "replay"].includes(s.gate))) return "partial";
+  return "success";
+}
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const MAX_MS = 8.64e15;
