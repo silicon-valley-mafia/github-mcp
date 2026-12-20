@@ -378,7 +378,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf(selected)) || 'unknown'}/git`);
     // Blobless clones can fetch lazily even on a nominally local command.
     // Never attach a helper to config, remote setup or local LFS inspection.
-    const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects'].includes(args[0]) &&
+    const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects','update-ref','for-each-ref'].includes(args[0]) &&
       (args[0]!=='lfs' || isNetworkGit(args));
     const command=args[0]==='status' ? ['status','--ignore-submodules=all',...args.slice(1)] : args;
     const argv=[...PRE, ...(await lfsArgs()), ...command];
@@ -647,26 +647,39 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch);
+      const {tip,bases}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
+        if(!gh || s.repo.endsWith('.wiki'))return null;
+        return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
+      });
       const wfOk=workflowsAllowed();
-      const exclude=base ? ['--not',base] : [];
-      const checkPaths=async (argv,what)=>{
+      const guarded=async (argv,what)=>{
         const result=await git(s,argv);
         if(result.code!==0 || result.truncated) refuse(`git_push: cannot verify ${what}; nothing pushed`);
-        const bad=result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
-        if(bad) refuse(`git_push: ${what} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+        return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
       };
+      // A merge can introduce paths absent from ordinary per-commit name lists.
+      // Check both the final tree and the history against the SAME verified base.
+      const changes=async (ref,base,what)=>{
+        const tree=base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,ref,'--']
+          : ['ls-tree','-r','--name-only','-z',ref,'--'];
+        return await guarded(tree,what) || await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
+      };
+      let selected=null;
       if(!wfOk) {
-        // Always compare landing trees, even if the commits already exist on
-        // another branch. NUL separation preserves quoted or unusual paths.
-        await checkPaths(base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,'HEAD','--']
-          : ['ls-tree','-r','--name-only','-z','HEAD','--'],'a commit to push');
-        await checkPaths(['log','--format=','--name-only','-z','--no-renames','HEAD',...exclude,'--'],'a commit to push');
+        let bad;
+        for(const candidate of bases.length ? bases : [null]) {
+          bad=await changes('HEAD',candidate,'a commit to push');
+          if(!bad) {selected=candidate;break;}
+        }
+        if(bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
       }
       for(const t of tags) {
-        const ref=`refs/tags/${t}`;
-        if((await git(s,['rev-parse','--verify','-q',`${ref}^{commit}`])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
-        if(!wfOk) await checkPaths(['log','--format=','--name-only','-z','--no-renames',ref,'--not','HEAD',...(base?[base]:[]),'--'],`tag ${t}`);
+        const ref=`refs/tags/${t}^{commit}`;
+        if((await git(s,['rev-parse','--verify','-q',ref])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
+        if(!wfOk) {
+          const bad=await changes(ref,selected,`tag ${t}`);
+          if(bad) refuse(`git_push: tag ${t} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+        }
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
