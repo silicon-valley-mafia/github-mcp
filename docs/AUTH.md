@@ -66,9 +66,14 @@ With `PROFILES=off` or no `STATE` binding the Worker refuses OAuth access (HTTP 
 substituting an unrestricted read-only profile. The rollback switch still works for owner API keys.
 
 **Ending a sign-in:** disable the connection in Admin or disconnect it in the app (`/oauth/revoke`).
-The revoking Worker invalidates its local grant entry. Other instances may reuse a positive grant check
-for up to **5 seconds**. KV propagation can add delay; 5 seconds is not a global revocation guarantee.
+The revoking Worker invalidates its local grant entry. After revocation, disconnect or refresh-token reuse detection, another Worker may accept an existing access token for up to **5 seconds** plus KV propagation time. Revocation is not instantaneous across locations.
 When a grant read fails the Worker refuses access and does not renew a stale positive cache entry.
+
+### URL client IDs
+
+Use an HTTPS metadata URL with a DNS hostname, a path and port 443. IP literals, single-label hosts, localhost and names ending in `.localhost`, `.local` or `.internal` are refused. Redirects are not followed. Each fetch has a 5-second timeout and a 20,000-byte document limit. Successes and failures are cached for 5 minutes (200 entries per Worker instance).
+
+Authorization, token exchange and revocation share a rolling 10-minute budget of 20 uncached metadata fetches per address (IPv6 /64) and 200 globally. Cache hits do not count. HTTP 429 means wait before retrying. With no AuthGuard binding the limits apply per Worker instance; an unavailable configured guard blocks new fetches. The caller sees `client metadata document could not be used` on fetch or document failure. Admin events record a scrubbed failure category or HTTP status, not the URL or response body.
 ### Optional Worker-only signing key
 
 `SIGNING_KEY_MODE=runner_key` is the default. It preserves the original signing and encryption bytes even when `MCP_SIGNING_KEY` is present. `RUNNER_KEY` always authenticates runner traffic.
