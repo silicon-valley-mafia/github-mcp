@@ -2,6 +2,7 @@
 // into the classic page's connection save, and the same assessment returned by the server as an additive `warnings`
 // list. Owner rule: never refuse, never re-ask the password - the server only informs.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import worker, { _resetMemory } from "../src/index.js";
@@ -33,8 +34,8 @@ async function setup() {
 test("server answers a widening save with warnings (additive, status 200, nothing refused)", async () => {
   const { env, cookie, row } = await setup();
   const base = { ...row.profile, tier: "read-only", repos: ["o/r"] };
-  assert.equal((await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } })).s, 200);
-  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...base, tier: "full", repos: [] }, base } });
+  assert.equal((await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: base, base: row.profile }) })).s, 200);
+  const r = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: { ...base, tier: "full", repos: [] }, base }) });
   assert.equal(r.s, 200, "never refused");
   assert.ok(Array.isArray(r.d.warnings));
   assert.ok(r.d.warnings.some((w) => w.level === "danger" && w.field === "tier"), JSON.stringify(r.d.warnings));
@@ -44,7 +45,7 @@ test("server answers a widening save with warnings (additive, status 200, nothin
 
 test("server: a narrowing save has no warn / danger items", async () => {
   const { env, cookie, row } = await setup();
-  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile } });
+  const r = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: { ...row.profile, tier: "read-only" }, base: row.profile }) });
   assert.equal(r.s, 200);
   assert.deepEqual(r.d.warnings.filter((w) => w.level === "warn" || w.level === "danger"), []);
 });
@@ -52,8 +53,8 @@ test("server: a narrowing save has no warn / danger items", async () => {
 test("server: reset answers with the reset assessment (still 200)", async () => {
   const { env, cookie, row } = await setup();
   const base = { ...row.profile, tier: "read-only", repos: ["o/r"] };
-  await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } });
-  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, reset: true, base } });
+  await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: base, base: row.profile }) });
+  const r = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, reset: true, base }) });
   assert.equal(r.s, 200);
   assert.ok(Array.isArray(r.d.warnings));
   // re-review R10: an empty list must fail. The stored row (read-only, repos o/r) goes back to the read-only default,
@@ -120,8 +121,8 @@ test("R8: approval on the red sheet is bound to the exact reviewed request (id +
 test("R8: the server passes the App-commands switch (off -> the info line that nothing happens yet)", async () => {
   const { env, cookie, row } = await setup();
   const base = { ...row.profile, tier: "read-write", repos: ["o/r"] };
-  await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: base, base: row.profile } });
-  const r = await call(env, "/admin/api/connection", { cookie, body: { id: row.id, profile: { ...base, full_app: "3" }, base } });
+  await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: base, base: row.profile }) });
+  const r = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: row.id, profile: { ...base, full_app: "3" }, base }) });
   assert.equal(r.s, 200);
   assert.ok(r.d.warnings.some((w) => w.field === "full_app" && w.level === "info" && /App commands are OFF for the whole server/.test(w.text)), JSON.stringify(r.d.warnings));
 });

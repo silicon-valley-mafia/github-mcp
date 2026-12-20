@@ -1,4 +1,5 @@
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
@@ -110,14 +111,14 @@ test("editing a connection changes what that connection may do on /mcp", async (
   await enable(env);
   const { cookie } = await login(env, PASSCODE, MASTER);
   const id = await keyId(KEY);
-  const bad = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "god" } } });
+  const bad = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "god" } }) });
   assert.equal(bad.r.status, 400);
-  const ok = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", label: "test" } } });
+  const ok = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "read-only", label: "test" } }) });
   assert.equal(ok.d.profile.tier, "read-only");
   const list = await worker.fetch(new Request(base + "/mcp", { method: "POST", headers: { authorization: "Bearer " + KEY, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), env, ctx);
   const names = (await list.json()).result.tools.map((t) => t.name);
   assert.deepEqual(names, ["get_me", "wake_runner"]);
-  const reset = await call(env, "/admin/api/connection", { cookie, body: { id, reset: true } });
+  const reset = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, reset: true }) });
   assert.equal(reset.d.ok, true);
 });
 

@@ -2,6 +2,7 @@
 // saved as a UTC ISO string; "never" clears it. These tests load the REAL page the Worker serves
 // and run its helper line in a vm, so a change to the page code is what gets tested.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import worker, { _resetMemory } from "../src/index.js";
@@ -108,12 +109,12 @@ test("the value the page sends is accepted by the API and shown back", async () 
   const html = await pageHtml();
   const value = withTZ("Asia/Kolkata", () => helpers(html).localToIso("2099-01-31T18:45"));
   assert.equal(value, "2099-01-31T13:15:00.000Z");
-  const save = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", enabled: true, expires_at: value } } });
+  const save = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "read-only", enabled: true, expires_at: value } }) });
   assert.equal(save.r.status, 200, JSON.stringify(save.d));
   const st = await call(env, "/admin/api/state", { method: "GET", cookie });
   const row = st.d.rows.find((x) => x.id === id);
   assert.equal(row.profile.expires_at, value);
-  const never = await call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-only", enabled: true, expires_at: null } } });
+  const never = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "read-only", enabled: true, expires_at: null } }) });
   assert.equal(never.r.status, 200);
   const st2 = await call(env, "/admin/api/state", { method: "GET", cookie });
   assert.equal(st2.d.rows.find((x) => x.id === id).profile.expires_at ?? null, null);

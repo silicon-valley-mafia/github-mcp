@@ -2,6 +2,7 @@
 // (github-mcp-config docs/research/ADMIN-REBUILD-SPEC-2026-12-16.md, D2 D3 D8 D9 D11 D12 D13 D14 D15 D20).
 // Page code is tested from the REAL page the Worker serves; APIs must stay unchanged (no new server enforcement here).
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import worker, { _resetMemory } from "../src/index.js";
@@ -126,7 +127,7 @@ test("D11 / D12 / D13: APIs unchanged (Phase 1 adds no server enforcement)", asy
   assert.equal((await call(env, "/admin/api/timer", { cookie, body: { minutes: 30 } })).r.status, 200);
   assert.equal((await call(env, "/admin/api/timer", { cookie, body: { minutes: null } })).r.status, 200, "no timer");
   // D11: reset needs no confirm field
-  const rs = await call(env, "/admin/api/connection", { cookie, body: { id: "0123456789abcdef", reset: true } });
+  const rs = await call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id: "0123456789abcdef", reset: true }) });
   assert.equal(rs.r.status, 200, JSON.stringify(rs.d));
   // D13: switching App commands on is still a plain request (no App chosen -> the old 400, not a new 409)
   const fa = await call(env, "/admin/api/fullapp", { cookie, body: { action: "set", on: true } });

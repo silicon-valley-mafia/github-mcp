@@ -1,5 +1,6 @@
 // 2026-12-15 (owner): full_app - catalog, per-connection policy, server switch, Worker checks, admin page API.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import { catalog, parseFullAppPolicy, policyText, policyProblem, toRequest, accountOf, findCommands, parseFullAppHeader, fullAppHeader, FULL_APP_CFG_KEY, ownersOfRepos, accountVisible } from "../src/full-app.js";
 
@@ -279,7 +280,7 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.equal(stored.tier, "full", "the rest of the profile is kept");
     ({ r } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "9" } }));
     assert.equal(r.status, 400);
-    ({ r, d } = await a("/admin/api/connection", { body: { id, profile: { ...stored, full_app: "bad pattern!" } } }));
+    ({ r, d } = await a("/admin/api/connection", { body: await connectionRequest(env, { id, profile: { ...stored, full_app: "bad pattern!" } }) }));
     assert.equal(r.status, 400, "the side panel save validates it too");
     ({ d } = await a("/admin/api/fullapp", { body: { action: "find", find: "issue comment", limit: 5 } }));
     assert.equal(d.commands.length, 5);

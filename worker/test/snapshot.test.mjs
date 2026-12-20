@@ -1,6 +1,7 @@
 // TODO-6 #91: every profile / settings change is versioned in the private config repo. The Worker only starts the
 // workflow "profiles - snapshot" (it does not know that repo); the workflow reads the state back via export_profiles.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
 import { sha256hex, snapshotTick, requestSnapshot, SNAPSHOT_KEY } from "../src/admin.js";
@@ -42,9 +43,9 @@ test("admin page save and reset each start profiles-snapshot.yml", async () => {
   const lg = await call(env, "/admin/login", { body: { passcode: PASSCODE, password: MASTER } });
   const cookie = (lg.r.headers.get("set-cookie") || "").split(";")[0];
   const id = await keyId(KEY);
-  const s1 = await call(env, "/admin/api/connection", { body: { id, profile: { tier: "read-only" } }, cookie });
+  const s1 = await call(env, "/admin/api/connection", { body: await connectionRequest(env, { id, profile: { tier: "read-only" } }), cookie });
   assert.equal(s1.d.snapshot, "dispatched");
-  const s2 = await call(env, "/admin/api/connection", { body: { id, reset: true }, cookie });
+  const s2 = await call(env, "/admin/api/connection", { body: await connectionRequest(env, { id, reset: true }), cookie });
   assert.equal(s2.d.snapshot, "dispatched");
   assert.equal(snapUrls().length, 2);
   assert.match(snapUrls()[0].url, /\/repos\/o\/github-mcp\/actions\/workflows\/profiles-snapshot\.yml\/dispatches$/);

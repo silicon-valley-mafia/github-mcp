@@ -1,6 +1,7 @@
 // TODO #155: saving "GitHub tokens it may use" on the admin page - validated, stored, logged, and refused when it
 // contradicts the GitHub identity pin; presets carry it; the page shows the field and preset notes.
 import test from "node:test";
+import { connectionRequest } from "./connection-request.mjs";
 import assert from "node:assert/strict";
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex } from "../src/admin.js";
@@ -33,7 +34,7 @@ test("save: list stored normalized + logged; bad value and pin conflict refused 
   const env = setup();
   const cookie = await loggedIn(env);
   const id = await keyId(KEY);
-  const save = (profile) => call(env, "/admin/api/connection", { cookie, body: { id, profile: { tier: "read-write", enabled: true, ...profile } } });
+  const save = async (profile) => call(env, "/admin/api/connection", { cookie, body: await connectionRequest(env, { id, profile: { tier: "read-write", enabled: true, ...profile } }) });
   let { r, d } = await save({ token_access: "mine, de-zone" });
   assert.equal(r.status, 200, JSON.stringify(d));
   const stored = JSON.parse(env.STATE.m.get("profiles")).connections[id];
