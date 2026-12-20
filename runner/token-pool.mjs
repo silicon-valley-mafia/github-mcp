@@ -437,6 +437,21 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     },
     secrets() { return [...sources.map((s) => s.token), ...(extras ? extras.secrets() : [])].filter((x) => typeof x === "string" && x.length >= 4); },
     observe,
+    // Rollover must prove this installation, never the highest-quota reserve.
+    // Capture one token for the entire check, even across a background refresh.
+    pinStorageApp() {
+      const app = byName("app");
+      if (!app || switchAt() < 0 || !usable(app, now()) || app.remaining === 0) return null;
+      const token = app.token;
+      return async (url, init) => {
+        if (!url.startsWith(API + "/repos/")) throw Error("Invalid storage check target");
+        noteRequest(app.name);
+        const res = await fetchImpl(url, { ...init, redirect: "error",
+          headers: { ...init.headers, authorization: "Bearer " + token } });
+        observe(app.name, res.headers, res.status, "");
+        return res;
+      };
+    },
     hasReserve() { const t = now(); return switchAt() >= 0 && sources.slice(1).some((s) => usable(s, t)); },
     // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).

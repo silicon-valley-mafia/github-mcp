@@ -40,6 +40,17 @@ import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
 
 // #160 part 3: where the day rollups are read from - the same place the audit log writes them (repo or file sink).
 // null when the audit log or USAGE_ROLLUP is off (the page then says so).
+export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
+  return {
+    internalToken:()=>extras.internalToken(),
+    pinApp:()=>{
+      const pinned=pool.pinStorageApp();
+      return pinned ? makeGh('',pinned,{credentialKind:'app',retries:0}) : null;
+    },
+    reservePat:env.RESERVE_PAT ? makeGh(env.RESERVE_PAT,fetchImpl,{retries:0}) : null
+  };
+}
+
 export function makeServerUsageReader(audit, sink, auditGh, env = process.env, live) {
   const usage = usageSettings(env);
   if (!audit || !audit.enabled || !usage.on) return null;
@@ -554,7 +565,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     !storageConfig().off && String(process.env.STORAGE_ROLLOVER||'auto').toLowerCase()==='auto'
     ? makeRollover({env:process.env,control:workerControl(process.env),admin:adminGh,
       credential:role=>role==='audit'?auditGh:role==='logs'?logsGh:adminGh,
-      internalToken:()=>extras.internalToken(),
+      ...storageProofSources(pool,extras,process.env),
       notify:result=>{
         console.log('storage rollover: '+result);
         if(result==='rotated') fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600});
