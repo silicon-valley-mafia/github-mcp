@@ -14,8 +14,9 @@
 export const VERSION = "0.42.0";
 import { policyOn, policyScope, seedPolicy } from './policy-copy.js';
 import { flushPolicy, tracking } from './policy-follow.js';
-import { handleAdmin, adminCleanupTick, snapshotTick } from "./admin.js";
-import { coordinate } from './storage-roles.js';
+import { handleAdmin, adminCleanupTick, snapshotTick, recoverStorage, getRepoVariables } from './admin.js';
+import { coordinate,validPlan } from './storage-roles.js';
+import { lateFailure,storageCommand } from './storage-recovery.js';
 import { logLocked as storageEvent } from './admin.js';
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
@@ -1573,16 +1574,21 @@ export default {
         if (!env.WAKE_LOCK) return json({error:'storage lock unavailable'},503);
         const body=await request.text();
         if(body.length>64000)return json({error:'too large'},413);
-        const {op}=JSON.parse(body);
-        const drill=path==='/runner/storage/drill';
+        let data;
+        try {data=JSON.parse(body);} catch {}
+        if(typeof data?.op!=='string'||!['read','claim','renew','plan','commit','fail','dropWriterRetry','unlock'].includes(data.op))
+          return json({error:'Expected a JSON object with a valid storage op'},400);
+        const {op}=data,drill=path==='/runner/storage/drill';
+        if(op==='plan'&&!validPlan(data.plan,drill))return json({error:'Invalid storage plan: check source, next, before, after, vars and changes'},400);
         const stub=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(drill?'storage-rollover-drill':'storage-rollover'));
-        const result=await (await stub.fetch('https://lock/storage',{method:'POST',body})).json();
+        let result=await (await stub.fetch('https://lock/storage',{method:'POST',body:JSON.stringify({...data,workerManaged:!drill})})).json();
+        if(!drill&&op==='fail'&&result.stale&&data.lease)result=await lateFailure(storageCommand(env),env,data,getRepoVariables);
         // Same coordinator implementation, separate lease, history and plan.
         // Do not broadcast, hand over or invalidate a real writer during a drill.
         if(drill)return json({...result,drill:true});
         if (!result.stale && (op==='commit'||op==='fail')) {
           ctx.waitUntil(Promise.allSettled(['a','b'].map(layer=>storageCall(env,'refresh',null,null,layer))));
-          ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; runner handover requested':'Storage rollover failed; check storage status').catch(()=>{}));
+          ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; refresh sent':result.late?'Storage rollover failed after lease expiry; refresh sent':'Storage rollover failed; check storage status').catch(()=>{}));
         }
         return json(result);
       }
@@ -1685,6 +1691,7 @@ export default {
     const sweep = withStateLock(env, (e) => oauthSweep(e)).catch(() => {});
     ctx.waitUntil(tracking(env) ? sweep.finally(() => flushPolicy(env, ctx0)) : sweep); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
+    if(env.WAKE_LOCK)ctx.waitUntil(recoverStorage(env,storageCall).catch(()=>{}));
     ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
