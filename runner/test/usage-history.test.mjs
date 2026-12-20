@@ -57,3 +57,24 @@ test('file sink preserves corrupt bytes and appends raw audit with a durable reb
     assert.equal(JSON.parse(await readFile(join(root,'usage',day+'.rebuild.json'),'utf8')).status,'invalid');
   } finally {await rm(root,{recursive:true,force:true});}
 });
+
+test('history beyond five: inspect indexes only, retain recent totals and scope older gaps',async()=>{
+  const old='2026-12-08',extra={AUDIT_LOG_REPO:'o/new',AUDIT_LOG_REPOS_OLD:'o/a,o/b,o/c,o/d,o/e,o/f@old-log'};
+  const calls=[];
+  async function gh(method,path){
+    calls.push(decodeURIComponent(path));
+    if(path.includes('/git/trees/')){
+      const date=path.startsWith('/repos/o/new/')?day:path.startsWith('/repos/o/f/')?old:null;
+      return {data:{tree:date?[{path:`2026-12/${date}.json`}]:[]}};
+    }
+    if(path.startsWith('/repos/o/new/'))return Buffer.from(JSON.stringify(fragment([event(1)]).rollup));
+    throw Object.assign(Error('no file'),{status:404});
+  }
+  const reader=makeUsageReader({now,snapshot:()=>usageSnapshot(gh,extra,null,{dir:'usage'},{dir:'audit',branch:'main'})});
+  const today=await reader.period({days:1});assert.ok(!today.range.incomplete);
+  assert.equal(summarise(today.rollups).totals.calls,1);
+  const all=await reader.period({days:'all'});assert.equal(all.range.from,old);
+  assert.deepEqual(all.range.issues,[{day:old,reason:'history_limit'}]);
+  assert.ok(calls.includes('/repos/o/f/git/trees/old-log:usage?recursive=1'));
+  assert.ok(!calls.some(path=>path.startsWith('/repos/o/f/contents/')));
+});
