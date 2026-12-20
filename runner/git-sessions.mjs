@@ -24,7 +24,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { hasGitMetadata } from './git-path-policy.mjs';
-import { remotePushBase } from './git-push-base.mjs';
+import { remotePushBase, defaultMergeBase } from './git-push-base.mjs';
+import { matchingRefBase } from './ref-base-policy.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
@@ -647,7 +648,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      const {tip,bases}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
+      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
         if(!gh || s.repo.endsWith('.wiki'))return null;
         return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
       });
@@ -658,18 +659,29 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
       };
       // A merge can introduce paths absent from ordinary per-commit name lists.
-      // Check both the final tree and the history against the SAME verified base.
-      const changes=async (ref,base,what)=>{
+      // Existing branches, tags and unknown defaults retain history checks.
+      const changes=async (ref,base,what,treeOnly=false)=>{
         const tree=base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,ref,'--']
           : ['ls-tree','-r','--name-only','-z',ref,'--'];
-        return await guarded(tree,what) || await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
+        const changed=await guarded(tree,what);
+        if(changed || treeOnly)return changed;
+        return await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
       };
       let selected=null;
       if(!wfOk) {
         let bad;
-        for(const candidate of bases.length ? bases : [null]) {
-          bad=await changes('HEAD',candidate,'a commit to push');
-          if(!bad) {selected=candidate;break;}
+        if(!tip && base) {
+          // API parity: the guarded landing tree, not the history of the
+          // source branch, decides whether the new ref is permitted.
+          selected=await matchingRefBase(base,
+            def=>defaultMergeBase(argv=>git(s,argv),def),
+            async candidate=>{
+              bad=await changes('HEAD',candidate,'a commit to push',true);
+              return !bad;
+            });
+        } else {
+          selected=base;
+          bad=await changes('HEAD',base,'a commit to push');
         }
         if(bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
       }
