@@ -137,26 +137,43 @@ async function writerAccess(full,writers,{pause,log,branch,provision,appLimited}
       if(branch && branch!==data.default_branch) {
         const branchPath=name=>path+'/branches/'+encodeURIComponent(name);
         const missing=`missing branch ${branch}`;
+        // Normalize thrown and returned GitHub statuses alike. Only a branch
+        // lookup 404 may skip a candidate; the selection loop gates that skip.
+        const branchRequest=async(writer,method,url,body)=>{
+          signal.throwIfAborted();
+          let result;
+          try {result=await writer(method,url,body,opts);}
+          catch(e) {
+            if(signal.aborted || e?.name==='TimeoutError' || e?.name==='AbortError')fail('not answering within 6.5 s');
+            if(e?.status!==404) {
+              if([409,422].includes(e?.status))fail(missing);
+              fail(failureReason(e));
+            }
+            result={status:404};
+          }
+          signal.throwIfAborted();
+          if(limited(result))fail('rate limited');
+          if([401,403].includes(result.status))fail('no access');
+          if([409,422].includes(result.status))fail(missing);
+          if(result.status>=400 && result.status!==404)fail('not answering');
+          return result;
+        };
         if(provision && !expectedHead) {
-          // Only new or identity-checked retry targets may receive a new ref.
           // Never force-update a branch left by a previous attempt.
-          try {
-            const roleWriter=provision();
-            const base=await request(roleWriter,'GET',branchPath(data.default_branch));
-            expectedHead=base.data?.commit?.sha;
-            if(hidden(base.status) || base.data?.name!==data.default_branch || !/^[a-f0-9]{40}$/i.test(expectedHead))fail(missing);
-            const existing=await request(roleWriter,'GET',branchPath(branch));
-            if(existing.status===404) {
-              const created=await request(roleWriter,'POST',path+'/git/refs',{ref:`refs/heads/${branch}`,sha:expectedHead});
-              if(created.status!==201)fail(missing);
-            } else if(hidden(existing.status) || existing.data?.commit?.sha!==expectedHead)fail(missing);
-            const verified=await request(roleWriter,'GET',branchPath(branch));
-            if(hidden(verified.status) || verified.data?.name!==branch || verified.data.commit?.sha!==expectedHead)fail(missing);
-          } catch {fail(missing);}
+          const roleWriter=provision();
+          const base=await branchRequest(roleWriter,'GET',branchPath(data.default_branch));
+          expectedHead=base.data?.commit?.sha;
+          if(base.status===404 || base.data?.name!==data.default_branch || !/^[a-f0-9]{40}$/i.test(expectedHead))fail(missing);
+          const existing=await branchRequest(roleWriter,'GET',branchPath(branch));
+          if(existing.status===404) {
+            const created=await branchRequest(roleWriter,'POST',path+'/git/refs',{ref:`refs/heads/${branch}`,sha:expectedHead});
+            if(created.status!==201)fail(missing);
+          } else if(existing.data?.commit?.sha!==expectedHead)fail(missing);
+          const verified=await branchRequest(roleWriter,'GET',branchPath(branch));
+          if(verified.status===404 || verified.data?.name!==branch || verified.data.commit?.sha!==expectedHead)fail(missing);
         }
-        const result=await request(client,'GET',branchPath(branch));
-        if(result.status===404)fail(missing);
-        if(result.status===403)fail('no access');
+        const result=await branchRequest(client,'GET',branchPath(branch));
+        if(result.status===404)fail(missing,true);
         if(result.data?.name!==branch || !result.data.commit?.sha || (expectedHead && result.data.commit.sha!==expectedHead))fail(missing);
       }
       first??=data;
@@ -431,6 +448,11 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
             for(const [role,writers] of checks)await verifyWriter(role,full,creating || remembered,writers);
           } catch(e) {
             if(hasApp || creating || remembered || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            if(e.reason.startsWith('missing branch ')) {
+              const message=`${full} skipped: ${e.reason}`;
+              log(message);
+              e.message+='; '+message;
+            }
             lastSkipped=e;
             continue;
           }
