@@ -2,7 +2,7 @@
 // batches until it is done. Used by .github/workflows/housekeeping.yml; works the same from any MCP client.
 // Env: WORKER_URL, MCP_KEY, TARGET (owner/repo), MODE (runs | logs_artifacts), KEEP (default 5),
 // DRY_RUN ("true" default), WORKFLOW (optional). Prints counts only (never run ids or repo names: public logs).
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { backupRuns } from "./housekeeping-backup.mjs";
 
 const base = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
@@ -181,13 +181,13 @@ try {
 say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`);
 for(const [label,snapshot] of [['initial',initial],['final',last]])if(snapshot)
   say(`- ${label} snapshot: ${snapshot.total_runs} runs in scope; kept newest: ${snapshot.kept.length}; skipped (not completed): ${snapshot.skipped_not_completed.length}`);
+const counts = new Map();
 if (args.dry_run && last) say(`- would process: ${last.candidates} runs`);
 if (!args.dry_run) {
   say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches`);
   say(`- archived: ${tot.archived}; expired: ${tot.expired}; logs_missing: ${missing.size}; already_gone: ${tot.gone}`);
   say(`- retried: ${retried}; still failing: ${persistent.size}`);
   say(`- cumulative distinct runs processed: ${processed.size}`);
-  const counts=new Map();
   for(const id of persistent){const code=reasons.get(id)||'unknown';counts.set(code,(counts.get(code)||0)+1);}
   for(const [code,n] of counts)say(`- persistent ${code}: ${n}`);
   if (capped) say('- batch cap reached; continues next run');
@@ -200,5 +200,12 @@ const weekly = process.env.HK_WEEKLY_SUMMARY === 'true' && !args.dry_run &&
 if (weekly && capped) appendFileSync(process.env.GITHUB_OUTPUT, 'incomplete=true\n');
 if (weekly && !fatal && !capped && persistent.size && [...persistent].every(id => reasons.has(id))) {
   say('**Partial**: persistent failures by reason above.');
-  appendFileSync(process.env.GITHUB_OUTPUT, 'partial=true\n');
+  // Each target runs in a separate process within the same Actions step. The last output wins.
+  const previous = readFileSync(process.env.GITHUB_OUTPUT, 'utf8').split('\n').filter(line => line.startsWith('reason_counts=')).at(-1);
+  if (previous) {
+    for (const [code, n] of Object.entries(JSON.parse(previous.slice('reason_counts='.length)))) {
+      counts.set(code, (counts.get(code) || 0) + n);
+    }
+  }
+  appendFileSync(process.env.GITHUB_OUTPUT, `partial=true\nreason_counts=${JSON.stringify(Object.fromEntries(counts))}\n`);
 } else if (fatal || persistent.size) process.exitCode = 1;
